@@ -102,6 +102,17 @@ class Tokenizer implements Iterator<Token> {
     throw Exception("Expected identifier, got $current");
   }
 
+  int takeNumber() {
+    final token = current;
+
+    if (token is NumberToken) {
+      _current = null;
+      return token.value;
+    }
+
+    throw Exception("Expected number, got $current");
+  }
+
   Token _nextToken() {
     final char = _input.takeNonWhitespace();
 

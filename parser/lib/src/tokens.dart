@@ -7,7 +7,7 @@ class IdentifierToken extends Token {
 }
 
 class NumberToken extends Token {
-  final num value;
+  final int value;
 
   NumberToken(this.value);
 }
@@ -83,6 +83,9 @@ class KeywordToken extends Token {
   final String keyword;
 
   KeywordToken(this.keyword);
+
+  @override
+  toString() => keyword;
 }
 
 class EndOfFile extends Token {}

@@ -60,9 +60,11 @@ class Parser {
         ["input", "output", "logic"].contains(assignmentType)) {
       _tokenizer.moveNext();
       final name = IdentifierExpression(_tokenizer.takeIdent().value);
-      TypeExpression? type;
+      final TypeExpression type;
       if (_tokenizer.takeIfSymbol(Symbol.colon)) {
         type = _parseTypeExpression();
+      } else {
+        type = TypeExpression("bits", 1);
       }
 
       Expression? value;
@@ -91,7 +93,7 @@ class Parser {
     return null;
   }
 
-  Expression _parseExpression({requireBlock = false}) {
+  Expression _parseExpression({requireBlock = false, stopAtBrace = false}) {
     // Handle blocks
     if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       final statements = <Statement>[];
@@ -139,6 +141,20 @@ class Parser {
       return OperatorExpression(operator, left, right);
     }
 
+    if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+      final selections = <(int, int?)>[];
+      do {
+        final start = _tokenizer.takeNumber();
+        int? end;
+        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+          end = _tokenizer.takeNumber();
+        }
+        selections.add((start, end));
+      } while (_tokenizer.takeIfSymbol(Symbol.comma));
+      _tokenizer.requireSymbol(Symbol.rightBrace);
+      return SelectExpression(left, selections);
+    }
+
     return left;
   }
 
@@ -160,7 +176,8 @@ class Parser {
     }
     if (token is KeywordToken) {
       if (token.keyword == "if") {
-        final condition = _parseExpression();
+        // Stopping at the brace allows the condition to not be wrapped in parens
+        final condition = _parseExpression(stopAtBrace: true);
         final trueBranch = _parseExpression();
         Expression? falseBranch;
         if (_tokenizer.takeIfKeyword("else")) {
@@ -176,7 +193,13 @@ class Parser {
   TypeExpression _parseTypeExpression() {
     final name = _tokenizer.takeIdent();
 
-    final type = TypeExpression(name.value);
+    int? width;
+    if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+      width = _tokenizer.takeNumber();
+      _tokenizer.requireSymbol(Symbol.rightBrace);
+    }
+
+    final type = TypeExpression(name.value, width);
 
     if (_tokenizer.takeIfOperator(Operator.lessThan)) {
       do {
@@ -245,7 +268,7 @@ class OperatorExpression extends Expression {
 }
 
 class NumberExpression extends Expression {
-  final num value;
+  final int value;
 
   NumberExpression(this.value);
 
@@ -277,6 +300,22 @@ class IfExpression extends Expression {
   String toString() => "if ($condition) $trueBranch else $falseBranch";
 }
 
+class SelectExpression extends Expression {
+  final Expression value;
+
+  final List<(int, int?)> selections;
+
+  SelectExpression(this.value, this.selections);
+
+  @override
+  String toString() {
+    var selectionsString = selections
+        .map((e) => "${e.$1}${e.$2 != null ? ":${e.$2}" : ""}")
+        .join(", ");
+    return "select ($value) $selectionsString";
+  }
+}
+
 sealed class Statement {}
 
 class ExpressionStatement extends Statement {
@@ -294,14 +333,14 @@ class DeclarationStatement extends Statement {
   final String name;
 
   final VarClass varClass;
-  final TypeExpression? type;
+  final TypeExpression type;
   final Expression? value;
 
   DeclarationStatement(this.name, this.value, this.varClass, this.type);
 
   @override
   String toString() =>
-      "${varClass.name} $name${type != null ? ": $type" : ""}${value != null ? " = $value" : ""};";
+      "${varClass.name} $name: $type${value != null ? " = $value" : ""};";
 }
 
 class AssignmentStatement extends Statement {
@@ -318,10 +357,11 @@ class AssignmentStatement extends Statement {
 
 class TypeExpression {
   final String name;
+  final int? width;
 
   final _children = <TypeExpression>[];
 
-  TypeExpression(this.name);
+  TypeExpression(this.name, this.width);
 
   void addChild(TypeExpression child) {
     _children.add(child);
@@ -329,10 +369,6 @@ class TypeExpression {
 
   @override
   String toString() {
-    if (_children.isEmpty) {
-      return name;
-    }
-
-    return "$name<${_children.join(", ")}>";
+    return "$name${width != null ? "{$width}" : ""}<${_children.join(", ")}>";
   }
 }

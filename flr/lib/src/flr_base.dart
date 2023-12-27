@@ -17,33 +17,46 @@ class InstantiatedModule extends Module {
   void _resolveTopLevelStatement(Statement statement) {
     switch (statement) {
       case DeclarationStatement():
+        var width = statement.type.width;
+        final Logic baseLogic;
+        if (width != null) {
+          baseLogic = Logic(name: statement.name, width: width);
+        } else {
+          baseLogic = Logic(name: statement.name);
+        }
         switch (statement.varClass) {
           case VarClass.input:
             if (!_inputs.containsKey(statement.name)) {
               if (autoInputs) {
-                _inputs[statement.name] = Logic();
+                _inputs[statement.name] = baseLogic;
               } else {
                 throw "Input ${statement.name} not found";
               }
             }
             // Inputs shouldn't have a value
             assert(statement.value == null);
-            modScope[statement.name] =
-                addInput(statement.name, _inputs[statement.name]!);
+            assert(width == _inputs[statement.name]!.width);
+            modScope[statement.name] = addInput(
+                statement.name, _inputs[statement.name]!,
+                width: width!);
           case VarClass.output:
-            modScope[statement.name] = addOutput(statement.name);
+            if (width != null) {
+              modScope[statement.name] =
+                  addOutput(statement.name, width: width);
+            } else {
+              modScope[statement.name] = addOutput(statement.name);
+            }
             if (statement.value != null) {
               modScope[statement.name]! <=
                   _resolveBasicExpression(statement.value!);
             }
           case VarClass.logic:
             Logic value;
-            var logic = Logic(name: statement.name);
             if (statement.value != null) {
               value = _resolveBasicExpression(statement.value!);
-              logic <= value;
+              baseLogic <= value;
             }
-            modScope[statement.name] = logic;
+            modScope[statement.name] = baseLogic;
         }
 
       case AssignmentStatement():
@@ -185,6 +198,12 @@ class InstantiatedModule extends Module {
           default:
             throw Exception('Unknown operator ${exp.operator}');
         }
+      case SelectExpression():
+        final value = _resolveBasicExpression(exp.value);
+        final toSwizzle = exp.selections
+            .map((r) => r.$2 != null ? value.slice(r.$1, r.$2!) : value[r.$1])
+            .toList();
+        return toSwizzle.swizzle();
       case AssignmentExpression():
         throw Exception('Assignment expressions not supported');
       case BlockExpression():
