@@ -77,7 +77,17 @@ class SymbolToken extends Token {
   toString() => symbol.toString();
 }
 
-const keywords = ['if', 'else', 'module', 'input', 'output', 'logic', 'assign'];
+const keywords = [
+  'if',
+  'else',
+  'module',
+  'input',
+  'output',
+  'logic',
+  'assign',
+  'comb',
+  'on'
+];
 
 class KeywordToken extends Token {
   final String keyword;

@@ -76,18 +76,24 @@ class Parser {
 
       return DeclarationStatement(
           name.value, value, VarClass.values.byName(assignmentType), type);
-    } else if (assignmentType == "assign") {
+    } else if (assignmentType != null &&
+        ["assign", "comb", "on"].contains(assignmentType)) {
       _tokenizer.moveNext();
-      final target = _tokenizer.takeIfIdent()?.value;
-      if (target != null) {
-        _tokenizer.requireSymbol(Symbol.equal);
-      }
-      final value = _parseExpression();
-      if (target != null) {
-        // If we are assigning a value, we need a semicolon
+
+      final clk = assignmentType == "on" ? _tokenizer.takeIdent().value : null;
+
+      final exp = _parseExpression();
+      if (exp is! BlockExpression) {
+        // Block expressions are allowed to omit the semicolon
         _tokenizer.requireSymbol(Symbol.semicolon);
       }
-      return AssignmentStatement(target, value);
+      final type = switch (assignmentType) {
+        "assign" => LogicType.assign,
+        "comb" => LogicType.comb,
+        "on" => LogicType.sequential,
+        _ => throw "unreachable"
+      };
+      return LogicStatement(type, exp, clock: clk);
     }
 
     return null;
@@ -343,16 +349,20 @@ class DeclarationStatement extends Statement {
       "${varClass.name} $name: $type${value != null ? " = $value" : ""};";
 }
 
-class AssignmentStatement extends Statement {
-  // An assignment doesn't have to have a target, allowing block and if assignments
-  final String? target;
+enum LogicType { assign, comb, sequential }
 
-  final Expression value;
+class LogicStatement extends Statement {
+  final LogicType type;
 
-  AssignmentStatement(this.target, this.value);
+  // A sequential block must have a clock
+  final String? clock;
+
+  final Expression exp;
+
+  LogicStatement(this.type, this.exp, {this.clock});
 
   @override
-  String toString() => "assign ${target != null ? "$target = " : ""}$value";
+  String toString() => "${type.name}${clock != null ? " on $clock" : ""} $exp;";
 }
 
 class TypeExpression {

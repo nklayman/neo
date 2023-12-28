@@ -59,20 +59,34 @@ class InstantiatedModule extends Module {
             modScope[statement.name] = baseLogic;
         }
 
-      case AssignmentStatement():
-        var assignments =
-            _computeExpressionAssignments(modScope, statement.value);
-        for (var MapEntry(key: key, value: value) in assignments.entries) {
-          if (key == "__return") {
-            if (statement.target == null) {
-              throw "Assignment returned an unexpected value";
-            } else {
-              modScope[statement.target]! <= value;
-            }
-          } else {
-            modScope[key]! <= value;
-          }
+      case LogicStatement():
+        final Expression exp;
+        if (statement.exp is BlockExpression) {
+          exp = statement.exp;
+        } else {
+          // Treat the expression as a statement to ignore the return value
+          exp = BlockExpression([ExpressionStatement(statement.exp)], null);
         }
+        switch (statement.type) {
+          case LogicType.assign:
+            var assignments = _computeExpressionAssignments(modScope, exp);
+            for (var MapEntry(key: key, value: value) in assignments.entries) {
+              if (key == "__return") {
+                throw "Assignment returned an unexpected value";
+              } else {
+                modScope[key]! <= value;
+              }
+            }
+          case LogicType.comb || LogicType.sequential:
+            final assignments =
+                _computeConditionalAssignments(modScope, exp, null);
+            if (statement.type == LogicType.comb) {
+              Combinational(assignments);
+            } else {
+              Sequential(modScope[statement.clock!]!, assignments);
+            }
+        }
+
       case ExpressionStatement():
         throw "Expression statements not supported in the top-level";
     }
@@ -87,25 +101,23 @@ class InstantiatedModule extends Module {
       for (var statement in exp.statementsWithReturn()) {
         switch (statement) {
           case ExpressionStatement():
-            var expression = statement.expression;
-            if (expression is AssignmentExpression) {
-              var subAssignments =
-                  _computeExpressionAssignments(logicScope, expression.value);
-              final ret = subAssignments["__return"];
-              if (ret != null) {
-                assignments[expression.target] = ret;
-                subAssignments.remove("__return");
-              }
-              assignments.addAll(subAssignments);
-            } else {
-              throw "Only assignment expressions supported";
-            }
-          case AssignmentStatement():
-            throw "The assignment keyword is only valid in the top-level";
+            var subAssignments =
+                _computeExpressionAssignments(logicScope, statement.expression);
+            assignments.addAll(subAssignments);
+          case LogicStatement():
+            throw "Logic blocks can't be nested";
           case DeclarationStatement():
             throw "Declaration statements not supported";
         }
       }
+    } else if (exp is AssignmentExpression) {
+      var subAssignments = _computeExpressionAssignments(logicScope, exp.value);
+      final ret = subAssignments["__return"];
+      if (ret != null) {
+        assignments[exp.target] = ret;
+        subAssignments.remove("__return");
+      }
+      assignments.addAll(subAssignments);
     } else {
       var value = _resolveBasicExpression(exp);
       assignments["__return"] = value;
@@ -150,6 +162,53 @@ class InstantiatedModule extends Module {
       muxedAssignments[key] = value;
     }
     return muxedAssignments;
+  }
+
+  List<Conditional> _computeConditionalAssignments(
+      Map<String, Logic> logicScope, Expression exp, Logic? ret) {
+    List<Conditional> assignments = [];
+    for (var statement in exp.blockify().statementsWithReturn()) {
+      switch (statement) {
+        case ExpressionStatement():
+          switch (statement.expression.runtimeType) {
+            case AssignmentExpression:
+              var expression = statement.expression as AssignmentExpression;
+              final target = expression.target == "__return"
+                  ? ret!
+                  : logicScope[expression.target]!;
+
+              // Complicated expressions require recursion
+              switch (expression.value.runtimeType) {
+                case BlockExpression:
+                  assignments.addAll(_computeConditionalAssignments(
+                      logicScope, expression.value, target));
+                case IfExpression:
+                  var ifExp = expression.value as IfExpression;
+                  assignments.add(If(_resolveBasicExpression(ifExp.condition),
+                      then: _computeConditionalAssignments(
+                          logicScope, ifExp.trueBranch, target),
+                      orElse: ifExp.falseBranch != null
+                          ? _computeConditionalAssignments(
+                              logicScope, ifExp.falseBranch!, target)
+                          : null));
+                case _:
+                  // Simple expressions can just be resolved to a logic value
+                  assignments
+                      .add(target < _resolveBasicExpression(expression.value));
+              }
+            case BlockExpression:
+              assignments.addAll(_computeConditionalAssignments(
+                  logicScope, statement.expression, ret));
+            case _:
+              throw "Only assignment expressions and if statements supported in a conditional block";
+          }
+        case LogicStatement():
+          throw "Logic blocks can't be nested";
+        case DeclarationStatement():
+          throw "Declaration statements not yet supported";
+      }
+    }
+    return assignments;
   }
 
   Logic _resolveBasicExpression(Expression exp) {
