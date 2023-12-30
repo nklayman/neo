@@ -66,6 +66,7 @@ enum Symbol {
   dot,
   colon,
   semicolon,
+  fatArrow,
 }
 
 class SymbolToken extends Token {
@@ -75,6 +76,12 @@ class SymbolToken extends Token {
 
   @override
   toString() => symbol.toString();
+
+  @override
+  operator ==(o) => o is SymbolToken && o.symbol == symbol;
+
+  @override
+  int get hashCode => symbol.hashCode;
 }
 
 const keywords = [
@@ -86,7 +93,8 @@ const keywords = [
   'logic',
   'assign',
   'comb',
-  'on'
+  'on',
+  'case'
 ];
 
 class KeywordToken extends Token {

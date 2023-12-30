@@ -167,6 +167,9 @@ class Tokenizer implements Iterator<Token> {
       if (_input.takeCharIf('=')) {
         return OperatorToken(Operator.equal);
       }
+      if (_input.takeCharIf('>')) {
+        return SymbolToken(Symbol.fatArrow);
+      }
       return SymbolToken(Symbol.equal);
     }
 

@@ -191,6 +191,17 @@ class InstantiatedModule extends Module {
                           ? _computeConditionalAssignments(
                               logicScope, ifExp.falseBranch!, target)
                           : null));
+                case CaseExpression:
+                  final exp = expression.value as CaseExpression;
+                  final cases = exp.cases
+                      .map((c) => CaseItem(
+                          Const(c.$1),
+                          _computeConditionalAssignments(
+                              logicScope, c.$2, target)))
+                      .toList();
+
+                  assignments
+                      .add(Case(_resolveBasicExpression(exp.exp), cases));
                 case _:
                   // Simple expressions can just be resolved to a logic value
                   assignments
@@ -269,6 +280,8 @@ class InstantiatedModule extends Module {
         throw Exception('Block expressions not supported');
       case IfExpression():
         throw Exception('If expressions not supported');
+      case CaseExpression():
+        throw Exception('Case expressions not supported');
     }
   }
 }

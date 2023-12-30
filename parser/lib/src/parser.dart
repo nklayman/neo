@@ -190,6 +190,23 @@ class Parser {
           falseBranch = _parseExpression();
         }
         return IfExpression(condition, trueBranch, falseBranch);
+      } else if (token.keyword == "case") {
+        final exp = _parseExpression(stopAtBrace: true);
+        _tokenizer.requireSymbol(Symbol.leftBrace);
+        final cases = <(int, Expression)>[];
+        do {
+          // Allow trailing comma
+          if (_tokenizer.current == SymbolToken(Symbol.rightBrace)) {
+            break;
+          }
+
+          final caseValue = _tokenizer.takeNumber();
+          _tokenizer.requireSymbol(Symbol.fatArrow);
+          final caseExp = _parseExpression();
+          cases.add((caseValue, caseExp));
+        } while (_tokenizer.takeIfSymbol(Symbol.comma));
+        _tokenizer.requireSymbol(Symbol.rightBrace);
+        return CaseExpression(exp, cases);
       }
     }
     throw "Unexpected token: $token";
@@ -319,6 +336,20 @@ class SelectExpression extends Expression {
         .map((e) => "${e.$1}${e.$2 != null ? ":${e.$2}" : ""}")
         .join(", ");
     return "select ($value) $selectionsString";
+  }
+}
+
+class CaseExpression extends Expression {
+  final Expression exp;
+
+  final List<(int, Expression)> cases;
+
+  CaseExpression(this.exp, this.cases);
+
+  @override
+  String toString() {
+    var casesString = cases.map((e) => "${e.$1} => ${e.$2}").join(",\n");
+    return "case $exp {\n$casesString\n}";
   }
 }
 
