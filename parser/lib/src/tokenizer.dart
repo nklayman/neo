@@ -102,7 +102,7 @@ class Tokenizer implements Iterator<Token> {
     throw Exception("Expected identifier, got $current");
   }
 
-  int takeNumber() {
+  int? takeIfNumber() {
     final token = current;
 
     if (token is NumberToken) {
@@ -110,6 +110,15 @@ class Tokenizer implements Iterator<Token> {
       return token.value;
     }
 
+    return null;
+  }
+
+  int takeNumber() {
+    final token = takeIfNumber();
+
+    if (token != null) {
+      return token;
+    }
     throw Exception("Expected number, got $current");
   }
 
@@ -136,7 +145,11 @@ class Tokenizer implements Iterator<Token> {
     }
 
     if ("0123456789".contains(char)) {
-      return NumberToken(int.parse("$char${_input.takeAllNumerals()}"));
+      var start = char;
+      if (_input.takeCharIf('x')) {
+        start += 'x';
+      }
+      return NumberToken(int.parse("$start${_input.takeAllNumerals()}"));
     }
 
     if (char == '(') {
@@ -187,6 +200,10 @@ class Tokenizer implements Iterator<Token> {
 
     if (char == ';') {
       return SymbolToken(Symbol.semicolon);
+    }
+
+    if (char == '#') {
+      return SymbolToken(Symbol.hash);
     }
 
     if (char == '+') {

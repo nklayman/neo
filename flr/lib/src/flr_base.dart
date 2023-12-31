@@ -1,3 +1,4 @@
+import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
@@ -225,7 +226,8 @@ class InstantiatedModule extends Module {
   Logic _resolveBasicExpression(Expression exp) {
     switch (exp) {
       case NumberExpression():
-        return Const(exp.value);
+        return Const(exp.value,
+            width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
       case IdentifierExpression():
         return modScope[exp.value]!;
       case OperatorExpression():

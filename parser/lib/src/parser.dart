@@ -175,7 +175,11 @@ class Parser {
     _tokenizer.moveNext();
 
     if (token is NumberToken) {
-      return NumberExpression(token.value);
+      int? width;
+      if (_tokenizer.takeIfSymbol(Symbol.hash)) {
+        width = _tokenizer.takeIfNumber() ?? -1; // -1 indicates auto width
+      }
+      return NumberExpression(token.value, width);
     }
     if (token is IdentifierToken) {
       return IdentifierExpression(token.value);
@@ -292,8 +296,9 @@ class OperatorExpression extends Expression {
 
 class NumberExpression extends Expression {
   final int value;
+  final int? width;
 
-  NumberExpression(this.value);
+  NumberExpression(this.value, this.width);
 
   @override
   String toString() => value.toString();

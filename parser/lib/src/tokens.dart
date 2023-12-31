@@ -67,6 +67,7 @@ enum Symbol {
   colon,
   semicolon,
   fatArrow,
+  hash,
 }
 
 class SymbolToken extends Token {
