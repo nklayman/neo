@@ -12,10 +12,10 @@ class NumberToken extends Token {
   NumberToken(this.value);
 }
 
-class StringLiteral extends Token {
+class StringToken extends Token {
   final String value;
 
-  StringLiteral(this.value);
+  StringToken(this.value);
 }
 
 enum Operator {

@@ -228,6 +228,8 @@ class InstantiatedModule extends Module {
       case NumberExpression():
         return Const(exp.value,
             width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
+      case BitStringExpression():
+        return Const(LogicValue.ofString(exp.value));
       case IdentifierExpression():
         return modScope[exp.value]!;
       case OperatorExpression():

@@ -181,6 +181,9 @@ class Parser {
       }
       return NumberExpression(token.value, width);
     }
+    if (token is StringToken) {
+      return BitStringExpression(token.value);
+    }
     if (token is IdentifierToken) {
       return IdentifierExpression(token.value);
     }
@@ -302,6 +305,15 @@ class NumberExpression extends Expression {
 
   @override
   String toString() => value.toString();
+}
+
+class BitStringExpression extends Expression {
+  final String value;
+
+  BitStringExpression(this.value);
+
+  @override
+  String toString() => value;
 }
 
 class AssignmentExpression extends Expression {

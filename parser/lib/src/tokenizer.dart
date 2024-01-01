@@ -152,6 +152,12 @@ class Tokenizer implements Iterator<Token> {
       return NumberToken(int.parse("$start${_input.takeAllNumerals()}"));
     }
 
+    if (char == '"') {
+      final ret = StringToken(_input.takeUntil('"', ignoreEscaped: true));
+      _input.take();
+      return ret;
+    }
+
     if (char == '(') {
       return SymbolToken(Symbol.leftParenthesis);
     }
