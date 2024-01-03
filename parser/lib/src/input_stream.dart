@@ -8,6 +8,15 @@ class FlrInputStream {
 
   FlrInputStream(this._input);
 
+  int get index => _index;
+  int get previ {
+    if (_index == 0) {
+      throw StateError('Cannot get previous character at index 0');
+    }
+
+    return _index - 1;
+  }
+
   String? get current {
     if (_index >= _input.length) {
       return null;
@@ -110,7 +119,7 @@ class FlrInputStream {
     while (_index < _input.length) {
       final current = _input[_index];
 
-      if (current == char) {
+      if (current == char || current == "\n") {
         break;
       }
 

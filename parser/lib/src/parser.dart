@@ -1,13 +1,16 @@
 import 'package:flr_parser/src/module.dart';
 import 'package:flr_parser/src/tokenizer.dart';
 import 'package:flr_parser/src/tokens.dart';
+import 'package:source_span/source_span.dart';
 
 class Parser {
   final Tokenizer _tokenizer;
 
   final _modules = <String, ParsedModule>{};
 
-  Parser(String input) : _tokenizer = Tokenizer(input);
+  Parser(String input, Object filename)
+      : _tokenizer =
+            Tokenizer(input, SourceFile.fromString(input, url: filename));
 
   List<ParsedModule> parse() {
     while (_tokenizer.current is! EndOfFile) {
@@ -39,7 +42,9 @@ class Parser {
         parameters[paramName.value] = paramType;
       } while (_tokenizer.takeIfSymbol(Symbol.comma) &&
           // Allow trailing comma
-          _tokenizer.current != SymbolToken(Symbol.rightParenthesis));
+          (_tokenizer.current is! SymbolToken ||
+              (_tokenizer.current as SymbolToken).symbol !=
+                  Symbol.rightParenthesis));
 
       _tokenizer.requireSymbol(Symbol.rightParenthesis);
     }
@@ -119,7 +124,7 @@ class Parser {
       }
       return BlockExpression(statements, null);
     } else if (requireBlock) {
-      throw "Expected a block";
+      _tokenizer.unexpected("Module body block");
     }
 
     Expression left;
@@ -203,7 +208,8 @@ class Parser {
         final cases = <(int, Expression)>[];
         do {
           // Allow trailing comma
-          if (_tokenizer.current == SymbolToken(Symbol.rightBrace)) {
+          if (_tokenizer.current is SymbolToken &&
+              (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
             break;
           }
 
@@ -216,7 +222,8 @@ class Parser {
         return CaseExpression(exp, cases);
       }
     }
-    throw "Unexpected token: $token";
+    _tokenizer.unexpected("constant, identifier, or if/case statement",
+        actual: token);
   }
 
   // Recursively parse a type expression

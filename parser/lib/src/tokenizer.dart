@@ -1,10 +1,14 @@
+import 'dart:io';
+
 import 'package:flr_parser/src/input_stream.dart';
 import 'package:flr_parser/src/tokens.dart';
+import 'package:source_span/source_span.dart';
 
 class Tokenizer implements Iterator<Token> {
   final FlrInputStream _input;
+  final SourceFile _sourceFile;
 
-  Tokenizer(String input) : _input = FlrInputStream(input);
+  Tokenizer(String input, this._sourceFile) : _input = FlrInputStream(input);
 
   Token? _current;
 
@@ -13,6 +17,17 @@ class Tokenizer implements Iterator<Token> {
     _current ??= _nextToken();
 
     return _current!;
+  }
+
+  Never unexpected(Object expected, {Token? actual}) {
+    final currentToken = actual ?? current;
+    final currentSpan = currentToken.span;
+
+    stderr.writeln("\u001b[31mERROR:\u001b[0m");
+    stderr.writeln(currentSpan.message("Unexpected token '$currentToken'",
+        color: "\u001b[31m"));
+    stderr.writeln("Expected: $expected");
+    exit(1);
   }
 
   bool takeIfOperator(Operator operator) {
@@ -27,9 +42,7 @@ class Tokenizer implements Iterator<Token> {
   }
 
   void requireOperator(Operator operator) {
-    if (!takeIfOperator(operator)) {
-      throw Exception("Expected operator $operator, got $current");
-    }
+    takeIfOperator(operator) || unexpected(operator);
   }
 
   bool takeIfSymbol(Symbol symbol) {
@@ -44,9 +57,7 @@ class Tokenizer implements Iterator<Token> {
   }
 
   void requireSymbol(Symbol symbol) {
-    if (!takeIfSymbol(symbol)) {
-      throw Exception("Expected symbol $symbol, got $current");
-    }
+    takeIfSymbol(symbol) || unexpected(symbol);
   }
 
   String? peekKeyword() {
@@ -71,14 +82,12 @@ class Tokenizer implements Iterator<Token> {
   }
 
   void requireKeyword(String keyword) {
-    if (!takeIfKeyword(keyword)) {
-      throw Exception("Expected symbol $keyword, got $current");
-    }
+    takeIfKeyword(keyword) || unexpected(keyword);
   }
 
   void takeEnd() {
     if (current is! EndOfFile) {
-      throw Exception("Expected end of file, got $current");
+      unexpected("end of file");
     }
   }
 
@@ -99,7 +108,7 @@ class Tokenizer implements Iterator<Token> {
     if (token != null) {
       return token;
     }
-    throw Exception("Expected identifier, got $current");
+    unexpected("identifier");
   }
 
   int? takeIfNumber() {
@@ -119,14 +128,16 @@ class Tokenizer implements Iterator<Token> {
     if (token != null) {
       return token;
     }
-    throw Exception("Expected number, got $current");
+    unexpected("number");
   }
+
+  FileSpan get _takenSpan => _sourceFile.span(_input.previ, _input.previ + 1);
 
   Token _nextToken() {
     final char = _input.takeNonWhitespace();
 
     if (char == null) {
-      return EndOfFile();
+      return EndOfFile(_sourceFile.span(_input.previ, _input.previ + 1));
     }
 
     if (char == '/') {
@@ -137,148 +148,158 @@ class Tokenizer implements Iterator<Token> {
     }
 
     if (identStartChars.contains(char)) {
+      final start = _input.previ;
       var name = "$char${_input.takeAllIdent()}";
+      var span = _sourceFile.span(start, _input.index);
       if (keywords.contains(name)) {
-        return KeywordToken(name);
+        return KeywordToken(span, name);
       }
-      return IdentifierToken(name);
+      return IdentifierToken(span, name);
     }
 
     if ("0123456789".contains(char)) {
+      final starti = _input.previ;
+
       var start = char;
       if (_input.takeCharIf('x')) {
         start += 'x';
       }
-      return NumberToken(int.parse("$start${_input.takeAllNumerals()}"));
+      final val = int.parse("$start${_input.takeAllNumerals()}");
+
+      return NumberToken(_sourceFile.span(starti, _input.index), val);
     }
 
     if (char == '"') {
-      final ret = StringToken(_input.takeUntil('"', ignoreEscaped: true));
-      _input.take();
+      final start = _input.previ;
+      var val = _input.takeUntil('"', ignoreEscaped: true);
+      final ret = StringToken(_sourceFile.span(start, _input.index + 1), val);
+      if (_input.take() != '"') {
+        unexpected("String termination");
+      }
       return ret;
     }
 
     if (char == '(') {
-      return SymbolToken(Symbol.leftParenthesis);
+      return SymbolToken(_takenSpan, Symbol.leftParenthesis);
     }
 
     if (char == ')') {
-      return SymbolToken(Symbol.rightParenthesis);
+      return SymbolToken(_takenSpan, Symbol.rightParenthesis);
     }
 
     if (char == '[') {
-      return SymbolToken(Symbol.leftBracket);
+      return SymbolToken(_takenSpan, Symbol.leftBracket);
     }
 
     if (char == ']') {
-      return SymbolToken(Symbol.rightBracket);
+      return SymbolToken(_takenSpan, Symbol.rightBracket);
     }
 
     if (char == '{') {
-      return SymbolToken(Symbol.leftBrace);
+      return SymbolToken(_takenSpan, Symbol.leftBrace);
     }
 
     if (char == '}') {
-      return SymbolToken(Symbol.rightBrace);
+      return SymbolToken(_takenSpan, Symbol.rightBrace);
     }
 
     if (char == '=') {
       if (_input.takeCharIf('=')) {
-        return OperatorToken(Operator.equal);
+        return OperatorToken(_takenSpan, Operator.equal);
       }
       if (_input.takeCharIf('>')) {
-        return SymbolToken(Symbol.fatArrow);
+        return SymbolToken(_takenSpan, Symbol.fatArrow);
       }
-      return SymbolToken(Symbol.equal);
+      return SymbolToken(_takenSpan, Symbol.equal);
     }
 
     if (char == ',') {
-      return SymbolToken(Symbol.comma);
+      return SymbolToken(_takenSpan, Symbol.comma);
     }
 
     if (char == '.') {
-      return SymbolToken(Symbol.dot);
+      return SymbolToken(_takenSpan, Symbol.dot);
     }
 
     if (char == ':') {
-      return SymbolToken(Symbol.colon);
+      return SymbolToken(_takenSpan, Symbol.colon);
     }
 
     if (char == ';') {
-      return SymbolToken(Symbol.semicolon);
+      return SymbolToken(_takenSpan, Symbol.semicolon);
     }
 
     if (char == '#') {
-      return SymbolToken(Symbol.hash);
+      return SymbolToken(_takenSpan, Symbol.hash);
     }
 
     if (char == '+') {
-      return OperatorToken(Operator.plus);
+      return OperatorToken(_takenSpan, Operator.plus);
     }
 
     if (char == '-') {
-      return OperatorToken(Operator.minus);
+      return OperatorToken(_takenSpan, Operator.minus);
     }
 
     if (char == '*') {
-      return OperatorToken(Operator.multiply);
+      return OperatorToken(_takenSpan, Operator.multiply);
     }
 
     if (char == '/') {
-      return OperatorToken(Operator.divide);
+      return OperatorToken(_takenSpan, Operator.divide);
     }
 
     if (char == '%') {
-      return OperatorToken(Operator.modulo);
+      return OperatorToken(_takenSpan, Operator.modulo);
     }
 
     if (char == '^') {
-      return OperatorToken(Operator.bitXor);
+      return OperatorToken(_takenSpan, Operator.bitXor);
     }
 
     if (char == '!') {
-      return OperatorToken(Operator.not);
+      return OperatorToken(_takenSpan, Operator.not);
     }
 
     if (char == '<') {
       if (_input.takeCharIf('=')) {
-        return OperatorToken(Operator.lessThanOrEqual);
+        return OperatorToken(_takenSpan, Operator.lessThanOrEqual);
       }
       if (_input.takeCharIf('<')) {
-        return OperatorToken(Operator.leftShift);
+        return OperatorToken(_takenSpan, Operator.leftShift);
       }
-      return OperatorToken(Operator.lessThan);
+      return OperatorToken(_takenSpan, Operator.lessThan);
     }
 
     if (char == '>') {
       if (_input.takeCharIf('=')) {
-        return OperatorToken(Operator.greaterThanOrEqual);
+        return OperatorToken(_takenSpan, Operator.greaterThanOrEqual);
       }
       if (_input.takeCharIf('>')) {
-        return OperatorToken(Operator.rightShift);
+        return OperatorToken(_takenSpan, Operator.rightShift);
       }
-      return OperatorToken(Operator.greaterThan);
+      return OperatorToken(_takenSpan, Operator.greaterThan);
     }
 
     if (char == '&') {
       if (_input.takeCharIf('&')) {
-        return OperatorToken(Operator.and);
+        return OperatorToken(_takenSpan, Operator.and);
       }
-      return OperatorToken(Operator.bitAnd);
+      return OperatorToken(_takenSpan, Operator.bitAnd);
     }
 
     if (char == '|') {
       if (_input.takeCharIf('|')) {
-        return OperatorToken(Operator.or);
+        return OperatorToken(_takenSpan, Operator.or);
       }
-      return OperatorToken(Operator.bitOr);
+      return OperatorToken(_takenSpan, Operator.bitOr);
     }
 
     if (char == '~') {
-      return OperatorToken(Operator.bitNot);
+      return OperatorToken(_takenSpan, Operator.bitNot);
     }
 
-    return EndOfFile();
+    return EndOfFile(_takenSpan);
   }
 
   @override

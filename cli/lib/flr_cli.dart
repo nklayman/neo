@@ -18,7 +18,7 @@ void compile(ArgResults args) async {
     }
     print("Compiling $path");
     var contents = file.readAsStringSync();
-    var parser = Parser(contents);
+    var parser = Parser(contents, file.uri);
 
     var module = parser.parse()[0];
 

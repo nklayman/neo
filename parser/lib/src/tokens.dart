@@ -1,21 +1,36 @@
-sealed class Token {}
+import 'package:source_span/source_span.dart';
+
+sealed class Token {
+  final FileSpan span;
+
+  Token(this.span);
+}
 
 class IdentifierToken extends Token {
   final String value;
 
-  IdentifierToken(this.value);
+  IdentifierToken(FileSpan span, this.value) : super(span);
+
+  @override
+  toString() => value;
 }
 
 class NumberToken extends Token {
   final int value;
 
-  NumberToken(this.value);
+  NumberToken(FileSpan span, this.value) : super(span);
+
+  @override
+  toString() => value.toString();
 }
 
 class StringToken extends Token {
   final String value;
 
-  StringToken(this.value);
+  StringToken(FileSpan span, this.value) : super(span);
+
+  @override
+  toString() => value;
 }
 
 enum Operator {
@@ -42,16 +57,37 @@ enum Operator {
   rightShift,
 }
 
+const operatorSymbols = {
+  Operator.plus: '+',
+  Operator.minus: '-',
+  Operator.multiply: '*',
+  Operator.divide: '/',
+  Operator.modulo: '%',
+  Operator.power: '^',
+  Operator.equal: '==',
+  Operator.notEqual: '!=',
+  Operator.lessThan: '<',
+  Operator.lessThanOrEqual: '<=',
+  Operator.greaterThan: '>',
+  Operator.greaterThanOrEqual: '>=',
+  Operator.and: '&&',
+  Operator.or: '||',
+  Operator.not: '!',
+  Operator.bitAnd: '&',
+  Operator.bitOr: '|',
+  Operator.bitXor: '^',
+  Operator.bitNot: '~',
+  Operator.leftShift: '<<',
+  Operator.rightShift: '>>',
+};
+
 class OperatorToken extends Token {
   final Operator operator;
 
-  OperatorToken(this.operator);
+  OperatorToken(FileSpan span, this.operator) : super(span);
 
-  // @override
-  // operator ==(o) => o is OperatorToken && o.operator == operator;
-
-  // @override
-  // int get hashCode => operator.hashCode;
+  @override
+  toString() => operatorSymbols[operator]!;
 }
 
 enum Symbol {
@@ -73,7 +109,7 @@ enum Symbol {
 class SymbolToken extends Token {
   final Symbol symbol;
 
-  SymbolToken(this.symbol);
+  SymbolToken(FileSpan span, this.symbol) : super(span);
 
   @override
   toString() => symbol.toString();
@@ -101,10 +137,12 @@ const keywords = [
 class KeywordToken extends Token {
   final String keyword;
 
-  KeywordToken(this.keyword);
+  KeywordToken(FileSpan span, this.keyword) : super(span);
 
   @override
   toString() => keyword;
 }
 
-class EndOfFile extends Token {}
+class EndOfFile extends Token {
+  EndOfFile(FileSpan span) : super(span);
+}
