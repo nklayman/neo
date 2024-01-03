@@ -28,7 +28,7 @@ void compile(ArgResults args) async {
 }
 
 Future<String> dummyInstantiation(ParsedModule parsed) async {
-  var mod = InstantiatedModule(parsed, {}, {}, autoInputs: true);
+  var mod = InstantiatedModule(parsed, {});
   await mod.build();
   return mod.generateSynth();
 }

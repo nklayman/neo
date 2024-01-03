@@ -3,12 +3,10 @@ import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
 class InstantiatedModule extends Module {
-  final modScope = <String, Logic>{};
-  final Map<String, Logic> _inputs;
-  final bool autoInputs;
+  final _modScope = <String, Logic>{};
+  final io = <String, Logic>{};
 
-  InstantiatedModule(ParsedModule parsedModule, parameters, this._inputs,
-      {this.autoInputs = false})
+  InstantiatedModule(ParsedModule parsedModule, parameters)
       : super(name: parsedModule.name) {
     for (var statement in parsedModule.statements) {
       _resolveTopLevelStatement(statement);
@@ -27,37 +25,32 @@ class InstantiatedModule extends Module {
         }
         switch (statement.varClass) {
           case VarClass.input:
-            if (!_inputs.containsKey(statement.name)) {
-              if (autoInputs) {
-                _inputs[statement.name] = baseLogic;
-              } else {
-                throw "Input ${statement.name} not found";
-              }
-            }
+            // Expose inputs so they can be connected by other modules
+            io[statement.name] = baseLogic;
             // Inputs shouldn't have a value
             assert(statement.value == null);
-            assert(width == _inputs[statement.name]!.width);
-            modScope[statement.name] = addInput(
-                statement.name, _inputs[statement.name]!,
-                width: width!);
+            _modScope[statement.name] =
+                addInput(statement.name, io[statement.name]!, width: width!);
           case VarClass.output:
             if (width != null) {
-              modScope[statement.name] =
+              _modScope[statement.name] =
                   addOutput(statement.name, width: width);
             } else {
-              modScope[statement.name] = addOutput(statement.name);
+              _modScope[statement.name] = addOutput(statement.name);
             }
             if (statement.value != null) {
-              modScope[statement.name]! <=
+              _modScope[statement.name]! <=
                   _resolveBasicExpression(statement.value!);
             }
+            // Expose outputs so they can be connected by other modules
+            io[statement.name] = _modScope[statement.name]!;
           case VarClass.logic:
             Logic value;
             if (statement.value != null) {
               value = _resolveBasicExpression(statement.value!);
               baseLogic <= value;
             }
-            modScope[statement.name] = baseLogic;
+            _modScope[statement.name] = baseLogic;
         }
 
       case LogicStatement():
@@ -70,21 +63,21 @@ class InstantiatedModule extends Module {
         }
         switch (statement.type) {
           case LogicType.assign:
-            var assignments = _computeExpressionAssignments(modScope, exp);
+            var assignments = _computeExpressionAssignments(_modScope, exp);
             for (var MapEntry(key: key, value: value) in assignments.entries) {
               if (key == "__return") {
                 throw "Assignment returned an unexpected value";
               } else {
-                modScope[key]! <= value;
+                _modScope[key]! <= value;
               }
             }
           case LogicType.comb || LogicType.sequential:
             final assignments =
-                _computeConditionalAssignments(modScope, exp, null);
+                _computeConditionalAssignments(_modScope, exp, null);
             if (statement.type == LogicType.comb) {
               Combinational(assignments);
             } else {
-              Sequential(modScope[statement.clock!]!, assignments);
+              Sequential(_modScope[statement.clock!]!, assignments);
             }
         }
 
@@ -231,7 +224,7 @@ class InstantiatedModule extends Module {
       case BitStringExpression():
         return Const(LogicValue.ofString(exp.value));
       case IdentifierExpression():
-        return modScope[exp.value]!;
+        return _modScope[exp.value]!;
       case OperatorExpression():
         // TODO: Should this be limited to a basic expression?
         var left = _resolveBasicExpression(exp.left);
