@@ -197,7 +197,7 @@ class Parser {
       if (_tokenizer.takeIfSymbol(Symbol.hash)) {
         width = _tokenizer.takeIfNumber() ?? -1; // -1 indicates auto width
       }
-      return NumberExpression(token.span, token.value, width);
+      return NumberExpression(spanToEnd(token), token.value, width);
     }
     if (token is StringToken) {
       return BitStringExpression(token.span, token.value);

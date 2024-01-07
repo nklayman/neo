@@ -70,3 +70,20 @@ class IllegalComplexExpression extends FlrError {
       : super._('Illegal complex expression',
             'Complex expressions are not allowed in this context', rootNode);
 }
+
+class WidthMismatch extends FlrError {
+  const WidthMismatch(SyntaxNode rootNode, int expected, int actual)
+      : super._(
+            'Width mismatch',
+            'The width of the expression does not match the width of the target. Expected $expected, got $actual',
+            rootNode);
+}
+
+class OperatorWidthMismatch extends FlrError {
+  const OperatorWidthMismatch(
+      SyntaxNode rootNode, int leftWidth, int rightWidth)
+      : super._(
+            'Operator width mismatch',
+            'The width of the left and right operands of the operator do not match. Left: $leftWidth, Right: $rightWidth',
+            rootNode);
+}

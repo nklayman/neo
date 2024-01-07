@@ -61,14 +61,16 @@ class InstantiatedModule extends Module {
             }
             if (statement.value != null) {
               _modScope[statement.name]! <=
-                  _resolveBasicExpression(statement.value!);
+                  _resolveBasicExpression(statement.value!,
+                      expectedWidth: width);
             }
             // Expose outputs so they can be connected by other modules
             io[statement.name] = _modScope[statement.name]!;
           case VarClass.logic:
             Logic value;
             if (statement.value != null) {
-              value = _resolveBasicExpression(statement.value!);
+              value = _resolveBasicExpression(statement.value!,
+                  expectedWidth: width);
               baseLogic <= value;
             }
             _modScope[statement.name] = baseLogic;
@@ -107,7 +109,7 @@ class InstantiatedModule extends Module {
 
   Map<String, Logic> _computeExpressionAssignments(
       Map<String, Logic> logicScope, Expression exp,
-      {bool isReturn = false}) {
+      {int? returnWidth}) {
     var assignments = <String, Logic>{};
     if (exp is IfExpression) {
       assignments = _parseAssignmentIf(logicScope, exp, null);
@@ -117,7 +119,7 @@ class InstantiatedModule extends Module {
           case ExpressionStatement():
             var subAssignments = _computeExpressionAssignments(
                 logicScope, statement.expression,
-                isReturn: isReturn);
+                returnWidth: isReturn ? returnWidth : null);
             assignments.addAll(subAssignments);
           case LogicStatement():
             errors.add(NestedLogicBlock(statement));
@@ -126,8 +128,11 @@ class InstantiatedModule extends Module {
         }
       }
     } else if (exp is AssignmentExpression) {
-      var subAssignments =
-          _computeExpressionAssignments(logicScope, exp.value, isReturn: true);
+      final expectedWidth = exp.target == "__return"
+          ? returnWidth
+          : logicScope[exp.target]!.width;
+      var subAssignments = _computeExpressionAssignments(logicScope, exp.value,
+          returnWidth: expectedWidth);
       final ret = subAssignments["__return"];
       if (ret != null) {
         assignments[exp.target] = ret;
@@ -135,12 +140,12 @@ class InstantiatedModule extends Module {
       }
       assignments.addAll(subAssignments);
     } else {
-      var value = _resolveBasicExpression(exp);
+      var value = _resolveBasicExpression(exp, expectedWidth: returnWidth);
       assignments["__return"] = value;
     }
-    if (isReturn && !assignments.containsKey("__return")) {
+    if (returnWidth != null && !assignments.containsKey("__return")) {
       errors.add(MissingReturn(exp));
-    } else if (!isReturn && assignments.containsKey("__return")) {
+    } else if (returnWidth == null && assignments.containsKey("__return")) {
       errors.add(UnexpectedReturn(exp));
       assignments.remove("__return");
     }
@@ -179,8 +184,8 @@ class InstantiatedModule extends Module {
         falseValue = Logic();
       }
       // TODO: Should this be limited to a basic expression?
-      var value =
-          mux(_resolveBasicExpression(exp.condition), trueValue, falseValue);
+      var value = mux(_resolveBasicExpression(exp.condition, expectedWidth: 1),
+          trueValue, falseValue);
       muxedAssignments[key] = value;
     }
     return muxedAssignments;
@@ -204,7 +209,9 @@ class InstantiatedModule extends Module {
                       logicScope, expression.value, target));
                 case IfExpression:
                   var ifExp = expression.value as IfExpression;
-                  assignments.add(If(_resolveBasicExpression(ifExp.condition),
+                  assignments.add(If(
+                      _resolveBasicExpression(ifExp.condition,
+                          expectedWidth: 1),
                       then: _computeConditionalAssignments(
                           logicScope, ifExp.trueBranch, target),
                       orElse: ifExp.falseBranch != null
@@ -220,12 +227,14 @@ class InstantiatedModule extends Module {
                               logicScope, c.$2, target)))
                       .toList();
 
+                  // TODO: check width/validity of case statement cases
                   assignments
                       .add(Case(_resolveBasicExpression(exp.exp), cases));
                 case _:
                   // Simple expressions can just be resolved to a logic value
-                  assignments
-                      .add(target < _resolveBasicExpression(expression.value));
+                  assignments.add(target <
+                      _resolveBasicExpression(expression.value,
+                          expectedWidth: target.width));
               }
             case BlockExpression:
               assignments.addAll(_computeConditionalAssignments(
@@ -242,30 +251,37 @@ class InstantiatedModule extends Module {
     return assignments;
   }
 
-  Logic _resolveBasicExpression(Expression exp) {
+  Logic _resolveBasicExpression(Expression exp, {int? expectedWidth}) {
+    final Logic ret;
     switch (exp) {
       case NumberExpression():
-        return Const(exp.value,
+        ret = Const(exp.value,
             width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
       case BitStringExpression():
-        return Const(LogicValue.ofString(exp.value));
+        ret = Const(LogicValue.ofString(exp.value));
       case IdentifierExpression():
-        return _modScope[exp.value]!;
+        ret = _modScope[exp.value]!;
       case OperatorExpression():
-        // TODO: Should this be limited to a basic expression?
         var left = _resolveBasicExpression(exp.left);
         var right = _resolveBasicExpression(exp.right);
+        Logic? checkWidth() {
+          if (left.width != right.width) {
+            errors.add(OperatorWidthMismatch(exp, left.width, right.width));
+            return Logic(width: expectedWidth ?? left.width);
+          }
+          return null;
+        }
         switch (exp.operator) {
           case Operator.plus:
-            return left + right;
+            ret = checkWidth() ?? left + right;
           case Operator.minus:
-            return left - right;
+            ret = checkWidth() ?? left - right;
           case Operator.multiply:
-            return left * right;
+            ret = checkWidth() ?? left * right;
           case Operator.divide:
-            return left / right;
+            ret = checkWidth() ?? left / right;
           case Operator.modulo:
-            return left % right;
+            ret = checkWidth() ?? left % right;
           case Operator.and:
             throw Exception('Boolean and not supported');
           case Operator.or:
@@ -273,42 +289,48 @@ class InstantiatedModule extends Module {
           case Operator.not:
             throw Exception('Boolean not not supported');
           case Operator.bitNot:
-            return ~left;
+            ret = ~left;
           case Operator.bitAnd:
-            return left & right;
+            ret = checkWidth() ?? left & right;
           case Operator.bitOr:
-            return left | right;
+            ret = checkWidth() ?? left | right;
           case Operator.bitXor:
-            return left ^ right;
+            ret = checkWidth() ?? left ^ right;
           case Operator.leftShift:
-            return left << right;
+            ret = left << right;
           case Operator.rightShift:
-            return left >> right;
+            ret = left >> right;
           case Operator.equal:
-            return left.eq(right);
+            ret = checkWidth() ?? left.eq(right);
           case Operator.notEqual:
-            return left.neq(right);
+            ret = checkWidth() ?? left.neq(right);
           case Operator.lessThan:
-            return left.lt(right);
+            ret = checkWidth() ?? left.lt(right);
           case Operator.lessThanOrEqual:
-            return left.lte(right);
+            ret = checkWidth() ?? left.lte(right);
           case Operator.greaterThan:
-            return left.gt(right);
+            ret = checkWidth() ?? left.gt(right);
           case Operator.greaterThanOrEqual:
-            return left.gte(right);
+            ret = checkWidth() ?? left.gte(right);
         }
       case SelectExpression():
         final value = _resolveBasicExpression(exp.value);
         final toSwizzle = exp.selections
             .map((r) => r.$2 != null ? value.slice(r.$1, r.$2!) : value[r.$1])
             .toList();
-        return toSwizzle.swizzle();
+        ret = toSwizzle.swizzle();
       case AssignmentExpression() ||
             IfExpression() ||
             CaseExpression() ||
             BlockExpression():
         errors.add(IllegalComplexExpression(exp));
-        return Logic();
+        ret = Logic();
     }
+    if (expectedWidth != null && ret.width != expectedWidth) {
+      errors.add(WidthMismatch(exp, expectedWidth, ret.width));
+      // So ROHD won't error out and we can continue to find other errors
+      return Logic(width: expectedWidth);
+    }
+    return ret;
   }
 }
