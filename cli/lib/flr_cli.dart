@@ -28,7 +28,15 @@ void compile(ArgResults args) async {
 }
 
 Future<String> dummyInstantiation(ParsedModule parsed) async {
-  var mod = InstantiatedModule(parsed, {});
+  var (errors, mod) = instantiateModule(parsed, {});
+  if (errors != null) {
+    for (var error in errors) {
+      print(error);
+    }
+    print(
+        "Failed to instantiate module due to ${errors.length} error${errors.length == 1 ? '' : 's'}");
+    return "";
+  }
   await mod.build();
   return mod.generateSynth();
 }

@@ -1,16 +1,37 @@
+import 'package:flr/src/error.dart';
 import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
+(List<FlrError>?, InstantiatedModule) instantiateModule(
+    ParsedModule parsedModule, Map<String, int> parameters) {
+  var mod = InstantiatedModule._(parsedModule, parameters);
+  var errors = mod._flrBuild();
+  return (errors == null) ? (null, mod) : (errors, mod);
+}
+
 class InstantiatedModule extends Module {
   final _modScope = <String, Logic>{};
   final io = <String, Logic>{};
+  final ParsedModule parsedModule;
+  final errors = <FlrError>[];
 
-  InstantiatedModule(ParsedModule parsedModule, parameters)
-      : super(name: parsedModule.name) {
+  InstantiatedModule._(this.parsedModule, parameters)
+      : super(name: parsedModule.name);
+
+  List<FlrError>? _flrBuild() {
     for (var statement in parsedModule.statements) {
       _resolveTopLevelStatement(statement);
     }
+    return errors.isEmpty ? null : errors;
+  }
+
+  @override
+  Future<void> build() async {
+    if (errors.isNotEmpty) {
+      throw "Cannot build when module has errors";
+    }
+    await super.build();
   }
 
   void _resolveTopLevelStatement(Statement statement) {
@@ -59,17 +80,14 @@ class InstantiatedModule extends Module {
           exp = statement.exp;
         } else {
           // Treat the expression as a statement to ignore the return value
-          exp = BlockExpression([ExpressionStatement(statement.exp)], null);
+          exp = BlockExpression(statement.exp.span,
+              [ExpressionStatement(statement.exp.span, statement.exp)], null);
         }
         switch (statement.type) {
-          case LogicType.assign:
+          case LogicType.staticAssign:
             var assignments = _computeExpressionAssignments(_modScope, exp);
             for (var MapEntry(key: key, value: value) in assignments.entries) {
-              if (key == "__return") {
-                throw "Assignment returned an unexpected value";
-              } else {
-                _modScope[key]! <= value;
-              }
+              _modScope[key]! <= value;
             }
           case LogicType.comb || LogicType.sequential:
             final assignments =
@@ -77,35 +95,39 @@ class InstantiatedModule extends Module {
             if (statement.type == LogicType.comb) {
               Combinational(assignments);
             } else {
+              assert(statement.type == LogicType.sequential); // Unreachable
               Sequential(_modScope[statement.clock!]!, assignments);
             }
         }
 
       case ExpressionStatement():
-        throw "Expression statements not supported in the top-level";
+        errors.add(TopLevelExpression(statement));
     }
   }
 
   Map<String, Logic> _computeExpressionAssignments(
-      Map<String, Logic> logicScope, Expression exp) {
+      Map<String, Logic> logicScope, Expression exp,
+      {bool isReturn = false}) {
     var assignments = <String, Logic>{};
     if (exp is IfExpression) {
       assignments = _parseAssignmentIf(logicScope, exp, null);
     } else if (exp is BlockExpression) {
-      for (var statement in exp.statementsWithReturn()) {
+      for (var (statement, isReturn) in exp.statementsWithReturn()) {
         switch (statement) {
           case ExpressionStatement():
-            var subAssignments =
-                _computeExpressionAssignments(logicScope, statement.expression);
+            var subAssignments = _computeExpressionAssignments(
+                logicScope, statement.expression,
+                isReturn: isReturn);
             assignments.addAll(subAssignments);
           case LogicStatement():
-            throw "Logic blocks can't be nested";
+            errors.add(NestedLogicBlock(statement));
           case DeclarationStatement():
-            throw "Declaration statements not supported";
+            throw "Declaration statements not yet supported in a block";
         }
       }
     } else if (exp is AssignmentExpression) {
-      var subAssignments = _computeExpressionAssignments(logicScope, exp.value);
+      var subAssignments =
+          _computeExpressionAssignments(logicScope, exp.value, isReturn: true);
       final ret = subAssignments["__return"];
       if (ret != null) {
         assignments[exp.target] = ret;
@@ -115,6 +137,12 @@ class InstantiatedModule extends Module {
     } else {
       var value = _resolveBasicExpression(exp);
       assignments["__return"] = value;
+    }
+    if (isReturn && !assignments.containsKey("__return")) {
+      errors.add(MissingReturn(exp));
+    } else if (!isReturn && assignments.containsKey("__return")) {
+      errors.add(UnexpectedReturn(exp));
+      assignments.remove("__return");
     }
     return assignments;
   }
@@ -161,15 +189,13 @@ class InstantiatedModule extends Module {
   List<Conditional> _computeConditionalAssignments(
       Map<String, Logic> logicScope, Expression exp, Logic? ret) {
     List<Conditional> assignments = [];
-    for (var statement in exp.blockify().statementsWithReturn()) {
+    for (var (statement, isReturn) in exp.blockify().statementsWithReturn()) {
       switch (statement) {
         case ExpressionStatement():
           switch (statement.expression.runtimeType) {
             case AssignmentExpression:
               var expression = statement.expression as AssignmentExpression;
-              final target = expression.target == "__return"
-                  ? ret!
-                  : logicScope[expression.target]!;
+              final target = isReturn ? ret! : logicScope[expression.target]!;
 
               // Complicated expressions require recursion
               switch (expression.value.runtimeType) {
@@ -205,10 +231,10 @@ class InstantiatedModule extends Module {
               assignments.addAll(_computeConditionalAssignments(
                   logicScope, statement.expression, ret));
             case _:
-              throw "Only assignment expressions and if statements supported in a conditional block";
+              errors.add(InvalidConditionalExpression(statement));
           }
         case LogicStatement():
-          throw "Logic blocks can't be nested";
+          errors.add(NestedLogicBlock(statement));
         case DeclarationStatement():
           throw "Declaration statements not yet supported";
       }
@@ -240,6 +266,14 @@ class InstantiatedModule extends Module {
             return left / right;
           case Operator.modulo:
             return left % right;
+          case Operator.and:
+            throw Exception('Boolean and not supported');
+          case Operator.or:
+            throw Exception('Boolean or not supported');
+          case Operator.not:
+            throw Exception('Boolean not not supported');
+          case Operator.bitNot:
+            return ~left;
           case Operator.bitAnd:
             return left & right;
           case Operator.bitOr:
@@ -262,8 +296,6 @@ class InstantiatedModule extends Module {
             return left.gt(right);
           case Operator.greaterThanOrEqual:
             return left.gte(right);
-          default:
-            throw Exception('Unknown operator ${exp.operator}');
         }
       case SelectExpression():
         final value = _resolveBasicExpression(exp.value);
@@ -271,14 +303,12 @@ class InstantiatedModule extends Module {
             .map((r) => r.$2 != null ? value.slice(r.$1, r.$2!) : value[r.$1])
             .toList();
         return toSwizzle.swizzle();
-      case AssignmentExpression():
-        throw Exception('Assignment expressions not supported');
-      case BlockExpression():
-        throw Exception('Block expressions not supported');
-      case IfExpression():
-        throw Exception('If expressions not supported');
-      case CaseExpression():
-        throw Exception('Case expressions not supported');
+      case AssignmentExpression() ||
+            IfExpression() ||
+            CaseExpression() ||
+            BlockExpression():
+        errors.add(IllegalComplexExpression(exp));
+        return Logic();
     }
   }
 }

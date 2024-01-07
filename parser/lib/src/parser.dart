@@ -12,6 +12,18 @@ class Parser {
       : _tokenizer =
             Tokenizer(input, SourceFile.fromString(input, url: filename));
 
+  /// The span of the most recently parsed character
+  /// Used for creating spans for syntax nodes
+  FileSpan spanToEnd(dynamic start) {
+    if (start is FileSpan) {
+      return start.expand(_tokenizer.prevSpan);
+    } else if (start is Token || start is SyntaxNode) {
+      return start.span.expand(_tokenizer.prevSpan);
+    }
+    throw ArgumentError(
+        "Invalid start argument: $start, must be a FileSpan or SyntaxNode");
+  }
+
   List<ParsedModule> parse() {
     while (_tokenizer.current is! EndOfFile) {
       final module = _parseModule();
@@ -60,16 +72,17 @@ class Parser {
 
   Statement? _parseStatement() {
     // Check for declarations and assignments
-    final assignmentType = _tokenizer.peekKeyword();
-    if (assignmentType != null &&
-        ["input", "output", "logic"].contains(assignmentType)) {
+    final keyword = _tokenizer.peekKeyword();
+    final startSpan = _tokenizer.current.span;
+    if (keyword != null && ["input", "output", "logic"].contains(keyword)) {
       _tokenizer.moveNext();
-      final name = IdentifierExpression(_tokenizer.takeIdent().value);
+      final name = IdentifierExpression(_tokenizer.takeIdent());
       final TypeExpression type;
       if (_tokenizer.takeIfSymbol(Symbol.colon)) {
         type = _parseTypeExpression();
       } else {
-        type = TypeExpression("bits", 1);
+        final span = _tokenizer.prevSpan.end.pointSpan();
+        type = TypeExpression(span, "bits", 1, []);
       }
 
       Expression? value;
@@ -79,26 +92,25 @@ class Parser {
 
       _tokenizer.requireSymbol(Symbol.semicolon);
 
-      return DeclarationStatement(
-          name.value, value, VarClass.values.byName(assignmentType), type);
-    } else if (assignmentType != null &&
-        ["assign", "comb", "on"].contains(assignmentType)) {
+      return DeclarationStatement(spanToEnd(startSpan), name.value, value,
+          VarClass.values.byName(keyword), type);
+    } else if (keyword != null && ["assign", "comb", "on"].contains(keyword)) {
       _tokenizer.moveNext();
 
-      final clk = assignmentType == "on" ? _tokenizer.takeIdent().value : null;
+      final clk = keyword == "on" ? _tokenizer.takeIdent().value : null;
 
       final exp = _parseExpression();
       if (exp is! BlockExpression) {
         // Block expressions are allowed to omit the semicolon
         _tokenizer.requireSymbol(Symbol.semicolon);
       }
-      final type = switch (assignmentType) {
-        "assign" => LogicType.assign,
+      final type = switch (keyword) {
+        "assign" => LogicType.staticAssign,
         "comb" => LogicType.comb,
         "on" => LogicType.sequential,
         _ => throw "unreachable"
       };
-      return LogicStatement(type, exp, clock: clk);
+      return LogicStatement(spanToEnd(startSpan), type, exp, clock: clk);
     }
 
     return null;
@@ -106,6 +118,7 @@ class Parser {
 
   Expression _parseExpression({requireBlock = false, stopAtBrace = false}) {
     // Handle blocks
+    final startSpan = _tokenizer.current.span;
     if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       final statements = <Statement>[];
       while (!_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
@@ -115,14 +128,14 @@ class Parser {
         } else {
           final exp = _parseExpression();
           if (_tokenizer.takeIfSymbol(Symbol.semicolon)) {
-            statements.add(ExpressionStatement(exp));
+            statements.add(ExpressionStatement(spanToEnd(exp), exp));
           } else {
             _tokenizer.requireSymbol(Symbol.rightBrace);
-            return BlockExpression(statements, exp);
+            return BlockExpression(spanToEnd(startSpan), statements, exp);
           }
         }
       }
-      return BlockExpression(statements, null);
+      return BlockExpression(spanToEnd(startSpan), statements, null);
     } else if (requireBlock) {
       _tokenizer.unexpected("Module body block");
     }
@@ -131,11 +144,11 @@ class Parser {
 
     // Check for assignments
     if (_tokenizer.current is IdentifierToken) {
-      final target = (_tokenizer.current as IdentifierToken).value;
+      final target = (_tokenizer.current as IdentifierToken);
       _tokenizer.moveNext();
       if (_tokenizer.takeIfSymbol(Symbol.equal)) {
         final value = _parseExpression();
-        return AssignmentExpression(target, value);
+        return AssignmentExpression(spanToEnd(target), target.value, value);
       } else {
         left = IdentifierExpression(target);
       }
@@ -149,7 +162,7 @@ class Parser {
 
       final right = _parseExpression();
 
-      return OperatorExpression(operator, left, right);
+      return OperatorExpression(spanToEnd(left), operator, left, right);
     }
 
     if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
@@ -163,7 +176,7 @@ class Parser {
         selections.add((start, end));
       } while (_tokenizer.takeIfSymbol(Symbol.comma));
       _tokenizer.requireSymbol(Symbol.rightBrace);
-      return SelectExpression(left, selections);
+      return SelectExpression(spanToEnd(left), left, selections);
     }
 
     return left;
@@ -184,13 +197,13 @@ class Parser {
       if (_tokenizer.takeIfSymbol(Symbol.hash)) {
         width = _tokenizer.takeIfNumber() ?? -1; // -1 indicates auto width
       }
-      return NumberExpression(token.value, width);
+      return NumberExpression(token.span, token.value, width);
     }
     if (token is StringToken) {
-      return BitStringExpression(token.value);
+      return BitStringExpression(token.span, token.value);
     }
     if (token is IdentifierToken) {
-      return IdentifierExpression(token.value);
+      return IdentifierExpression(token);
     }
     if (token is KeywordToken) {
       if (token.keyword == "if") {
@@ -201,7 +214,8 @@ class Parser {
         if (_tokenizer.takeIfKeyword("else")) {
           falseBranch = _parseExpression();
         }
-        return IfExpression(condition, trueBranch, falseBranch);
+        return IfExpression(
+            spanToEnd(token), condition, trueBranch, falseBranch);
       } else if (token.keyword == "case") {
         final exp = _parseExpression(stopAtBrace: true);
         _tokenizer.requireSymbol(Symbol.leftBrace);
@@ -219,7 +233,7 @@ class Parser {
           cases.add((caseValue, caseExp));
         } while (_tokenizer.takeIfSymbol(Symbol.comma));
         _tokenizer.requireSymbol(Symbol.rightBrace);
-        return CaseExpression(exp, cases);
+        return CaseExpression(spanToEnd(token), exp, cases);
       }
     }
     _tokenizer.unexpected("constant, identifier, or if/case statement",
@@ -236,27 +250,34 @@ class Parser {
       _tokenizer.requireSymbol(Symbol.rightBrace);
     }
 
-    final type = TypeExpression(name.value, width);
-
+    final children = <TypeExpression>[];
     if (_tokenizer.takeIfOperator(Operator.lessThan)) {
       do {
         final exp = _parseTypeExpression();
-        type.addChild(exp);
+        children.add(exp);
       } while (_tokenizer.takeIfSymbol(Symbol.comma));
 
       _tokenizer.requireOperator(Operator.greaterThan);
     }
 
-    return type;
+    return TypeExpression(spanToEnd(name), name.value, width, children);
   }
 }
 
-sealed class Expression {
+sealed class SyntaxNode {
+  FileSpan span;
+
+  SyntaxNode(this.span);
+}
+
+sealed class Expression extends SyntaxNode {
+  Expression(FileSpan span) : super(span);
+
   BlockExpression blockify() {
     if (this is BlockExpression) {
       return this as BlockExpression;
     } else {
-      return BlockExpression([], this);
+      return BlockExpression(span, [], this);
     }
   }
 }
@@ -265,16 +286,24 @@ class BlockExpression extends Expression {
   final List<Statement> statements;
   Expression? returnExpression;
 
-  BlockExpression(this.statements, this.returnExpression);
+  BlockExpression(FileSpan span, this.statements, this.returnExpression)
+      : super(span);
 
-  List<Statement> statementsWithReturn() {
+  List<(Statement, bool)> statementsWithReturn() {
+    final stmts = statements.map((e) => (e, false)).toList();
     if (returnExpression == null) {
-      return statements;
+      return stmts;
     }
 
     return [
-      ...statements,
-      ExpressionStatement(AssignmentExpression("__return", returnExpression!))
+      ...stmts,
+      (
+        ExpressionStatement(
+            returnExpression!.span,
+            AssignmentExpression(
+                returnExpression!.span, "__return", returnExpression!)),
+        true
+      )
     ];
   }
 
@@ -285,7 +314,9 @@ class BlockExpression extends Expression {
 class IdentifierExpression extends Expression {
   final String value;
 
-  IdentifierExpression(this.value);
+  IdentifierExpression(IdentifierToken token)
+      : value = token.value,
+        super(token.span);
 
   @override
   String toString() => value;
@@ -298,7 +329,8 @@ class OperatorExpression extends Expression {
 
   final Expression right;
 
-  OperatorExpression(this.operator, this.left, this.right);
+  OperatorExpression(FileSpan span, this.operator, this.left, this.right)
+      : super(span);
 
   @override
   String toString() => "($left $operator $right)";
@@ -308,7 +340,7 @@ class NumberExpression extends Expression {
   final int value;
   final int? width;
 
-  NumberExpression(this.value, this.width);
+  NumberExpression(FileSpan span, this.value, this.width) : super(span);
 
   @override
   String toString() => value.toString();
@@ -317,7 +349,7 @@ class NumberExpression extends Expression {
 class BitStringExpression extends Expression {
   final String value;
 
-  BitStringExpression(this.value);
+  BitStringExpression(FileSpan span, this.value) : super(span);
 
   @override
   String toString() => value;
@@ -328,7 +360,7 @@ class AssignmentExpression extends Expression {
 
   final Expression value;
 
-  AssignmentExpression(this.target, this.value);
+  AssignmentExpression(FileSpan span, this.target, this.value) : super(span);
 
   @override
   String toString() => "$target = $value";
@@ -341,7 +373,8 @@ class IfExpression extends Expression {
 
   final Expression? falseBranch;
 
-  IfExpression(this.condition, this.trueBranch, this.falseBranch);
+  IfExpression(FileSpan span, this.condition, this.trueBranch, this.falseBranch)
+      : super(span);
 
   @override
   String toString() => "if ($condition) $trueBranch else $falseBranch";
@@ -352,7 +385,7 @@ class SelectExpression extends Expression {
 
   final List<(int, int?)> selections;
 
-  SelectExpression(this.value, this.selections);
+  SelectExpression(FileSpan span, this.value, this.selections) : super(span);
 
   @override
   String toString() {
@@ -368,7 +401,7 @@ class CaseExpression extends Expression {
 
   final List<(int, Expression)> cases;
 
-  CaseExpression(this.exp, this.cases);
+  CaseExpression(FileSpan span, this.exp, this.cases) : super(span);
 
   @override
   String toString() {
@@ -377,12 +410,14 @@ class CaseExpression extends Expression {
   }
 }
 
-sealed class Statement {}
+sealed class Statement extends SyntaxNode {
+  Statement(FileSpan span) : super(span);
+}
 
 class ExpressionStatement extends Statement {
   final Expression expression;
 
-  ExpressionStatement(this.expression);
+  ExpressionStatement(FileSpan span, this.expression) : super(span);
 
   @override
   String toString() => "$expression;";
@@ -397,14 +432,16 @@ class DeclarationStatement extends Statement {
   final TypeExpression type;
   final Expression? value;
 
-  DeclarationStatement(this.name, this.value, this.varClass, this.type);
+  DeclarationStatement(
+      FileSpan span, this.name, this.value, this.varClass, this.type)
+      : super(span);
 
   @override
   String toString() =>
       "${varClass.name} $name: $type${value != null ? " = $value" : ""};";
 }
 
-enum LogicType { assign, comb, sequential }
+enum LogicType { staticAssign, comb, sequential }
 
 class LogicStatement extends Statement {
   final LogicType type;
@@ -414,26 +451,24 @@ class LogicStatement extends Statement {
 
   final Expression exp;
 
-  LogicStatement(this.type, this.exp, {this.clock});
+  LogicStatement(FileSpan span, this.type, this.exp, {this.clock})
+      : super(span);
 
   @override
   String toString() => "${type.name}${clock != null ? " on $clock" : ""} $exp;";
 }
 
-class TypeExpression {
+class TypeExpression extends SyntaxNode {
   final String name;
   final int? width;
 
-  final _children = <TypeExpression>[];
+  final List<TypeExpression> children;
 
-  TypeExpression(this.name, this.width);
-
-  void addChild(TypeExpression child) {
-    _children.add(child);
-  }
+  TypeExpression(FileSpan span, this.name, this.width, this.children)
+      : super(span);
 
   @override
   String toString() {
-    return "$name${width != null ? "{$width}" : ""}<${_children.join(", ")}>";
+    return "$name${width != null ? "{$width}" : ""}<${children.join(", ")}>";
   }
 }

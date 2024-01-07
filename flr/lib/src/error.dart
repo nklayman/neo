@@ -1,0 +1,72 @@
+import 'package:flr_parser/flr_parser.dart';
+
+sealed class FlrError {
+  const FlrError._(this.title, this.message, this.rootNode);
+
+  final String title;
+  final String message;
+  final SyntaxNode rootNode;
+
+  @override
+  String toString() {
+    var sb = StringBuffer();
+    sb.writeln("\u001b[31mERROR: $title\u001b[0m");
+    sb.writeln(rootNode.span.message("", color: "\u001b[31m"));
+    sb.writeln(message);
+    return sb.toString();
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FlrError &&
+          runtimeType == other.runtimeType &&
+          message == other.message;
+
+  @override
+  int get hashCode => message.hashCode;
+}
+
+class UnexpectedReturn extends FlrError {
+  const UnexpectedReturn(SyntaxNode rootNode)
+      : super._(
+            'Unexpected return',
+            'Expression returned a value, but it was not assigned to anything',
+            rootNode);
+}
+
+class MissingReturn extends FlrError {
+  const MissingReturn(SyntaxNode rootNode)
+      : super._('Missing return',
+            'Expression must return a value, but none was found', rootNode);
+}
+
+class TopLevelExpression extends FlrError {
+  const TopLevelExpression(SyntaxNode rootNode)
+      : super._(
+            'Top level expression',
+            'Top level expressions are not allowed, they must be in an assign, comb, or sequential block',
+            rootNode);
+}
+
+class NestedLogicBlock extends FlrError {
+  const NestedLogicBlock(SyntaxNode rootNode)
+      : super._(
+            'Nested logic block',
+            'Logic blocks cannot be nested, they must be at the top level of a module',
+            rootNode);
+}
+
+class InvalidConditionalExpression extends FlrError {
+  const InvalidConditionalExpression(SyntaxNode rootNode)
+      : super._(
+            'Invalid conditional expression',
+            'Only assignment expressions and if statements supported in a logic block',
+            rootNode);
+}
+
+class IllegalComplexExpression extends FlrError {
+  const IllegalComplexExpression(SyntaxNode rootNode)
+      : super._('Illegal complex expression',
+            'Complex expressions are not allowed in this context', rootNode);
+}

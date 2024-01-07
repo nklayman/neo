@@ -8,7 +8,9 @@ class Tokenizer implements Iterator<Token> {
   final FlrInputStream _input;
   final SourceFile _sourceFile;
 
-  Tokenizer(String input, this._sourceFile) : _input = FlrInputStream(input);
+  Tokenizer(String input, this._sourceFile)
+      : _input = FlrInputStream(input),
+        prevSpan = _sourceFile.span(0, 0);
 
   Token? _current;
 
@@ -18,6 +20,8 @@ class Tokenizer implements Iterator<Token> {
 
     return _current!;
   }
+
+  FileSpan prevSpan;
 
   Never unexpected(Object expected, {Token? actual}) {
     final currentToken = actual ?? current;
@@ -34,7 +38,7 @@ class Tokenizer implements Iterator<Token> {
     final token = current;
 
     if (token is OperatorToken && token.operator == operator) {
-      _current = null;
+      moveNext();
       return true;
     }
 
@@ -49,7 +53,7 @@ class Tokenizer implements Iterator<Token> {
     final token = current;
 
     if (token is SymbolToken && token.symbol == symbol) {
-      _current = null;
+      moveNext();
       return true;
     }
 
@@ -74,7 +78,7 @@ class Tokenizer implements Iterator<Token> {
     final token = current;
 
     if (token is KeywordToken && token.keyword == keyword) {
-      _current = null;
+      moveNext();
       return true;
     }
 
@@ -95,7 +99,7 @@ class Tokenizer implements Iterator<Token> {
     final token = current;
 
     if (token is IdentifierToken) {
-      _current = null;
+      moveNext();
       return token;
     }
 
@@ -115,7 +119,7 @@ class Tokenizer implements Iterator<Token> {
     final token = current;
 
     if (token is NumberToken) {
-      _current = null;
+      moveNext();
       return token.value;
     }
 
@@ -304,6 +308,7 @@ class Tokenizer implements Iterator<Token> {
 
   @override
   bool moveNext() {
+    prevSpan = current.span;
     _current = _nextToken();
 
     return _current != null;
