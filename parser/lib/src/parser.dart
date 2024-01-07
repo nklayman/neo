@@ -308,7 +308,10 @@ class BlockExpression extends Expression {
   }
 
   @override
-  String toString() => "{\n${statements.join("\n")}\n$returnExpression\n}";
+  String toString() => "{\n${[
+        ...statements,
+        returnExpression
+      ].join("\n").split("\n").map((e) => "  $e").join("\n")}\n}";
 }
 
 class IdentifierExpression extends Expression {
@@ -352,7 +355,7 @@ class BitStringExpression extends Expression {
   BitStringExpression(FileSpan span, this.value) : super(span);
 
   @override
-  String toString() => value;
+  String toString() => "\"$value\"";
 }
 
 class AssignmentExpression extends Expression {
@@ -405,7 +408,12 @@ class CaseExpression extends Expression {
 
   @override
   String toString() {
-    var casesString = cases.map((e) => "${e.$1} => ${e.$2}").join(",\n");
+    var casesString = cases
+        .map((e) => "${e.$1} => ${e.$2}")
+        .join(",\n")
+        .split("\n")
+        .map((e) => "  $e")
+        .join("\n");
     return "case $exp {\n$casesString\n}";
   }
 }
