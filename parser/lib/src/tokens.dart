@@ -54,6 +54,7 @@ enum Operator {
   bitNot,
   leftShift,
   rightShift,
+  cat,
 }
 
 const operatorSymbols = {
@@ -77,6 +78,7 @@ const operatorSymbols = {
   Operator.bitNot: '~',
   Operator.leftShift: '<<',
   Operator.rightShift: '>>',
+  Operator.cat: '##',
 };
 
 class OperatorToken extends Token {

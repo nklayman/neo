@@ -308,6 +308,8 @@ class InstantiatedModule extends Module {
             ret = checkWidth() ?? left.gt(right);
           case Operator.greaterThanOrEqual:
             ret = checkWidth() ?? left.gte(right);
+          case Operator.cat:
+            ret = [left, right].swizzle();
         }
       case SelectExpression():
         final value = _resolveBasicExpression(exp.value);

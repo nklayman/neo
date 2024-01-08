@@ -234,6 +234,9 @@ class Tokenizer implements Iterator<Token> {
     }
 
     if (char == '#') {
+      if (_input.takeCharIf('#')) {
+        return OperatorToken(_takenSpan, Operator.cat);
+      }
       return SymbolToken(_takenSpan, Symbol.hash);
     }
 
