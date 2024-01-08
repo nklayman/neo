@@ -156,16 +156,7 @@ class Parser {
       left = _parseTerm();
     }
 
-    if (_tokenizer.current is OperatorToken) {
-      final operator = (_tokenizer.current as OperatorToken).operator;
-      _tokenizer.moveNext();
-
-      final right = _parseExpression();
-
-      return OperatorExpression(spanToEnd(left), operator, left, right);
-    }
-
-    if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+    while (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       final selections = <(int, int?)>[];
       do {
         final start = _tokenizer.takeNumber();
@@ -176,7 +167,16 @@ class Parser {
         selections.add((start, end));
       } while (_tokenizer.takeIfSymbol(Symbol.comma));
       _tokenizer.requireSymbol(Symbol.rightBrace);
-      return SelectExpression(spanToEnd(left), left, selections);
+      left = SelectExpression(spanToEnd(left), left, selections);
+    }
+
+    if (_tokenizer.current is OperatorToken) {
+      final operator = (_tokenizer.current as OperatorToken).operator;
+      _tokenizer.moveNext();
+
+      final right = _parseExpression();
+
+      return OperatorExpression(spanToEnd(left), operator, left, right);
     }
 
     return left;
