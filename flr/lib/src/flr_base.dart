@@ -317,6 +317,14 @@ class InstantiatedModule extends Module {
             .map((r) => r.$2 != null ? value.slice(r.$1, r.$2!) : value[r.$1])
             .toList();
         ret = toSwizzle.swizzle();
+      case TernaryExpression():
+        final condition =
+            _resolveBasicExpression(exp.condition, expectedWidth: 1);
+        final trueValue = _resolveBasicExpression(exp.trueValue,
+            expectedWidth: expectedWidth);
+        final falseValue = _resolveBasicExpression(exp.falseValue,
+            expectedWidth: trueValue.width);
+        ret = mux(condition, trueValue, falseValue);
       case AssignmentExpression() ||
             IfExpression() ||
             CaseExpression() ||

@@ -104,6 +104,7 @@ enum Symbol {
   semicolon,
   fatArrow,
   hash,
+  questionMark,
 }
 
 class SymbolToken extends Token {

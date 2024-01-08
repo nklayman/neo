@@ -170,6 +170,13 @@ class Parser {
       left = SelectExpression(spanToEnd(left), left, selections);
     }
 
+    if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
+      final trueBranch = _parseExpression();
+      _tokenizer.requireSymbol(Symbol.colon);
+      final falseBranch = _parseExpression();
+      return TernaryExpression(spanToEnd(left), left, trueBranch, falseBranch);
+    }
+
     if (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
       _tokenizer.moveNext();
@@ -363,9 +370,7 @@ class AssignmentExpression extends Expression {
 
 class IfExpression extends Expression {
   final Expression condition;
-
   final Expression trueBranch;
-
   final Expression? falseBranch;
 
   IfExpression(FileSpan span, this.condition, this.trueBranch, this.falseBranch)
@@ -373,6 +378,19 @@ class IfExpression extends Expression {
 
   @override
   String toString() => "if ($condition) $trueBranch else $falseBranch";
+}
+
+class TernaryExpression extends Expression {
+  final Expression condition;
+  final Expression trueValue;
+  final Expression falseValue;
+
+  TernaryExpression(
+      FileSpan span, this.condition, this.trueValue, this.falseValue)
+      : super(span);
+
+  @override
+  String toString() => "($condition ? $trueValue : $falseValue)";
 }
 
 class SelectExpression extends Expression {

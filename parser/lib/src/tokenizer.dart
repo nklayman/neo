@@ -233,6 +233,10 @@ class Tokenizer implements Iterator<Token> {
       return SymbolToken(_takenSpan, Symbol.semicolon);
     }
 
+    if (char == '?') {
+      return SymbolToken(_takenSpan, Symbol.questionMark);
+    }
+
     if (char == '#') {
       if (_input.takeCharIf('#')) {
         return OperatorToken(_takenSpan, Operator.cat);
