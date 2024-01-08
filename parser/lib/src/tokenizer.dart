@@ -262,6 +262,9 @@ class Tokenizer implements Iterator<Token> {
     }
 
     if (char == '!') {
+      if (_input.takeCharIf('=')) {
+        return OperatorToken(_takenSpan, Operator.notEqual);
+      }
       return OperatorToken(_takenSpan, Operator.not);
     }
 
