@@ -95,10 +95,10 @@ class InstantiatedModule extends Module {
             final assignments =
                 _computeConditionalAssignments(_modScope, exp, null);
             if (statement.type == LogicType.comb) {
-              Combinational(assignments);
+              Combinational([assignments]);
             } else {
               assert(statement.type == LogicType.sequential); // Unreachable
-              Sequential(_modScope[statement.clock!]!, assignments);
+              Sequential(_modScope[statement.clock!]!, [assignments]);
             }
         }
 
@@ -191,64 +191,60 @@ class InstantiatedModule extends Module {
     return muxedAssignments;
   }
 
-  List<Conditional> _computeConditionalAssignments(
+  Conditional _computeConditionalAssignments(
       Map<String, Logic> logicScope, Expression exp, Logic? ret) {
-    List<Conditional> assignments = [];
-    for (var (statement, isReturn) in exp.blockify().statementsWithReturn()) {
-      switch (statement) {
-        case ExpressionStatement():
-          switch (statement.expression.runtimeType) {
-            case AssignmentExpression:
-              var expression = statement.expression as AssignmentExpression;
-              final target = isReturn ? ret! : logicScope[expression.target]!;
+    switch (exp) {
+      case AssignmentExpression():
+        final target = logicScope[exp.target]!;
 
-              // Complicated expressions require recursion
-              switch (expression.value.runtimeType) {
-                case BlockExpression:
-                  assignments.addAll(_computeConditionalAssignments(
-                      logicScope, expression.value, target));
-                case IfExpression:
-                  var ifExp = expression.value as IfExpression;
-                  assignments.add(If(
-                      _resolveBasicExpression(ifExp.condition,
-                          expectedWidth: 1),
-                      then: _computeConditionalAssignments(
-                          logicScope, ifExp.trueBranch, target),
-                      orElse: ifExp.falseBranch != null
-                          ? _computeConditionalAssignments(
-                              logicScope, ifExp.falseBranch!, target)
-                          : null));
-                case CaseExpression:
-                  final exp = expression.value as CaseExpression;
-                  final cases = exp.cases
-                      .map((c) => CaseItem(
-                          Const(c.$1),
-                          _computeConditionalAssignments(
-                              logicScope, c.$2, target)))
-                      .toList();
-
-                  // TODO: check width/validity of case statement cases
-                  assignments
-                      .add(Case(_resolveBasicExpression(exp.exp), cases));
-                case _:
-                  // Simple expressions can just be resolved to a logic value
-                  assignments.add(target <
-                      _resolveBasicExpression(expression.value,
-                          expectedWidth: target.width));
-              }
-            case BlockExpression:
-              assignments.addAll(_computeConditionalAssignments(
-                  logicScope, statement.expression, ret));
-            case _:
-              errors.add(InvalidConditionalExpression(statement));
+        // We recurse to support complex expressions like if&case returning a value
+        return _computeConditionalAssignments(logicScope, exp.value, target);
+      case BlockExpression():
+        var assignments = <Conditional>[];
+        for (var statement in exp.statements) {
+          switch (statement) {
+            case ExpressionStatement():
+              assignments.add(_computeConditionalAssignments(
+                  logicScope, statement.expression, null));
+            case LogicStatement():
+              errors.add(NestedLogicBlock(statement));
+            case DeclarationStatement():
+              throw "Declaration statements not yet supported in a block";
           }
-        case LogicStatement():
-          errors.add(NestedLogicBlock(statement));
-        case DeclarationStatement():
-          throw "Declaration statements not yet supported";
-      }
+        }
+        if (exp.returnExpression != null) {
+          assignments.add(_computeConditionalAssignments(
+              logicScope, exp.returnExpression!, ret));
+        }
+        return ConditionalGroup(assignments);
+      case IfExpression():
+        return If(_resolveBasicExpression(exp.condition, expectedWidth: 1),
+            then: [
+              _computeConditionalAssignments(logicScope, exp.trueBranch, ret)
+            ],
+            orElse: exp.falseBranch != null
+                ? [
+                    _computeConditionalAssignments(
+                        logicScope, exp.falseBranch!, ret)
+                  ]
+                : null);
+      case CaseExpression():
+        var switchExp = _resolveBasicExpression(exp.exp);
+        final cases = exp.cases
+            .map((c) => CaseItem(Const(c.$1, width: switchExp.width),
+                [_computeConditionalAssignments(logicScope, c.$2, ret)]))
+            .toList();
+
+        return Case(switchExp, cases);
+      case _:
+        if (ret == null) {
+          errors.add(UnexpectedReturn(exp));
+          return ConditionalGroup([]);
+        } else {
+          // Simple expressions can just be resolved to a logic value
+          return ret < _resolveBasicExpression(exp, expectedWidth: ret.width);
+        }
     }
-    return assignments;
   }
 
   Logic _resolveBasicExpression(Expression exp, {int? expectedWidth}) {

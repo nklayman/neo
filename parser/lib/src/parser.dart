@@ -272,14 +272,6 @@ sealed class SyntaxNode {
 
 sealed class Expression extends SyntaxNode {
   Expression(FileSpan span) : super(span);
-
-  BlockExpression blockify() {
-    if (this is BlockExpression) {
-      return this as BlockExpression;
-    } else {
-      return BlockExpression(span, [], this);
-    }
-  }
 }
 
 class BlockExpression extends Expression {
