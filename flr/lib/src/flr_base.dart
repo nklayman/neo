@@ -17,7 +17,7 @@ class InstantiatedModule extends Module {
   final errors = <FlrError>[];
 
   InstantiatedModule._(this.parsedModule, parameters)
-      : super(name: parsedModule.name);
+      : super(name: parsedModule.name, definitionName: parsedModule.name);
 
   List<FlrError>? _flrBuild() {
     for (var statement in parsedModule.statements) {
