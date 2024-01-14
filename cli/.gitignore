@@ -3,3 +3,4 @@
 .dart_tool/
 
 testFile.flr
+bin/*.exe

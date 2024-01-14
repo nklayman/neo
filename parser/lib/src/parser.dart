@@ -1,14 +1,24 @@
-import 'package:flr_parser/src/module.dart';
+import 'package:flr_parser/flr_parser.dart';
 import 'package:flr_parser/src/tokenizer.dart';
-import 'package:flr_parser/src/tokens.dart';
 import 'package:source_span/source_span.dart';
+
+(List<ParseError>, List<ParsedModule>) parseFile(
+    String input, Object filename) {
+  final parser = Parser._(input, filename);
+
+  final modules = parser.parse();
+
+  return (parser.errors, modules);
+}
 
 class Parser {
   final Tokenizer _tokenizer;
 
   final _modules = <String, ParsedModule>{};
 
-  Parser(String input, Object filename)
+  List<ParseError> get errors => _tokenizer.errors;
+
+  Parser._(String input, Object filename)
       : _tokenizer =
             Tokenizer(input, SourceFile.fromString(input, url: filename));
 
@@ -28,30 +38,44 @@ class Parser {
     while (_tokenizer.current is! EndOfFile) {
       final module = _parseModule();
 
-      _modules[module.name] = module;
+      if (module != null) {
+        _modules[module.name] = module;
+      }
     }
 
     _tokenizer.takeEnd();
 
-    print(_modules);
     return _modules.values.toList();
   }
 
-  ParsedModule _parseModule() {
-    _tokenizer.requireKeyword("module");
+  ParsedModule? _parseModule() {
+    if (!_tokenizer.requireKeyword("module")) {
+      // Clean out tokens until the next module or EOF
+      while (_tokenizer.current is! EndOfFile &&
+          !(_tokenizer.current is KeywordToken &&
+              (_tokenizer.current as KeywordToken).keyword == "module")) {
+        _tokenizer.moveNext();
+      }
+      return null;
+    }
 
-    final name = _tokenizer.takeIdent();
+    final name = _tokenizer.takeIdent()?.value;
     final parameters = <String, TypeExpression>{};
 
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       do {
-        final paramName = _tokenizer.takeIdent();
+        final param = _tokenizer.takeIdent();
 
-        _tokenizer.requireSymbol(Symbol.colon);
-
-        final paramType = _parseTypeExpression();
-
-        parameters[paramName.value] = paramType;
+        if (param != null) {
+          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+            final paramType = _parseTypeExpression();
+            if (paramType != null) {
+              parameters[param.value] = paramType;
+            }
+          } else {
+            _tokenizer.errors.add(MissingTypeParameter(param.span));
+          }
+        }
       } while (_tokenizer.takeIfSymbol(Symbol.comma) &&
           // Allow trailing comma
           (_tokenizer.current is! SymbolToken ||
@@ -61,13 +85,17 @@ class Parser {
       _tokenizer.requireSymbol(Symbol.rightParenthesis);
     }
 
-    final exp = _parseExpression(requireBlock: true) as BlockExpression;
-    assert(exp.returnExpression == null);
-    print(exp);
+    final exp = _parseExpression();
+    if (exp is BlockExpression) {
+      assert(exp.returnExpression == null);
 
-    final module = ParsedModule(name.value, parameters, exp.statements);
-
-    return module;
+      if (name != null) {
+        return ParsedModule(name, parameters, exp.statements);
+      }
+    } else {
+      _tokenizer.errors.add(MissingModuleBody(exp.span));
+    }
+    return null;
   }
 
   Statement? _parseStatement() {
@@ -76,11 +104,16 @@ class Parser {
     final startSpan = _tokenizer.current.span;
     if (keyword != null && ["input", "output", "logic"].contains(keyword)) {
       _tokenizer.moveNext();
-      final name = IdentifierExpression(_tokenizer.takeIdent());
-      final TypeExpression type;
+      final name = _tokenizer.takeIdent()?.value;
+      if (name == null) {
+        return null;
+      }
+      TypeExpression? type;
       if (_tokenizer.takeIfSymbol(Symbol.colon)) {
         type = _parseTypeExpression();
-      } else {
+      }
+      // If there wasn't a declared type or the type was invalid, default to bits{1}
+      if (type == null) {
         final span = _tokenizer.prevSpan.end.pointSpan();
         type = TypeExpression(span, "bits", 1, []);
       }
@@ -92,12 +125,19 @@ class Parser {
 
       _tokenizer.requireSymbol(Symbol.semicolon);
 
-      return DeclarationStatement(spanToEnd(startSpan), name.value, value,
+      return DeclarationStatement(spanToEnd(startSpan), name, value,
           VarClass.values.byName(keyword), type);
     } else if (keyword != null && ["assign", "comb", "on"].contains(keyword)) {
       _tokenizer.moveNext();
 
-      final clk = keyword == "on" ? _tokenizer.takeIdent().value : null;
+      String? clk;
+      if (keyword == "on") {
+        clk = _tokenizer.takeIdent()?.value;
+        // We need a clock
+        if (clk == null) {
+          return null;
+        }
+      }
 
       final exp = _parseExpression();
       if (exp is! BlockExpression) {
@@ -116,7 +156,7 @@ class Parser {
     return null;
   }
 
-  Expression _parseExpression({requireBlock = false, stopAtBrace = false}) {
+  Expression _parseExpression({stopAtBrace = false}) {
     // Handle blocks
     final startSpan = _tokenizer.current.span;
     if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
@@ -127,19 +167,16 @@ class Parser {
           statements.add(statement);
         } else {
           final exp = _parseExpression();
-          if (_tokenizer.takeIfSymbol(Symbol.semicolon)) {
-            statements.add(ExpressionStatement(spanToEnd(exp), exp));
-          } else {
-            _tokenizer.requireSymbol(Symbol.rightBrace);
+          if (_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
             return BlockExpression(spanToEnd(startSpan), statements, exp);
+          } else {
+            _tokenizer.requireSymbol(Symbol.semicolon);
+            statements.add(ExpressionStatement(spanToEnd(exp), exp));
           }
         }
       }
       return BlockExpression(spanToEnd(startSpan), statements, null);
-    } else if (requireBlock) {
-      _tokenizer.unexpected("Module body block");
     }
-
     Expression left;
 
     // Check for assignments
@@ -160,6 +197,9 @@ class Parser {
       final selections = <(int, int?)>[];
       do {
         final start = _tokenizer.takeNumber();
+        if (start == null) {
+          break;
+        }
         int? end;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
           end = _tokenizer.takeNumber();
@@ -235,6 +275,9 @@ class Parser {
           }
 
           final caseValue = _tokenizer.takeNumber();
+          if (caseValue == null) {
+            break;
+          }
           _tokenizer.requireSymbol(Symbol.fatArrow);
           final caseExp = _parseExpression();
           cases.add((caseValue, caseExp));
@@ -245,11 +288,16 @@ class Parser {
     }
     _tokenizer.unexpected("constant, identifier, or if/case statement",
         actual: token);
+    // TODO: take till terminator?
+    return InvalidExpression(token.span);
   }
 
   // Recursively parse a type expression
-  TypeExpression _parseTypeExpression() {
+  TypeExpression? _parseTypeExpression() {
     final name = _tokenizer.takeIdent();
+    if (name == null) {
+      return null;
+    }
 
     int? width;
     if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
@@ -261,7 +309,9 @@ class Parser {
     if (_tokenizer.takeIfOperator(Operator.lessThan)) {
       do {
         final exp = _parseTypeExpression();
-        children.add(exp);
+        if (exp != null) {
+          children.add(exp);
+        }
       } while (_tokenizer.takeIfSymbol(Symbol.comma));
 
       _tokenizer.requireOperator(Operator.greaterThan);
@@ -426,6 +476,13 @@ class CaseExpression extends Expression {
         .join("\n");
     return "case $exp {\n$casesString\n}";
   }
+}
+
+class InvalidExpression extends Expression {
+  InvalidExpression(FileSpan span) : super(span);
+
+  @override
+  String toString() => "invalid";
 }
 
 sealed class Statement extends SyntaxNode {

@@ -15,6 +15,7 @@ dependencies:
     path: ../parser
   flr:
     path: ../flr
+  lsp_server: ^0.3.1
   # path: ^1.8.0
 
 dev_dependencies:

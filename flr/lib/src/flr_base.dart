@@ -176,12 +176,12 @@ class InstantiatedModule extends Module {
     for (var MapEntry(key: key, value: (trueValue, falseValue))
         in pairedAssignments.entries) {
       if (trueValue == null) {
-        print("Warning: $key is not assigned in true branch");
-        trueValue = Logic();
+        errors.add(UnassignedWireInBranch(exp));
+        trueValue = Logic(width: falseValue!.width);
       }
       if (falseValue == null) {
-        print("Warning: $key is not assigned in false branch");
-        falseValue = Logic();
+        errors.add(UnassignedWireInBranch(exp));
+        falseValue = Logic(width: trueValue.width);
       }
       // TODO: Should this be limited to a basic expression?
       var value = mux(_resolveBasicExpression(exp.condition, expectedWidth: 1),
@@ -331,6 +331,10 @@ class InstantiatedModule extends Module {
             BlockExpression():
         errors.add(IllegalComplexExpression(exp));
         ret = Logic();
+      case InvalidExpression():
+        // We don't need to create an error here as the parser has done that for us
+        // Instead we just return something that will keep rohd from throwing an error
+        ret = Logic(width: expectedWidth ?? 1);
     }
     if (expectedWidth != null && ret.width != expectedWidth) {
       errors.add(WidthMismatch(exp, expectedWidth, ret.width));

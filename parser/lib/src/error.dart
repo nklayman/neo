@@ -1,0 +1,35 @@
+import 'package:flr_parser/flr_parser.dart';
+import 'package:source_span/source_span.dart';
+
+sealed class ParseError {
+  const ParseError._(this.title, this.message, this.location);
+
+  final String title;
+  final String message;
+  final FileSpan location;
+
+  String printable() {
+    var sb = StringBuffer();
+    sb.writeln("\u001b[31mERROR: $title\u001b[0m");
+    sb.writeln(location.message("", color: "\u001b[31m"));
+    sb.writeln(message);
+    return sb.toString();
+  }
+}
+
+class UnexpectedToken extends ParseError {
+  UnexpectedToken(Token actual, Object expected)
+      : super._('Unexpected token',
+            'Unexpected token $actual, expected $expected.', actual.span);
+}
+
+class MissingTypeParameter extends ParseError {
+  MissingTypeParameter(FileSpan span)
+      : super._('Missing type parameter',
+            'A function parameter is missing a type declaration.', span);
+}
+
+class MissingModuleBody extends ParseError {
+  MissingModuleBody(FileSpan span)
+      : super._('Missing module body', 'A module must have a body.', span);
+}

@@ -1,0 +1,83 @@
+{
+  "name": "flr-tooling",
+  "displayName": "flr Tooling",
+  "description": "Syntax highlighting, linting, and more for flr.",
+  "version": "0.0.1",
+  "main": "./out/lsp_client.js",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -b",
+    "watch": "tsc -b -w"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "flr",
+        "aliases": [
+          "flr",
+          "flr"
+        ],
+        "extensions": [
+          ".flr"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flr",
+        "scopeName": "source.flr",
+        "path": "./syntaxes/flr.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+			"type": "object",
+			"title": "flr Tooling configuration",
+			"properties": {
+				"flrTooling.enable": {
+					"scope": "resource",
+					"type": "boolean",
+					"default": true,
+					"description": "Controls the enablement."
+				},
+				"flrTooling.options": {
+					"scope": "resource",
+					"type": "object",
+					"default": {},
+					"description": "Additional options."
+				},
+				"flrTooling.trace.server": {
+					"scope": "window",
+					"type": "string",
+					"enum": [
+						"off",
+						"messages",
+						"verbose"
+					],
+					"default": "off",
+					"description": "Traces the communication between VSCode and the language server."
+				},
+        "flrTooling.binaryPath": {
+          "scope": "resource",
+          "type": "string",
+          "default": "flr",
+          "description": "Path to the flr CLI binary."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.8",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  }
+}

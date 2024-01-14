@@ -1,0 +1,150 @@
+{
+	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+	"name": "flr",
+	"patterns": [
+		{
+			"include": "#keywords"
+		},
+		{
+			"include": "#type-identifier"
+		},
+		{
+			"include": "#module-identifier"
+		},
+		{
+			"include": "#strings"
+		},
+		{
+			"include": "#comments"
+		},
+		{
+			"include": "#numbers"
+		},
+		{
+			"include": "#operators"
+		},
+		{
+			"include": "#punctuation"
+		},
+		{
+			"include": "#variables"
+		}
+	],
+	"repository": {
+		"keywords": {
+			"patterns": [
+				{
+				"name": "keyword.control.flr",
+				"match": "\\b(if|else|assign|comb|on|case)\\b"
+				},
+				{
+				"name": "keyword.declaration.flr",
+				"match": "\\b(module)\\b"
+				},
+				{
+				"name": "storage.type.flr",
+				"match": "\\b(module|input|output|logic)\\b"
+				}
+			]
+		},
+		"type-identifier": {
+			"patterns": [
+				{
+					"match": "(?<!\\$)\\b(bits|int)\\b(?!\\$)",
+					"name": "support.type.primitive.flr"
+				}
+			]
+		},
+		"module-identifier": {
+			"patterns": [
+				{
+					"match": "(?<![a-zA-Z0-9_$])([_$]*[A-Z][a-zA-Z0-9_$]*)\\b",
+					"name": "support.class.flr"
+				}
+			]
+		},
+		"strings": {
+			"name": "string.quoted.double.flr",
+			"begin": "\"",
+			"end": "\""
+		},
+		"comments": {
+			"name": "comment.line.double-slash.flr",
+			"match": "//.*$"
+		},
+		"numbers": {
+			"name": "constant.numeric.flr",
+			"match": "\\b[0-9]+\\b"
+		},
+		"operators": {
+			"patterns": [
+				{
+					"name": "keyword.operator.ternary.flr",
+					"match": "\\?|:"
+				},
+				{
+					"name": "keyword.operator.fatArrow.flr",
+					"match": "=>"
+				},
+				{
+					"name": "keyword.operator.assignment.flr",
+					"match": "="
+				},
+				{
+					"name": "keyword.operator.arithmetic.flr",
+					"match": "\\+|-|\\*|/|%"
+				},
+				{
+					"name": "keyword.operator.comparison.flr",
+					"match": "<|>|<=|>=|==|!="
+				},
+				{
+					"name": "keyword.operator.logical.flr",
+					"match": "&&|\\|\\||!"
+				},
+				{
+					"name": "keyword.operator.bitwise.flr",
+					"match": "&|\\||\\^|~"
+				},
+				{
+					"name": "keyword.operator.shift.flr",
+					"match": "<<|>>"
+				},
+				{
+					"name": "keyword.operator.cat.flr",
+					"match": "##"
+				},
+				{
+					"name": "keyword.operator.hash.flr",
+					"match": "#"
+				}
+			]
+		},
+		"punctuation": {
+			"patterns": [
+				{
+					"name": "punctuation.comma.flr",
+					"match": ","
+				},
+				{
+					"name": "punctuation.terminator.flr",
+					"match": ";"
+				},
+				{
+					"name": "punctuation.dot.flr",
+					"match": "\\."
+				}
+			]
+		},
+		"variables": {
+			"patterns": [
+				{
+					"name": "variable.other.flr",
+					"match": "\\b(?<!\\.)[a-zA-Z0-9_]+"
+				}
+			]
+		}
+
+	},
+	"scopeName": "source.flr"
+}

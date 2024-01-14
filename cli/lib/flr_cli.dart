@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:args/args.dart';
 import 'package:flr/flr.dart';
+import 'package:flr_cli/lsp.dart';
 import 'package:flr_parser/flr_parser.dart';
+import 'package:lsp_server/lsp_server.dart';
 
 void compile(ArgResults args) async {
   var files = args.rest;
@@ -18,13 +20,28 @@ void compile(ArgResults args) async {
     }
     print("Compiling $path");
     var contents = file.readAsStringSync();
-    var parser = Parser(contents, file.uri);
 
-    var module = parser.parse()[0];
+    var (errors, modules) = parseFile(contents, file.uri);
 
-    var verilog = await dummyInstantiation(module);
-    print(verilog);
+    if (errors.isNotEmpty) {
+      for (var error in errors) {
+        print(error.printable());
+      }
+      print(
+          "Failed to parse file due to ${errors.length} error${errors.length == 1 ? '' : 's'}");
+      exit(1);
+    }
+    for (final module in modules) {
+      var verilog = await dummyInstantiation(module);
+      print(verilog);
+    }
   }
+}
+
+void lsp() async {
+  var connection = Connection(stdin, stdout);
+
+  runLsp(connection);
 }
 
 Future<String> dummyInstantiation(ParsedModule parsed) async {

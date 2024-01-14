@@ -1,5 +1,4 @@
-import 'dart:io';
-
+import 'package:flr_parser/src/error.dart';
 import 'package:flr_parser/src/input_stream.dart';
 import 'package:flr_parser/src/tokens.dart';
 import 'package:source_span/source_span.dart';
@@ -7,6 +6,7 @@ import 'package:source_span/source_span.dart';
 class Tokenizer implements Iterator<Token> {
   final FlrInputStream _input;
   final SourceFile _sourceFile;
+  final List<ParseError> errors = [];
 
   Tokenizer(String input, this._sourceFile)
       : _input = FlrInputStream(input),
@@ -23,15 +23,38 @@ class Tokenizer implements Iterator<Token> {
 
   FileSpan prevSpan;
 
-  Never unexpected(Object expected, {Token? actual}) {
-    final currentToken = actual ?? current;
-    final currentSpan = currentToken.span;
+  void unexpected(Object expected, {Token? actual}) {
+    errors.add(UnexpectedToken(actual ?? current, expected));
+  }
 
-    stderr.writeln("\u001b[31mERROR:\u001b[0m");
-    stderr.writeln(currentSpan.message("Unexpected token '$currentToken'",
-        color: "\u001b[31m"));
-    stderr.writeln("Expected: $expected");
-    exit(1);
+  /// Take tokens until an unpaired right brace or a semicolon is found
+  /// Useful for cleaning up after a parse error
+  List<Token> takeUntilTermination() {
+    final tokens = <Token>[];
+
+    int braceCount = 0;
+    while (current is! EndOfFile) {
+      final token = current;
+
+      if (token is SymbolToken) {
+        if (token.symbol == Symbol.leftBrace) {
+          braceCount++;
+        } else if (token.symbol == Symbol.rightBrace) {
+          if (braceCount == 0) {
+            break;
+          } else {
+            braceCount--;
+          }
+        } else if (token.symbol == Symbol.semicolon && braceCount == 0) {
+          break;
+        }
+      }
+
+      tokens.add(token);
+      moveNext();
+    }
+
+    return tokens;
   }
 
   bool takeIfOperator(Operator operator) {
@@ -46,7 +69,9 @@ class Tokenizer implements Iterator<Token> {
   }
 
   void requireOperator(Operator operator) {
-    takeIfOperator(operator) || unexpected(operator);
+    if (!takeIfOperator(operator)) {
+      unexpected(operator);
+    }
   }
 
   bool takeIfSymbol(Symbol symbol) {
@@ -60,8 +85,12 @@ class Tokenizer implements Iterator<Token> {
     return false;
   }
 
-  void requireSymbol(Symbol symbol) {
-    takeIfSymbol(symbol) || unexpected(symbol);
+  bool requireSymbol(Symbol symbol) {
+    if (!takeIfSymbol(symbol)) {
+      unexpected(symbol);
+      return false;
+    }
+    return true;
   }
 
   String? peekKeyword() {
@@ -85,8 +114,12 @@ class Tokenizer implements Iterator<Token> {
     return false;
   }
 
-  void requireKeyword(String keyword) {
-    takeIfKeyword(keyword) || unexpected(keyword);
+  bool requireKeyword(String keyword) {
+    if (!takeIfKeyword(keyword)) {
+      unexpected(keyword);
+      return false;
+    }
+    return true;
   }
 
   void takeEnd() {
@@ -106,13 +139,13 @@ class Tokenizer implements Iterator<Token> {
     return null;
   }
 
-  IdentifierToken takeIdent() {
+  IdentifierToken? takeIdent() {
     final token = takeIfIdent();
 
-    if (token != null) {
-      return token;
+    if (token == null) {
+      unexpected("identifier");
     }
-    unexpected("identifier");
+    return token;
   }
 
   int? takeIfNumber() {
@@ -126,13 +159,13 @@ class Tokenizer implements Iterator<Token> {
     return null;
   }
 
-  int takeNumber() {
+  int? takeNumber() {
     final token = takeIfNumber();
 
-    if (token != null) {
-      return token;
+    if (token == null) {
+      unexpected("number");
     }
-    unexpected("number");
+    return token;
   }
 
   FileSpan get _takenSpan => _sourceFile.span(_input.previ, _input.previ + 1);
