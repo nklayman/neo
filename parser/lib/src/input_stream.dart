@@ -1,9 +1,9 @@
 const identStartChars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_';
 const numerals = '0123456789';
-const _identChars = '${identStartChars}$numerals';
+const _identChars = '$identStartChars$numerals';
 
 class FlrInputStream {
-  String _input;
+  final String _input;
   int _index = 0;
 
   FlrInputStream(this._input);

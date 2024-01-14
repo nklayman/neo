@@ -116,7 +116,7 @@ class SymbolToken extends Token {
   toString() => symbol.toString();
 
   @override
-  operator ==(o) => o is SymbolToken && o.symbol == symbol;
+  operator ==(other) => other is SymbolToken && other.symbol == symbol;
 
   @override
   int get hashCode => symbol.hashCode;
