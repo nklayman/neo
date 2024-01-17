@@ -49,10 +49,13 @@ function getOuterMostWorkspaceFolder(folder: WorkspaceFolder): WorkspaceFolder {
 
 export function activate(context: ExtensionContext) {
 	const command = Workspace.getConfiguration().get('flrTooling.binaryPath') as string;
+	const flrDir = context.asAbsolutePath(
+		path.join('../', 'cli')
+	);
 	const outputChannel: OutputChannel = Window.createOutputChannel('flr-lsp');
 	const serverOptions: ServerOptions = {
 		run: { command, args: ["--lsp"], transport: TransportKind.stdio },
-		debug: { command, args: ["--lsp"], transport: TransportKind.stdio }
+		debug: { command: "dart", args: ["run", "flr_cli", "--lsp"], options: {cwd: flrDir}, transport: TransportKind.stdio }
 	};
 
 	function didOpenTextDocument(document: TextDocument): void {
