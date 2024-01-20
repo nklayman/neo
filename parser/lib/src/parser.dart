@@ -130,12 +130,11 @@ class Parser {
     } else if (keyword != null && ["assign", "comb", "on"].contains(keyword)) {
       _tokenizer.moveNext();
 
-      String? clk;
+      IdentifierExpression? clk;
       if (keyword == "on") {
-        clk = _tokenizer.takeIdent()?.value;
-        // We need a clock
-        if (clk == null) {
-          return null;
+        final token = _tokenizer.takeIfIdent();
+        if (token != null) {
+          clk = IdentifierExpression(token);
         }
       }
 
@@ -185,7 +184,8 @@ class Parser {
       _tokenizer.moveNext();
       if (_tokenizer.takeIfSymbol(Symbol.equal)) {
         final value = _parseExpression();
-        return AssignmentExpression(spanToEnd(target), target.value, value);
+        return AssignmentExpression(
+            spanToEnd(target), IdentifierExpression(target), value);
       } else {
         left = IdentifierExpression(target);
       }
@@ -338,24 +338,6 @@ class BlockExpression extends Expression {
   BlockExpression(FileSpan span, this.statements, this.returnExpression)
       : super(span);
 
-  List<(Statement, bool)> statementsWithReturn() {
-    final stmts = statements.map((e) => (e, false)).toList();
-    if (returnExpression == null) {
-      return stmts;
-    }
-
-    return [
-      ...stmts,
-      (
-        ExpressionStatement(
-            returnExpression!.span,
-            AssignmentExpression(
-                returnExpression!.span, "__return", returnExpression!)),
-        true
-      )
-    ];
-  }
-
   @override
   String toString() => "{\n${[
         ...statements,
@@ -408,7 +390,7 @@ class BitStringExpression extends Expression {
 }
 
 class AssignmentExpression extends Expression {
-  final String target;
+  final IdentifierExpression target;
 
   final Expression value;
 
@@ -522,7 +504,7 @@ class LogicStatement extends Statement {
   final LogicType type;
 
   // A sequential block must have a clock
-  final String? clock;
+  final IdentifierExpression? clock;
 
   final Expression exp;
 

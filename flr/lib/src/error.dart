@@ -76,21 +76,31 @@ class IllegalComplexExpression extends FlrError {
             'Complex expressions are not allowed in this context', rootNode, 1);
 }
 
-class WidthMismatch extends FlrError {
-  const WidthMismatch(SyntaxNode rootNode, int expected, int actual)
+class UnsupportedOperator extends FlrError {
+  UnsupportedOperator(
+      OperatorExpression rootNode, String operator, String type1, String type2)
       : super._(
-            'Width mismatch',
-            'The width of the expression does not match the width of the target. Expected $expected, got $actual',
+            'Unsupported operator',
+            'The operator "$operator" is not supported between $type1 and $type2',
             rootNode,
             1);
 }
 
-class OperatorWidthMismatch extends FlrError {
-  const OperatorWidthMismatch(
-      SyntaxNode rootNode, int leftWidth, int rightWidth)
+class UnsupportedUnaryOperator extends FlrError {
+  UnsupportedUnaryOperator(
+      OperatorExpression rootNode, String operator, String type)
       : super._(
-            'Operator width mismatch',
-            'The width of the left and right operands of the operator do not match. Left: $leftWidth, Right: $rightWidth',
+            'Unsupported unary operator',
+            'The operator "$operator" is not supported for type $type',
+            rootNode,
+            1);
+}
+
+class SelectNotSupported extends FlrError {
+  const SelectNotSupported(SyntaxNode rootNode, String type)
+      : super._(
+            'Select used on unsupported type',
+            'Select is not supported for type $type, only for int and bits',
             rootNode,
             1);
 }
@@ -101,5 +111,81 @@ class UnassignedWireInBranch extends FlrError {
             'Wire unnasigned in branch',
             'A wire is left unnasigned under a branch within an assign statement.',
             rootNode,
-            2);
+            1);
+}
+
+class MissingWidth extends FlrError {
+  MissingWidth(TypeExpression typeExpression)
+      : super._(
+            'Missing width',
+            'The type "${typeExpression.name}" requires a width, but none was provided.',
+            typeExpression,
+            1);
+}
+
+class UnknownType extends FlrError {
+  UnknownType(TypeExpression typeExpression)
+      : super._(
+            'Unknown type',
+            'Could not find the type "${typeExpression.name}".',
+            typeExpression,
+            1);
+}
+
+class UnknownIdentifier extends FlrError {
+  UnknownIdentifier(IdentifierExpression rootNode)
+      : super._('Unknown identifier',
+            'Could not find the identifier "${rootNode.value}".', rootNode, 1);
+}
+
+class InputWithValue extends FlrError {
+  InputWithValue(SyntaxNode rootNode)
+      : super._('Input with value',
+            'Inputs cannot have a value assigned to them.', rootNode, 1);
+}
+
+class IncompatibleAssignment extends FlrError {
+  IncompatibleAssignment(
+      SyntaxNode rootNode, String valueType, String targetType)
+      : super._(
+            'Incompatible assignment',
+            'The assigned value of type "$valueType" is not compatible with the target of type $targetType.',
+            rootNode,
+            1);
+}
+
+class SequentialMissingClock extends FlrError {
+  SequentialMissingClock(SyntaxNode rootNode)
+      : super._('Sequential missing clock',
+            'Sequential blocks must have a clock.', rootNode, 1);
+}
+
+class IncorrectType extends FlrError {
+  IncorrectType(SyntaxNode rootNode, String expected, String actual)
+      : super._('Incorrect type',
+            'Expected type "$expected", but got "$actual".', rootNode, 1);
+}
+
+class DifferentTypeMux extends FlrError {
+  DifferentTypeMux(SyntaxNode rootNode, String type1, String type2)
+      : super._(
+            'Different type mux',
+            'Mux inputs must be the same type, but got $type1 and $type2.',
+            rootNode,
+            1);
+}
+
+class MultiAssignment extends FlrError {
+  MultiAssignment(SyntaxNode rootNode)
+      : super._('Multi assignment',
+            'Cannot assign to the same wire more than once.', rootNode, 1);
+}
+
+class SelectOutOfBounds extends FlrError {
+  SelectOutOfBounds(SyntaxNode rootNode, int index, int width)
+      : super._(
+            'Select out of bounds',
+            'Select index $index is out of bounds for width $width.',
+            rootNode,
+            1);
 }
