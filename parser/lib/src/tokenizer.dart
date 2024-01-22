@@ -323,6 +323,9 @@ class Tokenizer implements Iterator<Token> {
         return OperatorToken(_takenSpan, Operator.greaterThanOrEqual);
       }
       if (_input.takeCharIf('>')) {
+        if (_input.takeCharIf('>')) {
+          return OperatorToken(_takenSpan, Operator.rightShiftArithmetic);
+        }
         return OperatorToken(_takenSpan, Operator.rightShift);
       }
       return OperatorToken(_takenSpan, Operator.greaterThan);

@@ -54,6 +54,7 @@ enum Operator {
   bitNot,
   leftShift,
   rightShift,
+  rightShiftArithmetic,
   cat,
 }
 
@@ -78,6 +79,7 @@ const operatorSymbols = {
   Operator.bitNot: '~',
   Operator.leftShift: '<<',
   Operator.rightShift: '>>',
+  Operator.rightShiftArithmetic: '>>>',
   Operator.cat: '##',
 };
 

@@ -52,6 +52,7 @@ PL _collapseForPrecedence(Operator operator) {
 
     case Operator.leftShift:
     case Operator.rightShift:
+    case Operator.rightShiftArithmetic:
       return PL.shift;
 
     case Operator.bitAnd:
