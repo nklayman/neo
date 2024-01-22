@@ -1,4 +1,5 @@
 import 'package:flr_parser/flr_parser.dart';
+import 'package:flr_parser/src/precedence.dart';
 import 'package:flr_parser/src/tokenizer.dart';
 import 'package:source_span/source_span.dart';
 
@@ -155,7 +156,7 @@ class Parser {
     return null;
   }
 
-  Expression _parseExpression({stopAtBrace = false}) {
+  Expression _parseExpression({stopAtBrace = false, Operator? prevOperator}) {
     // Handle blocks
     final startSpan = _tokenizer.current.span;
     if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
@@ -190,7 +191,7 @@ class Parser {
         left = IdentifierExpression(target);
       }
     } else {
-      left = _parseTerm();
+      left = _parseInnerExpression();
     }
 
     while (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
@@ -217,19 +218,36 @@ class Parser {
       return TernaryExpression(spanToEnd(left), left, trueBranch, falseBranch);
     }
 
-    if (_tokenizer.current is OperatorToken) {
+    while (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
-      _tokenizer.moveNext();
 
-      final right = _parseExpression();
+      final Precedence precedence;
+      if (prevOperator != null) {
+        precedence = comparePrecedence(prevOperator, operator);
+      } else {
+        precedence = Precedence.right;
+      }
 
-      return OperatorExpression(spanToEnd(left), operator, left, right);
+      if (precedence == Precedence.left) {
+        break;
+      } else {
+        _tokenizer.moveNext();
+        final right =
+            _parseExpression(stopAtBrace: stopAtBrace, prevOperator: operator);
+        left = OperatorExpression(spanToEnd(left), operator, left, right);
+
+        // Report the error later so it spans the right hand side as well
+        if (precedence == Precedence.ambiguous) {
+          _tokenizer.errors
+              .add(AmbiguousOperatorPrecedence(operator, spanToEnd(left)));
+        }
+      }
     }
 
     return left;
   }
 
-  Expression _parseTerm() {
+  Expression _parseInnerExpression() {
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       final exp = _parseExpression();
       _tokenizer.requireSymbol(Symbol.rightParenthesis);

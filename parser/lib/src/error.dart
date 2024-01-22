@@ -33,3 +33,11 @@ class MissingModuleBody extends ParseError {
   MissingModuleBody(FileSpan span)
       : super._('Missing module body', 'A module must have a body.', span);
 }
+
+class AmbiguousOperatorPrecedence extends ParseError {
+  AmbiguousOperatorPrecedence(Operator operator, FileSpan span)
+      : super._(
+            'Ambiguous operator precedence',
+            'The operator ${operatorSymbols[operator]} is ambiguous in this context.',
+            span);
+}
