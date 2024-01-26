@@ -89,17 +89,25 @@ class InstantiatedModule extends Module {
                 errors.add(InputWithValue(statement));
               }
 
-              _modScope[statement.name] = newWire.makeInput(this);
-              io[statement.name] = newWire;
-            case VarClass.output:
-              _modScope[statement.name] = newWire.makeOutput(this);
-              if (statement.value != null) {
-                final value =
-                    _resolveBasicExpression(_modScope, statement.value!);
-                attemptAssign(newWire, value, statement);
+              if (tryInput(newWire.name!) != null) {
+                errors.add(DuplicateInput(statement));
+              } else {
+                _modScope[statement.name] = newWire.makeInput(this);
+                io[statement.name] = newWire;
               }
-              // Expose outputs so they can be connected by other modules
-              io[statement.name] = _modScope[statement.name]!;
+            case VarClass.output:
+              if (tryOutput(newWire.name!) != null) {
+                errors.add(DuplicateOutput(statement));
+              } else {
+                _modScope[statement.name] = newWire.makeOutput(this);
+                if (statement.value != null) {
+                  final value =
+                      _resolveBasicExpression(_modScope, statement.value!);
+                  attemptAssign(newWire, value, statement);
+                }
+                // Expose outputs so they can be connected by other modules
+                io[statement.name] = _modScope[statement.name]!;
+              }
             case VarClass.logic:
               if (statement.value != null) {
                 final value =

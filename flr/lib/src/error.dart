@@ -189,3 +189,21 @@ class SelectOutOfBounds extends FlrError {
             rootNode,
             1);
 }
+
+class DuplicateOutput extends FlrError {
+  DuplicateOutput(DeclarationStatement rootNode)
+      : super._(
+            'Duplicate output',
+            'Output ${rootNode.name} is already defined in this module.',
+            rootNode,
+            1);
+}
+
+class DuplicateInput extends FlrError {
+  DuplicateInput(DeclarationStatement rootNode)
+      : super._(
+            'Duplicate input',
+            'Input ${rootNode.name} is already defined in this module.',
+            rootNode,
+            1);
+}
