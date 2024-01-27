@@ -310,6 +310,22 @@ class InstantiatedModule extends Module {
       case OperatorExpression():
         final op = exp.operator;
         final left = _resolveBasicExpression(logicScope, exp.left);
+
+        // Repeat is special because rhs must be a constant expression
+        if (op == Operator.repeat) {
+          if (exp.right is! NumberExpression) {
+            errors.add(NonConstRepeat(exp.right));
+            return Invalid();
+          }
+          final right = exp.right as NumberExpression;
+          if (left is Bits) {
+            return left.cloneTypeWithLogic(left.logic.replicate(right.value));
+          } else {
+            errors.add(UnsupportedOperator(exp, "#*", left.typeString(), null));
+            return Invalid();
+          }
+        }
+
         final right = _resolveBasicExpression(logicScope, exp.right);
         // TODO: Unary operators
         HardwareVar? opResult =

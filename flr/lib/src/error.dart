@@ -78,20 +78,12 @@ class IllegalComplexExpression extends FlrError {
 
 class UnsupportedOperator extends FlrError {
   UnsupportedOperator(
-      OperatorExpression rootNode, String operator, String type1, String type2)
+      OperatorExpression rootNode, String operator, String type1, String? type2)
       : super._(
             'Unsupported operator',
-            'The operator "$operator" is not supported between $type1 and $type2',
-            rootNode,
-            1);
-}
-
-class UnsupportedUnaryOperator extends FlrError {
-  UnsupportedUnaryOperator(
-      OperatorExpression rootNode, String operator, String type)
-      : super._(
-            'Unsupported unary operator',
-            'The operator "$operator" is not supported for type $type',
+            type2 != null
+                ? 'The operator "$operator" is not supported between $type1 and $type2'
+                : 'The operator "$operator" is not supported for type $type1',
             rootNode,
             1);
 }
@@ -212,6 +204,12 @@ class NonConstIndex extends FlrError {
   NonConstIndex(SyntaxNode rootNode)
       : super._('Non-const index', 'Index must be a constant expression.',
             rootNode, 1);
+}
+
+class NonConstRepeat extends FlrError {
+  NonConstRepeat(SyntaxNode rootNode)
+      : super._('Non-const repeat',
+            'Repeat count must be a constant expression.', rootNode, 1);
 }
 
 class IndexNotSupported extends FlrError {

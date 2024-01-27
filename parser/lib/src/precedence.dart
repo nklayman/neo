@@ -19,7 +19,8 @@ enum PL {
   bitOr,
   bitXor,
   unary,
-  cat
+  cat,
+  repeat,
 }
 
 // Convert operators to common one of same precedence
@@ -27,6 +28,9 @@ PL _collapseForPrecedence(Operator operator) {
   switch (operator) {
     case Operator.assign:
       return PL.assign;
+
+    case Operator.repeat:
+      return PL.repeat;
 
     case Operator.plus:
     case Operator.minus:
@@ -78,13 +82,17 @@ Precedence comparePrecedence(Operator left, Operator right) {
   switch (leftp) {
     case PL.assign:
       return Precedence.right;
+    case PL.repeat:
+      return Precedence.left;
     case PL.cat:
       return switch (rightp) {
         PL.cat => Precedence.left,
+        PL.repeat => Precedence.right,
         _ => Precedence.ambiguous,
       };
     case PL.multiply:
       return switch (rightp) {
+        PL.repeat => Precedence.right,
         PL.add || PL.multiply => Precedence.left,
         PL.compare || PL.and || PL.or => Precedence.left,
         _ => Precedence.ambiguous,
@@ -92,27 +100,31 @@ Precedence comparePrecedence(Operator left, Operator right) {
     case PL.add:
       return switch (rightp) {
         PL.add => Precedence.left,
-        PL.multiply => Precedence.right,
+        PL.multiply || PL.repeat => Precedence.right,
         PL.compare || PL.and || PL.or => Precedence.left,
         _ => Precedence.ambiguous,
       };
     case PL.bitAnd:
       return switch (rightp) {
+        PL.repeat => Precedence.right,
         PL.bitAnd || PL.compare || PL.and || PL.or => Precedence.left,
         _ => Precedence.ambiguous,
       };
     case PL.bitOr:
       return switch (rightp) {
+        PL.repeat => Precedence.right,
         PL.bitOr || PL.compare || PL.and || PL.or => Precedence.left,
         _ => Precedence.ambiguous,
       };
     case PL.bitXor:
       return switch (rightp) {
+        PL.repeat => Precedence.right,
         PL.bitXor => Precedence.left,
         _ => Precedence.ambiguous,
       };
     case PL.shift:
       return switch (rightp) {
+        PL.repeat => Precedence.right,
         PL.compare || PL.and || PL.or => Precedence.left,
         _ => Precedence.ambiguous,
       };
@@ -120,6 +132,7 @@ Precedence comparePrecedence(Operator left, Operator right) {
       return switch (rightp) {
         PL.add ||
         PL.multiply ||
+        PL.repeat ||
         PL.shift ||
         PL.bitAnd ||
         PL.bitOr ||
@@ -132,6 +145,7 @@ Precedence comparePrecedence(Operator left, Operator right) {
       return switch (rightp) {
         PL.add ||
         PL.multiply ||
+        PL.repeat ||
         PL.compare ||
         PL.shift ||
         PL.bitAnd ||
@@ -145,6 +159,7 @@ Precedence comparePrecedence(Operator left, Operator right) {
       return switch (rightp) {
         PL.add ||
         PL.multiply ||
+        PL.repeat ||
         PL.compare ||
         PL.shift ||
         PL.bitAnd ||
