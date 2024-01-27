@@ -67,6 +67,8 @@ class Bits extends HardwareVar {
   }
 
   final _operations = <Operator, Function(Logic, Logic)>{
+    Operator.and: (a, b) => a & b, // Limited to 1 bit only (see below)
+    Operator.or: (a, b) => a | b, // Limited to 1 bit only (see below)
     Operator.bitAnd: (a, b) => a & b,
     Operator.bitOr: (a, b) => a | b,
     Operator.bitXor: (a, b) => a ^ b,
@@ -79,15 +81,13 @@ class Bits extends HardwareVar {
     Operator.cat: (a, b) => [a, b].swizzle(),
   };
 
-  final _bitResultOperations = [
-    Operator.equal,
-    Operator.notEqual,
-  ];
-
   @override
   Bits? operation(Operator op, HardwareVar other) {
     if (other is Bits) {
       if (op != Operator.cat && other.width != width) {
+        return null;
+      }
+      if ((op == Operator.and || op == Operator.or) && width != 1) {
         return null;
       }
       if (!_operations.containsKey(op)) {
@@ -119,9 +119,7 @@ class Int extends Bits {
     return other is Invalid;
   }
 
-  @override
-  get _operations => <Operator, Function(Logic, Logic)>{
-        ...super._operations,
+  final _intOperations = <Operator, Function(Logic, Logic)>{
         Operator.plus: (a, b) => a + b,
         Operator.minus: (a, b) => a - b,
         Operator.multiply: (a, b) => a * b,
@@ -131,30 +129,25 @@ class Int extends Bits {
         Operator.lessThanOrEqual: (a, b) => a.lte(b),
         Operator.greaterThan: (a, b) => a > b,
         Operator.greaterThanOrEqual: (a, b) => a >= b,
+    Operator.cat: (a, b) => [a, b].swizzle(),
       };
 
   @override
-  get _bitResultOperations => [
-        ...super._bitResultOperations,
-        Operator.lessThan,
-        Operator.lessThanOrEqual,
-        Operator.greaterThan,
-        Operator.greaterThanOrEqual,
-      ];
-
-  @override
-  Int? operation(Operator op, HardwareVar other) {
-    if (other is Int) {
-      if (op != Operator.cat && other.width != width) {
-        return null;
+  Bits? operation(Operator op, HardwareVar other) {
+    if (other is Int &&
+        (op == Operator.cat || other.width == width) &&
+        _intOperations.containsKey(op)) {
+      final result = _intOperations[op]!(logic, other.logic);
+      if (result.width == 1) {
+        // Comparisons return a single bit, which shouldn't be an int
+        return Bits.fromLogic(result);
+      } else {
+        return Int.fromLogic(result);
       }
-      if (!_operations.containsKey(op)) {
-        return null;
-      }
-      final result = _operations[op]!(logic, other.logic);
-      return Int.fromLogic(result);
     }
-    return null;
+
+    // An Int supports all the operations that Bits supports
+    return super.operation(op, other);
   }
 }
 
