@@ -50,7 +50,7 @@
 		"type-identifier": {
 			"patterns": [
 				{
-					"match": "(?<!\\$)\\b(bits|int)\\b(?!\\$)",
+					"match": "(?<!\\$)\\b(bits|int|clock)\\b(?!\\$)",
 					"name": "support.type.primitive.flr"
 				}
 			]
