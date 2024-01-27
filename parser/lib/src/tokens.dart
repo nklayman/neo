@@ -135,7 +135,8 @@ const keywords = [
   'assign',
   'comb',
   'on',
-  'case'
+  'case',
+  'as'
 ];
 
 class KeywordToken extends Token {

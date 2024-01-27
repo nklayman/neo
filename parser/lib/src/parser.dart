@@ -303,12 +303,21 @@ class Parser {
       ret = SelectExpression(spanToEnd(ret), ret, selections);
     }
 
+    // Casts
+
+    if (_tokenizer.takeIfKeyword("as")) {
+      final type = _parseTypeExpression();
+      if (type != null) {
+        ret = CastExpression(spanToEnd(ret), ret, type);
+      }
+    }
+
     // Ternaries
     if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
       final trueBranch = _parseExpression();
       _tokenizer.requireSymbol(Symbol.colon);
       final falseBranch = _parseExpression();
-      return TernaryExpression(spanToEnd(ret), ret, trueBranch, falseBranch);
+      ret = TernaryExpression(spanToEnd(ret), ret, trueBranch, falseBranch);
     }
 
     return ret;
@@ -485,6 +494,17 @@ class IndexExpression extends Expression {
 
   @override
   String toString() => "$base[$index]";
+}
+
+class CastExpression extends Expression {
+  final Expression exp;
+
+  final TypeExpression type;
+
+  CastExpression(FileSpan span, this.exp, this.type) : super(span);
+
+  @override
+  String toString() => "$exp as $type";
 }
 
 class CaseExpression extends Expression {

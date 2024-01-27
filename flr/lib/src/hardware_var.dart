@@ -54,6 +54,14 @@ sealed class HardwareVar {
   HardwareVar index(int i) {
     throw IndexFailureReason.notArray;
   }
+
+  HardwareVar? castTo(HardwareVar desired) {
+    if (desired.width == width) {
+      return desired.cloneTypeWithLogic(logic);
+    } else {
+      return null;
+    }
+  }
 }
 
 class Bits extends HardwareVar {
@@ -281,6 +289,11 @@ class Invalid implements HardwareVar {
 
   @override
   Invalid index(int i) {
+    return this;
+  }
+
+  @override
+  HardwareVar castTo(HardwareVar desired) {
     return this;
   }
 }

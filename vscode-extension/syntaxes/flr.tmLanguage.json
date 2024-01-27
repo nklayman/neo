@@ -44,6 +44,10 @@
 				{
 				"name": "storage.type.flr",
 				"match": "\\b(module|input|output|logic)\\b"
+				},
+				{
+				"name": "keyword.cast.flr",
+				"match": "\\b(as)\\b"
 				}
 			]
 		},

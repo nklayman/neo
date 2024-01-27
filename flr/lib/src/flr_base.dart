@@ -292,6 +292,21 @@ class InstantiatedModule extends Module {
         return Int.fromLogic(logic);
       case IdentifierExpression() || IndexExpression():
         return _getFromScope(logicScope, exp) ?? Invalid();
+      case CastExpression():
+        final value = _resolveBasicExpression(logicScope, exp.exp);
+        final desiredType = resolveType(exp.type, "");
+        if (desiredType == null) {
+          return Invalid();
+        } else {
+          final casted = value.castTo(desiredType);
+          if (casted == null) {
+            errors.add(
+                InvalidCast(exp, value.typeString(), desiredType.typeString()));
+            return Invalid();
+          } else {
+            return casted;
+          }
+        }
       case OperatorExpression():
         final op = exp.operator;
         final left = _resolveBasicExpression(logicScope, exp.left);

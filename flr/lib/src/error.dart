@@ -243,3 +243,9 @@ class NonAssignmentExpression extends FlrError {
             rootNode,
             1);
 }
+
+class InvalidCast extends FlrError {
+  InvalidCast(SyntaxNode rootNode, String from, String to)
+      : super._('Invalid cast', 'Cannot cast from type $from to type $to.',
+            rootNode, 1);
+}
