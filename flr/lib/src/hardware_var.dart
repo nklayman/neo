@@ -32,6 +32,9 @@ sealed class HardwareVar {
   bool canAssignFrom(HardwareVar other);
 
   bool assignFrom(HardwareVar other) {
+    if (other is Invalid) {
+      return true;
+    }
     if (canAssignFrom(other)) {
       logic <= other.logic;
       return true;
