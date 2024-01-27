@@ -88,8 +88,6 @@ class Parser {
 
     final exp = _parseExpression();
     if (exp is BlockExpression) {
-      assert(exp.returnExpression == null);
-
       if (name != null) {
         return ParsedModule(name, parameters, exp.statements);
       }
@@ -116,11 +114,11 @@ class Parser {
       // If there wasn't a declared type or the type was invalid, default to bits{1}
       if (type == null) {
         final span = _tokenizer.prevSpan.end.pointSpan();
-        type = TypeExpression(span, "bits", 1, []);
+        type = TypeExpression(span, "bits", 1, [], null);
       }
 
       Expression? value;
-      if (_tokenizer.takeIfSymbol(Symbol.equal)) {
+      if (_tokenizer.takeIfOperator(Operator.assign)) {
         value = _parseExpression();
       }
 
@@ -157,66 +155,7 @@ class Parser {
   }
 
   Expression _parseExpression({stopAtBrace = false, Operator? prevOperator}) {
-    // Handle blocks
-    final startSpan = _tokenizer.current.span;
-    if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-      final statements = <Statement>[];
-      while (!_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
-        final statement = _parseStatement();
-        if (statement != null) {
-          statements.add(statement);
-        } else {
-          final exp = _parseExpression();
-          if (_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
-            return BlockExpression(spanToEnd(startSpan), statements, exp);
-          } else {
-            _tokenizer.requireSymbol(Symbol.semicolon);
-            statements.add(ExpressionStatement(spanToEnd(exp), exp));
-          }
-        }
-      }
-      return BlockExpression(spanToEnd(startSpan), statements, null);
-    }
-    Expression left;
-
-    // Check for assignments
-    if (_tokenizer.current is IdentifierToken) {
-      final target = (_tokenizer.current as IdentifierToken);
-      _tokenizer.moveNext();
-      if (_tokenizer.takeIfSymbol(Symbol.equal)) {
-        final value = _parseExpression();
-        return AssignmentExpression(
-            spanToEnd(target), IdentifierExpression(target), value);
-      } else {
-        left = IdentifierExpression(target);
-      }
-    } else {
-      left = _parseInnerExpression();
-    }
-
-    while (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-      final selections = <(int, int?)>[];
-      do {
-        final start = _tokenizer.takeNumber();
-        if (start == null) {
-          break;
-        }
-        int? end;
-        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-          end = _tokenizer.takeNumber();
-        }
-        selections.add((start, end));
-      } while (_tokenizer.takeIfSymbol(Symbol.comma));
-      _tokenizer.requireSymbol(Symbol.rightBrace);
-      left = SelectExpression(spanToEnd(left), left, selections);
-    }
-
-    if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
-      final trueBranch = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.colon);
-      final falseBranch = _parseExpression();
-      return TernaryExpression(spanToEnd(left), left, trueBranch, falseBranch);
-    }
+    var left = _parseInnerExpression(stopAtBrace: stopAtBrace);
 
     while (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
@@ -234,7 +173,11 @@ class Parser {
         _tokenizer.moveNext();
         final right =
             _parseExpression(stopAtBrace: stopAtBrace, prevOperator: operator);
-        left = OperatorExpression(spanToEnd(left), operator, left, right);
+        if (operator == Operator.assign) {
+          left = AssignmentExpression(spanToEnd(left), left, right);
+        } else {
+          left = OperatorExpression(spanToEnd(left), operator, left, right);
+        }
 
         // Report the error later so it spans the right hand side as well
         if (precedence == Precedence.ambiguous) {
@@ -247,71 +190,137 @@ class Parser {
     return left;
   }
 
-  Expression _parseInnerExpression() {
+  Expression _parseInnerExpression({bool stopAtBrace = false}) {
+    Expression ret;
+
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+      // Handle parenthesis
       final exp = _parseExpression();
       _tokenizer.requireSymbol(Symbol.rightParenthesis);
-      return exp;
-    }
-
-    var token = _tokenizer.current;
-    _tokenizer.moveNext();
-
-    if (token is NumberToken) {
-      int? width;
-      if (_tokenizer.takeIfSymbol(Symbol.hash)) {
-        width = _tokenizer.takeIfNumber() ?? -1; // -1 indicates auto width
-      }
-      return NumberExpression(spanToEnd(token), token.value, width);
-    }
-    if (token is StringToken) {
-      return BitStringExpression(token.span, token.value);
-    }
-    if (token is IdentifierToken) {
-      return IdentifierExpression(token);
-    }
-    if (token is KeywordToken) {
-      if (token.keyword == "if") {
-        // Stopping at the brace allows the condition to not be wrapped in parens
-        final condition = _parseExpression(stopAtBrace: true);
-        final trueBranch = _parseExpression();
-        Expression? falseBranch;
-        if (_tokenizer.takeIfKeyword("else")) {
-          falseBranch = _parseExpression();
+      ret = exp;
+    } else if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+      // Handle blocks
+      final startSpan = _tokenizer.current.span;
+      final statements = <Statement>[];
+      while (!_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
+        final statement = _parseStatement();
+        if (statement != null) {
+          statements.add(statement);
+        } else {
+          final exp = _parseExpression();
+          if (_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
+            return BlockExpression(spanToEnd(startSpan), statements, exp);
+          } else {
+            _tokenizer.requireSymbol(Symbol.semicolon);
+            statements.add(ExpressionStatement(spanToEnd(exp), exp));
+          }
         }
-        return IfExpression(
-            spanToEnd(token), condition, trueBranch, falseBranch);
-      } else if (token.keyword == "case") {
-        final exp = _parseExpression(stopAtBrace: true);
-        _tokenizer.requireSymbol(Symbol.leftBrace);
-        final cases = <(int, Expression)>[];
-        do {
-          // Allow trailing comma
-          if (_tokenizer.current is SymbolToken &&
-              (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
-            break;
-          }
+      }
+      ret = BlockExpression(spanToEnd(startSpan), statements, null);
+    } else {
+      var token = _tokenizer.current;
+      _tokenizer.moveNext();
 
-          final caseValue = _tokenizer.takeNumber();
-          if (caseValue == null) {
-            break;
+      switch (token) {
+        case IdentifierToken():
+          ret = IdentifierExpression(token);
+
+        case NumberToken():
+          int? width;
+          if (_tokenizer.takeIfSymbol(Symbol.hash)) {
+            width = _tokenizer.takeIfNumber() ?? -1; // -1 indicates auto width
           }
-          _tokenizer.requireSymbol(Symbol.fatArrow);
-          final caseExp = _parseExpression();
-          cases.add((caseValue, caseExp));
-        } while (_tokenizer.takeIfSymbol(Symbol.comma));
-        _tokenizer.requireSymbol(Symbol.rightBrace);
-        return CaseExpression(spanToEnd(token), exp, cases);
+          ret = NumberExpression(spanToEnd(token), token.value, width);
+
+        case StringToken():
+          ret = BitStringExpression(token.span, token.value);
+
+        case KeywordToken():
+          if (token.keyword == "if") {
+            // Stopping at the brace allows the condition to not be wrapped in parens
+            final condition = _parseExpression(stopAtBrace: true);
+            final trueBranch = _parseExpression();
+            Expression? falseBranch;
+            if (_tokenizer.takeIfKeyword("else")) {
+              falseBranch = _parseExpression();
+            }
+            ret = IfExpression(
+                spanToEnd(token), condition, trueBranch, falseBranch);
+          } else if (token.keyword == "case") {
+            final exp = _parseExpression(stopAtBrace: true);
+            _tokenizer.requireSymbol(Symbol.leftBrace);
+            final cases = <(int, Expression)>[];
+            do {
+              // Allow trailing comma
+              if (_tokenizer.current is SymbolToken &&
+                  (_tokenizer.current as SymbolToken).symbol ==
+                      Symbol.rightBrace) {
+                break;
+              }
+
+              final caseValue = _tokenizer.takeNumber();
+              if (caseValue == null) {
+                break;
+              }
+              _tokenizer.requireSymbol(Symbol.fatArrow);
+              final caseExp = _parseExpression();
+              cases.add((caseValue, caseExp));
+            } while (_tokenizer.takeIfSymbol(Symbol.comma));
+            _tokenizer.requireSymbol(Symbol.rightBrace);
+            ret = CaseExpression(spanToEnd(token), exp, cases);
+          } else {
+            continue invalid;
+          }
+        invalid:
+        default:
+          _tokenizer.unexpected("constant, identifier, or if/case statement",
+              actual: token);
+          // TODO: take till terminator?
+          ret = InvalidExpression(token.span);
       }
     }
-    _tokenizer.unexpected("constant, identifier, or if/case statement",
-        actual: token);
-    // TODO: take till terminator?
-    return InvalidExpression(token.span);
+
+    while (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
+      final index = _parseExpression();
+      _tokenizer.requireSymbol(Symbol.rightBracket);
+      ret = IndexExpression(spanToEnd(ret), ret, index);
+    }
+
+    while (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+      final selections = <(int, int?)>[];
+      do {
+        final start = _tokenizer.takeNumber();
+        if (start == null) {
+          break;
+        }
+        int? end;
+        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+          end = _tokenizer.takeNumber();
+        }
+        selections.add((start, end));
+      } while (_tokenizer.takeIfSymbol(Symbol.comma));
+      _tokenizer.requireSymbol(Symbol.rightBrace);
+      ret = SelectExpression(spanToEnd(ret), ret, selections);
+    }
+
+    // Ternaries
+    if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
+      final trueBranch = _parseExpression();
+      _tokenizer.requireSymbol(Symbol.colon);
+      final falseBranch = _parseExpression();
+      return TernaryExpression(spanToEnd(ret), ret, trueBranch, falseBranch);
+    }
+
+    return ret;
   }
 
   // Recursively parse a type expression
   TypeExpression? _parseTypeExpression() {
+    var isArray = false;
+    if (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
+      isArray = true;
+    }
+
     final name = _tokenizer.takeIdent();
     if (name == null) {
       return null;
@@ -335,7 +344,15 @@ class Parser {
       _tokenizer.requireOperator(Operator.greaterThan);
     }
 
-    return TypeExpression(spanToEnd(name), name.value, width, children);
+    int? arrayLength;
+    if (isArray) {
+      _tokenizer.requireSymbol(Symbol.semicolon);
+      arrayLength = _tokenizer.takeNumber();
+      _tokenizer.requireSymbol(Symbol.rightBracket);
+    }
+
+    return TypeExpression(
+        spanToEnd(name), name.value, width, children, arrayLength);
   }
 }
 
@@ -408,7 +425,7 @@ class BitStringExpression extends Expression {
 }
 
 class AssignmentExpression extends Expression {
-  final IdentifierExpression target;
+  final Expression target;
 
   final Expression value;
 
@@ -457,6 +474,17 @@ class SelectExpression extends Expression {
         .join(", ");
     return "select ($value) $selectionsString";
   }
+}
+
+class IndexExpression extends Expression {
+  final Expression base;
+
+  final Expression index;
+
+  IndexExpression(FileSpan span, this.base, this.index) : super(span);
+
+  @override
+  String toString() => "$base[$index]";
 }
 
 class CaseExpression extends Expression {
@@ -536,10 +564,12 @@ class LogicStatement extends Statement {
 class TypeExpression extends SyntaxNode {
   final String name;
   final int? width;
+  final int? arrayLength;
 
   final List<TypeExpression> children;
 
-  TypeExpression(FileSpan span, this.name, this.width, this.children)
+  TypeExpression(
+      FileSpan span, this.name, this.width, this.children, this.arrayLength)
       : super(span);
 
   @override

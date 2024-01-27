@@ -207,3 +207,39 @@ class DuplicateInput extends FlrError {
             rootNode,
             1);
 }
+
+class NonConstIndex extends FlrError {
+  NonConstIndex(SyntaxNode rootNode)
+      : super._('Non-const index', 'Index must be a constant expression.',
+            rootNode, 1);
+}
+
+class IndexNotSupported extends FlrError {
+  IndexNotSupported(SyntaxNode rootNode, String type)
+      : super._('Index not supported',
+            'Indexing is not supported for type $type.', rootNode, 1);
+}
+
+class IndexOutOfBounds extends FlrError {
+  IndexOutOfBounds(SyntaxNode rootNode, int index)
+      : super._('Index out of bounds', 'Index $index is out of bounds.',
+            rootNode, 1);
+}
+
+class UnexpectedNonIdentifier extends FlrError {
+  UnexpectedNonIdentifier(SyntaxNode rootNode)
+      : super._(
+            'Unexpected non-identifier',
+            'Expected an identifier or element/field access, but got ${rootNode.runtimeType}.',
+            rootNode,
+            1);
+}
+
+class NonAssignmentExpression extends FlrError {
+  NonAssignmentExpression(SyntaxNode rootNode)
+      : super._(
+            'Non-assignment expression following assign keyword',
+            'Expected an assignment expression, but got ${rootNode.runtimeType}.',
+            rootNode,
+            1);
+}

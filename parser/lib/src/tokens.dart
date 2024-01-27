@@ -34,6 +34,7 @@ class StringToken extends Token {
 }
 
 enum Operator {
+  assign,
   plus,
   minus,
   multiply,
@@ -59,6 +60,7 @@ enum Operator {
 }
 
 const operatorSymbols = {
+  Operator.assign: '=',
   Operator.plus: '+',
   Operator.minus: '-',
   Operator.multiply: '*',
@@ -99,7 +101,6 @@ enum Symbol {
   rightBracket,
   leftBrace,
   rightBrace,
-  equal,
   comma,
   dot,
   colon,

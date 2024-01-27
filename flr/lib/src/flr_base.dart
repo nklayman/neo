@@ -37,12 +37,42 @@ class InstantiatedModule extends Module {
     await super.build();
   }
 
-  HardwareVar? _getFromScope(HardwareScope scope, IdentifierExpression name) {
-    if (scope.containsKey(name.value)) {
-      return scope[name.value];
-    } else {
-      errors.add(UnknownIdentifier(name));
-      return null;
+  HardwareVar? _getFromScope(HardwareScope scope, Expression target) {
+    switch (target) {
+      case IdentifierExpression():
+        if (scope.containsKey(target.value)) {
+          return scope[target.value]!;
+        } else {
+          errors.add(UnknownIdentifier(target));
+          return null;
+        }
+      case IndexExpression():
+        final base = _resolveBasicExpression(scope, target.base);
+
+        final index = target.index;
+        if (index is! NumberExpression) {
+          errors.add(NonConstIndex(target));
+          return null;
+        }
+
+        if (base is Invalid) {
+          return null;
+        } else {
+          try {
+            return base.index(index.value);
+          } on IndexFailureReason catch (reason) {
+            switch (reason) {
+              case IndexFailureReason.notArray:
+                errors.add(IndexNotSupported(target, base.typeString()));
+              case IndexFailureReason.outOfBounds:
+                errors.add(IndexOutOfBounds(target, index.value));
+            }
+            return null;
+          }
+        }
+      default:
+        errors.add(UnexpectedNonIdentifier(target));
+        return null;
     }
   }
 
@@ -56,24 +86,30 @@ class InstantiatedModule extends Module {
   }
 
   HardwareVar? resolveType(TypeExpression type, String name) {
+    final HardwareVar base;
     switch (type.name) {
       case "int":
         if (type.width == null) {
           errors.add(MissingWidth(type));
           return null;
         }
-        return Int(type.width!, name: name);
+        base = Int(type.width!, name: name);
       case "bits":
         if (type.width == null) {
           errors.add(MissingWidth(type));
           return null;
         }
-        return Bits(type.width!, name: name);
+        base = Bits(type.width!, name: name);
       case "clock":
-        return Clock(name: name);
+        base = Clock(name: name);
       case _:
         errors.add(UnknownType(type));
         return null;
+    }
+    if (type.arrayLength != null) {
+      return Array(base, type.arrayLength!, name: name);
+    } else {
+      return base;
     }
   }
 
@@ -119,33 +155,22 @@ class InstantiatedModule extends Module {
         }
 
       case LogicStatement():
-        final Expression exp;
-        if (statement.exp is BlockExpression) {
-          exp = statement.exp;
-        } else {
-          // Treat the expression as a statement to ignore the return value
-          exp = BlockExpression(statement.exp.span,
-              [ExpressionStatement(statement.exp.span, statement.exp)], null);
-        }
         switch (statement.type) {
           case LogicType.staticAssign:
-            var assignments = _computeExpressionAssignments(_modScope, exp);
-            for (final entry in assignments.entries) {
-              final name = entry.key;
-              final value = entry.value.$1;
-              final references = entry.value.$2;
-              final target = _modScope[name];
-              if (target == null) {
-                for (final ref in references) {
-                  errors.add(UnknownIdentifier(ref));
-                }
-              } else {
+            // TODO: We could support block assignments
+            if (statement.exp is! AssignmentExpression) {
+              errors.add(NonAssignmentExpression(statement.exp));
+            } else {
+              final exp = statement.exp as AssignmentExpression;
+              final target = _getFromScope(_modScope, exp.target);
+              final value = _resolveBasicExpression(_modScope, exp.value);
+              if (target != null) {
                 attemptAssign(target, value, statement);
               }
             }
           case LogicType.comb || LogicType.sequential:
             final assignments =
-                _computeConditionalAssignments(_modScope, exp, null);
+                _computeConditionalAssignments(_modScope, statement.exp, null);
             if (statement.type == LogicType.comb) {
               Combinational([assignments]);
             } else {
@@ -169,110 +194,6 @@ class InstantiatedModule extends Module {
       case ExpressionStatement():
         errors.add(TopLevelExpression(statement));
     }
-  }
-
-  Map<String, (HardwareVar, List<IdentifierExpression>)>
-      _computeExpressionAssignments(HardwareScope logicScope, Expression exp,
-          {IdentifierExpression? returnTarget}) {
-    Map<String, (HardwareVar, List<IdentifierExpression>)> assignments = {};
-    if (exp is IfExpression) {
-      assignments = _parseAssignmentIf(logicScope, exp, returnTarget);
-    } else if (exp is BlockExpression) {
-      for (var statement in exp.statements) {
-        switch (statement) {
-          case ExpressionStatement():
-            var subAssignments =
-                _computeExpressionAssignments(logicScope, statement.expression);
-            assignments.addAll(subAssignments);
-          case LogicStatement():
-            errors.add(NestedLogicBlock(statement));
-          case DeclarationStatement():
-            throw "Declaration statements not yet supported in a block";
-        }
-      }
-      if (exp.returnExpression != null) {
-        var subAssignments = _computeExpressionAssignments(
-            logicScope, exp.returnExpression!,
-            returnTarget: returnTarget);
-        assignments.addAll(subAssignments);
-      }
-    } else if (exp is AssignmentExpression) {
-      var subAssignments = _computeExpressionAssignments(logicScope, exp.value,
-          returnTarget: exp.target);
-      final ret = subAssignments["__return"];
-      if (ret != null) {
-        assignments[exp.target.value] = ret;
-        subAssignments.remove("__return");
-      }
-      assignments.addAll(subAssignments);
-    } else {
-      var value = _resolveBasicExpression(logicScope, exp);
-      assignments["__return"] =
-          (value, returnTarget == null ? [] : [returnTarget]);
-    }
-    if (returnTarget != null && !assignments.containsKey("__return")) {
-      errors.add(MissingReturn(exp));
-    } else if (returnTarget == null && assignments.containsKey("__return")) {
-      errors.add(UnexpectedReturn(exp));
-      assignments.remove("__return");
-    }
-    return assignments;
-  }
-
-  Map<String, (HardwareVar, List<IdentifierExpression>)> _parseAssignmentIf(
-      HardwareScope logicScope,
-      IfExpression exp,
-      IdentifierExpression? returnTarget) {
-    var trueAssignments =
-        _computeExpressionAssignments(logicScope, exp.trueBranch);
-    var falseAssignments = exp.falseBranch != null
-        ? _computeExpressionAssignments(logicScope, exp.falseBranch!)
-        : {};
-
-    // Compile a list of all the assignments made in both branches
-    var pairedAssignments = <String,
-        (
-      (HardwareVar, List<IdentifierExpression>)?,
-      (HardwareVar, List<IdentifierExpression>)?
-    )>{};
-
-    for (var key in trueAssignments.keys) {
-      pairedAssignments[key] = (trueAssignments[key], falseAssignments[key]);
-      falseAssignments.remove(key);
-    }
-    for (var key in falseAssignments.keys) {
-      pairedAssignments[key] = (null, falseAssignments[key]);
-    }
-
-    var muxedAssignments =
-        <String, (HardwareVar, List<IdentifierExpression>)>{};
-    // Create a mux for each assignment
-    for (var MapEntry(key: key, value: (trueValue, falseValue))
-        in pairedAssignments.entries) {
-      if (trueValue == null || falseValue == null) {
-        errors.add(UnassignedWireInBranch(exp));
-      } else {
-        final condition = Bits(1);
-        final conditionVal = _resolveBasicExpression(logicScope, exp.condition);
-        if (!condition.assignFrom(conditionVal)) {
-          errors.add(IncorrectType(
-              exp.condition, "bits{1}", conditionVal.typeString()));
-        } else if (trueValue is Invalid || falseValue is Invalid) {
-          // Just skip it
-        } else if (trueValue.$1.typeString() != falseValue.$1.typeString()) {
-          errors.add(DifferentTypeMux(
-              exp, trueValue.$1.typeString(), falseValue.$1.typeString()));
-        } else {
-          var value =
-              mux(condition.logic, trueValue.$1.logic, falseValue.$1.logic);
-          muxedAssignments[key] = (
-            trueValue.$1.cloneTypeWithLogic(value),
-            [...trueValue.$2, ...falseValue.$2]
-          );
-        }
-      }
-    }
-    return muxedAssignments;
   }
 
   Conditional _computeConditionalAssignments(
@@ -350,7 +271,7 @@ class InstantiatedModule extends Module {
           final cAssign = ret.conditionalAssignFrom(val);
           if (cAssign == null) {
             errors.add(IncompatibleAssignment(
-                exp, ret.typeString(), val.typeString()));
+                exp, val.typeString(), ret.typeString()));
             return ConditionalGroup([]);
           } else {
             return cAssign;
@@ -369,7 +290,7 @@ class InstantiatedModule extends Module {
       case BitStringExpression():
         final logic = Const(LogicValue.ofString(exp.value));
         return Int.fromLogic(logic);
-      case IdentifierExpression():
+      case IdentifierExpression() || IndexExpression():
         return _getFromScope(logicScope, exp) ?? Invalid();
       case OperatorExpression():
         final op = exp.operator;

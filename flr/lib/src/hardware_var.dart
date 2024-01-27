@@ -1,6 +1,11 @@
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
+enum IndexFailureReason {
+  notArray,
+  outOfBounds,
+}
+
 sealed class HardwareVar {
   HardwareVar._(this.logic) : name = logic.name;
 
@@ -45,6 +50,10 @@ sealed class HardwareVar {
   }
 
   HardwareVar? operation(Operator op, HardwareVar other);
+
+  HardwareVar index(int i) {
+    throw IndexFailureReason.notArray;
+  }
 }
 
 class Bits extends HardwareVar {
@@ -120,17 +129,17 @@ class Int extends Bits {
   }
 
   final _intOperations = <Operator, Function(Logic, Logic)>{
-        Operator.plus: (a, b) => a + b,
-        Operator.minus: (a, b) => a - b,
-        Operator.multiply: (a, b) => a * b,
-        Operator.divide: (a, b) => a / b,
-        Operator.modulo: (a, b) => a % b,
-        Operator.lessThan: (a, b) => a.lt(b),
-        Operator.lessThanOrEqual: (a, b) => a.lte(b),
-        Operator.greaterThan: (a, b) => a > b,
-        Operator.greaterThanOrEqual: (a, b) => a >= b,
+    Operator.plus: (a, b) => a + b,
+    Operator.minus: (a, b) => a - b,
+    Operator.multiply: (a, b) => a * b,
+    Operator.divide: (a, b) => a / b,
+    Operator.modulo: (a, b) => a % b,
+    Operator.lessThan: (a, b) => a.lt(b),
+    Operator.lessThanOrEqual: (a, b) => a.lte(b),
+    Operator.greaterThan: (a, b) => a > b,
+    Operator.greaterThanOrEqual: (a, b) => a >= b,
     Operator.cat: (a, b) => [a, b].swizzle(),
-      };
+  };
 
   @override
   Bits? operation(Operator op, HardwareVar other) {
@@ -172,6 +181,46 @@ class Clock extends HardwareVar {
   @override
   Clock? operation(Operator op, HardwareVar other) {
     return null;
+  }
+}
+
+class Array extends HardwareVar {
+  @override
+  LogicArray get logic => super.logic as LogicArray;
+
+  Array(this.innerType, this.len, {String? name})
+      : super._(LogicArray([len], innerType.width, name: name));
+
+  final int len;
+  final HardwareVar innerType;
+
+  @override
+  bool canAssignFrom(HardwareVar other) {
+    if (other is Array) {
+      return len == other.len && innerType.canAssignFrom(other.innerType);
+    }
+    return other is Invalid;
+  }
+
+  @override
+  String typeString() => '[${innerType.typeString()}; $len]';
+
+  @override
+  Array cloneTypeWithLogic(Logic logic) {
+    return Array(innerType, len, name: name);
+  }
+
+  @override
+  Array? operation(Operator op, HardwareVar other) {
+    return null;
+  }
+
+  @override
+  HardwareVar index(int i) {
+    if (i >= len) {
+      throw IndexFailureReason.outOfBounds;
+    }
+    return innerType.cloneTypeWithLogic(logic.elements[i]);
   }
 }
 
@@ -227,6 +276,11 @@ class Invalid implements HardwareVar {
 
   @override
   Invalid operation(Operator op, HardwareVar other) {
+    return this;
+  }
+
+  @override
+  Invalid index(int i) {
     return this;
   }
 }

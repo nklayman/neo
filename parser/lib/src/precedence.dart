@@ -8,6 +8,7 @@ enum Precedence {
 
 // Precedence levels
 enum PL {
+  assign,
   add,
   multiply,
   compare,
@@ -24,6 +25,9 @@ enum PL {
 // Convert operators to common one of same precedence
 PL _collapseForPrecedence(Operator operator) {
   switch (operator) {
+    case Operator.assign:
+      return PL.assign;
+
     case Operator.plus:
     case Operator.minus:
       return PL.add;
@@ -72,6 +76,8 @@ Precedence comparePrecedence(Operator left, Operator right) {
   final rightp = _collapseForPrecedence(right);
 
   switch (leftp) {
+    case PL.assign:
+      return Precedence.right;
     case PL.cat:
       return switch (rightp) {
         PL.cat => Precedence.left,
@@ -114,13 +120,12 @@ Precedence comparePrecedence(Operator left, Operator right) {
       return switch (rightp) {
         PL.add ||
         PL.multiply ||
-        PL.and ||
-        PL.or ||
         PL.shift ||
         PL.bitAnd ||
         PL.bitOr ||
         PL.bitXor =>
           Precedence.right,
+        PL.and || PL.or => Precedence.left,
         _ => Precedence.ambiguous,
       };
     case PL.and:
