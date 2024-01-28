@@ -290,6 +290,9 @@ class InstantiatedModule extends Module {
       case NumberExpression():
         final logic = Const(exp.value,
             width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
+        if (log2Ceil(exp.value) > logic.width) {
+          errors.add(TruncatedConstant(exp, logic.width));
+        }
         return Int.fromLogic(logic);
       case BitStringExpression():
         final logic = Const(LogicValue.ofString(exp.value));

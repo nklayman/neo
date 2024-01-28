@@ -256,3 +256,9 @@ class InvalidCast extends FlrError {
       : super._('Invalid cast', 'Cannot cast from type $from to type $to.',
             rootNode, 1);
 }
+
+class TruncatedConstant extends FlrError {
+  TruncatedConstant(SyntaxNode rootNode, int width)
+      : super._('Truncated constant',
+            'Constant value is too large for width $width.', rootNode, 2);
+}
