@@ -145,12 +145,16 @@ class InstantiatedModule extends Module {
                 io[statement.name] = _modScope[statement.name]!;
               }
             case VarClass.logic:
-              if (statement.value != null) {
-                final value =
-                    _resolveBasicExpression(_modScope, statement.value!);
-                attemptAssign(newWire, value, statement);
+              if (_modScope.containsKey(statement.name)) {
+                errors.add(DuplicateLogic(statement));
+              } else {
+                if (statement.value != null) {
+                  final value =
+                      _resolveBasicExpression(_modScope, statement.value!);
+                  attemptAssign(newWire, value, statement);
+                }
+                _modScope[statement.name] = newWire;
               }
-              _modScope[statement.name] = newWire;
           }
         }
 

@@ -200,6 +200,15 @@ class DuplicateInput extends FlrError {
             1);
 }
 
+class DuplicateLogic extends FlrError {
+  DuplicateLogic(DeclarationStatement rootNode)
+      : super._(
+            'Duplicate logic',
+            'Logic ${rootNode.name} is already defined in this context.',
+            rootNode,
+            1);
+}
+
 class NonConstIndex extends FlrError {
   NonConstIndex(SyntaxNode rootNode)
       : super._('Non-const index', 'Index must be a constant expression.',
