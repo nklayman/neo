@@ -53,6 +53,7 @@ sealed class HardwareVar {
   }
 
   HardwareVar? operation(Operator op, HardwareVar other);
+  HardwareVar? unaryOperation(Operator op);
 
   HardwareVar index(int i) {
     throw IndexFailureReason.notArray;
@@ -114,6 +115,23 @@ class Bits extends HardwareVar {
         return null;
       }
       final result = _operations[op]!(logic, other.logic);
+      return Bits.fromLogic(result);
+    }
+    return null;
+  }
+
+  final _unaryOperations = <Operator, Function(Logic)>{
+    Operator.bitNot: (a) => ~a,
+    Operator.not: (a) => ~a.or(),
+    Operator.bitAnd: (a) => a.and(),
+    Operator.bitOr: (a) => a.or(),
+    Operator.bitXor: (a) => a.xor(),
+  };
+
+  @override
+  Bits? unaryOperation(Operator op) {
+    if (_unaryOperations.containsKey(op)) {
+      final result = _unaryOperations[op]!(logic);
       return Bits.fromLogic(result);
     }
     return null;
@@ -193,6 +211,11 @@ class Clock extends HardwareVar {
   Clock? operation(Operator op, HardwareVar other) {
     return null;
   }
+
+  @override
+  Clock? unaryOperation(Operator op) {
+    return null;
+  }
 }
 
 class Array extends HardwareVar {
@@ -223,6 +246,11 @@ class Array extends HardwareVar {
 
   @override
   Array? operation(Operator op, HardwareVar other) {
+    return null;
+  }
+
+  @override
+  Array? unaryOperation(Operator op) {
     return null;
   }
 
@@ -287,6 +315,11 @@ class Invalid implements HardwareVar {
 
   @override
   Invalid operation(Operator op, HardwareVar other) {
+    return this;
+  }
+
+  @override
+  Invalid unaryOperation(Operator op) {
     return this;
   }
 

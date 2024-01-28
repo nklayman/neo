@@ -78,7 +78,7 @@ class IllegalComplexExpression extends FlrError {
 
 class UnsupportedOperator extends FlrError {
   UnsupportedOperator(
-      OperatorExpression rootNode, String operator, String type1, String? type2)
+      Expression rootNode, String operator, String type1, String? type2)
       : super._(
             'Unsupported operator',
             type2 != null

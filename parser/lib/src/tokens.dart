@@ -87,6 +87,14 @@ const operatorSymbols = {
   Operator.repeat: '#*',
 };
 
+const unaryOperators = [
+  Operator.not,
+  Operator.bitAnd,
+  Operator.bitOr,
+  Operator.bitNot,
+  Operator.bitXor
+];
+
 class OperatorToken extends Token {
   final Operator operator;
 

@@ -41,3 +41,11 @@ class AmbiguousOperatorPrecedence extends ParseError {
             'The operator ${operatorSymbols[operator]} is ambiguous in this context.',
             span);
 }
+
+class InvalidUnaryOperator extends ParseError {
+  InvalidUnaryOperator(Operator operator, FileSpan span)
+      : super._(
+            'Invalid unary operator',
+            'The operator ${operatorSymbols[operator]} cannot be used as a unary operator.',
+            span);
+}

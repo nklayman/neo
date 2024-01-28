@@ -327,7 +327,6 @@ class InstantiatedModule extends Module {
         }
 
         final right = _resolveBasicExpression(logicScope, exp.right);
-        // TODO: Unary operators
         HardwareVar? opResult =
             left.operation(op, right) ?? right.operation(op, left);
 
@@ -336,6 +335,17 @@ class InstantiatedModule extends Module {
         } else {
           errors.add(UnsupportedOperator(exp, operatorSymbols[exp.operator]!,
               left.typeString(), right.typeString()));
+          return Invalid();
+        }
+      case UnaryOperatorExpression():
+        final op = exp.operator;
+        final expVal = _resolveBasicExpression(logicScope, exp.exp);
+        final opResult = expVal.unaryOperation(op);
+        if (opResult != null) {
+          return opResult;
+        } else {
+          errors.add(UnsupportedOperator(
+              exp, operatorSymbols[exp.operator]!, expVal.typeString(), null));
           return Invalid();
         }
       case SelectExpression():

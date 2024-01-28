@@ -157,6 +157,14 @@ class Parser {
   Expression _parseExpression({stopAtBrace = false, Operator? prevOperator}) {
     var left = _parseInnerExpression(stopAtBrace: stopAtBrace);
 
+    // Ternaries
+    if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
+      final trueBranch = _parseExpression();
+      _tokenizer.requireSymbol(Symbol.colon);
+      final falseBranch = _parseExpression();
+      left = TernaryExpression(spanToEnd(left), left, trueBranch, falseBranch);
+    }
+
     while (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
 
@@ -193,7 +201,18 @@ class Parser {
   Expression _parseInnerExpression({bool stopAtBrace = false}) {
     Expression ret;
 
-    if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+    if (_tokenizer.current is OperatorToken) {
+      final operator = (_tokenizer.current as OperatorToken).operator;
+      if (unaryOperators.contains(operator)) {
+        _tokenizer.moveNext();
+        final exp = _parseInnerExpression(stopAtBrace: stopAtBrace);
+        ret = UnaryOperatorExpression(spanToEnd(exp), operator, exp);
+      } else {
+        _tokenizer.errors
+            .add(InvalidUnaryOperator(operator, _tokenizer.current.span));
+        ret = InvalidExpression(_tokenizer.current.span);
+      }
+    } else if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       // Handle parenthesis
       final exp = _parseExpression();
       _tokenizer.requireSymbol(Symbol.rightParenthesis);
@@ -312,14 +331,6 @@ class Parser {
       }
     }
 
-    // Ternaries
-    if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
-      final trueBranch = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.colon);
-      final falseBranch = _parseExpression();
-      ret = TernaryExpression(spanToEnd(ret), ret, trueBranch, falseBranch);
-    }
-
     return ret;
   }
 
@@ -412,6 +423,17 @@ class OperatorExpression extends Expression {
 
   @override
   String toString() => "($left $operator $right)";
+}
+
+class UnaryOperatorExpression extends Expression {
+  final Operator operator;
+
+  final Expression exp;
+
+  UnaryOperatorExpression(FileSpan span, this.operator, this.exp) : super(span);
+
+  @override
+  String toString() => "$operator$exp";
 }
 
 class NumberExpression extends Expression {
