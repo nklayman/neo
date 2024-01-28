@@ -101,11 +101,17 @@ class Bits extends HardwareVar {
     Operator.notEqual: (a, b) => a.neq(b),
     Operator.cat: (a, b) => [a, b].swizzle(),
   };
+  static const _variableWidthOperations = {
+    Operator.cat,
+    Operator.leftShift,
+    Operator.rightShift,
+    Operator.rightShiftArithmetic,
+  };
 
   @override
   Bits? operation(Operator op, HardwareVar other) {
     if (other is Bits) {
-      if (op != Operator.cat && other.width != width) {
+      if (!_variableWidthOperations.contains(op) && other.width != width) {
         return null;
       }
       if ((op == Operator.and || op == Operator.or) && width != 1) {
@@ -167,13 +173,12 @@ class Int extends Bits {
     Operator.lessThanOrEqual: (a, b) => a.lte(b),
     Operator.greaterThan: (a, b) => a > b,
     Operator.greaterThanOrEqual: (a, b) => a >= b,
-    Operator.cat: (a, b) => [a, b].swizzle(),
   };
 
   @override
   Bits? operation(Operator op, HardwareVar other) {
     if (other is Int &&
-        (op == Operator.cat || other.width == width) &&
+        other.width == width &&
         _intOperations.containsKey(op)) {
       final result = _intOperations[op]!(logic, other.logic);
       if (result.width == 1) {
@@ -185,7 +190,15 @@ class Int extends Bits {
     }
 
     // An Int supports all the operations that Bits supports
-    return super.operation(op, other);
+    final superResult = super.operation(op, other);
+    if (superResult == null) {
+      return null;
+    } else if (superResult.width > 1 && other is Int) {
+      // Operations with other Ints that don't resolve to a bool should be an Int
+      return Int.fromLogic(superResult.logic);
+    } else {
+      return superResult;
+    }
   }
 }
 
