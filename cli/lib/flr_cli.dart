@@ -31,10 +31,17 @@ void compile(ArgResults args) async {
           "Failed to parse file due to ${errors.length} error${errors.length == 1 ? '' : 's'}");
       exit(1);
     }
+
+    final generatedVerilog = StringBuffer();
+
     for (final module in modules) {
       var verilog = await dummyInstantiation(module);
-      print(verilog);
+      generatedVerilog.writeln(verilog);
     }
+
+    var outPath = "${path.replaceAll(RegExp(r"\.flr$"), "")}.sv";
+    File outFile = File(outPath);
+    outFile.writeAsStringSync("$generatedVerilog\n\n");
   }
 }
 
