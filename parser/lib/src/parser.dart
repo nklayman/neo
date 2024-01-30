@@ -157,14 +157,6 @@ class Parser {
   Expression _parseExpression({stopAtBrace = false, Operator? prevOperator}) {
     var left = _parseInnerExpression(stopAtBrace: stopAtBrace);
 
-    // Ternaries
-    if (_tokenizer.takeIfSymbol(Symbol.questionMark)) {
-      final trueBranch = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.colon);
-      final falseBranch = _parseExpression();
-      left = TernaryExpression(spanToEnd(left), left, trueBranch, falseBranch);
-    }
-
     while (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
 
@@ -193,6 +185,15 @@ class Parser {
               .add(AmbiguousOperatorPrecedence(operator, spanToEnd(left)));
         }
       }
+    }
+
+    // Ternaries
+    if ((prevOperator == null || prevOperator == Operator.assign) &&
+        _tokenizer.takeIfSymbol(Symbol.questionMark)) {
+      final trueBranch = _parseExpression();
+      _tokenizer.requireSymbol(Symbol.colon);
+      final falseBranch = _parseExpression();
+      left = TernaryExpression(spanToEnd(left), left, trueBranch, falseBranch);
     }
 
     return left;
