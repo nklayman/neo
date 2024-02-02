@@ -238,6 +238,10 @@ class Array extends HardwareVar {
   Array(this.innerType, this.len, {String? name})
       : super._(LogicArray([len], innerType.width, name: name));
 
+  Array.fromLogic(LogicArray logic, this.innerType)
+      : len = logic.dimensions[0],
+        super._(logic);
+
   final int len;
   final HardwareVar innerType;
 
@@ -250,11 +254,27 @@ class Array extends HardwareVar {
   }
 
   @override
+  Array makeInput(Module mod) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addInputArray(name!, logic,
+        dimensions: [len], elementWidth: innerType.width);
+    return cloneTypeWithLogic(baseLogic);
+  }
+
+  @override
+  Array makeOutput(Module mod) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addOutputArray(name!,
+        dimensions: [len], elementWidth: innerType.width);
+    return cloneTypeWithLogic(baseLogic);
+  }
+
+  @override
   String typeString() => '[${innerType.typeString()}; $len]';
 
   @override
   Array cloneTypeWithLogic(Logic logic) {
-    return Array(innerType, len, name: name);
+    return Array.fromLogic(logic as LogicArray, innerType);
   }
 
   @override
