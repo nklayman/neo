@@ -49,3 +49,15 @@ class InvalidUnaryOperator extends ParseError {
             'The operator ${operatorSymbols[operator]} cannot be used as a unary operator.',
             span);
 }
+
+class UnknownAnnotation extends ParseError {
+  UnknownAnnotation(String annotation, FileSpan span)
+      : super._('Unknown annotation',
+            'The annotation $annotation is not recognized.', span);
+}
+
+class PositionalArgAfterNamed extends ParseError {
+  PositionalArgAfterNamed(FileSpan span)
+      : super._('Positional argument after named argument',
+            'Positional arguments must come before named arguments.', span);
+}

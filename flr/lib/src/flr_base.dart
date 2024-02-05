@@ -1,32 +1,82 @@
+import 'dart:io';
+
 import 'package:flr/src/error.dart';
-import 'package:flr/src/hardware_var.dart';
+import 'package:flr/src/variables.dart';
 import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
-typedef HardwareScope = Map<String, HardwareVar>;
+typedef ModuleScope = Map<String, ModuleIdentifierTarget>;
 
-(List<FlrError>?, InstantiatedModule) instantiateModule(
-    ParsedModule parsedModule, Map<String, int> parameters) {
+class FlrCompiler {
+  final Uri entryUri;
+
+  FlrCompiler(this.entryUri);
+
+  Future<(List<ParseError>, List<FlrError>, List<InstantiatedModule>)>
+      run() async {
+    final entryFile = File(entryUri.toFilePath());
+    final entryContents = entryFile.readAsStringSync();
+
+    final instantiationErrors = <FlrError>[];
+    final topModules = <InstantiatedModule>[];
+
+    final (parseErrors, parsedModules) = parseFile(entryContents, entryUri);
+    for (final parsedModule in parsedModules.values) {
+      if (parsedModule.isTop) {
+        final (instantiateErrors, mod) =
+            _instantiateModule(parsedModule, {}, parsedModules);
+
+        instantiationErrors.addAll(instantiateErrors);
+
+        if (instantiateErrors.isEmpty) {
+          await mod.build();
+          topModules.add(mod);
+        }
+      }
+    }
+
+    return (parseErrors, instantiationErrors, topModules);
+  }
+}
+
+(List<FlrError>, InstantiatedModule) _instantiateModule(
+    ParsedModule parsedModule,
+    Map<String, int> parameters,
+    Map<String, ParsedModule> fileScope) {
   var mod = InstantiatedModule._(parsedModule, parameters);
-  var errors = mod._flrBuild();
-  return (errors == null) ? (null, mod) : (errors, mod);
+  var errors = mod._flrBuild(fileScope);
+  return (errors, mod);
 }
 
 class InstantiatedModule extends Module {
-  final HardwareScope _modScope = {};
-  final HardwareScope io = {};
+  final ModuleScope _modScope = {};
+  final Map<String, HardwareVar> io = {};
   final ParsedModule parsedModule;
   final errors = <FlrError>[];
 
   InstantiatedModule._(this.parsedModule, parameters)
       : super(name: parsedModule.name, definitionName: parsedModule.name);
 
-  List<FlrError>? _flrBuild() {
+  List<FlrError> _flrBuild(Map<String, ParsedModule> fileScope) {
     for (var statement in parsedModule.statements) {
-      _resolveTopLevelStatement(statement);
+      _resolveTopLevelStatement(statement, fileScope);
     }
-    return errors.isEmpty ? null : errors;
+
+    // Check for instantiated modules with unconnected inputs
+    // TODO: extend to detect any undriven wires
+    for (final val in _modScope.values) {
+      if (val is InstantiatedModuleVar) {
+        for (final input in val.module.inputs.values) {
+          // The connection is nested because of the intermediate unnamed wire
+          if (input.srcConnection?.srcConnection == null) {
+            errors.add(
+                UnconnectedModuleInput(val.instantiationStatement, input.name));
+          }
+        }
+      }
+    }
+    return errors;
   }
 
   @override
@@ -37,25 +87,40 @@ class InstantiatedModule extends Module {
     await super.build();
   }
 
-  HardwareVar? _getFromScope(HardwareScope scope, Expression target) {
-    switch (target) {
+  HardwareVar? _getLogicFromScope(ModuleScope scope, Expression exp) {
+    final toRet = _getFromScope(scope, exp);
+    switch (toRet) {
+      case HardwareVar():
+        return toRet;
+      case InstantiatedModuleVar():
+        errors.add(UnexpectedModule(exp));
+        return null;
+      case null:
+        return null;
+    }
+  }
+
+// TODO: this should return Invalid instead of null in some cases (ie indexing) to prevent double error messages
+// Really, I should probably settle on a single failure return type to make error handling easier when using this
+  ModuleIdentifierTarget? _getFromScope(ModuleScope scope, Expression exp) {
+    switch (exp) {
       case IdentifierExpression():
-        if (scope.containsKey(target.value)) {
-          return scope[target.value]!;
+        if (scope.containsKey(exp.value)) {
+          return scope[exp.value]!;
         } else {
-          errors.add(UnknownIdentifier(target));
+          errors.add(UnknownIdentifier(exp));
           return null;
         }
       case IndexExpression():
-        final base = _resolveBasicExpression(scope, target.base);
+        final base = _getLogicFromScope(scope, exp.base);
 
-        final index = target.index;
+        final index = exp.index;
         if (index is! NumberExpression) {
-          errors.add(NonConstIndex(target));
+          errors.add(NonConstIndex(exp));
           return null;
         }
 
-        if (base is Invalid) {
+        if (base == null || base is Invalid) {
           return null;
         } else {
           try {
@@ -63,15 +128,30 @@ class InstantiatedModule extends Module {
           } on IndexFailureReason catch (reason) {
             switch (reason) {
               case IndexFailureReason.notArray:
-                errors.add(IndexNotSupported(target, base.typeString()));
+                errors.add(IndexNotSupported(exp, base.typeString()));
               case IndexFailureReason.outOfBounds:
-                errors.add(IndexOutOfBounds(target, index.value));
+                errors.add(IndexOutOfBounds(exp, index.value));
             }
             return null;
           }
         }
+      case FieldAccessExpression():
+        final base = _getFromScope(scope, exp.base);
+        if (base == null || base is Invalid) {
+          return null;
+        } else if (base is InstantiatedModuleVar) {
+          final ret = base.module.io[exp.field];
+          if (ret == null) {
+            errors.add(UnknownPort(exp));
+          }
+          return ret;
+        } else {
+          // TODO: this isn't the right error message, but this logic will change when adding structs anyways
+          errors.add(UnexpectedNonIdentifier(exp));
+          return null;
+        }
       default:
-        errors.add(UnexpectedNonIdentifier(target));
+        errors.add(UnexpectedNonIdentifier(exp));
         return null;
     }
   }
@@ -85,7 +165,7 @@ class InstantiatedModule extends Module {
     }
   }
 
-  HardwareVar? resolveType(TypeExpression type, String name) {
+  HardwareVar? resolveType(TypeExpression type, String? name) {
     final HardwareVar base;
     switch (type.name) {
       case "int":
@@ -113,36 +193,41 @@ class InstantiatedModule extends Module {
     }
   }
 
-  void _resolveTopLevelStatement(Statement statement) {
+  void _resolveTopLevelStatement(
+      Statement statement, Map<String, ParsedModule> fileScope) {
     switch (statement) {
       case DeclarationStatement():
-        final newWire = resolveType(statement.type, statement.name);
+        final newWire = resolveType(
+            statement.type,
+            // Inputs shouldn't be named here as they generate another wire and we want the original to be transparent
+            statement.varClass == VarClass.input ? null : statement.name);
         if (newWire != null) {
           switch (statement.varClass) {
             case VarClass.input:
-              // Expose inputs so they can be connected by other modules
               if (statement.value != null) {
                 errors.add(InputWithValue(statement));
               }
 
-              if (tryInput(newWire.name!) != null) {
+              final name = Naming.chooseName(statement.name, null);
+              if (tryInput(name) != null) {
                 errors.add(DuplicateInput(statement));
               } else {
-                _modScope[statement.name] = newWire.makeInput(this);
+                _modScope[statement.name] = newWire.makeInput(this, name);
                 io[statement.name] = newWire;
               }
             case VarClass.output:
               if (tryOutput(newWire.name!) != null) {
                 errors.add(DuplicateOutput(statement));
               } else {
-                _modScope[statement.name] = newWire.makeOutput(this);
+                final output = newWire.makeOutput(this);
+                _modScope[statement.name] = output;
                 if (statement.value != null) {
                   final value =
                       _resolveBasicExpression(_modScope, statement.value!);
-                  attemptAssign(newWire, value, statement);
+                  attemptAssign(output, value, statement);
                 }
-                // Expose outputs so they can be connected by other modules
-                io[statement.name] = _modScope[statement.name]!;
+
+                io[statement.name] = output;
               }
             case VarClass.logic:
               if (_modScope.containsKey(statement.name)) {
@@ -166,7 +251,7 @@ class InstantiatedModule extends Module {
               errors.add(NonAssignmentExpression(statement.exp));
             } else {
               final exp = statement.exp as AssignmentExpression;
-              final target = _getFromScope(_modScope, exp.target);
+              final target = _getLogicFromScope(_modScope, exp.target);
               final value = _resolveBasicExpression(_modScope, exp.value);
               if (target != null) {
                 attemptAssign(target, value, statement);
@@ -180,7 +265,7 @@ class InstantiatedModule extends Module {
             } else {
               assert(statement.type == LogicType.sequential); // Unreachable
               if (statement.clock != null) {
-                final clock = _getFromScope(_modScope, statement.clock!);
+                final clock = _getLogicFromScope(_modScope, statement.clock!);
                 if (clock != null) {
                   if (clock is Clock) {
                     Sequential(clock.logic, [assignments]);
@@ -195,16 +280,30 @@ class InstantiatedModule extends Module {
             }
         }
 
+      case ModuleInstantiationStatement():
+        final toInstantiate = fileScope[statement.moduleName];
+        if (toInstantiate == null) {
+          errors.add(UnknownModule(statement));
+        } else {
+          // TODO: The fileScope should be attatched to toInstantiate in case it was in a diffirent file
+          final (instantiateErrors, mod) =
+              _instantiateModule(toInstantiate, {}, fileScope);
+          errors.addAll(instantiateErrors);
+          if (instantiateErrors.isEmpty) {
+            _modScope[statement.name] = InstantiatedModuleVar(mod, statement);
+          }
+        }
+
       case ExpressionStatement():
         errors.add(TopLevelExpression(statement));
     }
   }
 
   Conditional _computeConditionalAssignments(
-      HardwareScope logicScope, Expression exp, HardwareVar? ret) {
+      ModuleScope logicScope, Expression exp, HardwareVar? ret) {
     switch (exp) {
       case AssignmentExpression():
-        final target = _getFromScope(logicScope, exp.target);
+        final target = _getLogicFromScope(logicScope, exp.target);
         if (target == null) {
           // Still evaluate the expression to catch errors
           return _computeConditionalAssignments(
@@ -225,6 +324,8 @@ class InstantiatedModule extends Module {
                   logicScope, statement.expression, null));
             case LogicStatement():
               errors.add(NestedLogicBlock(statement));
+            case ModuleInstantiationStatement():
+              throw "Module instantiation not yet supported in a block";
             case DeclarationStatement():
               throw "Declaration statements not yet supported in a block";
           }
@@ -284,8 +385,7 @@ class InstantiatedModule extends Module {
     }
   }
 
-  HardwareVar _resolveBasicExpression(
-      HardwareScope logicScope, Expression exp) {
+  HardwareVar _resolveBasicExpression(ModuleScope logicScope, Expression exp) {
     switch (exp) {
       case NumberExpression():
         final logic = Const(exp.value,
@@ -297,8 +397,10 @@ class InstantiatedModule extends Module {
       case BitStringExpression():
         final logic = Const(LogicValue.ofString(exp.value));
         return Int.fromLogic(logic);
-      case IdentifierExpression() || IndexExpression():
-        return _getFromScope(logicScope, exp) ?? Invalid();
+      case IdentifierExpression() ||
+            IndexExpression() ||
+            FieldAccessExpression():
+        return _getLogicFromScope(logicScope, exp) ?? Invalid();
       case CastExpression():
         final value = _resolveBasicExpression(logicScope, exp.exp);
         final desiredType = resolveType(exp.type, "");

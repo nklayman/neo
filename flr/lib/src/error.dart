@@ -8,8 +8,7 @@ sealed class FlrError {
   final SyntaxNode rootNode;
   final int severity;
 
-  @override
-  String toString() {
+  String printable() {
     var sb = StringBuffer();
     sb.writeln("\u001b[31mERROR: $title\u001b[0m");
     sb.writeln(rootNode.span.message("", color: "\u001b[31m"));
@@ -261,4 +260,37 @@ class TruncatedConstant extends FlrError {
   TruncatedConstant(SyntaxNode rootNode, int width)
       : super._('Truncated constant',
             'Constant value is too large for width $width.', rootNode, 2);
+}
+
+class UnknownModule extends FlrError {
+  UnknownModule(ModuleInstantiationStatement rootNode)
+      : super._('Unknown module',
+            'Could not find the module "${rootNode.moduleName}".', rootNode, 1);
+}
+
+class UnknownPort extends FlrError {
+  UnknownPort(FieldAccessExpression rootNode)
+      : super._(
+            'Unknown port',
+            'Could not find the port "${rootNode.field}" in module "${rootNode.base}".',
+            rootNode,
+            1);
+}
+
+class UnconnectedModuleInput extends FlrError {
+  UnconnectedModuleInput(ModuleInstantiationStatement rootNode, String input)
+      : super._(
+            'Unconnected module input',
+            'Input "$input" of module "${rootNode.moduleName}" is not connected.',
+            rootNode,
+            1);
+}
+
+class UnexpectedModule extends FlrError {
+  UnexpectedModule(SyntaxNode rootNode)
+      : super._(
+            'Unexpected module reference',
+            'Expected a logic value but instead got a reference to an instantiated module.',
+            rootNode,
+            1);
 }

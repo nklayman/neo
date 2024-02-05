@@ -118,6 +118,7 @@ enum Symbol {
   fatArrow,
   hash,
   questionMark,
+  at,
 }
 
 class SymbolToken extends Token {
@@ -142,6 +143,7 @@ const keywords = [
   'input',
   'output',
   'logic',
+  'mod',
   'assign',
   'comb',
   'on',

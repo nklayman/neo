@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flr/flr.dart';
-import 'package:flr_parser/flr_parser.dart';
 import 'package:lsp_server/lsp_server.dart';
 
 void runLsp(Connection connection) async {
@@ -17,7 +16,7 @@ void runLsp(Connection connection) async {
   // document was opened.
   connection.onDidOpenTextDocument((params) async {
     // Our custom validation logic
-    var diagnostics = _validateTextDocument(
+    var diagnostics = await _validateTextDocument(
       params.textDocument.text,
       params.textDocument.uri.toString(),
     );
@@ -42,7 +41,7 @@ void runLsp(Connection connection) async {
         .toList();
 
     // Our custom validation logic
-    var diagnostics = _validateTextDocument(
+    var diagnostics = await _validateTextDocument(
       contentChanges.last.text,
       params.textDocument.uri.toString(),
     );
@@ -62,23 +61,24 @@ void runLsp(Connection connection) async {
   await connection.listen();
 }
 
-List<Diagnostic> _validateTextDocument(String text, String sourcePath) {
+Future<List<Diagnostic>> _validateTextDocument(
+    String text, String sourcePath) async {
   final diagnostics = <Diagnostic>[];
 
-  var (errors, modules) = parseFile(text, sourcePath);
+  final compiler = FlrCompiler(Uri.parse(sourcePath));
 
-  if (errors.isNotEmpty) {
-    diagnostics.addAll(errors.map(_convertParseErrorToDiagnostic).toList());
+  var (parseErrors, instantiationErrors, _) = await compiler.run();
+
+  if (parseErrors.isNotEmpty) {
+    diagnostics
+        .addAll(parseErrors.map(_convertParseErrorToDiagnostic).toList());
   }
 
-  if (modules.isNotEmpty) {
-    diagnostics.addAll(modules
-        .map(
-          (mod) => _convertModToDiagnostics(mod),
-        )
-        .reduce((aggregate, diagnostics) => [...aggregate, ...diagnostics]));
+  if (instantiationErrors.isNotEmpty) {
+    diagnostics.addAll(instantiationErrors
+        .map(_convertInstantiationErrorToDiagnostic)
+        .toList());
   }
-
   return diagnostics;
 }
 
@@ -99,31 +99,19 @@ Diagnostic _convertParseErrorToDiagnostic(ParseError error) {
   );
 }
 
-Iterable<Diagnostic> _convertModToDiagnostics(ParsedModule module) {
-  final diagnostics = <Diagnostic>[];
-
-  var (errors, _) = instantiateModule(module, {});
-
-  if (errors != null) {
-    for (var error in errors) {
-      diagnostics.add(
-        Diagnostic(
-          range: Range(
-            start: Position(
-              line: error.rootNode.span.start.line,
-              character: error.rootNode.span.start.column,
-            ),
-            end: Position(
-              line: error.rootNode.span.end.line,
-              character: error.rootNode.span.end.column,
-            ),
-          ),
-          message: error.message,
-          severity: DiagnosticSeverity(error.severity),
-        ),
-      );
-    }
-  }
-
-  return diagnostics;
+Diagnostic _convertInstantiationErrorToDiagnostic(FlrError error) {
+  return Diagnostic(
+    range: Range(
+      start: Position(
+        line: error.rootNode.span.start.line,
+        character: error.rootNode.span.start.column,
+      ),
+      end: Position(
+        line: error.rootNode.span.end.line,
+        character: error.rootNode.span.end.column,
+      ),
+    ),
+    message: error.message,
+    severity: DiagnosticSeverity(error.severity),
+  );
 }

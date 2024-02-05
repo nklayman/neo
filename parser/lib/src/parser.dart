@@ -3,7 +3,7 @@ import 'package:flr_parser/src/precedence.dart';
 import 'package:flr_parser/src/tokenizer.dart';
 import 'package:source_span/source_span.dart';
 
-(List<ParseError>, List<ParsedModule>) parseFile(
+(List<ParseError>, Map<String, ParsedModule>) parseFile(
     String input, Object filename) {
   final parser = Parser._(input, filename);
 
@@ -35,7 +35,7 @@ class Parser {
         "Invalid start argument: $start, must be a FileSpan or SyntaxNode");
   }
 
-  List<ParsedModule> parse() {
+  Map<String, ParsedModule> parse() {
     while (_tokenizer.current is! EndOfFile) {
       final module = _parseModule();
 
@@ -46,10 +46,27 @@ class Parser {
 
     _tokenizer.takeEnd();
 
-    return _modules.values.toList();
+    return _modules;
   }
 
   ParsedModule? _parseModule() {
+    var isTop = false;
+
+    if (_tokenizer.takeIfSymbol(Symbol.at)) {
+      final annotationName = _tokenizer.takeIdent();
+      if (annotationName is! IdentifierToken) {
+        _tokenizer.errors
+            .add(UnexpectedToken(_tokenizer.current, "annotation name"));
+      } else {
+        if (annotationName.value == "top") {
+          isTop = true;
+        } else {
+          _tokenizer.errors.add(
+              UnknownAnnotation(annotationName.value, _tokenizer.current.span));
+        }
+      }
+    }
+
     if (!_tokenizer.requireKeyword("module")) {
       // Clean out tokens until the next module or EOF
       while (_tokenizer.current is! EndOfFile &&
@@ -89,7 +106,7 @@ class Parser {
     final exp = _parseExpression();
     if (exp is BlockExpression) {
       if (name != null) {
-        return ParsedModule(name, parameters, exp.statements);
+        return ParsedModule(name, isTop, parameters, exp.statements);
       }
     } else {
       _tokenizer.errors.add(MissingModuleBody(exp.span));
@@ -101,54 +118,105 @@ class Parser {
     // Check for declarations and assignments
     final keyword = _tokenizer.peekKeyword();
     final startSpan = _tokenizer.current.span;
-    if (keyword != null && ["input", "output", "logic"].contains(keyword)) {
-      _tokenizer.moveNext();
-      final name = _tokenizer.takeIdent()?.value;
-      if (name == null) {
-        return null;
-      }
-      TypeExpression? type;
-      if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-        type = _parseTypeExpression();
-      }
-      // If there wasn't a declared type or the type was invalid, default to bits{1}
-      if (type == null) {
-        final span = _tokenizer.prevSpan.end.pointSpan();
-        type = TypeExpression(span, "bits", 1, [], null);
-      }
-
-      Expression? value;
-      if (_tokenizer.takeIfOperator(Operator.assign)) {
-        value = _parseExpression();
-      }
-
-      _tokenizer.requireSymbol(Symbol.semicolon);
-
-      return DeclarationStatement(spanToEnd(startSpan), name, value,
-          VarClass.values.byName(keyword), type);
-    } else if (keyword != null && ["assign", "comb", "on"].contains(keyword)) {
-      _tokenizer.moveNext();
-
-      IdentifierExpression? clk;
-      if (keyword == "on") {
-        final token = _tokenizer.takeIfIdent();
-        if (token != null) {
-          clk = IdentifierExpression(token);
+    switch (keyword) {
+      case null:
+        break;
+      case "input" || "output" || "logic":
+        _tokenizer.moveNext();
+        final name = _tokenizer.takeIdent()?.value;
+        if (name == null) {
+          return null;
         }
-      }
+        TypeExpression? type;
+        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+          type = _parseTypeExpression();
+        }
+        // If there wasn't a declared type or the type was invalid, default to bits{1}
+        if (type == null) {
+          final span = _tokenizer.prevSpan.end.pointSpan();
+          type = TypeExpression(span, "bits", 1, [], null);
+        }
 
-      final exp = _parseExpression();
-      if (exp is! BlockExpression) {
-        // Block expressions are allowed to omit the semicolon
+        Expression? value;
+        if (_tokenizer.takeIfOperator(Operator.assign)) {
+          value = _parseExpression();
+        }
+
         _tokenizer.requireSymbol(Symbol.semicolon);
-      }
-      final type = switch (keyword) {
-        "assign" => LogicType.staticAssign,
-        "comb" => LogicType.comb,
-        "on" => LogicType.sequential,
-        _ => throw "unreachable"
-      };
-      return LogicStatement(spanToEnd(startSpan), type, exp, clock: clk);
+
+        return DeclarationStatement(spanToEnd(startSpan), name, value,
+            VarClass.values.byName(keyword), type);
+      case "assign" || "comb" || "on":
+        _tokenizer.moveNext();
+
+        IdentifierExpression? clk;
+        if (keyword == "on") {
+          final token = _tokenizer.takeIfIdent();
+          if (token != null) {
+            clk = IdentifierExpression(token);
+          }
+        }
+
+        final exp = _parseExpression();
+        if (exp is! BlockExpression) {
+          // Block expressions are allowed to omit the semicolon
+          _tokenizer.requireSymbol(Symbol.semicolon);
+        }
+        final type = switch (keyword) {
+          "assign" => LogicType.staticAssign,
+          "comb" => LogicType.comb,
+          "on" => LogicType.sequential,
+          _ => throw "unreachable"
+        };
+        return LogicStatement(spanToEnd(startSpan), type, exp, clock: clk);
+      case "mod":
+        _tokenizer.moveNext();
+        final name = _tokenizer.takeIdent()?.value;
+        if (name == null) {
+          _tokenizer.takeUntilTermination();
+          return null;
+        }
+        _tokenizer.requireOperator(Operator.assign);
+        final moduleName = _tokenizer.takeIdent()?.value;
+        if (moduleName == null) {
+          _tokenizer.takeUntilTermination();
+          return null;
+        }
+
+        _tokenizer.requireSymbol(Symbol.leftParenthesis);
+        final parameters = <(String?, Expression)>[];
+        var foundNamed = false;
+        do {
+          if (_tokenizer.current is SymbolToken &&
+              (_tokenizer.current as SymbolToken).symbol ==
+                  Symbol.rightParenthesis) {
+            break;
+          }
+          var exp = _parseExpression();
+          if (exp is IdentifierExpression &&
+              _tokenizer.takeIfSymbol(Symbol.colon)) {
+            // Named parameter
+            parameters.add((exp.value, _parseExpression()));
+            foundNamed = true;
+          } else {
+            // Positional parameter
+            if (foundNamed) {
+              _tokenizer.errors.add(PositionalArgAfterNamed(exp.span));
+            } else {
+              parameters.add((null, exp));
+            }
+          }
+        } while (_tokenizer.takeIfSymbol(Symbol.comma));
+        _tokenizer.requireSymbol(Symbol.rightParenthesis);
+
+        BlockExpression? assignments;
+        if (_tokenizer.current is SymbolToken &&
+            (_tokenizer.current as SymbolToken).symbol == Symbol.leftBrace) {
+          assignments = _parseExpression() as BlockExpression;
+        }
+        _tokenizer.requireSymbol(Symbol.semicolon);
+        return ModuleInstantiationStatement(
+            spanToEnd(startSpan), name, moduleName, parameters, assignments);
     }
 
     return null;
@@ -300,27 +368,37 @@ class Parser {
       }
     }
 
-    while (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
-      final index = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.rightBracket);
-      ret = IndexExpression(spanToEnd(ret), ret, index);
-    }
-
-    while (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-      final selections = <(int, int?)>[];
-      do {
-        final start = _tokenizer.takeNumber();
-        if (start == null) {
-          break;
+    while (true) {
+      if (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
+        final index = _parseExpression();
+        _tokenizer.requireSymbol(Symbol.rightBracket);
+        ret = IndexExpression(spanToEnd(ret), ret, index);
+      } else if (_tokenizer.takeIfSymbol(Symbol.dot)) {
+        final field = _tokenizer.takeIdent()?.value;
+        if (field == null) {
+          _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "field"));
+          return InvalidExpression(ret.span);
+        } else {
+          ret = FieldAccessExpression(spanToEnd(ret), ret, field);
         }
-        int? end;
-        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-          end = _tokenizer.takeNumber();
-        }
-        selections.add((start, end));
-      } while (_tokenizer.takeIfSymbol(Symbol.comma));
-      _tokenizer.requireSymbol(Symbol.rightBrace);
-      ret = SelectExpression(spanToEnd(ret), ret, selections);
+      } else if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+        final selections = <(int, int?)>[];
+        do {
+          final start = _tokenizer.takeNumber();
+          if (start == null) {
+            break;
+          }
+          int? end;
+          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+            end = _tokenizer.takeNumber();
+          }
+          selections.add((start, end));
+        } while (_tokenizer.takeIfSymbol(Symbol.comma));
+        _tokenizer.requireSymbol(Symbol.rightBrace);
+        ret = SelectExpression(spanToEnd(ret), ret, selections);
+      } else {
+        break;
+      }
     }
 
     // Casts
@@ -519,6 +597,17 @@ class IndexExpression extends Expression {
   String toString() => "$base[$index]";
 }
 
+class FieldAccessExpression extends Expression {
+  final Expression base;
+
+  final String field;
+
+  FieldAccessExpression(FileSpan span, this.base, this.field) : super(span);
+
+  @override
+  String toString() => "$base.$field";
+}
+
 class CastExpression extends Expression {
   final Expression exp;
 
@@ -585,6 +674,28 @@ class DeclarationStatement extends Statement {
   @override
   String toString() =>
       "${varClass.name} $name: $type${value != null ? " = $value" : ""};";
+}
+
+class ModuleInstantiationStatement extends Statement {
+  final String name;
+
+  final String moduleName;
+
+  final List<(String?, Expression)> parameters;
+
+  final BlockExpression? assignments;
+
+  ModuleInstantiationStatement(FileSpan span, this.name, this.moduleName,
+      this.parameters, this.assignments)
+      : super(span);
+
+  @override
+  String toString() {
+    var paramsString = parameters
+        .map((e) => "${e.$1 != null ? "${e.$1}: " : ""}${e.$2}")
+        .join(", ");
+    return "mod $name = $moduleName($paramsString) ${assignments ?? ""};";
+  }
 }
 
 enum LogicType { staticAssign, comb, sequential }

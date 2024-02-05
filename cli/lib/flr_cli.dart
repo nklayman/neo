@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:flr/flr.dart';
 import 'package:flr_cli/lsp.dart';
-import 'package:flr_parser/flr_parser.dart';
 import 'package:lsp_server/lsp_server.dart';
 
 void compile(ArgResults args) async {
@@ -13,30 +12,32 @@ void compile(ArgResults args) async {
     return;
   }
   for (var path in files) {
-    File file = File(path);
-    if (!file.existsSync()) {
-      print("File not found: $path");
-      return;
-    }
-    print("Compiling $path");
-    var contents = file.readAsStringSync();
+    Uri uri = Uri.file(path);
 
-    var (errors, modules) = parseFile(contents, file.uri);
+    final compiler = FlrCompiler(uri);
 
-    if (errors.isNotEmpty) {
-      for (var error in errors) {
+    var (parseErrors, instantiationErrors, topModules) = await compiler.run();
+
+    if (parseErrors.isNotEmpty) {
+      for (var error in parseErrors) {
         print(error.printable());
       }
-      print(
-          "Failed to parse file due to ${errors.length} error${errors.length == 1 ? '' : 's'}");
+    }
+    if (instantiationErrors.isNotEmpty) {
+      for (var error in instantiationErrors) {
+        print(error.printable());
+      }
+    }
+    if (parseErrors.isNotEmpty || instantiationErrors.isNotEmpty) {
+      stderr.writeln(
+          "Compilation failed due to ${parseErrors.length + instantiationErrors.length} errors");
       exit(1);
     }
 
     final generatedVerilog = StringBuffer();
 
-    for (final module in modules) {
-      var verilog = await dummyInstantiation(module);
-      generatedVerilog.writeln(verilog);
+    for (final module in topModules) {
+      generatedVerilog.writeln(module.generateSynth());
     }
 
     var outPath = "${path.replaceAll(RegExp(r"\.flr$"), "")}.sv";
@@ -49,18 +50,4 @@ void lsp() async {
   var connection = Connection(stdin, stdout);
 
   runLsp(connection);
-}
-
-Future<String> dummyInstantiation(ParsedModule parsed) async {
-  var (errors, mod) = instantiateModule(parsed, {});
-  if (errors != null) {
-    for (var error in errors) {
-      print(error);
-    }
-    print(
-        "Failed to instantiate module due to ${errors.length} error${errors.length == 1 ? '' : 's'}");
-    return "";
-  }
-  await mod.build();
-  return mod.generateSynth();
 }

@@ -4,12 +4,9 @@ class ParsedModule {
   final String name;
   final Map<String, TypeExpression> parameters;
   final List<Statement> statements;
+  final bool isTop;
 
-  ParsedModule(this.name, this.parameters, this.statements);
-
-  void addParameter(String name, TypeExpression type) {
-    parameters[name] = type;
-  }
+  ParsedModule(this.name, this.isTop, this.parameters, this.statements);
 
   @override
   String toString() {

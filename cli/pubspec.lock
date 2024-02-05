@@ -105,7 +105,7 @@ packages:
     source: path
     version: "1.0.0"
   flr_parser:
-    dependency: "direct main"
+    dependency: transitive
     description:
       path: "../parser"
       relative: true

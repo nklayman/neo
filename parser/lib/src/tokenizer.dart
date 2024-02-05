@@ -270,6 +270,10 @@ class Tokenizer implements Iterator<Token> {
       return SymbolToken(_takenSpan, Symbol.questionMark);
     }
 
+    if (char == '@') {
+      return SymbolToken(_takenSpan, Symbol.at);
+    }
+
     if (char == '#') {
       if (_input.takeCharIf('#')) {
         return OperatorToken(_takenSpan, Operator.cat);

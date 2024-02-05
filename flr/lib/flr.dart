@@ -4,5 +4,5 @@
 library;
 
 export 'src/flr_base.dart';
-
-// TODO: Export any libraries intended for clients of this package.
+export 'package:flr_parser/src/error.dart';
+export 'package:flr/src/error.dart';

@@ -43,7 +43,7 @@
 				},
 				{
 				"name": "storage.type.flr",
-				"match": "\\b(module|input|output|logic)\\b"
+				"match": "\\b(module|input|output|logic|mod)\\b"
 				},
 				{
 				"name": "keyword.cast.flr",

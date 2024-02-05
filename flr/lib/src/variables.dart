@@ -1,3 +1,4 @@
+import 'package:flr/flr.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
@@ -6,20 +7,32 @@ enum IndexFailureReason {
   outOfBounds,
 }
 
-sealed class HardwareVar {
-  HardwareVar._(this.logic) : name = logic.name;
+// Represents any "variable" that can be targeted by an identifier in the module level
+// Currently just wires and instantiated modules, but will soon be functions, static type references, etc...
+sealed class ModuleIdentifierTarget {}
+
+class InstantiatedModuleVar extends ModuleIdentifierTarget {
+  InstantiatedModuleVar(this.module, this.instantiationStatement);
+
+  final InstantiatedModule module;
+  final ModuleInstantiationStatement instantiationStatement;
+}
+
+sealed class HardwareVar extends ModuleIdentifierTarget {
+  HardwareVar._(this.logic);
 
   final Logic logic;
-  final String? name;
+  String? get name => logic.name;
 
   int get width => logic.width;
 
   String typeString();
   HardwareVar cloneTypeWithLogic(Logic logic);
 
-  HardwareVar makeInput(Module mod) {
+  HardwareVar makeInput(Module mod, String name) {
+    // This takes a separate name so that the actual wire used can be named something else
     // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addInput(name!, logic, width: width);
+    final baseLogic = mod.addInput(name, logic, width: width);
     return cloneTypeWithLogic(baseLogic);
   }
 
@@ -254,9 +267,9 @@ class Array extends HardwareVar {
   }
 
   @override
-  Array makeInput(Module mod) {
+  Array makeInput(Module mod, String name) {
     // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addInputArray(name!, logic,
+    final baseLogic = mod.addInputArray(name, logic,
         dimensions: [len], elementWidth: innerType.width);
     return cloneTypeWithLogic(baseLogic);
   }
@@ -335,7 +348,7 @@ class Invalid implements HardwareVar {
   }
 
   @override
-  HardwareVar makeInput(Module mod) {
+  HardwareVar makeInput(Module mod, String name) {
     // TODO: should we still make the input?
     return this;
   }
