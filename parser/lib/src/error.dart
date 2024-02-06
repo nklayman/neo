@@ -61,3 +61,9 @@ class PositionalArgAfterNamed extends ParseError {
       : super._('Positional argument after named argument',
             'Positional arguments must come before named arguments.', span);
 }
+
+class DuplicateName extends ParseError {
+  DuplicateName(String name, FileSpan span)
+      : super._('Duplicate name',
+            'The name $name has already been declared in this file.', span);
+}

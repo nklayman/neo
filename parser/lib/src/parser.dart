@@ -3,7 +3,7 @@ import 'package:flr_parser/src/precedence.dart';
 import 'package:flr_parser/src/tokenizer.dart';
 import 'package:source_span/source_span.dart';
 
-(List<ParseError>, Map<String, ParsedModule>) parseFile(
+(List<ParseError>, Map<String, TopLevelNode>) parseFile(
     String input, Object filename) {
   final parser = Parser._(input, filename);
 
@@ -15,7 +15,7 @@ import 'package:source_span/source_span.dart';
 class Parser {
   final Tokenizer _tokenizer;
 
-  final _modules = <String, ParsedModule>{};
+  final _topLevel = <String, TopLevelNode>{};
 
   List<ParseError> get errors => _tokenizer.errors;
 
@@ -35,18 +35,62 @@ class Parser {
         "Invalid start argument: $start, must be a FileSpan or SyntaxNode");
   }
 
-  Map<String, ParsedModule> parse() {
+  Map<String, TopLevelNode> parse() {
     while (_tokenizer.current is! EndOfFile) {
-      final module = _parseModule();
+      TopLevelNode? entry = _tryParseEnum();
+      entry ??= _parseModule();
 
-      if (module != null) {
-        _modules[module.name] = module;
+      if (entry != null) {
+        if (_topLevel.containsKey(entry.name)) {
+          _tokenizer.errors.add(DuplicateName(entry.name, entry.span));
+        } else {
+          _topLevel[entry.name] = entry;
+        }
+        _topLevel[entry.name] = entry;
       }
     }
 
     _tokenizer.takeEnd();
 
-    return _modules;
+    return _topLevel;
+  }
+
+  ParsedEnum? _tryParseEnum() {
+    final start = _tokenizer.current.span;
+    if (!_tokenizer.takeIfKeyword("enum")) {
+      return null;
+    }
+
+    final name = _tokenizer.takeIdent()?.value;
+    if (name == null) {
+      return null;
+    }
+
+    final entries = <String, int>{};
+    _tokenizer.requireSymbol(Symbol.leftBrace);
+    do {
+      if (_tokenizer.current is SymbolToken &&
+          (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
+        break;
+      }
+      final valueName = _tokenizer.takeIdent()?.value;
+      if (valueName == null) {
+        break;
+      }
+      if (_tokenizer.requireOperator(Operator.assign)) {
+        final value = _tokenizer.takeNumber();
+        if (value != null) {
+          entries[valueName] = value;
+        }
+      } else {
+        _tokenizer.takeUntilTermination();
+        break;
+      }
+    } while (_tokenizer.takeIfSymbol(Symbol.comma));
+
+    _tokenizer.requireSymbol(Symbol.rightBrace);
+
+    return ParsedEnum(name, spanToEnd(start), entries);
   }
 
   ParsedModule? _parseModule() {
@@ -66,6 +110,8 @@ class Parser {
         }
       }
     }
+
+    final start = _tokenizer.current.span;
 
     if (!_tokenizer.requireKeyword("module")) {
       // Clean out tokens until the next module or EOF
@@ -106,7 +152,8 @@ class Parser {
     final exp = _parseExpression();
     if (exp is BlockExpression) {
       if (name != null) {
-        return ParsedModule(name, isTop, parameters, exp.statements);
+        return ParsedModule(
+            name, spanToEnd(start), isTop, parameters, exp.statements);
       }
     } else {
       _tokenizer.errors.add(MissingModuleBody(exp.span));

@@ -39,7 +39,7 @@
 				},
 				{
 				"name": "keyword.declaration.flr",
-				"match": "\\b(module)\\b"
+				"match": "\\b(module|enum)\\b"
 				},
 				{
 				"name": "storage.type.flr",

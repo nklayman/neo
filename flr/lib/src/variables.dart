@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flr/flr.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
@@ -7,18 +9,48 @@ enum IndexFailureReason {
   outOfBounds,
 }
 
-// Represents any "variable" that can be targeted by an identifier in the module level
-// Currently just wires and instantiated modules, but will soon be functions, static type references, etc...
-sealed class ModuleIdentifierTarget {}
+// Represents any "variable" that can be targeted by an identifier
+sealed class IdentifierTarget {}
 
-class InstantiatedModuleVar extends ModuleIdentifierTarget {
-  InstantiatedModuleVar(this.module, this.instantiationStatement);
+class ModuleReferenceVar extends IdentifierTarget {
+  ModuleReferenceVar(this.module, this.fileScope);
 
-  final InstantiatedModule module;
-  final ModuleInstantiationStatement instantiationStatement;
+  final ParsedModule module;
+  final VariableScope fileScope;
+
+  // In the future this function will take the module parameters as arguments
+  (List<FlrError>, ModuleInstance) instantiate() {
+    return ModuleInstance.fromParsed(module, fileScope);
+  }
+
+  @override
+  String toString() => "module '${module.name}'";
 }
 
-sealed class HardwareVar extends ModuleIdentifierTarget {
+class ModuleInstanceVar extends IdentifierTarget {
+  ModuleInstanceVar(this.module, this.instantiationStatement);
+
+  final ModuleInstance module;
+  final ModuleInstantiationStatement instantiationStatement;
+
+  @override
+  String toString() => "instance of module '${module.name}'";
+}
+
+class EnumReferenceVar extends IdentifierTarget {
+  final int width;
+  final ParsedEnum enumNode;
+
+  EnumReferenceVar(this.enumNode)
+      : width = enumNode.values.isEmpty
+            ? 0
+            : enumNode.values.values.reduce(max).bitLength;
+
+  @override
+  String toString() => "enum '${enumNode.name}'";
+}
+
+sealed class HardwareVar extends IdentifierTarget {
   HardwareVar._(this.logic);
 
   final Logic logic;
@@ -212,6 +244,52 @@ class Int extends Bits {
     } else {
       return superResult;
     }
+  }
+}
+
+class EnumVal extends HardwareVar {
+  final EnumReferenceVar enumRef;
+
+  EnumVal(this.enumRef, {String? name})
+      : super._(Logic(name: name, width: enumRef.width));
+
+  EnumVal.fromLogic(this.enumRef, Logic logic) : super._(logic);
+
+  EnumVal.makeInstance(EnumReferenceVar enumRef, int value, {String? name})
+      : this.fromLogic(
+            enumRef, Const(LogicValue.of(value, width: enumRef.width)));
+
+  @override
+  String typeString() => 'enum ${enumRef.enumNode.name}';
+
+  @override
+  EnumVal cloneTypeWithLogic(Logic logic) {
+    return EnumVal.fromLogic(enumRef, logic);
+  }
+
+  @override
+  bool canAssignFrom(HardwareVar other) {
+    if (other is EnumVal) {
+      return other.enumRef.enumNode == enumRef.enumNode;
+    }
+    return other is Invalid;
+  }
+
+  @override
+  Bits? operation(Operator op, HardwareVar other) {
+    if (other is EnumVal && other.enumRef.enumNode == enumRef.enumNode) {
+      if (op == Operator.equal) {
+        return Bits.fromLogic(logic.eq(other.logic));
+      } else if (op == Operator.notEqual) {
+        return Bits.fromLogic(logic.neq(other.logic));
+      }
+    }
+    return null;
+  }
+
+  @override
+  EnumVal? unaryOperation(Operator op) {
+    return null;
   }
 }
 

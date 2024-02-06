@@ -232,6 +232,12 @@ class IndexOutOfBounds extends FlrError {
             rootNode, 1);
 }
 
+class FieldAccessNotSupported extends FlrError {
+  FieldAccessNotSupported(SyntaxNode rootNode)
+      : super._('Field access not supported',
+            'Field access is not supported for this value.', rootNode, 1);
+}
+
 class UnexpectedNonIdentifier extends FlrError {
   UnexpectedNonIdentifier(SyntaxNode rootNode)
       : super._(
@@ -286,11 +292,28 @@ class UnconnectedModuleInput extends FlrError {
             1);
 }
 
-class UnexpectedModule extends FlrError {
-  UnexpectedModule(SyntaxNode rootNode)
+class UnexpectedNonLogic extends FlrError {
+  UnexpectedNonLogic(SyntaxNode rootNode, String actual)
+      : super._('Unexpected non-logic value',
+            'Expected a logic value but instead got $actual.', rootNode, 1);
+}
+
+class UnexpectedNonModule extends FlrError {
+  UnexpectedNonModule(SyntaxNode rootNode, String name, String actualType)
       : super._(
-            'Unexpected module reference',
-            'Expected a logic value but instead got a reference to an instantiated module.',
+            'Name does not point to a module',
+            'Expected the name "$name" to point to a module but it instead points to $actualType.',
             rootNode,
             1);
+}
+
+class UnknownEnumValue extends FlrError {
+  UnknownEnumValue(FieldAccessExpression rootNode)
+      : super._('Unknown enum value',
+            'Could not find the enum value "${rootNode.field}".', rootNode, 1);
+}
+
+class NotAType extends FlrError {
+  NotAType(SyntaxNode rootNode)
+      : super._('Not a type', 'Expected a type here.', rootNode, 1);
 }

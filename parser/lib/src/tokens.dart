@@ -148,7 +148,8 @@ const keywords = [
   'comb',
   'on',
   'case',
-  'as'
+  'as',
+  'enum',
 ];
 
 class KeywordToken extends Token {

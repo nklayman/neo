@@ -68,10 +68,12 @@ class Tokenizer implements Iterator<Token> {
     return false;
   }
 
-  void requireOperator(Operator operator) {
+  bool requireOperator(Operator operator) {
     if (!takeIfOperator(operator)) {
       unexpected(operator);
+      return false;
     }
+    return true;
   }
 
   bool takeIfSymbol(Symbol symbol) {
