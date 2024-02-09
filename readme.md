@@ -19,13 +19,30 @@ It will soon support:
 
 ## Example:
 
-```
+```flr
+enum Action {
+    Add = 0,
+    Sub = 1,
+    Concat = 2,
+    Repeat = 3,
+}
+
+@top
 module MyModule {
     input clk: clock;
     input rst; // Default type is bits{1}
-    input action: bits{2};
+    input action: Action;
     input operands: [int{64}; 2];
     output result: int{64};
+
+    logic outFromSubModule: bits{64};
+
+    mod subModule = MyOtherModule();
+
+    assign subModule.clk = clk;
+    assign subModule.in = 0#64;
+    assign outFromSubModule = subModule.out;
+
 
     // Sequential logic, combinational is done with the "comb" keyword
     on clk {
@@ -34,30 +51,35 @@ module MyModule {
         } else {
             // case and if can "return" values, reducing duplicate assignments and making code more readable
             result = case action {
-                0 => operands[0] + operands[1],
-                1 => operands[0] - operands[1],
-                2 => operands[0]{63:32} ## operands[1]{31:0}, // ## is concat, {} are used for bit selects
-                3 => operands[0]{31}#*32 ## operands[0]{31:0}, // #*[count] is used for repeating a value [count] times
-                // Case conditions have inferred width from the case control signal
+                Action.Add => operands[0] + operands[1],
+                Action.Sub => operands[0] - operands[1],
+                Action.Concat => operands[0]{63:32} ## operands[1]{31:0}, // ## is concat, {} are used for bit selects
+                Action.Repeat => operands[0]{0}#*64, // #*[count] is used for repeating a value [count] times
             };
 
             // That is equivalent to:
             case action {
-                0 => {
+                Action.Add => {
                     result = operands[0] + operands[1];
                 },
-                1 => {
+                Action.Sub => {
                     result = operands[0] - operands[1];
                 },
-                2 => {
+                Action.Concat => {
                     result = operands[0]{63:32} ## operands[1]{31:0};
                 },
-                3 => {
+                Action.Repeat => {
                     result = operands[0]{31}#*32 ## operands[0]{31:0};
                 },
             };
         }
     }
+}
+
+module MyOtherModule {
+    input clk: clock;
+    input in: bits{64};
+    output out: bits{64} = in;
 }
 ```
 
