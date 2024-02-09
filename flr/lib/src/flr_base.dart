@@ -11,11 +11,23 @@ typedef VariableScope = Map<String, IdentifierTarget>;
 class FlrCompiler {
   final Uri entryUri;
 
+  // For LSP, we want to be able to pass in the contents of the file directly
+  final _contentOverrides = <Uri, String>{};
+
   FlrCompiler(this.entryUri);
 
+  void overrideFileContents(Uri uri, String contents) {
+    _contentOverrides[uri] = contents;
+  }
+
   Future<(List<ParseError>, List<FlrError>, List<ModuleInstance>)> run() async {
+    String entryContents;
+    if (_contentOverrides.containsKey(entryUri)) {
+      entryContents = _contentOverrides[entryUri]!;
+    } else {
     final entryFile = File(entryUri.toFilePath());
-    final entryContents = entryFile.readAsStringSync();
+      entryContents = entryFile.readAsStringSync();
+    }
 
     final instantiationErrors = <FlrError>[];
     final topModules = <ModuleInstance>[];
