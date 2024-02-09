@@ -25,7 +25,7 @@ class FlrCompiler {
     if (_contentOverrides.containsKey(entryUri)) {
       entryContents = _contentOverrides[entryUri]!;
     } else {
-    final entryFile = File(entryUri.toFilePath());
+      final entryFile = File(entryUri.toFilePath());
       entryContents = entryFile.readAsStringSync();
     }
 
@@ -42,17 +42,22 @@ class FlrCompiler {
           // TODO: duplicate names
           fileScope[parsedItem.name] =
               ModuleReferenceVar(parsedItem, fileScope);
-          if (parsedItem.isTop) {
-            var (errors, mod) =
-                ModuleInstance.fromParsed(parsedItem, fileScope);
+      }
+    }
 
-            instantiationErrors.addAll(errors);
+    // We build the modules after scanning the whole file to allow for forward references
+    for (final parsedItem in parsedItems.values) {
+      if (parsedItem is ParsedModule) {
+        if (parsedItem.isTop) {
+          var (errors, mod) = ModuleInstance.fromParsed(parsedItem, fileScope);
 
-            if (errors.isEmpty) {
-              await mod.build();
-              topModules.add(mod);
-            }
+          instantiationErrors.addAll(errors);
+
+          if (errors.isEmpty) {
+            await mod.build();
+            topModules.add(mod);
           }
+        }
       }
     }
 
