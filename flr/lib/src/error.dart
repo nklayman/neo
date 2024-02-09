@@ -317,3 +317,12 @@ class NotAType extends FlrError {
   NotAType(SyntaxNode rootNode)
       : super._('Not a type', 'Expected a type here.', rootNode, 1);
 }
+
+class IncompatibleCase extends FlrError {
+  IncompatibleCase(SyntaxNode rootNode, String caseType, String inputType)
+      : super._(
+            'Incompatible case',
+            'This case type "$caseType" is not comparable with the case input type "$inputType".',
+            rootNode,
+            1);
+}

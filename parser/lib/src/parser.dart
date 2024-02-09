@@ -384,7 +384,7 @@ class Parser {
           } else if (token.keyword == "case") {
             final exp = _parseExpression(stopAtBrace: true);
             _tokenizer.requireSymbol(Symbol.leftBrace);
-            final cases = <(int, Expression)>[];
+            final cases = <(Expression, Expression)>[];
             do {
               // Allow trailing comma
               if (_tokenizer.current is SymbolToken &&
@@ -393,13 +393,10 @@ class Parser {
                 break;
               }
 
-              final caseValue = _tokenizer.takeNumber();
-              if (caseValue == null) {
-                break;
-              }
+              final caseCondition = _parseExpression();
               _tokenizer.requireSymbol(Symbol.fatArrow);
               final caseExp = _parseExpression();
-              cases.add((caseValue, caseExp));
+              cases.add((caseCondition, caseExp));
             } while (_tokenizer.takeIfSymbol(Symbol.comma));
             _tokenizer.requireSymbol(Symbol.rightBrace);
             ret = CaseExpression(spanToEnd(token), exp, cases);
@@ -669,7 +666,7 @@ class CastExpression extends Expression {
 class CaseExpression extends Expression {
   final Expression exp;
 
-  final List<(int, Expression)> cases;
+  final List<(Expression, Expression)> cases;
 
   CaseExpression(FileSpan span, this.exp, this.cases) : super(span);
 

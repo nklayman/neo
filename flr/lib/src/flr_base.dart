@@ -384,15 +384,18 @@ class ModuleInstance extends Module {
                 : null);
       case CaseExpression():
         var switchExp = _resolveBasicExpression(logicScope, exp.exp);
-        if (switchExp is! Bits) {
-          // TODO: We should support other types here eventually
-          errors.add(IncorrectType(exp.exp, "bits", switchExp.typeString()));
-          switchExp = Bits(1);
+
+        CaseItem? caseMap((Expression, Expression) c) {
+          final condition = _resolveBasicExpression(logicScope, c.$1);
+          if (!switchExp.canAssignFrom(condition)) {
+            errors.add(IncompatibleCase(
+                c.$1, condition.typeString(), switchExp.typeString()));
+            return null;
+          }
+          final value = _computeConditionalAssignments(logicScope, c.$2, ret);
+          return CaseItem(condition.logic, [value]);
         }
-        final cases = exp.cases
-            .map((c) => CaseItem(Const(c.$1, width: switchExp.logic.width),
-                [_computeConditionalAssignments(logicScope, c.$2, ret)]))
-            .toList();
+        final cases = exp.cases.map(caseMap).nonNulls.toList();
 
         return Case(switchExp.logic, cases);
       case _:
