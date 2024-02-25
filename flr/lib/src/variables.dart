@@ -84,6 +84,10 @@ sealed class HardwareVar extends IdentifierTarget {
   String typeString();
   HardwareVar cloneTypeWithLogic(Logic logic);
 
+  Logic makeUnconnectedLogic({String? name}) {
+    return Logic(width: width, name: name);
+  }
+
   HardwareVar makeInput(Module mod, String name) {
     // This takes a separate name so that the actual wire used can be named something else
     // ignore: invalid_use_of_protected_member
@@ -456,7 +460,7 @@ class StructInstance extends HardwareVar {
   StructInstance(this.structRef, {String? name})
       : super._(LogicStructure([
           for (final x in structRef.fields.entries)
-            Logic(width: x.value.$2.width, name: "${name}_${x.key}")
+            x.value.$2.makeUnconnectedLogic(name: "${name}_${x.key}")
         ], name: name));
 
   StructInstance.fromLogic(this.structRef, LogicStructure logic)
@@ -464,6 +468,14 @@ class StructInstance extends HardwareVar {
 
   @override
   String typeString() => 'enum ${structRef.structNode.name}';
+
+  @override
+  Logic makeUnconnectedLogic({String? name}) {
+    return LogicStructure([
+      for (final x in structRef.fields.entries)
+        x.value.$2.makeUnconnectedLogic(name: "${name}_${x.key}")
+    ], name: name);
+  }
 
   // We have to override makeInput and makeOutput so that we return a struct instead of a packed logic
   @override
@@ -537,6 +549,11 @@ class Invalid implements HardwareVar {
   @override
   Invalid cloneTypeWithLogic(Logic logic) {
     return Invalid();
+  }
+
+  @override
+  Logic makeUnconnectedLogic({String? name}) {
+    return Logic(width: 1, name: name);
   }
 
   @override
