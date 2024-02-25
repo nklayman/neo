@@ -50,6 +50,29 @@ class EnumReferenceVar extends IdentifierTarget {
   String toString() => "enum '${enumNode.name}'";
 }
 
+class StructReferenceVar extends IdentifierTarget {
+  final ParsedStruct structNode;
+  final Map<String, (int, HardwareVar)> fields;
+
+  StructReferenceVar._(this.structNode, this.fields);
+
+  static (List<FlrError>, StructReferenceVar?) fromParsed(
+      ParsedStruct structNode, Map<String, IdentifierTarget> fileScope) {
+    final fields = <String, (int, HardwareVar)>{};
+    for (final (i, field) in structNode.fields.entries.indexed) {
+      final (errors, fieldTarget) = resolveType(field.value, null, fileScope);
+      if (errors.isNotEmpty) {
+        return (errors, null);
+      }
+      fields[field.key] = (i, fieldTarget!);
+    }
+    return ([], StructReferenceVar._(structNode, fields));
+  }
+
+  @override
+  String toString() => "struct '${structNode.name}'";
+}
+
 sealed class HardwareVar extends IdentifierTarget {
   HardwareVar._(this.logic);
 
@@ -110,6 +133,43 @@ sealed class HardwareVar extends IdentifierTarget {
     } else {
       return null;
     }
+  }
+}
+
+(List<FlrError>, HardwareVar?) resolveType(
+    TypeExpression type, String? name, Map<String, IdentifierTarget> scope) {
+  final HardwareVar base;
+  switch (type.name) {
+    case "int":
+      if (type.width == null) {
+        return ([MissingWidth(type)], null);
+      }
+      base = Int(type.width!, name: name);
+    case "bits":
+      if (type.width == null) {
+        return ([MissingWidth(type)], null);
+      }
+      base = Bits(type.width!, name: name);
+    case "clock":
+      base = Clock(name: name);
+    default:
+      final customType = scope[type.name];
+      if (customType == null) {
+        return ([UnknownType(type)], null);
+      }
+      switch (customType) {
+        case EnumReferenceVar():
+          base = EnumVal(customType, name: name);
+        case StructReferenceVar():
+          base = StructInstance(customType, name: name);
+        default:
+          return ([NotAType(type)], null);
+      }
+  }
+  if (type.arrayLength != null) {
+    return ([], Array(base, type.arrayLength!, name: name));
+  } else {
+    return ([], base);
   }
 }
 
@@ -384,6 +444,78 @@ class Array extends HardwareVar {
       throw IndexFailureReason.outOfBounds;
     }
     return innerType.cloneTypeWithLogic(logic.elements[i]);
+  }
+}
+
+class StructInstance extends HardwareVar {
+  @override
+  LogicStructure get logic => super.logic as LogicStructure;
+
+  final StructReferenceVar structRef;
+
+  StructInstance(this.structRef, {String? name})
+      : super._(LogicStructure([
+          for (final x in structRef.fields.entries)
+            Logic(width: x.value.$2.width, name: "${name}_${x.key}")
+        ], name: name));
+
+  StructInstance.fromLogic(this.structRef, LogicStructure logic)
+      : super._(logic);
+
+  @override
+  String typeString() => 'enum ${structRef.structNode.name}';
+
+  // We have to override makeInput and makeOutput so that we return a struct instead of a packed logic
+  @override
+  HardwareVar makeInput(Module mod, String name) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addInput(name, logic, width: width);
+    final logicStruct = logic.clone();
+    logicStruct <= baseLogic;
+    return cloneTypeWithLogic(logicStruct);
+  }
+
+  @override
+  HardwareVar makeOutput(Module mod) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addOutput(name!, width: width);
+    final logicStruct = logic.clone();
+    baseLogic <= logicStruct;
+    return cloneTypeWithLogic(logicStruct);
+  }
+
+  @override
+  StructInstance cloneTypeWithLogic(Logic logic) {
+    if (logic is! LogicStructure) {
+      throw ArgumentError('Logic must be a LogicStructure');
+    }
+    return StructInstance.fromLogic(structRef, logic);
+  }
+
+  @override
+  bool canAssignFrom(HardwareVar other) {
+    if (other is StructInstance) {
+      return other.structRef.structNode == structRef.structNode;
+    }
+    return other is Invalid;
+  }
+
+  @override
+  Bits? operation(Operator op, HardwareVar other) {
+    if (other is StructInstance &&
+        other.structRef.structNode == structRef.structNode) {
+      if (op == Operator.equal) {
+        return Bits.fromLogic(logic.eq(other.logic));
+      } else if (op == Operator.notEqual) {
+        return Bits.fromLogic(logic.neq(other.logic));
+      }
+    }
+    return null;
+  }
+
+  @override
+  StructInstance? unaryOperation(Operator op) {
+    return null;
   }
 }
 

@@ -150,6 +150,7 @@ const keywords = [
   'case',
   'as',
   'enum',
+  'struct',
 ];
 
 class KeywordToken extends Token {

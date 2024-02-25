@@ -20,6 +20,19 @@ class ParsedEnum extends TopLevelNode {
   }
 }
 
+class ParsedStruct extends TopLevelNode {
+  final Map<String, TypeExpression> fields;
+
+  ParsedStruct(String name, FileSpan span, this.fields) : super(name, span);
+
+  @override
+  String toString() {
+    var entries =
+        fields.entries.map((e) => "  ${e.key}: ${e.value}").join(",\n");
+    return "struct $name {\n$entries\n}";
+  }
+}
+
 class ParsedModule extends TopLevelNode {
   final Map<String, TypeExpression> parameters;
   final List<Statement> statements;

@@ -38,6 +38,13 @@ class FlrCompiler {
       switch (parsedItem) {
         case ParsedEnum():
           fileScope[parsedItem.name] = EnumReferenceVar(parsedItem);
+        case ParsedStruct():
+          final (errors_, struct) =
+              StructReferenceVar.fromParsed(parsedItem, fileScope);
+          instantiationErrors.addAll(errors_);
+          if (struct != null) {
+            fileScope[parsedItem.name] = struct;
+          }
         case ParsedModule():
           // TODO: duplicate names
           fileScope[parsedItem.name] =
@@ -174,7 +181,15 @@ class ModuleInstance extends Module {
               return Invalid();
             }
             return EnumVal.makeInstance(base, val);
-          case HardwareVar() || ModuleReferenceVar():
+          case StructInstance():
+            final field = base.structRef.fields[exp.field];
+            if (field == null) {
+              errors.add(UnknownField(exp));
+              return Invalid();
+            }
+            final val = base.logic.elements[field.$1];
+            return field.$2.cloneTypeWithLogic(val);
+          case HardwareVar() || ModuleReferenceVar() || StructReferenceVar():
             errors.add(FieldAccessNotSupported(exp));
             return Invalid();
         }
@@ -193,50 +208,15 @@ class ModuleInstance extends Module {
     }
   }
 
-  HardwareVar? resolveType(TypeExpression type, String? name) {
-    final HardwareVar base;
-    switch (type.name) {
-      case "int":
-        if (type.width == null) {
-          errors.add(MissingWidth(type));
-          return null;
-        }
-        base = Int(type.width!, name: name);
-      case "bits":
-        if (type.width == null) {
-          errors.add(MissingWidth(type));
-          return null;
-        }
-        base = Bits(type.width!, name: name);
-      case "clock":
-        base = Clock(name: name);
-      default:
-        final customType = _modScope[type.name];
-        if (customType == null) {
-          errors.add(UnknownType(type));
-          return null;
-        }
-        if (customType is EnumReferenceVar) {
-          return EnumVal(customType, name: name);
-        } else {
-          errors.add(NotAType(type));
-          return null;
-        }
-    }
-    if (type.arrayLength != null) {
-      return Array(base, type.arrayLength!, name: name);
-    } else {
-      return base;
-    }
-  }
-
   void _resolveTopLevelStatement(Statement statement) {
     switch (statement) {
       case DeclarationStatement():
-        final newWire = resolveType(
+        final (errors_, newWire) = resolveType(
             statement.type,
             // Inputs shouldn't be named here as they generate another wire and we want the original to be transparent
-            statement.varClass == VarClass.input ? null : statement.name);
+            statement.varClass == VarClass.input ? null : statement.name,
+            _modScope);
+        errors.addAll(errors_);
         if (newWire != null) {
           switch (statement.varClass) {
             case VarClass.input:
@@ -436,7 +416,8 @@ class ModuleInstance extends Module {
         return _getLogicFromScope(logicScope, exp);
       case CastExpression():
         final value = _resolveBasicExpression(logicScope, exp.exp);
-        final desiredType = resolveType(exp.type, "");
+        final (errors_, desiredType) = resolveType(exp.type, "", _modScope);
+        errors.addAll(errors_);
         if (desiredType == null) {
           return Invalid();
         } else {

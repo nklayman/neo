@@ -326,3 +326,12 @@ class IncompatibleCase extends FlrError {
             rootNode,
             1);
 }
+
+class UnknownField extends FlrError {
+  UnknownField(FieldAccessExpression rootNode)
+      : super._(
+            'Unknown field',
+            'The field "${rootNode.field}" does not exist on ${rootNode.base}.',
+            rootNode,
+            1);
+}

@@ -38,6 +38,7 @@ class Parser {
   Map<String, TopLevelNode> parse() {
     while (_tokenizer.current is! EndOfFile) {
       TopLevelNode? entry = _tryParseEnum();
+      entry ??= _tryParseStruct();
       entry ??= _parseModule();
 
       if (entry != null) {
@@ -91,6 +92,44 @@ class Parser {
     _tokenizer.requireSymbol(Symbol.rightBrace);
 
     return ParsedEnum(name, spanToEnd(start), entries);
+  }
+
+  ParsedStruct? _tryParseStruct() {
+    final start = _tokenizer.current.span;
+    if (!_tokenizer.takeIfKeyword("struct")) {
+      return null;
+    }
+
+    final name = _tokenizer.takeIdent()?.value;
+    if (name == null) {
+      return null;
+    }
+
+    final fields = <String, TypeExpression>{};
+    _tokenizer.requireSymbol(Symbol.leftBrace);
+    do {
+      if (_tokenizer.current is SymbolToken &&
+          (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
+        break;
+      }
+      final fieldName = _tokenizer.takeIdent()?.value;
+      if (fieldName == null) {
+        break;
+      }
+      if (_tokenizer.requireSymbol(Symbol.colon)) {
+        final fieldType = _parseTypeExpression();
+        if (fieldType != null) {
+          fields[fieldName] = fieldType;
+        }
+      } else {
+        _tokenizer.takeUntilTermination();
+        break;
+      }
+    } while (_tokenizer.takeIfSymbol(Symbol.comma));
+
+    _tokenizer.requireSymbol(Symbol.rightBrace);
+
+    return ParsedStruct(name, spanToEnd(start), fields);
   }
 
   ParsedModule? _parseModule() {
