@@ -65,7 +65,7 @@ Future<List<Diagnostic>> _validateTextDocument(
     String text, String sourcePath) async {
   final diagnostics = <Diagnostic>[];
 
-  final uri = Uri.file(sourcePath);
+  final uri = Uri.file(sourcePath.replaceAll("file://", ""));
   final compiler = FlrCompiler(uri);
   compiler.overrideFileContents(uri, text);
 
