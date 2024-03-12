@@ -38,6 +38,7 @@ class Parser {
   Map<String, TopLevelNode> parse() {
     while (_tokenizer.current is! EndOfFile) {
       TopLevelNode? entry = _tryParseEnum();
+      entry ??= _tryParseImport();
       entry ??= _tryParseStruct();
       entry ??= _parseModule();
 
@@ -54,6 +55,49 @@ class Parser {
     _tokenizer.takeEnd();
 
     return _topLevel;
+  }
+
+  ParsedImportStatement? _tryParseImport() {
+    final start = _tokenizer.current.span;
+    if (!_tokenizer.takeIfKeyword("import")) {
+      return null;
+    }
+
+    final imports = <IdentifierExpression, IdentifierExpression>{};
+    _tokenizer.requireSymbol(Symbol.leftBrace);
+    do {
+      if (_tokenizer.current is SymbolToken &&
+          (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
+        break;
+      }
+      final importToken = _tokenizer.takeIdent();
+      if (importToken == null) {
+        break;
+      }
+      final import = IdentifierExpression(importToken);
+
+      // Program can give a different name to alias the import under
+      var alias = import;
+      if (_tokenizer.takeIfKeyword("as")) {
+        final aliasToken = _tokenizer.takeIdent();
+        if (aliasToken != null) {
+          alias = IdentifierExpression(aliasToken);
+        }
+      }
+
+      imports[import] = alias;
+    } while (_tokenizer.takeIfSymbol(Symbol.comma));
+    _tokenizer.requireSymbol(Symbol.rightBrace);
+
+    _tokenizer.requireKeyword("from");
+
+    final path = _tokenizer.requireString();
+    _tokenizer.requireSymbol(Symbol.semicolon);
+    if (path == null) {
+      return null;
+    }
+
+    return ParsedImportStatement(path, imports, spanToEnd(start));
   }
 
   ParsedEnum? _tryParseEnum() {

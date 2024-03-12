@@ -3,9 +3,21 @@ import 'package:source_span/source_span.dart';
 
 sealed class TopLevelNode {
   final FileSpan span;
+  // TODO: imports don't have names, so it might not make sense for this to be a field on every top level node
   final String name;
 
   TopLevelNode(this.name, this.span);
+}
+
+class ParsedImportStatement extends TopLevelNode {
+  final String path;
+  final Map<IdentifierExpression, IdentifierExpression> imports;
+
+  ParsedImportStatement(this.path, this.imports, FileSpan span)
+      : super("import '$path'", span);
+
+  @override
+  String toString() => "import $path";
 }
 
 class ParsedEnum extends TopLevelNode {

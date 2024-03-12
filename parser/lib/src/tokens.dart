@@ -151,6 +151,8 @@ const keywords = [
   'as',
   'enum',
   'struct',
+  'import',
+  'from',
 ];
 
 class KeywordToken extends Token {

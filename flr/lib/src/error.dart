@@ -335,3 +335,9 @@ class UnknownField extends FlrError {
             rootNode,
             1);
 }
+
+class UnknownImport extends FlrError {
+  UnknownImport(IdentifierExpression rootNode, String file)
+      : super._('Unknown import',
+            'File "$file" does not export ${rootNode.value}.', rootNode, 1);
+}

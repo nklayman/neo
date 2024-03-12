@@ -161,6 +161,18 @@ class Tokenizer implements Iterator<Token> {
     return null;
   }
 
+  String? requireString() {
+    final token = current;
+
+    if (token is StringToken) {
+      moveNext();
+      return token.value;
+    }
+
+    unexpected("string");
+    return null;
+  }
+
   int? takeNumber() {
     final token = takeIfNumber();
 

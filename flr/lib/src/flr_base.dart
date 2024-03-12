@@ -13,6 +13,7 @@ class FlrCompiler {
 
   // For LSP, we want to be able to pass in the contents of the file directly
   final _contentOverrides = <Uri, String>{};
+  final _files = <Uri, VariableScope>{};
 
   FlrCompiler(this.entryUri);
 
@@ -20,20 +21,18 @@ class FlrCompiler {
     _contentOverrides[uri] = contents;
   }
 
-  Future<(List<ParseError>, List<FlrError>, List<ModuleInstance>)> run() async {
-    String entryContents;
-    if (_contentOverrides.containsKey(entryUri)) {
-      entryContents = _contentOverrides[entryUri]!;
+  (List<ParseError>, List<FlrError>, VariableScope) compileFile(Uri uri) {
+    String contents;
+    if (_contentOverrides.containsKey(uri)) {
+      contents = _contentOverrides[uri]!;
     } else {
-      final entryFile = File(entryUri.toFilePath());
-      entryContents = entryFile.readAsStringSync();
+      contents = File(uri.toFilePath()).readAsStringSync();
     }
 
     final instantiationErrors = <FlrError>[];
-    final topModules = <ModuleInstance>[];
     final fileScope = VariableScope();
 
-    final (parseErrors, parsedItems) = parseFile(entryContents, entryUri);
+    final (parseErrors, parsedItems) = parseFile(contents, uri);
     for (final parsedItem in parsedItems.values) {
       switch (parsedItem) {
         case ParsedEnum():
@@ -49,14 +48,55 @@ class FlrCompiler {
           // TODO: duplicate names
           fileScope[parsedItem.name] =
               ModuleReferenceVar(parsedItem, fileScope);
+        case ParsedImportStatement():
+          // TODO: absolute paths should resolve relative to entry
+          final importUri = uri.resolve(parsedItem.path);
+          if (!_files.containsKey(importUri)) {
+            final (parseErrors_, instantiationErrors_, fileScope) =
+                compileFile(importUri);
+
+            // TODO: is this the best way to handle nested errors?
+            // A class-level error list could be better.
+            parseErrors.addAll(parseErrors_);
+            instantiationErrors.addAll(instantiationErrors_);
+
+            _files[importUri] = fileScope;
+          }
+
+          final availableImports = _files[importUri]!;
+
+          for (final entry in parsedItem.imports.entries) {
+            final import = entry.key;
+            final alias = entry.value.value;
+            if (fileScope.containsKey(alias)) {
+              // TODO: duplicate names
+            } else {
+              final toImport = availableImports[import.value];
+              if (toImport == null) {
+                instantiationErrors
+                    .add(UnknownImport(import, importUri.toString()));
+              } else {
+                fileScope[alias] = toImport;
+              }
+            }
+          }
       }
     }
 
+    return (parseErrors, instantiationErrors, fileScope);
+  }
+
+  Future<(List<ParseError>, List<FlrError>, List<ModuleInstance>)> run() async {
+    final topModules = <ModuleInstance>[];
+
+    final (parseErrors, instantiationErrors, fileScope) = compileFile(entryUri);
+
     // We build the modules after scanning the whole file to allow for forward references
-    for (final parsedItem in parsedItems.values) {
-      if (parsedItem is ParsedModule) {
-        if (parsedItem.isTop) {
-          var (errors, mod) = ModuleInstance.fromParsed(parsedItem, fileScope);
+    for (final parsedItem in fileScope.values) {
+      if (parsedItem is ModuleReferenceVar) {
+        if (parsedItem.module.isTop) {
+          var (errors, mod) =
+              ModuleInstance.fromParsed(parsedItem.module, fileScope);
 
           instantiationErrors.addAll(errors);
 
