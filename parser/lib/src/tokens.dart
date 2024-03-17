@@ -128,12 +128,6 @@ class SymbolToken extends Token {
 
   @override
   toString() => symbol.toString();
-
-  @override
-  operator ==(other) => other is SymbolToken && other.symbol == symbol;
-
-  @override
-  int get hashCode => symbol.hashCode;
 }
 
 const keywords = [
