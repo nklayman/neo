@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flr/flr.dart';
+import 'package:flr/src/expression_resolution.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
@@ -13,14 +14,46 @@ enum IndexFailureReason {
 sealed class IdentifierTarget {}
 
 class ModuleReferenceVar extends IdentifierTarget {
-  ModuleReferenceVar(this.module, this.fileScope);
+  ModuleReferenceVar(List<FlrError> errors, this.module, this._fileScope) {
+    final tmp = module.parameters
+        .map((e) => (e.$1, resolveType(errors, e.$2, null, _fileScope)))
+        // Dart can't figure out that the second tuple entry is non-null after this
+        .where((v) => v.$2 != null)
+        .toList();
+    for (final (name, type) in tmp) {
+      _resolvedParameters.add((name, type!));
+    }
+  }
 
   final ParsedModule module;
-  final VariableScope fileScope;
+  final VariableScope _fileScope;
+  final List<(String, Var)> _resolvedParameters = [];
 
-  // In the future this function will take the module parameters as arguments
-  (List<FlrError>, ModuleInstance) instantiate() {
-    return ModuleInstance.fromParsed(module, fileScope);
+  ModuleInstance? instantiate(List<FlrError> errors,
+      ModuleInstantiationStatement? statement, List<Var> parameters) {
+    // If no statement was provided, then it's a top-level initialization and shouldn't have parameters
+    assert(statement != null || parameters.isEmpty);
+
+    if (parameters.length != _resolvedParameters.length) {
+      errors.add(ArgumentCountMistmatch(
+          statement!, _resolvedParameters.length, parameters.length));
+      return null;
+    }
+
+    final newScope = Map.of(_fileScope);
+
+    for (final (i, parameter) in parameters.indexed) {
+      final (name, expectedType) = _resolvedParameters[i];
+      if (!parameter.canAssignFrom(expectedType)) {
+        errors.add(IncorrectType(
+            statement!, expectedType.typeString, parameter.typeString));
+        newScope[name] = Invalid();
+      } else {
+        newScope[name] = parameter;
+      }
+    }
+
+    return ModuleInstance(errors, module, newScope);
   }
 
   @override
@@ -56,24 +89,137 @@ class StructReferenceVar extends IdentifierTarget {
 
   StructReferenceVar._(this.structNode, this.fields);
 
-  static (List<FlrError>, StructReferenceVar?) fromParsed(
+  static StructReferenceVar fromParsed(List<FlrError> errors,
       ParsedStruct structNode, Map<String, IdentifierTarget> fileScope) {
     final fields = <String, (int, HardwareVar)>{};
     for (final (i, field) in structNode.fields.entries.indexed) {
-      final (errors, fieldTarget) = resolveType(field.value, null, fileScope);
-      if (errors.isNotEmpty) {
-        return (errors, null);
+      var fieldTarget =
+          resolveType(errors, field.value, null, fileScope) ?? Invalid();
+      if (fieldTarget is! HardwareVar) {
+        errors.add(UnexpectedNonLogic(field.value, fieldTarget.typeString));
+        fieldTarget = Invalid();
       }
-      fields[field.key] = (i, fieldTarget!);
+      fields[field.key] = (i, fieldTarget);
     }
-    return ([], StructReferenceVar._(structNode, fields));
+    return StructReferenceVar._(structNode, fields);
   }
 
   @override
   String toString() => "struct '${structNode.name}'";
 }
 
-sealed class HardwareVar extends IdentifierTarget {
+sealed class Var extends IdentifierTarget {
+  String get typeString;
+
+  // TODO: this should probably be isTypeEquivalent or something
+  bool canAssignFrom(Var other);
+
+  Var? castTo(Var desired);
+
+  Var? operation(Operator op, Var other);
+  Var? unaryOperation(Operator op);
+}
+
+/// While constants > 1 are guaranteed to be a meta val unless a width is given,
+/// 0 and 1 are ambiguous and can be either a nat or a logic value
+/// This class is used to represent that ambiguity, and can transform into either
+/// when the desired type is known
+class AmbiguousZeroOrOne extends Int implements Nat {
+  // Should only be 0 or 1
+  @override
+  int value;
+
+  AmbiguousZeroOrOne(this.value) : super(1);
+
+  @override
+  String get typeString => "Ambigious constant";
+
+  @override
+  bool canAssignFrom(Var other) {
+    return other is Invalid;
+  }
+
+  @override
+  Var? castTo(Var desired) {
+    return this;
+  }
+
+  @override
+  Var? operation(Operator op, Var other) {
+    if (other is HardwareVar) {
+      final asLogic = Int.fromLogic(Const(value, width: 1));
+      return asLogic.operation(op, other);
+    } else {
+      final asNat = Nat(value);
+      return asNat.operation(op, other);
+    }
+  }
+
+  @override
+  Var? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+sealed class MetaVar extends Var {
+  // Todo: meta casts
+  @override
+  Var? castTo(Var desired) => null;
+}
+
+class Nat extends MetaVar {
+  final int value;
+
+  Nat(this.value);
+
+  @override
+  String get typeString => "nat";
+
+  @override
+  bool canAssignFrom(Var other) {
+    return other is Nat || other is AmbiguousZeroOrOne || other is Invalid;
+  }
+
+  @override
+  Var? operation(Operator op, Var other) {
+    if (other is Nat) {
+      switch (op) {
+        case Operator.plus:
+          return Nat(value + other.value);
+        case Operator.minus:
+          return Nat(value - other.value);
+        case Operator.multiply:
+          return Nat(value * other.value);
+        case Operator.divide:
+          return Nat(value ~/ other.value);
+        case Operator.modulo:
+          return Nat(value % other.value);
+        case Operator.lessThan:
+          return Nat(value < other.value ? 1 : 0);
+        case Operator.lessThanOrEqual:
+          return Nat(value <= other.value ? 1 : 0);
+        case Operator.greaterThan:
+          return Nat(value > other.value ? 1 : 0);
+        case Operator.greaterThanOrEqual:
+          return Nat(value >= other.value ? 1 : 0);
+        case Operator.equal:
+          return Nat(value == other.value ? 1 : 0);
+        case Operator.notEqual:
+          return Nat(value != other.value ? 1 : 0);
+        default:
+          return null;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Var? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+sealed class HardwareVar extends Var {
   HardwareVar._(this.logic);
 
   final Logic logic;
@@ -81,7 +227,6 @@ sealed class HardwareVar extends IdentifierTarget {
 
   int get width => logic.width;
 
-  String typeString();
   HardwareVar cloneTypeWithLogic(Logic logic);
 
   Logic makeUnconnectedLogic({String? name}) {
@@ -101,14 +246,12 @@ sealed class HardwareVar extends IdentifierTarget {
     return cloneTypeWithLogic(baseLogic);
   }
 
-  bool canAssignFrom(HardwareVar other);
-
-  bool assignFrom(HardwareVar other) {
+  bool assignFrom(Var other) {
     if (other is Invalid) {
       return true;
     }
     if (canAssignFrom(other)) {
-      logic <= other.logic;
+      logic <= (other as HardwareVar).logic;
       return true;
     }
     return false;
@@ -124,15 +267,13 @@ sealed class HardwareVar extends IdentifierTarget {
     return null;
   }
 
-  HardwareVar? operation(Operator op, HardwareVar other);
-  HardwareVar? unaryOperation(Operator op);
-
   HardwareVar index(int i) {
     throw IndexFailureReason.notArray;
   }
 
-  HardwareVar? castTo(HardwareVar desired) {
-    if (desired.width == width) {
+  @override
+  Var? castTo(Var desired) {
+    if (desired is HardwareVar && desired.width == width) {
       return desired.cloneTypeWithLogic(logic);
     } else {
       return null;
@@ -140,26 +281,67 @@ sealed class HardwareVar extends IdentifierTarget {
   }
 }
 
-(List<FlrError>, HardwareVar?) resolveType(
-    TypeExpression type, String? name, Map<String, IdentifierTarget> scope) {
-  final HardwareVar base;
+int? _resolveWidth(List<FlrError> errors, Map<String, IdentifierTarget> scope,
+    TypeExpression type) {
+  final width =
+      resolveBasicExpression(errors, scope, type.width!, metaOnly: true);
+  if (width is! Nat) {
+    errors.add(
+        IncorrectType(type.width!, "natural number (nat)", width.typeString));
+    return null;
+  } else {
+    return width.value;
+  }
+}
+
+int? _resolveArrayLength(List<FlrError> errors,
+    Map<String, IdentifierTarget> scope, TypeExpression type) {
+  final length =
+      resolveBasicExpression(errors, scope, type.arrayLength!, metaOnly: true);
+  if (length is! Nat) {
+    errors.add(IncorrectType(
+        type.arrayLength!, "natural number (nat)", length.typeString));
+    return null;
+  } else {
+    return length.value;
+  }
+}
+
+Var? resolveType(List<FlrError> errors, TypeExpression type, String? name,
+    Map<String, IdentifierTarget> scope) {
+  final Var base;
   switch (type.name) {
     case "int":
       if (type.width == null) {
-        return ([MissingWidth(type)], null);
+        errors.add(MissingWidth(type));
+        return null;
       }
-      base = Int(type.width!, name: name);
+      final width = _resolveWidth(errors, scope, type);
+      if (width != null) {
+        base = Int(width, name: name);
+      } else {
+        return null;
+      }
     case "bits":
       if (type.width == null) {
-        return ([MissingWidth(type)], null);
+        errors.add(MissingWidth(type));
+        return null;
       }
-      base = Bits(type.width!, name: name);
+      final width = _resolveWidth(errors, scope, type);
+      if (width != null) {
+        base = Bits(width, name: name);
+      } else {
+        return null;
+      }
     case "clock":
       base = Clock(name: name);
+    case "nat":
+      base = Nat(0);
     default:
       final customType = scope[type.name];
       if (customType == null) {
-        return ([UnknownType(type)], null);
+        errors.add(UnknownType(type));
+        return null;
       }
       switch (customType) {
         case EnumReferenceVar():
@@ -167,13 +349,21 @@ sealed class HardwareVar extends IdentifierTarget {
         case StructReferenceVar():
           base = StructInstance(customType, name: name);
         default:
-          return ([NotAType(type)], null);
+          errors.add(NotAType(type));
+          return null;
       }
   }
   if (type.arrayLength != null) {
-    return ([], Array(base, type.arrayLength!, name: name));
+    if (base is! HardwareVar) {
+      throw "Non-logic arrays not yet supported";
+    }
+    final arrayLength = _resolveArrayLength(errors, scope, type);
+    if (arrayLength == null) {
+      return null;
+    }
+    return Array(base, arrayLength, name: name);
   } else {
-    return ([], base);
+    return base;
   }
 }
 
@@ -182,14 +372,14 @@ class Bits extends HardwareVar {
   Bits.fromLogic(Logic logic) : super._(logic);
 
   @override
-  String typeString() => 'bits{$width}';
+  String get typeString => 'bits{$width}';
   @override
   Bits cloneTypeWithLogic(Logic logic) {
     return Bits.fromLogic(logic);
   }
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     if (other is Bits) {
       return other.width == width;
     }
@@ -218,7 +408,7 @@ class Bits extends HardwareVar {
   };
 
   @override
-  Bits? operation(Operator op, HardwareVar other) {
+  Var? operation(Operator op, Var other) {
     if (other is Bits) {
       if (!_variableWidthOperations.contains(op) && other.width != width) {
         return null;
@@ -244,7 +434,7 @@ class Bits extends HardwareVar {
   };
 
   @override
-  Bits? unaryOperation(Operator op) {
+  Var? unaryOperation(Operator op) {
     if (_unaryOperations.containsKey(op)) {
       final result = _unaryOperations[op]!(logic);
       return Bits.fromLogic(result);
@@ -258,14 +448,14 @@ class Int extends Bits {
   Int.fromLogic(Logic logic) : super.fromLogic(logic);
 
   @override
-  String typeString() => 'int{$width}';
+  String get typeString => 'int{$width}';
   @override
   Int cloneTypeWithLogic(Logic logic) {
     return Int.fromLogic(logic);
   }
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     if (other is Int) {
       return other.width == width;
     }
@@ -285,7 +475,7 @@ class Int extends Bits {
   };
 
   @override
-  Bits? operation(Operator op, HardwareVar other) {
+  Var? operation(Operator op, Var other) {
     if (other is Int &&
         other.width == width &&
         _intOperations.containsKey(op)) {
@@ -299,7 +489,7 @@ class Int extends Bits {
     }
 
     // An Int supports all the operations that Bits supports
-    final superResult = super.operation(op, other);
+    final superResult = super.operation(op, other) as Bits?;
     if (superResult == null) {
       return null;
     } else if (superResult.width > 1 && other is Int) {
@@ -324,7 +514,7 @@ class EnumVal extends HardwareVar {
             enumRef, Const(LogicValue.of(value, width: enumRef.width)));
 
   @override
-  String typeString() => 'enum ${enumRef.enumNode.name}';
+  String get typeString => 'enum ${enumRef.enumNode.name}';
 
   @override
   EnumVal cloneTypeWithLogic(Logic logic) {
@@ -332,7 +522,7 @@ class EnumVal extends HardwareVar {
   }
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     if (other is EnumVal) {
       return other.enumRef.enumNode == enumRef.enumNode;
     }
@@ -340,7 +530,7 @@ class EnumVal extends HardwareVar {
   }
 
   @override
-  Bits? operation(Operator op, HardwareVar other) {
+  Bits? operation(Operator op, Var other) {
     if (other is EnumVal && other.enumRef.enumNode == enumRef.enumNode) {
       if (op == Operator.equal) {
         return Bits.fromLogic(logic.eq(other.logic));
@@ -364,19 +554,19 @@ class Clock extends HardwareVar {
   }
 
   @override
-  String typeString() => 'clock';
+  String get typeString => 'clock';
   @override
   Clock cloneTypeWithLogic(Logic logic) {
     return Clock.fromLogic(logic);
   }
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     return other is Clock || other is Invalid;
   }
 
   @override
-  Clock? operation(Operator op, HardwareVar other) {
+  Clock? operation(Operator op, Var other) {
     return null;
   }
 
@@ -401,7 +591,7 @@ class Array extends HardwareVar {
   final HardwareVar innerType;
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     if (other is Array) {
       return len == other.len && innerType.canAssignFrom(other.innerType);
     }
@@ -425,7 +615,7 @@ class Array extends HardwareVar {
   }
 
   @override
-  String typeString() => '[${innerType.typeString()}; $len]';
+  String get typeString => '[${innerType.typeString}; $len]';
 
   @override
   Array cloneTypeWithLogic(Logic logic) {
@@ -433,7 +623,7 @@ class Array extends HardwareVar {
   }
 
   @override
-  Array? operation(Operator op, HardwareVar other) {
+  Array? operation(Operator op, Var other) {
     return null;
   }
 
@@ -467,7 +657,7 @@ class StructInstance extends HardwareVar {
       : super._(logic);
 
   @override
-  String typeString() => 'enum ${structRef.structNode.name}';
+  String get typeString => 'enum ${structRef.structNode.name}';
 
   @override
   Logic makeUnconnectedLogic({String? name}) {
@@ -505,7 +695,7 @@ class StructInstance extends HardwareVar {
   }
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     if (other is StructInstance) {
       return other.structRef.structNode == structRef.structNode;
     }
@@ -513,7 +703,7 @@ class StructInstance extends HardwareVar {
   }
 
   @override
-  Bits? operation(Operator op, HardwareVar other) {
+  Bits? operation(Operator op, Var other) {
     if (other is StructInstance &&
         other.structRef.structNode == structRef.structNode) {
       if (op == Operator.equal) {
@@ -534,6 +724,9 @@ class StructInstance extends HardwareVar {
 /// Represents the result of an invalid expression
 /// It supports every operation, but does nothing
 /// Whenever this is generated, there should be an error, therefore this will never be synthesized
+// TODO: should this really implement HardwareVar? If so, it should probably also implement MetaVar
+// There's no reason it should only implement HardwareVar, it's just that currently it's not used in
+// any context where it would need to implement MetaVar
 class Invalid implements HardwareVar {
   @override
   final Logic logic = Logic();
@@ -557,15 +750,15 @@ class Invalid implements HardwareVar {
   }
 
   @override
-  String typeString() => 'invalid';
+  String get typeString => 'invalid';
 
   @override
-  bool canAssignFrom(HardwareVar other) {
+  bool canAssignFrom(Var other) {
     return true;
   }
 
   @override
-  bool assignFrom(HardwareVar other) {
+  bool assignFrom(Var other) {
     return true;
   }
 
@@ -587,7 +780,7 @@ class Invalid implements HardwareVar {
   }
 
   @override
-  Invalid operation(Operator op, HardwareVar other) {
+  Invalid operation(Operator op, Var other) {
     return this;
   }
 
@@ -602,7 +795,7 @@ class Invalid implements HardwareVar {
   }
 
   @override
-  HardwareVar castTo(HardwareVar desired) {
+  Invalid castTo(Var desired) {
     return this;
   }
 }

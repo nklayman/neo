@@ -2,11 +2,9 @@ import 'dart:io';
 
 import 'package:flr/src/error.dart';
 import 'package:flr/src/variables.dart';
-import 'package:flr/src/util.dart';
+import 'package:flr/src/expression_resolution.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
-
-typedef VariableScope = Map<String, IdentifierTarget>;
 
 class FlrCompiler {
   final Uri entryUri;
@@ -38,16 +36,13 @@ class FlrCompiler {
         case ParsedEnum():
           fileScope[parsedItem.name] = EnumReferenceVar(parsedItem);
         case ParsedStruct():
-          final (errors_, struct) =
-              StructReferenceVar.fromParsed(parsedItem, fileScope);
-          instantiationErrors.addAll(errors_);
-          if (struct != null) {
-            fileScope[parsedItem.name] = struct;
-          }
+          final struct = StructReferenceVar.fromParsed(
+              instantiationErrors, parsedItem, fileScope);
+          fileScope[parsedItem.name] = struct;
         case ParsedModule():
           // TODO: duplicate names
           fileScope[parsedItem.name] =
-              ModuleReferenceVar(parsedItem, fileScope);
+              ModuleReferenceVar(instantiationErrors, parsedItem, fileScope);
         case ParsedImportStatement():
           // TODO: absolute paths should resolve relative to entry
           final importUri = uri.resolve(parsedItem.path);
@@ -95,12 +90,9 @@ class FlrCompiler {
     for (final parsedItem in fileScope.values) {
       if (parsedItem is ModuleReferenceVar) {
         if (parsedItem.module.isTop) {
-          var (errors, mod) =
-              ModuleInstance.fromParsed(parsedItem.module, fileScope);
+          var mod = parsedItem.instantiate(instantiationErrors, null, []);
 
-          instantiationErrors.addAll(errors);
-
-          if (errors.isEmpty) {
+          if (mod != null && mod.errors.isEmpty) {
             await mod.build();
             topModules.add(mod);
           }
@@ -119,16 +111,11 @@ class ModuleInstance extends Module {
   final ParsedModule parsedModule;
   final errors = <FlrError>[];
 
-  static (List<FlrError>, ModuleInstance) fromParsed(
-      ParsedModule parsedModule, VariableScope fileScope) {
-    final mod = ModuleInstance._(parsedModule, fileScope);
-    final errors = mod._flrBuild();
-    return (errors, mod);
+  ModuleInstance(List<FlrError> errors, this.parsedModule, this._modScope)
+      : super(name: parsedModule.name, definitionName: parsedModule.name) {
+    final errors_ = _flrBuild();
+    errors.addAll(errors_);
   }
-
-  ModuleInstance._(this.parsedModule, VariableScope fileScope)
-      : _modScope = Map.of(fileScope),
-        super(name: parsedModule.name, definitionName: parsedModule.name);
 
   List<FlrError> _flrBuild() {
     for (var statement in parsedModule.statements) {
@@ -159,105 +146,31 @@ class ModuleInstance extends Module {
     await super.build();
   }
 
-  HardwareVar _getLogicFromScope(VariableScope scope, Expression exp) {
-    final toRet = _getFromScope(scope, exp);
-    if (toRet is HardwareVar) {
-      return toRet;
-    } else {
-      errors.add(UnexpectedNonLogic(exp, toRet.toString()));
-      return Invalid();
-    }
-  }
-
-  IdentifierTarget _getFromScope(VariableScope scope, Expression exp) {
-    switch (exp) {
-      case IdentifierExpression():
-        if (scope.containsKey(exp.value)) {
-          return scope[exp.value]!;
-        } else {
-          errors.add(UnknownIdentifier(exp));
-          return Invalid();
-        }
-      case IndexExpression():
-        final base = _getLogicFromScope(scope, exp.base);
-
-        final index = exp.index;
-        if (index is! NumberExpression) {
-          errors.add(NonConstIndex(exp));
-          return Invalid();
-        }
-
-        if (base is Invalid) {
-          return Invalid();
-        } else {
-          try {
-            return base.index(index.value);
-          } on IndexFailureReason catch (reason) {
-            switch (reason) {
-              case IndexFailureReason.notArray:
-                errors.add(IndexNotSupported(exp, base.typeString()));
-              case IndexFailureReason.outOfBounds:
-                errors.add(IndexOutOfBounds(exp, index.value));
-            }
-            return Invalid();
-          }
-        }
-      case FieldAccessExpression():
-        final base = _getFromScope(scope, exp.base);
-        switch (base) {
-          case Invalid():
-            return Invalid();
-          case ModuleInstanceVar():
-            final ret = base.module.io[exp.field];
-            if (ret == null) {
-              errors.add(UnknownPort(exp));
-              return Invalid();
-            }
-            return ret;
-          case EnumReferenceVar():
-            final val = base.enumNode.values[exp.field];
-            if (val == null) {
-              errors.add(UnknownEnumValue(exp));
-              return Invalid();
-            }
-            return EnumVal.makeInstance(base, val);
-          case StructInstance():
-            final field = base.structRef.fields[exp.field];
-            if (field == null) {
-              errors.add(UnknownField(exp));
-              return Invalid();
-            }
-            final val = base.logic.elements[field.$1];
-            return field.$2.cloneTypeWithLogic(val);
-          case HardwareVar() || ModuleReferenceVar() || StructReferenceVar():
-            errors.add(FieldAccessNotSupported(exp));
-            return Invalid();
-        }
-      default:
-        errors.add(UnexpectedNonIdentifier(exp));
-        return Invalid();
-    }
-  }
-
-  void attemptAssign(HardwareVar target, HardwareVar value, SyntaxNode node) {
-    if (target.logic.srcConnection != null) {
-      errors.add(MultiAssignment(node));
-    } else if (!target.assignFrom(value)) {
-      errors.add(IncompatibleAssignment(
-          node, value.typeString(), target.typeString()));
+  void attemptAssign(Var target, Var value, SyntaxNode node) {
+    if (target is HardwareVar) {
+      if (target.logic.srcConnection != null) {
+        errors.add(MultiAssignment(node));
+      } else if (!target.assignFrom(value)) {
+        errors.add(
+            IncompatibleAssignment(node, value.typeString, target.typeString));
+      }
     }
   }
 
   void _resolveTopLevelStatement(Statement statement) {
     switch (statement) {
-      case DeclarationStatement():
-        final (errors_, newWire) = resolveType(
+      case LogicDeclarationStatement():
+        final newWire = resolveType(
+            errors,
             statement.type,
             // Inputs shouldn't be named here as they generate another wire and we want the original to be transparent
             statement.varClass == VarClass.input ? null : statement.name,
             _modScope);
-        errors.addAll(errors_);
         if (newWire != null) {
+          if (newWire is! HardwareVar) {
+            errors.add(UnexpectedNonLogic(statement, newWire.typeString));
+            return;
+          }
           switch (statement.varClass) {
             case VarClass.input:
               if (statement.value != null) {
@@ -279,8 +192,8 @@ class ModuleInstance extends Module {
                 final output = newWire.makeOutput(this);
                 _modScope[statement.name] = output;
                 if (statement.value != null) {
-                  final value =
-                      _resolveBasicExpression(_modScope, statement.value!);
+                  final value = resolveBasicExpression(
+                      errors, _modScope, statement.value!);
                   attemptAssign(output, value, statement);
                 }
 
@@ -291,8 +204,8 @@ class ModuleInstance extends Module {
                 errors.add(DuplicateLogic(statement));
               } else {
                 if (statement.value != null) {
-                  final value =
-                      _resolveBasicExpression(_modScope, statement.value!);
+                  final value = resolveBasicExpression(
+                      errors, _modScope, statement.value!);
                   attemptAssign(newWire, value, statement);
                 }
                 _modScope[statement.name] = newWire;
@@ -308,8 +221,9 @@ class ModuleInstance extends Module {
               errors.add(NonAssignmentExpression(statement.exp));
             } else {
               final exp = statement.exp as AssignmentExpression;
-              final target = _getLogicFromScope(_modScope, exp.target);
-              final value = _resolveBasicExpression(_modScope, exp.value);
+              final target = getLogicFromScope(errors, _modScope, exp.target);
+              final value =
+                  resolveBasicExpression(errors, _modScope, exp.value);
               attemptAssign(target, value, statement);
             }
           case LogicType.comb || LogicType.sequential:
@@ -320,12 +234,13 @@ class ModuleInstance extends Module {
             } else {
               assert(statement.type == LogicType.sequential); // Unreachable
               if (statement.clock != null) {
-                final clock = _getLogicFromScope(_modScope, statement.clock!);
+                final clock =
+                    getLogicFromScope(errors, _modScope, statement.clock!);
                 if (clock is Clock) {
                   Sequential(clock.logic, [assignments]);
                 } else if (clock is! Invalid) {
                   errors.add(IncorrectType(
-                      statement.clock!, "clock", clock.typeString()));
+                      statement.clock!, "clock", clock.typeString));
                 }
               } else {
                 errors.add(SequentialMissingClock(statement));
@@ -341,9 +256,13 @@ class ModuleInstance extends Module {
           errors.add(UnexpectedNonModule(
               statement, statement.moduleName, modRef.runtimeType.toString()));
         } else {
-          final (instantiateErrors, mod) = modRef.instantiate();
-          errors.addAll(instantiateErrors);
-          if (instantiateErrors.isEmpty) {
+          // Resolve parameters
+          final parameters = statement.parameters
+              .map((p) => resolveBasicExpression(errors, _modScope, p.$2))
+              .toList();
+
+          final mod = modRef.instantiate(errors, statement, parameters);
+          if (mod != null) {
             _modScope[statement.name] = ModuleInstanceVar(mod, statement);
           }
         }
@@ -357,7 +276,7 @@ class ModuleInstance extends Module {
       VariableScope logicScope, Expression exp, HardwareVar? ret) {
     switch (exp) {
       case AssignmentExpression():
-        final target = _getLogicFromScope(logicScope, exp.target);
+        final target = getLogicFromScope(errors, logicScope, exp.target);
         if (target.logic.srcConnection != null) {
           errors.add(MultiAssignment(exp));
           return ConditionalGroup([]);
@@ -375,7 +294,7 @@ class ModuleInstance extends Module {
               errors.add(NestedLogicBlock(statement));
             case ModuleInstantiationStatement():
               throw "Module instantiation not yet supported in a block";
-            case DeclarationStatement():
+            case LogicDeclarationStatement():
               throw "Declaration statements not yet supported in a block";
           }
         }
@@ -386,11 +305,12 @@ class ModuleInstance extends Module {
         return ConditionalGroup(assignments);
       case IfExpression():
         final condition = Bits(1);
-        final conditionVal = _resolveBasicExpression(logicScope, exp.condition);
+        final conditionVal =
+            resolveBasicExpression(errors, logicScope, exp.condition);
 
         if (!condition.assignFrom(conditionVal)) {
-          errors.add(IncorrectType(
-              exp.condition, "bits{1}", conditionVal.typeString()));
+          errors.add(
+              IncorrectType(exp.condition, "bits{1}", conditionVal.typeString));
         }
         return If(condition.logic,
             then: [
@@ -403,13 +323,17 @@ class ModuleInstance extends Module {
                   ]
                 : null);
       case CaseExpression():
-        var switchExp = _resolveBasicExpression(logicScope, exp.exp);
+        var switchExp = resolveBasicExpression(errors, logicScope, exp.exp);
 
         CaseItem? caseMap((Expression, Expression) c) {
-          final condition = _resolveBasicExpression(logicScope, c.$1);
+          final condition = resolveBasicExpression(errors, logicScope, c.$1);
+          if (condition is! HardwareVar) {
+            errors.add(UnexpectedNonLogic(c.$1, condition.typeString));
+            return null;
+          }
           if (!switchExp.canAssignFrom(condition)) {
             errors.add(IncompatibleCase(
-                c.$1, condition.typeString(), switchExp.typeString()));
+                c.$1, condition.typeString, switchExp.typeString));
             return null;
           }
           final value = _computeConditionalAssignments(logicScope, c.$2, ret);
@@ -417,155 +341,27 @@ class ModuleInstance extends Module {
         }
         final cases = exp.cases.map(caseMap).nonNulls.toList();
 
-        return Case(switchExp.logic, cases);
+        return Case((switchExp as HardwareVar).logic, cases);
       case _:
         if (ret == null) {
           errors.add(UnexpectedReturn(exp));
           return ConditionalGroup([]);
         } else {
           // Simple expressions can just be resolved to a logic value
-          var val = _resolveBasicExpression(logicScope, exp);
+          var val = resolveBasicExpression(errors, logicScope, exp);
+          if (val is! HardwareVar) {
+            errors.add(UnexpectedNonLogic(exp, val.typeString));
+            return ConditionalGroup([]);
+          }
           final cAssign = ret.conditionalAssignFrom(val);
           if (cAssign == null) {
-            errors.add(IncompatibleAssignment(
-                exp, val.typeString(), ret.typeString()));
+            errors.add(
+                IncompatibleAssignment(exp, val.typeString, ret.typeString));
             return ConditionalGroup([]);
           } else {
             return cAssign;
           }
         }
-    }
-  }
-
-  HardwareVar _resolveBasicExpression(
-      VariableScope logicScope, Expression exp) {
-    switch (exp) {
-      case NumberExpression():
-        final logic = Const(exp.value,
-            width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
-        if (log2Ceil(exp.value) > logic.width) {
-          errors.add(TruncatedConstant(exp, logic.width));
-        }
-        return Int.fromLogic(logic);
-      case BitStringExpression():
-        final logic = Const(LogicValue.ofString(exp.value));
-        return Int.fromLogic(logic);
-      case IdentifierExpression() ||
-            IndexExpression() ||
-            FieldAccessExpression():
-        return _getLogicFromScope(logicScope, exp);
-      case CastExpression():
-        final value = _resolveBasicExpression(logicScope, exp.exp);
-        final (errors_, desiredType) = resolveType(exp.type, "", _modScope);
-        errors.addAll(errors_);
-        if (desiredType == null) {
-          return Invalid();
-        } else {
-          final casted = value.castTo(desiredType);
-          if (casted == null) {
-            errors.add(
-                InvalidCast(exp, value.typeString(), desiredType.typeString()));
-            return Invalid();
-          } else {
-            return casted;
-          }
-        }
-      case OperatorExpression():
-        final op = exp.operator;
-        final left = _resolveBasicExpression(logicScope, exp.left);
-
-        // Repeat is special because rhs must be a constant expression
-        if (op == Operator.repeat) {
-          if (exp.right is! NumberExpression) {
-            errors.add(NonConstRepeat(exp.right));
-            return Invalid();
-          }
-          final right = exp.right as NumberExpression;
-          if (left is Bits) {
-            return left.cloneTypeWithLogic(left.logic.replicate(right.value));
-          } else {
-            errors.add(UnsupportedOperator(exp, "#*", left.typeString(), null));
-            return Invalid();
-          }
-        }
-
-        final right = _resolveBasicExpression(logicScope, exp.right);
-        HardwareVar? opResult =
-            left.operation(op, right) ?? right.operation(op, left);
-
-        if (opResult != null) {
-          return opResult;
-        } else {
-          errors.add(UnsupportedOperator(exp, operatorSymbols[exp.operator]!,
-              left.typeString(), right.typeString()));
-          return Invalid();
-        }
-      case UnaryOperatorExpression():
-        final op = exp.operator;
-        final expVal = _resolveBasicExpression(logicScope, exp.exp);
-        final opResult = expVal.unaryOperation(op);
-        if (opResult != null) {
-          return opResult;
-        } else {
-          errors.add(UnsupportedOperator(
-              exp, operatorSymbols[exp.operator]!, expVal.typeString(), null));
-          return Invalid();
-        }
-      case SelectExpression():
-        final value = _resolveBasicExpression(logicScope, exp.value);
-        if (value is Bits) {
-          final toSwizzle = <Logic>[];
-          for (final r in exp.selections) {
-            if (r.$1 >= value.logic.width) {
-              errors.add(SelectOutOfBounds(exp, r.$1, value.logic.width));
-              return Invalid();
-            } else if (r.$2 != null && r.$2! >= value.logic.width) {
-              errors.add(SelectOutOfBounds(exp, r.$2!, value.logic.width));
-              return Invalid();
-            } else if (r.$2 != null) {
-              toSwizzle.add(value.logic.slice(r.$1, r.$2!));
-            } else {
-              toSwizzle.add(value.logic[r.$1]);
-            }
-          }
-
-          if (value is Int) {
-            return Int.fromLogic(toSwizzle.swizzle());
-          } else {
-            return Bits.fromLogic(toSwizzle.swizzle());
-          }
-        } else {
-          errors.add(SelectNotSupported(exp, value.typeString()));
-          return Invalid();
-        }
-
-      case TernaryExpression():
-        final condition = Bits(1);
-        final conditionVal = _resolveBasicExpression(logicScope, exp.condition);
-        final trueValue = _resolveBasicExpression(logicScope, exp.trueValue);
-        final falseValue = _resolveBasicExpression(logicScope, exp.falseValue);
-        if (!condition.assignFrom(conditionVal)) {
-          errors.add(IncorrectType(
-              exp.condition, "bits{1}", conditionVal.typeString()));
-          return Invalid();
-        } else if (trueValue is Invalid || falseValue is Invalid) {
-          return Invalid();
-        } else if (trueValue.typeString() != falseValue.typeString()) {
-          errors.add(DifferentTypeMux(
-              exp, trueValue.typeString(), falseValue.typeString()));
-          return Invalid();
-        } else {
-          final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);
-          return trueValue.cloneTypeWithLogic(muxed);
-        }
-      case AssignmentExpression() ||
-            IfExpression() ||
-            CaseExpression() ||
-            BlockExpression():
-        errors.add(IllegalComplexExpression(exp));
-        return Invalid();
-      case InvalidExpression():
-        return Invalid();
     }
   }
 }

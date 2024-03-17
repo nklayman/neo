@@ -182,7 +182,7 @@ class SelectOutOfBounds extends FlrError {
 }
 
 class DuplicateOutput extends FlrError {
-  DuplicateOutput(DeclarationStatement rootNode)
+  DuplicateOutput(LogicDeclarationStatement rootNode)
       : super._(
             'Duplicate output',
             'Output ${rootNode.name} is already defined in this module.',
@@ -191,7 +191,7 @@ class DuplicateOutput extends FlrError {
 }
 
 class DuplicateInput extends FlrError {
-  DuplicateInput(DeclarationStatement rootNode)
+  DuplicateInput(LogicDeclarationStatement rootNode)
       : super._(
             'Duplicate input',
             'Input ${rootNode.name} is already defined in this module.',
@@ -200,7 +200,7 @@ class DuplicateInput extends FlrError {
 }
 
 class DuplicateLogic extends FlrError {
-  DuplicateLogic(DeclarationStatement rootNode)
+  DuplicateLogic(LogicDeclarationStatement rootNode)
       : super._(
             'Duplicate logic',
             'Logic ${rootNode.name} is already defined in this context.',
@@ -298,6 +298,12 @@ class UnexpectedNonLogic extends FlrError {
             'Expected a logic value but instead got $actual.', rootNode, 1);
 }
 
+class UnexpectedNonValue extends FlrError {
+  UnexpectedNonValue(SyntaxNode rootNode, String actual)
+      : super._('Unexpected non-value',
+            'Expected a value but instead got $actual.', rootNode, 1);
+}
+
 class UnexpectedNonModule extends FlrError {
   UnexpectedNonModule(SyntaxNode rootNode, String name, String actualType)
       : super._(
@@ -340,4 +346,10 @@ class UnknownImport extends FlrError {
   UnknownImport(IdentifierExpression rootNode, String file)
       : super._('Unknown import',
             'File "$file" does not export ${rootNode.value}.', rootNode, 1);
+}
+
+class ArgumentCountMistmatch extends FlrError {
+  ArgumentCountMistmatch(SyntaxNode rootNode, int expected, int actual)
+      : super._('Argument count mismatch',
+            'Expected $expected arguments, but got $actual.', rootNode, 1);
 }

@@ -46,7 +46,7 @@ class ParsedStruct extends TopLevelNode {
 }
 
 class ParsedModule extends TopLevelNode {
-  final Map<String, TypeExpression> parameters;
+  final List<(String, TypeExpression)> parameters;
   final List<Statement> statements;
   final bool isTop;
 
@@ -56,8 +56,7 @@ class ParsedModule extends TopLevelNode {
 
   @override
   String toString() {
-    var stringified =
-        parameters.entries.map((e) => "${e.key}: ${e.value}").join(", ");
+    var stringified = parameters.map((e) => "${e.$1}: ${e.$2}").join(", ");
     return "module $name($stringified)";
   }
 }

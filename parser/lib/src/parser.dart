@@ -207,7 +207,9 @@ class Parser {
     }
 
     final name = _tokenizer.takeIdent()?.value;
-    final parameters = <String, TypeExpression>{};
+
+    // TODO: named, optional parameters like dart has for functions
+    final parameters = <(String, TypeExpression)>[];
 
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       do {
@@ -217,7 +219,7 @@ class Parser {
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
             final paramType = _parseTypeExpression();
             if (paramType != null) {
-              parameters[param.value] = paramType;
+              parameters.add((param.value, paramType));
             }
           } else {
             _tokenizer.errors.add(MissingTypeParameter(param.span));
@@ -264,7 +266,8 @@ class Parser {
         // If there wasn't a declared type or the type was invalid, default to bits{1}
         if (type == null) {
           final span = _tokenizer.prevSpan.end.pointSpan();
-          type = TypeExpression(span, "bits", 1, [], null);
+          type = TypeExpression(
+              span, "bits", NumberExpression(span, 1, null), [], null);
         }
 
         Expression? value;
@@ -274,7 +277,7 @@ class Parser {
 
         _tokenizer.requireSymbol(Symbol.semicolon);
 
-        return DeclarationStatement(spanToEnd(startSpan), name, value,
+        return LogicDeclarationStatement(spanToEnd(startSpan), name, value,
             VarClass.values.byName(keyword), type);
       case "assign" || "comb" || "on":
         _tokenizer.moveNext();
@@ -552,9 +555,9 @@ class Parser {
       return null;
     }
 
-    int? width;
+    Expression? width;
     if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-      width = _tokenizer.takeNumber();
+      width = _parseExpression();
       _tokenizer.requireSymbol(Symbol.rightBrace);
     }
 
@@ -570,10 +573,10 @@ class Parser {
       _tokenizer.requireOperator(Operator.greaterThan);
     }
 
-    int? arrayLength;
+    Expression? arrayLength;
     if (isArray) {
       _tokenizer.requireSymbol(Symbol.semicolon);
-      arrayLength = _tokenizer.takeNumber();
+      arrayLength = _parseExpression();
       _tokenizer.requireSymbol(Symbol.rightBracket);
     }
 
@@ -787,14 +790,14 @@ class ExpressionStatement extends Statement {
 
 enum VarClass { input, output, logic }
 
-class DeclarationStatement extends Statement {
+class LogicDeclarationStatement extends Statement {
   final String name;
 
   final VarClass varClass;
   final TypeExpression type;
   final Expression? value;
 
-  DeclarationStatement(
+  LogicDeclarationStatement(
       FileSpan span, this.name, this.value, this.varClass, this.type)
       : super(span);
 
@@ -844,8 +847,8 @@ class LogicStatement extends Statement {
 
 class TypeExpression extends SyntaxNode {
   final String name;
-  final int? width;
-  final int? arrayLength;
+  final Expression? width;
+  final Expression? arrayLength;
 
   final List<TypeExpression> children;
 
