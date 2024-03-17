@@ -65,14 +65,10 @@ class Parser {
 
     final imports = <IdentifierExpression, IdentifierExpression>{};
     _tokenizer.requireSymbol(Symbol.leftBrace);
-    do {
-      if (_tokenizer.current is SymbolToken &&
-          (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
-        break;
-      }
+    _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
       final importToken = _tokenizer.takeIdent();
       if (importToken == null) {
-        break;
+        return;
       }
       final import = IdentifierExpression(importToken);
 
@@ -86,8 +82,7 @@ class Parser {
       }
 
       imports[import] = alias;
-    } while (_tokenizer.takeIfSymbol(Symbol.comma));
-    _tokenizer.requireSymbol(Symbol.rightBrace);
+    });
 
     _tokenizer.requireKeyword("from");
 
@@ -113,14 +108,10 @@ class Parser {
 
     final entries = <String, int>{};
     _tokenizer.requireSymbol(Symbol.leftBrace);
-    do {
-      if (_tokenizer.current is SymbolToken &&
-          (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
-        break;
-      }
+    _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
       final valueName = _tokenizer.takeIdent()?.value;
       if (valueName == null) {
-        break;
+        return;
       }
       if (_tokenizer.requireOperator(Operator.assign)) {
         final value = _tokenizer.takeNumber();
@@ -129,11 +120,9 @@ class Parser {
         }
       } else {
         _tokenizer.takeUntilTermination();
-        break;
+        return;
       }
-    } while (_tokenizer.takeIfSymbol(Symbol.comma));
-
-    _tokenizer.requireSymbol(Symbol.rightBrace);
+    });
 
     return ParsedEnum(name, spanToEnd(start), entries);
   }
@@ -151,14 +140,10 @@ class Parser {
 
     final fields = <String, TypeExpression>{};
     _tokenizer.requireSymbol(Symbol.leftBrace);
-    do {
-      if (_tokenizer.current is SymbolToken &&
-          (_tokenizer.current as SymbolToken).symbol == Symbol.rightBrace) {
-        break;
-      }
+    _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
       final fieldName = _tokenizer.takeIdent()?.value;
       if (fieldName == null) {
-        break;
+        return;
       }
       if (_tokenizer.requireSymbol(Symbol.colon)) {
         final fieldType = _parseTypeExpression();
@@ -167,11 +152,9 @@ class Parser {
         }
       } else {
         _tokenizer.takeUntilTermination();
-        break;
+        return;
       }
-    } while (_tokenizer.takeIfSymbol(Symbol.comma));
-
-    _tokenizer.requireSymbol(Symbol.rightBrace);
+    });
 
     return ParsedStruct(name, spanToEnd(start), fields);
   }
@@ -212,7 +195,7 @@ class Parser {
     final parameters = <(String, TypeExpression)>[];
 
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
-      do {
+      _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
         final param = _tokenizer.takeIdent();
 
         if (param != null) {
@@ -225,13 +208,7 @@ class Parser {
             _tokenizer.errors.add(MissingTypeParameter(param.span));
           }
         }
-      } while (_tokenizer.takeIfSymbol(Symbol.comma) &&
-          // Allow trailing comma
-          (_tokenizer.current is! SymbolToken ||
-              (_tokenizer.current as SymbolToken).symbol !=
-                  Symbol.rightParenthesis));
-
-      _tokenizer.requireSymbol(Symbol.rightParenthesis);
+      });
     }
 
     final exp = _parseExpression();
@@ -319,12 +296,7 @@ class Parser {
         _tokenizer.requireSymbol(Symbol.leftParenthesis);
         final parameters = <(String?, Expression)>[];
         var foundNamed = false;
-        do {
-          if (_tokenizer.current is SymbolToken &&
-              (_tokenizer.current as SymbolToken).symbol ==
-                  Symbol.rightParenthesis) {
-            break;
-          }
+        _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
           var exp = _parseExpression();
           if (exp is IdentifierExpression &&
               _tokenizer.takeIfSymbol(Symbol.colon)) {
@@ -339,8 +311,7 @@ class Parser {
               parameters.add((null, exp));
             }
           }
-        } while (_tokenizer.takeIfSymbol(Symbol.comma));
-        _tokenizer.requireSymbol(Symbol.rightParenthesis);
+        });
 
         BlockExpression? assignments;
         if (_tokenizer.current is SymbolToken &&
@@ -475,20 +446,12 @@ class Parser {
             final exp = _parseExpression(stopAtBrace: true);
             _tokenizer.requireSymbol(Symbol.leftBrace);
             final cases = <(Expression, Expression)>[];
-            do {
-              // Allow trailing comma
-              if (_tokenizer.current is SymbolToken &&
-                  (_tokenizer.current as SymbolToken).symbol ==
-                      Symbol.rightBrace) {
-                break;
-              }
-
+            _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
               final caseCondition = _parseExpression();
               _tokenizer.requireSymbol(Symbol.fatArrow);
               final caseExp = _parseExpression();
               cases.add((caseCondition, caseExp));
-            } while (_tokenizer.takeIfSymbol(Symbol.comma));
-            _tokenizer.requireSymbol(Symbol.rightBrace);
+            });
             ret = CaseExpression(spanToEnd(token), exp, cases);
           } else {
             continue invalid;
@@ -517,18 +480,17 @@ class Parser {
         }
       } else if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
         final selections = <(int, int?)>[];
-        do {
+        _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
           final start = _tokenizer.takeNumber();
           if (start == null) {
-            break;
+            return;
           }
           int? end;
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
             end = _tokenizer.takeNumber();
           }
           selections.add((start, end));
-        } while (_tokenizer.takeIfSymbol(Symbol.comma));
-        _tokenizer.requireSymbol(Symbol.rightBrace);
+        });
         ret = SelectExpression(spanToEnd(ret), ret, selections);
       } else {
         break;

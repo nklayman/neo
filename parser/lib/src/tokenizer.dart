@@ -27,6 +27,16 @@ class Tokenizer implements Iterator<Token> {
     errors.add(UnexpectedToken(actual ?? current, expected));
   }
 
+  void commaSeparateUntil(Symbol end, void Function() callback) {
+    while (current is! SymbolToken || (current as SymbolToken).symbol != end) {
+      callback();
+      if (current is! SymbolToken || (current as SymbolToken).symbol != end) {
+        requireSymbol(Symbol.comma);
+      }
+    }
+    requireSymbol(end);
+  }
+
   /// Take tokens until an unpaired right brace or a semicolon is found
   /// Useful for cleaning up after a parse error
   List<Token> takeUntilTermination() {
