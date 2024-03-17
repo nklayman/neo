@@ -424,6 +424,10 @@ class Parser {
       final startSpan = _tokenizer.current.span;
       final statements = <Statement>[];
       while (!_tokenizer.takeIfSymbol(Symbol.rightBrace)) {
+        if (_tokenizer.current is EndOfFile) {
+          _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "}"));
+          return InvalidExpression(startSpan);
+        }
         final statement = _parseStatement();
         if (statement != null) {
           statements.add(statement);
