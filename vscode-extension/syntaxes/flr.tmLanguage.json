@@ -39,11 +39,11 @@
 				},
 				{
 				"name": "keyword.declaration.flr",
-				"match": "\\b(module|enum|import|from)\\b"
+				"match": "\\b(module|enum|struct|interface|import|from)\\b"
 				},
 				{
 				"name": "storage.type.flr",
-				"match": "\\b(module|input|output|logic|mod)\\b"
+				"match": "\\b(input|output|logic|mod|provides|consumes|connect)\\b"
 				},
 				{
 				"name": "keyword.cast.flr",

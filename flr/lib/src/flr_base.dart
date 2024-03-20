@@ -39,6 +39,10 @@ class FlrCompiler {
           final struct = StructReferenceVar.fromParsed(
               instantiationErrors, parsedItem, fileScope);
           fileScope[parsedItem.name] = struct;
+        case ParsedInterface():
+          final interface =
+              InterfaceReferenceVar(instantiationErrors, parsedItem, fileScope);
+          fileScope[parsedItem.name] = interface;
         case ParsedModule():
           // TODO: duplicate names
           fileScope[parsedItem.name] =
@@ -107,7 +111,7 @@ class FlrCompiler {
 // TODO: this should probably be in a separate file
 class ModuleInstance extends Module {
   final VariableScope _modScope;
-  final Map<String, HardwareVar> io = {};
+  final Map<String, Var> io = {};
   final ParsedModule parsedModule;
   final errors = <FlrError>[];
 
@@ -124,17 +128,21 @@ class ModuleInstance extends Module {
 
     // Check for module instances with unconnected inputs
     // TODO: extend to detect any undriven wires
-    for (final val in _modScope.values) {
-      if (val is ModuleInstanceVar) {
-        for (final input in val.module.inputs.values) {
-          // The connection is nested because of the intermediate unnamed wire
-          if (input.srcConnection?.srcConnection == null) {
-            errors.add(
-                UnconnectedModuleInput(val.instantiationStatement, input.name));
-          }
-        }
-      }
-    }
+
+    // Disabled currently because it doesn't work right with interfaces
+    // This whole thing should be redone so that it works with all wires, including interfaces and non-io things
+
+    // for (final val in _modScope.values) {
+    //   if (val is ModuleInstanceVar) {
+    //     for (final input in val.module.inputs.values) {
+    //       // The connection is nested because of the intermediate unnamed wire
+    //       if (input.srcConnection?.srcConnection == null) {
+    //         errors.add(
+    //             UnconnectedModuleInput(val.instantiationStatement, input.name));
+    //       }
+    //     }
+    //   }
+    // }
     return errors;
   }
 
@@ -267,6 +275,41 @@ class ModuleInstance extends Module {
           }
         }
 
+      case InterfaceInstantiationStatement():
+        final interface = _modScope[statement.type.name];
+        if (interface == null) {
+          errors.add(UnknownType(statement.type));
+          break;
+        }
+        if (interface is! InterfaceReferenceVar) {
+          // TODO: correct actual type string, toString() will not return correct description
+          errors.add(
+              IncorrectType(statement.type, "interface", interface.toString()));
+          break;
+        }
+        final interfaceInstance =
+            interface.instantiate(errors, statement, this, _modScope);
+        _modScope[statement.name] = interfaceInstance;
+        io[statement.name] = interfaceInstance;
+
+      case InterfaceConnectStatement():
+        final src = getVarFromScope(errors, _modScope, statement.src);
+        final dst = getVarFromScope(errors, _modScope, statement.dst);
+        if (src is! Invalid && dst is! Invalid) {
+          if (src is InterfaceInstance && dst is InterfaceInstance) {
+            src.connectTo(this, dst);
+          } else {
+            if (src is! InterfaceInstance) {
+              errors.add(
+                  IncorrectType(statement.src, "interface", src.typeString));
+            }
+            if (dst is! InterfaceInstance) {
+              errors.add(
+                  IncorrectType(statement.dst, "interface", dst.typeString));
+            }
+          }
+        }
+
       case ExpressionStatement():
         errors.add(TopLevelExpression(statement));
     }
@@ -292,6 +335,9 @@ class ModuleInstance extends Module {
                   logicScope, statement.expression, null));
             case LogicStatement():
               errors.add(NestedLogicBlock(statement));
+            case InterfaceInstantiationStatement() ||
+                  InterfaceConnectStatement():
+              errors.add(IoDeclaredInLogicBlock(statement));
             case ModuleInstantiationStatement():
               throw "Module instantiation not yet supported in a block";
             case LogicDeclarationStatement():
@@ -331,7 +377,7 @@ class ModuleInstance extends Module {
             errors.add(UnexpectedNonLogic(c.$1, condition.typeString));
             return null;
           }
-          if (!switchExp.canAssignFrom(condition)) {
+          if (!switchExp.isTypeEquivalent(condition)) {
             errors.add(IncompatibleCase(
                 c.$1, condition.typeString, switchExp.typeString));
             return null;

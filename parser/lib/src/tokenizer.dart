@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flr_parser/src/error.dart';
 import 'package:flr_parser/src/input_stream.dart';
 import 'package:flr_parser/src/tokens.dart';
@@ -29,33 +31,59 @@ class Tokenizer implements Iterator<Token> {
 
   void commaSeparateUntil(Symbol end, void Function() callback) {
     while (current is! SymbolToken || (current as SymbolToken).symbol != end) {
-      callback();
-      if (current is! SymbolToken || (current as SymbolToken).symbol != end) {
-        requireSymbol(Symbol.comma);
+      if (current is EndOfFile) {
+        break;
       }
+      callback();
+      final unexpected = takeUntil([Symbol.comma, end]);
+      if (unexpected.isNotEmpty) {
+        errors.add(UnexpectedToken(unexpected.first, "comma or $end"));
+      }
+      takeIfSymbol(Symbol.comma);
     }
     requireSymbol(end);
   }
 
+  // TODO: update to handle unexpected tokens without infinite looping like above
+  void commaSeparateUntilOp(Operator end, void Function() callback) {
+    while (current is! OperatorToken ||
+        (current as OperatorToken).operator != end) {
+      callback();
+      if (current is! OperatorToken ||
+          (current as OperatorToken).operator != end) {
+        requireSymbol(Symbol.comma);
+      }
+    }
+    requireOperator(end);
+  }
+
   /// Take tokens until an unpaired right brace or a semicolon is found
   /// Useful for cleaning up after a parse error
-  List<Token> takeUntilTermination() {
+  List<Token> takeUntil(List<Symbol> terminators) {
     final tokens = <Token>[];
 
     int braceCount = 0;
+    Queue<Symbol> braceStack = Queue();
     while (current is! EndOfFile) {
       final token = current;
 
       if (token is SymbolToken) {
-        if (token.symbol == Symbol.leftBrace) {
-          braceCount++;
-        } else if (token.symbol == Symbol.rightBrace) {
-          if (braceCount == 0) {
+        if ([Symbol.leftBrace, Symbol.leftParenthesis, Symbol.leftBracket]
+            .contains(token.symbol)) {
+          braceStack.addLast(token.symbol);
+        } else if ([
+          Symbol.rightBrace,
+          Symbol.rightParenthesis,
+          Symbol.rightBracket
+        ].contains(token.symbol)) {
+          if (braceStack.isEmpty && terminators.contains(token.symbol)) {
             break;
           } else {
-            braceCount--;
+            if (braceStack.last == token.symbol) {
+              braceStack.removeLast();
+            }
           }
-        } else if (token.symbol == Symbol.semicolon && braceCount == 0) {
+        } else if (braceCount == 0 && terminators.contains(token.symbol)) {
           break;
         }
       }

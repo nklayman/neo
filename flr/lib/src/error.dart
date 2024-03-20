@@ -353,3 +353,42 @@ class ArgumentCountMistmatch extends FlrError {
       : super._('Argument count mismatch',
             'Expected $expected arguments, but got $actual.', rootNode, 1);
 }
+
+class TooManyGenericTypeArgs extends FlrError {
+  TooManyGenericTypeArgs(SyntaxNode rootNode, int expected, int actual)
+      : super._(
+            'Too many generic type arguments',
+            'Expected $expected generic type arguments, but got $actual.',
+            rootNode,
+            1);
+}
+
+class MissingGenericTypeArg extends FlrError {
+  MissingGenericTypeArg(SyntaxNode rootNode, String arg)
+      : super._('Missing generic type argument',
+            'Missing generic type argument "$arg".', rootNode, 1);
+}
+
+class IoDeclaredInLogicBlock extends FlrError {
+  IoDeclaredInLogicBlock(SyntaxNode rootNode)
+      : super._(
+            'I/O declared in logic block',
+            'I/O cannot be declared in a logic block, only in the module scope.',
+            rootNode,
+            1);
+}
+
+class DuplicateInterfacePort extends FlrError {
+  DuplicateInterfacePort(SyntaxNode rootNode, String name)
+      : super._('Duplicate interface port',
+            'Port $name is already defined in this interface.', rootNode, 1);
+}
+
+class ConnectInterfacesSameDirection extends FlrError {
+  ConnectInterfacesSameDirection(SyntaxNode rootNode)
+      : super._(
+            'Connection of interfaces that are same direction',
+            'A conusmer and provider must be connected, not two of the same.',
+            rootNode,
+            1);
+}

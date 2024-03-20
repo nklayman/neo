@@ -44,7 +44,7 @@ class ModuleReferenceVar extends IdentifierTarget {
 
     for (final (i, parameter) in parameters.indexed) {
       final (name, expectedType) = _resolvedParameters[i];
-      if (!parameter.canAssignFrom(expectedType)) {
+      if (!parameter.isTypeEquivalent(expectedType)) {
         errors.add(IncorrectType(
             statement!, expectedType.typeString, parameter.typeString));
         newScope[name] = Invalid();
@@ -83,12 +83,48 @@ class EnumReferenceVar extends IdentifierTarget {
   String toString() => "enum '${enumNode.name}'";
 }
 
+sealed class MaybeGenericType {}
+
+class ConcreteType extends MaybeGenericType {
+  // TODO: we should have an actual type variable that doesn't have an associated value
+  final Var type;
+
+  ConcreteType(this.type);
+}
+
+class GenericType extends MaybeGenericType {
+  final String name;
+  final int index;
+
+  GenericType(this.name, this.index);
+}
+
+List<HardwareVar> _resolveHardwareGenerics(List<FlrError> errors,
+    InterfaceInstantiationStatement statement, VariableScope scope) {
+  final resoledGenerics = <HardwareVar>[];
+  for (final typeArg in statement.type.children) {
+    final resolved = resolveType(errors, typeArg, null, scope);
+    if (resolved == null) {
+      resoledGenerics.add(Invalid());
+    } else {
+      if (resolved is! HardwareVar) {
+        errors.add(UnexpectedNonLogic(typeArg, resolved.typeString));
+        resoledGenerics.add(Invalid());
+      } else {
+        resoledGenerics.add(resolved);
+      }
+    }
+  }
+  return resoledGenerics;
+}
+
 class StructReferenceVar extends IdentifierTarget {
   final ParsedStruct structNode;
   final Map<String, (int, HardwareVar)> fields;
 
   StructReferenceVar._(this.structNode, this.fields);
 
+  // TODO: this could just be a private constructor, like interfaceReference
   static StructReferenceVar fromParsed(List<FlrError> errors,
       ParsedStruct structNode, Map<String, IdentifierTarget> fileScope) {
     final fields = <String, (int, HardwareVar)>{};
@@ -108,11 +144,172 @@ class StructReferenceVar extends IdentifierTarget {
   String toString() => "struct '${structNode.name}'";
 }
 
+class InterfaceReferenceVar extends IdentifierTarget {
+  final ParsedInterface interfaceNode;
+  final fields = <String, ({bool isOut, MaybeGenericType type})>{};
+  int get genericTypeCount => interfaceNode.genericTypeArgs.length;
+
+  InterfaceReferenceVar(List<FlrError> errors, this.interfaceNode,
+      Map<String, IdentifierTarget> fileScope) {
+    for (final field in interfaceNode.fields.entries) {
+      MaybeGenericType fieldType;
+
+      final generic =
+          interfaceNode.genericTypeArgs.indexOf(field.value.type.name);
+      if (generic != -1) {
+        fieldType = GenericType(field.key, generic);
+      } else {
+        var resolvedType =
+            resolveType(errors, field.value.type, null, fileScope) ?? Invalid();
+        if (resolvedType is! HardwareVar) {
+          errors.add(
+              UnexpectedNonLogic(field.value.type, resolvedType.typeString));
+          resolvedType = Invalid();
+        }
+        fieldType = ConcreteType(resolvedType);
+      }
+      fields[field.key] = (isOut: field.value.isOut, type: fieldType);
+    }
+  }
+
+  InterfaceInstance instantiate(
+      List<FlrError> errors,
+      InterfaceInstantiationStatement statement,
+      Module owner,
+      VariableScope scope) {
+    return InterfaceInstance._(errors, this, statement, owner, scope);
+  }
+
+  @override
+  String toString() => "interface '${interfaceNode.name}'";
+}
+
+class InterfaceInstance extends PairInterface implements Var {
+  final InterfaceReferenceVar interfaceRef;
+  final Module owner;
+  final fields = <String, ({bool isOut, HardwareVar logic})>{};
+  final InterfaceInstantiationStatement statement;
+  String get name => statement.name;
+  bool get isConsumer => statement.isConsumer;
+  List<TypeExpression> get typeArgs => statement.type.children;
+
+  InterfaceInstance._(List<FlrError> errors, this.interfaceRef, this.statement,
+      this.owner, VariableScope scope) {
+    if (typeArgs.length > interfaceRef.genericTypeCount) {
+      errors.add(TooManyGenericTypeArgs(
+          statement, interfaceRef.genericTypeCount, typeArgs.length));
+    }
+
+    List<HardwareVar> resoledGenerics =
+        _resolveHardwareGenerics(errors, statement, scope);
+
+    for (final field in interfaceRef.fields.entries) {
+      final type = field.value.type;
+      HardwareVar resolvedType;
+      switch (type) {
+        case ConcreteType():
+          resolvedType = (type.type as HardwareVar); // This cast should be safe
+        case GenericType():
+          if (type.index >= resoledGenerics.length) {
+            errors.add(MissingGenericTypeArg(statement, type.name));
+            resolvedType = Invalid();
+          } else {
+            resolvedType = resoledGenerics[type.index];
+          }
+      }
+      // TODO: do we need to do something if it is Invalid to prevent extra errors?
+      if (resolvedType is! Invalid) {
+        // TODO: cloning the value container is necessary as otherwise the
+        // underlying Logic will be shared throughout all instances of the
+        // interface. The better solution is to have a Type class that contains
+        // no value to prevent this issue entirely.
+        // TODO: should the name really be prefixed with the interface type name?
+        // (note: the name has to match across all instances of the interface, otherwise pairConnectIO fails)
+        resolvedType = resolvedType.clone(
+            name: "${interfaceRef.interfaceNode.name}_${field.key}");
+
+        if (tryPort(resolvedType.name!) != null) {
+          errors.add(DuplicateInterfacePort(statement, resolvedType.name!));
+        } else {
+          setPorts([
+            resolvedType.logic
+          ], [
+            field.value.isOut
+                ? PairDirection.fromProvider
+                : PairDirection.fromConsumer
+          ]);
+        }
+      }
+
+      fields[field.key] = (isOut: field.value.isOut, logic: resolvedType);
+    }
+  }
+
+  bool connectTo(Module mod, InterfaceInstance other) {
+    // Directionality should have been checked already
+    if (!isTypeEquivalent(other)) {
+      return false;
+    }
+    final parent = PairInterface.clone(this);
+
+    // A connection statement shouldn't pairConnect for itself, the parent
+    // module should do that when it connects the interfaces
+    if (owner != mod) {
+      pairConnectIO(
+          owner, parent, isConsumer ? PairRole.consumer : PairRole.provider);
+    }
+    if (other.owner != mod) {
+      other.pairConnectIO(other.owner, parent,
+          !isConsumer ? PairRole.consumer : PairRole.provider);
+    }
+    return true;
+  }
+
+  @override
+  String get typeString =>
+      "Interface '${interfaceRef.interfaceNode.name}<${typeArgs.join(", ")}>'";
+
+  @override
+  bool isTypeEquivalent(Var other) {
+    if (other is! InterfaceInstance) {
+      return false;
+    }
+    if (other.interfaceRef.interfaceNode != interfaceRef.interfaceNode) {
+      return false;
+    }
+    for (final entry in fields.entries) {
+      final logic = entry.value.logic;
+      if (!logic.isTypeEquivalent(other.fields[entry.key]!.logic)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  Var? castTo(Var desired) {
+    return null;
+  }
+
+  @override
+  Var? operation(Operator op, Var other) {
+    return null;
+  }
+
+  @override
+  Var? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  String toString() =>
+      "instance of interface '${interfaceRef.interfaceNode.name}'";
+}
+
 sealed class Var extends IdentifierTarget {
   String get typeString;
 
-  // TODO: this should probably be isTypeEquivalent or something
-  bool canAssignFrom(Var other);
+  bool isTypeEquivalent(Var other);
 
   Var? castTo(Var desired);
 
@@ -135,7 +332,7 @@ class AmbiguousZeroOrOne extends Int implements Nat {
   String get typeString => "Ambigious constant";
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     return other is Invalid;
   }
 
@@ -176,7 +373,7 @@ class Nat extends MetaVar {
   String get typeString => "nat";
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     return other is Nat || other is AmbiguousZeroOrOne || other is Invalid;
   }
 
@@ -228,6 +425,8 @@ sealed class HardwareVar extends Var {
   int get width => logic.width;
 
   HardwareVar cloneTypeWithLogic(Logic logic);
+  HardwareVar clone({String? name}) =>
+      cloneTypeWithLogic(Logic(name: name, width: width));
 
   Logic makeUnconnectedLogic({String? name}) {
     return Logic(width: width, name: name);
@@ -250,7 +449,7 @@ sealed class HardwareVar extends Var {
     if (other is Invalid) {
       return true;
     }
-    if (canAssignFrom(other)) {
+    if (isTypeEquivalent(other)) {
       logic <= (other as HardwareVar).logic;
       return true;
     }
@@ -258,10 +457,10 @@ sealed class HardwareVar extends Var {
   }
 
   Conditional? conditionalAssignFrom(HardwareVar other) {
-    if (canAssignFrom(other)) {
-      if (other is Invalid) {
-        return ConditionalGroup([]);
-      }
+    if (other is Invalid) {
+      return ConditionalGroup([]);
+    }
+    if (isTypeEquivalent(other)) {
       return logic < other.logic;
     }
     return null;
@@ -379,7 +578,7 @@ class Bits extends HardwareVar {
   }
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     if (other is Bits) {
       return other.width == width;
     }
@@ -455,7 +654,7 @@ class Int extends Bits {
   }
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     if (other is Int) {
       return other.width == width;
     }
@@ -522,7 +721,7 @@ class EnumVal extends HardwareVar {
   }
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     if (other is EnumVal) {
       return other.enumRef.enumNode == enumRef.enumNode;
     }
@@ -561,7 +760,7 @@ class Clock extends HardwareVar {
   }
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     return other is Clock || other is Invalid;
   }
 
@@ -576,6 +775,7 @@ class Clock extends HardwareVar {
   }
 }
 
+// TODO: should this implement HardwareVar instead of extending it?
 class Array extends HardwareVar {
   @override
   LogicArray get logic => super.logic as LogicArray;
@@ -591,9 +791,9 @@ class Array extends HardwareVar {
   final HardwareVar innerType;
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     if (other is Array) {
-      return len == other.len && innerType.canAssignFrom(other.innerType);
+      return len == other.len && innerType.isTypeEquivalent(other.innerType);
     }
     return other is Invalid;
   }
@@ -623,6 +823,10 @@ class Array extends HardwareVar {
   }
 
   @override
+  HardwareVar clone({String? name}) =>
+      cloneTypeWithLogic(logic.clone(name: name));
+
+  @override
   Array? operation(Operator op, Var other) {
     return null;
   }
@@ -641,10 +845,15 @@ class Array extends HardwareVar {
   }
 }
 
+// TODO: should this implement HardwareVar instead of extending it?
 class StructInstance extends HardwareVar {
   @override
   LogicStructure get logic => super.logic as LogicStructure;
 
+  // TODO: we shouldn't retain this for two reasons:
+  // a) we should just create HWValues pointing to the struct references at
+  // construction instead of dynamically (see expression_resolution.dart:96ish)
+  // b) once we implement generics, it won't contain the full type data anyways
   final StructReferenceVar structRef;
 
   StructInstance(this.structRef, {String? name})
@@ -656,8 +865,9 @@ class StructInstance extends HardwareVar {
   StructInstance.fromLogic(this.structRef, LogicStructure logic)
       : super._(logic);
 
+  // TODO: include generic args once generic structs are supported
   @override
-  String get typeString => 'enum ${structRef.structNode.name}';
+  String get typeString => 'struct ${structRef.structNode.name}';
 
   @override
   Logic makeUnconnectedLogic({String? name}) {
@@ -695,7 +905,11 @@ class StructInstance extends HardwareVar {
   }
 
   @override
-  bool canAssignFrom(Var other) {
+  HardwareVar clone({String? name}) =>
+      cloneTypeWithLogic(logic.clone(name: name));
+
+  @override
+  bool isTypeEquivalent(Var other) {
     if (other is StructInstance) {
       return other.structRef.structNode == structRef.structNode;
     }
@@ -745,6 +959,10 @@ class Invalid implements HardwareVar {
   }
 
   @override
+  HardwareVar clone({String? name}) =>
+      cloneTypeWithLogic(Logic(name: name, width: width));
+
+  @override
   Logic makeUnconnectedLogic({String? name}) {
     return Logic(width: 1, name: name);
   }
@@ -753,7 +971,7 @@ class Invalid implements HardwareVar {
   String get typeString => 'invalid';
 
   @override
-  bool canAssignFrom(Var other) {
+  bool isTypeEquivalent(Var other) {
     return true;
   }
 

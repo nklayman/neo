@@ -147,6 +147,10 @@ const keywords = [
   'struct',
   'import',
   'from',
+  'interface',
+  'provides',
+  'consumes',
+  'connect',
 ];
 
 class KeywordToken extends Token {

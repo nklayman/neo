@@ -45,6 +45,23 @@ class ParsedStruct extends TopLevelNode {
   }
 }
 
+class ParsedInterface extends TopLevelNode {
+  final Map<String, ({bool isOut, TypeExpression type})> fields;
+  final List<String> genericTypeArgs;
+
+  ParsedInterface(String name, FileSpan span, this.fields, this.genericTypeArgs)
+      : super(name, span);
+
+  @override
+  String toString() {
+    var entries = fields.entries
+        .map((e) =>
+            "  ${e.value.isOut ? "output" : "input"} ${e.key}: ${e.value.type}")
+        .join(",\n");
+    return "interface $name {\n$entries\n}";
+  }
+}
+
 class ParsedModule extends TopLevelNode {
   final List<(String, TypeExpression)> parameters;
   final List<Statement> statements;

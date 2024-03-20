@@ -68,6 +68,8 @@ IdentifierTarget getFromScope(
       }
     case FieldAccessExpression():
       final base = getFromScope(errors, scope, exp.base);
+      // TODO: this would make more sense as a polymorphic class method
+      // same might apply to index as well.
       switch (base) {
         case Invalid():
           return Invalid();
@@ -93,6 +95,13 @@ IdentifierTarget getFromScope(
           }
           final val = base.logic.elements[field.$1];
           return field.$2.cloneTypeWithLogic(val);
+        case InterfaceInstance():
+          final field = base.fields[exp.field];
+          if (field == null) {
+            errors.add(UnknownField(exp));
+            return Invalid();
+          }
+          return field.logic;
         default:
           errors.add(FieldAccessNotSupported(exp));
           return Invalid();

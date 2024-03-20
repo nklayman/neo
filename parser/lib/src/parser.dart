@@ -40,6 +40,7 @@ class Parser {
       TopLevelNode? entry = _tryParseEnum();
       entry ??= _tryParseImport();
       entry ??= _tryParseStruct();
+      entry ??= _tryParseInterface();
       entry ??= _parseModule();
 
       if (entry != null) {
@@ -57,6 +58,7 @@ class Parser {
     return _topLevel;
   }
 
+  // TODO: Should all of these be moved to their respective classes?
   ParsedImportStatement? _tryParseImport() {
     final start = _tokenizer.current.span;
     if (!_tokenizer.takeIfKeyword("import")) {
@@ -118,9 +120,6 @@ class Parser {
         if (value != null) {
           entries[valueName] = value;
         }
-      } else {
-        _tokenizer.takeUntilTermination();
-        return;
       }
     });
 
@@ -150,13 +149,66 @@ class Parser {
         if (fieldType != null) {
           fields[fieldName] = fieldType;
         }
-      } else {
-        _tokenizer.takeUntilTermination();
-        return;
       }
     });
 
     return ParsedStruct(name, spanToEnd(start), fields);
+  }
+
+  ParsedInterface? _tryParseInterface() {
+    final start = _tokenizer.current.span;
+    if (!_tokenizer.takeIfKeyword("interface")) {
+      return null;
+    }
+
+    final name = _tokenizer.takeIdent()?.value;
+    if (name == null) {
+      return null;
+    }
+
+    final genericTypeArgs = <String>[];
+    if (_tokenizer.takeIfOperator(Operator.lessThan)) {
+      do {
+        final param = _tokenizer.takeIdent();
+        if (param != null) {
+          genericTypeArgs.add(param.value);
+        }
+      } while (_tokenizer.takeIfSymbol(Symbol.comma));
+      _tokenizer.requireOperator(Operator.greaterThan);
+    }
+
+    final fields = <String, ({bool isOut, TypeExpression type})>{};
+    if (_tokenizer.requireSymbol(Symbol.leftBrace)) {
+      _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
+        final isOut = _tokenizer.takeIfKeyword("output");
+        if (!isOut && !_tokenizer.takeIfKeyword("input")) {
+          errors.add(UnexpectedToken(_tokenizer.current, "input or output"));
+        }
+
+        final fieldName = _tokenizer.takeIdent();
+        if (fieldName == null) {
+          return;
+        }
+        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+          final fieldType = _parseTypeExpression();
+          if (fieldType != null) {
+            fields[fieldName.value] = (isOut: isOut, type: fieldType);
+          }
+          // TODO: should we create the field with an invalid type?
+        } else {
+          final span = _tokenizer.prevSpan.end.pointSpan();
+          fields[fieldName.value] = (
+            isOut: isOut,
+            type: TypeExpression(
+                span, "bits", NumberExpression(span, 1, null), [], null)
+          );
+        }
+      });
+
+      return ParsedInterface(name, spanToEnd(start), fields, genericTypeArgs);
+    }
+
+    return null;
   }
 
   ParsedModule? _parseModule() {
@@ -227,6 +279,7 @@ class Parser {
     // Check for declarations and assignments
     final keyword = _tokenizer.peekKeyword();
     final startSpan = _tokenizer.current.span;
+    // TODO: this should probably clear out some tokens when it goes wrong
     switch (keyword) {
       case null:
         break;
@@ -279,17 +332,37 @@ class Parser {
           _ => throw "unreachable"
         };
         return LogicStatement(spanToEnd(startSpan), type, exp, clock: clk);
+      case "consumes" || "provides":
+        bool isConsumer = keyword == "consumes";
+        _tokenizer.moveNext();
+        final name = _tokenizer.takeIdent()?.value;
+        if (_tokenizer.requireSymbol(Symbol.colon)) {
+          final type = _parseTypeExpression();
+          if (type != null && name != null) {
+            _tokenizer.requireSymbol(Symbol.semicolon);
+            return InterfaceInstantiationStatement(
+                spanToEnd(startSpan), name, type, isConsumer);
+          }
+        }
+        _tokenizer.requireSymbol(Symbol.semicolon);
+      case "connect":
+        _tokenizer.moveNext();
+        final src = _parseExpression();
+        _tokenizer.requireSymbol(Symbol.comma);
+        final dst = _parseExpression();
+        _tokenizer.requireSymbol(Symbol.semicolon);
+        return InterfaceConnectStatement(spanToEnd(startSpan), src, dst);
       case "mod":
         _tokenizer.moveNext();
         final name = _tokenizer.takeIdent()?.value;
         if (name == null) {
-          _tokenizer.takeUntilTermination();
+          _tokenizer.takeUntil([Symbol.semicolon, Symbol.rightBrace]);
           return null;
         }
         _tokenizer.requireOperator(Operator.assign);
         final moduleName = _tokenizer.takeIdent()?.value;
         if (moduleName == null) {
-          _tokenizer.takeUntilTermination();
+          _tokenizer.takeUntil([Symbol.semicolon, Symbol.rightBrace]);
           return null;
         }
 
@@ -770,6 +843,29 @@ class LogicDeclarationStatement extends Statement {
   @override
   String toString() =>
       "${varClass.name} $name: $type${value != null ? " = $value" : ""};";
+}
+
+class InterfaceInstantiationStatement extends Statement {
+  final String name;
+  final TypeExpression type;
+  final bool isConsumer; // Defaults to provider
+
+  InterfaceInstantiationStatement(
+      FileSpan span, this.name, this.type, this.isConsumer)
+      : super(span);
+
+  @override
+  String toString() => "${isConsumer ? "consumes" : "provides"} $name: $type;";
+}
+
+class InterfaceConnectStatement extends Statement {
+  final Expression src;
+  final Expression dst;
+
+  InterfaceConnectStatement(FileSpan span, this.src, this.dst) : super(span);
+
+  @override
+  String toString() => "connect $src, $dst;";
 }
 
 class ModuleInstantiationStatement extends Statement {
