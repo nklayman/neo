@@ -36,7 +36,7 @@ class FlrCompiler {
     for (final parsedItem in parsedItems.values) {
       switch (parsedItem) {
         case ParsedEnum():
-        // fileScope[parsedItem.name] = EnumReferenceVar(parsedItem);
+          fileScope[parsedItem.name] = LogicEnumValType(parsedItem);
         case ParsedStruct():
         // final struct = StructReferenceVar.fromParsed(
         //     instantiationErrors, parsedItem, fileScope);

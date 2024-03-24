@@ -55,13 +55,13 @@ Val _getFromScope(List<FlrError> errors, VariableScope scope, Expression exp) {
             return Invalid();
           }
           return ret;
-        // case EnumReferenceVar():
-        //   final val = base.enumNode.values[exp.field];
-        //   if (val == null) {
-        //     errors.add(UnknownEnumValue(exp));
-        //     return Invalid();
-        //   }
-        //   return EnumVal.makeInstance(base, val);
+        case LogicEnumValType():
+          final val = base.enumRef.values[exp.field];
+          if (val == null) {
+            errors.add(UnknownEnumValue(exp));
+            return Invalid();
+          }
+          return base.makeInstanceOf(val);
         // case StructInstance():
         //   final field = base.structRef.fields[exp.field];
         //   if (field == null) {

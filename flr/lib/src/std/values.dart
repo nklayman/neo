@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flr/flr.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:meta/meta.dart';
@@ -299,6 +301,53 @@ class LogicClockType extends LTVal {
   int get hashCode => 0;
 }
 
+class LogicEnumValType extends LTVal {
+  // An enum val's type is parameterized by the enum it refers to
+  final ParsedEnum enumRef;
+
+  @override
+  final int width;
+
+  LogicEnumValType(this.enumRef)
+      : width = enumRef.values.isEmpty
+            ? 0
+            : enumRef.values.values.reduce(max).bitLength;
+
+  @override
+  LogicVal instantiate(String? name) {
+    return EnumVal._(this, name: name);
+  }
+
+  @override
+  LogicVal instantiateFromLogic(Logic logic) {
+    assert(logic.width == width);
+    return EnumVal._fromLogic(this, logic);
+  }
+
+  LogicVal makeInstanceOf(int value) {
+    final logic = Const(value, width: width);
+    return instantiateFromLogic(logic);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  operator ==(Object other) {
+    return other is LogicEnumValType && other.enumRef == enumRef;
+  }
+
+  @override
+  int get hashCode => enumRef.hashCode;
+}
+
 sealed class LogicVal implements Val {
   LogicVal._(this.logicType, this.logic);
 
@@ -480,6 +529,37 @@ class Clock extends LogicVal {
 
   @override
   Clock? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class EnumVal extends LogicVal {
+  @override
+  LogicEnumValType get logicType => super.logicType as LogicEnumValType;
+
+  EnumVal._(LogicEnumValType type, {String? name})
+      : super._(type, Logic(width: type.width, name: name));
+  EnumVal._fromLogic(LogicEnumValType type, Logic logic) : super._(type, logic);
+
+  @override
+  String get typeString => 'enum ${logicType.enumRef.name}';
+
+  @override
+  Bits? operation(Operator op, Val other) {
+    if (!isTypeEquivalent(other)) {
+      return null;
+    }
+    other as EnumVal;
+    if (op == Operator.equal) {
+      return LogicBitsType(1).instantiateFromLogic(logic.eq(other.logic));
+    } else if (op == Operator.notEqual) {
+      return LogicBitsType(1).instantiateFromLogic(logic.neq(other.logic));
+    }
+    return null;
+  }
+
+  @override
+  EnumVal? unaryOperation(Operator op) {
     return null;
   }
 }
