@@ -98,7 +98,7 @@ Val resolveBasicExpression(
         if (log2Ceil(exp.value) > logic.width) {
           errors.add(TruncatedConstant(exp, logic.width));
         }
-        return Int.fromLogic(logic);
+        return LogicIntType(logic.width).instantiateFromLogic(logic);
       } else if (exp.value == 0 || exp.value == 1) {
         // 0 and 1 don't require width specifier to be a hardware value, so we
         // don't immediately know if it's a hardware value or a meta value
@@ -108,7 +108,7 @@ Val resolveBasicExpression(
       }
     case BitStringExpression():
       final logic = Const(LogicValue.ofString(exp.value));
-      return Int.fromLogic(logic);
+      return LogicIntType(logic.width).instantiateFromLogic(logic);
     case IdentifierExpression() || IndexExpression() || FieldAccessExpression():
       return _getFromScope(errors, scope, exp);
     case FunctionCallExpression():
@@ -187,10 +187,11 @@ Val resolveBasicExpression(
           }
         }
 
+        final swizzled = toSwizzle.swizzle();
         if (value is Int) {
-          return Int.fromLogic(toSwizzle.swizzle());
+          return LogicIntType(swizzled.width).instantiateFromLogic(swizzled);
         } else {
-          return Bits.fromLogic(toSwizzle.swizzle());
+          return LogicBitsType(swizzled.width).instantiateFromLogic(swizzled);
         }
       } else {
         errors.add(SelectNotSupported(exp, value.typeString));

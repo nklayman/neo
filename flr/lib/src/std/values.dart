@@ -216,7 +216,7 @@ class LogicBitsType extends LTVal {
   @override
   Bits instantiateFromLogic(Logic logic) {
     assert(logic.width == width);
-    return Bits.fromLogic(logic, type: this);
+    return Bits._fromLogic(logic, type: this);
   }
 
   @override
@@ -253,7 +253,7 @@ class LogicIntType extends LogicBitsType {
   @override
   Int instantiateFromLogic(Logic logic) {
     assert(logic.width == width);
-    return Int.fromLogic(logic, type: this);
+    return Int._fromLogic(logic, type: this);
   }
 
   @override
@@ -277,7 +277,7 @@ class LogicClockType extends LTVal {
   @override
   LogicVal instantiateFromLogic(Logic logic) {
     assert(logic.width == 1);
-    return Clock.fromLogic(logic, type: this);
+    return Clock._fromLogic(logic, type: this);
   }
 
   @override
@@ -362,7 +362,7 @@ sealed class LogicVal implements Val {
 class Bits extends LogicVal {
   Bits._(LogicBitsType type, {String? name})
       : super._(type, Logic(width: type.width, name: name));
-  Bits.fromLogic(Logic logic, {LogicBitsType? type})
+  Bits._fromLogic(Logic logic, {LogicBitsType? type})
       : super._(type ?? LogicBitsType(logic.width), logic);
 
   final _operations = <Operator, Function(Logic, Logic)>{
@@ -399,7 +399,7 @@ class Bits extends LogicVal {
         return null;
       }
       final result = _operations[op]!(logic, other.logic);
-      return Bits.fromLogic(result);
+      return Bits._fromLogic(result);
     }
     return null;
   }
@@ -416,7 +416,7 @@ class Bits extends LogicVal {
   Bits? unaryOperation(Operator op) {
     if (_unaryOperations.containsKey(op)) {
       final result = _unaryOperations[op]!(logic);
-      return Bits.fromLogic(result);
+      return Bits._fromLogic(result);
     }
     return null;
   }
@@ -424,9 +424,9 @@ class Bits extends LogicVal {
 
 class Int extends Bits {
   Int._(LogicIntType type, {String? name})
-      : super.fromLogic(Logic(width: type.width, name: name), type: type);
-  Int.fromLogic(Logic logic, {LogicIntType? type})
-      : super.fromLogic(logic, type: type ?? LogicIntType(logic.width));
+      : super._fromLogic(Logic(width: type.width, name: name), type: type);
+  Int._fromLogic(Logic logic, {LogicIntType? type})
+      : super._fromLogic(logic, type: type ?? LogicIntType(logic.width));
 
   final _intOperations = <Operator, Function(Logic, Logic)>{
     Operator.plus: (a, b) => a + b,
@@ -448,9 +448,9 @@ class Int extends Bits {
       final result = _intOperations[op]!(logic, other.logic);
       if (result.width == 1) {
         // Comparisons return a single bit, which shouldn't be an int
-        return Bits.fromLogic(result);
+        return Bits._fromLogic(result);
       } else {
-        return Int.fromLogic(result);
+        return Int._fromLogic(result);
       }
     }
 
@@ -460,7 +460,7 @@ class Int extends Bits {
       return null;
     } else if (superResult.width > 1 && other is Int) {
       // Operations with other Ints that don't resolve to a bool should be an Int
-      return Int.fromLogic(superResult.logic);
+      return Int._fromLogic(superResult.logic);
     } else {
       return superResult;
     }
@@ -470,7 +470,7 @@ class Int extends Bits {
 class Clock extends LogicVal {
   Clock._(LogicClockType type, {String? name})
       : super._(type, Logic(width: type.width, name: name));
-  Clock.fromLogic(Logic logic, {LogicClockType? type})
+  Clock._fromLogic(Logic logic, {LogicClockType? type})
       : super._(type ?? LogicClockType(), logic);
 
   @override
