@@ -20,6 +20,7 @@ sealed class Val {
   bool isTypeEquivalent(Val other);
   Val? operation(Operator op, Val other);
   Val? unaryOperation(Operator op);
+  Val index(int i);
 }
 
 class Invalid implements Val {
@@ -40,6 +41,11 @@ class Invalid implements Val {
   Val? unaryOperation(Operator op) {
     return null;
   }
+
+  @override
+  Val index(int i) {
+    throw IndexFailureReason.notArray;
+  }
 }
 
 sealed class MetaVal implements Val {
@@ -56,6 +62,11 @@ sealed class MetaVal implements Val {
       return type == other.type;
     }
     return false;
+  }
+
+  @override
+  Val index(int i) {
+    throw IndexFailureReason.notArray;
   }
 }
 
@@ -348,6 +359,49 @@ class LogicEnumValType extends LTVal {
   int get hashCode => enumRef.hashCode;
 }
 
+class LogicArrayType extends LTVal {
+  final LTVal elementType;
+  final int length;
+
+  LogicArrayType(this.elementType, this.length);
+
+  @override
+  int get width => elementType.width * length;
+
+  @override
+  Array instantiate(String? name) {
+    return Array._(this, name: name);
+  }
+
+  @override
+  Array instantiateFromLogic(Logic logic) {
+    assert(logic is LogicArray);
+    assert(logic.width == width);
+    return Array._fromLogic(this, logic);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  operator ==(Object other) {
+    // We don't assert identical lengths, as often when passing around an array
+    // it will be looped over or mapped, so length doesn't matter
+    // Assignment does an additional check to ensure length matches
+    return other is LogicArrayType && other.elementType == elementType;
+  }
+
+  @override
+  int get hashCode => elementType.hashCode ^ length.hashCode;
+}
+
 sealed class LogicVal implements Val {
   LogicVal._(this.logicType, this.logic);
 
@@ -395,6 +449,7 @@ sealed class LogicVal implements Val {
     return null;
   }
 
+  @override
   LogicVal index(int i) {
     throw IndexFailureReason.notArray;
   }
@@ -561,6 +616,66 @@ class EnumVal extends LogicVal {
   @override
   EnumVal? unaryOperation(Operator op) {
     return null;
+  }
+}
+
+class Array extends LogicVal {
+  @override
+  LogicArrayType get logicType => super.logicType as LogicArrayType;
+  int get len => logicType.length;
+  LTVal get elementType => logicType.elementType;
+
+  @override
+  LogicArray get logic => super.logic as LogicArray;
+
+  Array._(LogicArrayType type, {String? name})
+      : super._(type,
+            LogicArray([type.length], type.elementType.width, name: name));
+  Array._fromLogic(LogicArrayType type, Logic logic) : super._(type, logic);
+
+  @override
+  LogicVal index(int i) {
+    if (i < 0 || i >= len) {
+      throw IndexFailureReason.outOfBounds;
+    }
+    return elementType.instantiateFromLogic(logic.elements[i]);
+  }
+
+  @override
+  LogicVal? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  LogicVal? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  bool assignFrom(Val other) {
+    // Assignment also requires that the lengths be the same
+    // TODO: error message won't indicate that lengths are different
+    if (isTypeEquivalent(other) && len == (other as Array).len) {
+      logic <= other.logic;
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  Array makeInput(Module mod, String name) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addInputArray(name, logic,
+        dimensions: [len], elementWidth: elementType.width);
+    return logicType.instantiateFromLogic(baseLogic);
+  }
+
+  @override
+  Array makeOutput(Module mod) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addOutputArray(name!,
+        dimensions: [len], elementWidth: elementType.width);
+    return logicType.instantiateFromLogic(baseLogic);
   }
 }
 

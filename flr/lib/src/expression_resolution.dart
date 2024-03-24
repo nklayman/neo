@@ -30,8 +30,7 @@ Val _getFromScope(List<FlrError> errors, VariableScope scope, Expression exp) {
         return Invalid();
       } else {
         try {
-          throw "unimplemented";
-          // return base.index(index.value);
+          return base.index(index.value);
         } on IndexFailureReason catch (reason) {
           switch (reason) {
             case IndexFailureReason.notArray:

@@ -8,6 +8,7 @@ VariableScope makeDefaultScope() {
     "Bits": _BitsFn(),
     "Int": _IntFn(),
     "Clock": LogicClockType(),
+    "Array": _ArrayFn(),
   };
 }
 
@@ -26,5 +27,18 @@ class _IntFn extends FnVal {
   @override
   MetaVal callUnchecked(List<FlrError> errors, List<Val> args) {
     return LogicIntType((args[0] as NatVal).value);
+  }
+}
+
+class _ArrayFn extends FnVal {
+  _ArrayFn()
+      : super([("element_type", LTType()), ("length", NatType())], LTType());
+
+  @override
+  MetaVal callUnchecked(List<FlrError> errors, List<Val> args) {
+    return LogicArrayType(
+      (args[0] as LTVal),
+      (args[1] as NatVal).value,
+    );
   }
 }
