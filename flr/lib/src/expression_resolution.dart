@@ -82,7 +82,14 @@ Val resolveBasicExpression(
         if (args.any((e) => e is Invalid)) {
           return Invalid();
         }
+        try {
         return fn.call(errors, args, exp) ?? Invalid();
+        } on List<ArgumentInvariantFailure> catch (argErrors) {
+          // Attach the invariant errors to the call site expression
+          errors.addAll(argErrors
+              .map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
+          return Invalid();
+        }
       } else {
         errors.add(IncorrectType(exp.fn, "Fn", fn.typeString));
         return Invalid();

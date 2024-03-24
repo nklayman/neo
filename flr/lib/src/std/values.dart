@@ -101,6 +101,12 @@ sealed class LTVal extends MetaVal {
   int get hashCode;
 }
 
+class ArgumentInvariantFailure {
+  final int i;
+  final String msg;
+  ArgumentInvariantFailure(this.i, this.msg);
+}
+
 abstract class FnVal extends MetaVal {
   @override
   FnType get type => super.type as FnType;
@@ -159,6 +165,14 @@ class NativeFnVal extends FnVal {
   Val callUnchecked(List<FlrError> errors, List<Val> args) {
     return _fn(args);
   }
+}
+
+class NativeMethodVal extends NativeFnVal {
+  final Val self;
+
+  NativeMethodVal(this.self, List<(String, MetaType)> args, MetaType returnType,
+      Val Function(Val, List<Val>) fn)
+      : super(args, returnType, (args) => fn(self, args));
 }
 
 class ModuleReferenceVal extends FnVal {
@@ -517,17 +531,23 @@ sealed class LogicVal implements Val {
     throw IndexFailureReason.notArray;
   }
 
-  LogicVal? castTo(LTVal desired) {
-    if (desired is LogicVal && desired.width == width) {
-      return desired.instantiateFromLogic(logic);
-    } else {
-      return null;
-    }
-  }
-
   @override
   Val? getField(String name) {
-    return null;
+    return switch (name) {
+      "castTo" => NativeMethodVal(this, [("desired", LTType())], LogicValType(),
+            (self, args) {
+          final desired = args[0] as LTVal;
+          if (desired.width == width) {
+            return desired.instantiateFromLogic(logic);
+          } else {
+            throw [
+              ArgumentInvariantFailure(0,
+                  "width of desired type must equal width of current type (got ${desired.width}, expected $width)")
+            ];
+          }
+        }),
+      _ => null,
+    };
   }
 }
 
@@ -785,16 +805,6 @@ class AmbiguousZeroOrOne extends NatVal implements LogicVal {
   @override
   Val? unaryOperation(Operator op) {
     return null;
-  }
-
-  @override
-  LogicVal? castTo(LTVal desired) {
-    if (desired is LogicVal && desired.width == width) {
-      // TODO: do we want the name to carry over?
-      return desired.instantiateFromLogic(logic);
-    } else {
-      return null;
-    }
   }
 
   @override

@@ -294,6 +294,11 @@ class ArgumentCountMistmatch extends FlrError {
             'Expected $expected arguments, but got $actual.', rootNode, 1);
 }
 
+class ArgumentInvariantError extends FlrError {
+  ArgumentInvariantError(SyntaxNode rootNode, String message)
+      : super._('Argument invariant error', message, rootNode, 1);
+}
+
 class TooManyGenericTypeArgs extends FlrError {
   TooManyGenericTypeArgs(SyntaxNode rootNode, int expected, int actual)
       : super._(
