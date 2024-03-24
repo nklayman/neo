@@ -72,6 +72,17 @@ class LTType extends MetaType {
   int get hashCode => 0;
 }
 
+class LogicValType extends MetaType {
+  @override
+  String get typeString => 'LogicValue';
+
+  @override
+  bool operator ==(Object other) => other is LogicValType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class ModuleInstanceType extends MetaType {
   // TODO: what information do we need to store here?
   // For now we can just treat all module instances as the same type, but in the
