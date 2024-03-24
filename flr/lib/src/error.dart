@@ -244,15 +244,6 @@ class TruncatedConstant extends FlrError {
             'Constant value is too large for width $width.', rootNode, 2);
 }
 
-class UnknownPort extends FlrError {
-  UnknownPort(FieldAccessExpression rootNode)
-      : super._(
-            'Unknown port',
-            'Could not find the port "${rootNode.field}" in module "${rootNode.base}".',
-            rootNode,
-            1);
-}
-
 class UnconnectedModuleInput extends FlrError {
   UnconnectedModuleInput(ModuleInstantiationStatement rootNode, String input)
       : super._(
@@ -266,12 +257,6 @@ class UnexpectedNonLogic extends FlrError {
   UnexpectedNonLogic(SyntaxNode rootNode, String actual)
       : super._('Unexpected non-logic value',
             'Expected a logic value but instead got $actual.', rootNode, 1);
-}
-
-class UnknownEnumValue extends FlrError {
-  UnknownEnumValue(FieldAccessExpression rootNode)
-      : super._('Unknown enum value',
-            'Could not find the enum value "${rootNode.field}".', rootNode, 1);
 }
 
 class NotAType extends FlrError {
@@ -289,10 +274,10 @@ class IncompatibleCase extends FlrError {
 }
 
 class UnknownField extends FlrError {
-  UnknownField(FieldAccessExpression rootNode)
+  UnknownField(FieldAccessExpression rootNode, String baseType)
       : super._(
             'Unknown field',
-            'The field "${rootNode.field}" does not exist on ${rootNode.base}.',
+            'The field "${rootNode.field}" does not exist on type $baseType.',
             rootNode,
             1);
 }

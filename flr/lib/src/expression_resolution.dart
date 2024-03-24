@@ -5,8 +5,28 @@ import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
-Val _getFromScope(List<FlrError> errors, VariableScope scope, Expression exp) {
+Val resolveBasicExpression(
+    List<FlrError> errors, VariableScope scope, Expression exp,
+    {metaOnly = false}) {
   switch (exp) {
+    case NumberExpression():
+      if (exp.width != null) {
+        final logic = Const(exp.value,
+            width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
+        if (log2Ceil(exp.value) > logic.width) {
+          errors.add(TruncatedConstant(exp, logic.width));
+        }
+        return LogicIntType(logic.width).instantiateFromLogic(logic);
+      } else if (exp.value == 0 || exp.value == 1) {
+        // 0 and 1 don't require width specifier to be a hardware value, so we
+        // don't immediately know if it's a hardware value or a meta value
+        return AmbiguousZeroOrOne(exp.value == 1);
+      } else {
+        return NatVal(exp.value);
+      }
+    case BitStringExpression():
+      final logic = Const(LogicValue.ofString(exp.value));
+      return LogicIntType(logic.width).instantiateFromLogic(logic);
     case IdentifierExpression():
       if (scope.containsKey(exp.value)) {
         return scope[exp.value]!;
@@ -15,7 +35,7 @@ Val _getFromScope(List<FlrError> errors, VariableScope scope, Expression exp) {
         return Invalid();
       }
     case IndexExpression():
-      final base = _getFromScope(errors, scope, exp.base);
+      final base = resolveBasicExpression(errors, scope, exp.base);
 
       // We don't support dynamic indexing with a logic val as that is
       // expensive. A dynamicIndex function that makes the necessary muxes would
@@ -42,76 +62,16 @@ Val _getFromScope(List<FlrError> errors, VariableScope scope, Expression exp) {
         }
       }
     case FieldAccessExpression():
-      final base = _getFromScope(errors, scope, exp.base);
-      // TODO: this would make more sense as a polymorphic class method, like index
-      switch (base) {
-        case Invalid():
-          return Invalid();
-        case ModuleInstanceVal():
-          final ret = base.module.io[exp.field];
-          if (ret == null) {
-            errors.add(UnknownPort(exp));
-            return Invalid();
-          }
-          return ret;
-        case LogicEnumValType():
-          final val = base.enumRef.values[exp.field];
-          if (val == null) {
-            errors.add(UnknownEnumValue(exp));
-            return Invalid();
-          }
-          return base.makeInstanceOf(val);
-        // case StructInstance():
-        //   final field = base.structRef.fields[exp.field];
-        //   if (field == null) {
-        //     errors.add(UnknownField(exp));
-        //     return Invalid();
-        //   }
-        //   final val = base.logic.elements[field.$1];
-        //   return field.$2.cloneTypeWithLogic(val);
-        // case InterfaceInstance():
-        //   final field = base.fields[exp.field];
-        //   if (field == null) {
-        //     errors.add(UnknownField(exp));
-        //     return Invalid();
-        //   }
-        //   return field.logic;
-        default:
-          errors.add(FieldAccessNotSupported(exp));
-          return Invalid();
-      }
-    default:
-      errors.add(UnexpectedNonIdentifier(exp));
-      return Invalid();
-  }
-}
-
-Val resolveBasicExpression(
-    List<FlrError> errors, VariableScope scope, Expression exp,
-    {metaOnly = false}) {
-  switch (exp) {
-    case NumberExpression():
-      if (exp.width != null) {
-        final logic = Const(exp.value,
-            width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
-        if (log2Ceil(exp.value) > logic.width) {
-          errors.add(TruncatedConstant(exp, logic.width));
-        }
-        return LogicIntType(logic.width).instantiateFromLogic(logic);
-      } else if (exp.value == 0 || exp.value == 1) {
-        // 0 and 1 don't require width specifier to be a hardware value, so we
-        // don't immediately know if it's a hardware value or a meta value
-        return AmbiguousZeroOrOne(exp.value == 1);
+      final base = resolveBasicExpression(errors, scope, exp.base);
+      final ret = base.getField(exp.field);
+      if (ret != null) {
+        return ret;
       } else {
-        return NatVal(exp.value);
+        errors.add(UnknownField(exp, base.typeString));
+        return Invalid();
       }
-    case BitStringExpression():
-      final logic = Const(LogicValue.ofString(exp.value));
-      return LogicIntType(logic.width).instantiateFromLogic(logic);
-    case IdentifierExpression() || IndexExpression() || FieldAccessExpression():
-      return _getFromScope(errors, scope, exp);
     case FunctionCallExpression():
-      final fn = _getFromScope(errors, scope, exp.fn);
+      final fn = resolveBasicExpression(errors, scope, exp.fn);
       if (fn is Invalid) {
         return Invalid();
       }

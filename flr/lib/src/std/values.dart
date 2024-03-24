@@ -21,6 +21,7 @@ sealed class Val {
   Val? operation(Operator op, Val other);
   Val? unaryOperation(Operator op);
   Val index(int i);
+  Val? getField(String name);
 }
 
 class Invalid implements Val {
@@ -45,6 +46,11 @@ class Invalid implements Val {
   @override
   Val index(int i) {
     throw IndexFailureReason.notArray;
+  }
+
+  @override
+  Val? getField(String name) {
+    return null;
   }
 }
 
@@ -77,6 +83,14 @@ sealed class LTVal extends MetaVal {
 
   LogicVal instantiate(String? name);
   LogicVal instantiateFromLogic(Logic logic);
+
+  @override
+  Val? getField(String name) {
+    return switch (name) {
+      "width" => NatVal(width),
+      _ => null,
+    };
+  }
 
   @override
   @mustBeOverridden
@@ -126,6 +140,11 @@ abstract class FnVal extends MetaVal {
 
   @override
   MetaVal? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  Val? getField(String name) {
     return null;
   }
 }
@@ -178,6 +197,11 @@ class ModuleInstanceVal extends MetaVal {
   Val? unaryOperation(Operator op) {
     return null;
   }
+
+  @override
+  Val? getField(String name) {
+    return module.io[name];
+  }
 }
 
 class NatVal extends MetaVal {
@@ -221,6 +245,23 @@ class NatVal extends MetaVal {
   @override
   Val? unaryOperation(Operator op) {
     return null;
+  }
+
+  @override
+  Val? getField(String name) {
+    return switch (name) {
+      "toBits" => NativeFnVal(
+          [("width", NatType())],
+          LogicValType(),
+          (args) =>
+              Bits._fromLogic(Const(value, width: (args[0] as NatVal).value))),
+      "toInt" => NativeFnVal(
+          [("width", NatType())],
+          LogicValType(),
+          (args) =>
+              Int._fromLogic(Const(value, width: (args[0] as NatVal).value))),
+      _ => null,
+    };
   }
 }
 
@@ -347,11 +388,6 @@ class LogicEnumValType extends LTVal {
     return EnumVal._fromLogic(this, logic);
   }
 
-  LogicVal makeInstanceOf(int value) {
-    final logic = Const(value, width: width);
-    return instantiateFromLogic(logic);
-  }
-
   @override
   Val? operation(Operator op, Val other) {
     return null;
@@ -360,6 +396,21 @@ class LogicEnumValType extends LTVal {
   @override
   Val? unaryOperation(Operator op) {
     return null;
+  }
+
+  @override
+  Val? getField(String name) {
+    final fromSuper = super.getField(name);
+    if (fromSuper != null) {
+      return fromSuper;
+    }
+
+    final enumVal = enumRef.values[name];
+    if (enumVal != null) {
+      return instantiateFromLogic(Const(enumVal, width: width));
+    } else {
+      return null;
+    }
   }
 
   @override
@@ -472,6 +523,11 @@ sealed class LogicVal implements Val {
     } else {
       return null;
     }
+  }
+
+  @override
+  Val? getField(String name) {
+    return null;
   }
 }
 
@@ -764,5 +820,10 @@ class AmbiguousZeroOrOne extends NatVal implements LogicVal {
   @override
   LogicVal index(int i) {
     throw IndexFailureReason.notArray;
+  }
+
+  @override
+  Val? getField(String name) {
+    return super.getField(name) ?? Bits._fromLogic(logic).getField(name);
   }
 }
