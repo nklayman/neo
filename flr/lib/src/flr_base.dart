@@ -1,7 +1,9 @@
 import 'dart:io';
 
 import 'package:flr/src/error.dart';
-import 'package:flr/src/variables.dart';
+import 'package:flr/src/std/default_scope.dart';
+import 'package:flr/src/std/meta_types.dart';
+import 'package:flr/src/std/values.dart';
 import 'package:flr/src/expression_resolution.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
@@ -28,25 +30,37 @@ class FlrCompiler {
     }
 
     final instantiationErrors = <FlrError>[];
-    final fileScope = VariableScope();
+    final fileScope = makeDefaultScope();
 
     final (parseErrors, parsedItems) = parseFile(contents, uri);
     for (final parsedItem in parsedItems.values) {
       switch (parsedItem) {
         case ParsedEnum():
-          fileScope[parsedItem.name] = EnumReferenceVar(parsedItem);
+        // fileScope[parsedItem.name] = EnumReferenceVar(parsedItem);
         case ParsedStruct():
-          final struct = StructReferenceVar.fromParsed(
-              instantiationErrors, parsedItem, fileScope);
-          fileScope[parsedItem.name] = struct;
+        // final struct = StructReferenceVar.fromParsed(
+        //     instantiationErrors, parsedItem, fileScope);
+        // fileScope[parsedItem.name] = struct;
         case ParsedInterface():
-          final interface =
-              InterfaceReferenceVar(instantiationErrors, parsedItem, fileScope);
-          fileScope[parsedItem.name] = interface;
+          // final interface =
+          //     InterfaceReferenceVar(instantiationErrors, parsedItem, fileScope);
+          // fileScope[parsedItem.name] = interface;
+          throw "Not yet implemented";
         case ParsedModule():
+          final List<(String, MetaType)> parameters = [];
+          bool hasInvalidParameter = false;
+          for (final (name, type) in parsedItem.parameters) {
+            final resolvedType = resolveMetaType(instantiationErrors, type);
+            if (resolvedType == null) {
+              hasInvalidParameter = true;
+            } else {
+              parameters.add((name, resolvedType));
+            }
+          }
           // TODO: duplicate names
-          fileScope[parsedItem.name] =
-              ModuleReferenceVar(instantiationErrors, parsedItem, fileScope);
+          fileScope[parsedItem.name] = hasInvalidParameter
+              ? Invalid()
+              : ModuleReferenceVal(parsedItem, fileScope, parameters);
         case ParsedImportStatement():
           // TODO: absolute paths should resolve relative to entry
           final importUri = uri.resolve(parsedItem.path);
@@ -92,11 +106,11 @@ class FlrCompiler {
 
     // We build the modules after scanning the whole file to allow for forward references
     for (final parsedItem in fileScope.values) {
-      if (parsedItem is ModuleReferenceVar) {
+      if (parsedItem is ModuleReferenceVal) {
         if (parsedItem.module.isTop) {
-          var mod = parsedItem.instantiate(instantiationErrors, null, []);
+          var mod = parsedItem.callUnchecked(instantiationErrors, []).module;
 
-          if (mod != null && mod.errors.isEmpty) {
+          if (mod.errors.isEmpty) {
             await mod.build();
             topModules.add(mod);
           }
@@ -111,7 +125,7 @@ class FlrCompiler {
 // TODO: this should probably be in a separate file
 class ModuleInstance extends Module {
   final VariableScope _modScope;
-  final Map<String, Var> io = {};
+  final Map<String, LogicVal> io = {};
   final ParsedModule parsedModule;
   final errors = <FlrError>[];
 
@@ -154,29 +168,30 @@ class ModuleInstance extends Module {
     await super.build();
   }
 
-  void attemptAssign(Var target, Var value, SyntaxNode node) {
-    if (target is HardwareVar) {
-      if (target.logic.srcConnection != null) {
-        errors.add(MultiAssignment(node));
-      } else if (!target.assignFrom(value)) {
-        errors.add(
-            IncompatibleAssignment(node, value.typeString, target.typeString));
-      }
+  void attemptAssign(LogicVal target, Val value, SyntaxNode node) {
+    if (value is Invalid) {
+      return;
+    }
+    if (target.logic.srcConnection != null) {
+      errors.add(MultiAssignment(node));
+    } else if (!target.assignFrom(value)) {
+      errors.add(
+          IncompatibleAssignment(node, value.typeString, target.typeString));
     }
   }
 
   void _resolveTopLevelStatement(Statement statement) {
     switch (statement) {
       case LogicDeclarationStatement():
-        final newWire = resolveType(
-            errors,
-            statement.type,
-            // Inputs shouldn't be named here as they generate another wire and we want the original to be transparent
-            statement.varClass == VarClass.input ? null : statement.name,
-            _modScope);
-        if (newWire != null) {
-          if (newWire is! HardwareVar) {
-            errors.add(UnexpectedNonLogic(statement, newWire.typeString));
+        final type = resolveBasicExpression(errors, _modScope, statement.type);
+        if (type is Invalid) {
+          // This prevents additional errors
+          _modScope[statement.name] = Invalid();
+        } else {
+          if (type is! LTVal) {
+            errors.add(IncorrectType(
+                statement.type, LTType().typeString, type.typeString));
+            _modScope[statement.name] = Invalid();
             return;
           }
           switch (statement.varClass) {
@@ -189,11 +204,14 @@ class ModuleInstance extends Module {
               if (tryInput(name) != null) {
                 errors.add(DuplicateInput(statement));
               } else {
+                // The initial wire has no name, but the input should be named
+                final newWire = type.instantiate(null);
                 // TODO: how to handle name conflicts?
                 _modScope[statement.name] = newWire.makeInput(this, name);
                 io[statement.name] = newWire;
               }
             case VarClass.output:
+              final newWire = type.instantiate(statement.name);
               if (tryOutput(newWire.name!) != null) {
                 errors.add(DuplicateOutput(statement));
               } else {
@@ -211,6 +229,7 @@ class ModuleInstance extends Module {
               if (_modScope.containsKey(statement.name)) {
                 errors.add(DuplicateLogic(statement));
               } else {
+                final newWire = type.instantiate(statement.name);
                 if (statement.value != null) {
                   final value = resolveBasicExpression(
                       errors, _modScope, statement.value!);
@@ -229,10 +248,15 @@ class ModuleInstance extends Module {
               errors.add(NonAssignmentExpression(statement.exp));
             } else {
               final exp = statement.exp as AssignmentExpression;
-              final target = getLogicFromScope(errors, _modScope, exp.target);
+              final target =
+                  resolveBasicExpression(errors, _modScope, exp.target);
               final value =
                   resolveBasicExpression(errors, _modScope, exp.value);
-              attemptAssign(target, value, statement);
+              if (target is! LogicVal) {
+                errors.add(UnexpectedNonLogic(exp.target, target.typeString));
+              } else {
+                attemptAssign(target, value, statement);
+              }
             }
           case LogicType.comb || LogicType.sequential:
             final assignments =
@@ -243,12 +267,12 @@ class ModuleInstance extends Module {
               assert(statement.type == LogicType.sequential); // Unreachable
               if (statement.clock != null) {
                 final clock =
-                    getLogicFromScope(errors, _modScope, statement.clock!);
+                    resolveBasicExpression(errors, _modScope, statement.clock!);
                 if (clock is Clock) {
                   Sequential(clock.logic, [assignments]);
                 } else if (clock is! Invalid) {
                   errors.add(IncorrectType(
-                      statement.clock!, "clock", clock.typeString));
+                      statement.clock!, "Clock", clock.typeString));
                 }
               } else {
                 errors.add(SequentialMissingClock(statement));
@@ -257,58 +281,52 @@ class ModuleInstance extends Module {
         }
 
       case ModuleInstantiationStatement():
-        final modRef = _modScope[statement.moduleName];
-        if (modRef == null) {
-          errors.add(UnknownModule(statement));
-        } else if (modRef is! ModuleReferenceVar) {
-          errors.add(UnexpectedNonModule(
-              statement, statement.moduleName, modRef.runtimeType.toString()));
-        } else {
-          // Resolve parameters
-          final parameters = statement.parameters
-              .map((p) => resolveBasicExpression(errors, _modScope, p.$2))
-              .toList();
+        // TODO: module instantiation statement could be generalized to be same as interface or any meta var declaration
+        final moduleInstance =
+            resolveBasicExpression(errors, _modScope, statement.instantiation);
 
-          final mod = modRef.instantiate(errors, statement, parameters);
-          if (mod != null) {
-            _modScope[statement.name] = ModuleInstanceVar(mod, statement);
-          }
+        if (moduleInstance is! ModuleInstanceVal) {
+          errors.add(IncorrectType(statement.instantiation,
+              ModuleInstanceType().typeString, moduleInstance.typeString));
+        } else {
+          _modScope[statement.name] = moduleInstance;
         }
 
       case InterfaceInstantiationStatement():
-        final interface = _modScope[statement.type.name];
-        if (interface == null) {
-          errors.add(UnknownType(statement.type));
-          break;
-        }
-        if (interface is! InterfaceReferenceVar) {
-          // TODO: correct actual type string, toString() will not return correct description
-          errors.add(
-              IncorrectType(statement.type, "interface", interface.toString()));
-          break;
-        }
-        final interfaceInstance =
-            interface.instantiate(errors, statement, this, _modScope);
-        _modScope[statement.name] = interfaceInstance;
-        io[statement.name] = interfaceInstance;
+      // final interface = _modScope[statement.type.name];
+      // if (interface == null) {
+      //   errors.add(UnknownType(statement.type));
+      //   break;
+      // }
+      // if (interface is! InterfaceReferenceVar) {
+      //   // TODO: correct actual type string, toString() will not return correct description
+      //   errors.add(
+      //       IncorrectType(statement.type, "interface", interface.toString()));
+      //   break;
+      // }
+      // final interfaceInstance =
+      //     interface.instantiate(errors, statement, this, _modScope);
+      // _modScope[statement.name] = interfaceInstance;
+      // io[statement.name] = interfaceInstance;
 
       case InterfaceConnectStatement():
-        final src = getVarFromScope(errors, _modScope, statement.src);
-        final dst = getVarFromScope(errors, _modScope, statement.dst);
-        if (src is! Invalid && dst is! Invalid) {
-          if (src is InterfaceInstance && dst is InterfaceInstance) {
-            src.connectTo(this, dst);
-          } else {
-            if (src is! InterfaceInstance) {
-              errors.add(
-                  IncorrectType(statement.src, "interface", src.typeString));
-            }
-            if (dst is! InterfaceInstance) {
-              errors.add(
-                  IncorrectType(statement.dst, "interface", dst.typeString));
-            }
-          }
-        }
+        // final src = getVarFromScope(errors, _modScope, statement.src);
+        // final dst = getVarFromScope(errors, _modScope, statement.dst);
+        // if (src is! Invalid && dst is! Invalid) {
+        //   if (src is InterfaceInstance && dst is InterfaceInstance) {
+        //     src.connectTo(this, dst);
+        //   } else {
+        //     if (src is! InterfaceInstance) {
+        //       errors.add(
+        //           IncorrectType(statement.src, "interface", src.typeString));
+        //     }
+        //     if (dst is! InterfaceInstance) {
+        //       errors.add(
+        //           IncorrectType(statement.dst, "interface", dst.typeString));
+        //     }
+        //   }
+        // }
+        throw "unimplemented";
 
       case ExpressionStatement():
         errors.add(TopLevelExpression(statement));
@@ -316,10 +334,17 @@ class ModuleInstance extends Module {
   }
 
   Conditional _computeConditionalAssignments(
-      VariableScope logicScope, Expression exp, HardwareVar? ret) {
+      VariableScope logicScope, Expression exp, LogicVal? ret) {
     switch (exp) {
       case AssignmentExpression():
-        final target = getLogicFromScope(errors, logicScope, exp.target);
+        final target = resolveBasicExpression(errors, logicScope, exp.target);
+        if (target is Invalid) {
+          return ConditionalGroup([]);
+        }
+        if (target is! LogicVal) {
+          errors.add(UnexpectedNonLogic(exp.target, target.typeString));
+          return ConditionalGroup([]);
+        }
         if (target.logic.srcConnection != null) {
           errors.add(MultiAssignment(exp));
           return ConditionalGroup([]);
@@ -350,13 +375,13 @@ class ModuleInstance extends Module {
         }
         return ConditionalGroup(assignments);
       case IfExpression():
-        final condition = Bits(1);
-        final conditionVal =
+        final condition =
             resolveBasicExpression(errors, logicScope, exp.condition);
 
-        if (!condition.assignFrom(conditionVal)) {
-          errors.add(
-              IncorrectType(exp.condition, "bits{1}", conditionVal.typeString));
+        if (condition is! LogicVal || condition.logicType != LogicBitsType(1)) {
+          errors.add(IncorrectType(exp.condition, LogicBitsType(1).typeString,
+              condition.typeString));
+          return ConditionalGroup([]);
         }
         return If(condition.logic,
             then: [
@@ -373,7 +398,10 @@ class ModuleInstance extends Module {
 
         CaseItem? caseMap((Expression, Expression) c) {
           final condition = resolveBasicExpression(errors, logicScope, c.$1);
-          if (condition is! HardwareVar) {
+          if (switchExp is Invalid) {
+            return null;
+          }
+          if (condition is! LogicVal) {
             errors.add(UnexpectedNonLogic(c.$1, condition.typeString));
             return null;
           }
@@ -387,7 +415,11 @@ class ModuleInstance extends Module {
         }
         final cases = exp.cases.map(caseMap).nonNulls.toList();
 
-        return Case((switchExp as HardwareVar).logic, cases);
+        if (switchExp is Invalid) {
+          return ConditionalGroup([]);
+        }
+
+        return Case((switchExp as LogicVal).logic, cases);
       case _:
         if (ret == null) {
           errors.add(UnexpectedReturn(exp));
@@ -395,7 +427,7 @@ class ModuleInstance extends Module {
         } else {
           // Simple expressions can just be resolved to a logic value
           var val = resolveBasicExpression(errors, logicScope, exp);
-          if (val is! HardwareVar) {
+          if (val is! LogicVal) {
             errors.add(UnexpectedNonLogic(exp, val.typeString));
             return ConditionalGroup([]);
           }

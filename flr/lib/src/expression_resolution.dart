@@ -1,35 +1,11 @@
 import 'package:flr/src/error.dart';
-import 'package:flr/src/variables.dart';
+import 'package:flr/src/std/meta_types.dart';
+import 'package:flr/src/std/values.dart';
 import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
-typedef VariableScope = Map<String, IdentifierTarget>;
-
-Var getVarFromScope(
-    List<FlrError> errors, VariableScope scope, Expression exp) {
-  final toRet = getFromScope(errors, scope, exp);
-  if (toRet is Var) {
-    return toRet;
-  } else {
-    errors.add(UnexpectedNonValue(exp, toRet.toString()));
-    return Invalid();
-  }
-}
-
-HardwareVar getLogicFromScope(
-    List<FlrError> errors, VariableScope scope, Expression exp) {
-  final toRet = getFromScope(errors, scope, exp);
-  if (toRet is HardwareVar) {
-    return toRet;
-  } else {
-    errors.add(UnexpectedNonLogic(exp, toRet.toString()));
-    return Invalid();
-  }
-}
-
-IdentifierTarget getFromScope(
-    List<FlrError> errors, VariableScope scope, Expression exp) {
+Val _getFromScope(List<FlrError> errors, VariableScope scope, Expression exp) {
   switch (exp) {
     case IdentifierExpression():
       if (scope.containsKey(exp.value)) {
@@ -39,15 +15,14 @@ IdentifierTarget getFromScope(
         return Invalid();
       }
     case IndexExpression():
-      // TODO: this needs to be getVarFrom scope when we support meta arrays
-      final base = getLogicFromScope(errors, scope, exp.base);
+      final base = _getFromScope(errors, scope, exp.base);
 
-      // TODO: support dynamic indexing with meta vars
-      // not with logic values though, as that becomes expensive in hardware
-      // A function could be used to generate the muxes for that when necessary
-      final index = exp.index;
-      if (index is! NumberExpression) {
-        errors.add(NonConstIndex(exp));
+      // We don't support dynamic indexing with a logic val as that is
+      // expensive. A dynamicIndex function that makes the necessary muxes would
+      // be useful though.
+      final index = resolveBasicExpression(errors, scope, exp.index);
+      if (index is! NatVal) {
+        errors.add(IncorrectType(exp, NatType().toString(), index.typeString));
         return Invalid();
       }
 
@@ -55,7 +30,8 @@ IdentifierTarget getFromScope(
         return Invalid();
       } else {
         try {
-          return base.index(index.value);
+          throw "unimplemented";
+          // return base.index(index.value);
         } on IndexFailureReason catch (reason) {
           switch (reason) {
             case IndexFailureReason.notArray:
@@ -67,41 +43,40 @@ IdentifierTarget getFromScope(
         }
       }
     case FieldAccessExpression():
-      final base = getFromScope(errors, scope, exp.base);
-      // TODO: this would make more sense as a polymorphic class method
-      // same might apply to index as well.
+      final base = _getFromScope(errors, scope, exp.base);
+      // TODO: this would make more sense as a polymorphic class method, like index
       switch (base) {
         case Invalid():
           return Invalid();
-        case ModuleInstanceVar():
+        case ModuleInstanceVal():
           final ret = base.module.io[exp.field];
           if (ret == null) {
             errors.add(UnknownPort(exp));
             return Invalid();
           }
           return ret;
-        case EnumReferenceVar():
-          final val = base.enumNode.values[exp.field];
-          if (val == null) {
-            errors.add(UnknownEnumValue(exp));
-            return Invalid();
-          }
-          return EnumVal.makeInstance(base, val);
-        case StructInstance():
-          final field = base.structRef.fields[exp.field];
-          if (field == null) {
-            errors.add(UnknownField(exp));
-            return Invalid();
-          }
-          final val = base.logic.elements[field.$1];
-          return field.$2.cloneTypeWithLogic(val);
-        case InterfaceInstance():
-          final field = base.fields[exp.field];
-          if (field == null) {
-            errors.add(UnknownField(exp));
-            return Invalid();
-          }
-          return field.logic;
+        // case EnumReferenceVar():
+        //   final val = base.enumNode.values[exp.field];
+        //   if (val == null) {
+        //     errors.add(UnknownEnumValue(exp));
+        //     return Invalid();
+        //   }
+        //   return EnumVal.makeInstance(base, val);
+        // case StructInstance():
+        //   final field = base.structRef.fields[exp.field];
+        //   if (field == null) {
+        //     errors.add(UnknownField(exp));
+        //     return Invalid();
+        //   }
+        //   final val = base.logic.elements[field.$1];
+        //   return field.$2.cloneTypeWithLogic(val);
+        // case InterfaceInstance():
+        //   final field = base.fields[exp.field];
+        //   if (field == null) {
+        //     errors.add(UnknownField(exp));
+        //     return Invalid();
+        //   }
+        //   return field.logic;
         default:
           errors.add(FieldAccessNotSupported(exp));
           return Invalid();
@@ -112,7 +87,7 @@ IdentifierTarget getFromScope(
   }
 }
 
-Var resolveBasicExpression(
+Val resolveBasicExpression(
     List<FlrError> errors, VariableScope scope, Expression exp,
     {metaOnly = false}) {
   switch (exp) {
@@ -127,29 +102,31 @@ Var resolveBasicExpression(
       } else if (exp.value == 0 || exp.value == 1) {
         // 0 and 1 don't require width specifier to be a hardware value, so we
         // don't immediately know if it's a hardware value or a meta value
-        return AmbiguousZeroOrOne(exp.value);
+        return AmbiguousZeroOrOne(exp.value == 1);
       } else {
-        return Nat(exp.value);
+        return NatVal(exp.value);
       }
     case BitStringExpression():
       final logic = Const(LogicValue.ofString(exp.value));
       return Int.fromLogic(logic);
     case IdentifierExpression() || IndexExpression() || FieldAccessExpression():
-      return getVarFromScope(errors, scope, exp);
-    case CastExpression():
-      final value = resolveBasicExpression(errors, scope, exp.exp);
-      final desiredType = resolveType(errors, exp.type, "", scope);
-      if (desiredType == null) {
+      return _getFromScope(errors, scope, exp);
+    case FunctionCallExpression():
+      final fn = _getFromScope(errors, scope, exp.fn);
+      if (fn is Invalid) {
         return Invalid();
-      } else {
-        final casted = value.castTo(desiredType);
-        if (casted == null) {
-          errors
-              .add(InvalidCast(exp, value.typeString, desiredType.typeString));
+      }
+      if (fn is FnVal) {
+        final args = exp.args
+            .map((e) => resolveBasicExpression(errors, scope, e))
+            .toList();
+        if (args.any((e) => e is Invalid)) {
           return Invalid();
-        } else {
-          return casted;
         }
+        return fn.call(errors, args, exp) ?? Invalid();
+      } else {
+        errors.add(IncorrectType(exp.fn, "Fn", fn.typeString));
+        return Invalid();
       }
     case OperatorExpression():
       final op = exp.operator;
@@ -163,7 +140,8 @@ Var resolveBasicExpression(
         }
         final right = exp.right as NumberExpression;
         if (left is Bits) {
-          return left.cloneTypeWithLogic(left.logic.replicate(right.value));
+          return LogicBitsType(right.value)
+              .instantiateFromLogic(left.logic.replicate(right.value));
         } else {
           errors.add(UnsupportedOperator(exp, "#*", left.typeString, null));
           return Invalid();
@@ -171,7 +149,7 @@ Var resolveBasicExpression(
       }
 
       final right = resolveBasicExpression(errors, scope, exp.right);
-      Var? opResult = left.operation(op, right) ?? right.operation(op, left);
+      Val? opResult = left.operation(op, right) ?? right.operation(op, left);
 
       if (opResult != null) {
         return opResult;
@@ -220,31 +198,30 @@ Var resolveBasicExpression(
       }
 
     case TernaryExpression():
-      final condition = Bits(1);
-      final conditionVal = resolveBasicExpression(errors, scope, exp.condition);
+      final condition = resolveBasicExpression(errors, scope, exp.condition);
       final trueValue = resolveBasicExpression(errors, scope, exp.trueValue);
       final falseValue = resolveBasicExpression(errors, scope, exp.falseValue);
 
-      if (conditionVal is HardwareVar) {
-        if (!condition.assignFrom(conditionVal)) {
+      if (condition is LogicVal) {
+        if (condition.logicType != LogicBitsType(1)) {
           errors.add(
-              IncorrectType(exp.condition, "bits{1}", conditionVal.typeString));
+              IncorrectType(exp.condition, "Bits(1)", condition.typeString));
           return Invalid();
         } else if (trueValue is Invalid || falseValue is Invalid) {
           return Invalid();
-        } else if (trueValue is! HardwareVar) {
+        } else if (trueValue is! LogicVal) {
           errors.add(UnexpectedNonLogic(exp.trueValue, trueValue.typeString));
           return Invalid();
-        } else if (falseValue is! HardwareVar) {
+        } else if (falseValue is! LogicVal) {
           errors.add(UnexpectedNonLogic(exp.falseValue, falseValue.typeString));
           return Invalid();
-        } else if (trueValue.typeString != falseValue.typeString) {
-          errors.add(DifferentTypeMux(
-              exp, trueValue.typeString, falseValue.typeString));
+        } else if (!trueValue.isTypeEquivalent(falseValue)) {
+          errors.add(IncorrectType(
+              exp.falseValue, trueValue.typeString, falseValue.typeString));
           return Invalid();
         } else {
           final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);
-          return trueValue.cloneTypeWithLogic(muxed);
+          return trueValue.logicType.instantiateFromLogic(muxed);
         }
       } else {
         throw "Meta ternaries not yet supported";

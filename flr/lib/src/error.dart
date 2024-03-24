@@ -105,20 +105,11 @@ class UnassignedWireInBranch extends FlrError {
             1);
 }
 
-class MissingWidth extends FlrError {
-  MissingWidth(TypeExpression typeExpression)
-      : super._(
-            'Missing width',
-            'The type "${typeExpression.name}" requires a width, but none was provided.',
-            typeExpression,
-            1);
-}
-
 class UnknownType extends FlrError {
-  UnknownType(TypeExpression typeExpression)
+  UnknownType(IdentifierExpression typeExpression)
       : super._(
             'Unknown type',
-            'Could not find the type "${typeExpression.name}".',
+            'Could not find the type "${typeExpression.value}".',
             typeExpression,
             1);
 }
@@ -155,15 +146,6 @@ class IncorrectType extends FlrError {
   IncorrectType(SyntaxNode rootNode, String expected, String actual)
       : super._('Incorrect type',
             'Expected type "$expected", but got "$actual".', rootNode, 1);
-}
-
-class DifferentTypeMux extends FlrError {
-  DifferentTypeMux(SyntaxNode rootNode, String type1, String type2)
-      : super._(
-            'Different type mux',
-            'Mux inputs must be the same type, but got $type1 and $type2.',
-            rootNode,
-            1);
 }
 
 class MultiAssignment extends FlrError {
@@ -206,12 +188,6 @@ class DuplicateLogic extends FlrError {
             'Logic ${rootNode.name} is already defined in this context.',
             rootNode,
             1);
-}
-
-class NonConstIndex extends FlrError {
-  NonConstIndex(SyntaxNode rootNode)
-      : super._('Non-const index', 'Index must be a constant expression.',
-            rootNode, 1);
 }
 
 class NonConstRepeat extends FlrError {
@@ -268,12 +244,6 @@ class TruncatedConstant extends FlrError {
             'Constant value is too large for width $width.', rootNode, 2);
 }
 
-class UnknownModule extends FlrError {
-  UnknownModule(ModuleInstantiationStatement rootNode)
-      : super._('Unknown module',
-            'Could not find the module "${rootNode.moduleName}".', rootNode, 1);
-}
-
 class UnknownPort extends FlrError {
   UnknownPort(FieldAccessExpression rootNode)
       : super._(
@@ -287,7 +257,7 @@ class UnconnectedModuleInput extends FlrError {
   UnconnectedModuleInput(ModuleInstantiationStatement rootNode, String input)
       : super._(
             'Unconnected module input',
-            'Input "$input" of module "${rootNode.moduleName}" is not connected.',
+            'Input "$input" of module instance "${rootNode.name}" is not connected.',
             rootNode,
             1);
 }
@@ -296,21 +266,6 @@ class UnexpectedNonLogic extends FlrError {
   UnexpectedNonLogic(SyntaxNode rootNode, String actual)
       : super._('Unexpected non-logic value',
             'Expected a logic value but instead got $actual.', rootNode, 1);
-}
-
-class UnexpectedNonValue extends FlrError {
-  UnexpectedNonValue(SyntaxNode rootNode, String actual)
-      : super._('Unexpected non-value',
-            'Expected a value but instead got $actual.', rootNode, 1);
-}
-
-class UnexpectedNonModule extends FlrError {
-  UnexpectedNonModule(SyntaxNode rootNode, String name, String actualType)
-      : super._(
-            'Name does not point to a module',
-            'Expected the name "$name" to point to a module but it instead points to $actualType.',
-            rootNode,
-            1);
 }
 
 class UnknownEnumValue extends FlrError {

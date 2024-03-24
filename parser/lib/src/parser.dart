@@ -137,18 +137,17 @@ class Parser {
       return null;
     }
 
-    final fields = <String, TypeExpression>{};
+    final fields = <String, Expression>{};
     _tokenizer.requireSymbol(Symbol.leftBrace);
     _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
       final fieldName = _tokenizer.takeIdent()?.value;
       if (fieldName == null) {
+        // TODO: take till terminator?
         return;
       }
       if (_tokenizer.requireSymbol(Symbol.colon)) {
-        final fieldType = _parseTypeExpression();
-        if (fieldType != null) {
-          fields[fieldName] = fieldType;
-        }
+        final fieldType = _parseExpression();
+        fields[fieldName] = fieldType;
       }
     });
 
@@ -177,7 +176,7 @@ class Parser {
       _tokenizer.requireOperator(Operator.greaterThan);
     }
 
-    final fields = <String, ({bool isOut, TypeExpression type})>{};
+    final fields = <String, ({bool isOut, Expression type})>{};
     if (_tokenizer.requireSymbol(Symbol.leftBrace)) {
       _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
         final isOut = _tokenizer.takeIfKeyword("output");
@@ -190,17 +189,16 @@ class Parser {
           return;
         }
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-          final fieldType = _parseTypeExpression();
-          if (fieldType != null) {
-            fields[fieldName.value] = (isOut: isOut, type: fieldType);
-          }
-          // TODO: should we create the field with an invalid type?
+          final fieldType = _parseExpression();
+          fields[fieldName.value] = (isOut: isOut, type: fieldType);
         } else {
           final span = _tokenizer.prevSpan.end.pointSpan();
           fields[fieldName.value] = (
             isOut: isOut,
-            type: TypeExpression(
-                span, "bits", NumberExpression(span, 1, null), [], null)
+            type: FunctionCallExpression(
+                span,
+                IdentifierExpression(IdentifierToken(span, "Bits")),
+                [NumberExpression(span, 1, null)])
           );
         }
       });
@@ -244,7 +242,7 @@ class Parser {
     final name = _tokenizer.takeIdent()?.value;
 
     // TODO: named, optional parameters like dart has for functions
-    final parameters = <(String, TypeExpression)>[];
+    final parameters = <(String, IdentifierExpression)>[];
 
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
@@ -252,9 +250,9 @@ class Parser {
 
         if (param != null) {
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-            final paramType = _parseTypeExpression();
+            final paramType = _tokenizer.takeIdent();
             if (paramType != null) {
-              parameters.add((param.value, paramType));
+              parameters.add((param.value, IdentifierExpression(paramType)));
             }
           } else {
             _tokenizer.errors.add(MissingTypeParameter(param.span));
@@ -289,15 +287,17 @@ class Parser {
         if (name == null) {
           return null;
         }
-        TypeExpression? type;
+        Expression? type;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-          type = _parseTypeExpression();
+          type = _parseExpression(stopAtAssign: true);
         }
-        // If there wasn't a declared type or the type was invalid, default to bits{1}
+        // If there wasn't a declared type or the type was invalid, default to Bits(1)
         if (type == null) {
           final span = _tokenizer.prevSpan.end.pointSpan();
-          type = TypeExpression(
-              span, "bits", NumberExpression(span, 1, null), [], null);
+          type = FunctionCallExpression(
+              span,
+              IdentifierExpression(IdentifierToken(span, "Bits")),
+              [NumberExpression(span, 1, null)]);
         }
 
         Expression? value;
@@ -337,8 +337,8 @@ class Parser {
         _tokenizer.moveNext();
         final name = _tokenizer.takeIdent()?.value;
         if (_tokenizer.requireSymbol(Symbol.colon)) {
-          final type = _parseTypeExpression();
-          if (type != null && name != null) {
+          final type = _parseExpression();
+          if (name != null) {
             _tokenizer.requireSymbol(Symbol.semicolon);
             return InterfaceInstantiationStatement(
                 spanToEnd(startSpan), name, type, isConsumer);
@@ -360,32 +360,11 @@ class Parser {
           return null;
         }
         _tokenizer.requireOperator(Operator.assign);
-        final moduleName = _tokenizer.takeIdent()?.value;
-        if (moduleName == null) {
-          _tokenizer.takeUntil([Symbol.semicolon, Symbol.rightBrace]);
-          return null;
-        }
 
-        _tokenizer.requireSymbol(Symbol.leftParenthesis);
-        final parameters = <(String?, Expression)>[];
-        var foundNamed = false;
-        _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
-          var exp = _parseExpression();
-          if (exp is IdentifierExpression &&
-              _tokenizer.takeIfSymbol(Symbol.colon)) {
-            // Named parameter
-            parameters.add((exp.value, _parseExpression()));
-            foundNamed = true;
-          } else {
-            // Positional parameter
-            if (foundNamed) {
-              _tokenizer.errors.add(PositionalArgAfterNamed(exp.span));
-            } else {
-              parameters.add((null, exp));
-            }
-          }
-        });
+        // The module instantiation will get parsed as a function call
+        final instantiationExpression = _parseExpression();
 
+        // Not implemented in compiler yet
         BlockExpression? assignments;
         if (_tokenizer.current is SymbolToken &&
             (_tokenizer.current as SymbolToken).symbol == Symbol.leftBrace) {
@@ -393,17 +372,25 @@ class Parser {
         }
         _tokenizer.requireSymbol(Symbol.semicolon);
         return ModuleInstantiationStatement(
-            spanToEnd(startSpan), name, moduleName, parameters, assignments);
+            spanToEnd(startSpan), name, instantiationExpression, assignments);
     }
 
     return null;
   }
 
-  Expression _parseExpression({stopAtBrace = false, Operator? prevOperator}) {
+  Expression _parseExpression(
+      {stopAtBrace = false, stopAtAssign = false, Operator? prevOperator}) {
     var left = _parseInnerExpression(stopAtBrace: stopAtBrace);
 
     while (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
+
+      if (stopAtAssign && operator == Operator.assign) {
+        // This is used when parsing the type expression for a logic value
+        // We want to stop at the first assignment operator so the assign is
+        // parsed as part of the statement
+        break;
+      }
 
       final Precedence precedence;
       if (prevOperator != null) {
@@ -551,6 +538,13 @@ class Parser {
         } else {
           ret = FieldAccessExpression(spanToEnd(ret), ret, field);
         }
+      } else if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+        final args = <Expression>[];
+        _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
+          final arg = _parseExpression();
+          args.add(arg);
+        });
+        ret = FunctionCallExpression(spanToEnd(ret), ret, args);
       } else if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
         final selections = <(int, int?)>[];
         _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
@@ -570,57 +564,7 @@ class Parser {
       }
     }
 
-    // Casts
-
-    if (_tokenizer.takeIfKeyword("as")) {
-      final type = _parseTypeExpression();
-      if (type != null) {
-        ret = CastExpression(spanToEnd(ret), ret, type);
-      }
-    }
-
     return ret;
-  }
-
-  // Recursively parse a type expression
-  TypeExpression? _parseTypeExpression() {
-    var isArray = false;
-    if (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
-      isArray = true;
-    }
-
-    final name = _tokenizer.takeIdent();
-    if (name == null) {
-      return null;
-    }
-
-    Expression? width;
-    if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-      width = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.rightBrace);
-    }
-
-    final children = <TypeExpression>[];
-    if (_tokenizer.takeIfOperator(Operator.lessThan)) {
-      do {
-        final exp = _parseTypeExpression();
-        if (exp != null) {
-          children.add(exp);
-        }
-      } while (_tokenizer.takeIfSymbol(Symbol.comma));
-
-      _tokenizer.requireOperator(Operator.greaterThan);
-    }
-
-    Expression? arrayLength;
-    if (isArray) {
-      _tokenizer.requireSymbol(Symbol.semicolon);
-      arrayLength = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.rightBracket);
-    }
-
-    return TypeExpression(
-        spanToEnd(name), name.value, width, children, arrayLength);
   }
 }
 
@@ -777,15 +721,14 @@ class FieldAccessExpression extends Expression {
   String toString() => "$base.$field";
 }
 
-class CastExpression extends Expression {
-  final Expression exp;
+class FunctionCallExpression extends Expression {
+  final Expression fn;
+  final List<Expression> args;
 
-  final TypeExpression type;
-
-  CastExpression(FileSpan span, this.exp, this.type) : super(span);
+  FunctionCallExpression(FileSpan span, this.fn, this.args) : super(span);
 
   @override
-  String toString() => "$exp as $type";
+  String toString() => "$fn(${args.join(", ")})";
 }
 
 class CaseExpression extends Expression {
@@ -833,7 +776,7 @@ class LogicDeclarationStatement extends Statement {
   final String name;
 
   final VarClass varClass;
-  final TypeExpression type;
+  final Expression type;
   final Expression? value;
 
   LogicDeclarationStatement(
@@ -847,7 +790,7 @@ class LogicDeclarationStatement extends Statement {
 
 class InterfaceInstantiationStatement extends Statement {
   final String name;
-  final TypeExpression type;
+  final Expression type;
   final bool isConsumer; // Defaults to provider
 
   InterfaceInstantiationStatement(
@@ -871,22 +814,17 @@ class InterfaceConnectStatement extends Statement {
 class ModuleInstantiationStatement extends Statement {
   final String name;
 
-  final String moduleName;
-
-  final List<(String?, Expression)> parameters;
+  final Expression instantiation;
 
   final BlockExpression? assignments;
 
-  ModuleInstantiationStatement(FileSpan span, this.name, this.moduleName,
-      this.parameters, this.assignments)
+  ModuleInstantiationStatement(
+      FileSpan span, this.name, this.instantiation, this.assignments)
       : super(span);
 
   @override
   String toString() {
-    var paramsString = parameters
-        .map((e) => "${e.$1 != null ? "${e.$1}: " : ""}${e.$2}")
-        .join(", ");
-    return "mod $name = $moduleName($paramsString) ${assignments ?? ""};";
+    return "mod $name = $instantiation ${assignments ?? ""};";
   }
 }
 
@@ -905,21 +843,4 @@ class LogicStatement extends Statement {
 
   @override
   String toString() => "${type.name}${clock != null ? " on $clock" : ""} $exp;";
-}
-
-class TypeExpression extends SyntaxNode {
-  final String name;
-  final Expression? width;
-  final Expression? arrayLength;
-
-  final List<TypeExpression> children;
-
-  TypeExpression(
-      FileSpan span, this.name, this.width, this.children, this.arrayLength)
-      : super(span);
-
-  @override
-  String toString() {
-    return "$name${width != null ? "{$width}" : ""}<${children.join(", ")}>";
-  }
 }

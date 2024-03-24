@@ -33,7 +33,7 @@ class ParsedEnum extends TopLevelNode {
 }
 
 class ParsedStruct extends TopLevelNode {
-  final Map<String, TypeExpression> fields;
+  final Map<String, Expression> fields;
 
   ParsedStruct(String name, FileSpan span, this.fields) : super(name, span);
 
@@ -46,7 +46,7 @@ class ParsedStruct extends TopLevelNode {
 }
 
 class ParsedInterface extends TopLevelNode {
-  final Map<String, ({bool isOut, TypeExpression type})> fields;
+  final Map<String, ({bool isOut, Expression type})> fields;
   final List<String> genericTypeArgs;
 
   ParsedInterface(String name, FileSpan span, this.fields, this.genericTypeArgs)
@@ -63,7 +63,7 @@ class ParsedInterface extends TopLevelNode {
 }
 
 class ParsedModule extends TopLevelNode {
-  final List<(String, TypeExpression)> parameters;
+  final List<(String, IdentifierExpression)> parameters;
   final List<Statement> statements;
   final bool isTop;
 

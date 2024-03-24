@@ -1,0 +1,561 @@
+import 'package:flr/flr.dart';
+import 'package:flr_parser/flr_parser.dart';
+import 'package:meta/meta.dart';
+import 'package:rohd/rohd.dart';
+
+import 'meta_types.dart';
+
+typedef VariableScope = Map<String, Val>;
+
+enum IndexFailureReason {
+  notArray,
+  outOfBounds,
+}
+
+sealed class Val {
+  String get typeString;
+
+  bool isTypeEquivalent(Val other);
+  Val? operation(Operator op, Val other);
+  Val? unaryOperation(Operator op);
+}
+
+class Invalid implements Val {
+  @override
+  String get typeString => 'Invalid';
+
+  @override
+  bool isTypeEquivalent(Val other) {
+    return false;
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+sealed class MetaVal implements Val {
+  final MetaType type;
+
+  MetaVal(this.type);
+
+  @override
+  String get typeString => type.typeString;
+
+  @override
+  bool isTypeEquivalent(Val other) {
+    if (other is MetaVal) {
+      return type == other.type;
+    }
+    return false;
+  }
+}
+
+sealed class LTVal extends MetaVal {
+  LTVal() : super(LTType());
+
+  int get width;
+
+  LogicVal instantiate(String? name);
+  LogicVal instantiateFromLogic(Logic logic);
+
+  @override
+  @mustBeOverridden
+  operator ==(Object other);
+
+  @override
+  @mustBeOverridden
+  int get hashCode;
+}
+
+abstract class FnVal extends MetaVal {
+  @override
+  FnType get type => super.type as FnType;
+  final List<String> argNames;
+
+  FnVal(List<(String, MetaType)> args, MetaType returnType)
+      : argNames = args.map((e) => e.$1).toList(),
+        super(FnType(args.map((e) => e.$2).toList(), returnType));
+  FnVal._(this.argNames, FnType type) : super(type);
+
+  Val? call(List<FlrError> errors, List<Val> args, FunctionCallExpression exp) {
+    if (args.length != argNames.length) {
+      errors.add(ArgumentCountMistmatch(exp, argNames.length, args.length));
+    } else {
+      bool allCorrect = true;
+      for (final (i, type) in type.args.indexed) {
+        final arg = args[i];
+        if (arg is! MetaVal || arg.type != type) {
+          errors
+              .add(IncorrectType(exp.args[i], type.typeString, arg.typeString));
+          allCorrect = false;
+        }
+      }
+      if (allCorrect) {
+        return callUnchecked(errors, args);
+      }
+    }
+    return null;
+  }
+
+  Val callUnchecked(List<FlrError> errors, List<Val> args);
+
+  @override
+  MetaVal? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  MetaVal? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class ModuleReferenceVal extends FnVal {
+  final ParsedModule module;
+  final VariableScope _fileScope;
+
+  ModuleReferenceVal(
+      this.module, this._fileScope, List<(String, MetaType)> parameters)
+      : super._(parameters.map((e) => e.$1).toList(),
+            ModuleReferenceType(parameters.map((e) => e.$2).toList()));
+
+  @override
+  ModuleInstanceVal callUnchecked(List<FlrError> errors, List<Val> args) {
+    final newScope = Map.of(_fileScope);
+
+    for (final (i, parameter) in args.indexed) {
+      final name = argNames[i];
+      newScope[name] = parameter;
+    }
+
+    return ModuleInstanceVal(ModuleInstance(errors, module, newScope));
+  }
+}
+
+class ModuleInstanceVal extends MetaVal {
+  final ModuleInstance module;
+
+  ModuleInstanceVal(this.module) : super(ModuleInstanceType());
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class NatVal extends MetaVal {
+  final int value;
+
+  NatVal(this.value) : super(NatType());
+
+  @override
+  Val? operation(Operator op, Val other) {
+    if (other is NatVal) {
+      switch (op) {
+        case Operator.plus:
+          return NatVal(value + other.value);
+        case Operator.minus:
+          return NatVal(value - other.value);
+        case Operator.multiply:
+          return NatVal(value * other.value);
+        case Operator.divide:
+          return NatVal(value ~/ other.value);
+        case Operator.modulo:
+          return NatVal(value % other.value);
+        case Operator.lessThan:
+          return NatVal(value < other.value ? 1 : 0);
+        case Operator.lessThanOrEqual:
+          return NatVal(value <= other.value ? 1 : 0);
+        case Operator.greaterThan:
+          return NatVal(value > other.value ? 1 : 0);
+        case Operator.greaterThanOrEqual:
+          return NatVal(value >= other.value ? 1 : 0);
+        case Operator.equal:
+          return NatVal(value == other.value ? 1 : 0);
+        case Operator.notEqual:
+          return NatVal(value != other.value ? 1 : 0);
+        default:
+          return null;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class LogicBitsType extends LTVal {
+  @override
+  final int width;
+
+  LogicBitsType(this.width);
+
+  @override
+  String get typeString => 'Bits($width)';
+
+  @override
+  Bits instantiate(String? name) {
+    return Bits._(this, name: name);
+  }
+
+  @override
+  Bits instantiateFromLogic(Logic logic) {
+    assert(logic.width == width);
+    return Bits.fromLogic(logic, type: this);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  operator ==(Object other) {
+    // TODO: how to handle bits/int interop?
+    return other is LogicBitsType && other.width == width;
+  }
+
+  @override
+  int get hashCode => width.hashCode;
+}
+
+class LogicIntType extends LogicBitsType {
+  LogicIntType(int width) : super(width);
+
+  @override
+  String get typeString => 'Int($width)';
+
+  @override
+  Int instantiate(String? name) {
+    return Int._(this, name: name);
+  }
+
+  @override
+  Int instantiateFromLogic(Logic logic) {
+    assert(logic.width == width);
+    return Int.fromLogic(logic, type: this);
+  }
+
+  @override
+  operator ==(Object other) {
+    return other is LogicIntType && other.width == width;
+  }
+
+  @override
+  int get hashCode => width.hashCode;
+}
+
+class LogicClockType extends LTVal {
+  @override
+  int get width => 1;
+
+  @override
+  LogicVal instantiate(String? name) {
+    return Clock._(this, name: name);
+  }
+
+  @override
+  LogicVal instantiateFromLogic(Logic logic) {
+    assert(logic.width == 1);
+    return Clock.fromLogic(logic, type: this);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  operator ==(Object other) {
+    return other is LogicClockType;
+  }
+
+  @override
+  int get hashCode => 0;
+}
+
+sealed class LogicVal implements Val {
+  LogicVal._(this.logicType, this.logic);
+
+  final LTVal logicType;
+  @override
+  String get typeString => logicType.typeString;
+
+  final Logic logic;
+  String? get name => logic.name;
+  int get width => logic.width;
+
+  @override
+  bool isTypeEquivalent(Val other) {
+    if (other is LogicVal) {
+      return logicType == other.logicType;
+    }
+    return false;
+  }
+
+  LogicVal makeInput(Module mod, String name) {
+    // This takes a separate name so that the actual wire used can be named something else
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addInput(name, logic, width: width);
+    return logicType.instantiateFromLogic(baseLogic);
+  }
+
+  LogicVal makeOutput(Module mod) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addOutput(name!, width: width);
+    return logicType.instantiateFromLogic(baseLogic);
+  }
+
+  bool assignFrom(Val other) {
+    if (isTypeEquivalent(other)) {
+      logic <= (other as LogicVal).logic;
+      return true;
+    }
+    return false;
+  }
+
+  Conditional? conditionalAssignFrom(LogicVal other) {
+    if (isTypeEquivalent(other)) {
+      return logic < other.logic;
+    }
+    return null;
+  }
+
+  LogicVal index(int i) {
+    throw IndexFailureReason.notArray;
+  }
+
+  LogicVal? castTo(LTVal desired) {
+    if (desired is LogicVal && desired.width == width) {
+      return desired.instantiateFromLogic(logic);
+    } else {
+      return null;
+    }
+  }
+}
+
+class Bits extends LogicVal {
+  Bits._(LogicBitsType type, {String? name})
+      : super._(type, Logic(width: type.width, name: name));
+  Bits.fromLogic(Logic logic, {LogicBitsType? type})
+      : super._(type ?? LogicBitsType(logic.width), logic);
+
+  final _operations = <Operator, Function(Logic, Logic)>{
+    Operator.and: (a, b) => a & b, // Limited to 1 bit only (see below)
+    Operator.or: (a, b) => a | b, // Limited to 1 bit only (see below)
+    Operator.bitAnd: (a, b) => a & b,
+    Operator.bitOr: (a, b) => a | b,
+    Operator.bitXor: (a, b) => a ^ b,
+    Operator.bitNot: (a, b) => ~a,
+    Operator.leftShift: (a, b) => a << b,
+    Operator.rightShift: (a, b) => a >>> b,
+    Operator.rightShiftArithmetic: (a, b) => a >> b,
+    Operator.equal: (a, b) => a.eq(b),
+    Operator.notEqual: (a, b) => a.neq(b),
+    Operator.cat: (a, b) => [a, b].swizzle(),
+  };
+  static const _variableWidthOperations = {
+    Operator.cat,
+    Operator.leftShift,
+    Operator.rightShift,
+    Operator.rightShiftArithmetic,
+  };
+
+  @override
+  Bits? operation(Operator op, Val other) {
+    if (other is Bits) {
+      if (!_variableWidthOperations.contains(op) && other.width != width) {
+        return null;
+      }
+      if ((op == Operator.and || op == Operator.or) && width != 1) {
+        return null;
+      }
+      if (!_operations.containsKey(op)) {
+        return null;
+      }
+      final result = _operations[op]!(logic, other.logic);
+      return Bits.fromLogic(result);
+    }
+    return null;
+  }
+
+  final _unaryOperations = <Operator, Function(Logic)>{
+    Operator.bitNot: (a) => ~a,
+    Operator.not: (a) => ~a.or(),
+    Operator.bitAnd: (a) => a.and(),
+    Operator.bitOr: (a) => a.or(),
+    Operator.bitXor: (a) => a.xor(),
+  };
+
+  @override
+  Bits? unaryOperation(Operator op) {
+    if (_unaryOperations.containsKey(op)) {
+      final result = _unaryOperations[op]!(logic);
+      return Bits.fromLogic(result);
+    }
+    return null;
+  }
+}
+
+class Int extends Bits {
+  Int._(LogicIntType type, {String? name})
+      : super.fromLogic(Logic(width: type.width, name: name), type: type);
+  Int.fromLogic(Logic logic, {LogicIntType? type})
+      : super.fromLogic(logic, type: type ?? LogicIntType(logic.width));
+
+  final _intOperations = <Operator, Function(Logic, Logic)>{
+    Operator.plus: (a, b) => a + b,
+    Operator.minus: (a, b) => a - b,
+    Operator.multiply: (a, b) => a * b,
+    Operator.divide: (a, b) => a / b,
+    Operator.modulo: (a, b) => a % b,
+    Operator.lessThan: (a, b) => a.lt(b),
+    Operator.lessThanOrEqual: (a, b) => a.lte(b),
+    Operator.greaterThan: (a, b) => a > b,
+    Operator.greaterThanOrEqual: (a, b) => a >= b,
+  };
+
+  @override
+  Bits? operation(Operator op, Val other) {
+    if (other is Int &&
+        other.width == width &&
+        _intOperations.containsKey(op)) {
+      final result = _intOperations[op]!(logic, other.logic);
+      if (result.width == 1) {
+        // Comparisons return a single bit, which shouldn't be an int
+        return Bits.fromLogic(result);
+      } else {
+        return Int.fromLogic(result);
+      }
+    }
+
+    // An Int supports all the operations that Bits supports
+    final superResult = super.operation(op, other);
+    if (superResult == null) {
+      return null;
+    } else if (superResult.width > 1 && other is Int) {
+      // Operations with other Ints that don't resolve to a bool should be an Int
+      return Int.fromLogic(superResult.logic);
+    } else {
+      return superResult;
+    }
+  }
+}
+
+class Clock extends LogicVal {
+  Clock._(LogicClockType type, {String? name})
+      : super._(type, Logic(width: type.width, name: name));
+  Clock.fromLogic(Logic logic, {LogicClockType? type})
+      : super._(type ?? LogicClockType(), logic);
+
+  @override
+  Clock? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Clock? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class AmbiguousZeroOrOne extends NatVal implements LogicVal {
+  @override
+  final Logic logic;
+
+  AmbiguousZeroOrOne(bool isOne)
+      : logic = Const(isOne ? 1 : 0),
+        super(isOne ? 1 : 0);
+
+  @override
+  LTVal logicType = LogicBitsType(1);
+  @override
+  int width = 1;
+
+  @override
+  String get name => logic.name;
+
+  @override
+  // TODO: better name for this since it can get displayed in error messages
+  // when expected to be equivalent with a type that is a wider bits()?
+  String get typeString => 'AmbiguousZeroOrOne';
+
+  @override
+  bool isTypeEquivalent(Val other) {
+    return switch (other) {
+      MetaVal() => super.isTypeEquivalent(other),
+      LogicVal() => logicType == other.logicType,
+      Invalid() => false,
+    };
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  LogicVal? castTo(LTVal desired) {
+    if (desired is LogicVal && desired.width == width) {
+      // TODO: do we want the name to carry over?
+      return desired.instantiateFromLogic(logic);
+    } else {
+      return null;
+    }
+  }
+
+  @override
+  bool assignFrom(Val other) {
+    return false;
+  }
+
+  @override
+  Conditional? conditionalAssignFrom(LogicVal other) {
+    return null;
+  }
+
+  @override
+  LogicVal makeInput(Module mod, String name) {
+    throw "unreachable";
+  }
+
+  @override
+  LogicVal makeOutput(Module mod) {
+    throw "unreachable";
+  }
+
+  @override
+  LogicVal index(int i) {
+    throw IndexFailureReason.notArray;
+  }
+}
