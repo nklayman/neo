@@ -130,6 +130,18 @@ abstract class FnVal extends MetaVal {
   }
 }
 
+class NativeFnVal extends FnVal {
+  final Val Function(List<Val>) _fn;
+
+  NativeFnVal(List<(String, MetaType)> args, MetaType returnType, this._fn)
+      : super(args, returnType);
+
+  @override
+  Val callUnchecked(List<FlrError> errors, List<Val> args) {
+    return _fn(args);
+  }
+}
+
 class ModuleReferenceVal extends FnVal {
   final ParsedModule module;
   final VariableScope _fileScope;
