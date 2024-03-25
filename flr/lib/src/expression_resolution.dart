@@ -137,7 +137,7 @@ Val resolveBasicExpression(
         }
 
         final swizzled = toSwizzle.swizzle();
-        if (value is Int) {
+        if (swizzled.width > 1 && value is Int) {
           return LogicIntType(swizzled.width).instantiateFromLogic(swizzled);
         } else {
           return LogicBitsType(swizzled.width).instantiateFromLogic(swizzled);
