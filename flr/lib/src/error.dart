@@ -190,12 +190,6 @@ class DuplicateLogic extends FlrError {
             1);
 }
 
-class NonConstRepeat extends FlrError {
-  NonConstRepeat(SyntaxNode rootNode)
-      : super._('Non-const repeat',
-            'Repeat count must be a constant expression.', rootNode, 1);
-}
-
 class IndexNotSupported extends FlrError {
   IndexNotSupported(SyntaxNode rootNode, String type)
       : super._('Index not supported',

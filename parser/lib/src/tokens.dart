@@ -57,7 +57,6 @@ enum Operator {
   rightShift,
   rightShiftArithmetic,
   cat,
-  repeat,
 }
 
 const operatorSymbols = {
@@ -84,7 +83,6 @@ const operatorSymbols = {
   Operator.rightShift: '>>',
   Operator.rightShiftArithmetic: '>>>',
   Operator.cat: '##',
-  Operator.repeat: '#*',
 };
 
 const unaryOperators = [

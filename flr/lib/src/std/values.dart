@@ -667,6 +667,20 @@ class Bits extends LogicVal {
     }
     return null;
   }
+
+  @override
+  Val? getField(String name) {
+    return super.getField(name) ??
+        switch (name) {
+          "repeat" => NativeMethodVal(
+              this,
+              [("count", NatType())],
+              LogicValType(),
+              (self, args) => Bits._fromLogic(
+                  (self as Bits).logic.replicate((args[0] as NatVal).value))),
+          _ => null,
+        };
+  }
 }
 
 class Int extends Bits {

@@ -97,23 +97,6 @@ Val resolveBasicExpression(
     case OperatorExpression():
       final op = exp.operator;
       final left = resolveBasicExpression(errors, scope, exp.left);
-
-      // Repeat is special because rhs must be a constant expression
-      if (op == Operator.repeat) {
-        if (exp.right is! NumberExpression) {
-          errors.add(NonConstRepeat(exp.right));
-          return Invalid();
-        }
-        final right = exp.right as NumberExpression;
-        if (left is Bits) {
-          return LogicBitsType(right.value)
-              .instantiateFromLogic(left.logic.replicate(right.value));
-        } else {
-          errors.add(UnsupportedOperator(exp, "#*", left.typeString, null));
-          return Invalid();
-        }
-      }
-
       final right = resolveBasicExpression(errors, scope, exp.right);
       Val? opResult = left.operation(op, right) ?? right.operation(op, left);
 
