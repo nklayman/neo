@@ -634,7 +634,7 @@ class Bits extends LogicVal {
   };
 
   @override
-  Bits? operation(Operator op, Val other) {
+  Val? operation(Operator op, Val other) {
     if (other is Bits) {
       if (!_variableWidthOperations.contains(op) && other.width != width) {
         return null;
@@ -703,8 +703,10 @@ class Int extends Bits {
     Operator.greaterThanOrEqual: (a, b) => a >= b,
   };
 
+  // Return type has to be Val because AmbiguousZeroOrOne is a subtype of Int,
+  // which can return meta values when treated as a Nat
   @override
-  Bits? operation(Operator op, Val other) {
+  Val? operation(Operator op, Val other) {
     if (other is Int &&
         other.width == width &&
         _intOperations.containsKey(op)) {
@@ -718,7 +720,7 @@ class Int extends Bits {
     }
 
     // An Int supports all the operations that Bits supports
-    final superResult = super.operation(op, other);
+    final superResult = super.operation(op, other) as Bits?;
     if (superResult == null) {
       return null;
     } else if (superResult.width > 1 && other is Int) {
@@ -933,9 +935,12 @@ class AmbiguousZeroOrOne extends Int implements NatVal {
   }
 
   @override
-  Bits? operation(Operator op, Val other) {
-    // We return null and rely on the other side to implement the operation
-    // From their end we should appear as either a Nat or Int
+  Val? operation(Operator op, Val other) {
+    if (other is LogicVal) {
+      return super.operation(op, other);
+    } else if (other is MetaVal) {
+      return NatVal(value).operation(op, other);
+    }
     return null;
   }
 

@@ -98,7 +98,7 @@ Val resolveBasicExpression(
       final op = exp.operator;
       final left = resolveBasicExpression(errors, scope, exp.left);
       final right = resolveBasicExpression(errors, scope, exp.right);
-      Val? opResult = left.operation(op, right) ?? right.operation(op, left);
+      Val? opResult = left.operation(op, right);
 
       if (opResult != null) {
         return opResult;
