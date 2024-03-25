@@ -678,6 +678,8 @@ class Bits extends LogicVal {
               LogicValType(),
               (self, args) => Bits._fromLogic(
                   (self as Bits).logic.replicate((args[0] as NatVal).value))),
+          "asInt" => NativeMethodVal(this, [], LogicValType(),
+              (self, args) => Int._fromLogic((self as Bits).logic)),
           _ => null,
         };
   }
