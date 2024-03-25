@@ -79,7 +79,7 @@ class Tokenizer implements Iterator<Token> {
           if (braceStack.isEmpty && terminators.contains(token.symbol)) {
             break;
           } else {
-            if (braceStack.last == token.symbol) {
+            if (braceStack.isNotEmpty && braceStack.last == token.symbol) {
               braceStack.removeLast();
             }
           }
