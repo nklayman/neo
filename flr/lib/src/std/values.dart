@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flr/flr.dart';
+import 'package:flr/src/expression_resolution.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:meta/meta.dart';
 import 'package:rohd/rohd.dart';
@@ -436,6 +437,60 @@ class LogicEnumValType extends LTVal {
   int get hashCode => enumRef.hashCode;
 }
 
+class LogicStructType extends LTVal {
+  final Map<String, LTVal> fields;
+
+  final String structName;
+
+  LogicStructType(this.structName, this.fields);
+
+  LogicStructType.fromParsed(
+      List<FlrError> errors, VariableScope scope, ParsedStruct struct)
+      : structName = struct.name,
+        fields = {} {
+    for (final e in struct.fields.entries) {
+      final type = resolveBasicExpression(errors, scope, e.value);
+      if (type is LTVal) {
+        fields[e.key] = type;
+      } else if (type is! Invalid) {
+        errors.add(IncorrectType(e.value, 'LogicType', type.typeString));
+      }
+    }
+  }
+
+  @override
+  int get width => fields.values.map((e) => e.width).reduce((a, b) => a + b);
+
+  @override
+  LogicVal instantiate(String? name) {
+    return StructInstance._(this, name: name);
+  }
+
+  @override
+  LogicVal instantiateFromLogic(Logic logic) {
+    return StructInstance._fromLogic(this, logic as LogicStructure);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  operator ==(Object other) {
+    // Structs have to be of same type
+    return identical(this, other);
+  }
+
+  @override
+  int get hashCode => fields.hashCode;
+}
+
 class LogicArrayType extends LTVal {
   final LTVal elementType;
   final int length;
@@ -703,6 +758,73 @@ class EnumVal extends LogicVal {
 
   @override
   EnumVal? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class StructInstance extends LogicVal {
+  @override
+  LogicStructType get logicType => super.logicType as LogicStructType;
+
+  @override
+  LogicStructure get logic => super.logic as LogicStructure;
+
+  final Map<String, LogicVal> fields = {};
+
+  StructInstance._(LogicStructType type, {String? name})
+      : super._(
+            type,
+            LogicStructure(
+                type.fields.entries
+                    .map((x) => x.value.instantiate("${name}_${x.key}").logic),
+                name: name)) {
+    _setFieldsFromLogic();
+  }
+  StructInstance._fromLogic(LogicStructType type, LogicStructure logic)
+      : super._(type, logic) {
+    _setFieldsFromLogic();
+  }
+
+  void _setFieldsFromLogic() {
+    for (final (i, logic) in logic.elements.indexed) {
+      fields[logicType.fields.keys.elementAt(i)] =
+          logicType.fields.values.elementAt(i).instantiateFromLogic(logic);
+    }
+  }
+
+  @override
+  String get typeString => 'instance of struct "${logicType.structName}"';
+
+  @override
+  Val? getField(String name) {
+    return fields[name];
+  }
+
+  // We have to override makeInput and makeOutput so that we return a struct instead of a packed logic
+  @override
+  LogicVal makeInput(Module mod, String name) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addInput(name, logic, width: width);
+    final logicStruct = logic.clone();
+    logicStruct <= baseLogic;
+    return logicType.instantiateFromLogic(logicStruct);
+  }
+
+  @override
+  LogicVal makeOutput(Module mod) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addOutput(name!, width: width);
+    baseLogic <= logic;
+    return this;
+  }
+
+  @override
+  Bits? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Bits? unaryOperation(Operator op) {
     return null;
   }
 }
