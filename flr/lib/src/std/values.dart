@@ -889,18 +889,15 @@ class Array extends LogicVal {
   }
 }
 
-class AmbiguousZeroOrOne extends NatVal implements LogicVal {
+class AmbiguousZeroOrOne extends Int implements NatVal {
   @override
-  final Logic logic;
+  final MetaType type = NatType();
+  @override
+  final int value;
 
   AmbiguousZeroOrOne(bool isOne)
-      : logic = Const(isOne ? 1 : 0),
-        super(isOne ? 1 : 0);
-
-  @override
-  LTVal logicType = LogicBitsType(1);
-  @override
-  int width = 1;
+      : value = isOne ? 1 : 0,
+        super._fromLogic(Const(isOne ? 1 : 0));
 
   @override
   String get name => logic.name;
@@ -920,12 +917,16 @@ class AmbiguousZeroOrOne extends NatVal implements LogicVal {
   }
 
   @override
-  Val? operation(Operator op, Val other) {
+  Bits? operation(Operator op, Val other) {
+    // We return null and rely on the other side to implement the operation
+    // From their end we should appear as either a Nat or Int
     return null;
   }
 
+  // We should be able to get away with ignoring unary operations?
+  // If not I don't know how they would be handled anyways
   @override
-  Val? unaryOperation(Operator op) {
+  Bits? unaryOperation(Operator op) {
     return null;
   }
 
@@ -956,6 +957,6 @@ class AmbiguousZeroOrOne extends NatVal implements LogicVal {
 
   @override
   Val? getField(String name) {
-    return super.getField(name) ?? Bits._fromLogic(logic).getField(name);
+    return super.getField(name) ?? NatVal(value).getField(name);
   }
 }
