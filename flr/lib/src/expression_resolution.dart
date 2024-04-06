@@ -83,7 +83,7 @@ Val resolveBasicExpression(
           return Invalid();
         }
         try {
-        return fn.call(errors, args, exp) ?? Invalid();
+          return fn.call(errors, args, exp) ?? Invalid();
         } on List<ArgumentInvariantFailure> catch (argErrors) {
           // Attach the invariant errors to the call site expression
           errors.addAll(argErrors
@@ -152,7 +152,9 @@ Val resolveBasicExpression(
       final trueValue = resolveBasicExpression(errors, scope, exp.trueValue);
       final falseValue = resolveBasicExpression(errors, scope, exp.falseValue);
 
-      if (condition is LogicVal) {
+      if (condition is Invalid) {
+        return Invalid();
+      } else if (condition is LogicVal) {
         if (condition.logicType != LogicBitsType(1)) {
           errors.add(
               IncorrectType(exp.condition, "Bits(1)", condition.typeString));
