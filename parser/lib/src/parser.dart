@@ -345,13 +345,6 @@ class Parser {
           }
         }
         _tokenizer.requireSymbol(Symbol.semicolon);
-      case "connect":
-        _tokenizer.moveNext();
-        final src = _parseExpression();
-        _tokenizer.requireSymbol(Symbol.comma);
-        final dst = _parseExpression();
-        _tokenizer.requireSymbol(Symbol.semicolon);
-        return InterfaceConnectStatement(spanToEnd(startSpan), src, dst);
       case "mod":
         _tokenizer.moveNext();
         final name = _tokenizer.takeIdent()?.value;
@@ -799,16 +792,6 @@ class InterfaceInstantiationStatement extends Statement {
 
   @override
   String toString() => "${isConsumer ? "consumes" : "provides"} $name: $type;";
-}
-
-class InterfaceConnectStatement extends Statement {
-  final Expression src;
-  final Expression dst;
-
-  InterfaceConnectStatement(FileSpan span, this.src, this.dst) : super(span);
-
-  @override
-  String toString() => "connect $src, $dst;";
 }
 
 class ModuleInstantiationStatement extends Statement {

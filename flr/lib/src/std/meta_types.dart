@@ -16,13 +16,13 @@ sealed class MetaType {
 
 class FnType extends MetaType {
   final List<MetaType> args;
-  final MetaType returnType;
+  final MetaType? returnType;
 
   FnType(this.args, this.returnType);
 
   @override
   String get typeString =>
-      '(${args.map((e) => e.typeString).join(', ')}) -> ${returnType.typeString}';
+      '(${args.map((e) => e.typeString).join(', ')})${returnType == null ? "" : " -> ${returnType!.typeString}"}';
 
   @override
   bool operator ==(Object other) =>
@@ -48,6 +48,44 @@ class ModuleReferenceType extends FnType {
 
   @override
   int get hashCode => args.hashCode ^ returnType.hashCode;
+}
+
+// It's a function that takes the parent module and direction (in form of isConsumer bool)
+// It should be automatically called by syntax sugar for declarations
+class InterfaceReferenceType extends FnType {
+  // We need a better way to identify objects, just the name isn't enough
+  // Objects can have the same name in different files, and this doesn't account
+  // for parameterized arguments
+  // Same applies for structs (and enums once tagged unions are implemented)
+  // We also have to consider that currently, users cannot represent types with parameters
+  // So either we have to complicate the meta type system significantly, or we
+  // can rely on function arg invariants, which means the type shouldn't contain any data
+  final String name;
+
+  InterfaceReferenceType(this.name)
+      : super([ModuleInstanceType(), BoolType()], LTType());
+
+  @override
+  String get typeString => 'interface "$name"';
+
+  // TODO: if a parameterized interface is instantiated with the same
+  // parameters, should it be the same type? (relates to above comment)
+  @override
+  bool operator ==(Object other) => identical(this, other);
+
+  @override
+  int get hashCode => name.hashCode;
+}
+
+class BoolType implements MetaType {
+  @override
+  String get typeString => 'Bool';
+
+  @override
+  bool operator ==(Object other) => other is BoolType;
+
+  @override
+  int get hashCode => 0;
 }
 
 class NatType implements MetaType {
@@ -93,6 +131,18 @@ class ModuleInstanceType extends MetaType {
 
   @override
   bool operator ==(Object other) => other is ModuleInstanceType;
+
+  @override
+  int get hashCode => 0;
+}
+
+class InterfaceInstanceType extends MetaType {
+  @override
+  String get typeString => "InterfaceInstance";
+
+  @override
+  // We rely on arg invariants to ensure that the fields are the same
+  bool operator ==(Object other) => other is InterfaceInstanceType;
 
   @override
   int get hashCode => 0;

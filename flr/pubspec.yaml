@@ -10,6 +10,7 @@ environment:
 
 # Add regular dependencies here.
 dependencies:
+  collection: ^1.18.0
   flr_parser:
     path: ../parser
   meta: ^1.12.0

@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:collection/collection.dart';
 import 'package:flr/flr.dart';
 import 'package:flr/src/expression_resolution.dart';
 import 'package:flr_parser/flr_parser.dart';
@@ -7,6 +8,8 @@ import 'package:meta/meta.dart';
 import 'package:rohd/rohd.dart';
 
 import 'meta_types.dart';
+
+part "module.dart";
 
 typedef VariableScope = Map<String, Val>;
 
@@ -55,10 +58,8 @@ class Invalid implements Val {
   }
 }
 
-sealed class MetaVal implements Val {
-  final MetaType type;
-
-  MetaVal(this.type);
+mixin MetaVal implements Val {
+  MetaType get type;
 
   @override
   String get typeString => type.typeString;
@@ -77,8 +78,9 @@ sealed class MetaVal implements Val {
   }
 }
 
-sealed class LTVal extends MetaVal {
-  LTVal() : super(LTType());
+sealed class LTVal with MetaVal {
+  @override
+  final type = LTType();
 
   int get width;
 
@@ -108,15 +110,15 @@ class ArgumentInvariantFailure {
   ArgumentInvariantFailure(this.i, this.msg);
 }
 
-abstract class FnVal extends MetaVal {
+abstract class FnVal with MetaVal {
   @override
-  FnType get type => super.type as FnType;
+  final FnType type;
   final List<String> argNames;
 
-  FnVal(List<(String, MetaType)> args, MetaType returnType)
+  FnVal(List<(String, MetaType)> args, MetaType? returnType)
       : argNames = args.map((e) => e.$1).toList(),
-        super(FnType(args.map((e) => e.$2).toList(), returnType));
-  FnVal._(this.argNames, FnType type) : super(type);
+        type = FnType(args.map((e) => e.$2).toList(), returnType);
+  FnVal._(this.argNames, this.type);
 
   Val? call(List<FlrError> errors, List<Val> args, FunctionCallExpression exp) {
     if (args.length != argNames.length) {
@@ -138,7 +140,7 @@ abstract class FnVal extends MetaVal {
     return null;
   }
 
-  Val callUnchecked(List<FlrError> errors, List<Val> args);
+  Val? callUnchecked(List<FlrError> errors, List<Val> args);
 
   @override
   MetaVal? operation(Operator op, Val other) {
@@ -157,13 +159,13 @@ abstract class FnVal extends MetaVal {
 }
 
 class NativeFnVal extends FnVal {
-  final Val Function(List<Val>) _fn;
+  final Val? Function(List<Val>) _fn;
 
-  NativeFnVal(List<(String, MetaType)> args, MetaType returnType, this._fn)
+  NativeFnVal(List<(String, MetaType)> args, MetaType? returnType, this._fn)
       : super(args, returnType);
 
   @override
-  Val callUnchecked(List<FlrError> errors, List<Val> args) {
+  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
     return _fn(args);
   }
 }
@@ -194,14 +196,61 @@ class ModuleReferenceVal extends FnVal {
       newScope[name] = parameter;
     }
 
-    return ModuleInstanceVal(ModuleInstance(errors, module, newScope));
+    return ModuleInstanceVal(errors, module, newScope);
   }
 }
 
-class ModuleInstanceVal extends MetaVal {
-  final ModuleInstance module;
+class InterfaceReferenceVal extends FnVal {
+  final fields = <String, ({bool isOut, LTVal type})>{};
 
-  ModuleInstanceVal(this.module) : super(ModuleInstanceType());
+  InterfaceReferenceVal.fromParsed(
+      List<FlrError> errors, VariableScope scope, ParsedInterface parsed)
+      : super([("parent", ModuleInstanceType()), ("is_consumer", BoolType())],
+            InterfaceInstanceType()) {
+    for (final MapEntry(key: name, value: field) in parsed.fields.entries) {
+      final type = resolveBasicExpression(errors, scope, field.type);
+      if (type is LTVal) {
+        fields[name] = (isOut: field.isOut, type: type);
+      } else if (type is! Invalid) {
+        errors.add(
+            IncorrectType(field.type, LTType().typeString, type.typeString));
+      }
+    }
+  }
+
+  @override
+  InterfaceInstanceVal callUnchecked(List<FlrError> errors, List<Val> args) {
+    return InterfaceInstanceVal(
+        (args[0] as ModuleInstanceVal), (args[1] as BoolVal).value, this);
+  }
+}
+
+class InterfaceInstanceVal with MetaVal {
+  @override
+  final type = InterfaceInstanceType();
+  final PairInterface interface;
+  final Module owner;
+  final bool isConsumer;
+  final Map<String, ({bool isOut, LogicVal logic})> fields;
+  final InterfaceReferenceVal ref;
+
+  InterfaceInstanceVal(this.owner, this.isConsumer, this.ref)
+      : interface = PairInterface(),
+        fields = ref.fields.map((k, v) => MapEntry(k, (
+              isOut: v.isOut,
+              // TODO: we should prefix the name with the instance name
+              // Ideally, every function called should get the var name it's assigned to
+              logic: v.type.instantiate(k)
+            ))) {
+    for (final field in fields.values) {
+      // ignore: invalid_use_of_protected_member
+      interface.setPorts([
+        field.logic.logic
+      ], [
+        field.isOut ? PairDirection.fromProvider : PairDirection.fromConsumer
+      ]);
+    }
+  }
 
   @override
   Val? operation(Operator op, Val other) {
@@ -215,14 +264,52 @@ class ModuleInstanceVal extends MetaVal {
 
   @override
   Val? getField(String name) {
-    return module.io[name];
+    return fields[name]?.logic;
+  }
+
+  void connectTo(Module mod, InterfaceInstanceVal other) {
+    // TODO: ensure that we aren't connecting the same interface to itself
+    // Also make sure that none of the inputs are already connected
+
+    if (owner != mod && other.owner != mod) {
+      // If we are connecting interfaces from child modules, we need a parent
+      // interface that belongs to this module
+      final parent = PairInterface.clone(interface);
+      interface.pairConnectIO(
+          owner, parent, isConsumer ? PairRole.consumer : PairRole.provider);
+      other.interface.pairConnectIO(other.owner, parent,
+          !isConsumer ? PairRole.consumer : PairRole.provider);
+    } else {
+      interface.pairConnectIO(owner, other.interface,
+          isConsumer ? PairRole.consumer : PairRole.provider);
+    }
+  }
+
+  static NativeFnVal makeConnectFn(Module mod) {
+    return NativeFnVal(
+        [("a", InterfaceInstanceType()), ("b", InterfaceInstanceType())], null,
+        (List<Val> args) {
+      // (src/dst interchangable)
+      final src = args[0] as InterfaceInstanceVal;
+      final dst = args[1] as InterfaceInstanceVal;
+      // TODO: check that interface name is the same?
+      if (!MapEquality().equals(src.ref.fields, dst.ref.fields)) {
+        throw [
+          ArgumentInvariantFailure(1, "interfaces must have the same fields")
+        ];
+      }
+      src.connectTo(mod, dst);
+      return null;
+    });
   }
 }
 
-class NatVal extends MetaVal {
+class NatVal with MetaVal {
+  @override
+  final type = NatType();
   final int value;
 
-  NatVal(this.value) : super(NatType());
+  NatVal(this.value);
 
   @override
   Val? operation(Operator op, Val other) {
@@ -275,6 +362,54 @@ class NatVal extends MetaVal {
           LogicValType(),
           (args) =>
               Int._fromLogic(Const(value, width: (args[0] as NatVal).value))),
+      _ => null,
+    };
+  }
+}
+
+class BoolVal with MetaVal {
+  final bool value;
+  @override
+  final type = BoolType();
+
+  BoolVal(this.value);
+
+  @override
+  Val? operation(Operator op, Val other) {
+    if (other is BoolVal) {
+      switch (op) {
+        case Operator.and:
+          return BoolVal(value && other.value);
+        case Operator.or:
+          return BoolVal(value || other.value);
+        case Operator.equal:
+          return BoolVal(value == other.value);
+        case Operator.notEqual:
+          return BoolVal(value != other.value);
+        default:
+          return null;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    if (op == Operator.not) {
+      return BoolVal(!value);
+    }
+    return null;
+  }
+
+  @override
+  Val? getField(String name) {
+    return switch (name) {
+      "toBits" => NativeMethodVal(
+          this,
+          [],
+          LogicValType(),
+          (self, _) => Bits._fromLogic(
+              Const((self as BoolVal).value ? 1 : 0, width: 1))),
       _ => null,
     };
   }
