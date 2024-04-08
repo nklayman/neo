@@ -25,6 +25,10 @@ Val resolveBasicExpression(
         return NatVal(exp.value);
       }
     case BitStringExpression():
+      if (RegExp(r"[^01xz]").hasMatch(exp.value)) {
+        errors.add(InvalidBitString(exp));
+        return Invalid();
+      }
       final logic = Const(LogicValue.ofString(exp.value));
       return LogicIntType(logic.width).instantiateFromLogic(logic);
     case IdentifierExpression():
