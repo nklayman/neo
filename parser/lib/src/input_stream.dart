@@ -75,7 +75,7 @@ class FlrInputStream {
     return _input.substring(start, _index);
   }
 
-  String takeAllNumerals() {
+  String takeAllNumerals({bool hex = false}) {
     if (_index >= _input.length) {
       return "";
     }
@@ -85,7 +85,8 @@ class FlrInputStream {
     while (_index < _input.length) {
       final char = _input[_index];
 
-      if (!numerals.contains(char)) {
+      if (!numerals.contains(char) &&
+          (!hex || !'abcdefABCDEF'.contains(char))) {
         break;
       }
 

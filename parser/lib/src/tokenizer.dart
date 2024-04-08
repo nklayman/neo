@@ -249,11 +249,12 @@ class Tokenizer implements Iterator<Token> {
     if ("0123456789".contains(char)) {
       final starti = _input.previ;
 
-      var start = char;
-      if (_input.takeCharIf('x')) {
-        start += 'x';
+      final int val;
+      if (char == "0" && _input.takeCharIf('x')) {
+        val = int.parse(_input.takeAllNumerals(hex: true), radix: 16);
+      } else {
+        val = int.parse("$char${_input.takeAllNumerals()}");
       }
-      final val = int.parse("$start${_input.takeAllNumerals()}");
 
       return NumberToken(_sourceFile.span(starti, _input.index), val);
     }
