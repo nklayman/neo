@@ -162,10 +162,13 @@ class Parser {
         // TODO: take till terminator?
         return;
       }
-      if (_tokenizer.requireSymbol(Symbol.colon)) {
-        final fieldType = _parseExpression();
-        fields[fieldName] = fieldType;
+      final Expression fieldType;
+      if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+        fieldType = _parseExpression();
+      } else {
+        fieldType = defaultType();
       }
+      fields[fieldName] = fieldType;
     });
 
     return ParsedStruct(name, spanToEnd(start), fields, getters);
