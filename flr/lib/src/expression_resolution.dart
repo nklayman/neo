@@ -65,6 +65,9 @@ Val resolveBasicExpression(
       final base = resolveBasicExpression(errors, scope, exp.base);
       final ret = base.getField(exp.field);
       if (ret != null) {
+        if (ret is GetterVal) {
+          return ret.callUnchecked(errors, [base]);
+        }
         return ret;
       } else {
         errors.add(UnknownField(exp, base.typeString));

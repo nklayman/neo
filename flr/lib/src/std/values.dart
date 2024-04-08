@@ -178,6 +178,28 @@ class NativeMethodVal extends NativeFnVal {
       : super(args, returnType, (args) => fn(self, args));
 }
 
+class GetterVal extends FnVal {
+  final Expression exp;
+  final LogicStructType baseType;
+  final LTVal expectedType;
+
+  GetterVal(this.baseType, this.exp, this.expectedType)
+      : super([("Source", LogicValType())], LogicValType());
+
+  @override
+  Val callUnchecked(List<FlrError> errors, List<Val> args) {
+    // TODO: can we avoid copying the scopes?
+    return resolveBasicExpression(
+        errors,
+        {
+          ...baseType.fileScope,
+          "this": args[0],
+          ...(args[0] as StructInstance).fields
+        },
+        exp);
+  }
+}
+
 class ModuleReferenceVal extends FnVal {
   final ParsedModule module;
   final VariableScope _fileScope;
@@ -574,23 +596,50 @@ class LogicEnumValType extends LTVal {
 
 class LogicStructType extends LTVal {
   final Map<String, LTVal> fields;
+  final Map<String, GetterVal> getters;
+  final VariableScope fileScope;
 
   final String structName;
 
-  LogicStructType(this.structName, this.fields);
-
   LogicStructType.fromParsed(
-      List<FlrError> errors, VariableScope scope, ParsedStruct struct)
+      List<FlrError> errors, this.fileScope, ParsedStruct struct)
       : structName = struct.name,
-        fields = {} {
+        fields = {},
+        getters = {} {
     for (final e in struct.fields.entries) {
-      final type = resolveBasicExpression(errors, scope, e.value);
+      final type = resolveBasicExpression(errors, fileScope, e.value);
       if (type is LTVal) {
         fields[e.key] = type;
       } else if (type is! Invalid) {
         errors.add(IncorrectType(e.value, 'LogicType', type.typeString));
       }
     }
+
+    for (final e in struct.getters.entries) {
+      final type = resolveBasicExpression(errors, fileScope, e.value.type);
+      if (type is LTVal) {
+        getters[e.key] = GetterVal(this, e.value.getter, type);
+      } else if (type is! Invalid) {
+        // TODO: make getter accessible as invalid to prevent double errors?
+        errors.add(IncorrectType(e.value.type, 'LogicType', type.typeString));
+      }
+    }
+
+    // Validate getter correctness
+    final testInstance = instantiate(null);
+    final toRemove = <String>[];
+    for (final MapEntry(key: name, value: getter) in getters.entries) {
+      final result = getter.callUnchecked(errors, [testInstance]);
+      if (result is Invalid) {
+        toRemove.add(name);
+      } else if (result is! LogicVal ||
+          result.logicType != getter.expectedType) {
+        errors.add(IncorrectType(
+            getter.exp, getter.expectedType.typeString, result.typeString));
+      }
+    }
+    // TODO: make getter accessible as invalid to prevent double errors?
+    toRemove.forEach(getters.remove);
   }
 
   @override
@@ -950,7 +999,7 @@ class StructInstance extends LogicVal {
 
   @override
   Val? getField(String name) {
-    return fields[name];
+    return fields[name] ?? logicType.getters[name];
   }
 
   // We have to override makeInput and makeOutput so that we return a struct instead of a packed logic

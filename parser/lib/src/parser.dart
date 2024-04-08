@@ -138,8 +138,25 @@ class Parser {
     }
 
     final fields = <String, Expression>{};
+    final getters = <String, ({Expression type, Expression getter})>{};
     _tokenizer.requireSymbol(Symbol.leftBrace);
     _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
+      if (_tokenizer.takeIfKeyword('get')) {
+        final getterName = _tokenizer.takeIdent()?.value;
+        final Expression type;
+        if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+          type = _parseExpression();
+        } else {
+          type = defaultType();
+        }
+        _tokenizer.requireSymbol(Symbol.fatArrow);
+        final getter = _parseExpression();
+        if (getterName != null) {
+          getters[getterName] = (type: type, getter: getter);
+        }
+        return;
+      }
+
       final fieldName = _tokenizer.takeIdent()?.value;
       if (fieldName == null) {
         // TODO: take till terminator?
@@ -151,7 +168,7 @@ class Parser {
       }
     });
 
-    return ParsedStruct(name, spanToEnd(start), fields);
+    return ParsedStruct(name, spanToEnd(start), fields, getters);
   }
 
   ParsedInterface? _tryParseInterface() {
@@ -188,19 +205,13 @@ class Parser {
         if (fieldName == null) {
           return;
         }
+        final Expression fieldType;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-          final fieldType = _parseExpression();
-          fields[fieldName.value] = (isOut: isOut, type: fieldType);
+          fieldType = _parseExpression();
         } else {
-          final span = _tokenizer.prevSpan.end.pointSpan();
-          fields[fieldName.value] = (
-            isOut: isOut,
-            type: FunctionCallExpression(
-                span,
-                IdentifierExpression(IdentifierToken(span, "Bits")),
-                [NumberExpression(span, 1, null)])
-          );
+          fieldType = defaultType();
         }
+        fields[fieldName.value] = (isOut: isOut, type: fieldType);
       });
 
       return ParsedInterface(name, spanToEnd(start), fields, genericTypeArgs);
@@ -287,17 +298,11 @@ class Parser {
         if (name == null) {
           return null;
         }
-        Expression? type;
+        final Expression type;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
           type = _parseExpression(stopAtAssign: true);
-        }
-        // If there wasn't a declared type or the type was invalid, default to Bits(1)
-        if (type == null) {
-          final span = _tokenizer.prevSpan.end.pointSpan();
-          type = FunctionCallExpression(
-              span,
-              IdentifierExpression(IdentifierToken(span, "Bits")),
-              [NumberExpression(span, 1, null)]);
+        } else {
+          type = defaultType();
         }
 
         Expression? value;
@@ -558,6 +563,14 @@ class Parser {
     }
 
     return ret;
+  }
+
+  Expression defaultType() {
+    final span = _tokenizer.prevSpan.end.pointSpan();
+    return FunctionCallExpression(
+        span,
+        IdentifierExpression(IdentifierToken(span, "Bits")),
+        [NumberExpression(span, 1, null)]);
   }
 }
 

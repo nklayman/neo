@@ -34,8 +34,10 @@ class ParsedEnum extends TopLevelNode {
 
 class ParsedStruct extends TopLevelNode {
   final Map<String, Expression> fields;
+  final Map<String, ({Expression type, Expression getter})> getters;
 
-  ParsedStruct(String name, FileSpan span, this.fields) : super(name, span);
+  ParsedStruct(String name, FileSpan span, this.fields, this.getters)
+      : super(name, span);
 
   @override
   String toString() {
