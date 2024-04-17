@@ -267,18 +267,33 @@ class ModuleInstanceVal extends Module with MetaVal {
           return ConditionalGroup([]);
         }
 
+        List<Conditional>? defaultCase;
+
         CaseItem? caseMap((Expression, Expression) c) {
+          final (cond, val) = c;
+
+          if (cond is IdentifierExpression && cond.value == "_") {
+            if (defaultCase != null) {
+              errors.add(MultipleDefaultCases(cond));
+            } else {
+              defaultCase = [
+                _computeConditionalAssignments(logicScope, val, ret)
+              ];
+            }
+            return null;
+          }
+
           final condition = resolveLogicExpression(
-              errors, logicScope, c.$1, switchExp.logicType);
+              errors, logicScope, cond, switchExp.logicType);
           if (condition == null) {
             return null;
           }
-          final value = _computeConditionalAssignments(logicScope, c.$2, ret);
+          final value = _computeConditionalAssignments(logicScope, val, ret);
           return CaseItem(condition.logic, [value]);
         }
         final cases = exp.cases.map(caseMap).nonNulls.toList();
 
-        return Case(switchExp.logic, cases);
+        return Case(switchExp.logic, cases, defaultItem: defaultCase);
       case _:
         if (ret == null) {
           errors.add(UnexpectedReturn(exp));

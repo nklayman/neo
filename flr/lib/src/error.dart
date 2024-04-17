@@ -337,3 +337,12 @@ class InvalidBitString extends FlrError {
       : super._('Invalid bit string', 'Bit string must only contain 0s and 1s.',
             rootNode, 1);
 }
+
+class MultipleDefaultCases extends FlrError {
+  MultipleDefaultCases(SyntaxNode rootNode)
+      : super._(
+            'Multiple default cases',
+            'Only one default case is allowed in a case statement.',
+            rootNode,
+            1);
+}
