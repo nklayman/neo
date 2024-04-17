@@ -629,7 +629,7 @@ class LogicStructType extends LTVal {
       if (result == null) {
         toRemove.add(name);
       } else if (result is! LogicVal ||
-          result.logicType != getter.expectedType) {
+          getter.expectedType != result.logicType) {
         errors.add(IncorrectType(
             getter.exp, getter.expectedType.typeString, result.typeString));
       }
