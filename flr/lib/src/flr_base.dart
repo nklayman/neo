@@ -96,6 +96,9 @@ class FlrCompiler {
 
   Future<(List<ParseError>, List<FlrError>, List<ModuleInstanceVal>)>
       run() async {
+    // Make sure that files get recompiled
+    _files.clear();
+
     final topModules = <ModuleInstanceVal>[];
 
     final (parseErrors, instantiationErrors, fileScope) = compileFile(entryUri);
