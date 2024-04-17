@@ -207,12 +207,13 @@ class ModuleInstanceVal extends Module with MetaVal {
         // We recurse to support complex expressions like if&case returning a value
         return _computeConditionalAssignments(logicScope, exp.value, target);
       case BlockExpression():
-        var assignments = <Conditional>[];
+        final assignments = <Conditional>[];
+        final newScope = Map.of(logicScope);
         for (var statement in exp.statements) {
           switch (statement) {
             case ExpressionStatement():
               assignments.add(_computeConditionalAssignments(
-                  logicScope, statement.expression, null));
+                  newScope, statement.expression, null));
             case LogicStatement():
               errors.add(NestedLogicBlock(statement));
             case InterfaceInstantiationStatement():
@@ -220,12 +221,25 @@ class ModuleInstanceVal extends Module with MetaVal {
             case ModuleInstantiationStatement():
               throw "Module instantiation not yet supported in a block";
             case LogicDeclarationStatement():
-              throw "Declaration statements not yet supported in a block";
+              if (statement.varClass != VarClass.logic) {
+                errors.add(IoDeclaredInLogicBlock(statement));
+                break;
+              }
+              final type = resolveBasicExpression<LTVal>(
+                  errors, newScope, statement.type);
+              if (type != null) {
+                final newWire = type.instantiate(statement.name);
+                if (statement.value != null) {
+                  assignments.add(_computeConditionalAssignments(
+                      newScope, statement.value!, newWire));
+                }
+                newScope[statement.name] = newWire;
+              }
           }
         }
         if (exp.returnExpression != null) {
           assignments.add(_computeConditionalAssignments(
-              logicScope, exp.returnExpression!, ret));
+              newScope, exp.returnExpression!, ret));
         }
         return ConditionalGroup(assignments);
       case IfExpression():
