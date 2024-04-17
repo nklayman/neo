@@ -128,8 +128,10 @@ abstract class FnVal with MetaVal {
       for (final (i, type) in type.args.indexed) {
         final arg = args[i];
         if (arg is! MetaVal || arg.type != type) {
-          errors
-              .add(IncorrectType(exp.args[i], type.typeString, arg.typeString));
+          if (arg is! Invalid) {
+            errors.add(
+                IncorrectType(exp.args[i], type.typeString, arg.typeString));
+          }
           allCorrect = false;
         }
       }
@@ -187,7 +189,7 @@ class GetterVal extends FnVal {
       : super([("Source", LogicValType())], LogicValType());
 
   @override
-  Val callUnchecked(List<FlrError> errors, List<Val> args) {
+  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
     // TODO: can we avoid copying the scopes?
     return resolveBasicExpression(
         errors,
@@ -230,12 +232,9 @@ class InterfaceReferenceVal extends FnVal {
       : super([("parent", ModuleInstanceType()), ("is_consumer", BoolType())],
             InterfaceInstanceType()) {
     for (final MapEntry(key: name, value: field) in parsed.fields.entries) {
-      final type = resolveBasicExpression(errors, scope, field.type);
-      if (type is LTVal) {
+      final type = resolveBasicExpression<LTVal>(errors, scope, field.type);
+      if (type != null) {
         fields[name] = (isOut: field.isOut, type: type);
-      } else if (type is! Invalid) {
-        errors.add(
-            IncorrectType(field.type, LTType().typeString, type.typeString));
       }
     }
   }
@@ -606,22 +605,19 @@ class LogicStructType extends LTVal {
       : structName = struct.name,
         fields = {},
         getters = {} {
+    // TODO: make fields/getters accessible as invalid to prevent double errors?
     for (final e in struct.fields.entries) {
-      final type = resolveBasicExpression(errors, fileScope, e.value);
-      if (type is LTVal) {
+      final type = resolveBasicExpression<LTVal>(errors, fileScope, e.value);
+      if (type != null) {
         fields[e.key] = type;
-      } else if (type is! Invalid) {
-        errors.add(IncorrectType(e.value, 'LogicType', type.typeString));
       }
     }
 
     for (final e in struct.getters.entries) {
-      final type = resolveBasicExpression(errors, fileScope, e.value.type);
-      if (type is LTVal) {
+      final type =
+          resolveBasicExpression<LTVal>(errors, fileScope, e.value.type);
+      if (type != null) {
         getters[e.key] = GetterVal(this, e.value.getter, type);
-      } else if (type is! Invalid) {
-        // TODO: make getter accessible as invalid to prevent double errors?
-        errors.add(IncorrectType(e.value.type, 'LogicType', type.typeString));
       }
     }
 
@@ -630,7 +626,7 @@ class LogicStructType extends LTVal {
     final toRemove = <String>[];
     for (final MapEntry(key: name, value: getter) in getters.entries) {
       final result = getter.callUnchecked(errors, [testInstance]);
-      if (result is Invalid) {
+      if (result == null) {
         toRemove.add(name);
       } else if (result is! LogicVal ||
           result.logicType != getter.expectedType) {
@@ -638,7 +634,6 @@ class LogicStructType extends LTVal {
             getter.exp, getter.expectedType.typeString, result.typeString));
       }
     }
-    // TODO: make getter accessible as invalid to prevent double errors?
     toRemove.forEach(getters.remove);
   }
 

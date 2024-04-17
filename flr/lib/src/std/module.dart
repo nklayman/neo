@@ -55,10 +55,7 @@ class ModuleInstanceVal extends Module with MetaVal {
     return io[name] ?? interfaces[name];
   }
 
-  void attemptAssign(LogicVal target, Val value, SyntaxNode node) {
-    if (value is Invalid) {
-      return;
-    }
+  void attemptAssign(LogicVal target, LogicVal value, SyntaxNode node) {
     if (target.logic.srcConnection != null) {
       errors.add(MultiAssignment(node));
     } else if (!target.assignFrom(value)) {
@@ -70,17 +67,12 @@ class ModuleInstanceVal extends Module with MetaVal {
   void _resolveTopLevelStatement(Statement statement) {
     switch (statement) {
       case LogicDeclarationStatement():
-        final type = resolveBasicExpression(errors, _modScope, statement.type);
-        if (type is Invalid) {
+        final type =
+            resolveBasicExpression<LTVal>(errors, _modScope, statement.type);
+        if (type == null) {
           // This prevents additional errors
           _modScope[statement.name] = Invalid();
         } else {
-          if (type is! LTVal) {
-            errors.add(IncorrectType(
-                statement.type, LTType().typeString, type.typeString));
-            _modScope[statement.name] = Invalid();
-            return;
-          }
           switch (statement.varClass) {
             case VarClass.input:
               if (statement.value != null) {
@@ -105,9 +97,11 @@ class ModuleInstanceVal extends Module with MetaVal {
                 final output = newWire.makeOutput(this);
                 _modScope[statement.name] = output;
                 if (statement.value != null) {
-                  final value = resolveBasicExpression(
+                  final value = resolveBasicExpression<LogicVal>(
                       errors, _modScope, statement.value!);
-                  attemptAssign(output, value, statement);
+                  if (value != null) {
+                    attemptAssign(output, value, statement);
+                  }
                 }
 
                 io[statement.name] = output;
@@ -118,9 +112,11 @@ class ModuleInstanceVal extends Module with MetaVal {
               } else {
                 final newWire = type.instantiate(statement.name);
                 if (statement.value != null) {
-                  final value = resolveBasicExpression(
+                  final value = resolveBasicExpression<LogicVal>(
                       errors, _modScope, statement.value!);
-                  attemptAssign(newWire, value, statement);
+                  if (value != null) {
+                    attemptAssign(newWire, value, statement);
+                  }
                 }
                 _modScope[statement.name] = newWire;
               }
@@ -135,13 +131,11 @@ class ModuleInstanceVal extends Module with MetaVal {
               errors.add(NonAssignmentExpression(statement.exp));
             } else {
               final exp = statement.exp as AssignmentExpression;
-              final target =
-                  resolveBasicExpression(errors, _modScope, exp.target);
-              final value =
-                  resolveBasicExpression(errors, _modScope, exp.value);
-              if (target is! LogicVal) {
-                errors.add(UnexpectedNonLogic(exp.target, target.typeString));
-              } else {
+              final target = resolveBasicExpression<LogicVal>(
+                  errors, _modScope, exp.target);
+              final value = resolveBasicExpression<LogicVal>(
+                  errors, _modScope, exp.value);
+              if (target != null && value != null) {
                 attemptAssign(target, value, statement);
               }
             }
@@ -153,13 +147,10 @@ class ModuleInstanceVal extends Module with MetaVal {
             } else {
               assert(statement.type == LogicType.sequential); // Unreachable
               if (statement.clock != null) {
-                final clock =
-                    resolveBasicExpression(errors, _modScope, statement.clock!);
-                if (clock is Clock) {
+                final clock = resolveBasicExpression<Clock>(
+                    errors, _modScope, statement.clock!);
+                if (clock != null) {
                   Sequential(clock.logic, [assignments]);
-                } else if (clock is! Invalid) {
-                  errors.add(IncorrectType(
-                      statement.clock!, "Clock", clock.typeString));
                 }
               } else {
                 errors.add(SequentialMissingClock(statement));
@@ -169,25 +160,18 @@ class ModuleInstanceVal extends Module with MetaVal {
 
       case ModuleInstantiationStatement():
         // TODO: module instantiation statement could be generalized to be same as interface or any meta var declaration
-        final moduleInstance =
-            resolveBasicExpression(errors, _modScope, statement.instantiation);
+        final moduleInstance = resolveBasicExpression<ModuleInstanceVal>(
+            errors, _modScope, statement.instantiation);
 
-        if (moduleInstance is! ModuleInstanceVal) {
-          errors.add(IncorrectType(statement.instantiation,
-              ModuleInstanceType().typeString, moduleInstance.typeString));
-        } else {
+        if (moduleInstance != null) {
           _modScope[statement.name] = moduleInstance;
         }
 
       case InterfaceInstantiationStatement():
         final interfaceInstantiationFn =
-            resolveBasicExpression(errors, _modScope, statement.type);
-        if (interfaceInstantiationFn is! InterfaceReferenceVal) {
-          // TODO: add invalid entry to scope?
-          errors.add(IncorrectType(statement.type, "interface",
-              interfaceInstantiationFn.typeString));
-          return;
-        } else {
+            resolveBasicExpression<InterfaceReferenceVal>(
+                errors, _modScope, statement.type);
+        if (interfaceInstantiationFn != null) {
           final interfaceInstance = interfaceInstantiationFn
               .callUnchecked(errors, [this, BoolVal(statement.isConsumer)]);
           _modScope[statement.name] = interfaceInstance;
@@ -211,12 +195,9 @@ class ModuleInstanceVal extends Module with MetaVal {
       VariableScope logicScope, Expression exp, LogicVal? ret) {
     switch (exp) {
       case AssignmentExpression():
-        final target = resolveBasicExpression(errors, logicScope, exp.target);
-        if (target is Invalid) {
-          return ConditionalGroup([]);
-        }
-        if (target is! LogicVal) {
-          errors.add(UnexpectedNonLogic(exp.target, target.typeString));
+        final target =
+            resolveBasicExpression<LogicVal>(errors, logicScope, exp.target);
+        if (target == null) {
           return ConditionalGroup([]);
         }
         if (target.logic.srcConnection != null) {
@@ -248,12 +229,10 @@ class ModuleInstanceVal extends Module with MetaVal {
         }
         return ConditionalGroup(assignments);
       case IfExpression():
-        final condition =
-            resolveBasicExpression(errors, logicScope, exp.condition);
+        final condition = resolveLogicExpression(
+            errors, logicScope, exp.condition, LogicBitsType(1));
 
-        if (condition is! LogicVal || condition.logicType != LogicBitsType(1)) {
-          errors.add(IncorrectType(exp.condition, LogicBitsType(1).typeString,
-              condition.typeString));
+        if (condition == null) {
           return ConditionalGroup([]);
         }
         return If(condition.logic,
@@ -267,20 +246,17 @@ class ModuleInstanceVal extends Module with MetaVal {
                   ]
                 : null);
       case CaseExpression():
-        var switchExp = resolveBasicExpression(errors, logicScope, exp.exp);
+        var switchExp =
+            resolveBasicExpression<LogicVal>(errors, logicScope, exp.exp);
+
+        if (switchExp == null) {
+          return ConditionalGroup([]);
+        }
 
         CaseItem? caseMap((Expression, Expression) c) {
-          final condition = resolveBasicExpression(errors, logicScope, c.$1);
-          if (switchExp is Invalid) {
-            return null;
-          }
-          if (condition is! LogicVal) {
-            errors.add(UnexpectedNonLogic(c.$1, condition.typeString));
-            return null;
-          }
-          if (!switchExp.isTypeEquivalent(condition)) {
-            errors.add(IncompatibleCase(
-                c.$1, condition.typeString, switchExp.typeString));
+          final condition = resolveLogicExpression(
+              errors, logicScope, c.$1, switchExp.logicType);
+          if (condition == null) {
             return null;
           }
           final value = _computeConditionalAssignments(logicScope, c.$2, ret);
@@ -288,20 +264,15 @@ class ModuleInstanceVal extends Module with MetaVal {
         }
         final cases = exp.cases.map(caseMap).nonNulls.toList();
 
-        if (switchExp is Invalid) {
-          return ConditionalGroup([]);
-        }
-
-        return Case((switchExp as LogicVal).logic, cases);
+        return Case(switchExp.logic, cases);
       case _:
         if (ret == null) {
           errors.add(UnexpectedReturn(exp));
           return ConditionalGroup([]);
         } else {
           // Simple expressions can just be resolved to a logic value
-          var val = resolveBasicExpression(errors, logicScope, exp);
-          if (val is! LogicVal) {
-            errors.add(UnexpectedNonLogic(exp, val.typeString));
+          var val = resolveBasicExpression<LogicVal>(errors, logicScope, exp);
+          if (val == null) {
             return ConditionalGroup([]);
           }
           final cAssign = ret.conditionalAssignFrom(val);

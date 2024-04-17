@@ -1,13 +1,42 @@
 import 'package:flr/src/error.dart';
-import 'package:flr/src/std/meta_types.dart';
 import 'package:flr/src/std/values.dart';
 import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
-Val resolveBasicExpression(
-    List<FlrError> errors, VariableScope scope, Expression exp,
-    {metaOnly = false}) {
+LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
+    Expression exp, LTVal expectedType) {
+  final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
+  if (ret is Invalid) {
+    return null;
+  } else if (ret is LogicVal && ret.logicType.isTypeEquivalent(expectedType)) {
+    return ret;
+  } else {
+    errors.add(IncorrectType(exp, expectedType.typeString, ret.typeString));
+    return null;
+  }
+}
+
+Expected? resolveBasicExpression<Expected extends Val>(
+    List<FlrError> errors, VariableScope scope, Expression exp) {
+  final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
+  if (ret is Expected) {
+    return ret;
+  } else {
+    if (ret is! Invalid) {
+      // This generally works alright, but might deserve improvement eventually
+      var expectedType = Expected.toString().replaceAll(RegExp(r"Val$"), "");
+      errors.add(IncorrectType(exp, expectedType, ret.typeString));
+    }
+    return null;
+  }
+}
+
+// TODO: Should this be able to return invalid?
+// I think returning null would work instead and would make Invalid's mocking of Val unnecessary
+// Then invalid would only exist in scopes and struct/interface defs
+Val _resolveBasicExpressionUntyped(
+    List<FlrError> errors, VariableScope scope, Expression exp) {
   switch (exp) {
     case NumberExpression():
       if (exp.width != null) {
@@ -39,38 +68,33 @@ Val resolveBasicExpression(
         return Invalid();
       }
     case IndexExpression():
-      final base = resolveBasicExpression(errors, scope, exp.base);
+      final base = _resolveBasicExpressionUntyped(errors, scope, exp.base);
 
       // We don't support dynamic indexing with a logic val as that is
       // expensive. A dynamicIndex function that makes the necessary muxes would
       // be useful though.
-      final index = resolveBasicExpression(errors, scope, exp.index);
-      if (index is! NatVal) {
-        errors.add(IncorrectType(exp, NatType().toString(), index.typeString));
+      final index = resolveBasicExpression<NatVal>(errors, scope, exp.index);
+      if (index == null) {
         return Invalid();
       }
 
-      if (base is Invalid) {
-        return Invalid();
-      } else {
-        try {
-          return base.index(index.value);
-        } on IndexFailureReason catch (reason) {
-          switch (reason) {
-            case IndexFailureReason.notArray:
-              errors.add(IndexNotSupported(exp, base.typeString));
-            case IndexFailureReason.outOfBounds:
-              errors.add(IndexOutOfBounds(exp, index.value));
-          }
-          return Invalid();
+      try {
+        return base.index(index.value);
+      } on IndexFailureReason catch (reason) {
+        switch (reason) {
+          case IndexFailureReason.notArray:
+            errors.add(IndexNotSupported(exp, base.typeString));
+          case IndexFailureReason.outOfBounds:
+            errors.add(IndexOutOfBounds(exp, index.value));
         }
+        return Invalid();
       }
     case FieldAccessExpression():
-      final base = resolveBasicExpression(errors, scope, exp.base);
+      final base = _resolveBasicExpressionUntyped(errors, scope, exp.base);
       final ret = base.getField(exp.field);
       if (ret != null) {
         if (ret is GetterVal) {
-          return ret.callUnchecked(errors, [base]);
+          return ret.callUnchecked(errors, [base]) ?? Invalid();
         }
         return ret;
       } else {
@@ -78,33 +102,28 @@ Val resolveBasicExpression(
         return Invalid();
       }
     case FunctionCallExpression():
-      final fn = resolveBasicExpression(errors, scope, exp.fn);
-      if (fn is Invalid) {
+      final fn = resolveBasicExpression<FnVal>(errors, scope, exp.fn);
+      if (fn == null) {
         return Invalid();
       }
-      if (fn is FnVal) {
-        final args = exp.args
-            .map((e) => resolveBasicExpression(errors, scope, e))
-            .toList();
-        if (args.any((e) => e is Invalid)) {
-          return Invalid();
-        }
-        try {
-          return fn.call(errors, args, exp) ?? Invalid();
-        } on List<ArgumentInvariantFailure> catch (argErrors) {
-          // Attach the invariant errors to the call site expression
-          errors.addAll(argErrors
-              .map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
-          return Invalid();
-        }
-      } else {
-        errors.add(IncorrectType(exp.fn, "Fn", fn.typeString));
+      final args = exp.args
+          .map((e) => _resolveBasicExpressionUntyped(errors, scope, e))
+          .toList();
+      if (args.any((e) => e is Invalid)) {
+        return Invalid();
+      }
+      try {
+        return fn.call(errors, args, exp) ?? Invalid();
+      } on List<ArgumentInvariantFailure> catch (argErrors) {
+        // Attach the invariant errors to the call site expression
+        errors.addAll(
+            argErrors.map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
         return Invalid();
       }
     case OperatorExpression():
       final op = exp.operator;
-      final left = resolveBasicExpression(errors, scope, exp.left);
-      final right = resolveBasicExpression(errors, scope, exp.right);
+      final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);
+      final right = _resolveBasicExpressionUntyped(errors, scope, exp.right);
       Val? opResult = left.operation(op, right);
 
       if (opResult != null) {
@@ -116,7 +135,7 @@ Val resolveBasicExpression(
       }
     case UnaryOperatorExpression():
       final op = exp.operator;
-      final expVal = resolveBasicExpression(errors, scope, exp.exp);
+      final expVal = _resolveBasicExpressionUntyped(errors, scope, exp.exp);
       final opResult = expVal.unaryOperation(op);
       if (opResult != null) {
         return opResult;
@@ -126,7 +145,7 @@ Val resolveBasicExpression(
         return Invalid();
       }
     case SelectExpression():
-      final value = resolveBasicExpression(errors, scope, exp.value);
+      final value = _resolveBasicExpressionUntyped(errors, scope, exp.value);
       if (value is Bits) {
         final toSwizzle = <Logic>[];
         for (final r in exp.selections) {
@@ -154,36 +173,20 @@ Val resolveBasicExpression(
         return Invalid();
       }
 
+    // TODO: meta ternaries?
     case TernaryExpression():
-      final condition = resolveBasicExpression(errors, scope, exp.condition);
-      final trueValue = resolveBasicExpression(errors, scope, exp.trueValue);
-      final falseValue = resolveBasicExpression(errors, scope, exp.falseValue);
+      final condition = resolveLogicExpression(
+          errors, scope, exp.condition, LogicBitsType(1));
+      final trueValue =
+          resolveBasicExpression<LogicVal>(errors, scope, exp.trueValue);
+      final falseValue =
+          resolveBasicExpression<LogicVal>(errors, scope, exp.falseValue);
 
-      if (condition is Invalid) {
+      if (condition == null || trueValue == null || falseValue == null) {
         return Invalid();
-      } else if (condition is LogicVal) {
-        if (condition.logicType != LogicBitsType(1)) {
-          errors.add(
-              IncorrectType(exp.condition, "Bits(1)", condition.typeString));
-          return Invalid();
-        } else if (trueValue is Invalid || falseValue is Invalid) {
-          return Invalid();
-        } else if (trueValue is! LogicVal) {
-          errors.add(UnexpectedNonLogic(exp.trueValue, trueValue.typeString));
-          return Invalid();
-        } else if (falseValue is! LogicVal) {
-          errors.add(UnexpectedNonLogic(exp.falseValue, falseValue.typeString));
-          return Invalid();
-        } else if (!trueValue.isTypeEquivalent(falseValue)) {
-          errors.add(IncorrectType(
-              exp.falseValue, trueValue.typeString, falseValue.typeString));
-          return Invalid();
-        } else {
-          final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);
-          return trueValue.logicType.instantiateFromLogic(muxed);
-        }
       } else {
-        throw "Meta ternaries not yet supported";
+        final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);
+        return trueValue.logicType.instantiateFromLogic(muxed);
       }
     case AssignmentExpression() ||
           IfExpression() ||
