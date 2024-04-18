@@ -972,6 +972,22 @@ class Bits extends LogicVal {
               LogicValType(),
               (self, args) => Bits._fromLogic(
                   (self as Bits).logic.replicate((args[0] as NatVal).value))),
+          "zextend" => NativeMethodVal(
+                this, [("width", NatType())], LogicValType(), (self, args) {
+              self as Bits;
+              final desiredWidth = (args[0] as NatVal).value;
+              if (desiredWidth < self.width) {
+                throw [
+                  ArgumentInvariantFailure(
+                      0, "extended width can't be less than current width")
+                ];
+              }
+              final newLogic = self.logic.zeroExtend(desiredWidth);
+              return switch (this) {
+                Int() => Int._fromLogic(newLogic),
+                _ => Bits._fromLogic(newLogic),
+              };
+            }),
           "asInt" => NativeMethodVal(this, [], LogicValType(),
               (self, args) => Int._fromLogic((self as Bits).logic)),
           _ => null,
