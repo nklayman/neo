@@ -121,6 +121,32 @@ Val _resolveBasicExpressionUntyped(
             argErrors.map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
         return Invalid();
       }
+    case StructInstantiationExpression():
+      final struct =
+          resolveBasicExpression<LogicStructType>(errors, scope, exp.struct);
+      if (struct == null) {
+        return Invalid();
+      }
+      final fields = <(String, LogicVal)>[];
+      for (final (fieldName, valueExp) in exp.fields) {
+        final field = struct.fields[fieldName.value];
+        if (field == null) {
+          errors.add(
+              UnknownField.staticInstantiation(fieldName, struct.structName));
+          return Invalid();
+        }
+        // If no value is provided, we use the field name as the value
+        final value =
+            resolveLogicExpression(errors, scope, valueExp ?? fieldName, field);
+        if (value != null) {
+          fields.add((fieldName.value, value));
+        }
+      }
+      final ret = struct.instantiate(null);
+      for (final (name, value) in fields) {
+        ret.fields[name]!.logic <= value.logic;
+      }
+      return ret;
     case OperatorExpression():
       final op = exp.operator;
       final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);

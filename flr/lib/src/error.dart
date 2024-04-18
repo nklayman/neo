@@ -274,6 +274,13 @@ class UnknownField extends FlrError {
             'The field "${rootNode.field}" does not exist on type $baseType.',
             rootNode,
             1);
+  UnknownField.staticInstantiation(
+      IdentifierExpression field, String structName)
+      : super._(
+            'Unknown field',
+            'The field "${field.value}" does not exist on struct $structName.',
+            field,
+            1);
 }
 
 class UnknownImport extends FlrError {

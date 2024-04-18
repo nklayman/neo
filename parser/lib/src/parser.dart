@@ -589,12 +589,28 @@ class Parser {
         _tokenizer.requireSymbol(Symbol.rightBracket);
         ret = IndexExpression(spanToEnd(ret), ret, index);
       } else if (_tokenizer.takeIfSymbol(Symbol.dot)) {
-        final field = _tokenizer.takeIdent()?.value;
-        if (field == null) {
-          _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "field"));
-          return InvalidExpression(ret.span);
+        if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+          // Struct instantiation expression
+          final fields = <(IdentifierExpression, Expression?)>[];
+          _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
+            final field = _tokenizer.takeIdent();
+            if (field != null) {
+              Expression? value;
+              if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+                value = _parseExpression();
+              }
+              fields.add((IdentifierExpression(field), value));
+            }
+          });
+          ret = StructInstantiationExpression(spanToEnd(ret), ret, fields);
         } else {
-          ret = FieldAccessExpression(spanToEnd(ret), ret, field);
+          final field = _tokenizer.takeIdent()?.value;
+          if (field == null) {
+            _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "field"));
+            return InvalidExpression(ret.span);
+          } else {
+            ret = FieldAccessExpression(spanToEnd(ret), ret, field);
+          }
         }
       } else if (!stopAtParenthesis &&
           _tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
@@ -786,6 +802,14 @@ class FieldAccessExpression extends Expression {
 
   @override
   String toString() => "$base.$field";
+}
+
+class StructInstantiationExpression extends Expression {
+  final Expression struct;
+  final List<(IdentifierExpression, Expression?)> fields;
+
+  StructInstantiationExpression(FileSpan span, this.struct, this.fields)
+      : super(span);
 }
 
 class FunctionCallExpression extends Expression {

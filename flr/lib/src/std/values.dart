@@ -757,12 +757,12 @@ class LogicStructType extends LTVal {
   int get width => fields.values.map((e) => e.width).reduce((a, b) => a + b);
 
   @override
-  LogicVal instantiate(String? name) {
+  StructInstance instantiate(String? name) {
     return StructInstance._(this, name: name);
   }
 
   @override
-  LogicVal instantiateFromLogic(Logic logic) {
+  StructInstance instantiateFromLogic(Logic logic) {
     if (logic is! LogicStructure) {
       int currentWidth = 0;
       final List<Logic> elements = fields.entries.map((e) {
@@ -1165,8 +1165,9 @@ class StructInstance extends LogicVal {
       : super._(
             type,
             LogicStructure(
-                type.fields.entries
-                    .map((x) => x.value.instantiate("${name}_${x.key}").logic),
+                type.fields.entries.map((x) => x.value
+                    .instantiate(name != null ? "${name}_${x.key}" : null)
+                    .logic),
                 name: name)) {
     _setFieldsFromLogic();
   }
