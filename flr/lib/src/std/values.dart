@@ -232,8 +232,7 @@ class UnionVarientVar extends FnVal {
         dataLogic = data.logic.zeroExtend(base.dataWidth);
       }
     }
-    return UnionInstance._fromLogic(
-        base, LogicStructure([tagLogic, dataLogic]));
+    return UnionInstance._fromParts(base, tagLogic, dataLogic);
   }
 }
 
@@ -665,7 +664,16 @@ class LogicUnionType extends LTVal {
 
   @override
   LogicVal instantiateFromLogic(Logic logic) {
-    return UnionInstance._fromLogic(this, logic as LogicStructure);
+    assert(width == logic.width);
+    if (logic is LogicStructure &&
+        IterableEquality().equals(
+            logic.elements.map((e) => e.width), [tagWidth, dataWidth])) {
+      // The provided logic is from a union already
+      return UnionInstance._fromLogic(this, logic);
+    }
+    final tag = logic.slice(tagWidth - 1, 0);
+    final data = logic.slice(width - 1, tagWidth);
+    return UnionInstance._fromParts(this, tag, data, name: logic.name);
   }
 
   @override
@@ -755,7 +763,19 @@ class LogicStructType extends LTVal {
 
   @override
   LogicVal instantiateFromLogic(Logic logic) {
-    return StructInstance._fromLogic(this, logic as LogicStructure);
+    if (logic is! LogicStructure) {
+      int currentWidth = 0;
+      final List<Logic> elements = fields.entries.map((e) {
+        final width = e.value.width;
+        final element = Logic(width: width, name: "${logic.name}_${e.key}");
+        element <= logic.slice(width - 1, currentWidth);
+        currentWidth += width;
+        return element;
+      }).toList();
+      return StructInstance._fromLogic(
+          this, LogicStructure(elements, name: logic.name));
+    }
+    return StructInstance._fromLogic(this, logic);
   }
 
   @override
@@ -798,8 +818,13 @@ class LogicArrayType extends LTVal {
 
   @override
   Array instantiateFromLogic(Logic logic) {
-    assert(logic is LogicArray);
     assert(logic.width == width);
+    if (logic is! LogicArray) {
+      final newLogic =
+          LogicArray([length], elementType.width, name: logic.name);
+      newLogic <= logic;
+      return Array._fromLogic(this, newLogic);
+    }
     return Array._fromLogic(this, logic);
   }
 
@@ -1077,9 +1102,9 @@ class EnumVal extends LogicVal {
     }
     other as EnumVal;
     if (op == Operator.equal) {
-      return LogicBitsType(1).instantiateFromLogic(logic.eq(other.logic));
+      return Bits._fromLogic(logic.eq(other.logic));
     } else if (op == Operator.notEqual) {
-      return LogicBitsType(1).instantiateFromLogic(logic.neq(other.logic));
+      return Bits._fromLogic(logic.neq(other.logic));
     }
     return null;
   }
@@ -1107,6 +1132,9 @@ class UnionInstance extends LogicVal {
               Logic(width: type.tagWidth, name: "${name}_tag"),
               Logic(width: type.dataWidth, name: "${name}_data")
             ], name: name));
+  UnionInstance._fromParts(LogicUnionType type, Logic tag, Logic data,
+      {String? name})
+      : super._(type, LogicStructure([tag, data], name: name));
   UnionInstance._fromLogic(LogicUnionType type, LogicStructure logic)
       : super._(type, logic);
 
@@ -1203,7 +1231,8 @@ class Array extends LogicVal {
   Array._(LogicArrayType type, {String? name})
       : super._(type,
             LogicArray([type.length], type.elementType.width, name: name));
-  Array._fromLogic(LogicArrayType type, Logic logic) : super._(type, logic);
+  Array._fromLogic(LogicArrayType type, LogicArray logic)
+      : super._(type, logic);
 
   @override
   LogicVal index(int i) {
