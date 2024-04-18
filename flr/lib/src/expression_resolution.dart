@@ -9,7 +9,7 @@ LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
   final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
   if (ret is Invalid) {
     return null;
-  } else if (ret is LogicVal && ret.logicType.isTypeEquivalent(expectedType)) {
+  } else if (ret is LogicVal && ret.logicType == expectedType) {
     return ret;
   } else {
     errors
@@ -210,6 +210,13 @@ Val _resolveBasicExpressionUntyped(
           resolveBasicExpression<LogicVal>(errors, scope, exp.falseValue);
 
       if (condition == null || trueValue == null || falseValue == null) {
+        return Invalid();
+      } else if (!trueValue.isTypeEquivalent(falseValue)) {
+        // TODO: How to handle type heirarchy here?
+        // If true is Bits and false is Int, this will error
+        // This means number literals may need to be casted to bits manually
+        errors.add(IncorrectType(
+            exp.falseValue, trueValue.typeString, falseValue.typeString));
         return Invalid();
       } else {
         final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);

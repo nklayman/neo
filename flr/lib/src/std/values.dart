@@ -502,8 +502,13 @@ class LogicBitsType extends LTVal {
 
   @override
   operator ==(Object other) {
-    // TODO: how to handle bits/int interop?
-    return other is LogicBitsType && other.width == width;
+    // TODO: how to handle bits/int interop? Currently == is treated like 'is',
+    // so int == bits is true but not vice versa. Seems like this is okay, but
+    // == should probably be associative so operator overloading is probably a
+    // bad choice.
+    return other is LogicBitsType &&
+        other is! LogicIntType &&
+        other.width == width;
   }
 
   @override
@@ -514,7 +519,7 @@ class LogicIntType extends LogicBitsType {
   LogicIntType(int width) : super(width);
 
   @override
-  String get typeString => 'Int($width)';
+  String get logicTypeString => 'Int($width)';
 
   @override
   Int instantiate(String? name) {
@@ -529,7 +534,7 @@ class LogicIntType extends LogicBitsType {
 
   @override
   operator ==(Object other) {
-    return other is LogicIntType && other.width == width;
+    return other is LogicBitsType && other.width == width;
   }
 
   @override
@@ -886,7 +891,7 @@ sealed class LogicVal with MetaVal {
   }
 
   bool assignFrom(Val other) {
-    if (isTypeEquivalent(other)) {
+    if (other.isTypeEquivalent(this)) {
       logic <= (other as LogicVal).logic;
       return true;
     }
@@ -894,7 +899,7 @@ sealed class LogicVal with MetaVal {
   }
 
   Conditional? conditionalAssignFrom(LogicVal other) {
-    if (isTypeEquivalent(other)) {
+    if (other.isTypeEquivalent(this)) {
       return logic < other.logic;
     }
     return null;
@@ -1093,9 +1098,6 @@ class EnumVal extends LogicVal {
   EnumVal._fromLogic(LogicEnumValType type, Logic logic) : super._(type, logic);
 
   @override
-  String get typeString => 'enum ${logicType.enumRef.name}';
-
-  @override
   Bits? operation(Operator op, Val other) {
     if (!isTypeEquivalent(other)) {
       return null;
@@ -1139,9 +1141,6 @@ class UnionInstance extends LogicVal {
       : super._(type, logic);
 
   @override
-  String get typeString => 'instance of union "${logicType.name}"';
-
-  @override
   Bits? operation(Operator op, Val other) {
     return null;
   }
@@ -1182,9 +1181,6 @@ class StructInstance extends LogicVal {
           logicType.fields.values.elementAt(i).instantiateFromLogic(logic);
     }
   }
-
-  @override
-  String get typeString => 'instance of struct "${logicType.structName}"';
 
   @override
   Val? getField(String name) {
