@@ -35,11 +35,11 @@
 			"patterns": [
 				{
 				"name": "keyword.control.flr",
-				"match": "\\b(if|else|assign|comb|on|case)\\b"
+				"match": "\\b(if|else|assign|comb|on|case|match)\\b"
 				},
 				{
 				"name": "keyword.declaration.flr",
-				"match": "\\b(module|enum|struct|interface|import|from)\\b"
+				"match": "\\b(module|enum|struct|interface|union|import|from)\\b"
 				},
 				{
 				"name": "storage.type.flr",

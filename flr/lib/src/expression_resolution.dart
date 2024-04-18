@@ -192,7 +192,8 @@ Val _resolveBasicExpressionUntyped(
     case AssignmentExpression() ||
           IfExpression() ||
           CaseExpression() ||
-          BlockExpression():
+          BlockExpression() ||
+          MatchExpression():
       errors.add(IllegalComplexExpression(exp));
       return Invalid();
     case InvalidExpression():

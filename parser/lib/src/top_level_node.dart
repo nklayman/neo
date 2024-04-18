@@ -47,6 +47,20 @@ class ParsedStruct extends TopLevelNode {
   }
 }
 
+class ParsedUnion extends TopLevelNode {
+  final List<(String, Expression?)> variants;
+
+  ParsedUnion(String name, FileSpan span, this.variants) : super(name, span);
+
+  @override
+  String toString() {
+    var entries = variants
+        .map((e) => "  ${e.$1}${e.$2 != null ? "(${e.$2})" : ""},")
+        .join(",\n");
+    return "union $name {\n$entries\n}";
+  }
+}
+
 class ParsedInterface extends TopLevelNode {
   final Map<String, ({bool isOut, Expression type})> fields;
   final List<String> genericTypeArgs;

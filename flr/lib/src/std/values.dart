@@ -204,6 +204,39 @@ class GetterVal extends FnVal {
   }
 }
 
+class UnionVarientVar extends FnVal {
+  final LogicUnionType base;
+  final String variantName;
+  final int tagVal;
+  final LTVal? dataType;
+
+  UnionVarientVar(this.base, this.variantName, this.tagVal, this.dataType)
+      : super([if (dataType != null) ("data", LogicValType())], LogicValType());
+
+  @override
+  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
+    final tagLogic = Const(tagVal, width: base.tagWidth);
+
+    final Logic dataLogic;
+    // TODO: unused logic bits don't necessarily need to be driven to zero
+    if (dataType == null) {
+      dataLogic = Const(0, width: base.dataWidth);
+    } else {
+      final data = args[0] as LogicVal;
+      if (data.logicType != dataType) {
+        throw [
+          ArgumentInvariantFailure(0,
+              'Unexpected logic type "${data.typeString}", expected "${dataType!.logicTypeString}".')
+        ];
+      } else {
+        dataLogic = data.logic.zeroExtend(base.dataWidth);
+      }
+    }
+    return UnionInstance._fromLogic(
+        base, LogicStructure([tagLogic, dataLogic]));
+  }
+}
+
 class ModuleReferenceVal extends FnVal {
   final ParsedModule module;
   final VariableScope _fileScope;
@@ -601,6 +634,71 @@ class LogicEnumValType extends LTVal {
   int get hashCode => enumRef.hashCode;
 }
 
+class LogicUnionType extends LTVal {
+  final String name;
+  final Map<String, (int, LTVal?)> variants = {};
+  late final int dataWidth;
+  final int tagWidth;
+  @override
+  int get width => dataWidth + tagWidth;
+  @override
+  String get logicTypeString => 'union $name';
+
+  LogicUnionType.fromParsed(
+      List<FlrError> errors, VariableScope scope, ParsedUnion union)
+      : name = union.name,
+        tagWidth = union.variants.length.bitLength {
+    for (final (i, (name, exp)) in union.variants.indexed) {
+      LTVal? dataType;
+      if (exp != null) {
+        dataType = resolveBasicExpression<LTVal>(errors, scope, exp);
+      }
+      variants[name] = (i, dataType);
+    }
+    dataWidth = variants.values.map((e) => e.$2?.width ?? 0).reduce(max);
+  }
+
+  @override
+  LogicVal instantiate(String? name) {
+    return UnionInstance._(this, name: name);
+  }
+
+  @override
+  LogicVal instantiateFromLogic(Logic logic) {
+    return UnionInstance._fromLogic(this, logic as LogicStructure);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  UnionVarientVar? getField(String name) {
+    final variant = variants[name];
+    if (variant != null) {
+      return UnionVarientVar(this, name, variant.$1, variant.$2);
+    } else {
+      return null;
+    }
+  }
+
+  @override
+  operator ==(Object other) {
+    // TODO: name equality (preferrably file too, not just name)
+    return other is LogicUnionType &&
+        MapEquality().equals(variants, other.variants);
+  }
+
+  @override
+  int get hashCode => variants.hashCode;
+}
+
 class LogicStructType extends LTVal {
   final Map<String, LTVal> fields;
   final Map<String, GetterVal> getters;
@@ -972,6 +1070,40 @@ class EnumVal extends LogicVal {
 
   @override
   EnumVal? unaryOperation(Operator op) {
+    return null;
+  }
+}
+
+class UnionInstance extends LogicVal {
+  @override
+  LogicUnionType get logicType => super.logicType as LogicUnionType;
+
+  @override
+  LogicStructure get logic => super.logic as LogicStructure;
+
+  Logic get tagLogic => logic.elements[0];
+  Logic get dataLogic => logic.elements[1];
+
+  UnionInstance._(LogicUnionType type, {String? name})
+      : super._(
+            type,
+            LogicStructure([
+              Logic(width: type.tagWidth, name: "${name}_tag"),
+              Logic(width: type.dataWidth, name: "${name}_data")
+            ], name: name));
+  UnionInstance._fromLogic(LogicUnionType type, LogicStructure logic)
+      : super._(type, logic);
+
+  @override
+  String get typeString => 'instance of union "${logicType.name}"';
+
+  @override
+  Bits? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Bits? unaryOperation(Operator op) {
     return null;
   }
 }

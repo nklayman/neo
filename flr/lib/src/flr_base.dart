@@ -35,6 +35,9 @@ class FlrCompiler {
       switch (parsedItem) {
         case ParsedEnum():
           fileScope[parsedItem.name] = LogicEnumValType(parsedItem);
+        case ParsedUnion():
+          fileScope[parsedItem.name] = LogicUnionType.fromParsed(
+              instantiationErrors, fileScope, parsedItem);
         case ParsedStruct():
           fileScope[parsedItem.name] = LogicStructType.fromParsed(
               instantiationErrors, fileScope, parsedItem);

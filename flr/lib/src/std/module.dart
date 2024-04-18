@@ -294,6 +294,54 @@ class ModuleInstanceVal extends Module with MetaVal {
         final cases = exp.cases.map(caseMap).nonNulls.toList();
 
         return Case(switchExp.logic, cases, defaultItem: defaultCase);
+      case MatchExpression():
+        var switchExp =
+            resolveBasicExpression<UnionInstance>(errors, logicScope, exp.exp);
+        if (switchExp == null) {
+          return ConditionalGroup([]);
+        }
+
+        List<Conditional>? defaultCase;
+
+        CaseItem? caseMap((Expression, IdentifierExpression?, Expression) c) {
+          final (cond, dataName, val) = c;
+
+          if (cond is IdentifierExpression && cond.value == "_") {
+            if (defaultCase != null) {
+              errors.add(MultipleDefaultCases(cond));
+            } else {
+              defaultCase = [
+                _computeConditionalAssignments(logicScope, val, ret)
+              ];
+            }
+            return null;
+          }
+
+          final condition =
+              resolveBasicExpression<UnionVarientVar>(errors, logicScope, cond);
+          if (condition == null) {
+            return null;
+          }
+
+          VariableScope newScope = logicScope;
+          if (dataName != null) {
+            if (condition.dataType == null) {
+              errors.add(UnionVariantNoData(dataName, condition.variantName));
+              return null;
+            }
+            // TODO: generated wire names can get really ugly here, needs work
+            final data = condition.dataType!.instantiateFromLogic(
+                switchExp.dataLogic.slice(condition.dataType!.width - 1, 0));
+            newScope = Map.of(logicScope)..[dataName.value] = data;
+          }
+
+          final value = _computeConditionalAssignments(newScope, val, ret);
+          return CaseItem(
+              Const(condition.tagVal, width: condition.base.tagWidth), [value]);
+        }
+        final cases = exp.cases.map(caseMap).nonNulls.toList();
+
+        return Case(switchExp.tagLogic, cases, defaultItem: defaultCase);
       case _:
         if (ret == null) {
           errors.add(UnexpectedReturn(exp));

@@ -149,6 +149,8 @@ const keywords = [
   'provides',
   'consumes',
   'get',
+  'union',
+  'match',
 ];
 
 class KeywordToken extends Token {

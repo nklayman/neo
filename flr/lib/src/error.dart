@@ -346,3 +346,12 @@ class MultipleDefaultCases extends FlrError {
             rootNode,
             1);
 }
+
+class UnionVariantNoData extends FlrError {
+  UnionVariantNoData(SyntaxNode rootNode, String variant)
+      : super._(
+            'Union variant "$variant" does not have associated data.',
+            'Union variants without data should not have parenthesis in match cases.',
+            rootNode,
+            1);
+}
