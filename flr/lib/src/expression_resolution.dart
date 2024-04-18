@@ -12,7 +12,8 @@ LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
   } else if (ret is LogicVal && ret.logicType.isTypeEquivalent(expectedType)) {
     return ret;
   } else {
-    errors.add(IncorrectType(exp, expectedType.typeString, ret.typeString));
+    errors
+        .add(IncorrectType(exp, expectedType.logicTypeString, ret.typeString));
     return null;
   }
 }

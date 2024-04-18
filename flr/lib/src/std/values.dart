@@ -82,6 +82,8 @@ sealed class LTVal with MetaVal {
   @override
   final type = LTType();
 
+  String get logicTypeString;
+
   int get width;
 
   LogicVal instantiate(String? name);
@@ -443,7 +445,7 @@ class LogicBitsType extends LTVal {
   LogicBitsType(this.width);
 
   @override
-  String get typeString => 'Bits($width)';
+  String get logicTypeString => 'Bits($width)';
 
   @override
   Bits instantiate(String? name) {
@@ -507,6 +509,9 @@ class LogicClockType extends LTVal {
   int get width => 1;
 
   @override
+  String get logicTypeString => 'Clock';
+
+  @override
   LogicVal instantiate(String? name) {
     return Clock._(this, name: name);
   }
@@ -542,6 +547,9 @@ class LogicEnumValType extends LTVal {
 
   @override
   final int width;
+
+  @override
+  String get logicTypeString => 'enum ${enumRef.name}';
 
   LogicEnumValType(this.enumRef)
       : width = enumRef.values.isEmpty
@@ -597,8 +605,10 @@ class LogicStructType extends LTVal {
   final Map<String, LTVal> fields;
   final Map<String, GetterVal> getters;
   final VariableScope fileScope;
-
   final String structName;
+
+  @override
+  String get logicTypeString => 'struct $structName';
 
   LogicStructType.fromParsed(
       List<FlrError> errors, this.fileScope, ParsedStruct struct)
@@ -630,8 +640,8 @@ class LogicStructType extends LTVal {
         toRemove.add(name);
       } else if (result is! LogicVal ||
           getter.expectedType != result.logicType) {
-        errors.add(IncorrectType(
-            getter.exp, getter.expectedType.typeString, result.typeString));
+        errors.add(IncorrectType(getter.exp,
+            getter.expectedType.logicTypeString, result.typeString));
       }
     }
     toRemove.forEach(getters.remove);
@@ -680,6 +690,10 @@ class LogicArrayType extends LTVal {
   int get width => elementType.width * length;
 
   @override
+  String get logicTypeString =>
+      'Array(${elementType.logicTypeString}, $length)';
+
+  @override
   Array instantiate(String? name) {
     return Array._(this, name: name);
   }
@@ -713,12 +727,15 @@ class LogicArrayType extends LTVal {
   int get hashCode => elementType.hashCode ^ length.hashCode;
 }
 
-sealed class LogicVal implements Val {
+sealed class LogicVal with MetaVal {
   LogicVal._(this.logicType, this.logic);
+
+  @override
+  final type = LogicValType();
 
   final LTVal logicType;
   @override
-  String get typeString => logicType.typeString;
+  String get typeString => logicType.logicTypeString;
 
   final Logic logic;
   String? get name => logic.name;
@@ -1088,7 +1105,7 @@ class Array extends LogicVal {
 
 class AmbiguousZeroOrOne extends Int implements NatVal {
   @override
-  final MetaType type = NatType();
+  MetaType get type => NatType();
   @override
   final int value;
 
@@ -1107,8 +1124,8 @@ class AmbiguousZeroOrOne extends Int implements NatVal {
   @override
   bool isTypeEquivalent(Val other) {
     return switch (other) {
-      MetaVal() => super.isTypeEquivalent(other),
       LogicVal() => logicType == other.logicType,
+      MetaVal() => super.isTypeEquivalent(other),
       Invalid() => false,
     };
   }
