@@ -411,12 +411,8 @@ class Parser {
   }
 
   Expression _parseExpression(
-      {stopAtBrace = false,
-      stopAtAssign = false,
-      stopAtParenthesis = false,
-      Operator? prevOperator}) {
-    var left = _parseInnerExpression(
-        stopAtBrace: stopAtBrace, stopAtParenthesis: stopAtParenthesis);
+      {stopAtBrace = false, stopAtAssign = false, Operator? prevOperator}) {
+    var left = _parseInnerExpression(stopAtBrace: stopAtBrace);
 
     while (_tokenizer.current is OperatorToken) {
       final operator = (_tokenizer.current as OperatorToken).operator;
@@ -439,10 +435,8 @@ class Parser {
         break;
       } else {
         _tokenizer.moveNext();
-        final right = _parseExpression(
-            stopAtBrace: stopAtBrace,
-            stopAtParenthesis: stopAtParenthesis,
-            prevOperator: operator);
+        final right =
+            _parseExpression(stopAtBrace: stopAtBrace, prevOperator: operator);
         if (operator == Operator.assign) {
           left = AssignmentExpression(spanToEnd(left), left, right);
         } else {
@@ -469,8 +463,7 @@ class Parser {
     return left;
   }
 
-  Expression _parseInnerExpression(
-      {bool stopAtBrace = false, bool stopAtParenthesis = false}) {
+  Expression _parseInnerExpression({bool stopAtBrace = false}) {
     Expression ret;
 
     if (_tokenizer.current is OperatorToken) {
@@ -555,9 +548,10 @@ class Parser {
           } else if (token.keyword == "match") {
             final exp = _parseExpression(stopAtBrace: true);
             _tokenizer.requireSymbol(Symbol.leftBrace);
-            final cases = <(Expression, IdentifierExpression?, Expression)>[];
+            final cases =
+                <(IdentifierExpression, IdentifierExpression?, Expression)>[];
             _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
-              var caseVariant = _parseExpression(stopAtParenthesis: true);
+              var variant = _tokenizer.takeIdent();
               IdentifierExpression? dataName;
               if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
                 final dataIdent = _tokenizer.takeIdent();
@@ -568,7 +562,9 @@ class Parser {
               }
               _tokenizer.requireSymbol(Symbol.fatArrow);
               final caseExp = _parseExpression();
-              cases.add((caseVariant, dataName, caseExp));
+              if (variant != null) {
+                cases.add((IdentifierExpression(variant), dataName, caseExp));
+              }
             });
             ret = MatchExpression(spanToEnd(token), exp, cases);
           } else {
@@ -612,8 +608,7 @@ class Parser {
             ret = FieldAccessExpression(spanToEnd(ret), ret, field);
           }
         }
-      } else if (!stopAtParenthesis &&
-          _tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+      } else if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
         final args = <Expression>[];
         _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
           final arg = _parseExpression();
@@ -844,7 +839,7 @@ class CaseExpression extends Expression {
 class MatchExpression extends Expression {
   final Expression exp;
 
-  final List<(Expression, IdentifierExpression?, Expression)> cases;
+  final List<(IdentifierExpression, IdentifierExpression?, Expression)> cases;
 
   MatchExpression(FileSpan span, this.exp, this.cases) : super(span);
 

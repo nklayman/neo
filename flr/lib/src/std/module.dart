@@ -303,10 +303,12 @@ class ModuleInstanceVal extends Module with MetaVal {
 
         List<Conditional>? defaultCase;
 
-        CaseItem? caseMap((Expression, IdentifierExpression?, Expression) c) {
+        CaseItem? caseMap(
+            (IdentifierExpression, IdentifierExpression?, Expression) c) {
           final (cond, dataName, val) = c;
+          final variantName = cond.value;
 
-          if (cond is IdentifierExpression && cond.value == "_") {
+          if (variantName == "_") {
             if (defaultCase != null) {
               errors.add(MultipleDefaultCases(cond));
             } else {
@@ -317,27 +319,27 @@ class ModuleInstanceVal extends Module with MetaVal {
             return null;
           }
 
-          final condition =
-              resolveBasicExpression<UnionVarientVar>(errors, logicScope, cond);
+          final condition = switchExp.logicType.variants[variantName];
           if (condition == null) {
             return null;
           }
 
           VariableScope newScope = logicScope;
           if (dataName != null) {
-            if (condition.dataType == null) {
-              errors.add(UnionVariantNoData(dataName, condition.variantName));
+            if (condition.$2 == null) {
+              errors.add(UnionVariantNoData(dataName, variantName));
               return null;
             }
             // TODO: generated wire names can get really ugly here, needs work
-            final data = condition.dataType!.instantiateFromLogic(
-                switchExp.dataLogic.slice(condition.dataType!.width - 1, 0));
+            final data = condition.$2!.instantiateFromLogic(
+                switchExp.dataLogic.slice(condition.$2!.width - 1, 0));
             newScope = Map.of(logicScope)..[dataName.value] = data;
           }
 
           final value = _computeConditionalAssignments(newScope, val, ret);
           return CaseItem(
-              Const(condition.tagVal, width: condition.base.tagWidth), [value]);
+              Const(condition.$1, width: switchExp.logicType.tagWidth),
+              [value]);
         }
         final cases = exp.cases.map(caseMap).nonNulls.toList();
 
