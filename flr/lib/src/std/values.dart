@@ -651,7 +651,8 @@ class LogicUnionType extends LTVal {
   LogicUnionType.fromParsed(
       List<FlrError> errors, VariableScope scope, ParsedUnion union)
       : name = union.name,
-        tagWidth = union.variants.length.bitLength {
+        // TODO: What happens when there's one variant?
+        tagWidth = (union.variants.length - 1).bitLength {
     for (final (i, (name, exp)) in union.variants.indexed) {
       LTVal? dataType;
       if (exp != null) {
