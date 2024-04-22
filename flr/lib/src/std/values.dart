@@ -88,6 +88,20 @@ sealed class LTVal with MetaVal {
 
   LogicVal instantiate(String? name);
   LogicVal instantiateFromLogic(Logic logic);
+  ({LogicVal extern, LogicVal intern}) instantiateInput(
+      Module mod, String name) {
+    final extern = instantiate(null);
+    // ignore: invalid_use_of_protected_member
+    final logic = mod.addInput(name, extern.logic, width: width);
+    final intern = instantiateFromLogic(logic);
+    return (extern: extern, intern: intern);
+  }
+
+  LogicVal instantiateOutput(Module mod, String name) {
+    // ignore: invalid_use_of_protected_member
+    final logic = mod.addOutput(name, width: width);
+    return instantiateFromLogic(logic);
+  }
 
   @override
   Val? getField(String name) {
@@ -180,28 +194,6 @@ class NativeMethodVal extends NativeFnVal {
   NativeMethodVal(this.self, List<(String, MetaType)> args, MetaType returnType,
       Val Function(Val, List<Val>) fn)
       : super(args, returnType, (args) => fn(self, args));
-}
-
-class GetterVal extends FnVal {
-  final Expression exp;
-  final LogicStructType baseType;
-  final LTVal expectedType;
-
-  GetterVal(this.baseType, this.exp, this.expectedType)
-      : super([("Source", LogicValType())], LogicValType());
-
-  @override
-  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
-    // TODO: can we avoid copying the scopes?
-    return resolveBasicExpression(
-        errors,
-        {
-          ...baseType.fileScope,
-          "this": args[0],
-          ...(args[0] as StructInstance).fields
-        },
-        exp);
-  }
 }
 
 class UnionVarientVar extends FnVal {
@@ -640,19 +632,25 @@ class LogicEnumValType extends LTVal {
 
 class LogicUnionType extends LTVal {
   final String name;
-  final Map<String, (int, LTVal?)> variants = {};
-  late final int dataWidth;
+  final Map<String, (int, LTVal?)> variants;
+  final int dataWidth;
   final int tagWidth;
+  final bool hasMultipleDataVariants;
   @override
   int get width => dataWidth + tagWidth;
   @override
   String get logicTypeString => 'union $name';
 
-  LogicUnionType.fromParsed(
-      List<FlrError> errors, VariableScope scope, ParsedUnion union)
-      : name = union.name,
+  LogicUnionType(this.name, this.variants)
+      : dataWidth = variants.values.map((e) => e.$2?.width ?? 0).reduce(max),
         // TODO: What happens when there's one variant?
-        tagWidth = (union.variants.length - 1).bitLength {
+        tagWidth = (variants.length - 1).bitLength,
+        hasMultipleDataVariants =
+            variants.values.where((e) => e.$2 != null).length > 1;
+
+  factory LogicUnionType.fromParsed(
+      List<FlrError> errors, VariableScope scope, ParsedUnion union) {
+    final Map<String, (int, LTVal?)> variants = {};
     for (final (i, (name, exp)) in union.variants.indexed) {
       LTVal? dataType;
       if (exp != null) {
@@ -660,26 +658,32 @@ class LogicUnionType extends LTVal {
       }
       variants[name] = (i, dataType);
     }
-    dataWidth = variants.values.map((e) => e.$2?.width ?? 0).reduce(max);
+    return LogicUnionType(union.name, variants);
   }
 
   @override
-  LogicVal instantiate(String? name) {
+  UnionInstance instantiate(String? name) {
     return UnionInstance._(this, name: name);
   }
 
   @override
-  LogicVal instantiateFromLogic(Logic logic) {
+  UnionInstance instantiateFromLogic(Logic logic) {
     assert(width == logic.width);
-    if (logic is LogicStructure &&
-        IterableEquality().equals(
-            logic.elements.map((e) => e.width), [tagWidth, dataWidth])) {
-      // The provided logic is from a union already
-      return UnionInstance._fromLogic(this, logic);
-    }
-    final tag = logic.slice(tagWidth - 1, 0);
-    final data = logic.slice(width - 1, tagWidth);
+    final tag = Logic(width: tagWidth, name: "${logic.name}_tag")
+      ..gets(logic.slice(tagWidth - 1, 0));
+    final data = Logic(width: dataWidth, name: "${logic.name}_data")
+      ..gets(logic.slice(width - 1, tagWidth));
     return UnionInstance._fromParts(this, tag, data, name: logic.name);
+  }
+
+  // We have to override makeOutput so that we return a Union instead of a normal logic
+  @override
+  UnionInstance instantiateOutput(Module mod, String name) {
+    final newInstance = instantiate(name);
+    // ignore: invalid_use_of_protected_member
+    final outLogic = mod.addOutput(name, width: width);
+    outLogic <= newInstance.logic;
+    return newInstance;
   }
 
   @override
@@ -715,7 +719,7 @@ class LogicUnionType extends LTVal {
 
 class LogicStructType extends LTVal {
   final Map<String, LTVal> fields;
-  final Map<String, GetterVal> getters;
+  final Map<String, Expression> getters;
   final VariableScope fileScope;
   final String structName;
 
@@ -735,28 +739,23 @@ class LogicStructType extends LTVal {
       }
     }
 
-    for (final e in struct.getters.entries) {
-      final type =
-          resolveBasicExpression<LTVal>(errors, fileScope, e.value.type);
-      if (type != null) {
-        getters[e.key] = GetterVal(this, e.value.getter, type);
-      }
-    }
-
-    // Validate getter correctness
+    // We create a test instance to check the getters
     final testInstance = instantiate(null);
-    final toRemove = <String>[];
-    for (final MapEntry(key: name, value: getter) in getters.entries) {
-      final result = getter.callUnchecked(errors, [testInstance]);
-      if (result == null) {
-        toRemove.add(name);
-      } else if (result is! LogicVal ||
-          getter.expectedType != result.logicType) {
-        errors.add(IncorrectType(getter.exp,
-            getter.expectedType.logicTypeString, result.typeString));
+    for (final e in struct.getters.entries) {
+      final expectedType =
+          resolveBasicExpression<LTVal>(errors, fileScope, e.value.type);
+      if (expectedType != null) {
+        final testResult = resolveLogicExpression(
+            errors,
+            {...fileScope, "this": testInstance, ...(testInstance).fields},
+            e.value.getter,
+            expectedType);
+        if (testResult != null) {
+          // If the type check passes, we can add the getter
+          getters[e.key] = e.value.getter;
+        }
       }
     }
-    toRemove.forEach(getters.remove);
   }
 
   @override
@@ -769,19 +768,28 @@ class LogicStructType extends LTVal {
 
   @override
   StructInstance instantiateFromLogic(Logic logic) {
-    if (logic is! LogicStructure) {
-      int currentWidth = 0;
-      final List<Logic> elements = fields.entries.map((e) {
-        final width = e.value.width;
-        final element = Logic(width: width, name: "${logic.name}_${e.key}");
-        element <= logic.slice(width - 1, currentWidth);
-        currentWidth += width;
-        return element;
-      }).toList();
-      return StructInstance._fromLogic(
-          this, LogicStructure(elements, name: logic.name));
-    }
-    return StructInstance._fromLogic(this, logic);
+    assert(logic.width == width);
+
+    int currentWidth = 0;
+    final Map<String, LogicVal> logicFields = fields.map((name, type) {
+      var sliced = logic.slice(currentWidth + type.width - 1, currentWidth);
+      // TODO: do we always want to name the wires?
+      final element = type.instantiate("${logic.name}_$name")
+        ..logic.gets(sliced);
+      currentWidth += type.width;
+      return MapEntry(name, element);
+    });
+    return StructInstance._fromLogic(this, logicFields, logic);
+  }
+
+  // We have to override makeOutput so that we return a LogicStructure instead of a normal logic
+  @override
+  StructInstance instantiateOutput(Module mod, String name) {
+    final newLogic = instantiate(name);
+    // ignore: invalid_use_of_protected_member
+    final outLogic = mod.addOutput(name, width: width);
+    outLogic <= newLogic.logic;
+    return newLogic;
   }
 
   @override
@@ -825,13 +833,30 @@ class LogicArrayType extends LTVal {
   @override
   Array instantiateFromLogic(Logic logic) {
     assert(logic.width == width);
-    if (logic is! LogicArray) {
-      final newLogic =
-          LogicArray([length], elementType.width, name: logic.name);
-      newLogic <= logic;
-      return Array._fromLogic(this, newLogic);
+    if (logic is LogicArray && logic.elementWidth == elementType.width) {
+      return Array._fromLogic(this, logic);
     }
-    return Array._fromLogic(this, logic);
+    final newLogic = instantiate(null);
+    newLogic.logic <= logic;
+    return newLogic;
+  }
+
+  @override
+  ({Array extern, Array intern}) instantiateInput(Module mod, String name) {
+    final extern = instantiate(null);
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addInputArray(name, extern.logic,
+        dimensions: [length], elementWidth: elementType.width);
+    final intern = instantiateFromLogic(baseLogic);
+    return (extern: extern, intern: intern);
+  }
+
+  @override
+  Array instantiateOutput(Module mod, String name) {
+    // ignore: invalid_use_of_protected_member
+    final baseLogic = mod.addOutputArray(name,
+        dimensions: [length], elementWidth: elementType.width);
+    return instantiateFromLogic(baseLogic);
   }
 
   @override
@@ -876,19 +901,6 @@ sealed class LogicVal with MetaVal {
       return logicType == other.logicType;
     }
     return false;
-  }
-
-  LogicVal makeInput(Module mod, String name) {
-    // This takes a separate name so that the actual wire used can be named something else
-    // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addInput(name, logic, width: width);
-    return logicType.instantiateFromLogic(baseLogic);
-  }
-
-  LogicVal makeOutput(Module mod) {
-    // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addOutput(name!, width: width);
-    return logicType.instantiateFromLogic(baseLogic);
   }
 
   bool assignFrom(Val other) {
@@ -1125,21 +1137,46 @@ class UnionInstance extends LogicVal {
   @override
   LogicStructure get logic => super.logic as LogicStructure;
 
+  final Map<String, LogicVal> _dataVariants = {};
+
   Logic get tagLogic => logic.elements[0];
-  Logic get dataLogic => logic.elements[1];
 
   UnionInstance._(LogicUnionType type, {String? name})
-      : super._(
+      : this._fromParts(
             type,
-            LogicStructure([
-              Logic(width: type.tagWidth, name: "${name}_tag"),
-              Logic(width: type.dataWidth, name: "${name}_data")
-            ], name: name));
+            Logic(
+                width: type.tagWidth,
+                name: name != null ? "${name}_tag" : null),
+            Logic(
+                width: type.dataWidth,
+                name: name != null ? "${name}_data" : null),
+            name: name);
   UnionInstance._fromParts(LogicUnionType type, Logic tag, Logic data,
       {String? name})
       : super._(type, LogicStructure([tag, data], name: name));
-  UnionInstance._fromLogic(LogicUnionType type, LogicStructure logic)
-      : super._(type, logic);
+
+  LogicVal? getDataVariant(String name) {
+    if (!_dataVariants.containsKey(name)) {
+      final type = logicType.variants[name]?.$2;
+      if (type != null) {
+        final dataLogic = logic.elements[1];
+        final LogicVal newLogic;
+        final sliced = dataLogic.slice(type.width - 1, 0);
+        if (logicType.hasMultipleDataVariants) {
+          // If there are multiple ways of interpreting the data, we want a
+          // named wire for each of them for readability in generated SV
+          newLogic = type.instantiate("${dataLogic.name}__variant_$name")
+            ..logic.gets(sliced);
+        } else {
+          newLogic = type.instantiateFromLogic(sliced);
+        }
+        _dataVariants[name] = newLogic;
+      } else {
+        return null;
+      }
+    }
+    return _dataVariants[name]!;
+  }
 
   @override
   Bits? operation(Operator op, Val other) {
@@ -1156,54 +1193,41 @@ class StructInstance extends LogicVal {
   @override
   LogicStructType get logicType => super.logicType as LogicStructType;
 
-  @override
-  LogicStructure get logic => super.logic as LogicStructure;
+  final Map<String, LogicVal> fields;
+  final Map<String, LogicVal> _getterCache = {};
 
-  final Map<String, LogicVal> fields = {};
-
-  StructInstance._(LogicStructType type, {String? name})
-      : super._(
-            type,
-            LogicStructure(
-                type.fields.entries.map((x) => x.value
-                    .instantiate(name != null ? "${name}_${x.key}" : null)
-                    .logic),
-                name: name)) {
-    _setFieldsFromLogic();
+  factory StructInstance._(LogicStructType type, {String? name}) {
+    final fields = type.fields.map((fieldName, value) => MapEntry(fieldName,
+        value.instantiate(name != null ? "${name}_$fieldName" : null)));
+    return StructInstance._fromFields(type, fields, name: name);
   }
-  StructInstance._fromLogic(LogicStructType type, LogicStructure logic)
-      : super._(type, logic) {
-    _setFieldsFromLogic();
-  }
-
-  void _setFieldsFromLogic() {
-    for (final (i, logic) in logic.elements.indexed) {
-      fields[logicType.fields.keys.elementAt(i)] =
-          logicType.fields.values.elementAt(i).instantiateFromLogic(logic);
-    }
-  }
+  StructInstance._fromFields(LogicStructType type, this.fields, {String? name})
+      : super._(type,
+            LogicStructure(fields.values.map((x) => x.logic), name: name));
+  StructInstance._fromLogic(LogicStructType type, this.fields, Logic logic)
+      : super._(type, logic);
 
   @override
   Val? getField(String name) {
-    return fields[name] ?? logicType.getters[name];
-  }
-
-  // We have to override makeInput and makeOutput so that we return a struct instead of a packed logic
-  @override
-  LogicVal makeInput(Module mod, String name) {
-    // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addInput(name, logic, width: width);
-    final logicStruct = logic.clone();
-    logicStruct <= baseLogic;
-    return logicType.instantiateFromLogic(logicStruct);
-  }
-
-  @override
-  LogicVal makeOutput(Module mod) {
-    // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addOutput(name!, width: width);
-    baseLogic <= logic;
-    return this;
+    final ret = fields[name] ?? _getterCache[name];
+    if (ret != null) {
+      return ret;
+    }
+    final getter = logicType.getters[name];
+    if (getter != null) {
+      // We type checked the getter at creation, so we can be sure it's valid
+      final List<FlrError> errors = [];
+      var result = resolveBasicExpression<LogicVal>(
+          errors, {...logicType.fileScope, "this": this, ...fields}, getter)!;
+      assert(errors.isEmpty);
+      // TODO: do we always want to name getters?
+      final namedResult = result.logicType.instantiate("${logic.name}_$name")
+        ..logic.gets(result.logic);
+      _getterCache[name] = namedResult;
+      return namedResult;
+    } else {
+      return null;
+    }
   }
 
   @override
@@ -1260,22 +1284,6 @@ class Array extends LogicVal {
     }
     return false;
   }
-
-  @override
-  Array makeInput(Module mod, String name) {
-    // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addInputArray(name, logic,
-        dimensions: [len], elementWidth: elementType.width);
-    return logicType.instantiateFromLogic(baseLogic);
-  }
-
-  @override
-  Array makeOutput(Module mod) {
-    // ignore: invalid_use_of_protected_member
-    final baseLogic = mod.addOutputArray(name!,
-        dimensions: [len], elementWidth: elementType.width);
-    return logicType.instantiateFromLogic(baseLogic);
-  }
 }
 
 class AmbiguousZeroOrOne extends Int implements NatVal {
@@ -1330,16 +1338,6 @@ class AmbiguousZeroOrOne extends Int implements NatVal {
   @override
   Conditional? conditionalAssignFrom(LogicVal other) {
     return null;
-  }
-
-  @override
-  LogicVal makeInput(Module mod, String name) {
-    throw "unreachable";
-  }
-
-  @override
-  LogicVal makeOutput(Module mod) {
-    throw "unreachable";
   }
 
   @override

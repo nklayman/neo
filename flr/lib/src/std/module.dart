@@ -83,18 +83,18 @@ class ModuleInstanceVal extends Module with MetaVal {
               if (tryInput(name) != null) {
                 errors.add(DuplicateInput(statement));
               } else {
-                // The initial wire has no name, but the input should be named
-                final newWire = type.instantiate(null);
+                final (extern: extern, intern: intern) =
+                    type.instantiateInput(this, name);
                 // TODO: how to handle name conflicts?
-                _modScope[statement.name] = newWire.makeInput(this, name);
-                io[statement.name] = newWire;
+                _modScope[statement.name] = intern;
+                io[statement.name] = extern;
               }
             case VarClass.output:
-              final newWire = type.instantiate(statement.name);
-              if (tryOutput(newWire.name!) != null) {
+              final name = Naming.chooseName(statement.name, null);
+              if (tryOutput(name) != null) {
                 errors.add(DuplicateOutput(statement));
               } else {
-                final output = newWire.makeOutput(this);
+                final output = type.instantiateOutput(this, name);
                 _modScope[statement.name] = output;
                 if (statement.value != null) {
                   final value = resolveBasicExpression<LogicVal>(
@@ -326,13 +326,11 @@ class ModuleInstanceVal extends Module with MetaVal {
 
           VariableScope newScope = logicScope;
           if (dataName != null) {
-            if (condition.$2 == null) {
+            final data = switchExp.getDataVariant(variantName);
+            if (data == null) {
               errors.add(UnionVariantNoData(dataName, variantName));
               return null;
             }
-            // TODO: generated wire names can get really ugly here, needs work
-            final data = condition.$2!.instantiateFromLogic(
-                switchExp.dataLogic.slice(condition.$2!.width - 1, 0));
             newScope = Map.of(logicScope)..[dataName.value] = data;
           }
 
