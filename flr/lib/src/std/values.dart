@@ -1083,6 +1083,26 @@ class Int extends Bits {
       return superResult;
     }
   }
+
+  @override
+  Val? getField(String name) {
+    return switch (name) {
+      "sextend" => NativeMethodVal(this, [("width", NatType())], LogicValType(),
+            (self, args) {
+          self as Bits;
+          final desiredWidth = (args[0] as NatVal).value;
+          if (desiredWidth < self.width) {
+            throw [
+              ArgumentInvariantFailure(
+                  0, "extended width can't be less than current width")
+            ];
+          }
+          final newLogic = self.logic.signExtend(desiredWidth);
+          return Int._fromLogic(newLogic);
+        }),
+      _ => super.getField(name),
+    };
+  }
 }
 
 class Clock extends LogicVal {
