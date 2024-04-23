@@ -6,7 +6,8 @@ import 'package:rohd/rohd.dart';
 
 LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
     Expression exp, LTVal expectedType) {
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
+  final ret = _resolveBasicExpressionUntyped(errors, scope, exp,
+      expectedLogicType: expectedType);
   if (ret is Invalid) {
     return null;
   } else if (ret is LogicVal && ret.logicType == expectedType) {
@@ -19,8 +20,13 @@ LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
 }
 
 Expected? resolveBasicExpression<Expected extends Val>(
-    List<FlrError> errors, VariableScope scope, Expression exp) {
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
+    List<FlrError> errors, VariableScope scope, Expression exp,
+    {LTVal? inferHint}) {
+  // The infer hint is for union construction which is parsed as a function
+  // call, in which the fn var may be an inferred union type.
+  // TODO: should we indicate that we are looking for a fn, not the actual type?
+  final ret = _resolveBasicExpressionUntyped(errors, scope, exp,
+      expectedLogicType: inferHint);
   if (ret is Expected) {
     return ret;
   } else {
@@ -37,7 +43,8 @@ Expected? resolveBasicExpression<Expected extends Val>(
 // I think returning null would work instead and would make Invalid's mocking of Val unnecessary
 // Then invalid would only exist in scopes and struct/interface defs
 Val _resolveBasicExpressionUntyped(
-    List<FlrError> errors, VariableScope scope, Expression exp) {
+    List<FlrError> errors, VariableScope scope, Expression exp,
+    {LTVal? expectedLogicType}) {
   switch (exp) {
     case NumberExpression():
       if (exp.width != null) {
@@ -91,7 +98,19 @@ Val _resolveBasicExpressionUntyped(
         return Invalid();
       }
     case FieldAccessExpression():
-      final base = _resolveBasicExpressionUntyped(errors, scope, exp.base);
+      final Val base;
+      if (exp.base != null) {
+        base = _resolveBasicExpressionUntyped(errors, scope, exp.base!);
+      } else {
+        if (expectedLogicType == null ||
+            (expectedLogicType is! LogicEnumValType &&
+                expectedLogicType is! LogicUnionType)) {
+          errors.add(CannotInferEnum(exp));
+          return Invalid();
+        } else {
+          base = expectedLogicType;
+        }
+      }
       final ret = base.getField(exp.field);
       if (ret != null) {
         return ret;
@@ -100,7 +119,8 @@ Val _resolveBasicExpressionUntyped(
         return Invalid();
       }
     case FunctionCallExpression():
-      final fn = resolveBasicExpression<FnVal>(errors, scope, exp.fn);
+      final fn = resolveBasicExpression<FnVal>(errors, scope, exp.fn,
+          inferHint: expectedLogicType);
       if (fn == null) {
         return Invalid();
       }
@@ -119,8 +139,19 @@ Val _resolveBasicExpressionUntyped(
         return Invalid();
       }
     case StructInstantiationExpression():
-      final struct =
-          resolveBasicExpression<LogicStructType>(errors, scope, exp.struct);
+      final LogicStructType? struct;
+      if (exp.struct != null) {
+        struct =
+            resolveBasicExpression<LogicStructType>(errors, scope, exp.struct!);
+      } else {
+        if (expectedLogicType == null ||
+            expectedLogicType is! LogicStructType) {
+          errors.add(CannotInferStruct(exp));
+          return Invalid();
+        } else {
+          struct = expectedLogicType;
+        }
+      }
       if (struct == null) {
         return Invalid();
       }

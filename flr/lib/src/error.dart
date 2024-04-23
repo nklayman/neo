@@ -362,3 +362,21 @@ class UnionVariantNoData extends FlrError {
             rootNode,
             1);
 }
+
+class CannotInferEnum extends FlrError {
+  CannotInferEnum(SyntaxNode rootNode)
+      : super._(
+            'Cannot infer enum/union type in construction',
+            'Provide the enum/union type before the "." in this expression.',
+            rootNode,
+            1);
+}
+
+class CannotInferStruct extends FlrError {
+  CannotInferStruct(SyntaxNode rootNode)
+      : super._(
+            'Cannot infer struct type for instantiation',
+            'Provide the struct type before the "." in this expression.',
+            rootNode,
+            1);
+}

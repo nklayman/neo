@@ -570,6 +570,13 @@ class Parser {
           } else {
             continue invalid;
           }
+        case SymbolToken():
+          if (token.symbol == Symbol.dot) {
+            // Field access with no base indicates inferred base
+            ret = _parseFieldAccess(null);
+          } else {
+            continue invalid;
+          }
         invalid:
         default:
           _tokenizer.unexpected("constant, identifier, or if/case statement",
@@ -585,29 +592,7 @@ class Parser {
         _tokenizer.requireSymbol(Symbol.rightBracket);
         ret = IndexExpression(spanToEnd(ret), ret, index);
       } else if (_tokenizer.takeIfSymbol(Symbol.dot)) {
-        if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-          // Struct instantiation expression
-          final fields = <(IdentifierExpression, Expression?)>[];
-          _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
-            final field = _tokenizer.takeIdent();
-            if (field != null) {
-              Expression? value;
-              if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-                value = _parseExpression();
-              }
-              fields.add((IdentifierExpression(field), value));
-            }
-          });
-          ret = StructInstantiationExpression(spanToEnd(ret), ret, fields);
-        } else {
-          final field = _tokenizer.takeIdent()?.value;
-          if (field == null) {
-            _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "field"));
-            return InvalidExpression(ret.span);
-          } else {
-            ret = FieldAccessExpression(spanToEnd(ret), ret, field);
-          }
-        }
+        ret = _parseFieldAccess(ret);
       } else if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
         final args = <Expression>[];
         _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
@@ -635,6 +620,33 @@ class Parser {
     }
 
     return ret;
+  }
+
+  Expression _parseFieldAccess(Expression? base) {
+    final startSpan = base != null ? base.span : _tokenizer.current.span;
+    if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+      // Struct instantiation expression
+      final fields = <(IdentifierExpression, Expression?)>[];
+      _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
+        final field = _tokenizer.takeIdent();
+        if (field != null) {
+          Expression? value;
+          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+            value = _parseExpression();
+          }
+          fields.add((IdentifierExpression(field), value));
+        }
+      });
+      return StructInstantiationExpression(spanToEnd(startSpan), base, fields);
+    } else {
+      final field = _tokenizer.takeIdent()?.value;
+      if (field == null) {
+        _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "field"));
+        return InvalidExpression(spanToEnd(startSpan));
+      } else {
+        return FieldAccessExpression(spanToEnd(startSpan), base, field);
+      }
+    }
   }
 
   Expression defaultType() {
@@ -789,7 +801,7 @@ class IndexExpression extends Expression {
 }
 
 class FieldAccessExpression extends Expression {
-  final Expression base;
+  final Expression? base;
 
   final String field;
 
@@ -800,7 +812,7 @@ class FieldAccessExpression extends Expression {
 }
 
 class StructInstantiationExpression extends Expression {
-  final Expression struct;
+  final Expression? struct;
   final List<(IdentifierExpression, Expression?)> fields;
 
   StructInstantiationExpression(FileSpan span, this.struct, this.fields)

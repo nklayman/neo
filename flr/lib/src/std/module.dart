@@ -97,8 +97,8 @@ class ModuleInstanceVal extends Module with MetaVal {
                 final output = type.instantiateOutput(this, name);
                 _modScope[statement.name] = output;
                 if (statement.value != null) {
-                  final value = resolveBasicExpression<LogicVal>(
-                      errors, _modScope, statement.value!);
+                  final value = resolveLogicExpression(
+                      errors, _modScope, statement.value!, type);
                   if (value != null) {
                     attemptAssign(output, value, statement);
                   }
@@ -112,8 +112,8 @@ class ModuleInstanceVal extends Module with MetaVal {
               } else {
                 final newWire = type.instantiate(statement.name);
                 if (statement.value != null) {
-                  final value = resolveBasicExpression<LogicVal>(
-                      errors, _modScope, statement.value!);
+                  final value = resolveLogicExpression(
+                      errors, _modScope, statement.value!, type);
                   if (value != null) {
                     attemptAssign(newWire, value, statement);
                   }
@@ -133,10 +133,12 @@ class ModuleInstanceVal extends Module with MetaVal {
               final exp = statement.exp as AssignmentExpression;
               final target = resolveBasicExpression<LogicVal>(
                   errors, _modScope, exp.target);
-              final value = resolveBasicExpression<LogicVal>(
-                  errors, _modScope, exp.value);
-              if (target != null && value != null) {
-                attemptAssign(target, value, statement);
+              if (target != null) {
+                final value = resolveLogicExpression(
+                    errors, _modScope, exp.value, target.logicType);
+                if (value != null) {
+                  attemptAssign(target, value, statement);
+                }
               }
             }
           case LogicType.comb || LogicType.sequential:
@@ -147,8 +149,8 @@ class ModuleInstanceVal extends Module with MetaVal {
             } else {
               assert(statement.type == LogicType.sequential); // Unreachable
               if (statement.clock != null) {
-                final clock = resolveBasicExpression<Clock>(
-                    errors, _modScope, statement.clock!);
+                final clock = resolveLogicExpression(
+                    errors, _modScope, statement.clock!, LogicClockType());
                 if (clock != null) {
                   Sequential(clock.logic, [assignments]);
                 }
@@ -348,12 +350,15 @@ class ModuleInstanceVal extends Module with MetaVal {
           return ConditionalGroup([]);
         } else {
           // Simple expressions can just be resolved to a logic value
-          var val = resolveBasicExpression<LogicVal>(errors, logicScope, exp);
+          final val =
+              resolveLogicExpression(errors, logicScope, exp, ret.logicType);
           if (val == null) {
             return ConditionalGroup([]);
           }
           final cAssign = ret.conditionalAssignFrom(val);
           if (cAssign == null) {
+            // TODO: it's not really that the assignment is incompatible since
+            // we already type checked, but that the target is not assignable
             errors.add(
                 IncompatibleAssignment(exp, val.typeString, ret.typeString));
             return ConditionalGroup([]);
