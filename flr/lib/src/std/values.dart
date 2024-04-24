@@ -759,7 +759,9 @@ class LogicStructType extends LTVal {
   }
 
   @override
-  int get width => fields.values.map((e) => e.width).reduce((a, b) => a + b);
+  int get width => fields.isEmpty
+      ? 0
+      : fields.values.map((e) => e.width).reduce((a, b) => a + b);
 
   @override
   StructInstance instantiate(String? name) {
