@@ -44,19 +44,6 @@ class Tokenizer implements Iterator<Token> {
     requireSymbol(end);
   }
 
-  // TODO: update to handle unexpected tokens without infinite looping like above
-  void commaSeparateUntilOp(Operator end, void Function() callback) {
-    while (current is! OperatorToken ||
-        (current as OperatorToken).operator != end) {
-      callback();
-      if (current is! OperatorToken ||
-          (current as OperatorToken).operator != end) {
-        requireSymbol(Symbol.comma);
-      }
-    }
-    requireOperator(end);
-  }
-
   /// Take tokens until an unpaired right brace or a semicolon is found
   /// Useful for cleaning up after a parse error
   List<Token> takeUntil(List<Symbol> terminators) {
