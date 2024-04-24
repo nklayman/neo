@@ -1086,6 +1086,21 @@ class Int extends Bits {
 
   @override
   Val? getField(String name) {
+    NativeMethodVal signedCompare(Logic Function(Logic a, Logic b) comp) =>
+        NativeMethodVal(this, [("other", LogicValType())], LogicValType(),
+            (self, args) {
+          if ((args[0] as LogicVal).logicType != LogicIntType(width)) {
+            throw [
+              ArgumentInvariantFailure(
+                  0, "comparison must be between two equal width Ints")
+            ];
+          }
+          final a = (self as LogicVal).logic;
+          final b = (args[0] as LogicVal).logic;
+          final sa = a.slice(width - 1, width - 1);
+          final sb = b.slice(width - 1, width - 1);
+          return Bits._fromLogic(comp(a, b) ^ sa ^ sb);
+        });
     return switch (name) {
       "sextend" => NativeMethodVal(this, [("width", NatType())], LogicValType(),
             (self, args) {
@@ -1100,6 +1115,10 @@ class Int extends Bits {
           final newLogic = self.logic.signExtend(desiredWidth);
           return Int._fromLogic(newLogic);
         }),
+      "slt" => signedCompare((a, b) => a.lt(b)),
+      "slte" => signedCompare((a, b) => a.lte(b)),
+      "sgt" => signedCompare((a, b) => a.gt(b)),
+      "sgte" => signedCompare((a, b) => a.gte(b)),
       _ => super.getField(name),
     };
   }
