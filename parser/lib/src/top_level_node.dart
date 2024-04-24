@@ -9,6 +9,10 @@ sealed class TopLevelNode {
   TopLevelNode(this.name, this.span);
 }
 
+mixin ParameterizableType on TopLevelNode {
+  List<(String, IdentifierExpression)> get parameters;
+}
+
 class ParsedImportStatement extends TopLevelNode {
   final String path;
   final Map<IdentifierExpression, IdentifierExpression> imports;
@@ -23,7 +27,7 @@ class ParsedImportStatement extends TopLevelNode {
 class ParsedEnum extends TopLevelNode {
   final Map<String, int> values;
 
-  ParsedEnum(String name, FileSpan span, this.values) : super(name, span);
+  ParsedEnum(super.name, super.span, this.values);
 
   @override
   String toString() {
@@ -32,12 +36,14 @@ class ParsedEnum extends TopLevelNode {
   }
 }
 
-class ParsedStruct extends TopLevelNode {
+class ParsedStruct extends TopLevelNode with ParameterizableType {
+  @override
+  final List<(String, IdentifierExpression)> parameters;
   final Map<String, Expression> fields;
   final Map<String, ({Expression type, Expression getter})> getters;
 
-  ParsedStruct(String name, FileSpan span, this.fields, this.getters)
-      : super(name, span);
+  ParsedStruct(
+      super.name, super.span, this.parameters, this.fields, this.getters);
 
   @override
   String toString() {
@@ -47,10 +53,12 @@ class ParsedStruct extends TopLevelNode {
   }
 }
 
-class ParsedUnion extends TopLevelNode {
+class ParsedUnion extends TopLevelNode with ParameterizableType {
+  @override
+  final List<(String, IdentifierExpression)> parameters;
   final List<(String, Expression?)> variants;
 
-  ParsedUnion(String name, FileSpan span, this.variants) : super(name, span);
+  ParsedUnion(super.name, super.span, this.parameters, this.variants);
 
   @override
   String toString() {
@@ -61,12 +69,12 @@ class ParsedUnion extends TopLevelNode {
   }
 }
 
-class ParsedInterface extends TopLevelNode {
+class ParsedInterface extends TopLevelNode with ParameterizableType {
+  @override
+  final List<(String, IdentifierExpression)> parameters;
   final Map<String, ({bool isOut, Expression type})> fields;
-  final List<String> genericTypeArgs;
 
-  ParsedInterface(String name, FileSpan span, this.fields, this.genericTypeArgs)
-      : super(name, span);
+  ParsedInterface(super.name, super.span, this.parameters, this.fields);
 
   @override
   String toString() {
@@ -84,8 +92,7 @@ class ParsedModule extends TopLevelNode {
   final bool isTop;
 
   ParsedModule(
-      String name, FileSpan span, this.isTop, this.parameters, this.statements)
-      : super(name, span);
+      super.name, super.span, this.parameters, this.isTop, this.statements);
 
   @override
   String toString() {

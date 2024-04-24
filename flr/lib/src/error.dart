@@ -278,7 +278,7 @@ class UnknownField extends FlrError {
       IdentifierExpression field, String structName)
       : super._(
             'Unknown field',
-            'The field "${field.value}" does not exist on struct $structName.',
+            'The field "${field.value}" does not exist on $structName.',
             field,
             1);
 }
@@ -298,15 +298,6 @@ class ArgumentCountMistmatch extends FlrError {
 class ArgumentInvariantError extends FlrError {
   ArgumentInvariantError(SyntaxNode rootNode, String message)
       : super._('Argument invariant error', message, rootNode, 1);
-}
-
-class TooManyGenericTypeArgs extends FlrError {
-  TooManyGenericTypeArgs(SyntaxNode rootNode, int expected, int actual)
-      : super._(
-            'Too many generic type arguments',
-            'Expected $expected generic type arguments, but got $actual.',
-            rootNode,
-            1);
 }
 
 class MissingGenericTypeArg extends FlrError {

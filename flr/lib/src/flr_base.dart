@@ -33,29 +33,15 @@ class FlrCompiler {
     final (parseErrors, parsedItems) = parseFile(contents, uri);
     for (final parsedItem in parsedItems.values) {
       switch (parsedItem) {
+        // TODO: duplicate names
         case ParsedEnum():
           fileScope[parsedItem.name] = LogicEnumValType(parsedItem);
-        case ParsedUnion():
-          fileScope[parsedItem.name] = LogicUnionType.fromParsed(
-              instantiationErrors, fileScope, parsedItem);
-        case ParsedStruct():
-          fileScope[parsedItem.name] = LogicStructType.fromParsed(
-              instantiationErrors, fileScope, parsedItem);
-        case ParsedInterface():
-          fileScope[parsedItem.name] = InterfaceReferenceVal.fromParsed(
+        case ParameterizableType():
+          fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
               instantiationErrors, fileScope, parsedItem);
         case ParsedModule():
-          final List<(String, MetaType)> parameters = [];
-          bool hasInvalidParameter = false;
-          for (final (name, type) in parsedItem.parameters) {
-            final resolvedType = resolveMetaType(instantiationErrors, type);
-            if (resolvedType == null) {
-              hasInvalidParameter = true;
-            } else {
-              parameters.add((name, resolvedType));
-            }
-          }
-          // TODO: duplicate names
+          final (parameters, hasInvalidParameter) =
+              resolveParams(instantiationErrors, parsedItem.parameters);
           fileScope[parsedItem.name] = hasInvalidParameter
               ? Invalid()
               : ModuleReferenceVal(parsedItem, fileScope, parameters);

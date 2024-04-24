@@ -2,7 +2,16 @@ import 'values.dart';
 import 'meta_types.dart';
 
 VariableScope makeDefaultScope() {
-  return {
+  var optionFn = MemoizedFnVal(
+      [("data", LTType())],
+      LTType(),
+      (args) => LogicUnionType(
+          "Option",
+          {"Valid": (1, args[0] as LTVal), "Invalid": (0, null)},
+          [("data", args[0])]));
+  final base = {
+    // TODO: should these functions be memoized? Then type comparison would be
+    // object identity instead of checking widths
     "Bits": NativeFnVal([("width", NatType())], LTType(),
         (args) => LogicBitsType((args[0] as NatVal).value)),
     "Int": NativeFnVal([("width", NatType())], LTType(),
@@ -15,5 +24,20 @@ VariableScope makeDefaultScope() {
               (args[0] as LTVal),
               (args[1] as NatVal).value,
             )),
+    "Decoupled": MemoizedFnVal(
+        [("data", LTType())],
+        InterfaceReferenceType(),
+        (args) => InterfaceReferenceVal(
+            {
+              "ready": (isOut: false, type: LogicBitsType(1)),
+              "req": (
+                isOut: true,
+                type: optionFn.callUnchecked([], [args[0]]) as LTVal
+              ),
+            },
+            "Decoupled",
+            [("data", args[0])])),
+    "Option": optionFn,
   };
+  return base;
 }

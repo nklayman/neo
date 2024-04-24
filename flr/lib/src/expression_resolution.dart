@@ -159,8 +159,8 @@ Val _resolveBasicExpressionUntyped(
       for (final (fieldName, valueExp) in exp.fields) {
         final field = struct.fields[fieldName.value];
         if (field == null) {
-          errors.add(
-              UnknownField.staticInstantiation(fieldName, struct.structName));
+          errors.add(UnknownField.staticInstantiation(
+              fieldName, struct.logicTypeString));
           return Invalid();
         }
         // If no value is provided, we use the field name as the value

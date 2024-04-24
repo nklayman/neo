@@ -53,28 +53,20 @@ class ModuleReferenceType extends FnType {
 // It's a function that takes the parent module and direction (in form of isConsumer bool)
 // It should be automatically called by syntax sugar for declarations
 class InterfaceReferenceType extends FnType {
-  // We need a better way to identify objects, just the name isn't enough
-  // Objects can have the same name in different files, and this doesn't account
-  // for parameterized arguments
-  // Same applies for structs (and enums once tagged unions are implemented)
-  // We also have to consider that currently, users cannot represent types with parameters
-  // So either we have to complicate the meta type system significantly, or we
-  // can rely on function arg invariants, which means the type shouldn't contain any data
-  final String name;
-
-  InterfaceReferenceType(this.name)
+  InterfaceReferenceType()
       : super([ModuleInstanceType(), BoolType()], LTType());
 
   @override
-  String get typeString => 'interface "$name"';
+  String get typeString => 'Interface';
 
-  // TODO: if a parameterized interface is instantiated with the same
-  // parameters, should it be the same type? (relates to above comment)
+  // We want to check based on identity as parameterized interfaces are created
+  // by a memoized function, so all instances with the same parameters are the
+  // same object
   @override
   bool operator ==(Object other) => identical(this, other);
 
   @override
-  int get hashCode => name.hashCode;
+  int get hashCode => identityHashCode(this);
 }
 
 class BoolType implements MetaType {
@@ -148,11 +140,29 @@ class InterfaceInstanceType extends MetaType {
   int get hashCode => 0;
 }
 
+(List<(String, MetaType)>, bool) resolveParams(
+    List<FlrError> errors, List<(String, IdentifierExpression)> parameters) {
+  final List<(String, MetaType)> resolved = [];
+  bool hasInvalidParameter = false;
+  for (final (name, type) in parameters) {
+    final resolvedType = resolveMetaType(errors, type);
+    if (resolvedType == null) {
+      hasInvalidParameter = true;
+    } else {
+      resolved.add((name, resolvedType));
+    }
+  }
+  return (resolved, hasInvalidParameter);
+}
+
 MetaType? resolveMetaType(List<FlrError> errors, IdentifierExpression exp) {
-  if (exp.value == 'Nat') {
-    return NatType();
-  } else {
-    errors.add(UnknownType(exp));
-    return null;
+  switch (exp.value) {
+    case 'Nat':
+      return NatType();
+    case 'LogicType':
+      return LTType();
+    default:
+      errors.add(UnknownType(exp));
+      return null;
   }
 }

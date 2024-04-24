@@ -4,7 +4,6 @@ import 'package:collection/collection.dart';
 import 'package:flr/flr.dart';
 import 'package:flr/src/expression_resolution.dart';
 import 'package:flr_parser/flr_parser.dart';
-import 'package:meta/meta.dart';
 import 'package:rohd/rohd.dart';
 
 import 'meta_types.dart';
@@ -110,14 +109,6 @@ sealed class LTVal with MetaVal {
       _ => null,
     };
   }
-
-  @override
-  @mustBeOverridden
-  operator ==(Object other);
-
-  @override
-  @mustBeOverridden
-  int get hashCode;
 }
 
 class ArgumentInvariantFailure {
@@ -188,6 +179,93 @@ class NativeFnVal extends FnVal {
   }
 }
 
+class ListWithEqualityCompare {
+  final List<Val> _list;
+
+  ListWithEqualityCompare(this._list);
+
+  @override
+  bool operator ==(Object other) {
+    if (other is ListWithEqualityCompare) {
+      return ListEquality().equals(_list, other._list);
+    }
+    return false;
+  }
+
+  @override
+  int get hashCode => ListEquality().hash(_list);
+}
+
+class MemoizedFnVal extends FnVal {
+  final MetaVal Function(List<Val>) compute;
+  // This cache isn't for performance, it's so that every generic type
+  // instantiation with the same parameters is the same object. This means logic
+  // type equality is just object identicality.
+  final Map<ListWithEqualityCompare, Val?> _cache = {};
+
+  MemoizedFnVal(super.parameters, super.returnType, this.compute);
+
+  @override
+  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
+    final cacheArgs = ListWithEqualityCompare(args);
+    if (_cache.containsKey(cacheArgs)) {
+      return _cache[cacheArgs];
+    } else {
+      final result = compute(args);
+      _cache[cacheArgs] = result;
+      return result;
+    }
+  }
+}
+
+Val resolveParameterizableTypeDeclaration(List<FlrError> errors,
+    VariableScope fileScope, ParameterizableType declaration) {
+  final parameters = declaration.parameters;
+
+  MetaVal instantiate(List<Val> args) {
+    final namedParameters =
+        args.mapIndexed((i, v) => (parameters[i].$1, v)).toList();
+    final scope = Map.of(fileScope);
+    for (final (i, arg) in args.indexed) {
+      scope[parameters[i].$1] = arg;
+    }
+    return switch (declaration) {
+      ParsedUnion() =>
+        LogicUnionType.fromParsed(errors, scope, declaration, namedParameters),
+      ParsedStruct() =>
+        LogicStructType.fromParsed(errors, scope, declaration, namedParameters),
+      ParsedInterface() => InterfaceReferenceVal.fromParsed(
+          errors, scope, declaration, namedParameters),
+      _ => throw "unreachable",
+    };
+  }
+
+  if (parameters.isEmpty) {
+    // If there are no paraemeters, we just instantiate the type here and return it
+    return instantiate([]);
+  } else {
+    final (resolved, hasInvalidParameter) = resolveParams(errors, parameters);
+
+    return hasInvalidParameter
+        ? Invalid()
+        : MemoizedFnVal(
+            resolved,
+            declaration is ParsedInterface
+                ? InterfaceReferenceType()
+                : LTType(),
+            instantiate);
+  }
+}
+
+mixin UserDefinedType on MetaVal {
+  String get name;
+  List<(String, Val)> get parameters;
+
+  String get nameWithParameters => parameters.isEmpty
+      ? name
+      : "$name(${parameters.map((e) => "${e.$1} = ${e.$2}").join(", ")})";
+}
+
 class NativeMethodVal extends NativeFnVal {
   final Val self;
 
@@ -250,19 +328,36 @@ class ModuleReferenceVal extends FnVal {
   }
 }
 
-class InterfaceReferenceVal extends FnVal {
-  final fields = <String, ({bool isOut, LTVal type})>{};
+class InterfaceReferenceVal extends FnVal with UserDefinedType {
+  @override
+  final String name;
+  @override
+  final List<(String, Val)> parameters;
+  @override
+  // This is a bit of a lie as there is one interface type, not one for each
+  // interface. However, to users it appears that each one is its own type.
+  String get typeString => "interface $nameWithParameters";
 
-  InterfaceReferenceVal.fromParsed(
-      List<FlrError> errors, VariableScope scope, ParsedInterface parsed)
+  final Map<String, ({bool isOut, LTVal type})> fields;
+
+  InterfaceReferenceVal(this.fields, this.name, this.parameters)
       : super([("parent", ModuleInstanceType()), ("is_consumer", BoolType())],
-            InterfaceInstanceType()) {
+            InterfaceInstanceType());
+
+  factory InterfaceReferenceVal.fromParsed(
+      List<FlrError> errors,
+      VariableScope scope,
+      ParsedInterface parsed,
+      List<(String, Val)> parameters) {
+    final fields = <String, ({bool isOut, LTVal type})>{};
     for (final MapEntry(key: name, value: field) in parsed.fields.entries) {
       final type = resolveBasicExpression<LTVal>(errors, scope, field.type);
       if (type != null) {
         fields[name] = (isOut: field.isOut, type: type);
       }
     }
+
+    return InterfaceReferenceVal(fields, parsed.name, parameters);
   }
 
   @override
@@ -412,6 +507,17 @@ class NatVal with MetaVal {
       _ => null,
     };
   }
+
+  @override
+  operator ==(Object other) {
+    return other is NatVal && other.value == value;
+  }
+
+  @override
+  int get hashCode => value.hashCode;
+
+  @override
+  String toString() => value.toString();
 }
 
 class BoolVal with MetaVal {
@@ -460,6 +566,17 @@ class BoolVal with MetaVal {
       _ => null,
     };
   }
+
+  @override
+  operator ==(Object other) {
+    return other is BoolVal && other.value == value;
+  }
+
+  @override
+  int get hashCode => value.hashCode;
+
+  @override
+  String toString() => value.toString();
 }
 
 class LogicBitsType extends LTVal {
@@ -630,8 +747,11 @@ class LogicEnumValType extends LTVal {
   int get hashCode => enumRef.hashCode;
 }
 
-class LogicUnionType extends LTVal {
+class LogicUnionType extends LTVal with UserDefinedType {
+  @override
   final String name;
+  @override
+  final List<(String, Val)> parameters;
   final Map<String, (int, LTVal?)> variants;
   final int dataWidth;
   final int tagWidth;
@@ -639,17 +759,17 @@ class LogicUnionType extends LTVal {
   @override
   int get width => dataWidth + tagWidth;
   @override
-  String get logicTypeString => 'union $name';
+  String get logicTypeString => 'union $nameWithParameters';
 
-  LogicUnionType(this.name, this.variants)
+  LogicUnionType(this.name, this.variants, this.parameters)
       : dataWidth = variants.values.map((e) => e.$2?.width ?? 0).reduce(max),
         // TODO: What happens when there's one variant?
         tagWidth = (variants.length - 1).bitLength,
         hasMultipleDataVariants =
             variants.values.where((e) => e.$2 != null).length > 1;
 
-  factory LogicUnionType.fromParsed(
-      List<FlrError> errors, VariableScope scope, ParsedUnion union) {
+  factory LogicUnionType.fromParsed(List<FlrError> errors, VariableScope scope,
+      ParsedUnion union, List<(String, Val)> parameters) {
     final Map<String, (int, LTVal?)> variants = {};
     for (final (i, (name, exp)) in union.variants.indexed) {
       LTVal? dataType;
@@ -658,7 +778,7 @@ class LogicUnionType extends LTVal {
       }
       variants[name] = (i, dataType);
     }
-    return LogicUnionType(union.name, variants);
+    return LogicUnionType(union.name, variants, parameters);
   }
 
   @override
@@ -705,30 +825,23 @@ class LogicUnionType extends LTVal {
       return null;
     }
   }
-
-  @override
-  operator ==(Object other) {
-    // TODO: name equality (preferrably file too, not just name)
-    return other is LogicUnionType &&
-        MapEquality().equals(variants, other.variants);
-  }
-
-  @override
-  int get hashCode => variants.hashCode;
 }
 
-class LogicStructType extends LTVal {
+class LogicStructType extends LTVal with UserDefinedType {
+  @override
+  final String name;
+  @override
+  final List<(String, Val)> parameters;
   final Map<String, LTVal> fields;
   final Map<String, Expression> getters;
   final VariableScope fileScope;
-  final String structName;
 
   @override
-  String get logicTypeString => 'struct $structName';
+  String get logicTypeString => 'struct $nameWithParameters';
 
-  LogicStructType.fromParsed(
-      List<FlrError> errors, this.fileScope, ParsedStruct struct)
-      : structName = struct.name,
+  LogicStructType.fromParsed(List<FlrError> errors, this.fileScope,
+      ParsedStruct struct, this.parameters)
+      : name = struct.name,
         fields = {},
         getters = {} {
     // TODO: make fields/getters accessible as invalid to prevent double errors?
@@ -803,15 +916,6 @@ class LogicStructType extends LTVal {
   Val? unaryOperation(Operator op) {
     return null;
   }
-
-  @override
-  operator ==(Object other) {
-    // Structs have to be of same type
-    return identical(this, other);
-  }
-
-  @override
-  int get hashCode => fields.hashCode;
 }
 
 class LogicArrayType extends LTVal {

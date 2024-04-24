@@ -138,6 +138,8 @@ class Parser {
       return null;
     }
 
+    final parameters = _parseParameters();
+
     final entries = <(String, Expression?)>[];
     _tokenizer.requireSymbol(Symbol.leftBrace);
     _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
@@ -154,7 +156,7 @@ class Parser {
       }
     });
 
-    return ParsedUnion(name, spanToEnd(start), entries);
+    return ParsedUnion(name, spanToEnd(start), parameters, entries);
   }
 
   ParsedStruct? _tryParseStruct() {
@@ -167,6 +169,8 @@ class Parser {
     if (name == null) {
       return null;
     }
+
+    final parameters = _parseParameters();
 
     final fields = <String, Expression>{};
     final getters = <String, ({Expression type, Expression getter})>{};
@@ -202,7 +206,7 @@ class Parser {
       fields[fieldName] = fieldType;
     });
 
-    return ParsedStruct(name, spanToEnd(start), fields, getters);
+    return ParsedStruct(name, spanToEnd(start), parameters, fields, getters);
   }
 
   ParsedInterface? _tryParseInterface() {
@@ -216,16 +220,7 @@ class Parser {
       return null;
     }
 
-    final genericTypeArgs = <String>[];
-    if (_tokenizer.takeIfOperator(Operator.lessThan)) {
-      do {
-        final param = _tokenizer.takeIdent();
-        if (param != null) {
-          genericTypeArgs.add(param.value);
-        }
-      } while (_tokenizer.takeIfSymbol(Symbol.comma));
-      _tokenizer.requireOperator(Operator.greaterThan);
-    }
+    final parameters = _parseParameters();
 
     final fields = <String, ({bool isOut, Expression type})>{};
     if (_tokenizer.requireSymbol(Symbol.leftBrace)) {
@@ -248,7 +243,7 @@ class Parser {
         fields[fieldName.value] = (isOut: isOut, type: fieldType);
       });
 
-      return ParsedInterface(name, spanToEnd(start), fields, genericTypeArgs);
+      return ParsedInterface(name, spanToEnd(start), parameters, fields);
     }
 
     return null;
@@ -286,31 +281,13 @@ class Parser {
 
     final name = _tokenizer.takeIdent()?.value;
 
-    // TODO: named, optional parameters like dart has for functions
-    final parameters = <(String, IdentifierExpression)>[];
-
-    if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
-      _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
-        final param = _tokenizer.takeIdent();
-
-        if (param != null) {
-          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-            final paramType = _tokenizer.takeIdent();
-            if (paramType != null) {
-              parameters.add((param.value, IdentifierExpression(paramType)));
-            }
-          } else {
-            _tokenizer.errors.add(MissingTypeParameter(param.span));
-          }
-        }
-      });
-    }
+    final parameters = _parseParameters();
 
     final exp = _parseExpression();
     if (exp is BlockExpression) {
       if (name != null) {
         return ParsedModule(
-            name, spanToEnd(start), isTop, parameters, exp.statements);
+            name, spanToEnd(start), parameters, isTop, exp.statements);
       }
     } else {
       _tokenizer.errors.add(MissingModuleBody(exp.span));
@@ -408,6 +385,29 @@ class Parser {
     }
 
     return null;
+  }
+
+  List<(String, IdentifierExpression)> _parseParameters() {
+    // TODO: named, optional parameters like dart has for functions
+    final parameters = <(String, IdentifierExpression)>[];
+
+    if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+      _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
+        final param = _tokenizer.takeIdent();
+
+        if (param != null) {
+          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+            final paramType = _tokenizer.takeIdent();
+            if (paramType != null) {
+              parameters.add((param.value, IdentifierExpression(paramType)));
+            }
+          } else {
+            _tokenizer.errors.add(MissingTypeParameter(param.span));
+          }
+        }
+      });
+    }
+    return parameters;
   }
 
   Expression _parseExpression(
