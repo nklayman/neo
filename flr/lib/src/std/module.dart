@@ -174,8 +174,8 @@ class ModuleInstanceVal extends Module with MetaVal {
             resolveBasicExpression<InterfaceReferenceVal>(
                 errors, _modScope, statement.type);
         if (interfaceInstantiationFn != null) {
-          final interfaceInstance = interfaceInstantiationFn
-              .callUnchecked(errors, [this, BoolVal(statement.isConsumer)]);
+          final interfaceInstance =
+              interfaceInstantiationFn.instantiate(this, statement.isConsumer);
           _modScope[statement.name] = interfaceInstance;
           interfaces[statement.name] = interfaceInstance;
         }

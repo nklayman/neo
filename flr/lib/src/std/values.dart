@@ -328,7 +328,9 @@ class ModuleReferenceVal extends FnVal {
   }
 }
 
-class InterfaceReferenceVal extends FnVal with UserDefinedType {
+class InterfaceReferenceVal with MetaVal, UserDefinedType {
+  @override
+  final MetaType type = InterfaceReferenceType();
   @override
   final String name;
   @override
@@ -340,9 +342,7 @@ class InterfaceReferenceVal extends FnVal with UserDefinedType {
 
   final Map<String, ({bool isOut, LTVal type})> fields;
 
-  InterfaceReferenceVal(this.fields, this.name, this.parameters)
-      : super([("parent", ModuleInstanceType()), ("is_consumer", BoolType())],
-            InterfaceInstanceType());
+  InterfaceReferenceVal(this.fields, this.name, this.parameters);
 
   factory InterfaceReferenceVal.fromParsed(
       List<FlrError> errors,
@@ -360,10 +360,23 @@ class InterfaceReferenceVal extends FnVal with UserDefinedType {
     return InterfaceReferenceVal(fields, parsed.name, parameters);
   }
 
+  InterfaceInstanceVal instantiate(Module mod, bool isConsumer) {
+    return InterfaceInstanceVal(mod, isConsumer, this);
+  }
+
   @override
-  InterfaceInstanceVal callUnchecked(List<FlrError> errors, List<Val> args) {
-    return InterfaceInstanceVal(
-        (args[0] as ModuleInstanceVal), (args[1] as BoolVal).value, this);
+  Val? getField(String name) {
+    return null;
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
   }
 }
 
