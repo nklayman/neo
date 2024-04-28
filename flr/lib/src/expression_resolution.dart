@@ -269,16 +269,9 @@ Val? _resolveBasicExpressionUntyped(
           expectedType: typeHint);
       final falseValue = resolveBasicExpression<LogicVal>(
           errors, scope, exp.falseValue,
-          expectedType: typeHint);
+          expectedType: typeHint ?? trueValue?.type);
 
       if (condition == null || trueValue == null || falseValue == null) {
-        return null;
-      } else if (!trueValue.isTypeEquivalent(falseValue)) {
-        // TODO: How to handle type heirarchy here?
-        // If true is Bits and false is Int, this will error
-        // This means number literals may need to be casted to bits manually
-        errors.add(IncorrectType(
-            exp.falseValue, trueValue.typeString, falseValue.typeString));
         return null;
       } else {
         final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);
