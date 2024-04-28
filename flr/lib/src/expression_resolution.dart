@@ -1,4 +1,6 @@
+import 'package:collection/collection.dart';
 import 'package:flr/src/error.dart';
+import 'package:flr/src/std/meta_types.dart';
 import 'package:flr/src/std/values.dart';
 import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
@@ -6,45 +8,36 @@ import 'package:rohd/rohd.dart';
 
 LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
     Expression exp, LTVal expectedType) {
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp,
-      expectedLogicType: expectedType);
-  if (ret is Invalid) {
-    return null;
-  } else if (ret is LogicVal && ret.logicType == expectedType) {
-    return ret;
-  } else {
-    errors
-        .add(IncorrectType(exp, expectedType.logicTypeString, ret.typeString));
-    return null;
-  }
+  return resolveBasicExpression<LogicVal>(errors, scope, exp,
+      expectedType: LogicValType(expectedType));
 }
 
 Expected? resolveBasicExpression<Expected extends Val>(
     List<FlrError> errors, VariableScope scope, Expression exp,
-    {LTVal? inferHint}) {
+    {MetaType? expectedType}) {
   // The infer hint is for union construction which is parsed as a function
   // call, in which the fn var may be an inferred union type.
   // TODO: should we indicate that we are looking for a fn, not the actual type?
   final ret = _resolveBasicExpressionUntyped(errors, scope, exp,
-      expectedLogicType: inferHint);
-  if (ret is Expected) {
+      typeHint: expectedType);
+  if (ret is Expected && (expectedType == null || ret.type == expectedType)) {
     return ret;
   } else {
-    if (ret is! Invalid) {
-      // This generally works alright, but might deserve improvement eventually
-      var expectedType = Expected.toString().replaceAll(RegExp(r"Val$"), "");
-      errors.add(IncorrectType(exp, expectedType, ret.typeString));
+    if (ret != null) {
+      var expected = expectedType?.typeString ??
+          // This generally works alright, but might deserve improvement eventually
+          Expected.toString().replaceAll(RegExp(r"Val$"), "");
+      errors.add(IncorrectType(exp, expected, ret.typeString));
     }
     return null;
   }
 }
 
-// TODO: Should this be able to return invalid?
-// I think returning null would work instead and would make Invalid's mocking of Val unnecessary
-// Then invalid would only exist in scopes and struct/interface defs
-Val _resolveBasicExpressionUntyped(
+// This is sepearate from resolveBasicExpression because it's easier to short
+// circuit by returning. It isn't used anywhere else
+Val? _resolveBasicExpressionUntyped(
     List<FlrError> errors, VariableScope scope, Expression exp,
-    {LTVal? expectedLogicType}) {
+    {MetaType? typeHint}) {
   switch (exp) {
     case NumberExpression():
       if (exp.width != null) {
@@ -56,24 +49,29 @@ Val _resolveBasicExpressionUntyped(
         return LogicIntType(logic.width).instantiateFromLogic(logic);
       } else if (exp.value == 0 || exp.value == 1) {
         // 0 and 1 don't require width specifier to be a hardware value, so we
-        // don't immediately know if it's a hardware value or a meta value
-        return AmbiguousZeroOrOne(exp.value == 1);
+        // need to infer the type.
+        if (typeHint is LogicValType) {
+          return LogicBitsType(1).instantiateFromLogic(Const(exp.value));
+        } else {
+          // We default to a nat since the user can always force the type to be a bit
+          return NatVal(exp.value);
+        }
       } else {
         return NatVal(exp.value);
       }
     case BitStringExpression():
       if (RegExp(r"[^01xz]").hasMatch(exp.value)) {
         errors.add(InvalidBitString(exp));
-        return Invalid();
+        return null;
       }
       final logic = Const(LogicValue.ofString(exp.value));
       return LogicIntType(logic.width).instantiateFromLogic(logic);
     case IdentifierExpression():
       if (scope.containsKey(exp.value)) {
-        return scope[exp.value]!;
+        return scope[exp.value];
       } else {
         errors.add(UnknownIdentifier(exp));
-        return Invalid();
+        return null;
       }
     case IndexExpression():
       final base = _resolveBasicExpressionUntyped(errors, scope, exp.base);
@@ -82,8 +80,8 @@ Val _resolveBasicExpressionUntyped(
       // expensive. A dynamicIndex function that makes the necessary muxes would
       // be useful though.
       final index = resolveBasicExpression<NatVal>(errors, scope, exp.index);
-      if (index == null) {
-        return Invalid();
+      if (index == null || base == null) {
+        return null;
       }
 
       try {
@@ -95,48 +93,75 @@ Val _resolveBasicExpressionUntyped(
           case IndexFailureReason.outOfBounds:
             errors.add(IndexOutOfBounds(exp, index.value));
         }
-        return Invalid();
+        return null;
       }
     case FieldAccessExpression():
-      final Val base;
+      final Val? base;
       if (exp.base != null) {
         base = _resolveBasicExpressionUntyped(errors, scope, exp.base!);
       } else {
-        if (expectedLogicType == null ||
-            (expectedLogicType is! LogicEnumValType &&
-                expectedLogicType is! LogicUnionType)) {
-          errors.add(CannotInferEnum(exp));
-          return Invalid();
+        if (typeHint is LogicValType &&
+            typeHint.logicType is LogicEnumValType) {
+          base = typeHint.logicType!;
         } else {
-          base = expectedLogicType;
+          errors.add(CannotInfer(exp, "Enum"));
+          return null;
         }
+      }
+      if (base == null) {
+        return null;
       }
       final ret = base.getField(exp.field);
       if (ret != null) {
         return ret;
       } else {
         errors.add(UnknownField(exp, base.typeString));
-        return Invalid();
+        return null;
       }
     case FunctionCallExpression():
-      final fn = resolveBasicExpression<FnVal>(errors, scope, exp.fn,
-          inferHint: expectedLogicType);
+      final fnExp = exp.fn;
+      final FnVal? fn;
+      if (fnExp is FieldAccessExpression && fnExp.base == null) {
+        // Inferring union variants
+        if (typeHint is LogicValType && typeHint.logicType is LogicUnionType) {
+          final variant =
+              (typeHint.logicType as LogicUnionType).variants[fnExp.field];
+          if (variant == null) {
+            errors.add(UnknownField(fnExp, typeHint.typeString));
+            return null;
+          } else {
+            fn = UnionVarientVar(
+                typeHint.logicType as LogicUnionType, variant.$1, variant.$2);
+          }
+        } else {
+          errors.add(CannotInfer(exp, "Union"));
+          fn = null;
+        }
+      } else {
+        fn = resolveBasicExpression<FnVal>(errors, scope, exp.fn);
+      }
       if (fn == null) {
-        return Invalid();
+        return null;
       }
       final args = exp.args
-          .map((e) => _resolveBasicExpressionUntyped(errors, scope, e))
+          .mapIndexed((i, e) => resolveBasicExpression(errors, scope, e,
+              expectedType: fn!.type.args.elementAtOrNull(i)))
           .toList();
-      if (args.any((e) => e is Invalid)) {
-        return Invalid();
+      if (args.length != fn.type.args.length) {
+        errors.add(
+            ArgumentCountMistmatch(exp, fn.type.args.length, exp.args.length));
+        return null;
+      }
+      if (args.contains(null)) {
+        return null;
       }
       try {
-        return fn.call(errors, args, exp) ?? Invalid();
+        return fn.call(errors, args.nonNulls.toList());
       } on List<ArgumentInvariantFailure> catch (argErrors) {
         // Attach the invariant errors to the call site expression
         errors.addAll(
             argErrors.map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
-        return Invalid();
+        return null;
       }
     case StructInstantiationExpression():
       final LogicStructType? struct;
@@ -144,16 +169,15 @@ Val _resolveBasicExpressionUntyped(
         struct =
             resolveBasicExpression<LogicStructType>(errors, scope, exp.struct!);
       } else {
-        if (expectedLogicType == null ||
-            expectedLogicType is! LogicStructType) {
-          errors.add(CannotInferStruct(exp));
-          return Invalid();
+        if (typeHint is LogicValType && typeHint.logicType is LogicStructType) {
+          struct = typeHint.logicType as LogicStructType;
         } else {
-          struct = expectedLogicType;
+          errors.add(CannotInfer(exp, "Struct"));
+          return null;
         }
       }
       if (struct == null) {
-        return Invalid();
+        return null;
       }
       final fields = <(String, LogicVal)>[];
       for (final (fieldName, valueExp) in exp.fields) {
@@ -161,7 +185,7 @@ Val _resolveBasicExpressionUntyped(
         if (field == null) {
           errors.add(UnknownField.staticInstantiation(
               fieldName, struct.logicTypeString));
-          return Invalid();
+          return null;
         }
         // If no value is provided, we use the field name as the value
         final value =
@@ -179,6 +203,9 @@ Val _resolveBasicExpressionUntyped(
       final op = exp.operator;
       final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);
       final right = _resolveBasicExpressionUntyped(errors, scope, exp.right);
+      if (left == null || right == null) {
+        return null;
+      }
       Val? opResult = left.operation(op, right);
 
       if (opResult != null) {
@@ -186,30 +213,35 @@ Val _resolveBasicExpressionUntyped(
       } else {
         errors.add(UnsupportedOperator(exp, operatorSymbols[exp.operator]!,
             left.typeString, right.typeString));
-        return Invalid();
+        return null;
       }
     case UnaryOperatorExpression():
       final op = exp.operator;
       final expVal = _resolveBasicExpressionUntyped(errors, scope, exp.exp);
+      if (expVal == null) {
+        return null;
+      }
       final opResult = expVal.unaryOperation(op);
       if (opResult != null) {
         return opResult;
       } else {
         errors.add(UnsupportedOperator(
             exp, operatorSymbols[exp.operator]!, expVal.typeString, null));
-        return Invalid();
+        return null;
       }
     case SelectExpression():
       final value = _resolveBasicExpressionUntyped(errors, scope, exp.value);
-      if (value is Bits) {
+      if (value == null) {
+        return null;
+      } else if (value is Bits) {
         final toSwizzle = <Logic>[];
         for (final r in exp.selections) {
           if (r.$1 >= value.logic.width) {
             errors.add(SelectOutOfBounds(exp, r.$1, value.logic.width));
-            return Invalid();
+            return null;
           } else if (r.$2 != null && r.$2! >= value.logic.width) {
             errors.add(SelectOutOfBounds(exp, r.$2!, value.logic.width));
-            return Invalid();
+            return null;
           } else if (r.$2 != null) {
             toSwizzle.add(value.logic.slice(r.$1, r.$2!));
           } else {
@@ -225,27 +257,29 @@ Val _resolveBasicExpressionUntyped(
         }
       } else {
         errors.add(SelectNotSupported(exp, value.typeString));
-        return Invalid();
+        return null;
       }
 
     // TODO: meta ternaries?
     case TernaryExpression():
       final condition = resolveLogicExpression(
           errors, scope, exp.condition, LogicBitsType(1));
-      final trueValue =
-          resolveBasicExpression<LogicVal>(errors, scope, exp.trueValue);
-      final falseValue =
-          resolveBasicExpression<LogicVal>(errors, scope, exp.falseValue);
+      final trueValue = resolveBasicExpression<LogicVal>(
+          errors, scope, exp.trueValue,
+          expectedType: typeHint);
+      final falseValue = resolveBasicExpression<LogicVal>(
+          errors, scope, exp.falseValue,
+          expectedType: typeHint);
 
       if (condition == null || trueValue == null || falseValue == null) {
-        return Invalid();
+        return null;
       } else if (!trueValue.isTypeEquivalent(falseValue)) {
         // TODO: How to handle type heirarchy here?
         // If true is Bits and false is Int, this will error
         // This means number literals may need to be casted to bits manually
         errors.add(IncorrectType(
             exp.falseValue, trueValue.typeString, falseValue.typeString));
-        return Invalid();
+        return null;
       } else {
         final muxed = mux(condition.logic, trueValue.logic, falseValue.logic);
         return trueValue.logicType.instantiateFromLogic(muxed);
@@ -256,8 +290,8 @@ Val _resolveBasicExpressionUntyped(
           BlockExpression() ||
           MatchExpression():
       errors.add(IllegalComplexExpression(exp));
-      return Invalid();
+      return null;
     case InvalidExpression():
-      return Invalid();
+      return null;
   }
 }

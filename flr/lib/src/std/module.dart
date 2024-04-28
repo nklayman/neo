@@ -1,8 +1,13 @@
 part of "values.dart";
 
-class ModuleInstanceVal extends Module with MetaVal {
+class FlrModule extends Module {
+  FlrModule({super.name, super.definitionName});
+}
+
+class ModuleInstanceVal extends Val {
   @override
   final type = ModuleInstanceType();
+  final Module rohdMod;
   final VariableScope _modScope;
   final Map<String, LogicVal> io = {};
   final Map<String, InterfaceInstanceVal> interfaces = {};
@@ -10,9 +15,10 @@ class ModuleInstanceVal extends Module with MetaVal {
   final errors = <FlrError>[];
 
   ModuleInstanceVal(List<FlrError> errors, this.parsedModule, this._modScope)
-      : super(name: parsedModule.name, definitionName: parsedModule.name) {
+      : rohdMod = FlrModule(
+            name: parsedModule.name, definitionName: parsedModule.name) {
     // TODO: name conflicts with "connect"?
-    _modScope["connect"] = InterfaceInstanceVal.makeConnectFn(this);
+    _modScope["connect"] = InterfaceInstanceVal.makeConnectFn(rohdMod);
     final errors_ = _flrBuild();
     errors.addAll(errors_);
   }
@@ -42,12 +48,11 @@ class ModuleInstanceVal extends Module with MetaVal {
     return errors;
   }
 
-  @override
   Future<void> build() async {
     if (errors.isNotEmpty) {
       throw "Cannot build when module has errors";
     }
-    await super.build();
+    return rohdMod.build();
   }
 
   @override
@@ -71,7 +76,7 @@ class ModuleInstanceVal extends Module with MetaVal {
             resolveBasicExpression<LTVal>(errors, _modScope, statement.type);
         if (type == null) {
           // This prevents additional errors
-          _modScope[statement.name] = Invalid();
+          _modScope[statement.name] = null;
         } else {
           switch (statement.varClass) {
             case VarClass.input:
@@ -80,21 +85,22 @@ class ModuleInstanceVal extends Module with MetaVal {
               }
 
               final name = Naming.chooseName(statement.name, null);
-              if (tryInput(name) != null) {
+              // ignore: invalid_use_of_protected_member
+              if (rohdMod.tryInput(name) != null) {
                 errors.add(DuplicateInput(statement));
               } else {
                 final (extern: extern, intern: intern) =
-                    type.instantiateInput(this, name);
+                    type.instantiateInput(rohdMod, name);
                 // TODO: how to handle name conflicts?
                 _modScope[statement.name] = intern;
                 io[statement.name] = extern;
               }
             case VarClass.output:
               final name = Naming.chooseName(statement.name, null);
-              if (tryOutput(name) != null) {
+              if (rohdMod.tryOutput(name) != null) {
                 errors.add(DuplicateOutput(statement));
               } else {
-                final output = type.instantiateOutput(this, name);
+                final output = type.instantiateOutput(rohdMod, name);
                 _modScope[statement.name] = output;
                 if (statement.value != null) {
                   final value = resolveLogicExpression(
@@ -174,8 +180,8 @@ class ModuleInstanceVal extends Module with MetaVal {
             resolveBasicExpression<InterfaceReferenceVal>(
                 errors, _modScope, statement.type);
         if (interfaceInstantiationFn != null) {
-          final interfaceInstance =
-              interfaceInstantiationFn.instantiate(this, statement.isConsumer);
+          final interfaceInstance = interfaceInstantiationFn.instantiate(
+              rohdMod, statement.isConsumer);
           _modScope[statement.name] = interfaceInstance;
           interfaces[statement.name] = interfaceInstance;
         }

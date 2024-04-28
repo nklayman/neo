@@ -1,4 +1,5 @@
 import 'package:flr/flr.dart';
+import 'package:flr/src/std/values.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:meta/meta.dart';
 
@@ -16,13 +17,13 @@ sealed class MetaType {
 
 class FnType extends MetaType {
   final List<MetaType> args;
-  final MetaType? returnType;
+  final MetaType returnType;
 
   FnType(this.args, this.returnType);
 
   @override
   String get typeString =>
-      '(${args.map((e) => e.typeString).join(', ')})${returnType == null ? "" : " -> ${returnType!.typeString}"}';
+      '(${args.map((e) => e.typeString).join(', ')}) -> ${returnType.typeString}';
 
   @override
   bool operator ==(Object other) =>
@@ -103,11 +104,20 @@ class LTType extends MetaType {
 }
 
 class LogicValType extends MetaType {
-  @override
-  String get typeString => 'LogicValue';
+  final LTVal? logicType;
+
+  LogicValType(this.logicType);
 
   @override
-  bool operator ==(Object other) => other is LogicValType;
+  String get typeString =>
+      // TODO: This formatting could probably be better
+      // Will refine when syntax for declaring logic types is decided
+      'Logic${logicType != null ? "(${logicType!.logicTypeString})" : ""}';
+
+  @override
+  bool operator ==(Object other) =>
+      other is LogicValType &&
+      (other.logicType == null || logicType == other.logicType);
 
   @override
   int get hashCode => 0;
@@ -135,6 +145,17 @@ class InterfaceInstanceType extends MetaType {
   @override
   // We rely on arg invariants to ensure that the fields are the same
   bool operator ==(Object other) => other is InterfaceInstanceType;
+
+  @override
+  int get hashCode => 0;
+}
+
+class VoidType extends MetaType {
+  @override
+  String get typeString => "Void";
+
+  @override
+  bool operator ==(Object other) => other is VoidType;
 
   @override
   int get hashCode => 0;

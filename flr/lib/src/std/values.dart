@@ -10,7 +10,7 @@ import 'meta_types.dart';
 
 part "module.dart";
 
-typedef VariableScope = Map<String, Val>;
+typedef VariableScope = Map<String, Val?>;
 
 enum IndexFailureReason {
   notArray,
@@ -18,66 +18,24 @@ enum IndexFailureReason {
 }
 
 sealed class Val {
-  String get typeString;
+  MetaType get type;
 
-  bool isTypeEquivalent(Val other);
+  String get typeString => type.typeString;
+
+  bool isTypeEquivalent(Val other) {
+    return type == other.type;
+  }
+
+  Val index(int i) {
+    throw IndexFailureReason.notArray;
+  }
+
   Val? operation(Operator op, Val other);
   Val? unaryOperation(Operator op);
-  Val index(int i);
   Val? getField(String name);
 }
 
-class Invalid implements Val {
-  @override
-  String get typeString => 'Invalid';
-
-  @override
-  bool isTypeEquivalent(Val other) {
-    return false;
-  }
-
-  @override
-  Val? operation(Operator op, Val other) {
-    return null;
-  }
-
-  @override
-  Val? unaryOperation(Operator op) {
-    return null;
-  }
-
-  @override
-  Val index(int i) {
-    throw IndexFailureReason.notArray;
-  }
-
-  @override
-  Val? getField(String name) {
-    return null;
-  }
-}
-
-mixin MetaVal implements Val {
-  MetaType get type;
-
-  @override
-  String get typeString => type.typeString;
-
-  @override
-  bool isTypeEquivalent(Val other) {
-    if (other is MetaVal) {
-      return type == other.type;
-    }
-    return false;
-  }
-
-  @override
-  Val index(int i) {
-    throw IndexFailureReason.notArray;
-  }
-}
-
-sealed class LTVal with MetaVal {
+sealed class LTVal extends Val {
   @override
   final type = LTType();
 
@@ -117,47 +75,26 @@ class ArgumentInvariantFailure {
   ArgumentInvariantFailure(this.i, this.msg);
 }
 
-abstract class FnVal with MetaVal {
+abstract class FnVal extends Val {
   @override
   final FnType type;
   final List<String> argNames;
 
-  FnVal(List<(String, MetaType)> args, MetaType? returnType)
+  FnVal(List<(String, MetaType)> args, MetaType returnType)
       : argNames = args.map((e) => e.$1).toList(),
         type = FnType(args.map((e) => e.$2).toList(), returnType);
   FnVal._(this.argNames, this.type);
 
-  Val? call(List<FlrError> errors, List<Val> args, FunctionCallExpression exp) {
-    if (args.length != argNames.length) {
-      errors.add(ArgumentCountMistmatch(exp, argNames.length, args.length));
-    } else {
-      bool allCorrect = true;
-      for (final (i, type) in type.args.indexed) {
-        final arg = args[i];
-        if (arg is! MetaVal || arg.type != type) {
-          if (arg is! Invalid) {
-            errors.add(
-                IncorrectType(exp.args[i], type.typeString, arg.typeString));
-          }
-          allCorrect = false;
-        }
-      }
-      if (allCorrect) {
-        return callUnchecked(errors, args);
-      }
-    }
-    return null;
-  }
-
-  Val? callUnchecked(List<FlrError> errors, List<Val> args);
+  // We assume type checking took place before calling this
+  Val? call(List<FlrError> errors, List<Val> args);
 
   @override
-  MetaVal? operation(Operator op, Val other) {
+  Val? operation(Operator op, Val other) {
     return null;
   }
 
   @override
-  MetaVal? unaryOperation(Operator op) {
+  Val? unaryOperation(Operator op) {
     return null;
   }
 
@@ -170,11 +107,10 @@ abstract class FnVal with MetaVal {
 class NativeFnVal extends FnVal {
   final Val? Function(List<Val>) _fn;
 
-  NativeFnVal(List<(String, MetaType)> args, MetaType? returnType, this._fn)
-      : super(args, returnType);
+  NativeFnVal(super.args, super.returnType, this._fn);
 
   @override
-  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
+  Val? call(List<FlrError> errors, List<Val> args) {
     return _fn(args);
   }
 }
@@ -197,7 +133,7 @@ class ListWithEqualityCompare {
 }
 
 class MemoizedFnVal extends FnVal {
-  final MetaVal Function(List<Val>) compute;
+  final Val Function(List<Val>) compute;
   // This cache isn't for performance, it's so that every generic type
   // instantiation with the same parameters is the same object. This means logic
   // type equality is just object identicality.
@@ -206,7 +142,7 @@ class MemoizedFnVal extends FnVal {
   MemoizedFnVal(super.parameters, super.returnType, this.compute);
 
   @override
-  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
+  Val? call(List<FlrError> errors, List<Val> args) {
     final cacheArgs = ListWithEqualityCompare(args);
     if (_cache.containsKey(cacheArgs)) {
       return _cache[cacheArgs];
@@ -218,11 +154,11 @@ class MemoizedFnVal extends FnVal {
   }
 }
 
-Val resolveParameterizableTypeDeclaration(List<FlrError> errors,
+Val? resolveParameterizableTypeDeclaration(List<FlrError> errors,
     VariableScope fileScope, ParameterizableType declaration) {
   final parameters = declaration.parameters;
 
-  MetaVal instantiate(List<Val> args) {
+  Val instantiate(List<Val> args) {
     final namedParameters =
         args.mapIndexed((i, v) => (parameters[i].$1, v)).toList();
     final scope = Map.of(fileScope);
@@ -247,7 +183,7 @@ Val resolveParameterizableTypeDeclaration(List<FlrError> errors,
     final (resolved, hasInvalidParameter) = resolveParams(errors, parameters);
 
     return hasInvalidParameter
-        ? Invalid()
+        ? null
         : MemoizedFnVal(
             resolved,
             declaration is ParsedInterface
@@ -257,7 +193,7 @@ Val resolveParameterizableTypeDeclaration(List<FlrError> errors,
   }
 }
 
-mixin UserDefinedType on MetaVal {
+mixin UserDefinedType on Val {
   String get name;
   List<(String, Val)> get parameters;
 
@@ -276,15 +212,15 @@ class NativeMethodVal extends NativeFnVal {
 
 class UnionVarientVar extends FnVal {
   final LogicUnionType base;
-  final String variantName;
   final int tagVal;
   final LTVal? dataType;
 
-  UnionVarientVar(this.base, this.variantName, this.tagVal, this.dataType)
-      : super([if (dataType != null) ("data", LogicValType())], LogicValType());
+  UnionVarientVar(this.base, this.tagVal, this.dataType)
+      : super([if (dataType != null) ("data", LogicValType(dataType))],
+            LogicValType(base));
 
   @override
-  Val? callUnchecked(List<FlrError> errors, List<Val> args) {
+  Val? call(List<FlrError> errors, List<Val> args) {
     final tagLogic = Const(tagVal, width: base.tagWidth);
 
     final Logic dataLogic;
@@ -316,7 +252,7 @@ class ModuleReferenceVal extends FnVal {
             ModuleReferenceType(parameters.map((e) => e.$2).toList()));
 
   @override
-  ModuleInstanceVal callUnchecked(List<FlrError> errors, List<Val> args) {
+  ModuleInstanceVal call(List<FlrError> errors, List<Val> args) {
     final newScope = Map.of(_fileScope);
 
     for (final (i, parameter) in args.indexed) {
@@ -328,7 +264,7 @@ class ModuleReferenceVal extends FnVal {
   }
 }
 
-class InterfaceReferenceVal with MetaVal, UserDefinedType {
+class InterfaceReferenceVal extends Val with UserDefinedType {
   @override
   final MetaType type = InterfaceReferenceType();
   @override
@@ -380,7 +316,7 @@ class InterfaceReferenceVal with MetaVal, UserDefinedType {
   }
 }
 
-class InterfaceInstanceVal with MetaVal {
+class InterfaceInstanceVal extends Val {
   @override
   final type = InterfaceInstanceType();
   final PairInterface interface;
@@ -442,8 +378,8 @@ class InterfaceInstanceVal with MetaVal {
 
   static NativeFnVal makeConnectFn(Module mod) {
     return NativeFnVal(
-        [("a", InterfaceInstanceType()), ("b", InterfaceInstanceType())], null,
-        (List<Val> args) {
+        [("a", InterfaceInstanceType()), ("b", InterfaceInstanceType())],
+        VoidType(), (List<Val> args) {
       // (src/dst interchangable)
       final src = args[0] as InterfaceInstanceVal;
       final dst = args[1] as InterfaceInstanceVal;
@@ -459,7 +395,7 @@ class InterfaceInstanceVal with MetaVal {
   }
 }
 
-class NatVal with MetaVal {
+class NatVal extends Val {
   @override
   final type = NatType();
   final int value;
@@ -509,12 +445,12 @@ class NatVal with MetaVal {
     return switch (name) {
       "toBits" => NativeFnVal(
           [("width", NatType())],
-          LogicValType(),
+          LogicValType(null),
           (args) =>
               Bits._fromLogic(Const(value, width: (args[0] as NatVal).value))),
       "toInt" => NativeFnVal(
           [("width", NatType())],
-          LogicValType(),
+          LogicValType(null),
           (args) =>
               Int._fromLogic(Const(value, width: (args[0] as NatVal).value))),
       _ => null,
@@ -533,7 +469,7 @@ class NatVal with MetaVal {
   String toString() => value.toString();
 }
 
-class BoolVal with MetaVal {
+class BoolVal extends Val {
   final bool value;
   @override
   final type = BoolType();
@@ -573,7 +509,7 @@ class BoolVal with MetaVal {
       "toBits" => NativeMethodVal(
           this,
           [],
-          LogicValType(),
+          LogicValType(LogicBitsType(1)),
           (self, _) => Bits._fromLogic(
               Const((self as BoolVal).value ? 1 : 0, width: 1))),
       _ => null,
@@ -833,7 +769,7 @@ class LogicUnionType extends LTVal with UserDefinedType {
   UnionVarientVar? getField(String name) {
     final variant = variants[name];
     if (variant != null) {
-      return UnionVarientVar(this, name, variant.$1, variant.$2);
+      return UnionVarientVar(this, variant.$1, variant.$2);
     } else {
       return null;
     }
@@ -1000,15 +936,14 @@ class LogicArrayType extends LTVal {
   int get hashCode => elementType.hashCode ^ length.hashCode;
 }
 
-sealed class LogicVal with MetaVal {
-  LogicVal._(this.logicType, this.logic);
+sealed class LogicVal extends Val {
+  LogicVal._(final LTVal logicType, this.logic)
+      : type = LogicValType(logicType);
 
   @override
-  final type = LogicValType();
+  final LogicValType type;
 
-  final LTVal logicType;
-  @override
-  String get typeString => logicType.logicTypeString;
+  LTVal get logicType => type.logicType!;
 
   final Logic logic;
   String? get name => logic.name;
@@ -1045,8 +980,8 @@ sealed class LogicVal with MetaVal {
   @override
   Val? getField(String name) {
     return switch (name) {
-      "castTo" => NativeMethodVal(this, [("desired", LTType())], LogicValType(),
-            (self, args) {
+      "castTo" => NativeMethodVal(
+            this, [("desired", LTType())], LogicValType(null), (self, args) {
           final desired = args[0] as LTVal;
           if (desired.width == width) {
             return desired.instantiateFromLogic(logic);
@@ -1131,11 +1066,11 @@ class Bits extends LogicVal {
           "repeat" => NativeMethodVal(
               this,
               [("count", NatType())],
-              LogicValType(),
+              LogicValType(null),
               (self, args) => Bits._fromLogic(
                   (self as Bits).logic.replicate((args[0] as NatVal).value))),
           "zextend" => NativeMethodVal(
-                this, [("width", NatType())], LogicValType(), (self, args) {
+                this, [("width", NatType())], LogicValType(null), (self, args) {
               self as Bits;
               final desiredWidth = (args[0] as NatVal).value;
               if (desiredWidth < self.width) {
@@ -1150,7 +1085,10 @@ class Bits extends LogicVal {
                 _ => Bits._fromLogic(newLogic),
               };
             }),
-          "asInt" => NativeMethodVal(this, [], LogicValType(),
+          "asInt" => NativeMethodVal(
+              this,
+              [],
+              LogicValType(LogicIntType(width)),
               (self, args) => Int._fromLogic((self as Bits).logic)),
           _ => null,
         };
@@ -1206,14 +1144,8 @@ class Int extends Bits {
   @override
   Val? getField(String name) {
     NativeMethodVal signedCompare(Logic Function(Logic a, Logic b) comp) =>
-        NativeMethodVal(this, [("other", LogicValType())], LogicValType(),
-            (self, args) {
-          if ((args[0] as LogicVal).logicType != LogicIntType(width)) {
-            throw [
-              ArgumentInvariantFailure(
-                  0, "comparison must be between two equal width Ints")
-            ];
-          }
+        NativeMethodVal(this, [("other", LogicValType(LogicIntType(width)))],
+            LogicValType(LogicBitsType(1)), (self, args) {
           final a = (self as LogicVal).logic;
           final b = (args[0] as LogicVal).logic;
           final sa = a.slice(width - 1, width - 1);
@@ -1221,8 +1153,8 @@ class Int extends Bits {
           return Bits._fromLogic(comp(a, b) ^ sa ^ sb);
         });
     return switch (name) {
-      "sextend" => NativeMethodVal(this, [("width", NatType())], LogicValType(),
-            (self, args) {
+      "sextend" => NativeMethodVal(
+            this, [("width", NatType())], LogicValType(null), (self, args) {
           self as Bits;
           final desiredWidth = (args[0] as NatVal).value;
           if (desiredWidth < self.width) {
@@ -1441,70 +1373,5 @@ class Array extends LogicVal {
       return true;
     }
     return false;
-  }
-}
-
-class AmbiguousZeroOrOne extends Int implements NatVal {
-  @override
-  MetaType get type => NatType();
-  @override
-  final int value;
-
-  AmbiguousZeroOrOne(bool isOne)
-      : value = isOne ? 1 : 0,
-        super._fromLogic(Const(isOne ? 1 : 0));
-
-  @override
-  String get name => logic.name;
-
-  @override
-  // TODO: better name for this since it can get displayed in error messages
-  // when expected to be equivalent with a type that is a wider bits()?
-  String get typeString => 'AmbiguousZeroOrOne';
-
-  @override
-  bool isTypeEquivalent(Val other) {
-    return switch (other) {
-      LogicVal() => logicType == other.logicType,
-      MetaVal() => super.isTypeEquivalent(other),
-      Invalid() => false,
-    };
-  }
-
-  @override
-  Val? operation(Operator op, Val other) {
-    if (other is LogicVal) {
-      return super.operation(op, other);
-    } else if (other is MetaVal) {
-      return NatVal(value).operation(op, other);
-    }
-    return null;
-  }
-
-  // We should be able to get away with ignoring unary operations?
-  // If not I don't know how they would be handled anyways
-  @override
-  Bits? unaryOperation(Operator op) {
-    return null;
-  }
-
-  @override
-  bool assignFrom(Val other) {
-    return false;
-  }
-
-  @override
-  Conditional? conditionalAssignFrom(LogicVal other) {
-    return null;
-  }
-
-  @override
-  LogicVal index(int i) {
-    throw IndexFailureReason.notArray;
-  }
-
-  @override
-  Val? getField(String name) {
-    return super.getField(name) ?? NatVal(value).getField(name);
   }
 }

@@ -43,7 +43,7 @@ class FlrCompiler {
           final (parameters, hasInvalidParameter) =
               resolveParams(instantiationErrors, parsedItem.parameters);
           fileScope[parsedItem.name] = hasInvalidParameter
-              ? Invalid()
+              ? null
               : ModuleReferenceVal(parsedItem, fileScope, parameters);
         case ParsedImportStatement():
           // TODO: absolute paths should resolve relative to entry
@@ -96,7 +96,7 @@ class FlrCompiler {
     for (final parsedItem in fileScope.values) {
       if (parsedItem is ModuleReferenceVal) {
         if (parsedItem.module.isTop) {
-          var mod = parsedItem.callUnchecked(instantiationErrors, []);
+          var mod = parsedItem.call(instantiationErrors, []);
 
           if (mod.errors.isEmpty) {
             await mod.build();

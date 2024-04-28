@@ -37,7 +37,7 @@ void compile(ArgResults args) async {
     final generatedVerilog = StringBuffer();
 
     for (final module in topModules) {
-      generatedVerilog.writeln(module.generateSynth());
+      generatedVerilog.writeln(module.rohdMod.generateSynth());
     }
 
     var outPath = "${path.replaceAll(RegExp(r"\.flr$"), "")}.sv";

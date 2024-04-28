@@ -30,10 +30,7 @@ VariableScope makeDefaultScope() {
         (args) => InterfaceReferenceVal(
             {
               "ready": (isOut: false, type: LogicBitsType(1)),
-              "req": (
-                isOut: true,
-                type: optionFn.callUnchecked([], [args[0]]) as LTVal
-              ),
+              "req": (isOut: true, type: optionFn.call([], [args[0]]) as LTVal),
             },
             "Decoupled",
             [("data", args[0])])),
