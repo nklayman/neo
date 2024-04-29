@@ -514,9 +514,9 @@ class Parser {
           ret = IdentifierExpression(token);
 
         case NumberToken():
-          int? width;
+          Expression? width;
           if (_tokenizer.takeIfSymbol(Symbol.hash)) {
-            width = _tokenizer.takeIfNumber() ?? -1; // -1 indicates auto width
+            width = _parseExpression();
           }
           ret = NumberExpression(spanToEnd(token), token.value, width);
 
@@ -720,7 +720,7 @@ class UnaryOperatorExpression extends Expression {
 
 class NumberExpression extends Expression {
   final int value;
-  final int? width;
+  final Expression? width;
 
   NumberExpression(FileSpan span, this.value, this.width) : super(span);
 

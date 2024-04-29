@@ -41,8 +41,11 @@ Val? _resolveBasicExpressionUntyped(
   switch (exp) {
     case NumberExpression():
       if (exp.width != null) {
-        final logic = Const(exp.value,
-            width: (exp.width == -1 ? log2Ceil(exp.value) : exp.width));
+        final width = resolveBasicExpression<NatVal>(errors, scope, exp.width!);
+        if (width == null) {
+          return null;
+        }
+        final logic = Const(exp.value, width: width.value);
         if (log2Ceil(exp.value) > logic.width) {
           errors.add(TruncatedConstant(exp, logic.width));
         }
