@@ -4,41 +4,40 @@ const _identChars = '$identStartChars$numerals';
 
 class FlrInputStream {
   final String _input;
-  int _index = 0;
+  int index = 0;
 
   FlrInputStream(this._input);
 
-  int get index => _index;
   int get previ {
-    if (_index == 0) {
+    if (index == 0) {
       throw StateError('Cannot get previous character at index 0');
     }
 
-    return _index - 1;
+    return index - 1;
   }
 
   String? get current {
-    if (_index >= _input.length) {
+    if (index >= _input.length) {
       return null;
     }
 
-    return _input[_index];
+    return _input[index];
   }
 
   String? get next {
-    if (_index + 1 >= _input.length) {
+    if (index + 1 >= _input.length) {
       return null;
     }
 
-    return _input[_index + 1];
+    return _input[index + 1];
   }
 
   String? take() {
-    if (_index >= _input.length) {
+    if (index >= _input.length) {
       return null;
     }
 
-    return _input[_index++];
+    return _input[index++];
   }
 
   String? takeNonWhitespace() {
@@ -48,95 +47,95 @@ class FlrInputStream {
   }
 
   String putBack() {
-    if (_index == 0) {
+    if (index == 0) {
       throw StateError('Cannot put back character at index 0');
     }
 
-    return _input[--_index];
+    return _input[--index];
   }
 
   String takeAllIdent() {
-    if (_index >= _input.length) {
+    if (index >= _input.length) {
       return "";
     }
 
-    final start = _index;
+    final start = index;
 
-    while (_index < _input.length) {
-      final char = _input[_index];
+    while (index < _input.length) {
+      final char = _input[index];
 
       if (!_identChars.contains(char)) {
         break;
       }
 
-      _index++;
+      index++;
     }
 
-    return _input.substring(start, _index);
+    return _input.substring(start, index);
   }
 
   String takeAllNumerals({bool hex = false}) {
-    if (_index >= _input.length) {
+    if (index >= _input.length) {
       return "";
     }
 
-    final start = _index;
+    final start = index;
 
-    while (_index < _input.length) {
-      final char = _input[_index];
+    while (index < _input.length) {
+      final char = _input[index];
 
       if (!numerals.contains(char) &&
           (!hex || !'abcdefABCDEF'.contains(char))) {
         break;
       }
 
-      _index++;
+      index++;
     }
 
-    return _input.substring(start, _index);
+    return _input.substring(start, index);
   }
 
   int clearWhitespace() {
-    final start = _index;
+    final start = index;
 
     final whitespace = " \t\r\n\f";
 
-    while (_index < _input.length) {
-      final char = _input[_index];
+    while (index < _input.length) {
+      final char = _input[index];
 
       if (!whitespace.contains(char)) {
         break;
       }
 
-      _index++;
+      index++;
     }
 
-    return _index - start;
+    return index - start;
   }
 
   String takeUntil(String char, {ignoreEscaped = true}) {
-    final start = _index;
+    final start = index;
 
-    while (_index < _input.length) {
-      final current = _input[_index];
+    while (index < _input.length) {
+      final current = _input[index];
 
       if (current == char || current == "\n") {
         break;
       }
 
       if (ignoreEscaped && current == '\\') {
-        _index++;
+        index++;
       }
 
-      _index++;
+      index++;
     }
 
-    return _input.substring(start, _index);
+    return _input.substring(start, index);
   }
 
   bool takeCharIf(String char) {
     if (current == char) {
-      _index++;
+      index++;
 
       return true;
     }

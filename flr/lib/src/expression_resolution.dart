@@ -166,6 +166,14 @@ Val? _resolveBasicExpressionUntyped(
             argErrors.map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
         return null;
       }
+    case FunctionExpression():
+      final types = typeHint is FnType ? typeHint.args : <MetaType?>[];
+      final args = exp.parameters
+          .mapIndexed((i, e) => (e, types.elementAtOrNull(i)))
+          .toList();
+      return UserFnVal(args, typeHint is FnType ? typeHint.returnType : null,
+          exp.body, Map.of(scope));
+
     case StructInstantiationExpression():
       final LogicStructType? struct;
       if (exp.struct != null) {

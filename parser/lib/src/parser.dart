@@ -479,9 +479,23 @@ class Parser {
       }
     } else if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       // Handle parenthesis
-      final exp = _parseExpression();
-      _tokenizer.requireSymbol(Symbol.rightParenthesis);
-      ret = exp;
+      if (_tokenizer.isAfterParenthesis(Symbol.fatArrow)) {
+        // Function definition
+        final parameters = <String>[];
+        _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
+          final param = _tokenizer.takeIdent();
+          if (param != null) {
+            parameters.add(param.value);
+          }
+        });
+        _tokenizer.requireSymbol(Symbol.fatArrow);
+        final body = _parseExpression();
+        ret = FunctionExpression(spanToEnd(body), parameters, body);
+      } else {
+        final exp = _parseExpression();
+        _tokenizer.requireSymbol(Symbol.rightParenthesis);
+        ret = exp;
+      }
     } else if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       // Handle blocks
       final startSpan = _tokenizer.current.span;
@@ -827,6 +841,20 @@ class FunctionCallExpression extends Expression {
 
   @override
   String toString() => "$fn(${args.join(", ")})";
+}
+
+class FunctionExpression extends Expression {
+  final List<String> parameters;
+
+  final Expression body;
+
+  FunctionExpression(FileSpan span, this.parameters, this.body) : super(span);
+
+  @override
+  String toString() {
+    final parametersString = parameters.join(", ");
+    return "($parametersString) => $body";
+  }
 }
 
 class CaseExpression extends Expression {

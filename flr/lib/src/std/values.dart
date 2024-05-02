@@ -80,7 +80,7 @@ abstract class FnVal extends Val {
   final FnType type;
   final List<String> argNames;
 
-  FnVal(List<(String, MetaType)> args, MetaType returnType)
+  FnVal(List<(String, MetaType?)> args, MetaType? returnType)
       : argNames = args.map((e) => e.$1).toList(),
         type = FnType(args.map((e) => e.$2).toList(), returnType);
   FnVal._(this.argNames, this.type);
@@ -104,14 +104,41 @@ abstract class FnVal extends Val {
   }
 }
 
+class UserFnVal extends FnVal {
+  final Expression body;
+  final VariableScope capturedScope;
+
+  UserFnVal(super.args, super.returnType, this.body, this.capturedScope);
+
+  @override
+  Val? call(List<FlrError> errors, List<Val> args) {
+    // TODO: we need to support more than just basic expressions, and we need to support file scope
+    return resolveBasicExpression<Val>(errors, _makeScope(args), body,
+        expectedType: type.returnType);
+  }
+
+  VariableScope _makeScope(List<Val> args) {
+    final VariableScope scope = Map.of(capturedScope);
+    for (final (i, arg) in args.indexed) {
+      scope[argNames[i]] = arg;
+    }
+    return scope;
+  }
+
+  LogicVal? callExpectingLogic(
+      List<FlrError> errors, List<Val> args, LTVal expected) {
+    return resolveLogicExpression(errors, _makeScope(args), body, expected);
+  }
+}
+
 class NativeFnVal extends FnVal {
-  final Val? Function(List<Val>) _fn;
+  final Val? Function(List<FlrError>, List<Val>) _fn;
 
   NativeFnVal(super.args, super.returnType, this._fn);
 
   @override
   Val? call(List<FlrError> errors, List<Val> args) {
-    return _fn(args);
+    return _fn(errors, args);
   }
 }
 
@@ -207,7 +234,7 @@ class NativeMethodVal extends NativeFnVal {
 
   NativeMethodVal(this.self, List<(String, MetaType)> args, MetaType returnType,
       Val Function(Val, List<Val>) fn)
-      : super(args, returnType, (args) => fn(self, args));
+      : super(args, returnType, (_, args) => fn(self, args));
 }
 
 class UnionVarientVar extends FnVal {
@@ -379,7 +406,7 @@ class InterfaceInstanceVal extends Val {
   static NativeFnVal makeConnectFn(Module mod) {
     return NativeFnVal(
         [("a", InterfaceInstanceType()), ("b", InterfaceInstanceType())],
-        VoidType(), (List<Val> args) {
+        VoidType(), (_, List<Val> args) {
       // (src/dst interchangable)
       final src = args[0] as InterfaceInstanceVal;
       final dst = args[1] as InterfaceInstanceVal;
@@ -446,12 +473,12 @@ class NatVal extends Val {
       "toBits" => NativeFnVal(
           [("width", NatType())],
           LogicValType(null),
-          (args) =>
+          (_, args) =>
               Bits._fromLogic(Const(value, width: (args[0] as NatVal).value))),
       "toInt" => NativeFnVal(
           [("width", NatType())],
           LogicValType(null),
-          (args) =>
+          (_, args) =>
               Int._fromLogic(Const(value, width: (args[0] as NatVal).value))),
       _ => null,
     };
@@ -1373,5 +1400,39 @@ class Array extends LogicVal {
       return true;
     }
     return false;
+  }
+
+  @override
+  Val? getField(String name) {
+    return switch (name) {
+      "map" => NativeFnVal([
+          ("fn", FnType([(LogicValType(elementType))], LogicValType(null)))
+        ], LogicValType(null), (errors, args) {
+          final fn = args[0] as UserFnVal;
+
+          // We need to run the first iteration separately to determine the resulting array type
+          final first = fn.call(errors, [index(0)]) as LogicVal?;
+          if (first == null) {
+            return null;
+          }
+          final newType = LogicArrayType(first.logicType, len);
+          final mapped = newType.instantiate("${logic.name}_mapped");
+          mapped.logic.elements[0] <= first.logic;
+          for (var i = 1; i < len; i++) {
+            final newElement = fn.call(errors, [index(i)]) as LogicVal?;
+            if (newElement != null) {
+              if (newElement.isTypeEquivalent(first)) {
+                mapped.logic.elements[i] <= newElement.logic;
+              } else {
+                // TODO: do we want to indicate the iteration that caused the failure?
+                errors.add(IncorrectType(
+                    fn.body, first.typeString, newElement.typeString));
+              }
+            }
+          }
+          return mapped;
+        }),
+      _ => super.getField(name),
+    };
   }
 }

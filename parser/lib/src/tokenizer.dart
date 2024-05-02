@@ -44,6 +44,39 @@ class Tokenizer implements Iterator<Token> {
     requireSymbol(end);
   }
 
+  bool isAfterParenthesis(Symbol symbol) {
+    final startI = _input.index;
+    final startSpan = prevSpan;
+    final prevCurrent = _current;
+    int braceCount = 1; // Assume opening was already encountered
+
+    bool ret = false;
+
+    while (current is! EndOfFile) {
+      final token = current;
+
+      if (braceCount == 0) {
+        ret = token is SymbolToken && token.symbol == symbol;
+        break;
+      }
+
+      if (token is SymbolToken) {
+        if (token.symbol == Symbol.leftParenthesis) {
+          braceCount++;
+        } else if (token.symbol == Symbol.rightParenthesis) {
+          braceCount--;
+        }
+      }
+      moveNext();
+    }
+
+    // Restore tokenizer state
+    prevSpan = startSpan;
+    _input.index = startI;
+    _current = prevCurrent;
+    return ret;
+  }
+
   /// Take tokens until an unpaired right brace or a semicolon is found
   /// Useful for cleaning up after a parse error
   List<Token> takeUntil(List<Symbol> terminators) {

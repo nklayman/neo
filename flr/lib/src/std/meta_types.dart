@@ -16,18 +16,21 @@ sealed class MetaType {
 }
 
 class FnType extends MetaType {
-  final List<MetaType> args;
-  final MetaType returnType;
+  final List<MetaType?> args;
+  final MetaType? returnType;
 
   FnType(this.args, this.returnType);
 
   @override
   String get typeString =>
-      '(${args.map((e) => e.typeString).join(', ')}) -> ${returnType.typeString}';
+      '(${args.map((e) => e?.typeString ?? "any").join(', ')}) -> ${returnType?.typeString ?? "any"}';
 
   @override
   bool operator ==(Object other) =>
-      other is FnType && other.args == args && other.returnType == returnType;
+      other is FnType &&
+      (returnType == null || returnType == other.returnType) &&
+      args.length == other.args.length &&
+      args.indexed.every((e) => e.$2 == null || e.$2 == other.args[e.$1]);
 
   @override
   int get hashCode => args.hashCode ^ returnType.hashCode;
@@ -36,6 +39,9 @@ class FnType extends MetaType {
 class ModuleReferenceType extends FnType {
   ModuleReferenceType(List<MetaType> parameters)
       : super(parameters, ModuleInstanceType());
+
+  @override
+  List<MetaType> get args => super.args.map((e) => e!).toList();
 
   @override
   String get typeString =>
