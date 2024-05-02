@@ -2,7 +2,6 @@ import 'package:collection/collection.dart';
 import 'package:flr/src/error.dart';
 import 'package:flr/src/std/meta_types.dart';
 import 'package:flr/src/std/values.dart';
-import 'package:flr/src/util.dart';
 import 'package:flr_parser/flr_parser.dart';
 import 'package:rohd/rohd.dart';
 
@@ -46,7 +45,7 @@ Val? _resolveBasicExpressionUntyped(
           return null;
         }
         final logic = Const(exp.value, width: width.value);
-        if (log2Ceil(exp.value) > logic.width) {
+        if (exp.value.bitLength > logic.width) {
           errors.add(TruncatedConstant(exp, logic.width));
         }
         return LogicIntType(logic.width).instantiateFromLogic(logic);
