@@ -70,6 +70,9 @@ sealed class LTVal extends Val {
       _ => null,
     };
   }
+
+  @override
+  String toString() => logicTypeString;
 }
 
 class ArgumentInvariantFailure {
@@ -104,6 +107,14 @@ abstract class FnVal extends Val {
   @override
   Val? getField(String name) {
     return null;
+  }
+
+  @override
+  String toString() {
+    final argString = argNames
+        .mapIndexed((i, e) => "$e: ${type.args[i] ?? "any"}")
+        .join(", ");
+    return "fn($argString) -> ${type.returnType ?? "any"}";
   }
 }
 
@@ -272,6 +283,7 @@ class UnionVarientVar extends FnVal {
   }
 }
 
+// TODO: this, and many other vals need proper toString overrides
 class ModuleReferenceVal extends FnVal {
   final ParsedModule module;
   final VariableScope _fileScope;
