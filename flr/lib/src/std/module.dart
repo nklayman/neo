@@ -100,17 +100,18 @@ class ModuleInstanceVal extends Val {
               if (rohdMod.tryOutput(name) != null) {
                 errors.add(DuplicateOutput(statement));
               } else {
-                final output = type.instantiateOutput(rohdMod, name);
-                _modScope[statement.name] = output;
+                final (extern: extern, intern: intern) =
+                    type.instantiateOutput(rohdMod, name);
+                _modScope[statement.name] = intern;
                 if (statement.value != null) {
                   final value = resolveLogicExpression(
                       errors, _modScope, statement.value!, type);
                   if (value != null) {
-                    attemptAssign(output, value, statement);
+                    attemptAssign(intern, value, statement);
                   }
                 }
 
-                io[statement.name] = output;
+                io[statement.name] = extern;
               }
             case VarClass.logic:
               if (_modScope.containsKey(statement.name)) {

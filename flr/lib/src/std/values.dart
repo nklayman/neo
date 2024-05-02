@@ -54,10 +54,13 @@ sealed class LTVal extends Val {
     return (extern: extern, intern: intern);
   }
 
-  LogicVal instantiateOutput(Module mod, String name) {
+  ({LogicVal extern, LogicVal intern}) instantiateOutput(
+      Module mod, String name) {
     // ignore: invalid_use_of_protected_member
     final logic = mod.addOutput(name, width: width);
-    return instantiateFromLogic(logic);
+    final val = instantiateFromLogic(logic);
+    // Intern and extern can be the same since they are simple logic values
+    return (extern: val, intern: val);
   }
 
   @override
@@ -774,12 +777,13 @@ class LogicUnionType extends LTVal with UserDefinedType {
 
   // We have to override makeOutput so that we return a Union instead of a normal logic
   @override
-  UnionInstance instantiateOutput(Module mod, String name) {
+  ({UnionInstance extern, UnionInstance intern}) instantiateOutput(
+      Module mod, String name) {
     final newInstance = instantiate(name);
     // ignore: invalid_use_of_protected_member
     final outLogic = mod.addOutput(name, width: width);
     outLogic <= newInstance.logic;
-    return newInstance;
+    return (extern: instantiateFromLogic(outLogic), intern: newInstance);
   }
 
   @override
@@ -875,12 +879,13 @@ class LogicStructType extends LTVal with UserDefinedType {
 
   // We have to override makeOutput so that we return a LogicStructure instead of a normal logic
   @override
-  StructInstance instantiateOutput(Module mod, String name) {
+  ({StructInstance extern, StructInstance intern}) instantiateOutput(
+      Module mod, String name) {
     final newLogic = instantiate(name);
     // ignore: invalid_use_of_protected_member
     final outLogic = mod.addOutput(name, width: width);
     outLogic <= newLogic.logic;
-    return newLogic;
+    return (extern: instantiateFromLogic(outLogic), intern: newLogic);
   }
 
   @override
@@ -934,11 +939,12 @@ class LogicArrayType extends LTVal {
   }
 
   @override
-  Array instantiateOutput(Module mod, String name) {
+  ({Array extern, Array intern}) instantiateOutput(Module mod, String name) {
     // ignore: invalid_use_of_protected_member
     final baseLogic = mod.addOutputArray(name,
         dimensions: [length], elementWidth: elementType.width);
-    return instantiateFromLogic(baseLogic);
+    final val = instantiateFromLogic(baseLogic);
+    return (extern: val, intern: val);
   }
 
   @override
