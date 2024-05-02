@@ -989,9 +989,9 @@ sealed class LogicVal extends Val {
     return false;
   }
 
-  bool assignFrom(Val other) {
+  bool assignFrom(LogicVal other) {
     if (other.isTypeEquivalent(this)) {
-      logic <= (other as LogicVal).logic;
+      logic <= other.logic;
       return true;
     }
     return false;
@@ -1359,6 +1359,28 @@ class StructInstance extends LogicVal {
 
   @override
   Bits? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  bool assignFrom(LogicVal other) {
+    if (other.isTypeEquivalent(this)) {
+      for (final e in fields.entries) {
+        e.value.assignFrom((other as StructInstance).fields[e.key]!);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  Conditional? conditionalAssignFrom(LogicVal other) {
+    if (other.isTypeEquivalent(this)) {
+      return ConditionalGroup(fields.entries
+          .map((e) => e.value
+              .conditionalAssignFrom((other as StructInstance).fields[e.key]!)!)
+          .toList());
+    }
     return null;
   }
 }
