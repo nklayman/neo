@@ -35,6 +35,8 @@ VariableScope makeDefaultScope() {
             "Decoupled",
             [("data", args[0])])),
     "Option": optionFn,
+    "clog2": NativeFnVal([("value", NatType())], NatType(),
+        (_, args) => NatVal((args[0] as NatVal).value.bitLength)),
   };
   return base;
 }
