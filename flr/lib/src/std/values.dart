@@ -1432,6 +1432,13 @@ class Array extends LogicVal {
           }
           return mapped;
         }),
+      "select" => NativeFnVal(
+          [("index", LogicValType(LogicBitsType((len - 1).bitLength)))],
+          LogicValType(elementType),
+          // Waiting on https://github.com/intel/rohd/issues/484
+          // Will result in cleaner SV generation
+          (_, args) => elementType.instantiateFromLogic(
+              logic.elements.selectIndex((args[0] as Bits).logic))),
       _ => super.getField(name),
     };
   }
