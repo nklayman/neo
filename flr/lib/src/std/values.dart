@@ -959,10 +959,9 @@ class LogicArrayType extends LTVal {
 
   @override
   operator ==(Object other) {
-    // We don't assert identical lengths, as often when passing around an array
-    // it will be looped over or mapped, so length doesn't matter
-    // Assignment does an additional check to ensure length matches
-    return other is LogicArrayType && other.elementType == elementType;
+    return other is LogicArrayType &&
+        other.length == length &&
+        other.elementType == elementType;
   }
 
   @override
@@ -1395,17 +1394,6 @@ class Array extends LogicVal {
   @override
   LogicVal? unaryOperation(Operator op) {
     return null;
-  }
-
-  @override
-  bool assignFrom(Val other) {
-    // Assignment also requires that the lengths be the same
-    // TODO: error message won't indicate that lengths are different
-    if (isTypeEquivalent(other) && len == (other as Array).len) {
-      logic <= other.logic;
-      return true;
-    }
-    return false;
   }
 
   @override
