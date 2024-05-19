@@ -493,8 +493,17 @@ class Parser {
         ret = FunctionExpression(spanToEnd(body), parameters, body);
       } else {
         final exp = _parseExpression();
-        _tokenizer.requireSymbol(Symbol.rightParenthesis);
-        ret = exp;
+        if (_tokenizer.takeIfSymbol(Symbol.comma)) {
+          // Tuple
+          final values = <Expression>[exp];
+          _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
+            values.add(_parseExpression());
+          });
+          ret = TupleExpression(spanToEnd(exp), values);
+        } else {
+          _tokenizer.requireSymbol(Symbol.rightParenthesis);
+          ret = exp;
+        }
       }
     } else if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       // Handle blocks
@@ -653,7 +662,9 @@ class Parser {
       });
       return StructInstantiationExpression(spanToEnd(startSpan), base, fields);
     } else {
-      final field = _tokenizer.takeIdent()?.value;
+      // Numbers can be field accesses in the case of tuples
+      String? field = _tokenizer.takeIfNumber()?.toString();
+      field ??= _tokenizer.takeIdent()?.value;
       if (field == null) {
         _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "field"));
         return InvalidExpression(spanToEnd(startSpan));
@@ -893,6 +904,15 @@ class MatchExpression extends Expression {
         .join("\n");
     return "match $exp {\n$casesString\n}";
   }
+}
+
+class TupleExpression extends Expression {
+  final List<Expression> values;
+
+  TupleExpression(FileSpan span, this.values) : super(span);
+
+  @override
+  String toString() => "(${values.join(", ")})";
 }
 
 class InvalidExpression extends Expression {

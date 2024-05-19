@@ -209,6 +209,64 @@ Val? _resolveBasicExpressionUntyped(
         ret.fields[name]!.logic <= value.logic;
       }
       return ret;
+    case TupleExpression():
+      // Tuples are complicated because they can either be a value or a logic type
+      // If functions ever support an arbitrary number of args a tuple function
+      // should be used for declaring tuple logic types
+      List<LTVal>? expectedLogicTypes;
+      bool? isLogic;
+      if (typeHint != null) {
+        if (typeHint is LogicValType) {
+          isLogic = true;
+          final lt = typeHint.logicType;
+          if (lt is LogicTupleType) {
+            expectedLogicTypes = lt.elements;
+          } else {
+            // TODO: (here and below) should error message indicate more than just "tuple"
+            errors.add(IncorrectType(exp, "Tuple", typeHint.typeString));
+            return null;
+          }
+        } else {
+          isLogic = false;
+          if (typeHint is! LTType) {
+            errors.add(IncorrectType(exp, "Tuple", typeHint.typeString));
+            return null;
+          }
+        }
+      }
+      Iterable<Expression> inputIter = exp.values;
+      Val? first;
+      // If we don't have a type hint we have to go by the first element
+      if (isLogic == null) {
+        first = resolveBasicExpression(errors, scope, exp.values.first);
+        isLogic = first is LogicVal;
+        inputIter = inputIter.skip(1);
+      }
+      if (isLogic) {
+        final values = <LogicVal?>[];
+        if (typeHint == null) {
+          values.add(first as LogicVal?);
+        }
+        values.addAll(inputIter.mapIndexed((i, e) => resolveBasicExpression(
+            errors, scope, e,
+            expectedType:
+                LogicValType(expectedLogicTypes?.elementAtOrNull(i)))));
+        if (values.contains(null)) {
+          return null;
+        }
+        return Tuple(values.nonNulls.toList());
+      } else {
+        final elements = <LTVal?>[];
+        if (typeHint == null) {
+          elements.add(first as LTVal?);
+        }
+        elements.addAll(inputIter.mapIndexed((i, e) =>
+            resolveBasicExpression(errors, scope, e, expectedType: LTType())));
+        if (elements.contains(null)) {
+          return null;
+        }
+        return LogicTupleType(elements.nonNulls.toList());
+      }
     case OperatorExpression():
       final op = exp.operator;
       final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);

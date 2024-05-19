@@ -911,6 +911,71 @@ class LogicStructType extends LTVal with UserDefinedType {
   }
 }
 
+class LogicTupleType extends LTVal {
+  final List<LTVal> elements;
+
+  @override
+  final int width;
+
+  @override
+  String get logicTypeString =>
+      'Tuple(${elements.map((e) => e.logicTypeString).join(", ")})';
+
+  LogicTupleType(this.elements)
+      : width = elements.map((e) => e.width).reduce((a, b) => a + b);
+
+  @override
+  Tuple instantiate(String? name) {
+    return Tuple._(this, name: name);
+  }
+
+  @override
+  Tuple instantiateFromLogic(Logic logic) {
+    assert(logic.width == width);
+
+    int currentWidth = 0;
+    final List<LogicVal> logicElements = [];
+    for (final element in elements) {
+      final sliced =
+          logic.slice(currentWidth + element.width - 1, currentWidth);
+      final logicElement = element.instantiate("${logic.name}_$element")
+        ..logic.gets(sliced);
+      logicElements.add(logicElement);
+      currentWidth += element.width;
+    }
+    return Tuple._fromFields(this, logicElements, logic.name);
+  }
+
+  // We have to override makeOutput so that we return a LogicStructure instead of a normal logic
+  @override
+  ({Tuple extern, Tuple intern}) instantiateOutput(Module mod, String name) {
+    final newLogic = instantiate(name);
+    // ignore: invalid_use_of_protected_member
+    final outLogic = mod.addOutput(name, width: width);
+    outLogic <= newLogic.logic;
+    return (extern: instantiateFromLogic(outLogic), intern: newLogic);
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  operator ==(Object other) {
+    return other is LogicTupleType &&
+        ListEquality().equals(elements, other.elements);
+  }
+
+  @override
+  int get hashCode => ListEquality().hash(elements);
+}
+
 class LogicArrayType extends LTVal {
   final LTVal elementType;
   final int length;
@@ -1393,6 +1458,48 @@ class StructInstance extends LogicVal {
               .conditionalAssignFrom((other as StructInstance).fields[e.key]!)!)
           .toList());
     }
+    return null;
+  }
+}
+
+class Tuple extends LogicVal {
+  @override
+  LogicTupleType get logicType => super.logicType as LogicTupleType;
+
+  final List<LogicVal> values;
+
+  Tuple(List<LogicVal> values, {String? name})
+      : this._fromFields(
+            LogicTupleType(values.map((e) => e.logicType).toList()),
+            values,
+            name);
+
+  factory Tuple._(LogicTupleType type, {String? name}) {
+    final values = type.elements
+        .mapIndexed((i, e) => e.instantiate(name != null ? "${name}_$i" : null))
+        .toList();
+    return Tuple._fromFields(type, values, name);
+  }
+
+  Tuple._fromFields(LogicTupleType type, this.values, String? name)
+      : super._(type, LogicStructure(values.map((x) => x.logic), name: name));
+
+  @override
+  Val? getField(String name) {
+    final index = int.tryParse(name);
+    if (index != null && index >= 0 && index < values.length) {
+      return values[index];
+    }
+    return super.getField(name);
+  }
+
+  @override
+  Bits? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Bits? unaryOperation(Operator op) {
     return null;
   }
 }
