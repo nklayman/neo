@@ -86,9 +86,11 @@ abstract class FnVal extends Val {
   final FnType type;
   final List<String> argNames;
 
-  FnVal(List<(String, MetaType?)> args, MetaType? returnType)
+  FnVal(List<(String, MetaType?)> args, MetaType? returnType,
+      {MetaType? restType})
       : argNames = args.map((e) => e.$1).toList(),
-        type = FnType(args.map((e) => e.$2).toList(), returnType);
+        type = FnType(args.map((e) => e.$2).toList(), returnType,
+            restType: restType);
   FnVal._(this.argNames, this.type);
 
   // We assume type checking took place before calling this
@@ -148,7 +150,7 @@ class UserFnVal extends FnVal {
 class NativeFnVal extends FnVal {
   final Val? Function(List<FlrError>, List<Val>) _fn;
 
-  NativeFnVal(super.args, super.returnType, this._fn);
+  NativeFnVal(super.args, super.returnType, this._fn, {super.restType});
 
   @override
   Val? call(List<FlrError> errors, List<Val> args) {

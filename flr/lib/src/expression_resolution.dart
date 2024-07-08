@@ -145,11 +145,20 @@ Val? _resolveBasicExpressionUntyped(
       if (fn == null) {
         return null;
       }
+      final restType = fn.type.restType;
       final args = exp.args
+          .slice(0, fn.type.args.length)
           .mapIndexed((i, e) => resolveBasicExpression(errors, scope, e,
-              expectedType: fn!.type.args.elementAtOrNull(i)))
+              expectedType: fn!.type.args[i]))
           .toList();
-      if (args.length != fn.type.args.length) {
+      final restArgs = exp.args.slice(fn.type.args.length).mapIndexed((i, e) =>
+          resolveBasicExpression(errors, scope, e, expectedType: restType));
+      // TODO: It may make more sense to have restArgs be a separate argument
+      args.addAll(restArgs);
+      final validArgCount =
+          (restType != null && args.length >= fn.type.args.length) ||
+              (args.length == fn.type.args.length);
+      if (!validArgCount) {
         errors.add(
             ArgumentCountMistmatch(exp, fn.type.args.length, exp.args.length));
         return null;
@@ -210,63 +219,25 @@ Val? _resolveBasicExpressionUntyped(
       }
       return ret;
     case TupleExpression():
-      // Tuples are complicated because they can either be a value or a logic type
-      // If functions ever support an arbitrary number of args a tuple function
-      // should be used for declaring tuple logic types
+      // Tuple expressions are always for constructing a logic value
+      // To create the tuple type, the Tuple function is used
       List<LTVal>? expectedLogicTypes;
-      bool? isLogic;
       if (typeHint != null) {
         if (typeHint is LogicValType) {
-          isLogic = true;
           final lt = typeHint.logicType;
           if (lt is LogicTupleType) {
             expectedLogicTypes = lt.elements;
-          } else {
-            // TODO: (here and below) should error message indicate more than just "tuple"
-            errors.add(IncorrectType(exp, "Tuple", typeHint.typeString));
-            return null;
-          }
-        } else {
-          isLogic = false;
-          if (typeHint is! LTType) {
-            errors.add(IncorrectType(exp, "Tuple", typeHint.typeString));
-            return null;
           }
         }
       }
-      Iterable<Expression> inputIter = exp.values;
-      Val? first;
-      // If we don't have a type hint we have to go by the first element
-      if (isLogic == null) {
-        first = resolveBasicExpression(errors, scope, exp.values.first);
-        isLogic = first is LogicVal;
-        inputIter = inputIter.skip(1);
+      final values = <LogicVal?>[];
+      values.addAll(exp.values.mapIndexed((i, e) => resolveBasicExpression(
+          errors, scope, e,
+          expectedType: LogicValType(expectedLogicTypes?.elementAtOrNull(i)))));
+      if (values.contains(null)) {
+        return null;
       }
-      if (isLogic) {
-        final values = <LogicVal?>[];
-        if (typeHint == null) {
-          values.add(first as LogicVal?);
-        }
-        values.addAll(inputIter.mapIndexed((i, e) => resolveBasicExpression(
-            errors, scope, e,
-            expectedType:
-                LogicValType(expectedLogicTypes?.elementAtOrNull(i)))));
-        if (values.contains(null)) {
-          return null;
-        }
-        return Tuple(values.nonNulls.toList());
-      } else {
-        final elements = <LTVal?>[];
-        if (typeHint == null) {
-          elements.add(first as LTVal?);
-        }
-        elements.addAll(inputIter.mapIndexed((i, e) =>
-            resolveBasicExpression(errors, scope, e, expectedType: LTType())));
-        if (elements.contains(null)) {
-          return null;
-        }
-        return LogicTupleType(elements.nonNulls.toList());
-      }
+      return Tuple(values.nonNulls.toList());
     case OperatorExpression():
       final op = exp.operator;
       final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);

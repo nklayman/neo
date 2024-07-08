@@ -17,13 +17,16 @@ sealed class MetaType {
 
 class FnType extends MetaType {
   final List<MetaType?> args;
+  // If provided, the function accepts any number (inlcuding 0) of extra args
+  // Currently only used for Tuples
+  final MetaType? restType;
   final MetaType? returnType;
 
-  FnType(this.args, this.returnType);
+  FnType(this.args, this.returnType, {this.restType});
 
   @override
   String get typeString =>
-      '(${args.map((e) => e?.typeString ?? "any").join(', ')}) -> ${returnType?.typeString ?? "any"}';
+      '(${args.map((e) => e?.typeString ?? "any").join(', ')}${restType == null ? "" : ", ...${restType!.typeString}"}) -> ${returnType?.typeString ?? "any"}';
 
   @override
   bool operator ==(Object other) =>

@@ -35,6 +35,9 @@ VariableScope makeDefaultScope() {
             "Decoupled",
             [("data", args[0])])),
     "Option": optionFn,
+    "Tuple": NativeFnVal([], LTType(), restType: LTType(), (_, args) {
+      return LogicTupleType(args.cast());
+    }),
     "clog2": NativeFnVal([("value", NatType())], NatType(),
         (_, args) => NatVal((args[0] as NatVal).value.bitLength)),
   };
