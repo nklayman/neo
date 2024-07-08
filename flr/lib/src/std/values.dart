@@ -874,19 +874,29 @@ class LogicStructType extends LTVal with UserDefinedType {
   }
 
   @override
-  StructInstance instantiateFromLogic(Logic logic) {
+  StructInstance instantiateFromLogic(Logic logic, {bool nameWires = false}) {
     assert(logic.width == width);
 
     int currentWidth = 0;
     final Map<String, LogicVal> logicFields = fields.map((name, type) {
       var sliced = logic.slice(currentWidth + type.width - 1, currentWidth);
-      // TODO: do we always want to name the wires?
-      final element = type.instantiate("${logic.name}_$name")
+      final element = type.instantiate(nameWires ? "${logic.name}_$name" : null)
         ..logic.gets(sliced);
       currentWidth += type.width;
       return MapEntry(name, element);
     });
     return StructInstance._fromLogic(this, logicFields, logic);
+  }
+
+  // This override is so that the individual wires are named
+  @override
+  ({LogicVal extern, LogicVal intern}) instantiateInput(
+      Module mod, String name) {
+    final extern = instantiate(null);
+    // ignore: invalid_use_of_protected_member
+    final logic = mod.addInput(name, extern.logic, width: width);
+    final intern = instantiateFromLogic(logic, nameWires: true);
+    return (extern: extern, intern: intern);
   }
 
   // We have to override makeOutput so that we return a LogicStructure instead of a normal logic
