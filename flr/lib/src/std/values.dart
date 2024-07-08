@@ -691,9 +691,7 @@ class LogicEnumValType extends LTVal {
   String get logicTypeString => 'enum ${enumRef.name}';
 
   LogicEnumValType(this.enumRef)
-      : width = enumRef.values.isEmpty
-            ? 0
-            : enumRef.values.values.reduce(max).bitLength;
+      : width = enumRef.values.values.fold(0, max).bitLength;
 
   @override
   LogicVal instantiate(String? name) {
@@ -755,7 +753,7 @@ class LogicUnionType extends LTVal with UserDefinedType {
   String get logicTypeString => 'union $nameWithParameters';
 
   LogicUnionType(this.name, this.variants, this.parameters)
-      : dataWidth = variants.values.map((e) => e.$2?.width ?? 0).reduce(max),
+      : dataWidth = variants.values.map((e) => e.$2?.width ?? 0).fold(0, max),
         // TODO: What happens when there's one variant?
         tagWidth = (variants.length - 1).bitLength,
         hasMultipleDataVariants =
@@ -866,9 +864,7 @@ class LogicStructType extends LTVal with UserDefinedType {
   }
 
   @override
-  int get width => fields.isEmpty
-      ? 0
-      : fields.values.map((e) => e.width).reduce((a, b) => a + b);
+  int get width => fields.values.fold(0, (acc, e) => acc + e.width);
 
   @override
   StructInstance instantiate(String? name) {
@@ -934,7 +930,7 @@ class LogicTupleType extends LTVal {
       'Tuple(${elements.map((e) => e.logicTypeString).join(", ")})';
 
   LogicTupleType(this.elements)
-      : width = elements.map((e) => e.width).reduce((a, b) => a + b);
+      : width = elements.fold(0, (acc, e) => acc + e.width);
 
   @override
   Tuple instantiate(String? name) {
