@@ -37,32 +37,32 @@
       }
     ],
     "configuration": {
-			"type": "object",
-			"title": "neo Tooling configuration",
-			"properties": {
-				"neoTooling.enable": {
-					"scope": "resource",
-					"type": "boolean",
-					"default": true,
-					"description": "Controls the enablement."
-				},
-				"neoTooling.options": {
-					"scope": "resource",
-					"type": "object",
-					"default": {},
-					"description": "Additional options."
-				},
-				"neoTooling.trace.server": {
-					"scope": "window",
-					"type": "string",
-					"enum": [
-						"off",
-						"messages",
-						"verbose"
-					],
-					"default": "off",
-					"description": "Traces the communication between VSCode and the language server."
-				},
+      "type": "object",
+      "title": "neo Tooling configuration",
+      "properties": {
+        "neoTooling.enable": {
+          "scope": "resource",
+          "type": "boolean",
+          "default": true,
+          "description": "Controls the enablement."
+        },
+        "neoTooling.options": {
+          "scope": "resource",
+          "type": "object",
+          "default": {},
+          "description": "Additional options."
+        },
+        "neoTooling.trace.server": {
+          "scope": "window",
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces the communication between VSCode and the language server."
+        },
         "neoTooling.binaryPath": {
           "scope": "resource",
           "type": "string",
