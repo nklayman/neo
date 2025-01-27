@@ -1,9 +1,9 @@
 import 'dart:math';
 
 import 'package:collection/collection.dart';
-import 'package:flr/flr.dart';
-import 'package:flr/src/expression_resolution.dart';
-import 'package:flr_parser/flr_parser.dart';
+import 'package:neo/neo.dart';
+import 'package:neo/src/expression_resolution.dart';
+import 'package:neo_parser/neo_parser.dart';
 import 'package:rohd/rohd.dart';
 
 import 'meta_types.dart';
@@ -94,7 +94,7 @@ abstract class FnVal extends Val {
   FnVal._(this.argNames, this.type);
 
   // We assume type checking took place before calling this
-  Val? call(List<FlrError> errors, List<Val> args);
+  Val? call(List<NeoError> errors, List<Val> args);
 
   @override
   Val? operation(Operator op, Val other) {
@@ -127,7 +127,7 @@ class UserFnVal extends FnVal {
   UserFnVal(super.args, super.returnType, this.body, this.capturedScope);
 
   @override
-  Val? call(List<FlrError> errors, List<Val> args) {
+  Val? call(List<NeoError> errors, List<Val> args) {
     // TODO: we need to support more than just basic expressions, and we need to support file scope
     return resolveBasicExpression<Val>(errors, _makeScope(args), body,
         expectedType: type.returnType);
@@ -142,18 +142,18 @@ class UserFnVal extends FnVal {
   }
 
   LogicVal? callExpectingLogic(
-      List<FlrError> errors, List<Val> args, LTVal expected) {
+      List<NeoError> errors, List<Val> args, LTVal expected) {
     return resolveLogicExpression(errors, _makeScope(args), body, expected);
   }
 }
 
 class NativeFnVal extends FnVal {
-  final Val? Function(List<FlrError>, List<Val>) _fn;
+  final Val? Function(List<NeoError>, List<Val>) _fn;
 
   NativeFnVal(super.args, super.returnType, this._fn, {super.restType});
 
   @override
-  Val? call(List<FlrError> errors, List<Val> args) {
+  Val? call(List<NeoError> errors, List<Val> args) {
     return _fn(errors, args);
   }
 }
@@ -185,7 +185,7 @@ class MemoizedFnVal extends FnVal {
   MemoizedFnVal(super.parameters, super.returnType, this.compute);
 
   @override
-  Val? call(List<FlrError> errors, List<Val> args) {
+  Val? call(List<NeoError> errors, List<Val> args) {
     final cacheArgs = ListWithEqualityCompare(args);
     if (_cache.containsKey(cacheArgs)) {
       return _cache[cacheArgs];
@@ -197,7 +197,7 @@ class MemoizedFnVal extends FnVal {
   }
 }
 
-Val? resolveParameterizableTypeDeclaration(List<FlrError> errors,
+Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
     VariableScope fileScope, ParameterizableType declaration) {
   final parameters = declaration.parameters;
 
@@ -263,7 +263,7 @@ class UnionVarientVar extends FnVal {
             LogicValType(base));
 
   @override
-  Val? call(List<FlrError> errors, List<Val> args) {
+  Val? call(List<NeoError> errors, List<Val> args) {
     final tagLogic = Const(tagVal, width: base.tagWidth);
 
     final Logic dataLogic;
@@ -296,7 +296,7 @@ class ModuleReferenceVal extends FnVal {
             ModuleReferenceType(parameters.map((e) => e.$2).toList()));
 
   @override
-  ModuleInstanceVal call(List<FlrError> errors, List<Val> args) {
+  ModuleInstanceVal call(List<NeoError> errors, List<Val> args) {
     final newScope = Map.of(_fileScope);
 
     for (final (i, parameter) in args.indexed) {
@@ -325,7 +325,7 @@ class InterfaceReferenceVal extends Val with UserDefinedType {
   InterfaceReferenceVal(this.fields, this.name, this.parameters);
 
   factory InterfaceReferenceVal.fromParsed(
-      List<FlrError> errors,
+      List<NeoError> errors,
       VariableScope scope,
       ParsedInterface parsed,
       List<(String, Val)> parameters) {
@@ -759,7 +759,7 @@ class LogicUnionType extends LTVal with UserDefinedType {
         hasMultipleDataVariants =
             variants.values.where((e) => e.$2 != null).length > 1;
 
-  factory LogicUnionType.fromParsed(List<FlrError> errors, VariableScope scope,
+  factory LogicUnionType.fromParsed(List<NeoError> errors, VariableScope scope,
       ParsedUnion union, List<(String, Val)> parameters) {
     final Map<String, (int, LTVal?)> variants = {};
     for (final (i, (name, exp)) in union.variants.indexed) {
@@ -831,7 +831,7 @@ class LogicStructType extends LTVal with UserDefinedType {
   @override
   String get logicTypeString => 'struct $nameWithParameters';
 
-  LogicStructType.fromParsed(List<FlrError> errors, this.fileScope,
+  LogicStructType.fromParsed(List<NeoError> errors, this.fileScope,
       ParsedStruct struct, this.parameters)
       : name = struct.name,
         fields = {},
@@ -1423,7 +1423,7 @@ class StructInstance extends LogicVal {
     final getter = logicType.getters[name];
     if (getter != null) {
       // We type checked the getter at creation, so we can be sure it's valid
-      final List<FlrError> errors = [];
+      final List<NeoError> errors = [];
       var result = resolveBasicExpression<LogicVal>(
           errors, {...logicType.fileScope, "this": this, ...fields}, getter)!;
       assert(errors.isEmpty);

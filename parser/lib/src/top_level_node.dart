@@ -1,4 +1,4 @@
-import 'package:flr_parser/src/parser.dart';
+import 'package:neo_parser/src/parser.dart';
 import 'package:source_span/source_span.dart';
 
 sealed class TopLevelNode {

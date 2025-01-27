@@ -1,6 +1,6 @@
-# flr - Frontend Language for [ROHD](https://intel.github.io/rohd-website/)
+# neo - Frontend Language for [ROHD](https://intel.github.io/rohd-website/)
 
-flr is a hardware design language that genererates ROHD modules, which can be simulated efficiently or elaborated to human-readable SystemVerilog.
+neo is a hardware design language that genererates ROHD modules, which can be simulated efficiently or elaborated to human-readable SystemVerilog.
 
 It currently supports:
 - defining modules with inputs and outputs
@@ -19,7 +19,7 @@ It will soon support:
 
 ## Example:
 
-```flr
+```neo
 enum Action {
     Add = 0,
     Sub = 1,
@@ -83,4 +83,4 @@ module MyOtherModule {
 }
 ```
 
-To run flr on a file, cd into the `cli` directory and run `dart run flr_cli <files>`. You can also run `dart pub global activate --source path .` which will make the `flr` binary available on your path. Note that this command needs to be rerun each time you make a change to the source code.
+To run neo on a file, cd into the `cli` directory and run `dart run neo_cli <files>`. You can also run `dart pub global activate --source path .` which will make the `neo` binary available on your path. Note that this command needs to be rerun each time you make a change to the source code.

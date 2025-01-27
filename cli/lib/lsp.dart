@@ -1,18 +1,18 @@
 import 'dart:io';
 
-import 'package:flr/flr.dart';
+import 'package:neo/neo.dart';
 import 'package:lsp_server/lsp_server.dart';
 
-final compilers = <Uri, FlrCompiler>{};
+final compilers = <Uri, NeoCompiler>{};
 
 void runLsp(Connection connection) async {
   connection.onInitialize((params) async {
-    // Initialize a compiler for each workspace if it has a main.flr file
+    // Initialize a compiler for each workspace if it has a main.neo file
     if (params.workspaceFolders != null) {
       for (final workspace in params.workspaceFolders!) {
-        var mainUri = Uri.file("${workspace.uri.toFilePath()}/src/main.flr");
+        var mainUri = Uri.file("${workspace.uri.toFilePath()}/src/main.neo");
         if (File(mainUri.toFilePath()).existsSync()) {
-          compilers[workspace.uri] = FlrCompiler(mainUri);
+          compilers[workspace.uri] = NeoCompiler(mainUri);
         }
       }
     }
@@ -74,9 +74,9 @@ void runLsp(Connection connection) async {
 }
 
 /// Gets the compiler from the workspace which most directly contains the given uri
-FlrCompiler? _getWorkspaceCompiler(Uri uri) {
+NeoCompiler? _getWorkspaceCompiler(Uri uri) {
   var bestDepth = -1;
-  FlrCompiler? best;
+  NeoCompiler? best;
   for (final MapEntry(key: workspace, value: compiler) in compilers.entries) {
     if (uri.toString().startsWith(workspace.toString())) {
       final depth = workspace.pathSegments.length;
@@ -94,7 +94,7 @@ Future<List<Diagnostic>> _validateTextDocument(Uri uri, String content) async {
     final diagnostics = <Diagnostic>[];
 
     // Use the workspace compiler if it exists, otherwise create a new one for just that file
-    final compiler = _getWorkspaceCompiler(uri) ?? FlrCompiler(uri);
+    final compiler = _getWorkspaceCompiler(uri) ?? NeoCompiler(uri);
 
     compiler.overrideFileContents(uri, content);
 
@@ -146,7 +146,7 @@ Diagnostic _convertParseErrorToDiagnostic(ParseError error) {
   );
 }
 
-Diagnostic _convertInstantiationErrorToDiagnostic(FlrError error) {
+Diagnostic _convertInstantiationErrorToDiagnostic(NeoError error) {
   return Diagnostic(
     range: Range(
       start: Position(

@@ -1,25 +1,25 @@
 import 'dart:io';
 
-import 'package:flr/src/error.dart';
-import 'package:flr/src/std/default_scope.dart';
-import 'package:flr/src/std/meta_types.dart';
-import 'package:flr/src/std/values.dart';
-import 'package:flr_parser/flr_parser.dart';
+import 'package:neo/src/error.dart';
+import 'package:neo/src/std/default_scope.dart';
+import 'package:neo/src/std/meta_types.dart';
+import 'package:neo/src/std/values.dart';
+import 'package:neo_parser/neo_parser.dart';
 
-class FlrCompiler {
+class NeoCompiler {
   final Uri entryUri;
 
   // For LSP, we want to be able to pass in the contents of the file directly
   final _contentOverrides = <Uri, String>{};
   final _files = <Uri, VariableScope>{};
 
-  FlrCompiler(this.entryUri);
+  NeoCompiler(this.entryUri);
 
   void overrideFileContents(Uri uri, String contents) {
     _contentOverrides[uri] = contents;
   }
 
-  (List<ParseError>, List<FlrError>, VariableScope) compileFile(Uri uri) {
+  (List<ParseError>, List<NeoError>, VariableScope) compileFile(Uri uri) {
     String contents;
     if (_contentOverrides.containsKey(uri)) {
       contents = _contentOverrides[uri]!;
@@ -27,7 +27,7 @@ class FlrCompiler {
       contents = File(uri.toFilePath()).readAsStringSync();
     }
 
-    final instantiationErrors = <FlrError>[];
+    final instantiationErrors = <NeoError>[];
     final fileScope = makeDefaultScope();
 
     final (parseErrors, parsedItems) = parseFile(contents, uri);
@@ -83,7 +83,7 @@ class FlrCompiler {
     return (parseErrors, instantiationErrors, fileScope);
   }
 
-  Future<(List<ParseError>, List<FlrError>, List<ModuleInstanceVal>)>
+  Future<(List<ParseError>, List<NeoError>, List<ModuleInstanceVal>)>
       run() async {
     // Make sure that files get recompiled
     _files.clear();

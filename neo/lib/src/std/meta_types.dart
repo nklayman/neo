@@ -1,6 +1,6 @@
-import 'package:flr/flr.dart';
-import 'package:flr/src/std/values.dart';
-import 'package:flr_parser/flr_parser.dart';
+import 'package:neo/neo.dart';
+import 'package:neo/src/std/values.dart';
+import 'package:neo_parser/neo_parser.dart';
 import 'package:meta/meta.dart';
 
 sealed class MetaType {
@@ -171,7 +171,7 @@ class VoidType extends MetaType {
 }
 
 (List<(String, MetaType)>, bool) resolveParams(
-    List<FlrError> errors, List<(String, IdentifierExpression)> parameters) {
+    List<NeoError> errors, List<(String, IdentifierExpression)> parameters) {
   final List<(String, MetaType)> resolved = [];
   bool hasInvalidParameter = false;
   for (final (name, type) in parameters) {
@@ -185,7 +185,7 @@ class VoidType extends MetaType {
   return (resolved, hasInvalidParameter);
 }
 
-MetaType? resolveMetaType(List<FlrError> errors, IdentifierExpression exp) {
+MetaType? resolveMetaType(List<NeoError> errors, IdentifierExpression exp) {
   switch (exp.value) {
     case 'Nat':
       return NatType();

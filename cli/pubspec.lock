@@ -97,20 +97,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "7.0.0"
-  flr:
-    dependency: "direct main"
-    description:
-      path: "../flr"
-      relative: true
-    source: path
-    version: "1.0.0"
-  flr_parser:
-    dependency: transitive
-    description:
-      path: "../parser"
-      relative: true
-    source: path
-    version: "1.0.0"
   frontend_server_client:
     dependency: transitive
     description:
@@ -223,6 +209,20 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.0.5"
+  neo:
+    dependency: "direct main"
+    description:
+      path: "../neo"
+      relative: true
+    source: path
+    version: "1.0.0"
+  neo_parser:
+    dependency: transitive
+    description:
+      path: "../parser"
+      relative: true
+    source: path
+    version: "1.0.0"
   node_preamble:
     dependency: transitive
     description:

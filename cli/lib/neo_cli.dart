@@ -1,8 +1,8 @@
 import 'dart:io';
 
 import 'package:args/args.dart';
-import 'package:flr/flr.dart';
-import 'package:flr_cli/lsp.dart';
+import 'package:neo/neo.dart';
+import 'package:neo_cli/lsp.dart';
 import 'package:lsp_server/lsp_server.dart';
 
 void compile(ArgResults args) async {
@@ -14,7 +14,7 @@ void compile(ArgResults args) async {
   for (var path in files) {
     Uri uri = Uri.file(path);
 
-    final compiler = FlrCompiler(uri);
+    final compiler = NeoCompiler(uri);
 
     var (parseErrors, instantiationErrors, topModules) = await compiler.run();
 
@@ -40,7 +40,7 @@ void compile(ArgResults args) async {
       generatedVerilog.writeln(module.rohdMod.generateSynth());
     }
 
-    var outPath = "${path.replaceAll(RegExp(r"\.flr$"), "")}.sv";
+    var outPath = "${path.replaceAll(RegExp(r"\.neo$"), "")}.sv";
     File outFile = File(outPath);
     outFile.writeAsStringSync("$generatedVerilog\n\n");
   }

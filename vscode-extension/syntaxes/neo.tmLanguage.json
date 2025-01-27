@@ -1,6 +1,6 @@
 {
 	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
-	"name": "flr",
+	"name": "neo",
 	"patterns": [
 		{
 			"include": "#keywords"
@@ -34,19 +34,19 @@
 		"keywords": {
 			"patterns": [
 				{
-				"name": "keyword.control.flr",
+				"name": "keyword.control.neo",
 				"match": "\\b(if|else|assign|comb|on|case|match)\\b"
 				},
 				{
-				"name": "keyword.declaration.flr",
+				"name": "keyword.declaration.neo",
 				"match": "\\b(module|enum|struct|interface|union|import|from)\\b"
 				},
 				{
-				"name": "storage.type.flr",
+				"name": "storage.type.neo",
 				"match": "\\b(input|output|logic|mod|provides|consumes|get)\\b"
 				},
 				{
-				"name": "keyword.cast.flr",
+				"name": "keyword.cast.neo",
 				"match": "\\b(as)\\b"
 				}
 			]
@@ -55,7 +55,7 @@
 			"patterns": [
 				{
 					"match": "(?<!\\$)\\b(bits|int|clock|nat)\\b(?!\\$)",
-					"name": "support.type.primitive.flr"
+					"name": "support.type.primitive.neo"
 				}
 			]
 		},
@@ -63,63 +63,63 @@
 			"patterns": [
 				{
 					"match": "(?<![a-zA-Z0-9_$])([_$]*[A-Z][a-zA-Z0-9_$]*)\\b",
-					"name": "support.class.flr"
+					"name": "support.class.neo"
 				}
 			]
 		},
 		"strings": {
-			"name": "string.quoted.double.flr",
+			"name": "string.quoted.double.neo",
 			"begin": "\"",
 			"end": "\""
 		},
 		"comments": {
-			"name": "comment.line.double-slash.flr",
+			"name": "comment.line.double-slash.neo",
 			"match": "//.*$"
 		},
 		"numbers": {
-			"name": "constant.numeric.flr",
+			"name": "constant.numeric.neo",
 			"match": "\\b[0-9]+\\b"
 		},
 		"operators": {
 			"patterns": [
 				{
-					"name": "keyword.operator.ternary.flr",
+					"name": "keyword.operator.ternary.neo",
 					"match": "\\?|:"
 				},
 				{
-					"name": "keyword.operator.fatArrow.flr",
+					"name": "keyword.operator.fatArrow.neo",
 					"match": "=>"
 				},
 				{
-					"name": "keyword.operator.assignment.flr",
+					"name": "keyword.operator.assignment.neo",
 					"match": "="
 				},
 				{
-					"name": "keyword.operator.arithmetic.flr",
+					"name": "keyword.operator.arithmetic.neo",
 					"match": "\\+|-|\\*|/|%"
 				},
 				{
-					"name": "keyword.operator.comparison.flr",
+					"name": "keyword.operator.comparison.neo",
 					"match": "<|>|<=|>=|==|!="
 				},
 				{
-					"name": "keyword.operator.logical.flr",
+					"name": "keyword.operator.logical.neo",
 					"match": "&&|\\|\\||!"
 				},
 				{
-					"name": "keyword.operator.bitwise.flr",
+					"name": "keyword.operator.bitwise.neo",
 					"match": "&|\\||\\^|~"
 				},
 				{
-					"name": "keyword.operator.shift.flr",
+					"name": "keyword.operator.shift.neo",
 					"match": "<<|>>"
 				},
 				{
-					"name": "keyword.operator.cat.flr",
+					"name": "keyword.operator.cat.neo",
 					"match": "##"
 				},
 				{
-					"name": "keyword.operator.hash.flr",
+					"name": "keyword.operator.hash.neo",
 					"match": "#"
 				}
 			]
@@ -127,15 +127,15 @@
 		"punctuation": {
 			"patterns": [
 				{
-					"name": "punctuation.comma.flr",
+					"name": "punctuation.comma.neo",
 					"match": ","
 				},
 				{
-					"name": "punctuation.terminator.flr",
+					"name": "punctuation.terminator.neo",
 					"match": ";"
 				},
 				{
-					"name": "punctuation.dot.flr",
+					"name": "punctuation.dot.neo",
 					"match": "\\."
 				}
 			]
@@ -143,12 +143,12 @@
 		"variables": {
 			"patterns": [
 				{
-					"name": "variable.other.flr",
+					"name": "variable.other.neo",
 					"match": "\\b(?<!\\.)[a-zA-Z0-9_]+"
 				}
 			]
 		}
 
 	},
-	"scopeName": "source.flr"
+	"scopeName": "source.neo"
 }

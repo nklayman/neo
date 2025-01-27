@@ -1,18 +1,18 @@
 import 'package:collection/collection.dart';
-import 'package:flr/src/error.dart';
-import 'package:flr/src/std/meta_types.dart';
-import 'package:flr/src/std/values.dart';
-import 'package:flr_parser/flr_parser.dart';
+import 'package:neo/src/error.dart';
+import 'package:neo/src/std/meta_types.dart';
+import 'package:neo/src/std/values.dart';
+import 'package:neo_parser/neo_parser.dart';
 import 'package:rohd/rohd.dart';
 
-LogicVal? resolveLogicExpression(List<FlrError> errors, VariableScope scope,
+LogicVal? resolveLogicExpression(List<NeoError> errors, VariableScope scope,
     Expression exp, LTVal expectedType) {
   return resolveBasicExpression<LogicVal>(errors, scope, exp,
       expectedType: LogicValType(expectedType));
 }
 
 Expected? resolveBasicExpression<Expected extends Val>(
-    List<FlrError> errors, VariableScope scope, Expression exp,
+    List<NeoError> errors, VariableScope scope, Expression exp,
     {MetaType? expectedType}) {
   // The infer hint is for union construction which is parsed as a function
   // call, in which the fn var may be an inferred union type.
@@ -35,7 +35,7 @@ Expected? resolveBasicExpression<Expected extends Val>(
 // This is sepearate from resolveBasicExpression because it's easier to short
 // circuit by returning. It isn't used anywhere else
 Val? _resolveBasicExpressionUntyped(
-    List<FlrError> errors, VariableScope scope, Expression exp,
+    List<NeoError> errors, VariableScope scope, Expression exp,
     {MetaType? typeHint}) {
   switch (exp) {
     case NumberExpression():

@@ -1,17 +1,17 @@
 import 'dart:collection';
 
-import 'package:flr_parser/src/error.dart';
-import 'package:flr_parser/src/input_stream.dart';
-import 'package:flr_parser/src/tokens.dart';
+import 'package:neo_parser/src/error.dart';
+import 'package:neo_parser/src/input_stream.dart';
+import 'package:neo_parser/src/tokens.dart';
 import 'package:source_span/source_span.dart';
 
 class Tokenizer implements Iterator<Token> {
-  final FlrInputStream _input;
+  final NeoInputStream _input;
   final SourceFile _sourceFile;
   final List<ParseError> errors = [];
 
   Tokenizer(String input, this._sourceFile)
-      : _input = FlrInputStream(input),
+      : _input = NeoInputStream(input),
         prevSpan = _sourceFile.span(0, 0);
 
   Token? _current;

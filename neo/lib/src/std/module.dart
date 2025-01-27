@@ -1,7 +1,7 @@
 part of "values.dart";
 
-class FlrModule extends Module {
-  FlrModule({super.name, super.definitionName});
+class NeoModule extends Module {
+  NeoModule({super.name, super.definitionName});
 }
 
 class ModuleInstanceVal extends Val {
@@ -12,18 +12,18 @@ class ModuleInstanceVal extends Val {
   final Map<String, LogicVal> io = {};
   final Map<String, InterfaceInstanceVal> interfaces = {};
   final ParsedModule parsedModule;
-  final errors = <FlrError>[];
+  final errors = <NeoError>[];
 
-  ModuleInstanceVal(List<FlrError> errors, this.parsedModule, this._modScope)
-      : rohdMod = FlrModule(
+  ModuleInstanceVal(List<NeoError> errors, this.parsedModule, this._modScope)
+      : rohdMod = NeoModule(
             name: parsedModule.name, definitionName: parsedModule.name) {
     // TODO: name conflicts with "connect"?
     _modScope["connect"] = InterfaceInstanceVal.makeConnectFn(rohdMod);
-    final errors_ = _flrBuild();
+    final errors_ = _neoBuild();
     errors.addAll(errors_);
   }
 
-  List<FlrError> _flrBuild() {
+  List<NeoError> _neoBuild() {
     for (var statement in parsedModule.statements) {
       _resolveTopLevelStatement(statement);
     }

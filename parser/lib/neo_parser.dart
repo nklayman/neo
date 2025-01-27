@@ -3,6 +3,6 @@
 /// More dartdocs go here.
 library;
 
-export 'src/flr_parser_base.dart';
+export 'src/neo_parser_base.dart';
 
 // TODO: Export any libraries intended for clients of this package.

@@ -1,10 +1,10 @@
-name: flr_cli
+name: neo_cli
 description: A sample command-line application.
 version: 1.0.0
 # repository: https://github.com/my_org/my_repo
 
 executables:
-  flr: flr_cli
+  neo: neo_cli
 
 publish_to: none
 
@@ -14,8 +14,8 @@ environment:
 # Add regular dependencies here.
 dependencies:
   args: ^2.4.2
-  flr:
-    path: ../flr
+  neo:
+    path: ../neo
   lsp_server: ^0.3.1
   # path: ^1.8.0
 

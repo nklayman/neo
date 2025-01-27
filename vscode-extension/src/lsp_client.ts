@@ -48,19 +48,19 @@ function getOuterMostWorkspaceFolder(folder: WorkspaceFolder): WorkspaceFolder {
 }
 
 export function activate(context: ExtensionContext) {
-	const command = Workspace.getConfiguration().get('flrTooling.binaryPath') as string;
-	const flrDir = context.asAbsolutePath(
+	const command = Workspace.getConfiguration().get('neoTooling.binaryPath') as string;
+	const neoDir = context.asAbsolutePath(
 		path.join('../', 'cli')
 	);
-	const outputChannel: OutputChannel = Window.createOutputChannel('flr-lsp');
+	const outputChannel: OutputChannel = Window.createOutputChannel('neo-lsp');
 	const serverOptions: ServerOptions = {
 		run: { command, args: ["--lsp"], transport: TransportKind.stdio },
-		debug: { command: "dart", args: ["run", "flr_cli", "--lsp"], options: {cwd: flrDir}, transport: TransportKind.stdio }
+		debug: { command: "dart", args: ["run", "neo_cli", "--lsp"], options: {cwd: neoDir}, transport: TransportKind.stdio }
 	};
 
 	function didOpenTextDocument(document: TextDocument): void {
 		// We are only interested in language mode text
-		if (document.languageId !== 'flr' || (document.uri.scheme !== 'file' && document.uri.scheme !== 'untitled')) {
+		if (document.languageId !== 'neo' || (document.uri.scheme !== 'file' && document.uri.scheme !== 'untitled')) {
 			return;
 		}
 
@@ -72,15 +72,15 @@ export function activate(context: ExtensionContext) {
 		if ((uri.scheme === 'untitled' || !folder) && !defaultClient) {
 			const clientOptions: LanguageClientOptions = {
 				documentSelector: [
-					{ scheme: 'untitled', language: 'flr' },
+					{ scheme: 'untitled', language: 'neo' },
 					// If there wasn't a folder, it should handle all files.
-					folder ? null : { scheme: 'file', language: 'flr' }
+					folder ? null : { scheme: 'file', language: 'neo' }
 				],
-				diagnosticCollectionName: 'flr-lsp',
+				diagnosticCollectionName: 'neo-lsp',
 				outputChannel: outputChannel
 			};
-			Window.showInformationMessage("flr LSP started")
-			defaultClient = new LanguageClient('flrTooling', 'flr LSP', serverOptions, clientOptions);
+			Window.showInformationMessage("neo LSP started")
+			defaultClient = new LanguageClient('neoTooling', 'neo LSP', serverOptions, clientOptions);
 			defaultClient.start();
 			return;
 		}
@@ -91,14 +91,14 @@ export function activate(context: ExtensionContext) {
 		if (!clients.has(folder.uri.toString())) {
 			const clientOptions: LanguageClientOptions = {
 				documentSelector: [
-					{ scheme: 'file', language: 'flr', pattern: `${folder.uri.fsPath}/**/*` }
+					{ scheme: 'file', language: 'neo', pattern: `${folder.uri.fsPath}/**/*` }
 				],
-				diagnosticCollectionName: 'flr-lsp',
+				diagnosticCollectionName: 'neo-lsp',
 				workspaceFolder: folder,
 				outputChannel: outputChannel
 			};
-			Window.showInformationMessage("flr LSP started")
-			const client = new LanguageClient('flrTooling', 'flr LSP', serverOptions, clientOptions);
+			Window.showInformationMessage("neo LSP started")
+			const client = new LanguageClient('neoTooling', 'neo LSP', serverOptions, clientOptions);
 			client.start();
 			clients.set(folder.uri.toString(), client);
 		}

@@ -9,8 +9,8 @@
             "cwd": "cli",
             "request": "launch",
             "type": "dart",
-            "args": ["testFile.flr"],
-            "program": "bin/flr_cli.dart"
+            "args": ["testFile.neo"],
+            "program": "bin/neo_cli.dart"
         },
         {
             "name": "parser",

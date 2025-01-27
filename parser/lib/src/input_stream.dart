@@ -2,11 +2,11 @@ const identStartChars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_';
 const numerals = '0123456789';
 const _identChars = '$identStartChars$numerals';
 
-class FlrInputStream {
+class NeoInputStream {
   final String _input;
   int index = 0;
 
-  FlrInputStream(this._input);
+  NeoInputStream(this._input);
 
   int get previ {
     if (index == 0) {

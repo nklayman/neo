@@ -1,7 +1,7 @@
-import 'package:flr_parser/flr_parser.dart';
+import 'package:neo_parser/neo_parser.dart';
 
-sealed class FlrError {
-  const FlrError._(this.title, this.message, this.rootNode, this.severity);
+sealed class NeoError {
+  const NeoError._(this.title, this.message, this.rootNode, this.severity);
 
   final String title;
   final String message;
@@ -19,7 +19,7 @@ sealed class FlrError {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is FlrError &&
+      other is NeoError &&
           runtimeType == other.runtimeType &&
           message == other.message;
 
@@ -27,7 +27,7 @@ sealed class FlrError {
   int get hashCode => message.hashCode;
 }
 
-class UnexpectedReturn extends FlrError {
+class UnexpectedReturn extends NeoError {
   const UnexpectedReturn(SyntaxNode rootNode)
       : super._(
             'Unexpected return',
@@ -36,13 +36,13 @@ class UnexpectedReturn extends FlrError {
             1);
 }
 
-class MissingReturn extends FlrError {
+class MissingReturn extends NeoError {
   const MissingReturn(SyntaxNode rootNode)
       : super._('Missing return',
             'Expression must return a value, but none was found', rootNode, 1);
 }
 
-class TopLevelExpression extends FlrError {
+class TopLevelExpression extends NeoError {
   const TopLevelExpression(SyntaxNode rootNode)
       : super._(
             'Top level expression',
@@ -51,7 +51,7 @@ class TopLevelExpression extends FlrError {
             1);
 }
 
-class NestedLogicBlock extends FlrError {
+class NestedLogicBlock extends NeoError {
   const NestedLogicBlock(SyntaxNode rootNode)
       : super._(
             'Nested logic block',
@@ -60,7 +60,7 @@ class NestedLogicBlock extends FlrError {
             1);
 }
 
-class InvalidConditionalExpression extends FlrError {
+class InvalidConditionalExpression extends NeoError {
   const InvalidConditionalExpression(SyntaxNode rootNode)
       : super._(
             'Invalid conditional expression',
@@ -69,13 +69,13 @@ class InvalidConditionalExpression extends FlrError {
             1);
 }
 
-class IllegalComplexExpression extends FlrError {
+class IllegalComplexExpression extends NeoError {
   const IllegalComplexExpression(SyntaxNode rootNode)
       : super._('Illegal complex expression',
             'Complex expressions are not allowed in this context', rootNode, 1);
 }
 
-class UnsupportedOperator extends FlrError {
+class UnsupportedOperator extends NeoError {
   UnsupportedOperator(
       Expression rootNode, String operator, String type1, String? type2)
       : super._(
@@ -87,7 +87,7 @@ class UnsupportedOperator extends FlrError {
             1);
 }
 
-class SelectNotSupported extends FlrError {
+class SelectNotSupported extends NeoError {
   const SelectNotSupported(SyntaxNode rootNode, String type)
       : super._(
             'Select used on unsupported type',
@@ -96,7 +96,7 @@ class SelectNotSupported extends FlrError {
             1);
 }
 
-class UnassignedWireInBranch extends FlrError {
+class UnassignedWireInBranch extends NeoError {
   const UnassignedWireInBranch(SyntaxNode rootNode)
       : super._(
             'Wire unnasigned in branch',
@@ -105,7 +105,7 @@ class UnassignedWireInBranch extends FlrError {
             1);
 }
 
-class UnknownType extends FlrError {
+class UnknownType extends NeoError {
   UnknownType(IdentifierExpression typeExpression)
       : super._(
             'Unknown type',
@@ -114,19 +114,19 @@ class UnknownType extends FlrError {
             1);
 }
 
-class UnknownIdentifier extends FlrError {
+class UnknownIdentifier extends NeoError {
   UnknownIdentifier(IdentifierExpression rootNode)
       : super._('Unknown identifier',
             'Could not find the identifier "${rootNode.value}".', rootNode, 1);
 }
 
-class InputWithValue extends FlrError {
+class InputWithValue extends NeoError {
   InputWithValue(SyntaxNode rootNode)
       : super._('Input with value',
             'Inputs cannot have a value assigned to them.', rootNode, 1);
 }
 
-class IncompatibleAssignment extends FlrError {
+class IncompatibleAssignment extends NeoError {
   IncompatibleAssignment(
       SyntaxNode rootNode, String valueType, String targetType)
       : super._(
@@ -136,25 +136,25 @@ class IncompatibleAssignment extends FlrError {
             1);
 }
 
-class SequentialMissingClock extends FlrError {
+class SequentialMissingClock extends NeoError {
   SequentialMissingClock(SyntaxNode rootNode)
       : super._('Sequential missing clock',
             'Sequential blocks must have a clock.', rootNode, 1);
 }
 
-class IncorrectType extends FlrError {
+class IncorrectType extends NeoError {
   IncorrectType(SyntaxNode rootNode, String expected, String actual)
       : super._('Incorrect type',
             'Expected type "$expected", but got "$actual".', rootNode, 1);
 }
 
-class MultiAssignment extends FlrError {
+class MultiAssignment extends NeoError {
   MultiAssignment(SyntaxNode rootNode)
       : super._('Multi assignment',
             'Cannot assign to the same wire more than once.', rootNode, 1);
 }
 
-class SelectOutOfBounds extends FlrError {
+class SelectOutOfBounds extends NeoError {
   SelectOutOfBounds(SyntaxNode rootNode, int index, int width)
       : super._(
             'Select out of bounds',
@@ -163,7 +163,7 @@ class SelectOutOfBounds extends FlrError {
             1);
 }
 
-class DuplicateOutput extends FlrError {
+class DuplicateOutput extends NeoError {
   DuplicateOutput(LogicDeclarationStatement rootNode)
       : super._(
             'Duplicate output',
@@ -172,7 +172,7 @@ class DuplicateOutput extends FlrError {
             1);
 }
 
-class DuplicateInput extends FlrError {
+class DuplicateInput extends NeoError {
   DuplicateInput(LogicDeclarationStatement rootNode)
       : super._(
             'Duplicate input',
@@ -181,7 +181,7 @@ class DuplicateInput extends FlrError {
             1);
 }
 
-class DuplicateLogic extends FlrError {
+class DuplicateLogic extends NeoError {
   DuplicateLogic(LogicDeclarationStatement rootNode)
       : super._(
             'Duplicate logic',
@@ -190,25 +190,25 @@ class DuplicateLogic extends FlrError {
             1);
 }
 
-class IndexNotSupported extends FlrError {
+class IndexNotSupported extends NeoError {
   IndexNotSupported(SyntaxNode rootNode, String type)
       : super._('Index not supported',
             'Indexing is not supported for type $type.', rootNode, 1);
 }
 
-class IndexOutOfBounds extends FlrError {
+class IndexOutOfBounds extends NeoError {
   IndexOutOfBounds(SyntaxNode rootNode, int index)
       : super._('Index out of bounds', 'Index $index is out of bounds.',
             rootNode, 1);
 }
 
-class FieldAccessNotSupported extends FlrError {
+class FieldAccessNotSupported extends NeoError {
   FieldAccessNotSupported(SyntaxNode rootNode)
       : super._('Field access not supported',
             'Field access is not supported for this value.', rootNode, 1);
 }
 
-class UnexpectedNonIdentifier extends FlrError {
+class UnexpectedNonIdentifier extends NeoError {
   UnexpectedNonIdentifier(SyntaxNode rootNode)
       : super._(
             'Unexpected non-identifier',
@@ -217,7 +217,7 @@ class UnexpectedNonIdentifier extends FlrError {
             1);
 }
 
-class NonAssignmentExpression extends FlrError {
+class NonAssignmentExpression extends NeoError {
   NonAssignmentExpression(SyntaxNode rootNode)
       : super._(
             'Non-assignment expression following assign keyword',
@@ -226,19 +226,19 @@ class NonAssignmentExpression extends FlrError {
             1);
 }
 
-class InvalidCast extends FlrError {
+class InvalidCast extends NeoError {
   InvalidCast(SyntaxNode rootNode, String from, String to)
       : super._('Invalid cast', 'Cannot cast from type $from to type $to.',
             rootNode, 1);
 }
 
-class TruncatedConstant extends FlrError {
+class TruncatedConstant extends NeoError {
   TruncatedConstant(SyntaxNode rootNode, int width)
       : super._('Truncated constant',
             'Constant value is too large for width $width.', rootNode, 2);
 }
 
-class UnconnectedModuleInput extends FlrError {
+class UnconnectedModuleInput extends NeoError {
   UnconnectedModuleInput(ModuleInstantiationStatement rootNode, String input)
       : super._(
             'Unconnected module input',
@@ -247,18 +247,18 @@ class UnconnectedModuleInput extends FlrError {
             1);
 }
 
-class UnexpectedNonLogic extends FlrError {
+class UnexpectedNonLogic extends NeoError {
   UnexpectedNonLogic(SyntaxNode rootNode, String actual)
       : super._('Unexpected non-logic value',
             'Expected a logic value but instead got $actual.', rootNode, 1);
 }
 
-class NotAType extends FlrError {
+class NotAType extends NeoError {
   NotAType(SyntaxNode rootNode)
       : super._('Not a type', 'Expected a type here.', rootNode, 1);
 }
 
-class IncompatibleCase extends FlrError {
+class IncompatibleCase extends NeoError {
   IncompatibleCase(SyntaxNode rootNode, String caseType, String inputType)
       : super._(
             'Incompatible case',
@@ -267,7 +267,7 @@ class IncompatibleCase extends FlrError {
             1);
 }
 
-class UnknownField extends FlrError {
+class UnknownField extends NeoError {
   UnknownField(FieldAccessExpression rootNode, String baseType)
       : super._(
             'Unknown field',
@@ -283,30 +283,30 @@ class UnknownField extends FlrError {
             1);
 }
 
-class UnknownImport extends FlrError {
+class UnknownImport extends NeoError {
   UnknownImport(IdentifierExpression rootNode, String file)
       : super._('Unknown import',
             'File "$file" does not export ${rootNode.value}.', rootNode, 1);
 }
 
-class ArgumentCountMistmatch extends FlrError {
+class ArgumentCountMistmatch extends NeoError {
   ArgumentCountMistmatch(SyntaxNode rootNode, int expected, int actual)
       : super._('Argument count mismatch',
             'Expected $expected arguments, but got $actual.', rootNode, 1);
 }
 
-class ArgumentInvariantError extends FlrError {
+class ArgumentInvariantError extends NeoError {
   ArgumentInvariantError(SyntaxNode rootNode, String message)
       : super._('Argument invariant error', message, rootNode, 1);
 }
 
-class MissingGenericTypeArg extends FlrError {
+class MissingGenericTypeArg extends NeoError {
   MissingGenericTypeArg(SyntaxNode rootNode, String arg)
       : super._('Missing generic type argument',
             'Missing generic type argument "$arg".', rootNode, 1);
 }
 
-class IoDeclaredInLogicBlock extends FlrError {
+class IoDeclaredInLogicBlock extends NeoError {
   IoDeclaredInLogicBlock(SyntaxNode rootNode)
       : super._(
             'I/O declared in logic block',
@@ -315,13 +315,13 @@ class IoDeclaredInLogicBlock extends FlrError {
             1);
 }
 
-class DuplicateInterfacePort extends FlrError {
+class DuplicateInterfacePort extends NeoError {
   DuplicateInterfacePort(SyntaxNode rootNode, String name)
       : super._('Duplicate interface port',
             'Port $name is already defined in this interface.', rootNode, 1);
 }
 
-class ConnectInterfacesSameDirection extends FlrError {
+class ConnectInterfacesSameDirection extends NeoError {
   ConnectInterfacesSameDirection(SyntaxNode rootNode)
       : super._(
             'Connection of interfaces that are same direction',
@@ -330,13 +330,13 @@ class ConnectInterfacesSameDirection extends FlrError {
             1);
 }
 
-class InvalidBitString extends FlrError {
+class InvalidBitString extends NeoError {
   InvalidBitString(SyntaxNode rootNode)
       : super._('Invalid bit string', 'Bit string must only contain 0s and 1s.',
             rootNode, 1);
 }
 
-class MultipleDefaultCases extends FlrError {
+class MultipleDefaultCases extends NeoError {
   MultipleDefaultCases(SyntaxNode rootNode)
       : super._(
             'Multiple default cases',
@@ -345,7 +345,7 @@ class MultipleDefaultCases extends FlrError {
             1);
 }
 
-class UnionVariantNoData extends FlrError {
+class UnionVariantNoData extends NeoError {
   UnionVariantNoData(SyntaxNode rootNode, String variant)
       : super._(
             'Union variant "$variant" does not have associated data.',
@@ -354,7 +354,7 @@ class UnionVariantNoData extends FlrError {
             1);
 }
 
-class CannotInfer extends FlrError {
+class CannotInfer extends NeoError {
   CannotInfer(SyntaxNode rootNode, String type)
       : super._(
             'Cannot infer $type type in construction',

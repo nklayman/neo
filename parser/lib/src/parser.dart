@@ -1,6 +1,6 @@
-import 'package:flr_parser/flr_parser.dart';
-import 'package:flr_parser/src/precedence.dart';
-import 'package:flr_parser/src/tokenizer.dart';
+import 'package:neo_parser/neo_parser.dart';
+import 'package:neo_parser/src/precedence.dart';
+import 'package:neo_parser/src/tokenizer.dart';
 import 'package:source_span/source_span.dart';
 
 (List<ParseError>, Map<String, TopLevelNode>) parseFile(

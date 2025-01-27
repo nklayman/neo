@@ -1,7 +1,7 @@
 {
-  "name": "flr-tooling",
-  "displayName": "flr Tooling",
-  "description": "Syntax highlighting, linting, and more for flr.",
+  "name": "neo-tooling",
+  "displayName": "neo Tooling",
+  "description": "Syntax highlighting, linting, and more for neo.",
   "version": "0.0.1",
   "main": "./out/lsp_client.js",
   "engines": {
@@ -18,41 +18,41 @@
   "contributes": {
     "languages": [
       {
-        "id": "flr",
+        "id": "neo",
         "aliases": [
-          "flr",
-          "flr"
+          "neo",
+          "neo"
         ],
         "extensions": [
-          ".flr"
+          ".neo"
         ],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "flr",
-        "scopeName": "source.flr",
-        "path": "./syntaxes/flr.tmLanguage.json"
+        "language": "neo",
+        "scopeName": "source.neo",
+        "path": "./syntaxes/neo.tmLanguage.json"
       }
     ],
     "configuration": {
 			"type": "object",
-			"title": "flr Tooling configuration",
+			"title": "neo Tooling configuration",
 			"properties": {
-				"flrTooling.enable": {
+				"neoTooling.enable": {
 					"scope": "resource",
 					"type": "boolean",
 					"default": true,
 					"description": "Controls the enablement."
 				},
-				"flrTooling.options": {
+				"neoTooling.options": {
 					"scope": "resource",
 					"type": "object",
 					"default": {},
 					"description": "Additional options."
 				},
-				"flrTooling.trace.server": {
+				"neoTooling.trace.server": {
 					"scope": "window",
 					"type": "string",
 					"enum": [
@@ -63,11 +63,11 @@
 					"default": "off",
 					"description": "Traces the communication between VSCode and the language server."
 				},
-        "flrTooling.binaryPath": {
+        "neoTooling.binaryPath": {
           "scope": "resource",
           "type": "string",
-          "default": "flr",
-          "description": "Path to the flr CLI binary."
+          "default": "neo",
+          "description": "Path to the neo CLI binary."
         }
       }
     }
