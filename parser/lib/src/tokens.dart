@@ -9,7 +9,7 @@ sealed class Token {
 class IdentifierToken extends Token {
   final String value;
 
-  IdentifierToken(FileSpan span, this.value) : super(span);
+  IdentifierToken(super.span, this.value);
 
   @override
   toString() => value;
@@ -18,7 +18,7 @@ class IdentifierToken extends Token {
 class NumberToken extends Token {
   final int value;
 
-  NumberToken(FileSpan span, this.value) : super(span);
+  NumberToken(super.span, this.value);
 
   @override
   toString() => value.toString();
@@ -27,7 +27,7 @@ class NumberToken extends Token {
 class StringToken extends Token {
   final String value;
 
-  StringToken(FileSpan span, this.value) : super(span);
+  StringToken(super.span, this.value);
 
   @override
   toString() => value;
@@ -96,7 +96,7 @@ const unaryOperators = [
 class OperatorToken extends Token {
   final Operator operator;
 
-  OperatorToken(FileSpan span, this.operator) : super(span);
+  OperatorToken(super.span, this.operator);
 
   @override
   toString() => operatorSymbols[operator]!;
@@ -122,7 +122,7 @@ enum Symbol {
 class SymbolToken extends Token {
   final Symbol symbol;
 
-  SymbolToken(FileSpan span, this.symbol) : super(span);
+  SymbolToken(super.span, this.symbol);
 
   @override
   toString() => symbol.toString();
@@ -156,12 +156,12 @@ const keywords = [
 class KeywordToken extends Token {
   final String keyword;
 
-  KeywordToken(FileSpan span, this.keyword) : super(span);
+  KeywordToken(super.span, this.keyword);
 
   @override
   toString() => keyword;
 }
 
 class EndOfFile extends Token {
-  EndOfFile(FileSpan span) : super(span);
+  EndOfFile(super.span);
 }

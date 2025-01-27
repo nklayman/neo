@@ -690,15 +690,14 @@ sealed class SyntaxNode {
 }
 
 sealed class Expression extends SyntaxNode {
-  Expression(FileSpan span) : super(span);
+  Expression(super.span);
 }
 
 class BlockExpression extends Expression {
   final List<Statement> statements;
   Expression? returnExpression;
 
-  BlockExpression(FileSpan span, this.statements, this.returnExpression)
-      : super(span);
+  BlockExpression(super.span, this.statements, this.returnExpression);
 
   @override
   String toString() => "{\n${[
@@ -725,8 +724,7 @@ class OperatorExpression extends Expression {
 
   final Expression right;
 
-  OperatorExpression(FileSpan span, this.operator, this.left, this.right)
-      : super(span);
+  OperatorExpression(super.span, this.operator, this.left, this.right);
 
   @override
   String toString() => "($left $operator $right)";
@@ -737,7 +735,7 @@ class UnaryOperatorExpression extends Expression {
 
   final Expression exp;
 
-  UnaryOperatorExpression(FileSpan span, this.operator, this.exp) : super(span);
+  UnaryOperatorExpression(super.span, this.operator, this.exp);
 
   @override
   String toString() => "$operator$exp";
@@ -747,7 +745,7 @@ class NumberExpression extends Expression {
   final int value;
   final Expression? width;
 
-  NumberExpression(FileSpan span, this.value, this.width) : super(span);
+  NumberExpression(super.span, this.value, this.width);
 
   @override
   String toString() => value.toString();
@@ -756,7 +754,7 @@ class NumberExpression extends Expression {
 class BitStringExpression extends Expression {
   final String value;
 
-  BitStringExpression(FileSpan span, this.value) : super(span);
+  BitStringExpression(super.span, this.value);
 
   @override
   String toString() => "\"$value\"";
@@ -767,7 +765,7 @@ class AssignmentExpression extends Expression {
 
   final Expression value;
 
-  AssignmentExpression(FileSpan span, this.target, this.value) : super(span);
+  AssignmentExpression(super.span, this.target, this.value);
 
   @override
   String toString() => "$target = $value";
@@ -778,8 +776,7 @@ class IfExpression extends Expression {
   final Expression trueBranch;
   final Expression? falseBranch;
 
-  IfExpression(FileSpan span, this.condition, this.trueBranch, this.falseBranch)
-      : super(span);
+  IfExpression(super.span, this.condition, this.trueBranch, this.falseBranch);
 
   @override
   String toString() => "if ($condition) $trueBranch else $falseBranch";
@@ -791,8 +788,7 @@ class TernaryExpression extends Expression {
   final Expression falseValue;
 
   TernaryExpression(
-      FileSpan span, this.condition, this.trueValue, this.falseValue)
-      : super(span);
+      super.span, this.condition, this.trueValue, this.falseValue);
 
   @override
   String toString() => "($condition ? $trueValue : $falseValue)";
@@ -803,7 +799,7 @@ class SelectExpression extends Expression {
 
   final List<(int, int?)> selections;
 
-  SelectExpression(FileSpan span, this.value, this.selections) : super(span);
+  SelectExpression(super.span, this.value, this.selections);
 
   @override
   String toString() {
@@ -819,7 +815,7 @@ class IndexExpression extends Expression {
 
   final Expression index;
 
-  IndexExpression(FileSpan span, this.base, this.index) : super(span);
+  IndexExpression(super.span, this.base, this.index);
 
   @override
   String toString() => "$base[$index]";
@@ -830,7 +826,7 @@ class FieldAccessExpression extends Expression {
 
   final String field;
 
-  FieldAccessExpression(FileSpan span, this.base, this.field) : super(span);
+  FieldAccessExpression(super.span, this.base, this.field);
 
   @override
   String toString() => "$base.$field";
@@ -840,15 +836,14 @@ class StructInstantiationExpression extends Expression {
   final Expression? struct;
   final List<(IdentifierExpression, Expression?)> fields;
 
-  StructInstantiationExpression(FileSpan span, this.struct, this.fields)
-      : super(span);
+  StructInstantiationExpression(super.span, this.struct, this.fields);
 }
 
 class FunctionCallExpression extends Expression {
   final Expression fn;
   final List<Expression> args;
 
-  FunctionCallExpression(FileSpan span, this.fn, this.args) : super(span);
+  FunctionCallExpression(super.span, this.fn, this.args);
 
   @override
   String toString() => "$fn(${args.join(", ")})";
@@ -859,7 +854,7 @@ class FunctionExpression extends Expression {
 
   final Expression body;
 
-  FunctionExpression(FileSpan span, this.parameters, this.body) : super(span);
+  FunctionExpression(super.span, this.parameters, this.body);
 
   @override
   String toString() {
@@ -873,7 +868,7 @@ class CaseExpression extends Expression {
 
   final List<(Expression, Expression)> cases;
 
-  CaseExpression(FileSpan span, this.exp, this.cases) : super(span);
+  CaseExpression(super.span, this.exp, this.cases);
 
   @override
   String toString() {
@@ -892,7 +887,7 @@ class MatchExpression extends Expression {
 
   final List<(IdentifierExpression, IdentifierExpression?, Expression)> cases;
 
-  MatchExpression(FileSpan span, this.exp, this.cases) : super(span);
+  MatchExpression(super.span, this.exp, this.cases);
 
   @override
   String toString() {
@@ -909,27 +904,27 @@ class MatchExpression extends Expression {
 class TupleExpression extends Expression {
   final List<Expression> values;
 
-  TupleExpression(FileSpan span, this.values) : super(span);
+  TupleExpression(super.span, this.values);
 
   @override
   String toString() => "(${values.join(", ")})";
 }
 
 class InvalidExpression extends Expression {
-  InvalidExpression(FileSpan span) : super(span);
+  InvalidExpression(super.span);
 
   @override
   String toString() => "invalid";
 }
 
 sealed class Statement extends SyntaxNode {
-  Statement(FileSpan span) : super(span);
+  Statement(super.span);
 }
 
 class ExpressionStatement extends Statement {
   final Expression expression;
 
-  ExpressionStatement(FileSpan span, this.expression) : super(span);
+  ExpressionStatement(super.span, this.expression);
 
   @override
   String toString() => "$expression;";
@@ -945,8 +940,7 @@ class LogicDeclarationStatement extends Statement {
   final Expression? value;
 
   LogicDeclarationStatement(
-      FileSpan span, this.name, this.value, this.varClass, this.type)
-      : super(span);
+      super.span, this.name, this.value, this.varClass, this.type);
 
   @override
   String toString() =>
@@ -959,8 +953,7 @@ class InterfaceInstantiationStatement extends Statement {
   final bool isConsumer; // Defaults to provider
 
   InterfaceInstantiationStatement(
-      FileSpan span, this.name, this.type, this.isConsumer)
-      : super(span);
+      super.span, this.name, this.type, this.isConsumer);
 
   @override
   String toString() => "${isConsumer ? "consumes" : "provides"} $name: $type;";
@@ -974,8 +967,7 @@ class ModuleInstantiationStatement extends Statement {
   final BlockExpression? assignments;
 
   ModuleInstantiationStatement(
-      FileSpan span, this.name, this.instantiation, this.assignments)
-      : super(span);
+      super.span, this.name, this.instantiation, this.assignments);
 
   @override
   String toString() {
@@ -993,8 +985,7 @@ class LogicStatement extends Statement {
 
   final Expression exp;
 
-  LogicStatement(FileSpan span, this.type, this.exp, {this.clock})
-      : super(span);
+  LogicStatement(super.span, this.type, this.exp, {this.clock});
 
   @override
   String toString() => "${type.name}${clock != null ? " on $clock" : ""} $exp;";

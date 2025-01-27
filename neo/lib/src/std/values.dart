@@ -618,7 +618,7 @@ class LogicBitsType extends LTVal {
 }
 
 class LogicIntType extends LogicBitsType {
-  LogicIntType(int width) : super(width);
+  LogicIntType(super.width);
 
   @override
   String get logicTypeString => 'Int($width)';
@@ -1215,8 +1215,8 @@ class Bits extends LogicVal {
 class Int extends Bits {
   Int._(LogicIntType type, {String? name})
       : super._fromLogic(Logic(width: type.width, name: name), type: type);
-  Int._fromLogic(Logic logic, {LogicIntType? type})
-      : super._fromLogic(logic, type: type ?? LogicIntType(logic.width));
+  Int._fromLogic(super.logic, {LogicIntType? type})
+      : super._fromLogic(type: type ?? LogicIntType(logic.width));
 
   final _intOperations = <Operator, Function(Logic, Logic)>{
     Operator.plus: (a, b) => a + b,
@@ -1315,7 +1315,7 @@ class EnumVal extends LogicVal {
 
   EnumVal._(LogicEnumValType type, {String? name})
       : super._(type, Logic(width: type.width, name: name));
-  EnumVal._fromLogic(LogicEnumValType type, Logic logic) : super._(type, logic);
+  EnumVal._fromLogic(LogicEnumValType super.type, super.logic) : super._();
 
   @override
   Bits? operation(Operator op, Val other) {
@@ -1524,8 +1524,8 @@ class Array extends LogicVal {
   Array._(LogicArrayType type, {String? name})
       : super._(type,
             LogicArray([type.length], type.elementType.width, name: name));
-  Array._fromLogic(LogicArrayType type, LogicArray logic)
-      : super._(type, logic);
+  Array._fromLogic(LogicArrayType super.type, LogicArray super.logic)
+      : super._();
 
   @override
   LogicVal index(int i) {
