@@ -31,6 +31,7 @@ class FnType extends MetaType {
   @override
   bool operator ==(Object other) =>
       other is FnType &&
+      // TODO: check rest type here?
       (returnType == null || returnType == other.returnType) &&
       args.length == other.args.length &&
       args.indexed.every((e) => e.$2 == null || e.$2 == other.args[e.$1]);
