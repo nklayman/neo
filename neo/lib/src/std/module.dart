@@ -14,16 +14,16 @@ class ModuleInstanceVal extends Val {
   final ParsedModule parsedModule;
   final errors = <NeoError>[];
 
-  ModuleInstanceVal(List<NeoError> errors, this.parsedModule, this._modScope)
+  ModuleInstanceVal(List<NeoError> allErrors, this.parsedModule, this._modScope)
       : rohdMod = NeoModule(
             name: parsedModule.name, definitionName: parsedModule.name) {
     // TODO: name conflicts with "connect"?
     _modScope["connect"] = InterfaceInstanceVal.makeConnectFn(rohdMod);
-    final errors_ = _neoBuild();
-    errors.addAll(errors_);
+    _neoBuild();
+    allErrors.addAll(errors);
   }
 
-  List<NeoError> _neoBuild() {
+  void _neoBuild() {
     for (var statement in parsedModule.statements) {
       _resolveTopLevelStatement(statement);
     }
@@ -45,7 +45,6 @@ class ModuleInstanceVal extends Val {
     //     }
     //   }
     // }
-    return errors;
   }
 
   Future<void> build() async {
