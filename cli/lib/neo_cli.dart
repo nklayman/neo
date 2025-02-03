@@ -57,33 +57,27 @@ void verify(ArgResults args) async {
 
     final solver = NeoSolver(uri);
 
-    var (parseErrors,) = await solver.run();
+    var (parseErrors, symErrors) = await solver.run();
 
     if (parseErrors.isNotEmpty) {
       for (var error in parseErrors) {
         print(error.printable());
       }
     }
-    // if (instantiationErrors.isNotEmpty) {
-    //   for (var error in instantiationErrors) {
-    //     print(error.printable());
-    //   }
-    // }
-    // if (parseErrors.isNotEmpty || instantiationErrors.isNotEmpty) {
-    //   stderr.writeln(
-    //       "Compilation failed due to ${parseErrors.length + instantiationErrors.length} errors");
-    //   exit(1);
-    // }
 
-    // final generatedVerilog = StringBuffer();
+    if (symErrors.isNotEmpty) {
+      for (var error in symErrors) {
+        print(error.printable());
+      }
+    }
 
-    // for (final module in topModules) {
-    //   generatedVerilog.writeln(module.rohdMod.generateSynth());
-    // }
-
-    // var outPath = "${path.replaceAll(RegExp(r"\.neo$"), "")}.sv";
-    // File outFile = File(outPath);
-    // outFile.writeAsStringSync("$generatedVerilog\n\n");
+    if (parseErrors.isNotEmpty || symErrors.isNotEmpty) {
+      stderr.writeln(
+          "Verification failed due to ${parseErrors.length + symErrors.length} errors");
+      exit(1);
+    } else {
+      print("Verification successful");
+    }
   }
 }
 

@@ -387,9 +387,9 @@ class Parser {
     return null;
   }
 
-  List<(String, IdentifierExpression)> _parseParameters() {
+  List<ParameterDeclaration> _parseParameters() {
     // TODO: named, optional parameters like dart has for functions
-    final parameters = <(String, IdentifierExpression)>[];
+    final parameters = <ParameterDeclaration>[];
 
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
@@ -399,7 +399,10 @@ class Parser {
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
             final paramType = _tokenizer.takeIdent();
             if (paramType != null) {
-              parameters.add((param.value, IdentifierExpression(paramType)));
+              parameters.add(ParameterDeclaration(
+                  spanToEnd(param.span),
+                  IdentifierExpression(param),
+                  IdentifierExpression(paramType)));
             }
           } else {
             _tokenizer.errors.add(MissingTypeParameter(param.span));
@@ -727,7 +730,7 @@ class OperatorExpression extends Expression {
   OperatorExpression(super.span, this.operator, this.left, this.right);
 
   @override
-  String toString() => "($left $operator $right)";
+  String toString() => "($left ${operatorSymbols[operator]} $right)";
 }
 
 class UnaryOperatorExpression extends Expression {
@@ -989,4 +992,15 @@ class LogicStatement extends Statement {
 
   @override
   String toString() => "${type.name}${clock != null ? " on $clock" : ""} $exp;";
+}
+
+class ParameterDeclaration extends SyntaxNode {
+  final IdentifierExpression name;
+
+  final IdentifierExpression type;
+
+  ParameterDeclaration(super.span, this.name, this.type);
+
+  @override
+  String toString() => "$name: $type";
 }

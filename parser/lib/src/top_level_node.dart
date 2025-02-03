@@ -1,3 +1,4 @@
+import 'package:neo_parser/neo_parser.dart';
 import 'package:neo_parser/src/parser.dart';
 import 'package:source_span/source_span.dart';
 
@@ -10,7 +11,7 @@ sealed class TopLevelNode {
 }
 
 mixin ParameterizableType on TopLevelNode {
-  List<(String, IdentifierExpression)> get parameters;
+  List<ParameterDeclaration> get parameters;
 }
 
 class ParsedImportStatement extends TopLevelNode {
@@ -38,7 +39,7 @@ class ParsedEnum extends TopLevelNode {
 
 class ParsedStruct extends TopLevelNode with ParameterizableType {
   @override
-  final List<(String, IdentifierExpression)> parameters;
+  final List<ParameterDeclaration> parameters;
   final Map<String, Expression> fields;
   final Map<String, ({Expression type, Expression getter})> getters;
 
@@ -55,7 +56,7 @@ class ParsedStruct extends TopLevelNode with ParameterizableType {
 
 class ParsedUnion extends TopLevelNode with ParameterizableType {
   @override
-  final List<(String, IdentifierExpression)> parameters;
+  final List<ParameterDeclaration> parameters;
   final List<(String, Expression?)> variants;
 
   ParsedUnion(super.name, super.span, this.parameters, this.variants);
@@ -71,7 +72,7 @@ class ParsedUnion extends TopLevelNode with ParameterizableType {
 
 class ParsedInterface extends TopLevelNode with ParameterizableType {
   @override
-  final List<(String, IdentifierExpression)> parameters;
+  final List<ParameterDeclaration> parameters;
   final Map<String, ({bool isOut, Expression type})> fields;
 
   ParsedInterface(super.name, super.span, this.parameters, this.fields);
@@ -87,7 +88,7 @@ class ParsedInterface extends TopLevelNode with ParameterizableType {
 }
 
 class ParsedModule extends TopLevelNode {
-  final List<(String, IdentifierExpression)> parameters;
+  final List<ParameterDeclaration> parameters;
   final List<Statement> statements;
   final bool isTop;
 
@@ -96,7 +97,7 @@ class ParsedModule extends TopLevelNode {
 
   @override
   String toString() {
-    var stringified = parameters.map((e) => "${e.$1}: ${e.$2}").join(", ");
+    var stringified = parameters.join(", ");
     return "module $name($stringified)";
   }
 }

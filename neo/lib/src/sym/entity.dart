@@ -1,14 +1,24 @@
 import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:fixed_z3/z3.dart';
+import 'package:neo_parser/neo_parser.dart';
 
 typedef Scope = Map<String, Entity?>;
 
 sealed class Entity {
   MetaType get type;
   AST get z3Ast;
+  SyntaxNode? rootNode;
 
   String get typeString => type.typeString;
+
+  Entity(this.rootNode);
+}
+
+class ArgumentInvariantException {
+  final int i;
+  final String msg;
+  ArgumentInvariantException(this.i, this.msg);
 }
 
 class FunctionEntity extends Entity {
@@ -19,11 +29,11 @@ class FunctionEntity extends Entity {
   @override
   get z3Ast => fn;
 
-  FunctionEntity(this.name, this.type, this.fn);
+  FunctionEntity(super.rootNode, this.name, this.type, this.fn);
 
-  // TODO: Type check args
-  Entity? call(List<Entity> args) =>
-      type.returnType.instantiate(fn.call(args.map((e) => e.z3Ast)));
+  // We assume type checking has been done prior to calling this
+  Entity? call(SyntaxNode rootNode, List<Entity> args) =>
+      type.returnType.instantiate(rootNode, fn.call(args.map((e) => e.z3Ast)));
 }
 
 class NatEntity extends Entity {
@@ -33,7 +43,7 @@ class NatEntity extends Entity {
   @override
   final MetaType type = NatType();
 
-  NatEntity(this.z3Expr);
+  NatEntity(super.rootNode, this.z3Expr);
 }
 
 // class ModuleReferenceEntity extends Entity {
@@ -53,10 +63,11 @@ class LogicTypeEntity extends Entity {
   get z3Ast => logicType;
 
   String logicTypeString() {
-    throw UnimplementedError();
+    // TODO: Make this match language syntax
+    return simplify(logicType).toString();
   }
 
-  LogicTypeEntity(this.logicType);
+  LogicTypeEntity(super.rootNode, this.logicType);
 
   bool eq(LogicTypeEntity other) {
     // TODO: Decide if we should do forall parameters or this
@@ -81,23 +92,16 @@ class LogicValEntity extends Entity {
   @override
   get z3Ast => throw UnimplementedError();
 
-  LogicValEntity.assignable(this.logicType, String this.name) {
+  LogicValEntity.named(
+      super.rootNode, this.logicType, String this.name, bool assignable) {
     z3Expr = ConstVar(Sym(name!), neoContext.logicValDt.sort);
     neoContext.s
         .add(z3Expr.eq(neoContext.logicValDt.constructors[0].constructor.call([
       logicType.logicType,
-      trueExpr,
-      ConstVar(Sym('__${name}_assigned'), BoolSort()),
-    ])));
-  }
-
-  LogicValEntity.unassignable(this.logicType, this.name) {
-    z3Expr = ConstVar(Sym(name!), neoContext.logicValDt.sort);
-    neoContext.s
-        .add(z3Expr.eq(neoContext.logicValDt.constructors[0].constructor.call([
-      logicType.logicType,
-      falseExpr,
-      falseExpr,
+      // Assignable:
+      assignable ? trueExpr : falseExpr,
+      // Assigned:
+      assignable ? ConstVar(Sym('__${name}_assigned'), BoolSort()) : falseExpr,
     ])));
   }
 

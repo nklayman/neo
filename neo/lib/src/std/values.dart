@@ -203,10 +203,10 @@ Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
 
   Val instantiate(List<Val> args) {
     final namedParameters =
-        args.mapIndexed((i, v) => (parameters[i].$1, v)).toList();
+        args.mapIndexed((i, v) => (parameters[i].name.value, v)).toList();
     final scope = Map.of(fileScope);
     for (final (i, arg) in args.indexed) {
-      scope[parameters[i].$1] = arg;
+      scope[parameters[i].name.value] = arg;
     }
     return switch (declaration) {
       ParsedUnion() =>

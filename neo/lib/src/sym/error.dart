@@ -1,0 +1,80 @@
+import 'package:neo_parser/neo_parser.dart';
+
+sealed class NeoSymError {
+  const NeoSymError._(this.title, this.message, this.rootNode, this.severity);
+
+  final String title;
+  final String message;
+  final SyntaxNode rootNode;
+  final int severity;
+
+  String printable() {
+    var sb = StringBuffer();
+    sb.writeln("\u001b[31mERROR: $title\u001b[0m");
+    sb.writeln(rootNode.span.message("", color: "\u001b[31m"));
+    sb.writeln(message);
+    return sb.toString();
+  }
+}
+
+class NonAssignable extends NeoSymError {
+  NonAssignable(SyntaxNode rootNode, String name)
+      : super._(
+            'Logic $name is not assignable',
+            'It may be an input or a value derived from an equation',
+            rootNode,
+            1);
+}
+
+class DuplicateLogic extends NeoSymError {
+  DuplicateLogic(
+      LogicDeclarationStatement newDeclaration, SyntaxNode? prevDeclaration)
+      : super._(
+            'Logic ${newDeclaration.name} is already defined in this context.',
+            'It was previously defined ${prevDeclaration == null ? "internally" : "here: ${prevDeclaration.span.message("")}"}',
+            newDeclaration,
+            1);
+}
+
+class IncorrectMetaType extends NeoSymError {
+  IncorrectMetaType(SyntaxNode rootNode, String expected, String actual)
+      : super._('Incorrect type',
+            'Expected type "$expected", but got "$actual".', rootNode, 1);
+}
+
+class IncorrectLogicType extends NeoSymError {
+  IncorrectLogicType(
+    SyntaxNode rootNode,
+    SyntaxNode expectedNode,
+    SyntaxNode actualNode,
+    String expectedSimplified,
+    String actualSimplified,
+  ) : super._(
+            'Incorrect type',
+            'Expected type "$expectedNode", but got "$actualNode".\n$expectedNode simplifies to $expectedSimplified\n$actualNode simplifies to: $actualSimplified',
+            rootNode,
+            1);
+}
+
+class MultiAssignment extends NeoSymError {
+  MultiAssignment(SyntaxNode rootNode)
+      : super._('Multi assignment',
+            'Cannot assign to the same wire more than once.', rootNode, 1);
+}
+
+class ArgumentCountMistmatch extends NeoSymError {
+  ArgumentCountMistmatch(SyntaxNode rootNode, int expected, int actual)
+      : super._('Argument count mismatch',
+            'Expected $expected arguments, but got $actual.', rootNode, 1);
+}
+
+class ArgumentInvariantError extends NeoSymError {
+  ArgumentInvariantError(SyntaxNode rootNode, String message)
+      : super._('Argument invariant error', message, rootNode, 1);
+}
+
+class UnknownIdentifier extends NeoSymError {
+  UnknownIdentifier(IdentifierExpression rootNode)
+      : super._('Unknown identifier',
+            'Could not find the identifier "${rootNode.value}".', rootNode, 1);
+}

@@ -36,7 +36,7 @@ class SolverContext {
     ]);
 
     baseScope = {
-      "Bits": FunctionEntity("Bits", FnType([NatType()], LTType()),
+      "Bits": FunctionEntity(null, "Bits", FnType([NatType()], LTType()),
           logicTypeDt.constructors[0].constructor),
     };
   }

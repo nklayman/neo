@@ -172,15 +172,15 @@ class VoidType extends MetaType {
 }
 
 (List<(String, MetaType)>, bool) resolveParams(
-    List<NeoError> errors, List<(String, IdentifierExpression)> parameters) {
+    List<NeoError> errors, List<ParameterDeclaration> parameters) {
   final List<(String, MetaType)> resolved = [];
   bool hasInvalidParameter = false;
-  for (final (name, type) in parameters) {
-    final resolvedType = resolveMetaType(errors, type);
+  for (final param in parameters) {
+    final resolvedType = resolveMetaType(errors, param.type);
     if (resolvedType == null) {
       hasInvalidParameter = true;
     } else {
-      resolved.add((name, resolvedType));
+      resolved.add((param.name.value, resolvedType));
     }
   }
   return (resolved, hasInvalidParameter);

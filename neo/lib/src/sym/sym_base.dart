@@ -1,9 +1,9 @@
 import 'dart:io';
 
-import 'package:fixed_z3/z3.dart';
+import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/entity.dart';
-import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/init_solver.dart';
+import 'package:neo/src/sym/module.dart';
 import 'package:neo_parser/neo_parser.dart';
 
 class NeoSolver {
@@ -16,7 +16,10 @@ class NeoSolver {
 
   NeoSolver(this.entryUri);
 
-  (List<ParseError>, Scope) compileFile(Uri uri) {
+  (List<ParseError>, List<NeoSymError>, Scope) validateFile(Uri uri) {
+    // Set the solver context
+    solver.setAsCurrent();
+
     String contents;
     if (_contentOverrides.containsKey(uri)) {
       contents = _contentOverrides[uri]!;
@@ -24,7 +27,7 @@ class NeoSolver {
       contents = File(uri.toFilePath()).readAsStringSync();
     }
 
-    // final instantiationErrors = <NeoError>[];
+    final symErrors = <NeoSymError>[];
     final fileScope = Scope.from(solver.baseScope);
 
     final (parseErrors, parsedItems) = parseFile(contents, uri);
@@ -37,7 +40,9 @@ class NeoSolver {
         //   fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
         //       instantiationErrors, fileScope, parsedItem);
         case ParsedModule():
-          validateModule(fileScope, parsedItem);
+          final mod = ModuleSolver(fileScope, parsedItem);
+          mod.validateModule();
+          symErrors.addAll(mod.errors);
         // final (parameters, hasInvalidParameter) =
         //     resolveParams(instantiationErrors, parsedItem.parameters);
         // fileScope[parsedItem.name] = hasInvalidParameter
@@ -80,120 +85,15 @@ class NeoSolver {
       }
     }
 
-    return (parseErrors, fileScope);
+    return (parseErrors, symErrors, fileScope);
   }
 
-  Future<(List<ParseError>,)> run() async {
+  Future<(List<ParseError>, List<NeoSymError>)> run() async {
     // Make sure that files get recompiled
     _files.clear();
 
-    // Set the solver context
-    solver.setAsCurrent();
+    final (parseErrors, symErrors, fileScope) = validateFile(entryUri);
 
-    // final topModules = <ModuleInstanceVal>[];
-
-    final (parseErrors, fileScope) = compileFile(entryUri);
-
-    // We build the modules after scanning the whole file to allow for forward references
-    // for (final parsedItem in fileScope.values) {
-    //   if (parsedItem is ModuleReferenceVal) {
-    //     if (parsedItem.module.isTop) {
-    //       var mod = parsedItem.call(instantiationErrors, []);
-
-    //       if (mod.errors.isEmpty) {
-    //         await mod.build();
-    //         topModules.add(mod);
-    //       }
-    //     }
-    //   }
-    // }
-
-    return (parseErrors,);
-  }
-
-  validateModule(Scope fileScope, ParsedModule module) {
-    final _modScope = Scope.from(fileScope);
-    solver.s.push();
-
-    try {
-      for (final (name, type) in module.parameters) {
-        final Entity param = switch (type) {
-          IdentifierExpression(value: 'Nat') =>
-            NatEntity(ConstVar(Sym(name), IntSort())),
-          IdentifierExpression(value: 'LogicType') => _modScope[name] =
-              LogicTypeEntity(ConstVar(Sym(name), solver.logicTypeDt.sort)),
-          _ => throw UnimplementedError(),
-        };
-        _modScope[name] = param;
-      }
-
-      for (final statement in module.statements) {
-        switch (statement) {
-          case LogicDeclarationStatement():
-            final type = resolveBasicExpression<LogicTypeEntity>(
-                _modScope, statement.type);
-            if (_modScope.containsKey(statement.name)) {
-              throw UnimplementedError();
-              // errors.add(DuplicateLogic(statement));
-            } else if (type == null) {
-              // This prevents additional errors
-              _modScope[statement.name] = null;
-            } else {
-              final newWire = statement.varClass == VarClass.input
-                  ? LogicValEntity.unassignable(type, statement.name)
-                  : LogicValEntity.assignable(type, statement.name);
-              if (statement.value != null) {
-                final value =
-                    resolveLogicExpression(_modScope, statement.value!, type);
-                if (value != null) {
-                  checkAndMakeAssignment(newWire, value, statement);
-                  // TODO: still check target for assignability and set assigned in the case the value fails to resolve
-                }
-              }
-              _modScope[statement.name] = newWire;
-            }
-          case _:
-            throw UnimplementedError();
-        }
-      }
-    } finally {
-      solver.s.pop();
-    }
-  }
-
-  bool checkAssignability(
-      LogicValEntity target, LogicDeclarationStatement statement) {
-    if (!target.assignable()) {
-      throw UnimplementedError();
-      // errors.add(NonAssignable(statement));
-    } else if (target.isAssigned()) {
-      throw UnimplementedError();
-      // errors.add(Reassign(statement));
-    } else {
-      return true;
-    }
-  }
-
-  bool checkTypeMatch(LogicTypeEntity a, LogicTypeEntity b, SyntaxNode expr) {
-    if (!a.eq(b)) {
-      throw UnimplementedError();
-      // errors.add(TypeMismatch(expr));
-      // return false;
-    } else {
-      return true;
-    }
-  }
-
-  void checkAndMakeAssignment(LogicValEntity target, LogicValEntity value,
-      LogicDeclarationStatement statement) {
-    checkTypeMatch(target.logicType, value.logicType, statement.value!);
-    if (checkAssignability(target, statement)) {
-      setAssigned(target);
-    }
-  }
-
-  void setAssigned(LogicValEntity target) {
-    solver.s.add(solver.logicValDt.constructors[0].accessors[2]
-        .call([target.z3Expr]).eq(trueExpr));
+    return (parseErrors, symErrors);
   }
 }

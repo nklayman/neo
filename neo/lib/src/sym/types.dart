@@ -2,11 +2,20 @@ import 'package:collection/collection.dart';
 import 'package:fixed_z3/z3.dart';
 import 'package:meta/meta.dart';
 import 'package:neo/src/sym/entity.dart';
+import 'package:neo_parser/neo_parser.dart';
+
+String getGenericTypeName<T>() => switch (T.runtimeType) {
+      NatEntity _ => 'Nat',
+      LogicTypeEntity _ => 'LogicType',
+      LogicValEntity _ => 'LogicVal',
+      FunctionEntity _ => 'Function',
+      _ => throw UnimplementedError(),
+    };
 
 sealed class MetaType {
   String get typeString;
 
-  Entity instantiate(AST ast);
+  Entity instantiate(SyntaxNode? rootNode, AST ast);
 
   @mustBeOverridden
   @override
@@ -27,7 +36,7 @@ class FnType implements MetaType {
   FnType(this.args, this.returnType, {this.restType});
 
   @override
-  Entity instantiate(AST ast) {
+  Entity instantiate(SyntaxNode? rootNode, AST ast) {
     throw UnimplementedError();
   }
 
@@ -35,6 +44,7 @@ class FnType implements MetaType {
   String get typeString =>
       '(${args.map((e) => e.typeString).join(', ')}${restType == null ? "" : ", ...${restType!.typeString}"}) -> ${returnType.typeString}';
 
+  // TODO: Need to figure out how function type equality should work, this isn't great
   @override
   bool operator ==(Object other) =>
       other is FnType &&
@@ -60,7 +70,7 @@ class ModuleReferenceType extends FnType {
   @override
   bool operator ==(Object other) =>
       other is ModuleReferenceType &&
-      other.args == args &&
+      ListEquality().equals(args, other.args) &&
       other.returnType == returnType;
 
   @override
@@ -73,7 +83,7 @@ class ModuleInstanceType extends MetaType {
   // future we want to be able to require implementation of a certain interface
 
   @override
-  Entity instantiate(AST ast) {
+  Entity instantiate(SyntaxNode? rootNode, AST ast) {
     throw UnimplementedError();
   }
 
@@ -89,9 +99,9 @@ class ModuleInstanceType extends MetaType {
 
 class NatType implements MetaType {
   @override
-  NatEntity instantiate(AST ast) {
+  NatEntity instantiate(SyntaxNode? rootNode, AST ast) {
     // TODO: check this cast?
-    return NatEntity(ast as Expr);
+    return NatEntity(rootNode, ast as Expr);
   }
 
   @override
@@ -106,9 +116,9 @@ class NatType implements MetaType {
 
 class LTType extends MetaType {
   @override
-  LogicTypeEntity instantiate(AST ast) {
+  LogicTypeEntity instantiate(SyntaxNode? rootNode, AST ast) {
     // TODO: check this cast?
-    return LogicTypeEntity(ast as Expr);
+    return LogicTypeEntity(rootNode, ast as Expr);
   }
 
   @override
@@ -123,7 +133,7 @@ class LTType extends MetaType {
 
 class LogicValType extends MetaType {
   @override
-  LogicValEntity instantiate(AST ast) {
+  LogicValEntity instantiate(SyntaxNode? rootNode, AST ast) {
     throw UnimplementedError();
   }
 
@@ -131,27 +141,10 @@ class LogicValType extends MetaType {
   String get typeString => 'LogicVal';
 
   @override
-  bool operator ==(Object other) => other is LTType;
+  bool operator ==(Object other) => other is LogicValType;
 
   @override
   int get hashCode => 0;
-  // final LogicTypeEntity logicType;
-
-  // LogicValType(this.logicType);
-
-  // @override
-  // String get typeString =>
-  //     // TODO: This formatting could probably be better
-  //     // Will refine when syntax for declaring logic types is decided
-  //     'Logic(${logicType.logicTypeString})';
-
-  // @override
-  // bool operator ==(Object other) =>
-  //     other is LogicValType &&
-  //     (other.logicType == null || logicType == other.logicType);
-
-  // @override
-  // int get hashCode => 0;
 }
 
 // class VoidType implements MetaType {
