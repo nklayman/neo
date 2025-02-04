@@ -78,3 +78,15 @@ class UnknownIdentifier extends NeoSymError {
       : super._('Unknown identifier',
             'Could not find the identifier "${rootNode.value}".', rootNode, 1);
 }
+
+class UnsupportedOperator extends NeoSymError {
+  UnsupportedOperator(
+      Expression rootNode, String operator, String type1, String? type2)
+      : super._(
+            'Unsupported operator',
+            type2 != null
+                ? 'The operator "$operator" is not supported between $type1 and $type2'
+                : 'The operator "$operator" is not supported for type $type1',
+            rootNode,
+            1);
+}

@@ -105,19 +105,19 @@ Entity? _resolveBasicExpressionUntyped(
         return null;
       }
     case OperatorExpression():
-      final left = resolveBasicExpression(errors, scope, exp.left);
-      final right = resolveBasicExpression(errors, scope, exp.right);
-      if (left is NatEntity && right is NatEntity) {
-        switch (exp.operator) {
-          case Operator.plus:
-            final addResult = left.z3Expr + right.z3Expr;
-            return NatEntity(exp, addResult);
-          default:
-            throw UnimplementedError();
-        }
-      } else {
-        throw UnimplementedError();
+      final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);
+      final right = _resolveBasicExpressionUntyped(errors, scope, exp.right);
+      if (left == null || right == null) {
+        return null;
       }
+      Entity? opResult = left.operation(exp, right);
+
+      if (opResult == null) {
+        // TODO: This error message will be bad for logic values
+        errors.add(UnsupportedOperator(exp, operatorSymbols[exp.operator]!,
+            left.typeString, right.typeString));
+      }
+      return opResult;
     default:
       throw UnimplementedError();
   }

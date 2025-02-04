@@ -13,6 +13,18 @@ sealed class Entity {
   String get typeString => type.typeString;
 
   Entity(this.rootNode);
+
+  Entity? operation(OperatorExpression exp, Entity other) {
+    return null;
+  }
+
+  Entity? unaryOperation(Operator op) {
+    return null;
+  }
+
+  Entity? getField(String name) {
+    return null;
+  }
 }
 
 class ArgumentInvariantException {
@@ -44,6 +56,39 @@ class NatEntity extends Entity {
   final MetaType type = NatType();
 
   NatEntity(super.rootNode, this.z3Expr);
+
+  @override
+  NatEntity? operation(OperatorExpression exp, Entity other) {
+    if (other is NatEntity) {
+      switch (exp.operator) {
+        case Operator.plus:
+          return NatEntity(exp, z3Expr + other.z3Expr);
+        case Operator.minus:
+          return NatEntity(exp, z3Expr - other.z3Expr);
+        case Operator.multiply:
+          return NatEntity(exp, z3Expr * other.z3Expr);
+        case Operator.divide:
+          return NatEntity(exp, z3Expr / other.z3Expr);
+        case Operator.modulo:
+          return NatEntity(exp, z3Expr % other.z3Expr);
+        case Operator.lessThan:
+          return NatEntity(exp, z3Expr < other.z3Expr);
+        case Operator.lessThanOrEqual:
+          return NatEntity(exp, z3Expr <= other.z3Expr);
+        case Operator.greaterThan:
+          return NatEntity(exp, z3Expr > other.z3Expr);
+        case Operator.greaterThanOrEqual:
+          return NatEntity(exp, z3Expr >= other.z3Expr);
+        case Operator.equal:
+          return NatEntity(exp, z3Expr.eq(other.z3Expr));
+        case Operator.notEqual:
+          return NatEntity(exp, z3Expr.notEq(other.z3Expr));
+        default:
+          return null;
+      }
+    }
+    return null;
+  }
 }
 
 // class ModuleReferenceEntity extends Entity {
