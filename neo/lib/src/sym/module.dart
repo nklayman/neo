@@ -21,9 +21,8 @@ class ModuleSolver {
         final Entity param = switch (paramExpr.type.value) {
           'Nat' => NatEntity(
               paramExpr.name, ConstVar(Sym(paramExpr.name.value), IntSort())),
-          'LogicType' => _modScope[paramExpr.name.value] = LogicTypeEntity(
-              paramExpr.name,
-              ConstVar(Sym(paramExpr.name.value), neoContext.logicTypeDt.sort)),
+          'LogicType' => _modScope[paramExpr.name.value] =
+              GenericLogicTypeEntity(paramExpr.name, paramExpr.name.value),
           _ => throw UnimplementedError(),
         };
         _modScope[paramExpr.name.value] = param;
@@ -42,8 +41,8 @@ class ModuleSolver {
               _modScope[statement.name] = null;
             } else {
               final assignable = statement.varClass != VarClass.input;
-              final newWire = LogicValEntity.named(
-                  statement, type, statement.name, assignable);
+              final newWire =
+                  type.instantiateNamed(statement, statement.name, assignable);
               if (statement.value != null) {
                 final value = resolveBasicExpression<LogicValEntity>(
                     errors, _modScope, statement.value!);
@@ -65,10 +64,10 @@ class ModuleSolver {
 
   bool checkAssignability(
       LogicValEntity target, LogicDeclarationStatement statement) {
-    if (!target.assignable()) {
+    if (!target.assignable) {
       errors.add(NonAssignable(statement, statement.name));
       return false;
-    } else if (target.isAssigned()) {
+    } else if (target.assigned) {
       errors.add(MultiAssignment(statement));
       return false;
     } else {
@@ -92,12 +91,7 @@ class ModuleSolver {
       LogicDeclarationStatement statement) {
     checkLogictypeMatch(target.logicType, value.logicType, statement.value!);
     if (checkAssignability(target, statement)) {
-      setAssigned(target);
+      target.setAssigned();
     }
-  }
-
-  void setAssigned(LogicValEntity target) {
-    neoContext.s.add(neoContext.logicValDt.constructors[0].accessors[2]
-        .call([target.z3Expr]).eq(trueExpr));
   }
 }

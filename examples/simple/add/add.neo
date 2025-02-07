@@ -1,6 +1,6 @@
 @top
-module Add(base_width: Nat, T: LogicType) {
-  logic a: Bits(base_width + 1);
-  logic b: Bits(base_width + 1) = a;
-  // logic c: T = a;
+module Add(width: Nat) {
+  input a: Int(width);
+  input b: Int(width);
+  output out: Int(width) = a + b;
 }

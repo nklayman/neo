@@ -1,6 +1,7 @@
 import 'package:neo/src/sym/types.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:fixed_z3/z3.dart';
+import 'package:neo_parser/neo_parser.dart';
 
 enum Assignability {
   assignable,
@@ -19,25 +20,23 @@ class SolverContext {
   // TODO: these should have helpers
   late final DatatypeInfo logicTypeDt;
   late final DatatypeInfo logicValDt;
+  final logicOperations = <Operator, FuncDecl>{};
   late final Scope baseScope;
 
   SolverContext() {
-    logicTypeDt = s.context.declareDatatype(Sym("LogicType"), [
-      Constructor(Sym("Bits"), Sym("Bits"), {Sym("width"): IntSort()}),
-      Constructor(Sym("Int"), Sym("Int"), {Sym("width"): IntSort()})
-    ]);
-
-    logicValDt = s.context.declareDatatype(Sym("LogicValue"), [
-      Constructor(Sym("cons"), Sym("cons"), {
-        Sym("type"): logicTypeDt.sort,
-        Sym("assignable"): boolSort,
-        Sym("assigned"): boolSort,
-      })
-    ]);
-
     baseScope = {
-      "Bits": FunctionEntity(null, "Bits", FnType([NatType()], LTType()),
-          logicTypeDt.constructors[0].constructor),
+      "Bits": NativeFunctionEntity(
+          [("width", NatType())],
+          LTType(),
+          (_, exp, args) =>
+              LogicBitsTypeEntity(exp, (args[0] as NatEntity).z3Expr),
+          name: "Bits"),
+      "Int": NativeFunctionEntity(
+          [("width", NatType())],
+          LTType(),
+          (_, exp, args) =>
+              LogicIntTypeEntity(exp, (args[0] as NatEntity).z3Expr),
+          name: "Int"),
     };
   }
 

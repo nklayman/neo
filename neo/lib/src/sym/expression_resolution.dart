@@ -97,7 +97,7 @@ Entity? _resolveBasicExpressionUntyped(
         return null;
       }
       try {
-        return fn.call(exp, args.nonNulls.toList());
+        return fn.call(errors, exp, args.nonNulls.toList());
       } on List<ArgumentInvariantException> catch (argErrors) {
         // Attach the invariant errors to the call site expression
         errors.addAll(

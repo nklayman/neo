@@ -1,8 +1,6 @@
 import 'package:collection/collection.dart';
-import 'package:fixed_z3/z3.dart';
 import 'package:meta/meta.dart';
 import 'package:neo/src/sym/entity.dart';
-import 'package:neo_parser/neo_parser.dart';
 
 String getGenericTypeName<T>() => switch (T.runtimeType) {
       NatEntity _ => 'Nat',
@@ -14,8 +12,6 @@ String getGenericTypeName<T>() => switch (T.runtimeType) {
 
 sealed class MetaType {
   String get typeString;
-
-  Entity instantiate(SyntaxNode? rootNode, AST ast);
 
   @mustBeOverridden
   @override
@@ -34,11 +30,6 @@ class FnType implements MetaType {
   final MetaType returnType;
 
   FnType(this.args, this.returnType, {this.restType});
-
-  @override
-  Entity instantiate(SyntaxNode? rootNode, AST ast) {
-    throw UnimplementedError();
-  }
 
   @override
   String get typeString =>
@@ -83,11 +74,6 @@ class ModuleInstanceType extends MetaType {
   // future we want to be able to require implementation of a certain interface
 
   @override
-  Entity instantiate(SyntaxNode? rootNode, AST ast) {
-    throw UnimplementedError();
-  }
-
-  @override
   String get typeString => "ModuleInstance";
 
   @override
@@ -98,12 +84,6 @@ class ModuleInstanceType extends MetaType {
 }
 
 class NatType implements MetaType {
-  @override
-  NatEntity instantiate(SyntaxNode? rootNode, AST ast) {
-    // TODO: check this cast?
-    return NatEntity(rootNode, ast as Expr);
-  }
-
   @override
   String get typeString => 'Nat';
 
@@ -116,12 +96,6 @@ class NatType implements MetaType {
 
 class LTType extends MetaType {
   @override
-  LogicTypeEntity instantiate(SyntaxNode? rootNode, AST ast) {
-    // TODO: check this cast?
-    return LogicTypeEntity(rootNode, ast as Expr);
-  }
-
-  @override
   String get typeString => 'LogicType';
 
   @override
@@ -133,11 +107,6 @@ class LTType extends MetaType {
 
 class LogicValType extends MetaType {
   @override
-  LogicValEntity instantiate(SyntaxNode? rootNode, AST ast) {
-    throw UnimplementedError();
-  }
-
-  @override
   String get typeString => 'LogicVal';
 
   @override
@@ -146,19 +115,3 @@ class LogicValType extends MetaType {
   @override
   int get hashCode => 0;
 }
-
-// class VoidType implements MetaType {
-//   @override
-//   Entity instantiate(AST ast) {
-//     throw UnimplementedError();
-//   }
-
-//   @override
-//   String get typeString => 'Void';
-
-//   @override
-//   bool operator ==(Object other) => other is VoidType;
-
-//   @override
-//   int get hashCode => 0;
-// }

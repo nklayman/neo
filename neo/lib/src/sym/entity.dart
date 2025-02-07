@@ -1,3 +1,5 @@
+import 'package:collection/collection.dart';
+import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:fixed_z3/z3.dart';
@@ -7,12 +9,13 @@ typedef Scope = Map<String, Entity?>;
 
 sealed class Entity {
   MetaType get type;
-  AST get z3Ast;
   SyntaxNode? rootNode;
+  final bool assignable;
+  bool assigned = false;
 
   String get typeString => type.typeString;
 
-  Entity(this.rootNode);
+  Entity(this.rootNode, this.assignable);
 
   Entity? operation(OperatorExpression exp, Entity other) {
     return null;
@@ -33,29 +36,63 @@ class ArgumentInvariantException {
   ArgumentInvariantException(this.i, this.msg);
 }
 
-class FunctionEntity extends Entity {
-  final String name;
+sealed class FunctionEntity extends Entity {
   @override
   final FnType type;
-  final FuncDecl fn;
+  final List<String> argNames;
+  final String? name;
+
+  FunctionEntity(List<(String, MetaType)> args, MetaType returnType,
+      {MetaType? restType, SyntaxNode? rootNode, this.name})
+      : argNames = args.map((e) => e.$1).toList(),
+        type = FnType(args.map((e) => e.$2).toList(), returnType,
+            restType: restType),
+        super(rootNode, false);
+  // FunctionEntity._(super.rootNode, this.argNames, this.type);
+
+  // We assume type checking took place before calling this
+  Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      List<Entity> args);
+
   @override
-  get z3Ast => fn;
-
-  FunctionEntity(super.rootNode, this.name, this.type, this.fn);
-
-  // We assume type checking has been done prior to calling this
-  Entity? call(SyntaxNode rootNode, List<Entity> args) =>
-      type.returnType.instantiate(rootNode, fn.call(args.map((e) => e.z3Ast)));
+  String toString() {
+    final argString =
+        argNames.mapIndexed((i, e) => "$e: ${type.args[i]}").join(", ");
+    return "fn($argString) -> ${type.returnType}";
+  }
 }
+
+class NativeFunctionEntity extends FunctionEntity {
+  final Entity? Function(
+      List<NeoSymError>, FunctionCallExpression, List<Entity>) _fn;
+
+  NativeFunctionEntity(
+    super.args,
+    super.returnType,
+    this._fn, {
+    super.restType,
+    super.name,
+  });
+
+  @override
+  Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      List<Entity> args) {
+    return _fn(errors, rootNode, args);
+  }
+}
+
+// TODO: UserFunctionEntity
 
 class NatEntity extends Entity {
   final Expr z3Expr;
   @override
-  get z3Ast => z3Expr;
-  @override
   final MetaType type = NatType();
 
-  NatEntity(super.rootNode, this.z3Expr);
+  NatEntity(SyntaxNode rootNode, this.z3Expr) : super(rootNode, false);
+
+  NatEntity.named(SyntaxNode rootNode, String name)
+      : z3Expr = ConstVar(Sym(name), intSort),
+        super(rootNode, true);
 
   @override
   NatEntity? operation(OperatorExpression exp, Entity other) {
@@ -99,64 +136,285 @@ class NatEntity extends Entity {
 //   ModuleReferenceEntity(this.parameters);
 // }
 
-class LogicTypeEntity extends Entity {
+sealed class LogicTypeEntity extends Entity {
   @override
   final MetaType type = LTType();
 
-  final Expr logicType;
-  @override
-  get z3Ast => logicType;
+  LogicValEntity instantiateNamed(
+      SyntaxNode rootNode, String name, bool assignable);
+  LogicValEntity instantiateUnnamed(SyntaxNode rootNode);
 
-  String logicTypeString() {
-    // TODO: Make this match language syntax
-    return simplify(logicType).toString();
+  String logicTypeString();
+
+  LogicTypeEntity(SyntaxNode? rootNode) : super(rootNode, false);
+
+  bool eq(LogicTypeEntity other);
+}
+
+sealed class ConcreteLogicTypeEntity extends LogicTypeEntity {
+  final Expr width;
+
+  ConcreteLogicTypeEntity(super.rootNode, this.width);
+}
+
+class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
+  LogicBitsTypeEntity(super.rootNode, super.width);
+
+  LogicBitsTypeEntity.oneWide() : super(null, IntNumeral.from(1));
+
+  @override
+  LogicBitsEntity instantiateNamed(
+      SyntaxNode rootNode, String name, bool assignable) {
+    return LogicBitsEntity.named(rootNode, assignable, name, this);
   }
 
-  LogicTypeEntity(super.rootNode, this.logicType);
+  @override
+  LogicBitsEntity instantiateUnnamed(SyntaxNode rootNode) {
+    return LogicBitsEntity.unnamed(rootNode, this);
+  }
 
+  @override
   bool eq(LogicTypeEntity other) {
-    // TODO: Decide if we should do forall parameters or this
-    return neoContext.exprValidity(logicType.eq(other.logicType));
-    // final s = neoContext.s;
-    // s.push();
-    // // s.add(forall(parameters, logicType.eq(other.logicType)));
-    // // TODO: When can this return null?
-    // final ret = !(s.check()!);
-    // print(s);
-    // s.pop();
-    // return ret;
+    return other is LogicBitsTypeEntity &&
+        neoContext.exprValidity(width.eq(other.width));
+  }
+
+  @override
+  String logicTypeString() {
+    return 'Bits($width)';
   }
 }
 
-class LogicValEntity extends Entity {
-  final LogicTypeEntity logicType;
+class LogicIntTypeEntity extends LogicBitsTypeEntity {
+  LogicIntTypeEntity(super.rootNode, super.width);
+
+  @override
+  LogicIntEntity instantiateNamed(
+      SyntaxNode rootNode, String name, bool assignable) {
+    return LogicIntEntity.named(rootNode, assignable, name, this);
+  }
+
+  @override
+  LogicIntEntity instantiateUnnamed(SyntaxNode rootNode) {
+    return LogicIntEntity.unnamed(rootNode, this);
+  }
+
+  @override
+  bool eq(LogicTypeEntity other) {
+    return other is LogicIntTypeEntity &&
+        neoContext.exprValidity(width.eq(other.width));
+  }
+
+  @override
+  String logicTypeString() {
+    return 'Int($width)';
+  }
+}
+
+class GenericLogicTypeEntity extends LogicTypeEntity {
+  final String name;
+
+  GenericLogicTypeEntity(super.rootNode, this.name);
+
+  @override
+  GenericLogicEntity instantiateNamed(
+      SyntaxNode rootNode, String name, bool assignable) {
+    return GenericLogicEntity.named(rootNode, assignable, name, this);
+  }
+
+  @override
+  GenericLogicEntity instantiateUnnamed(SyntaxNode rootNode) {
+    return GenericLogicEntity.unnamed(rootNode, this);
+  }
+
+  @override
+  bool eq(LogicTypeEntity other) {
+    // Generic types are only created once
+    return this == other;
+  }
+
+  @override
+  String logicTypeString() {
+    return name;
+  }
+}
+
+sealed class LogicValEntity extends Entity {
   final String? name;
   @override
   final MetaType type = LogicValType();
-  late final Expr z3Expr;
-  @override
-  get z3Ast => throw UnimplementedError();
+  LogicTypeEntity get logicType;
 
   LogicValEntity.named(
-      super.rootNode, this.logicType, String this.name, bool assignable) {
-    z3Expr = ConstVar(Sym(name!), neoContext.logicValDt.sort);
-    neoContext.s
-        .add(z3Expr.eq(neoContext.logicValDt.constructors[0].constructor.call([
-      logicType.logicType,
-      // Assignable:
-      assignable ? trueExpr : falseExpr,
-      // Assigned:
-      assignable ? ConstVar(Sym('__${name}_assigned'), BoolSort()) : falseExpr,
-    ])));
+      SyntaxNode super.rootNode, super.assignable, String this.name);
+
+  LogicValEntity.unnamed(SyntaxNode rootNode)
+      : name = null,
+        super(rootNode, false);
+
+  void setAssigned() {
+    assert(assignable);
+    assert(!assigned);
+    // TODO: this will need to support assignments that only happen in a certain branch
+    assigned = true;
   }
 
-  bool assignable() {
-    return neoContext.exprValidity(
-        neoContext.logicValDt.constructors[0].accessors[1].call([z3Expr]));
-  }
+  @override
+  LogicValEntity? operation(OperatorExpression exp, Entity other);
+}
 
-  bool isAssigned() {
-    return neoContext.exprValidity(
-        neoContext.logicValDt.constructors[0].accessors[2].call([z3Expr]));
+// Describes the output type of bit/int operations
+enum BitOpResWidth {
+  // For && and ||, the result is a single bit
+  oneBit,
+  // For most operations, the result is same width as left input
+  left,
+  // For concatenate, the result should be bits with width the sum of the inputs' widths
+  bitsSum,
+}
+
+class BitOp {
+  final BitOpResWidth res;
+  final bool variableWidth;
+
+  BitOp(this.res, [this.variableWidth = false]);
+}
+
+class LogicBitsEntity extends LogicValEntity {
+  @override
+  final LogicBitsTypeEntity logicType;
+
+  LogicBitsEntity.named(
+      super.rootNode, super.assignable, super.name, this.logicType)
+      : super.named();
+  LogicBitsEntity.unnamed(super.rootNode, this.logicType) : super.unnamed();
+
+  final _operations = <Operator, BitOp>{
+    Operator.and:
+        BitOp(BitOpResWidth.left), // Limited to 1 bit only (see below)
+    Operator.or: BitOp(BitOpResWidth.left), // Limited to 1 bit only (see below)
+    Operator.bitAnd: BitOp(BitOpResWidth.left),
+    Operator.bitOr: BitOp(BitOpResWidth.left),
+    Operator.bitXor: BitOp(BitOpResWidth.left),
+    Operator.bitNot: BitOp(BitOpResWidth.left),
+    Operator.leftShift: BitOp(BitOpResWidth.left, true),
+    Operator.rightShift: BitOp(BitOpResWidth.left, true),
+    Operator.rightShiftArithmetic: BitOp(BitOpResWidth.left, true),
+    Operator.equal: BitOp(BitOpResWidth.oneBit),
+    Operator.notEqual: BitOp(BitOpResWidth.oneBit),
+    Operator.cat: BitOp(BitOpResWidth.bitsSum, true),
+  };
+
+  @override
+  LogicValEntity? operation(OperatorExpression exp, Entity other) {
+    if (other is LogicBitsEntity) {
+      final op = exp.operator;
+      if ((op == Operator.and || op == Operator.or) &&
+          neoContext.exprValidity(and(logicType.width.eq(IntNumeral.from(1)),
+              other.logicType.width.eq(IntNumeral.from(1))))) {
+        return null;
+      }
+      if (!_operations.containsKey(op)) {
+        return null;
+      }
+      final opDef = _operations[op]!;
+      if (!opDef.variableWidth &&
+          neoContext.exprValidity(
+            logicType.width.eq(other.logicType.width),
+          )) {
+        return null;
+      }
+      switch (opDef.res) {
+        case BitOpResWidth.oneBit:
+          return LogicBitsEntity.unnamed(exp, LogicBitsTypeEntity.oneWide());
+        case BitOpResWidth.left:
+          return LogicBitsEntity.unnamed(exp, logicType);
+        case BitOpResWidth.bitsSum:
+          return LogicBitsEntity.unnamed(
+              exp,
+              LogicBitsTypeEntity(
+                  exp, logicType.width + other.logicType.width));
+      }
+    }
+    return null;
+  }
+}
+
+class LogicIntEntity extends LogicBitsEntity {
+  LogicIntEntity.named(
+    super.rootNode,
+    super.assignable,
+    super.name,
+    LogicIntTypeEntity super.logicType,
+  ) : super.named();
+
+  LogicIntEntity.unnamed(super.rootNode, super.logicType) : super.unnamed();
+
+  final _intOperations = <Operator, BitOp>{
+    Operator.plus: BitOp(BitOpResWidth.left),
+    Operator.minus: BitOp(BitOpResWidth.left),
+    Operator.multiply: BitOp(BitOpResWidth.left),
+    Operator.divide: BitOp(BitOpResWidth.left),
+    Operator.modulo: BitOp(BitOpResWidth.left),
+    Operator.lessThan: BitOp(BitOpResWidth.oneBit),
+    Operator.lessThanOrEqual: BitOp(BitOpResWidth.oneBit),
+    Operator.greaterThan: BitOp(BitOpResWidth.oneBit),
+    Operator.greaterThanOrEqual: BitOp(BitOpResWidth.oneBit),
+  };
+
+  @override
+  LogicBitsEntity? operation(OperatorExpression exp, Entity other) {
+    if (other is! LogicValEntity) {
+      return null;
+    }
+
+    BitOp? opDef;
+    final op = exp.operator;
+    if (other is LogicIntEntity &&
+        _intOperations.containsKey(op) &&
+        // All the int operations only work on identical inputs
+        logicType.eq(other.logicType)) {
+      opDef = _intOperations[op]!;
+    }
+
+    // An Int supports all the operations that Bits supports
+    opDef ??= _operations[op];
+
+    if (opDef != null) {
+      switch (opDef.res) {
+        case BitOpResWidth.oneBit:
+          return LogicIntEntity.unnamed(exp, LogicBitsTypeEntity.oneWide());
+        case BitOpResWidth.left:
+          return LogicIntEntity.unnamed(exp, logicType);
+        case BitOpResWidth.bitsSum:
+          return LogicIntEntity.unnamed(
+              exp,
+              LogicIntTypeEntity(
+                  null,
+                  logicType.width +
+                      (other.logicType as LogicBitsTypeEntity).width));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+class GenericLogicEntity extends LogicValEntity {
+  @override
+  final GenericLogicTypeEntity logicType;
+
+  GenericLogicEntity.named(
+    super.rootNode,
+    super.assignable,
+    super.name,
+    this.logicType,
+  ) : super.named();
+
+  GenericLogicEntity.unnamed(super.rootNode, this.logicType) : super.unnamed();
+
+  @override
+  LogicValEntity? operation(OperatorExpression exp, Entity other) {
+    return null;
   }
 }
