@@ -1,4 +1,3 @@
-import 'package:fixed_z3/z3.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/entity.dart';
@@ -19,8 +18,7 @@ class ModuleSolver {
     try {
       for (final paramExpr in module.parameters) {
         final Entity param = switch (paramExpr.type.value) {
-          'Nat' => NatEntity(
-              paramExpr.name, ConstVar(Sym(paramExpr.name.value), IntSort())),
+          'Nat' => NatEntity.named(paramExpr, paramExpr.name.value),
           'LogicType' => _modScope[paramExpr.name.value] =
               GenericLogicTypeEntity(paramExpr.name, paramExpr.name.value),
           _ => throw UnimplementedError(),

@@ -92,10 +92,14 @@ class NatEntity extends Entity {
 
   NatEntity.named(SyntaxNode rootNode, String name)
       : z3Expr = ConstVar(Sym(name), intSort),
-        super(rootNode, true);
+        super(rootNode, true) {
+    // Nats are always >= 1, useful for ensuring valid widths
+    neoContext.s.add(z3Expr >= IntNumeral.from(1));
+  }
 
   @override
   NatEntity? operation(OperatorExpression exp, Entity other) {
+    // TODO: add check to ensure value doesn't go below 1
     if (other is NatEntity) {
       switch (exp.operator) {
         case Operator.plus:
