@@ -76,9 +76,8 @@ class ModuleSolver {
   bool checkLogictypeMatch(
       LogicTypeEntity expected, LogicTypeEntity actual, SyntaxNode expr) {
     if (!actual.eq(expected)) {
-      // TODO: this error should print both names' expression string and the z3 simplified context
-      errors.add(IncorrectLogicType(expr, expected.rootNode!, actual.rootNode!,
-          expected.logicTypeString(), actual.logicTypeString()));
+      errors.add(IncorrectLogicType(
+          expr, expected.logicTypeString(), actual.logicTypeString()));
       return false;
     } else {
       return true;

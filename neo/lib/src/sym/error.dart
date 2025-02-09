@@ -45,15 +45,10 @@ class IncorrectMetaType extends NeoSymError {
 class IncorrectLogicType extends NeoSymError {
   IncorrectLogicType(
     SyntaxNode rootNode,
-    SyntaxNode expectedNode,
-    SyntaxNode actualNode,
-    String expectedSimplified,
-    String actualSimplified,
-  ) : super._(
-            'Incorrect type',
-            'Expected type "$expectedNode", but got "$actualNode".\n$expectedNode simplifies to $expectedSimplified\n$actualNode simplifies to: $actualSimplified',
-            rootNode,
-            1);
+    String expected,
+    String actual,
+  ) : super._('Incorrect logic type',
+            'Expected type "$expected", but got "$actual".', rootNode, 1);
 }
 
 class MultiAssignment extends NeoSymError {
