@@ -90,3 +90,12 @@ class UnsupportedOperator extends NeoSymError {
             rootNode,
             1);
 }
+
+class PossibleTruncatedConstant extends NeoSymError {
+  PossibleTruncatedConstant(NumberExpression rootNode)
+      : super._(
+            'Possible truncated constant',
+            'The constant value ${rootNode.value} may be truncated to fit width of ${rootNode.width!}.',
+            rootNode,
+            0);
+}

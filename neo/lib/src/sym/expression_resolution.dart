@@ -1,6 +1,7 @@
 import 'package:fixed_z3/z3.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/error.dart';
+import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:neo_parser/neo_parser.dart';
 import 'package:collection/collection.dart';
@@ -9,7 +10,8 @@ typedef FileScope = Map<String, Entity?>;
 
 Expected? resolveBasicExpression<Expected extends Entity>(
     List<NeoSymError> errors, Scope scope, Expression exp) {
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
+  // TODO: Do we want to pass the type hint through somehow?
+  final ret = _resolveBasicExpressionUntyped(errors, scope, exp, null);
   if (ret is Expected) {
     return ret;
   } else {
@@ -23,7 +25,7 @@ Expected? resolveBasicExpression<Expected extends Entity>(
 
 Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
     Expression exp, MetaType expectedType) {
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp);
+  final ret = _resolveBasicExpressionUntyped(errors, scope, exp, expectedType);
   if (ret == null || ret.type == expectedType) {
     return ret;
   } else {
@@ -33,11 +35,33 @@ Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
 }
 
 Entity? _resolveBasicExpressionUntyped(
-    List<NeoSymError> errors, Scope scope, Expression exp) {
+    List<NeoSymError> errors, Scope scope, Expression exp, MetaType? typeHint) {
   switch (exp) {
     case NumberExpression():
-      final num = IntNumeral.from(exp.value);
-      return NatEntity(exp, num);
+      if (exp.width != null) {
+        final width =
+            resolveBasicExpression<NatEntity>(errors, scope, exp.width!);
+        if (width == null) {
+          return null;
+        }
+        final literalWidth = IntNumeral.from(exp.value.bitLength);
+        if (!neoContext.exprValidity((literalWidth as Expr) <= width.z3Expr)) {
+          errors.add(PossibleTruncatedConstant(exp));
+        }
+        return LogicIntTypeEntity(null, width.z3Expr).instantiateUnnamed(exp);
+      } else if (exp.value == 0 || exp.value == 1) {
+        // 0 and 1 don't require width specifier to be a hardware value, so we
+        // need to infer the type.
+        if (typeHint is LogicValType) {
+          return LogicBitsTypeEntity(null, IntNumeral.from(1))
+              .instantiateUnnamed(exp);
+        } else {
+          // We default to a nat since the user can always force the type to be a bit
+          return NatEntity(exp, IntNumeral.from(exp.value));
+        }
+      } else {
+        return NatEntity(exp, IntNumeral.from(exp.value));
+      }
     case IdentifierExpression():
       if (scope.containsKey(exp.value)) {
         return scope[exp.value];
@@ -105,8 +129,11 @@ Entity? _resolveBasicExpressionUntyped(
         return null;
       }
     case OperatorExpression():
-      final left = _resolveBasicExpressionUntyped(errors, scope, exp.left);
-      final right = _resolveBasicExpressionUntyped(errors, scope, exp.right);
+      final left =
+          _resolveBasicExpressionUntyped(errors, scope, exp.left, null);
+      // TODO: do we want to attempt to resolve the type hint for the right side here?
+      final right =
+          _resolveBasicExpressionUntyped(errors, scope, exp.right, null);
       if (left == null || right == null) {
         return null;
       }
