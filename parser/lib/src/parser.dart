@@ -542,7 +542,7 @@ class Parser {
         case NumberToken():
           Expression? width;
           if (_tokenizer.takeIfSymbol(Symbol.hash)) {
-            width = _parseExpression();
+            width = _parseInnerExpression();
           }
           ret = NumberExpression(spanToEnd(token), token.value, width);
 
