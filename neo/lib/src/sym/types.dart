@@ -2,13 +2,16 @@ import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
 import 'package:neo/src/sym/entity.dart';
 
-String getGenericTypeName<T>() => switch (T.runtimeType) {
-      NatEntity _ => 'Nat',
-      LogicTypeEntity _ => 'LogicType',
-      LogicValEntity _ => 'LogicVal',
-      FunctionEntity _ => 'Function',
-      _ => throw UnimplementedError(),
-    };
+String getGenericTypeName<T extends Entity>() {
+  final typeMap = {
+    NatEntity: 'Nat',
+    LogicTypeEntity: 'LogicType',
+    LogicValEntity: 'LogicVal',
+    FunctionEntity: 'Function',
+  };
+
+  return typeMap[T]!;
+}
 
 sealed class MetaType {
   String get typeString;
