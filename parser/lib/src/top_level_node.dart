@@ -89,11 +89,12 @@ class ParsedInterface extends TopLevelNode with ParameterizableType {
 
 class ParsedModule extends TopLevelNode {
   final List<ParameterDeclaration> parameters;
+  final List<ModuleIO> io;
   final List<Statement> statements;
   final bool isTop;
 
-  ParsedModule(
-      super.name, super.span, this.parameters, this.isTop, this.statements);
+  ParsedModule(super.name, super.span, this.parameters, this.io, this.isTop,
+      this.statements);
 
   @override
   String toString() {

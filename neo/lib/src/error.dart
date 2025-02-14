@@ -164,7 +164,7 @@ class SelectOutOfBounds extends NeoError {
 }
 
 class DuplicateOutput extends NeoError {
-  DuplicateOutput(LogicDeclarationStatement rootNode)
+  DuplicateOutput(LogicIO rootNode)
       : super._(
             'Duplicate output',
             'Output ${rootNode.name} is already defined in this module.',
@@ -173,7 +173,7 @@ class DuplicateOutput extends NeoError {
 }
 
 class DuplicateInput extends NeoError {
-  DuplicateInput(LogicDeclarationStatement rootNode)
+  DuplicateInput(LogicIO rootNode)
       : super._(
             'Duplicate input',
             'Input ${rootNode.name} is already defined in this module.',

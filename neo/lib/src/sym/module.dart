@@ -26,6 +26,25 @@ class ModuleSolver {
         _modScope[paramExpr.name.value] = param;
       }
 
+      for (final io in module.io) {
+        switch (io) {
+          case LogicIO():
+            final type = resolveBasicExpression<LogicTypeEntity>(
+                errors, _modScope, io.type);
+            if (_modScope.containsKey(io.name)) {
+              errors.add(DuplicateIO(io, _modScope[io.name]!.rootNode));
+            } else if (type == null) {
+              // This prevents additional errors
+              _modScope[io.name] = null;
+            } else {
+              final newWire = type.instantiateNamed(io, io.name, !io.isInput);
+              _modScope[io.name] = newWire;
+            }
+          case InterfaceIO():
+            throw UnimplementedError();
+        }
+      }
+
       for (final statement in module.statements) {
         switch (statement) {
           case LogicDeclarationStatement():
@@ -38,9 +57,8 @@ class ModuleSolver {
               // This prevents additional errors
               _modScope[statement.name] = null;
             } else {
-              final assignable = statement.varClass != VarClass.input;
               final newWire =
-                  type.instantiateNamed(statement, statement.name, assignable);
+                  type.instantiateNamed(statement, statement.name, true);
               if (statement.value != null) {
                 final value = resolveBasicExpression<LogicValEntity>(
                     errors, _modScope, statement.value!);

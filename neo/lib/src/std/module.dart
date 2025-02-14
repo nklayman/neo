@@ -24,7 +24,53 @@ class ModuleInstanceVal extends Val {
   }
 
   void _neoBuild() {
-    for (var statement in parsedModule.statements) {
+    for (final ioEntry in parsedModule.io) {
+      switch (ioEntry) {
+        case LogicIO():
+          final type =
+              resolveBasicExpression<LTVal>(errors, _modScope, ioEntry.type);
+          if (type == null) {
+            // This prevents additional errors
+            _modScope[ioEntry.name] = null;
+          } else {
+            final name = Naming.chooseName(ioEntry.name, null);
+            if (ioEntry.isInput) {
+              // ignore: invalid_use_of_protected_member
+              if (rohdMod.tryInput(name) != null) {
+                errors.add(DuplicateInput(ioEntry));
+              } else {
+                final (extern: extern, intern: intern) =
+                    type.instantiateInput(rohdMod, name);
+                // TODO: how to handle name conflicts?
+                _modScope[ioEntry.name] = intern;
+                io[ioEntry.name] = extern;
+              }
+            } else {
+              if (rohdMod.tryOutput(name) != null) {
+                errors.add(DuplicateOutput(ioEntry));
+              } else {
+                final (extern: extern, intern: intern) =
+                    type.instantiateOutput(rohdMod, name);
+                // TODO: how to handle name conflicts?
+                _modScope[ioEntry.name] = intern;
+                io[ioEntry.name] = extern;
+              }
+            }
+          }
+        case InterfaceIO():
+          final interfaceInstantiationFn =
+              resolveBasicExpression<InterfaceReferenceVal>(
+                  errors, _modScope, ioEntry.type);
+          if (interfaceInstantiationFn != null) {
+            final interfaceInstance = interfaceInstantiationFn.instantiate(
+                rohdMod, ioEntry.isConsumer);
+            _modScope[ioEntry.name] = interfaceInstance;
+            interfaces[ioEntry.name] = interfaceInstance;
+          }
+      }
+    }
+
+    for (final statement in parsedModule.statements) {
       _resolveTopLevelStatement(statement);
     }
 
@@ -77,55 +123,18 @@ class ModuleInstanceVal extends Val {
           // This prevents additional errors
           _modScope[statement.name] = null;
         } else {
-          switch (statement.varClass) {
-            case VarClass.input:
-              if (statement.value != null) {
-                errors.add(InputWithValue(statement));
+          if (_modScope.containsKey(statement.name)) {
+            errors.add(DuplicateLogic(statement));
+          } else {
+            final newWire = type.instantiate(statement.name);
+            if (statement.value != null) {
+              final value = resolveLogicExpression(
+                  errors, _modScope, statement.value!, type);
+              if (value != null) {
+                attemptAssign(newWire, value, statement);
               }
-
-              final name = Naming.chooseName(statement.name, null);
-              // ignore: invalid_use_of_protected_member
-              if (rohdMod.tryInput(name) != null) {
-                errors.add(DuplicateInput(statement));
-              } else {
-                final (extern: extern, intern: intern) =
-                    type.instantiateInput(rohdMod, name);
-                // TODO: how to handle name conflicts?
-                _modScope[statement.name] = intern;
-                io[statement.name] = extern;
-              }
-            case VarClass.output:
-              final name = Naming.chooseName(statement.name, null);
-              if (rohdMod.tryOutput(name) != null) {
-                errors.add(DuplicateOutput(statement));
-              } else {
-                final (extern: extern, intern: intern) =
-                    type.instantiateOutput(rohdMod, name);
-                _modScope[statement.name] = intern;
-                if (statement.value != null) {
-                  final value = resolveLogicExpression(
-                      errors, _modScope, statement.value!, type);
-                  if (value != null) {
-                    attemptAssign(intern, value, statement);
-                  }
-                }
-
-                io[statement.name] = extern;
-              }
-            case VarClass.logic:
-              if (_modScope.containsKey(statement.name)) {
-                errors.add(DuplicateLogic(statement));
-              } else {
-                final newWire = type.instantiate(statement.name);
-                if (statement.value != null) {
-                  final value = resolveLogicExpression(
-                      errors, _modScope, statement.value!, type);
-                  if (value != null) {
-                    attemptAssign(newWire, value, statement);
-                  }
-                }
-                _modScope[statement.name] = newWire;
-              }
+            }
+            _modScope[statement.name] = newWire;
           }
         }
 
@@ -175,17 +184,6 @@ class ModuleInstanceVal extends Val {
           _modScope[statement.name] = moduleInstance;
         }
 
-      case InterfaceInstantiationStatement():
-        final interfaceInstantiationFn =
-            resolveBasicExpression<InterfaceReferenceVal>(
-                errors, _modScope, statement.type);
-        if (interfaceInstantiationFn != null) {
-          final interfaceInstance = interfaceInstantiationFn.instantiate(
-              rohdMod, statement.isConsumer);
-          _modScope[statement.name] = interfaceInstance;
-          interfaces[statement.name] = interfaceInstance;
-        }
-
       case ExpressionStatement():
         // TODO: meta assignments are also valid top-level expressions.
         // We could also treat hardware assignments as assign blocks
@@ -224,15 +222,9 @@ class ModuleInstanceVal extends Val {
                   newScope, statement.expression, null));
             case LogicStatement():
               errors.add(NestedLogicBlock(statement));
-            case InterfaceInstantiationStatement():
-              errors.add(IoDeclaredInLogicBlock(statement));
             case ModuleInstantiationStatement():
               throw "Module instantiation not yet supported in a block";
             case LogicDeclarationStatement():
-              if (statement.varClass != VarClass.logic) {
-                errors.add(IoDeclaredInLogicBlock(statement));
-                break;
-              }
               final type = resolveBasicExpression<LTVal>(
                   errors, newScope, statement.type);
               if (type != null) {

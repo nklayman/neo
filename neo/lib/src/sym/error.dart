@@ -36,6 +36,15 @@ class DuplicateLogic extends NeoSymError {
             1);
 }
 
+class DuplicateIO extends NeoSymError {
+  DuplicateIO(LogicIO newDeclaration, SyntaxNode? prevDeclaration)
+      : super._(
+            'Logic ${newDeclaration.name} is already defined in this context.',
+            'It was previously defined ${prevDeclaration == null ? "internally" : "here: ${prevDeclaration.span.message("")}"}',
+            newDeclaration,
+            1);
+}
+
 class IncorrectMetaType extends NeoSymError {
   IncorrectMetaType(SyntaxNode rootNode, String expected, String actual)
       : super._('Incorrect type',

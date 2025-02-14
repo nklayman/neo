@@ -283,11 +283,51 @@ class Parser {
 
     final parameters = _parseParameters();
 
+    // Parse the IO block
+    final io = <ModuleIO>[];
+    if (_tokenizer.requireSymbol(Symbol.leftBrace)) {
+      _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
+        final ioStart = _tokenizer.current.span;
+        final keyword = _tokenizer.peekKeyword();
+        if (keyword == "input" || keyword == "output") {
+          _tokenizer.moveNext();
+          final isInput = keyword == "input";
+          final name = _tokenizer.takeIdent()?.value;
+          if (name == null) {
+            return;
+          }
+          final Expression type;
+          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+            type = _parseExpression();
+          } else {
+            type = defaultType();
+          }
+          io.add(LogicIO(spanToEnd(ioStart), name, type, isInput));
+        } else if (keyword == "consumes" || keyword == "provides") {
+          _tokenizer.moveNext();
+          final isConsumer = keyword == "consumes";
+          final name = _tokenizer.takeIdent()?.value;
+          if (name == null) {
+            return;
+          }
+          _tokenizer.requireSymbol(Symbol.colon);
+          final type = _parseExpression();
+          io.add(InterfaceIO(spanToEnd(ioStart), name, type, isConsumer));
+        } else {
+          _tokenizer.errors
+              .add(UnexpectedToken(_tokenizer.current, "IO declaration"));
+          _tokenizer.moveNext();
+        }
+      });
+    } else {
+      return null;
+    }
+
     final exp = _parseExpression();
     if (exp is BlockExpression) {
       if (name != null) {
         return ParsedModule(
-            name, spanToEnd(start), parameters, isTop, exp.statements);
+            name, spanToEnd(start), parameters, io, isTop, exp.statements);
       }
     } else {
       _tokenizer.errors.add(MissingModuleBody(exp.span));
@@ -303,7 +343,7 @@ class Parser {
     switch (keyword) {
       case null:
         break;
-      case "input" || "output" || "logic":
+      case "logic":
         _tokenizer.moveNext();
         final name = _tokenizer.takeIdent()?.value;
         if (name == null) {
@@ -323,8 +363,8 @@ class Parser {
 
         _tokenizer.requireSymbol(Symbol.semicolon);
 
-        return LogicDeclarationStatement(spanToEnd(startSpan), name, value,
-            VarClass.values.byName(keyword), type);
+        return LogicDeclarationStatement(
+            spanToEnd(startSpan), name, value, type);
       case "assign" || "comb" || "on":
         _tokenizer.moveNext();
 
@@ -348,19 +388,6 @@ class Parser {
           _ => throw "unreachable"
         };
         return LogicStatement(spanToEnd(startSpan), type, exp, clock: clk);
-      case "consumes" || "provides":
-        bool isConsumer = keyword == "consumes";
-        _tokenizer.moveNext();
-        final name = _tokenizer.takeIdent()?.value;
-        if (_tokenizer.requireSymbol(Symbol.colon)) {
-          final type = _parseExpression();
-          if (name != null) {
-            _tokenizer.requireSymbol(Symbol.semicolon);
-            return InterfaceInstantiationStatement(
-                spanToEnd(startSpan), name, type, isConsumer);
-          }
-        }
-        _tokenizer.requireSymbol(Symbol.semicolon);
       case "mod":
         _tokenizer.moveNext();
         final name = _tokenizer.takeIdent()?.value;
@@ -692,6 +719,32 @@ sealed class SyntaxNode {
   SyntaxNode(this.span);
 }
 
+sealed class ModuleIO extends SyntaxNode {
+  final String name;
+
+  ModuleIO(super.span, this.name);
+}
+
+class LogicIO extends ModuleIO {
+  final Expression type;
+  final bool isInput;
+
+  LogicIO(super.span, super.name, this.type, this.isInput);
+
+  @override
+  String toString() => "${isInput ? "input" : "output"} $name: $type;";
+}
+
+class InterfaceIO extends ModuleIO {
+  final Expression type;
+  final bool isConsumer;
+
+  InterfaceIO(super.span, super.name, this.type, this.isConsumer);
+
+  @override
+  String toString() => "${isConsumer ? "consumes" : "provides"} $name: $type;";
+}
+
 sealed class Expression extends SyntaxNode {
   Expression(super.span);
 }
@@ -933,33 +986,16 @@ class ExpressionStatement extends Statement {
   String toString() => "$expression;";
 }
 
-enum VarClass { input, output, logic }
-
 class LogicDeclarationStatement extends Statement {
   final String name;
 
-  final VarClass varClass;
   final Expression type;
   final Expression? value;
 
-  LogicDeclarationStatement(
-      super.span, this.name, this.value, this.varClass, this.type);
+  LogicDeclarationStatement(super.span, this.name, this.value, this.type);
 
   @override
-  String toString() =>
-      "${varClass.name} $name: $type${value != null ? " = $value" : ""};";
-}
-
-class InterfaceInstantiationStatement extends Statement {
-  final String name;
-  final Expression type;
-  final bool isConsumer; // Defaults to provider
-
-  InterfaceInstantiationStatement(
-      super.span, this.name, this.type, this.isConsumer);
-
-  @override
-  String toString() => "${isConsumer ? "consumes" : "provides"} $name: $type;";
+  String toString() => "logic $name: $type${value != null ? " = $value" : ""};";
 }
 
 class ModuleInstantiationStatement extends Statement {
