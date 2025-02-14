@@ -63,11 +63,31 @@ class ModuleSolver {
                 final value = resolveBasicExpression<LogicValEntity>(
                     errors, _modScope, statement.value!);
                 if (value != null) {
-                  checkAndMakeLogicAssignment(newWire, value, statement);
+                  checkAndMakeLogicAssignment(
+                      newWire, value, statement, statement.value!);
                   // TODO: still check target for assignability and set assigned in the case the value fails to resolve
                 }
               }
               _modScope[statement.name] = newWire;
+            }
+          case LogicStatement():
+            switch (statement.type) {
+              case LogicType.staticAssign:
+                // TODO: We could support block assignments
+                if (statement.exp is! AssignmentExpression) {
+                  errors.add(NonAssignmentExpression(statement.exp));
+                } else {
+                  final exp = statement.exp as AssignmentExpression;
+                  final target = resolveBasicExpression<LogicValEntity>(
+                      errors, _modScope, exp.target);
+                  final value = resolveBasicExpression<LogicValEntity>(
+                      errors, _modScope, exp.value);
+                  if (target != null && value != null) {
+                    checkAndMakeLogicAssignment(target, value, exp, exp.value);
+                  }
+                }
+              case _:
+                throw UnimplementedError();
             }
           case _:
             throw UnimplementedError();
@@ -78,13 +98,12 @@ class ModuleSolver {
     }
   }
 
-  bool checkAssignability(
-      LogicValEntity target, LogicDeclarationStatement statement) {
+  bool checkAssignability(LogicValEntity target, SyntaxNode rootNode) {
     if (!target.assignable) {
-      errors.add(NonAssignable(statement, statement.name));
+      errors.add(NonAssignable(rootNode, target.name));
       return false;
     } else if (target.assigned) {
-      errors.add(MultiAssignment(statement));
+      errors.add(MultiAssignment(rootNode));
       return false;
     } else {
       return true;
@@ -103,9 +122,9 @@ class ModuleSolver {
   }
 
   void checkAndMakeLogicAssignment(LogicValEntity target, LogicValEntity value,
-      LogicDeclarationStatement statement) {
-    checkLogictypeMatch(target.logicType, value.logicType, statement.value!);
-    if (checkAssignability(target, statement)) {
+      SyntaxNode rootNode, SyntaxNode valueNode) {
+    checkLogictypeMatch(target.logicType, value.logicType, valueNode);
+    if (checkAssignability(target, rootNode)) {
       target.setAssigned();
     }
   }

@@ -18,9 +18,9 @@ sealed class NeoSymError {
 }
 
 class NonAssignable extends NeoSymError {
-  NonAssignable(SyntaxNode rootNode, String name)
+  NonAssignable(SyntaxNode rootNode, String? name)
       : super._(
-            'Logic $name is not assignable',
+            'Logic ${name != null ? '"$name" ' : ""}is not assignable',
             'It may be an input or a value derived from an equation',
             rootNode,
             1);
@@ -102,4 +102,13 @@ class PossibleTruncatedConstant extends NeoSymError {
             'The constant value ${rootNode.value} may be truncated to fit width of ${rootNode.width!}.',
             rootNode,
             0);
+}
+
+class NonAssignmentExpression extends NeoSymError {
+  NonAssignmentExpression(SyntaxNode rootNode)
+      : super._(
+            'Non-assignment expression following assign keyword',
+            'Expected an assignment expression, but got ${rootNode.runtimeType}.',
+            rootNode,
+            1);
 }
