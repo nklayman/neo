@@ -1,6 +1,8 @@
 import 'package:collection/collection.dart';
+import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/init_solver.dart';
+import 'package:neo/src/sym/module.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:fixed_z3/z3.dart';
 import 'package:neo_parser/neo_parser.dart';
@@ -52,7 +54,7 @@ sealed class FunctionEntity extends Entity {
 
   // We assume type checking took place before calling this
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
-      List<Entity> args);
+      List<Entity> args, String? targetName);
 
   @override
   String toString() {
@@ -76,12 +78,67 @@ class NativeFunctionEntity extends FunctionEntity {
 
   @override
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
-      List<Entity> args) {
+      List<Entity> args, String? targetName) {
     return _fn(errors, rootNode, args);
   }
 }
 
 // TODO: UserFunctionEntity
+
+class ModuleReferenceEntity extends FunctionEntity {
+  final ModuleHeader header;
+  final Scope fileScope;
+
+  ModuleReferenceEntity(this.header, this.fileScope)
+      : super(header.parameters.map((e) => (e.$1.name.value, e.$2)).toList(),
+            ModuleInstanceType());
+
+  @override
+  ModuleInstanceEntity? call(List<NeoSymError> errors,
+      FunctionCallExpression rootNode, List<Entity> args, String? targetName) {
+    if (targetName == null) {
+      errors.add(UnboundModule(rootNode));
+      return null;
+    }
+    return ModuleInstanceEntity(
+        errors, rootNode, header, args, fileScope, targetName);
+  }
+}
+
+class ModuleInstanceEntity extends Entity {
+  @override
+  final type = ModuleInstanceType();
+  final Map<String, LogicValEntity?> io;
+  final ModuleHeader header;
+
+  ModuleInstanceEntity(List<NeoSymError> errors, SyntaxNode rootNode,
+      this.header, List<Entity> args, Scope fileScope, String instanceName)
+      : io = {},
+        super(rootNode, false) {
+    final scope = Scope.from(fileScope);
+    for (final (i, val) in args.indexed) {
+      final name = header.parameters[i].$1.name.value;
+      scope[name] = val;
+    }
+
+    for (final ioEntry in header.module.io) {
+      switch (ioEntry) {
+        case LogicIO():
+          final type = resolveBasicExpression<LogicTypeEntity>(
+              errors, scope, ioEntry.type, null);
+          io[ioEntry.name] = type?.instantiateNamed(
+              ioEntry, "${instanceName}_${ioEntry.name}", ioEntry.isInput);
+        case InterfaceIO():
+          throw UnimplementedError();
+      }
+    }
+  }
+
+  @override
+  Entity? getField(String name) {
+    return io[name];
+  }
+}
 
 class NatEntity extends Entity {
   final Expr z3Expr;
@@ -131,14 +188,6 @@ class NatEntity extends Entity {
     return null;
   }
 }
-
-// class ModuleReferenceEntity extends Entity {
-//   final List<Entity> parameters;
-//   @override
-//   final MetaType type = ModuleReferenceType([]);
-
-//   ModuleReferenceEntity(this.parameters);
-// }
 
 sealed class LogicTypeEntity extends Entity {
   @override

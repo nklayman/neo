@@ -112,3 +112,28 @@ class NonAssignmentExpression extends NeoSymError {
             rootNode,
             1);
 }
+
+class UnknownField extends NeoSymError {
+  UnknownField(FieldAccessExpression rootNode, String baseType)
+      : super._(
+            'Unknown field',
+            'The field "${rootNode.field}" does not exist on type $baseType.',
+            rootNode,
+            1);
+  UnknownField.staticInstantiation(
+      IdentifierExpression field, String structName)
+      : super._(
+            'Unknown field',
+            'The field "${field.value}" does not exist on $structName.',
+            field,
+            1);
+}
+
+class UnboundModule extends NeoSymError {
+  UnboundModule(SyntaxNode rootNode)
+      : super._(
+            'Unbound module instantiation',
+            'Module instantiations must be directly bound to a variable.',
+            rootNode,
+            1);
+}

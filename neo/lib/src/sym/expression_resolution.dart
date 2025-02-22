@@ -9,9 +9,10 @@ import 'package:collection/collection.dart';
 typedef FileScope = Map<String, Entity?>;
 
 Expected? resolveBasicExpression<Expected extends Entity>(
-    List<NeoSymError> errors, Scope scope, Expression exp) {
+    List<NeoSymError> errors, Scope scope, Expression exp, String? targetName) {
   // TODO: Do we want to pass the type hint through somehow?
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp, null);
+  final ret =
+      _resolveBasicExpressionUntyped(errors, scope, exp, targetName, null);
   if (ret is Expected) {
     return ret;
   } else {
@@ -24,8 +25,9 @@ Expected? resolveBasicExpression<Expected extends Entity>(
 }
 
 Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
-    Expression exp, MetaType expectedType) {
-  final ret = _resolveBasicExpressionUntyped(errors, scope, exp, expectedType);
+    Expression exp, String? targetName, MetaType expectedType) {
+  final ret = _resolveBasicExpressionUntyped(
+      errors, scope, exp, targetName, expectedType);
   if (ret == null || ret.type == expectedType) {
     return ret;
   } else {
@@ -34,13 +36,13 @@ Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
   }
 }
 
-Entity? _resolveBasicExpressionUntyped(
-    List<NeoSymError> errors, Scope scope, Expression exp, MetaType? typeHint) {
+Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
+    Expression exp, String? targetName, MetaType? typeHint) {
   switch (exp) {
     case NumberExpression():
       if (exp.width != null) {
         final width =
-            resolveBasicExpression<NatEntity>(errors, scope, exp.width!);
+            resolveBasicExpression<NatEntity>(errors, scope, exp.width!, null);
         if (width == null) {
           return null;
         }
@@ -90,7 +92,8 @@ Entity? _resolveBasicExpressionUntyped(
         // }
         throw UnimplementedError();
       } else {
-        fn = resolveBasicExpression<FunctionEntity>(errors, scope, exp.fn);
+        fn =
+            resolveBasicExpression<FunctionEntity>(errors, scope, exp.fn, null);
       }
       if (fn == null) {
         return null;
@@ -99,13 +102,13 @@ Entity? _resolveBasicExpressionUntyped(
       // TODO: I think this will crash if not enough args are provided
       final args = exp.args
           .slice(0, fn.type.args.length)
-          .mapIndexed((i, e) =>
-              resolveBasicExpressionDynType(errors, scope, e, fn!.type.args[i]))
+          .mapIndexed((i, e) => resolveBasicExpressionDynType(
+              errors, scope, e, null, fn!.type.args[i]))
           .toList();
       final Iterable<Entity?> restArgs = restType == null
           ? Iterable.empty()
           : exp.args.slice(fn.type.args.length).mapIndexed((i, e) =>
-              resolveBasicExpressionDynType(errors, scope, e, restType));
+              resolveBasicExpressionDynType(errors, scope, e, null, restType));
       // TODO: It may make more sense to have restArgs be a separate argument
       args.addAll(restArgs);
       // TODO: this counting can be wrong with restTypes
@@ -121,7 +124,7 @@ Entity? _resolveBasicExpressionUntyped(
         return null;
       }
       try {
-        return fn.call(errors, exp, args.nonNulls.toList());
+        return fn.call(errors, exp, args.nonNulls.toList(), targetName);
       } on List<ArgumentInvariantException> catch (argErrors) {
         // Attach the invariant errors to the call site expression
         errors.addAll(
@@ -130,10 +133,10 @@ Entity? _resolveBasicExpressionUntyped(
       }
     case OperatorExpression():
       final left =
-          _resolveBasicExpressionUntyped(errors, scope, exp.left, null);
+          _resolveBasicExpressionUntyped(errors, scope, exp.left, null, null);
       // TODO: do we want to attempt to resolve the type hint for the right side here?
       final right =
-          _resolveBasicExpressionUntyped(errors, scope, exp.right, null);
+          _resolveBasicExpressionUntyped(errors, scope, exp.right, null, null);
       if (left == null || right == null) {
         return null;
       }
@@ -145,6 +148,31 @@ Entity? _resolveBasicExpressionUntyped(
             left.typeString, right.typeString));
       }
       return opResult;
+    case FieldAccessExpression():
+      final Entity? base;
+      if (exp.base != null) {
+        base = _resolveBasicExpressionUntyped(
+            errors, scope, exp.base!, null, null);
+      } else {
+        throw UnimplementedError();
+        // if (typeHint is LogicValType &&
+        //     typeHint.logicType is LogicEnumValType) {
+        //   base = typeHint.logicType!;
+        // } else {
+        //   errors.add(CannotInfer(exp, "Enum"));
+        //   return null;
+        // }
+      }
+      if (base == null) {
+        return null;
+      }
+      final ret = base.getField(exp.field);
+      if (ret != null) {
+        return ret;
+      } else {
+        errors.add(UnknownField(exp, base.typeString));
+        return null;
+      }
     default:
       throw UnimplementedError();
   }

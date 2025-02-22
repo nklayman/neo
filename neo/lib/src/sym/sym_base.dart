@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:neo/src/sym/error.dart';
@@ -31,6 +32,8 @@ class NeoSolver {
     final fileScope = Scope.from(solver.baseScope);
 
     final (parseErrors, parsedItems) = parseFile(contents, uri);
+    final toValidate = Queue<ModuleHeader>();
+
     for (final parsedItem in parsedItems.values) {
       switch (parsedItem) {
         // TODO: duplicate names
@@ -40,9 +43,9 @@ class NeoSolver {
         //   fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
         //       instantiationErrors, fileScope, parsedItem);
         case ParsedModule():
-          final mod = ModuleSolver(fileScope, parsedItem);
-          mod.validateModule();
-          symErrors.addAll(mod.errors);
+          final header = ModuleHeader(fileScope, parsedItem);
+          fileScope[parsedItem.name] = ModuleReferenceEntity(header, fileScope);
+          toValidate.add(header);
         // final (parameters, hasInvalidParameter) =
         //     resolveParams(instantiationErrors, parsedItem.parameters);
         // fileScope[parsedItem.name] = hasInvalidParameter
@@ -83,6 +86,13 @@ class NeoSolver {
         default:
           throw UnimplementedError();
       }
+    }
+
+    while (toValidate.isNotEmpty) {
+      final header = toValidate.removeFirst();
+      final moduleSolver = ModuleSolver(fileScope, header);
+      moduleSolver.validateModule();
+      symErrors.addAll(moduleSolver.errors);
     }
 
     return (parseErrors, symErrors, fileScope);
