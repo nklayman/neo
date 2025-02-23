@@ -1,7 +1,6 @@
 import 'package:neo/src/sym/types.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:fixed_z3/z3.dart';
-import 'package:neo_parser/neo_parser.dart';
 
 enum Assignability {
   assignable,
@@ -17,10 +16,6 @@ SolverContext? _solverContext;
 
 class SolverContext {
   final Solver s = solver();
-  // TODO: these should have helpers
-  late final DatatypeInfo logicTypeDt;
-  late final DatatypeInfo logicValDt;
-  final logicOperations = <Operator, FuncDecl>{};
   late final Scope baseScope;
 
   SolverContext() {
