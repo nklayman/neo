@@ -12,6 +12,7 @@ class ModuleInstanceVal extends Val {
   final Map<String, LogicVal> io = {};
   final Map<String, InterfaceInstanceVal> interfaces = {};
   final ParsedModule parsedModule;
+  late final LogicVal defaultClock;
   final errors = <NeoError>[];
 
   ModuleInstanceVal(List<NeoError> allErrors, this.parsedModule, this._modScope)
@@ -19,11 +20,18 @@ class ModuleInstanceVal extends Val {
             name: parsedModule.name, definitionName: parsedModule.name) {
     // TODO: name conflicts with "connect"?
     _modScope["connect"] = InterfaceInstanceVal.makeConnectFn(rohdMod);
-    _neoBuild();
-    allErrors.addAll(errors);
-  }
 
-  void _neoBuild() {
+    final (intern: intern, extern: extern) =
+        LogicClockType().instantiateInput(rohdMod, "__defaultClock");
+    defaultClock = intern;
+    _modScope["Reg"] =
+        NativeFnVal([("value", LogicValType(null))], LTType(), (_, args) {
+      var val = args[0] as LogicVal;
+      return val.logicType
+          .instantiateFromLogic(Register(defaultClock.logic, val.logic).out);
+    });
+    io["__defaultClock"] = extern;
+
     for (final ioEntry in parsedModule.io) {
       switch (ioEntry) {
         case LogicIO():
@@ -91,6 +99,8 @@ class ModuleInstanceVal extends Val {
     //     }
     //   }
     // }
+
+    allErrors.addAll(errors);
   }
 
   Future<void> build() async {
@@ -181,6 +191,7 @@ class ModuleInstanceVal extends Val {
             errors, _modScope, statement.instantiation);
 
         if (moduleInstance != null) {
+          moduleInstance.io["__defaultClock"]!.assignFrom(defaultClock);
           _modScope[statement.name] = moduleInstance;
         }
 
@@ -375,5 +386,59 @@ class ModuleInstanceVal extends Val {
   @override
   Val? unaryOperation(Operator op) {
     return null;
+  }
+}
+
+// TODO: support parameterizable delay
+/// An ROHD module that delays a wire by one cycle
+class Register extends Module with SystemVerilog {
+  late final String _clockName;
+  late final String _inName;
+  late final String _outName;
+
+  late final Logic _clock = input(_clockName);
+  late final Logic _in = input(_inName);
+  late final Logic out = output(_outName);
+
+  final int width;
+
+  Register(Logic clock, Logic in_, {super.name = 'register'})
+      : width = in_.width {
+    _clockName = Naming.unpreferredName('_clock_${clock.name}');
+    _inName = Naming.unpreferredName('_in_${in_.name}');
+    _outName = Naming.unpreferredName('_${name}_out_${in_.name}');
+
+    addInput(_clockName, clock, width: 1);
+    addInput(_inName, in_, width: width);
+    addOutput(_outName, width: width);
+
+    _setup();
+  }
+
+  void _setup() {
+    // TODO: should we run on init?
+    _execute(); // for initial values
+    _clock.posedge.listen((args) {
+      _execute();
+    });
+  }
+
+  /// Executes the functional behavior of this gate.
+  void _execute() {
+    out.put(_in.value);
+  }
+
+  @override
+  String instantiationVerilog(
+      String instanceType, String instanceName, Map<String, String> ports) {
+    assert(inputs.length == 2, 'Gate has exactly two inputs');
+    assert(outputs.length == 1, 'Gate has exactly two outputs');
+
+    final clock = ports[_clockName]!;
+    final in_ = ports[_inName]!;
+    // TODO: figure out why this string gets prepended with "_in1"
+    final out = ports[_outName]!;
+
+    return 'always @(posedge $clock) $out <= $in_;';
   }
 }

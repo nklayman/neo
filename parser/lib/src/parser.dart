@@ -296,13 +296,21 @@ class Parser {
           if (name == null) {
             return;
           }
+          // TODO: support specifying close cycle
+          Expression? cycle;
+          if (_tokenizer.requireSymbol(Symbol.leftParenthesis)) {
+            cycle = _parseInnerExpression();
+            _tokenizer.requireSymbol(Symbol.rightParenthesis);
+          }
           final Expression type;
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
             type = _parseExpression();
           } else {
             type = defaultType();
           }
-          io.add(LogicIO(spanToEnd(ioStart), name, type, isInput));
+          if (cycle != null) {
+            io.add(LogicIO(spanToEnd(ioStart), cycle, name, type, isInput));
+          }
         } else if (keyword == "consumes" || keyword == "provides") {
           _tokenizer.moveNext();
           final isConsumer = keyword == "consumes";
@@ -349,6 +357,13 @@ class Parser {
         if (name == null) {
           return null;
         }
+
+        Expression? cycle;
+        if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+          cycle = _parseExpression();
+          _tokenizer.requireSymbol(Symbol.rightParenthesis);
+        }
+
         final Expression type;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
           type = _parseExpression(stopAtAssign: true);
@@ -364,7 +379,7 @@ class Parser {
         _tokenizer.requireSymbol(Symbol.semicolon);
 
         return LogicDeclarationStatement(
-            spanToEnd(startSpan), name, value, type);
+            spanToEnd(startSpan), cycle, name, value, type);
       case "assign" || "comb" || "on":
         _tokenizer.moveNext();
 
@@ -704,6 +719,7 @@ class Parser {
     }
   }
 
+  // TODO: no reason for this to exist? just use null
   Expression defaultType() {
     final span = _tokenizer.prevSpan.end.pointSpan();
     return FunctionCallExpression(
@@ -726,10 +742,12 @@ sealed class ModuleIO extends SyntaxNode {
 }
 
 class LogicIO extends ModuleIO {
+  // TODO: support different open/close cycles
+  final Expression cycle;
   final Expression type;
   final bool isInput;
 
-  LogicIO(super.span, super.name, this.type, this.isInput);
+  LogicIO(super.span, this.cycle, super.name, this.type, this.isInput);
 
   @override
   String toString() => "${isInput ? "input" : "output"} $name: $type;";
@@ -989,10 +1007,12 @@ class ExpressionStatement extends Statement {
 class LogicDeclarationStatement extends Statement {
   final String name;
 
+  final Expression? cycle;
   final Expression type;
   final Expression? value;
 
-  LogicDeclarationStatement(super.span, this.name, this.value, this.type);
+  LogicDeclarationStatement(
+      super.span, this.cycle, this.name, this.value, this.type);
 
   @override
   String toString() => "logic $name: $type${value != null ? " = $value" : ""};";

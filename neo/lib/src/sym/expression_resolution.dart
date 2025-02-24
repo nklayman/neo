@@ -50,13 +50,14 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         if (!neoContext.exprValidity((literalWidth as Expr) <= width.z3Expr)) {
           errors.add(PossibleTruncatedConstant(exp));
         }
-        return LogicIntTypeEntity(null, width.z3Expr).instantiateUnnamed(exp);
+        return LogicIntTypeEntity(null, width.z3Expr)
+            .instantiateUnnamed(exp, null);
       } else if (exp.value == 0 || exp.value == 1) {
         // 0 and 1 don't require width specifier to be a hardware value, so we
         // need to infer the type.
         if (typeHint is LogicValType) {
           return LogicBitsTypeEntity(null, IntNumeral.from(1))
-              .instantiateUnnamed(exp);
+              .instantiateUnnamed(exp, null);
         } else {
           // We default to a nat since the user can always force the type to be a bit
           return NatEntity(exp, IntNumeral.from(exp.value));

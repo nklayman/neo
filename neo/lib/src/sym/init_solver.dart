@@ -18,20 +18,40 @@ class SolverContext {
   final Solver s = solver();
   late final Scope baseScope;
 
+  final defaultClock = ClockEntity(null, "__default_clock");
+
   SolverContext() {
     baseScope = {
       "Bits": NativeFunctionEntity(
           [("width", NatType())],
           LTType(),
-          (_, exp, args) =>
+          (errors, exp, args, name) =>
               LogicBitsTypeEntity(exp, (args[0] as NatEntity).z3Expr),
           name: "Bits"),
       "Int": NativeFunctionEntity(
           [("width", NatType())],
           LTType(),
-          (_, exp, args) =>
+          (errors, exp, args, name) =>
               LogicIntTypeEntity(exp, (args[0] as NatEntity).z3Expr),
           name: "Int"),
+      "Reg": NativeFunctionEntity([("value", LogicValType())], LogicValType(),
+          (errors, exp, args, name) {
+        final val = args[0] as LogicValEntity;
+        final type = val.logicType;
+        LogicTiming? timing;
+        if (val.timing != null) {
+          timing = LogicTiming(
+              val.timing!.clock,
+              NatEntity(null, val.timing!.open.z3Expr + IntNumeral.from(1)),
+              null);
+        }
+
+        if (name != null) {
+          return type.instantiateNamed(exp, timing, name, false);
+        } else {
+          return type.instantiateUnnamed(exp, timing);
+        }
+      }, name: "Reg"),
     };
   }
 
@@ -41,6 +61,9 @@ class SolverContext {
     s.add(not(expr));
     final ret = !s.check()!;
     s.pop();
+    if (ret) {
+      s.add(expr);
+    }
     return ret;
   }
 

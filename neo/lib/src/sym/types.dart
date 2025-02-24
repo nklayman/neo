@@ -97,6 +97,17 @@ class NatType implements MetaType {
   int get hashCode => 0;
 }
 
+class ClockType implements MetaType {
+  @override
+  String get typeString => 'Clock';
+
+  @override
+  bool operator ==(Object other) => other is ClockType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class LTType extends MetaType {
   @override
   String get typeString => 'LogicType';

@@ -45,6 +45,7 @@ class DuplicateIO extends NeoSymError {
             1);
 }
 
+// This should probably Invalid rather than Incorrect, as there could be multiple correct types
 class IncorrectMetaType extends NeoSymError {
   IncorrectMetaType(SyntaxNode rootNode, String expected, String actual)
       : super._('Incorrect type',
@@ -135,5 +136,20 @@ class UnboundModule extends NeoSymError {
             'Unbound module instantiation',
             'Module instantiations must be directly bound to a variable.',
             rootNode,
+            1);
+}
+
+class InvalidTiming extends NeoSymError {
+  InvalidTiming(SyntaxNode rootNode, String expected, String actual)
+      : super._('Invalid timing', 'Expected timing "$expected", got "$actual".',
+            rootNode, 1);
+}
+
+class InvalidLogicConstAssignment extends NeoSymError {
+  InvalidLogicConstAssignment(SyntaxNode target, SyntaxNode value)
+      : super._(
+            'Invalid logic constant assignment',
+            'Cannot assign a non-const logic to a const logic value.',
+            target,
             1);
 }

@@ -66,7 +66,7 @@ sealed class FunctionEntity extends Entity {
 
 class NativeFunctionEntity extends FunctionEntity {
   final Entity? Function(
-      List<NeoSymError>, FunctionCallExpression, List<Entity>) _fn;
+      List<NeoSymError>, FunctionCallExpression, List<Entity>, String?) _fn;
 
   NativeFunctionEntity(
     super.args,
@@ -79,7 +79,7 @@ class NativeFunctionEntity extends FunctionEntity {
   @override
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
       List<Entity> args, String? targetName) {
-    return _fn(errors, rootNode, args);
+    return _fn(errors, rootNode, args, targetName);
   }
 }
 
@@ -121,13 +121,25 @@ class ModuleInstanceEntity extends Entity {
       scope[name] = val;
     }
 
+    final clockOffset =
+        ConstVar(Sym("__${instanceName}_clock_offset"), IntSort());
+
     for (final ioEntry in header.module.io) {
       switch (ioEntry) {
         case LogicIO():
+          final cycle = resolveBasicExpression<NatEntity>(
+              errors, scope, ioEntry.cycle, null);
           final type = resolveBasicExpression<LogicTypeEntity>(
               errors, scope, ioEntry.type, null);
-          io[ioEntry.name] = type?.instantiateNamed(
-              ioEntry, "${instanceName}_${ioEntry.name}", ioEntry.isInput);
+          if (cycle != null && type != null) {
+            final timing = LogicTiming(neoContext.defaultClock,
+                NatEntity(null, cycle.z3Expr + clockOffset), null);
+            io[ioEntry.name] = type.instantiateNamed(ioEntry, timing,
+                "${instanceName}_${ioEntry.name}", ioEntry.isInput);
+          } else {
+            // Mitigate future errors
+            io[ioEntry.name] = null;
+          }
         case InterfaceIO():
           throw UnimplementedError();
       }
@@ -145,7 +157,7 @@ class NatEntity extends Entity {
   @override
   final MetaType type = NatType();
 
-  NatEntity(SyntaxNode rootNode, this.z3Expr) : super(rootNode, false);
+  NatEntity(SyntaxNode? rootNode, this.z3Expr) : super(rootNode, false);
 
   NatEntity.named(SyntaxNode rootNode, String name)
       : z3Expr = ConstVar(Sym(name), intSort),
@@ -187,6 +199,27 @@ class NatEntity extends Entity {
     }
     return null;
   }
+
+  @override
+  String toString() {
+    return z3Expr.toString();
+  }
+}
+
+class ClockEntity extends Entity {
+  final String name;
+  final ConstVar baseTime;
+  @override
+  final MetaType type = ClockType();
+
+  ClockEntity(SyntaxNode? rootNode, this.name)
+      : baseTime = ConstVar(Sym(name), intSort),
+        super(rootNode, false);
+
+  @override
+  String toString() {
+    return name;
+  }
 }
 
 sealed class LogicTypeEntity extends Entity {
@@ -194,8 +227,8 @@ sealed class LogicTypeEntity extends Entity {
   final MetaType type = LTType();
 
   LogicValEntity instantiateNamed(
-      SyntaxNode rootNode, String name, bool assignable);
-  LogicValEntity instantiateUnnamed(SyntaxNode rootNode);
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable);
+  LogicValEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing);
 
   String logicTypeString();
 
@@ -217,13 +250,13 @@ class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
 
   @override
   LogicBitsEntity instantiateNamed(
-      SyntaxNode rootNode, String name, bool assignable) {
-    return LogicBitsEntity.named(rootNode, assignable, name, this);
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+    return LogicBitsEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
-  LogicBitsEntity instantiateUnnamed(SyntaxNode rootNode) {
-    return LogicBitsEntity.unnamed(rootNode, this);
+  LogicBitsEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing) {
+    return LogicBitsEntity.unnamed(rootNode, timing, this);
   }
 
   @override
@@ -243,13 +276,13 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
 
   @override
   LogicIntEntity instantiateNamed(
-      SyntaxNode rootNode, String name, bool assignable) {
-    return LogicIntEntity.named(rootNode, assignable, name, this);
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+    return LogicIntEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
-  LogicIntEntity instantiateUnnamed(SyntaxNode rootNode) {
-    return LogicIntEntity.unnamed(rootNode, this);
+  LogicIntEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing) {
+    return LogicIntEntity.unnamed(rootNode, timing, this);
   }
 
   @override
@@ -271,13 +304,14 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
 
   @override
   GenericLogicEntity instantiateNamed(
-      SyntaxNode rootNode, String name, bool assignable) {
-    return GenericLogicEntity.named(rootNode, assignable, name, this);
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+    return GenericLogicEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
-  GenericLogicEntity instantiateUnnamed(SyntaxNode rootNode) {
-    return GenericLogicEntity.unnamed(rootNode, this);
+  GenericLogicEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTiming? timing) {
+    return GenericLogicEntity.unnamed(rootNode, timing, this);
   }
 
   @override
@@ -292,17 +326,37 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
   }
 }
 
+class LogicTiming {
+  final ClockEntity clock;
+
+  final NatEntity open;
+  // If close is null, assume single-cycle availability
+  final NatEntity? close;
+
+  LogicTiming(this.clock, this.open, this.close);
+
+  @override
+  String toString() {
+    // TODO: Hide $clock if it's the default clock?
+    return "$clock($open${close != null ? ", $close" : ""})";
+  }
+}
+
 sealed class LogicValEntity extends Entity {
   final String? name;
   @override
   final MetaType type = LogicValType();
   LogicTypeEntity get logicType;
+  // Timing of null means value is a constant
+  final LogicTiming? timing;
 
-  LogicValEntity.named(
-      SyntaxNode super.rootNode, super.assignable, String this.name);
+  LogicValEntity.named(SyntaxNode super.rootNode, this.timing, super.assignable,
+      String this.name);
 
-  LogicValEntity.unnamed(SyntaxNode rootNode)
-      : name = null,
+  LogicValEntity.unnamed(
+    SyntaxNode rootNode,
+    this.timing,
+  )   : name = null,
         super(rootNode, false);
 
   void setAssigned() {
@@ -312,8 +366,21 @@ sealed class LogicValEntity extends Entity {
     assigned = true;
   }
 
+  // This is the actual operation logic, the public function also checks the cycle
+  LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other);
+
   @override
-  LogicValEntity? operation(OperatorExpression exp, Entity other);
+  LogicValEntity? operation(OperatorExpression exp, Entity other) {
+    if (other is LogicValEntity &&
+        // TODO: figure out how to report timing errors as something better than the invalid operands message
+        (timing == null ||
+            other.timing == null ||
+            checkTiming(timing!, other.timing!))) {
+      return _operation(exp, other);
+    } else {
+      return null;
+    }
+  }
 }
 
 // Describes the output type of bit/int operations
@@ -337,10 +404,11 @@ class LogicBitsEntity extends LogicValEntity {
   @override
   final LogicBitsTypeEntity logicType;
 
-  LogicBitsEntity.named(
-      super.rootNode, super.assignable, super.name, this.logicType)
+  LogicBitsEntity.named(super.rootNode, super.timing, super.assignable,
+      super.name, this.logicType)
       : super.named();
-  LogicBitsEntity.unnamed(super.rootNode, this.logicType) : super.unnamed();
+  LogicBitsEntity.unnamed(super.rootNode, super.timing, this.logicType)
+      : super.unnamed();
 
   final _operations = <Operator, BitOp>{
     Operator.and:
@@ -359,7 +427,7 @@ class LogicBitsEntity extends LogicValEntity {
   };
 
   @override
-  LogicValEntity? operation(OperatorExpression exp, Entity other) {
+  LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {
     if (other is LogicBitsEntity) {
       final op = exp.operator;
       if ((op == Operator.and || op == Operator.or) &&
@@ -379,12 +447,15 @@ class LogicBitsEntity extends LogicValEntity {
       }
       switch (opDef.res) {
         case BitOpResWidth.oneBit:
-          return LogicBitsEntity.unnamed(exp, LogicBitsTypeEntity.oneWide());
+          return LogicBitsEntity.unnamed(
+              exp, timing ?? other.timing, LogicBitsTypeEntity.oneWide());
         case BitOpResWidth.left:
-          return LogicBitsEntity.unnamed(exp, logicType);
+          return LogicBitsEntity.unnamed(
+              exp, timing ?? other.timing, logicType);
         case BitOpResWidth.bitsSum:
           return LogicBitsEntity.unnamed(
               exp,
+              timing ?? other.timing,
               LogicBitsTypeEntity(
                   exp, logicType.width + other.logicType.width));
       }
@@ -396,12 +467,14 @@ class LogicBitsEntity extends LogicValEntity {
 class LogicIntEntity extends LogicBitsEntity {
   LogicIntEntity.named(
     super.rootNode,
+    super.timing,
     super.assignable,
     super.name,
     LogicIntTypeEntity super.logicType,
   ) : super.named();
 
-  LogicIntEntity.unnamed(super.rootNode, super.logicType) : super.unnamed();
+  LogicIntEntity.unnamed(super.rootNode, super.timing, super.logicType)
+      : super.unnamed();
 
   final _intOperations = <Operator, BitOp>{
     Operator.plus: BitOp(BitOpResWidth.left),
@@ -416,11 +489,7 @@ class LogicIntEntity extends LogicBitsEntity {
   };
 
   @override
-  LogicBitsEntity? operation(OperatorExpression exp, Entity other) {
-    if (other is! LogicValEntity) {
-      return null;
-    }
-
+  LogicBitsEntity? _operation(OperatorExpression exp, LogicValEntity other) {
     BitOp? opDef;
     final op = exp.operator;
     if (other is LogicIntEntity &&
@@ -436,12 +505,14 @@ class LogicIntEntity extends LogicBitsEntity {
     if (opDef != null) {
       switch (opDef.res) {
         case BitOpResWidth.oneBit:
-          return LogicIntEntity.unnamed(exp, LogicBitsTypeEntity.oneWide());
+          return LogicIntEntity.unnamed(
+              exp, timing ?? other.timing, LogicBitsTypeEntity.oneWide());
         case BitOpResWidth.left:
-          return LogicIntEntity.unnamed(exp, logicType);
+          return LogicIntEntity.unnamed(exp, timing ?? other.timing, logicType);
         case BitOpResWidth.bitsSum:
           return LogicIntEntity.unnamed(
               exp,
+              timing ?? other.timing,
               LogicIntTypeEntity(
                   null,
                   logicType.width +
@@ -459,15 +530,62 @@ class GenericLogicEntity extends LogicValEntity {
 
   GenericLogicEntity.named(
     super.rootNode,
+    super.timing,
     super.assignable,
     super.name,
     this.logicType,
   ) : super.named();
 
-  GenericLogicEntity.unnamed(super.rootNode, this.logicType) : super.unnamed();
+  GenericLogicEntity.unnamed(super.rootNode, super.timing, this.logicType)
+      : super.unnamed();
 
   @override
-  LogicValEntity? operation(OperatorExpression exp, Entity other) {
+  LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {
     return null;
+  }
+}
+
+bool checkAssignability(
+    List<NeoSymError> errors, LogicValEntity target, SyntaxNode rootNode) {
+  if (!target.assignable) {
+    errors.add(NonAssignable(rootNode, target.name));
+    return false;
+  } else if (target.assigned) {
+    errors.add(MultiAssignment(rootNode));
+    return false;
+  } else {
+    return true;
+  }
+}
+
+bool checkLogictypeMatch(List<NeoSymError> errors, LogicTypeEntity expected,
+    LogicTypeEntity actual, SyntaxNode expr) {
+  if (!actual.eq(expected)) {
+    errors.add(IncorrectLogicType(
+        expr, expected.logicTypeString(), actual.logicTypeString()));
+    return false;
+  } else {
+    return true;
+  }
+}
+
+bool checkTiming(LogicTiming a, LogicTiming b) {
+  if (a.clock != b.clock) {
+    return false;
+  }
+
+  // TODO: check close cycle too
+  neoContext.s.push();
+  final clockEq = a.open.z3Expr.eq(b.open.z3Expr);
+  neoContext.s.add(clockEq);
+  final res = neoContext.s.check()!;
+  neoContext.s.pop();
+
+  if (res) {
+    // If there's a valid offset, we need to lock it in so all future assignments work with the same offset
+    neoContext.s.add(simplify(clockEq));
+    return true;
+  } else {
+    return false;
   }
 }

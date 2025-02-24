@@ -48,13 +48,18 @@ class ModuleSolver {
           case LogicIO():
             final type = resolveBasicExpression<LogicTypeEntity>(
                 errors, _modScope, io.type, null);
+
+            final cycle = resolveBasicExpression<NatEntity>(
+                errors, _modScope, io.cycle, null);
             if (_modScope.containsKey(io.name)) {
               errors.add(DuplicateIO(io, _modScope[io.name]!.rootNode));
-            } else if (type == null) {
+            } else if (type == null || cycle == null) {
               // This prevents additional errors
               _modScope[io.name] = null;
             } else {
-              final newWire = type.instantiateNamed(io, io.name, !io.isInput);
+              final timing = LogicTiming(neoContext.defaultClock, cycle, null);
+              final newWire =
+                  type.instantiateNamed(io, timing, io.name, !io.isInput);
               _modScope[io.name] = newWire;
             }
           case InterfaceIO():
@@ -65,17 +70,25 @@ class ModuleSolver {
       for (final statement in header.module.statements) {
         switch (statement) {
           case LogicDeclarationStatement():
+            final NatEntity? cycle;
+            if (statement.cycle != null) {
+              cycle = resolveBasicExpression<NatEntity>(
+                  errors, _modScope, statement.cycle!, null);
+            } else {
+              cycle = null;
+            }
             final type = resolveBasicExpression<LogicTypeEntity>(
                 errors, _modScope, statement.type, null);
             if (_modScope.containsKey(statement.name)) {
               errors.add(DuplicateLogic(
                   statement, _modScope[statement.name]!.rootNode));
-            } else if (type == null) {
+            } else if (cycle == null || type == null) {
               // This prevents additional errors
               _modScope[statement.name] = null;
             } else {
-              final newWire =
-                  type.instantiateNamed(statement, statement.name, true);
+              final timing = LogicTiming(neoContext.defaultClock, cycle, null);
+              final newWire = type.instantiateNamed(
+                  statement, timing, statement.name, true);
               if (statement.value != null) {
                 final value = resolveBasicExpression<LogicValEntity>(
                     errors, _modScope, statement.value!, statement.name);
@@ -119,33 +132,21 @@ class ModuleSolver {
     }
   }
 
-  bool checkAssignability(LogicValEntity target, SyntaxNode rootNode) {
-    if (!target.assignable) {
-      errors.add(NonAssignable(rootNode, target.name));
-      return false;
-    } else if (target.assigned) {
-      errors.add(MultiAssignment(rootNode));
-      return false;
-    } else {
-      return true;
-    }
-  }
-
-  bool checkLogictypeMatch(
-      LogicTypeEntity expected, LogicTypeEntity actual, SyntaxNode expr) {
-    if (!actual.eq(expected)) {
-      errors.add(IncorrectLogicType(
-          expr, expected.logicTypeString(), actual.logicTypeString()));
-      return false;
-    } else {
-      return true;
-    }
-  }
-
   void checkAndMakeLogicAssignment(LogicValEntity target, LogicValEntity value,
       SyntaxNode rootNode, SyntaxNode valueNode) {
-    checkLogictypeMatch(target.logicType, value.logicType, valueNode);
-    if (checkAssignability(target, rootNode)) {
+    if (target.timing == null && value.timing != null) {
+      errors.add(InvalidLogicConstAssignment(rootNode, valueNode));
+    } else if (target.timing != null && value.timing != null) {
+      // TODO: check close cycle too
+      if (!checkTiming(target.timing!, value.timing!)) {
+        errors.add(InvalidTiming(
+            rootNode, target.timing!.toString(), value.timing!.toString()));
+      }
+    } else {
+      // If the the value is a const, the assignment is always valid timing-wise
+    }
+    checkLogictypeMatch(errors, target.logicType, value.logicType, valueNode);
+    if (checkAssignability(errors, target, rootNode)) {
       target.setAssigned();
     }
   }
