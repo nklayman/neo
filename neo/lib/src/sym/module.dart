@@ -102,7 +102,7 @@ class ModuleSolver {
             }
           case LogicStatement():
             switch (statement.type) {
-              case LogicType.staticAssign:
+              case LogicType.assign:
                 // TODO: We could support block assignments
                 if (statement.exp is! AssignmentExpression) {
                   errors.add(NonAssignmentExpression(statement.exp));

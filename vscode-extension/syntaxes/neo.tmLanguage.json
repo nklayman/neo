@@ -35,7 +35,7 @@
 			"patterns": [
 				{
 				"name": "keyword.control.neo",
-				"match": "\\b(if|else|assign|comb|on|case|match)\\b"
+				"match": "\\b(if|else|assign|comb|seq|case|match)\\b"
 				},
 				{
 				"name": "keyword.declaration.neo",

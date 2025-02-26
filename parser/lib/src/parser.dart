@@ -380,11 +380,11 @@ class Parser {
 
         return LogicDeclarationStatement(
             spanToEnd(startSpan), cycle, name, value, type);
-      case "assign" || "comb" || "on":
+      case "assign" || "comb" || "seq":
         _tokenizer.moveNext();
 
         IdentifierExpression? clk;
-        if (keyword == "on") {
+        if (keyword == "seq") {
           final token = _tokenizer.takeIfIdent();
           if (token != null) {
             clk = IdentifierExpression(token);
@@ -397,9 +397,9 @@ class Parser {
           _tokenizer.requireSymbol(Symbol.semicolon);
         }
         final type = switch (keyword) {
-          "assign" => LogicType.staticAssign,
+          "assign" => LogicType.assign,
           "comb" => LogicType.comb,
-          "on" => LogicType.sequential,
+          "seq" => LogicType.seq,
           _ => throw "unreachable"
         };
         return LogicStatement(spanToEnd(startSpan), type, exp, clock: clk);
@@ -1034,12 +1034,12 @@ class ModuleInstantiationStatement extends Statement {
   }
 }
 
-enum LogicType { staticAssign, comb, sequential }
+enum LogicType { assign, comb, seq }
 
 class LogicStatement extends Statement {
   final LogicType type;
 
-  // A sequential block must have a clock
+  // A sequential block may specify a clock, otherwise it will use the module's default clock
   final IdentifierExpression? clock;
 
   final Expression exp;

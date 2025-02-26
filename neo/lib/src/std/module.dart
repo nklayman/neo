@@ -150,7 +150,7 @@ class ModuleInstanceVal extends Val {
 
       case LogicStatement():
         switch (statement.type) {
-          case LogicType.staticAssign:
+          case LogicType.assign:
             // TODO: We could support block assignments
             if (statement.exp is! AssignmentExpression) {
               errors.add(NonAssignmentExpression(statement.exp));
@@ -166,13 +166,13 @@ class ModuleInstanceVal extends Val {
                 }
               }
             }
-          case LogicType.comb || LogicType.sequential:
+          case LogicType.comb || LogicType.seq:
             final assignments =
                 _computeConditionalAssignments(_modScope, statement.exp, null);
             if (statement.type == LogicType.comb) {
               Combinational([assignments]);
             } else {
-              assert(statement.type == LogicType.sequential); // Unreachable
+              assert(statement.type == LogicType.seq); // Unreachable
               if (statement.clock != null) {
                 final clock = resolveLogicExpression(
                     errors, _modScope, statement.clock!, LogicClockType());

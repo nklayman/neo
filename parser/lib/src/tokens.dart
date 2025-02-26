@@ -138,7 +138,7 @@ const keywords = [
   'mod',
   'assign',
   'comb',
-  'on',
+  'seq',
   'case',
   'as',
   'enum',
