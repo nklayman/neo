@@ -136,12 +136,6 @@ class IncompatibleAssignment extends NeoError {
             1);
 }
 
-class SequentialMissingClock extends NeoError {
-  SequentialMissingClock(SyntaxNode rootNode)
-      : super._('Sequential missing clock',
-            'Sequential blocks must have a clock.', rootNode, 1);
-}
-
 class IncorrectType extends NeoError {
   IncorrectType(SyntaxNode rootNode, String expected, String actual)
       : super._('Incorrect type',

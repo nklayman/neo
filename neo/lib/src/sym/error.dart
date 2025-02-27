@@ -1,3 +1,4 @@
+import 'package:neo/src/sym/entity.dart';
 import 'package:neo_parser/neo_parser.dart';
 
 sealed class NeoSymError {
@@ -151,5 +152,42 @@ class InvalidLogicConstAssignment extends NeoSymError {
             'Invalid logic constant assignment',
             'Cannot assign a non-const logic to a const logic value.',
             target,
+            1);
+}
+
+class NestedLogicBlock extends NeoSymError {
+  const NestedLogicBlock(SyntaxNode rootNode)
+      : super._(
+            'Nested logic block',
+            'Logic blocks cannot be nested, they must be at the top level of a module',
+            rootNode,
+            1);
+}
+
+class UnexpectedReturn extends NeoSymError {
+  const UnexpectedReturn(SyntaxNode rootNode)
+      : super._(
+            'Unexpected return',
+            'Expression returned a value, but it was not assigned to anything',
+            rootNode,
+            1);
+}
+
+class InconsistentConditionalAssignments extends NeoSymError {
+  const InconsistentConditionalAssignments(SyntaxNode rootNode)
+      : super._(
+            'Inconsistent conditional assignments',
+            'All branches of a conditional must have the same set of assignments.',
+            rootNode,
+            1);
+}
+
+class SeqBlockClockMismatch extends NeoSymError {
+  const SeqBlockClockMismatch(
+      SyntaxNode rootNode, ClockEntity expected, ClockEntity actual)
+      : super._(
+            'Clock mismatch in sequential block',
+            'The assignment under clock "$actual" does not match the block\'s clock "$expected"',
+            rootNode,
             1);
 }

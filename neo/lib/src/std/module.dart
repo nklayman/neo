@@ -173,14 +173,15 @@ class ModuleInstanceVal extends Val {
               Combinational([assignments]);
             } else {
               assert(statement.type == LogicType.seq); // Unreachable
+              final LogicVal? clock;
               if (statement.clock != null) {
-                final clock = resolveLogicExpression(
+                clock = resolveLogicExpression(
                     errors, _modScope, statement.clock!, LogicClockType());
-                if (clock != null) {
-                  Sequential(clock.logic, [assignments]);
-                }
               } else {
-                errors.add(SequentialMissingClock(statement));
+                clock = defaultClock;
+              }
+              if (clock != null) {
+                Sequential(clock.logic, [assignments]);
               }
             }
         }

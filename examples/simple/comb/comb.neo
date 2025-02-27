@@ -1,0 +1,15 @@
+@top
+module Comb() {
+  input sel(1),
+  input a(1): Int(32),
+  input b(1): Int(32),
+  output out(1): Int(32),
+} {
+  comb {
+    if sel {
+      out = a;
+    } else {
+      out = b;
+    }
+  }
+}

@@ -36,6 +36,20 @@ Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
   }
 }
 
+LogicValEntity? resolveLogicExpression(List<NeoSymError> errors, Scope scope,
+    Expression exp, String? targetName, LogicTypeEntity expected) {
+  final ret =
+      resolveBasicExpression<LogicValEntity>(errors, scope, exp, targetName);
+  if (ret == null) {
+    return null;
+  }
+  if (checkLogictypeMatch(errors, expected, ret.logicType, exp)) {
+    return ret;
+  } else {
+    return null;
+  }
+}
+
 Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
     Expression exp, String? targetName, MetaType? typeHint) {
   switch (exp) {

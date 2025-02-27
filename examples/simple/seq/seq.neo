@@ -1,0 +1,15 @@
+@top
+module Seq() {
+  input sel(1),
+  input a(1): Int(32),
+  input b(1): Int(32),
+  output out(2): Int(32),
+} {
+  seq {
+    if sel {
+      out = a;
+    } else {
+      out = b;
+    }
+  }
+}

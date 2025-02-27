@@ -1,3 +1,4 @@
+import 'package:collection/collection.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/entity.dart';
@@ -70,35 +71,15 @@ class ModuleSolver {
       for (final statement in header.module.statements) {
         switch (statement) {
           case LogicDeclarationStatement():
-            final NatEntity? cycle;
-            if (statement.cycle != null) {
-              cycle = resolveBasicExpression<NatEntity>(
-                  errors, _modScope, statement.cycle!, null);
-            } else {
-              cycle = null;
-            }
-            final type = resolveBasicExpression<LogicTypeEntity>(
-                errors, _modScope, statement.type, null);
-            if (_modScope.containsKey(statement.name)) {
-              errors.add(DuplicateLogic(
-                  statement, _modScope[statement.name]!.rootNode));
-            } else if (cycle == null || type == null) {
-              // This prevents additional errors
-              _modScope[statement.name] = null;
-            } else {
-              final timing = LogicTiming(neoContext.defaultClock, cycle, null);
-              final newWire = type.instantiateNamed(
-                  statement, timing, statement.name, true);
-              if (statement.value != null) {
-                final value = resolveBasicExpression<LogicValEntity>(
-                    errors, _modScope, statement.value!, statement.name);
-                if (value != null) {
-                  checkAndMakeLogicAssignment(
-                      newWire, value, statement, statement.value!);
-                  // TODO: still check target for assignability and set assigned in the case the value fails to resolve
-                }
+            final newLogic = _handleLogicDeclaration(_modScope, statement);
+            if (newLogic != null && statement.value != null) {
+              final value = resolveBasicExpression<LogicValEntity>(
+                  errors, _modScope, statement.value!, statement.name);
+              if (value != null) {
+                checkAssignmentValidityAndAssign(
+                    newLogic, value, statement, statement.value!);
+                // TODO: still check target for assignability and set assigned in the case the value fails to resolve
               }
-              _modScope[statement.name] = newWire;
             }
           case LogicStatement():
             switch (statement.type) {
@@ -113,11 +94,29 @@ class ModuleSolver {
                   final value = resolveBasicExpression<LogicValEntity>(
                       errors, _modScope, exp.value, null);
                   if (target != null && value != null) {
-                    checkAndMakeLogicAssignment(target, value, exp, exp.value);
+                    checkAssignmentValidityAndAssign(
+                        target, value, exp, exp.value);
                   }
                 }
-              case _:
-                throw UnimplementedError();
+              case LogicType.comb || LogicType.seq:
+                final ClockEntity? clock;
+                if (statement.type == LogicType.comb) {
+                  clock = null;
+                } else {
+                  if (statement.clock != null) {
+                    clock = resolveBasicExpression<ClockEntity>(
+                            errors, _modScope, statement.clock!, null) ??
+                        // TODO: how do we handle an invalid custom clock?
+                        neoContext.defaultClock;
+                  } else {
+                    clock = neoContext.defaultClock;
+                  }
+                }
+                final assignments = _checkConditionalAssignments(
+                    _modScope, statement.exp, clock, null);
+                for (final assignment in assignments) {
+                  assignment.setAssigned();
+                }
             }
           case ModuleInstantiationStatement():
             final mod = resolveBasicExpression<ModuleInstanceEntity>(
@@ -132,19 +131,207 @@ class ModuleSolver {
     }
   }
 
-  void checkAndMakeLogicAssignment(LogicValEntity target, LogicValEntity value,
-      SyntaxNode rootNode, SyntaxNode valueNode) {
-    if (target.timing == null && value.timing != null) {
-      errors.add(InvalidLogicConstAssignment(rootNode, valueNode));
-    } else if (target.timing != null && value.timing != null) {
-      // TODO: check close cycle too
-      if (!checkTiming(target.timing!, value.timing!)) {
-        errors.add(InvalidTiming(
-            rootNode, target.timing!.toString(), value.timing!.toString()));
-      }
+  /// NOTE: this does not handle the assignment of the statement's value
+  LogicValEntity? _handleLogicDeclaration(
+      Scope scope, LogicDeclarationStatement statement) {
+    final NatEntity? cycle;
+    if (statement.cycle != null) {
+      cycle = resolveBasicExpression<NatEntity>(
+          errors, scope, statement.cycle!, null);
     } else {
-      // If the the value is a const, the assignment is always valid timing-wise
+      cycle = null;
     }
+    final type = resolveBasicExpression<LogicTypeEntity>(
+        errors, scope, statement.type, null);
+    if (scope.containsKey(statement.name)) {
+      errors.add(DuplicateLogic(statement, scope[statement.name]!.rootNode));
+      return null;
+    } else if (cycle == null || type == null) {
+      // This prevents additional errors
+      scope[statement.name] = null;
+      return null;
+    } else {
+      final timing = LogicTiming(neoContext.defaultClock, cycle, null);
+      final newWire =
+          type.instantiateNamed(statement, timing, statement.name, true);
+      scope[statement.name] = newWire;
+      return newWire;
+    }
+  }
+
+  Set<LogicValEntity> _checkConditionalAssignments(
+      Scope scope, Expression exp, ClockEntity? clock, LogicValEntity? ret) {
+    switch (exp) {
+      case AssignmentExpression():
+        final target = resolveBasicExpression<LogicValEntity>(
+            errors, scope, exp.target, null);
+
+        if (target != null) {
+          checkAssignability(errors, target, exp);
+          // We recurse to support complex expressions like if&case returning a value
+          return _checkConditionalAssignments(scope, exp.value, clock, target);
+        }
+        return {};
+      case BlockExpression():
+        final assignments = <LogicValEntity>{};
+        final newScope = Map.of(scope);
+        for (var statement in exp.statements) {
+          switch (statement) {
+            case ExpressionStatement():
+              assignments.addAll(_checkConditionalAssignments(
+                  newScope, statement.expression, clock, null));
+            case LogicStatement():
+              errors.add(NestedLogicBlock(statement));
+            case ModuleInstantiationStatement():
+              throw "Module instantiation not yet supported in a block";
+            case LogicDeclarationStatement():
+              final newLogic = _handleLogicDeclaration(newScope, statement);
+              if (newLogic != null && statement.value != null) {
+                // TODO: do we want to check other assignments in the value
+                // block if the target fails to resolve?
+                assignments.addAll(_checkConditionalAssignments(
+                    scope, statement.value!, clock, newLogic));
+              }
+          }
+        }
+        if (exp.returnExpression != null) {
+          assignments.addAll(_checkConditionalAssignments(
+              newScope, exp.returnExpression!, clock, ret));
+        }
+        return assignments;
+      case IfExpression():
+        final assignments = <(SyntaxNode, Set<LogicValEntity>)>[];
+        // Ensure conditional is a 1-bit wide value
+        resolveLogicExpression(
+            errors, scope, exp.condition, null, LogicBitsTypeEntity.oneWide());
+
+        assignments.add((
+          exp.trueBranch,
+          _checkConditionalAssignments(scope, exp.trueBranch, clock, ret)
+        ));
+        if (exp.falseBranch != null) {
+          assignments.add((
+            exp.falseBranch!,
+            _checkConditionalAssignments(scope, exp.falseBranch!, clock, ret)
+          ));
+        }
+        return _ensureConsistentAssignments(assignments);
+      case CaseExpression():
+        final assignments = <(SyntaxNode, Set<LogicValEntity>)>[];
+        var switchExp = resolveBasicExpression<LogicValEntity>(
+            errors, scope, exp.exp, null);
+
+        if (switchExp != null) {
+          for (final (match, body) in exp.cases) {
+            // Ensure match expression is the same type as the switch value
+            resolveLogicExpression(
+                errors, scope, match, null, switchExp.logicType);
+            assignments.add(
+                (body, _checkConditionalAssignments(scope, body, clock, ret)));
+          }
+        }
+
+        return _ensureConsistentAssignments(assignments);
+
+      case MatchExpression():
+        throw UnimplementedError();
+      // var switchExp =
+      //     resolveBasicExpression<UnionInstance>(errors, logicScope, exp.exp);
+      // if (switchExp == null) {
+      //   return ConditionalGroup([]);
+      // }
+
+      // List<Conditional>? defaultCase;
+
+      // CaseItem? caseMap(
+      //     (IdentifierExpression, IdentifierExpression?, Expression) c) {
+      //   final (cond, dataName, val) = c;
+      //   final variantName = cond.value;
+
+      //   if (variantName == "_") {
+      //     if (defaultCase != null) {
+      //       errors.add(MultipleDefaultCases(cond));
+      //     } else {
+      //       defaultCase = [
+      //         _computeConditionalAssignments(logicScope, val, ret)
+      //       ];
+      //     }
+      //     return null;
+      //   }
+
+      //   final condition = switchExp.logicType.variants[variantName];
+      //   if (condition == null) {
+      //     return null;
+      //   }
+
+      //   VariableScope newScope = logicScope;
+      //   if (dataName != null) {
+      //     final data = switchExp.getDataVariant(variantName);
+      //     if (data == null) {
+      //       errors.add(UnionVariantNoData(dataName, variantName));
+      //       return null;
+      //     }
+      //     newScope = Map.of(logicScope)..[dataName.value] = data;
+      //   }
+
+      //   final value = _computeConditionalAssignments(newScope, val, ret);
+      //   return CaseItem(
+      //       Const(condition.$1, width: switchExp.logicType.tagWidth),
+      //       [value]);
+      // }
+      // final cases = exp.cases.map(caseMap).nonNulls.toList();
+
+      // return Case(switchExp.tagLogic, cases, defaultItem: defaultCase);
+      case _:
+        if (ret == null) {
+          errors.add(UnexpectedReturn(exp));
+          return {};
+        } else {
+          // Simple expressions can just be resolved to a logic value
+          final value = resolveLogicExpression(
+              errors, scope, exp, ret.name, ret.logicType);
+          if (value != null) {
+            final validTiming = checkAssignmentTiming(errors, exp, ret, value,
+                isClocked: clock != null);
+            if (validTiming && clock != null) {
+              final assignmentClock = ret.timing?.clock ?? value.timing?.clock;
+              if (assignmentClock != null && assignmentClock != clock) {
+                errors.add(SeqBlockClockMismatch(exp, clock, assignmentClock));
+              }
+            }
+          }
+          return {ret};
+        }
+    }
+  }
+
+  /// Ensures that all branches of a conditional have the same assignments
+  Set<LogicValEntity> _ensureConsistentAssignments(
+      List<(SyntaxNode, Set<LogicValEntity>)> assignmentGroups) {
+    if (assignmentGroups.isEmpty) {
+      return {};
+    }
+    final (_, first) = assignmentGroups.first;
+    for (final (syntaxNode, assignments) in assignmentGroups.skip(1)) {
+      if (!DeepCollectionEquality().equals(first, assignments)) {
+        // TODO: We could highlight the specific assignments that are inconsistent
+        // TODO: Should this just be a warning?
+        errors.add(InconsistentConditionalAssignments(syntaxNode));
+      }
+    }
+    return first;
+  }
+
+  void checkAssignmentValidity(LogicValEntity target, LogicValEntity value,
+      SyntaxNode rootNode, SyntaxNode valueNode) {
+    checkAssignmentTiming(errors, valueNode, target, value);
+    checkLogictypeMatch(errors, target.logicType, value.logicType, valueNode);
+    checkAssignability(errors, target, rootNode);
+  }
+
+  void checkAssignmentValidityAndAssign(LogicValEntity target,
+      LogicValEntity value, SyntaxNode rootNode, SyntaxNode valueNode) {
+    checkAssignmentTiming(errors, valueNode, target, value);
     checkLogictypeMatch(errors, target.logicType, value.logicType, valueNode);
     if (checkAssignability(errors, target, rootNode)) {
       target.setAssigned();

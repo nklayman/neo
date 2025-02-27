@@ -340,6 +340,25 @@ class LogicTiming {
     // TODO: Hide $clock if it's the default clock?
     return "$clock($open${close != null ? ", $close" : ""})";
   }
+
+  bool eq(LogicTiming other) {
+    if (clock != other.clock) {
+      return false;
+    }
+
+    // TODO: check close cycle too
+    // TODO: We need to rework how we check for timing when it comes to module assignments
+    return neoContext.exprValidity(open.z3Expr.eq(other.open.z3Expr));
+  }
+
+  LogicTiming addCycles(int cycles) {
+    return LogicTiming(
+        clock,
+        NatEntity(null, open.z3Expr + IntNumeral.from(cycles)),
+        close == null
+            ? null
+            : NatEntity(null, close!.z3Expr + IntNumeral.from(cycles)));
+  }
 }
 
 sealed class LogicValEntity extends Entity {
@@ -373,9 +392,7 @@ sealed class LogicValEntity extends Entity {
   LogicValEntity? operation(OperatorExpression exp, Entity other) {
     if (other is LogicValEntity &&
         // TODO: figure out how to report timing errors as something better than the invalid operands message
-        (timing == null ||
-            other.timing == null ||
-            checkTiming(timing!, other.timing!))) {
+        (timing == null || other.timing == null || timing!.eq(other.timing!))) {
       return _operation(exp, other);
     } else {
       return null;
@@ -569,23 +586,29 @@ bool checkLogictypeMatch(List<NeoSymError> errors, LogicTypeEntity expected,
   }
 }
 
-bool checkTiming(LogicTiming a, LogicTiming b) {
-  if (a.clock != b.clock) {
+bool checkAssignmentTiming(List<NeoSymError> errors, SyntaxNode rootNode,
+    LogicValEntity target, LogicValEntity value,
+    {bool isClocked = false}) {
+  if (target.timing == null && value.timing != null) {
+    errors.add(InvalidLogicConstAssignment(target.rootNode!, value.rootNode!));
     return false;
-  }
-
-  // TODO: check close cycle too
-  neoContext.s.push();
-  final clockEq = a.open.z3Expr.eq(b.open.z3Expr);
-  neoContext.s.add(clockEq);
-  final res = neoContext.s.check()!;
-  neoContext.s.pop();
-
-  if (res) {
-    // If there's a valid offset, we need to lock it in so all future assignments work with the same offset
-    neoContext.s.add(simplify(clockEq));
-    return true;
+  } else if (target.timing != null && value.timing != null) {
+    final LogicTiming valueTiming;
+    if (isClocked) {
+      // If it's a clocked assignment, the value should be one behind the target
+      valueTiming = value.timing!.addCycles(1);
+    } else {
+      valueTiming = value.timing!;
+    }
+    if (target.timing!.eq(valueTiming)) {
+      return true;
+    } else {
+      errors.add(InvalidTiming(
+          rootNode, target.timing!.toString(), valueTiming.toString()));
+      return false;
+    }
   } else {
-    return false;
+    // If the the value is a const, the assignment is always valid timing-wise
+    return true;
   }
 }
