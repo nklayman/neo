@@ -457,7 +457,7 @@ class LogicBitsEntity extends LogicValEntity {
       }
       final opDef = _operations[op]!;
       if (!opDef.variableWidth &&
-          neoContext.exprValidity(
+          !neoContext.exprValidity(
             logicType.width.eq(other.logicType.width),
           )) {
         return null;
