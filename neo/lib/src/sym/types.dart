@@ -1,6 +1,8 @@
 import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
 import 'package:neo/src/sym/entity.dart';
+import 'package:neo/src/sym/error.dart';
+import 'package:neo_parser/neo_parser.dart';
 
 String getGenericTypeName<T extends Entity>() {
   final typeMap = {
@@ -128,4 +130,24 @@ class LogicValType extends MetaType {
 
   @override
   int get hashCode => 0;
+}
+
+(List<(ParameterDeclaration, MetaType)>, bool) resolveParams(
+    List<NeoSymError> errors, List<ParameterDeclaration> parameters) {
+  bool hasInvalidParameter = false;
+  final List<(ParameterDeclaration, MetaType)> resolved = [];
+  for (final param in parameters) {
+    final MetaType? type = switch (param.type.value) {
+      'Nat' => NatType(),
+      'LogicType' => LTType(),
+      _ => null,
+    };
+    if (type == null) {
+      errors.add(UnknownType(param.type));
+      hasInvalidParameter = true;
+    } else {
+      resolved.add((param, type));
+    }
+  }
+  return (resolved, hasInvalidParameter);
 }

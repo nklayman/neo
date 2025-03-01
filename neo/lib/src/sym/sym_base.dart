@@ -43,7 +43,7 @@ class NeoSolver {
         //   fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
         //       instantiationErrors, fileScope, parsedItem);
         case ParsedModule():
-          final header = ModuleHeader(fileScope, parsedItem);
+          final header = ModuleHeader(symErrors, fileScope, parsedItem);
           fileScope[parsedItem.name] = ModuleReferenceEntity(header, fileScope);
           toValidate.add(header);
         // final (parameters, hasInvalidParameter) =

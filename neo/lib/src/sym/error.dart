@@ -215,3 +215,12 @@ class SelectNoSelections extends NeoSymError {
             rootNode,
             1);
 }
+
+class UnknownType extends NeoSymError {
+  UnknownType(IdentifierExpression typeExpression)
+      : super._(
+            'Unknown type',
+            'Could not find the type "${typeExpression.value}".',
+            typeExpression,
+            1);
+}

@@ -8,17 +8,16 @@ import 'package:neo_parser/neo_parser.dart';
 
 class ModuleHeader {
   final ParsedModule module;
-  final List<(ParameterDeclaration, MetaType)> parameters;
+  late final List<(ParameterDeclaration, MetaType)> parameters;
+  // TODO: invalid parameters won't appear in the parameters list, which means
+  // instantitations could have lots of unecessary errors. It'd be better to
+  // have null entries in the list so valid parameters aren't moved around
+  late final bool hasInvalidParameter;
 
-  ModuleHeader(Scope fileScope, this.module) : parameters = [] {
-    for (final param in module.parameters) {
-      final MetaType type = switch (param.type.value) {
-        'Nat' => NatType(),
-        'LogicType' => LTType(),
-        _ => throw UnimplementedError(),
-      };
-      parameters.add((param, type));
-    }
+  ModuleHeader(List<NeoSymError> errors, Scope fileScope, this.module) {
+    final t = resolveParams(errors, module.parameters);
+    parameters = t.$1;
+    hasInvalidParameter = t.$2;
   }
 }
 
