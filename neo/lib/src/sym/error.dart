@@ -191,3 +191,10 @@ class SeqBlockClockMismatch extends NeoSymError {
             rootNode,
             1);
 }
+
+class InvalidBitString extends NeoSymError {
+  InvalidBitString(SyntaxNode rootNode)
+      : super._('Invalid bit string', 'Bit string must only contain 0s and 1s.',
+            rootNode, 1);
+}
+

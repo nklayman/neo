@@ -188,6 +188,13 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         errors.add(UnknownField(exp, base.typeString));
         return null;
       }
+    case BitStringExpression():
+      if (RegExp(r"[^01xz]").hasMatch(exp.value)) {
+        errors.add(InvalidBitString(exp));
+        return null;
+      }
+      return LogicBitsTypeEntity(null, $(exp.value.length))
+          .instantiateUnnamed(exp, null);
     default:
       throw UnimplementedError();
   }
