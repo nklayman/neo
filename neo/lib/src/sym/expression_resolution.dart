@@ -38,8 +38,8 @@ Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
 
 LogicValEntity? resolveLogicExpression(List<NeoSymError> errors, Scope scope,
     Expression exp, String? targetName, LogicTypeEntity expected) {
-  final ret =
-      resolveBasicExpression<LogicValEntity>(errors, scope, exp, targetName);
+  final ret = resolveBasicExpressionDynType(
+      errors, scope, exp, targetName, LogicValType()) as LogicValEntity?;
   if (ret == null) {
     return null;
   }
