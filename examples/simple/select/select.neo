@@ -1,0 +1,6 @@
+module Select() {
+  input in(1): Int(32),
+  output out(1): Int(10),
+} {
+  assign out = in{31:23, 4};
+}

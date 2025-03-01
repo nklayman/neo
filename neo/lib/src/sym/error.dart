@@ -198,3 +198,20 @@ class InvalidBitString extends NeoSymError {
             rootNode, 1);
 }
 
+class SelectOutOfBounds extends NeoSymError {
+  SelectOutOfBounds(SyntaxNode rootNode, int index, String width)
+      : super._(
+            'Select out of bounds',
+            'Select index $index is out of bounds for width $width.',
+            rootNode,
+            1);
+}
+
+class SelectNoSelections extends NeoSymError {
+  const SelectNoSelections(SyntaxNode rootNode)
+      : super._(
+            'Select with no selections',
+            'Select expressions must have at least one selection.',
+            rootNode,
+            1);
+}
