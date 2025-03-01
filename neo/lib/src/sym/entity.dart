@@ -448,8 +448,8 @@ class LogicBitsEntity extends LogicValEntity {
     if (other is LogicBitsEntity) {
       final op = exp.operator;
       if ((op == Operator.and || op == Operator.or) &&
-          neoContext.exprValidity(and(logicType.width.eq(IntNumeral.from(1)),
-              other.logicType.width.eq(IntNumeral.from(1))))) {
+          neoContext.exprValidity(or(logicType.width.notEq(IntNumeral.from(1)),
+              other.logicType.width.notEq(IntNumeral.from(1))))) {
         return null;
       }
       if (!_operations.containsKey(op)) {
