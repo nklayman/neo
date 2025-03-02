@@ -479,6 +479,46 @@ class LogicBitsEntity extends LogicValEntity {
     }
     return null;
   }
+
+  @override
+  Entity? getField(String name) {
+    return super.getField(name) ??
+        switch (name) {
+          "repeat" => NativeFunctionEntity(
+                [
+                  ("count", NatType())
+                ],
+                LogicValType(),
+                // TODO: this (and asInt) could use instantiateNamed when the targetName is provided
+                (errors, exp, args, targetName) => LogicBitsTypeEntity(
+                        null, (args[0] as NatEntity).z3Expr * logicType.width)
+                    .instantiateUnnamed(exp, timing)),
+          "zextend" =>
+            NativeFunctionEntity([("width", NatType())], LogicValType(),
+                (errors, exp, args, targetName) {
+              final desiredWidth = (args[0] as NatEntity).z3Expr;
+              if (!neoContext.exprValidity(desiredWidth >= logicType.width)) {
+                throw [
+                  ArgumentInvariantException(
+                      0, "extended width can't be less than current width")
+                ];
+              }
+              return switch (this) {
+                LogicIntEntity() => LogicIntTypeEntity(null, desiredWidth)
+                    .instantiateUnnamed(exp, timing),
+                _ => LogicBitsTypeEntity(null, desiredWidth)
+                    .instantiateUnnamed(exp, timing),
+              };
+            }),
+          "asInt" => NativeFunctionEntity(
+              [],
+              LogicValType(),
+              (errors, exp, args, targetName) =>
+                  LogicIntTypeEntity(null, logicType.width)
+                      .instantiateUnnamed(exp, timing)),
+          _ => null,
+        };
+  }
 }
 
 class LogicIntEntity extends LogicBitsEntity {
