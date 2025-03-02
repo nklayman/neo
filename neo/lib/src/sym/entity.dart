@@ -202,7 +202,7 @@ class NatEntity extends Entity {
 
   @override
   String toString() {
-    return z3Expr.toString();
+    return simplify(z3Expr).toString();
   }
 }
 
@@ -267,7 +267,7 @@ class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
 
   @override
   String logicTypeString() {
-    return 'Bits($width)';
+    return 'Bits(${simplify(width)})';
   }
 }
 
@@ -293,7 +293,7 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
 
   @override
   String logicTypeString() {
-    return 'Int($width)';
+    return 'Int(${simplify(width)})';
   }
 }
 
