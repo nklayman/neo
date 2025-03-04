@@ -1,0 +1,19 @@
+struct MyStruct {
+  a: Int(32),
+  b: Int(32),
+}
+
+module Struct() {
+  input in(1): MyStruct,
+  output out(1): MyStruct,
+} {
+  assign out.a = in.a;
+  assign out.b = in.b;
+}
+
+module FullAssignment() {
+  input in(1): MyStruct,
+  output out(1): MyStruct,
+} {
+  assign out = in;
+}

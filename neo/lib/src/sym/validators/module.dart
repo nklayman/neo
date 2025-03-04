@@ -4,44 +4,35 @@ import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/types.dart';
+import 'package:neo/src/sym/validators/validator.dart';
 import 'package:neo_parser/neo_parser.dart';
 
 class ModuleHeader {
   final ParsedModule module;
-  late final List<(ParameterDeclaration, MetaType)> parameters;
+  late final List<(ParameterDeclaration, MetaType?)> parameters;
   // TODO: invalid parameters won't appear in the parameters list, which means
   // instantitations could have lots of unecessary errors. It'd be better to
   // have null entries in the list so valid parameters aren't moved around
   late final bool hasInvalidParameter;
 
   ModuleHeader(List<NeoSymError> errors, Scope fileScope, this.module) {
-    final t = resolveParams(errors, module.parameters);
-    parameters = t.$1;
-    hasInvalidParameter = t.$2;
+    parameters = resolveParams(errors, module.parameters);
   }
 }
 
-class ModuleSolver {
+class ModuleValidator {
   final Scope _modScope;
   final ModuleHeader header;
   final List<NeoSymError> errors = [];
 
-  ModuleSolver(Scope fileScope, this.header)
+  ModuleValidator(Scope fileScope, this.header)
       : _modScope = Scope.from(fileScope);
 
   void validateModule() {
     neoContext.s.push();
 
     try {
-      for (final (paramExpr, type) in header.parameters) {
-        final Entity param = switch (type) {
-          NatType() => NatEntity.named(paramExpr, paramExpr.name.value),
-          LTType() => _modScope[paramExpr.name.value] =
-              GenericLogicTypeEntity(paramExpr.name, paramExpr.name.value),
-          _ => throw UnimplementedError(),
-        };
-        _modScope[paramExpr.name.value] = param;
-      }
+      _modScope.addAll(makeSymbolicParameters(header.parameters));
 
       for (final io in header.module.io) {
         switch (io) {

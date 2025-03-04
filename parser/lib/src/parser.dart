@@ -729,7 +729,7 @@ class Parser {
   }
 }
 
-sealed class SyntaxNode {
+class SyntaxNode {
   FileSpan span;
 
   SyntaxNode(this.span);

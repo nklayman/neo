@@ -132,10 +132,9 @@ class LogicValType extends MetaType {
   int get hashCode => 0;
 }
 
-(List<(ParameterDeclaration, MetaType)>, bool) resolveParams(
+List<(ParameterDeclaration, MetaType?)> resolveParams(
     List<NeoSymError> errors, List<ParameterDeclaration> parameters) {
-  bool hasInvalidParameter = false;
-  final List<(ParameterDeclaration, MetaType)> resolved = [];
+  final List<(ParameterDeclaration, MetaType?)> resolved = [];
   for (final param in parameters) {
     final MetaType? type = switch (param.type.value) {
       'Nat' => NatType(),
@@ -144,10 +143,8 @@ class LogicValType extends MetaType {
     };
     if (type == null) {
       errors.add(UnknownType(param.type));
-      hasInvalidParameter = true;
-    } else {
-      resolved.add((param, type));
     }
+    resolved.add((param, type));
   }
-  return (resolved, hasInvalidParameter);
+  return resolved;
 }

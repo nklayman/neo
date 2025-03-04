@@ -2,12 +2,11 @@ import 'package:neo_parser/neo_parser.dart';
 import 'package:neo_parser/src/parser.dart';
 import 'package:source_span/source_span.dart';
 
-sealed class TopLevelNode {
-  final FileSpan span;
+sealed class TopLevelNode extends SyntaxNode {
   // TODO: imports don't have names, so it might not make sense for this to be a field on every top level node
   final String name;
 
-  TopLevelNode(this.name, this.span);
+  TopLevelNode(this.name, super.span);
 }
 
 mixin ParameterizableType on TopLevelNode {

@@ -1,0 +1,12 @@
+struct MyStruct {
+  a: Int(32),
+  b: Int(32),
+  get cat: Int(64) => a ## b,
+}
+
+module Getters() {
+  input in(1): MyStruct,
+  output out(1): Int(64),
+} {
+  assign out = in.cat;
+}

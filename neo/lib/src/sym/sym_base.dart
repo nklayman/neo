@@ -4,7 +4,8 @@ import 'dart:io';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/init_solver.dart';
-import 'package:neo/src/sym/module.dart';
+import 'package:neo/src/sym/validators/module.dart';
+import 'package:neo/src/sym/validators/validator.dart';
 import 'package:neo_parser/neo_parser.dart';
 
 class NeoSolver {
@@ -39,9 +40,15 @@ class NeoSolver {
         // TODO: duplicate names
         // case ParsedEnum():
         //   fileScope[parsedItem.name] = LogicEnumValType(parsedItem);
-        // case ParameterizableType():
-        //   fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
-        //       instantiationErrors, fileScope, parsedItem);
+        case ParsedStruct():
+          final structValidator = StructValidator(fileScope, parsedItem);
+          structValidator.validate();
+          symErrors.addAll(structValidator.errors);
+          fileScope[parsedItem.name] = structValidator.makeFnOrInstantiate();
+        case ParsedEnum():
+          throw UnimplementedError();
+        case ParsedInterface():
+          throw UnimplementedError();
         case ParsedModule():
           final header = ModuleHeader(symErrors, fileScope, parsedItem);
           fileScope[parsedItem.name] = ModuleReferenceEntity(header, fileScope);
@@ -90,7 +97,7 @@ class NeoSolver {
 
     while (toValidate.isNotEmpty) {
       final header = toValidate.removeFirst();
-      final moduleSolver = ModuleSolver(fileScope, header);
+      final moduleSolver = ModuleValidator(fileScope, header);
       moduleSolver.validateModule();
       symErrors.addAll(moduleSolver.errors);
     }

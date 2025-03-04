@@ -181,6 +181,7 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
       if (base == null) {
         return null;
       }
+      // TODO: differentiate invalid field from no field
       final ret = base.getField(exp.field);
       if (ret != null) {
         return ret;

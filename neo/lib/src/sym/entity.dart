@@ -2,7 +2,7 @@ import 'package:collection/collection.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/init_solver.dart';
-import 'package:neo/src/sym/module.dart';
+import 'package:neo/src/sym/validators/module.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:fixed_z3/z3.dart';
 import 'package:neo_parser/neo_parser.dart';
@@ -30,6 +30,18 @@ sealed class Entity {
   Entity? getField(String name) {
     return null;
   }
+
+  // This should be commutative, but ints/bits behave weird currently
+  bool eq(Entity other);
+}
+
+mixin UserDefinedType on Entity {
+  String get name;
+  List<(String, Entity)> get parameters;
+
+  String get nameWithParameters => parameters.isEmpty
+      ? name
+      : "$name(${parameters.map((e) => "${e.$1} = ${e.$2}").join(", ")})";
 }
 
 class ArgumentInvariantException {
@@ -62,6 +74,11 @@ sealed class FunctionEntity extends Entity {
         argNames.mapIndexed((i, e) => "$e: ${type.args[i]}").join(", ");
     return "fn($argString) -> ${type.returnType}";
   }
+
+  @override
+  bool eq(Entity other) {
+    return this == other;
+  }
 }
 
 class NativeFunctionEntity extends FunctionEntity {
@@ -83,6 +100,56 @@ class NativeFunctionEntity extends FunctionEntity {
   }
 }
 
+// This has to exist for the hashmap to work with deep equality
+class FunctionArgumentList {
+  final List<Entity> _list;
+
+  FunctionArgumentList(this._list);
+
+  @override
+  bool operator ==(Object other) {
+    if (other is FunctionArgumentList) {
+      if (_list.length != other._list.length) {
+        return false;
+      } else {
+        for (final [a, b] in IterableZip([_list, other._list])) {
+          if (!a.eq(b)) {
+            return false;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  @override
+  // TODO: this may not be correct
+  int get hashCode => ListEquality().hash(_list);
+}
+
+class MemoizedFnVal extends FunctionEntity {
+  final Entity Function(List<Entity>) compute;
+  // This cache isn't for performance, it's so that every generic type
+  // instantiation with the same parameters is the same object. This means
+  // parameterized logic type equality is just object identicality.
+  final Map<FunctionArgumentList, Entity?> _cache = {};
+
+  MemoizedFnVal(super.parameters, super.returnType, this.compute);
+
+  @override
+  Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      List<Entity> args, String? targetName) {
+    final cacheArgs = FunctionArgumentList(args);
+    if (_cache.containsKey(cacheArgs)) {
+      return _cache[cacheArgs];
+    } else {
+      final result = compute(args);
+      _cache[cacheArgs] = result;
+      return result;
+    }
+  }
+}
+
 // TODO: UserFunctionEntity
 
 class ModuleReferenceEntity extends FunctionEntity {
@@ -90,7 +157,8 @@ class ModuleReferenceEntity extends FunctionEntity {
   final Scope fileScope;
 
   ModuleReferenceEntity(this.header, this.fileScope)
-      : super(header.parameters.map((e) => (e.$1.name.value, e.$2)).toList(),
+      // TODO: once functions are refactored to support null (invalid) types in args, we can remove the ! here
+      : super(header.parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
             ModuleInstanceType());
 
   @override
@@ -150,6 +218,11 @@ class ModuleInstanceEntity extends Entity {
   Entity? getField(String name) {
     return io[name];
   }
+
+  @override
+  bool eq(Entity other) {
+    return this == other;
+  }
 }
 
 class NatEntity extends Entity {
@@ -204,6 +277,12 @@ class NatEntity extends Entity {
   String toString() {
     return simplify(z3Expr).toString();
   }
+
+  @override
+  bool eq(Entity other) {
+    return other is NatEntity &&
+        neoContext.exprValidity(z3Expr.eq(other.z3Expr));
+  }
 }
 
 class ClockEntity extends Entity {
@@ -220,6 +299,11 @@ class ClockEntity extends Entity {
   String toString() {
     return name;
   }
+
+  @override
+  bool eq(Entity other) {
+    return this == other;
+  }
 }
 
 sealed class LogicTypeEntity extends Entity {
@@ -233,20 +317,19 @@ sealed class LogicTypeEntity extends Entity {
   String logicTypeString();
 
   LogicTypeEntity(SyntaxNode? rootNode) : super(rootNode, false);
-
-  bool eq(LogicTypeEntity other);
 }
 
 sealed class ConcreteLogicTypeEntity extends LogicTypeEntity {
-  final Expr width;
-
-  ConcreteLogicTypeEntity(super.rootNode, this.width);
+  ConcreteLogicTypeEntity(super.rootNode);
 }
 
 class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
-  LogicBitsTypeEntity(super.rootNode, super.width);
+  final Expr width;
+  LogicBitsTypeEntity(super.rootNode, this.width);
 
-  LogicBitsTypeEntity.oneWide() : super(null, IntNumeral.from(1));
+  LogicBitsTypeEntity.oneWide()
+      : width = IntNumeral.from(1),
+        super(null);
 
   @override
   LogicBitsEntity instantiateNamed(
@@ -260,7 +343,8 @@ class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
   }
 
   @override
-  bool eq(LogicTypeEntity other) {
+  bool eq(Entity other) {
+    // TODO: decide how to handle int/bits interop
     return other is LogicBitsTypeEntity &&
         neoContext.exprValidity(width.eq(other.width));
   }
@@ -286,7 +370,7 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
   }
 
   @override
-  bool eq(LogicTypeEntity other) {
+  bool eq(Entity other) {
     return other is LogicIntTypeEntity &&
         neoContext.exprValidity(width.eq(other.width));
   }
@@ -294,6 +378,40 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
   @override
   String logicTypeString() {
     return 'Int(${simplify(width)})';
+  }
+}
+
+class LogicStructTypeEntity extends ConcreteLogicTypeEntity
+    with UserDefinedType {
+  @override
+  final String name;
+  @override
+  final List<(String, Entity)> parameters;
+  final Map<String, ({LogicTypeEntity? type, bool isGetter})> entries;
+
+  @override
+  String logicTypeString() => 'struct $nameWithParameters';
+
+  LogicStructTypeEntity(
+      Scope scope, super.rootNode, this.parameters, this.name, this.entries);
+
+  @override
+  bool eq(Entity other) {
+    // We rely on memoization of the construction function to ensure that all
+    // instances with the same parameters are identical
+    return this == other;
+  }
+
+  @override
+  LogicStructEntity instantiateNamed(
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+    return LogicStructEntity.named(rootNode, timing, assignable, name, this);
+  }
+
+  @override
+  LogicStructEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTiming? timing) {
+    return LogicStructEntity.unnamed(rootNode, timing, this);
   }
 }
 
@@ -315,7 +433,7 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
   }
 
   @override
-  bool eq(LogicTypeEntity other) {
+  bool eq(Entity other) {
     // Generic types are only created once
     return this == other;
   }
@@ -397,6 +515,14 @@ sealed class LogicValEntity extends Entity {
     } else {
       return null;
     }
+  }
+
+  @override
+  // This is not the function used for determining the == operator, it's used
+  // internally for things like memoization. Hence the identicality check
+  // instead of value equality
+  bool eq(Entity other) {
+    return this == other;
   }
 }
 
@@ -581,6 +707,44 @@ class LogicIntEntity extends LogicBitsEntity {
   }
 }
 
+class LogicStructEntity extends LogicValEntity {
+  @override
+  final LogicStructTypeEntity logicType;
+
+  // This has both fields and results of getters
+  final Map<String, LogicValEntity?> entries;
+
+  LogicStructEntity.named(
+    super.rootNode,
+    super.timing,
+    super.assignable,
+    super.name,
+    this.logicType,
+  )   : entries = logicType.entries.map((fieldName, v) => MapEntry(
+            fieldName,
+            v.type?.instantiateNamed(rootNode, timing, "${name}_$fieldName",
+                assignable && !v.isGetter))),
+        super.named();
+
+  LogicStructEntity.unnamed(
+    super.rootNode,
+    super.timing,
+    this.logicType,
+  )   : entries = logicType.entries.map((name, v) =>
+            MapEntry(name, v.type?.instantiateUnnamed(rootNode, timing))),
+        super.unnamed();
+
+  @override
+  LogicValEntity? getField(String name) {
+    return entries[name];
+  }
+
+  @override
+  LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {
+    return null;
+  }
+}
+
 class GenericLogicEntity extends LogicValEntity {
   @override
   final GenericLogicTypeEntity logicType;
@@ -617,7 +781,7 @@ bool checkAssignability(
 
 bool checkLogictypeMatch(List<NeoSymError> errors, LogicTypeEntity expected,
     LogicTypeEntity actual, SyntaxNode expr) {
-  if (!actual.eq(expected)) {
+  if (!expected.eq(actual)) {
     errors.add(IncorrectLogicType(
         expr, expected.logicTypeString(), actual.logicTypeString()));
     return false;
