@@ -1,0 +1,18 @@
+enum MyEnum {
+    A = 0,
+    B = 1,
+    C = 2,
+}
+
+module Enum() {
+    input in(1): MyEnum,
+    output out(1): Int(32),
+} {
+  comb {
+    case in {
+        MyEnum.A => out = 0#32,
+        MyEnum.B => out = 1#32,
+        .C => out = 2#32,
+    }
+  }
+}

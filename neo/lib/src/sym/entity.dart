@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:collection/collection.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/error.dart';
@@ -27,7 +29,7 @@ sealed class Entity {
     return null;
   }
 
-  Entity? getField(String name) {
+  Entity? getField(FieldAccessExpression exp) {
     return null;
   }
 
@@ -215,8 +217,8 @@ class ModuleInstanceEntity extends Entity {
   }
 
   @override
-  Entity? getField(String name) {
-    return io[name];
+  Entity? getField(FieldAccessExpression exp) {
+    return io[exp.field];
   }
 
   @override
@@ -381,6 +383,44 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
   }
 }
 
+class LogicEnumTypeEntity extends ConcreteLogicTypeEntity {
+  ParsedEnum get enumRef => super.rootNode as ParsedEnum;
+
+  final int width;
+
+  @override
+  String logicTypeString() => 'enum ${enumRef.name}';
+
+  LogicEnumTypeEntity(ParsedEnum super.rootNode)
+      : width = rootNode.values.values.fold(0, max).bitLength;
+
+  @override
+  LogicEnumEntity instantiateNamed(
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+    return LogicEnumEntity.named(rootNode, timing, assignable, name, this);
+  }
+
+  @override
+  LogicEnumEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing) {
+    return LogicEnumEntity.unnamed(rootNode, timing, this);
+  }
+
+  @override
+  Entity? getField(FieldAccessExpression exp) {
+    final enumVal = enumRef.values[exp.field];
+    if (enumVal != null) {
+      return instantiateUnnamed(exp, null);
+    } else {
+      return null;
+    }
+  }
+
+  @override
+  bool eq(Entity other) {
+    return other is LogicEnumTypeEntity && other.enumRef == enumRef;
+  }
+}
+
 class LogicStructTypeEntity extends ConcreteLogicTypeEntity
     with UserDefinedType {
   @override
@@ -393,7 +433,7 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   String logicTypeString() => 'struct $nameWithParameters';
 
   LogicStructTypeEntity(
-      Scope scope, super.rootNode, this.parameters, this.name, this.entries);
+      super.rootNode, this.parameters, this.name, this.entries);
 
   @override
   bool eq(Entity other) {
@@ -607,8 +647,8 @@ class LogicBitsEntity extends LogicValEntity {
   }
 
   @override
-  Entity? getField(String name) {
-    return super.getField(name) ??
+  Entity? getField(FieldAccessExpression exp) {
+    return super.getField(exp) ??
         switch (name) {
           "repeat" => NativeFunctionEntity(
                 [
@@ -707,6 +747,38 @@ class LogicIntEntity extends LogicBitsEntity {
   }
 }
 
+class LogicEnumEntity extends LogicValEntity {
+  @override
+  final LogicEnumTypeEntity logicType;
+
+  LogicEnumEntity.named(
+    super.rootNode,
+    super.timing,
+    super.assignable,
+    super.name,
+    this.logicType,
+  ) : super.named();
+
+  LogicEnumEntity.unnamed(
+    super.rootNode,
+    super.timing,
+    this.logicType,
+  ) : super.unnamed();
+
+  @override
+  LogicBitsEntity? _operation(OperatorExpression exp, LogicValEntity other) {
+    if (!logicType.eq(other.logicType)) {
+      return null;
+    }
+    other as LogicEnumEntity;
+    if (exp.operator == Operator.equal || exp.operator == Operator.notEqual) {
+      return LogicBitsTypeEntity.oneWide().instantiateUnnamed(exp, timing);
+    } else {
+      return null;
+    }
+  }
+}
+
 class LogicStructEntity extends LogicValEntity {
   @override
   final LogicStructTypeEntity logicType;
@@ -735,8 +807,8 @@ class LogicStructEntity extends LogicValEntity {
         super.unnamed();
 
   @override
-  LogicValEntity? getField(String name) {
-    return entries[name];
+  Entity? getField(FieldAccessExpression exp) {
+    return entries[exp.field];
   }
 
   @override

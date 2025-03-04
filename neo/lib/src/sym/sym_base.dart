@@ -38,15 +38,13 @@ class NeoSolver {
     for (final parsedItem in parsedItems.values) {
       switch (parsedItem) {
         // TODO: duplicate names
-        // case ParsedEnum():
-        //   fileScope[parsedItem.name] = LogicEnumValType(parsedItem);
+        case ParsedEnum():
+          fileScope[parsedItem.name] = LogicEnumTypeEntity(parsedItem);
         case ParsedStruct():
           final structValidator = StructValidator(fileScope, parsedItem);
           structValidator.validate();
           symErrors.addAll(structValidator.errors);
           fileScope[parsedItem.name] = structValidator.makeFnOrInstantiate();
-        case ParsedEnum():
-          throw UnimplementedError();
         case ParsedInterface():
           throw UnimplementedError();
         case ParsedModule():

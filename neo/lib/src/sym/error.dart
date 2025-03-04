@@ -224,3 +224,12 @@ class UnknownType extends NeoSymError {
             typeExpression,
             1);
 }
+
+class CannotInfer extends NeoSymError {
+  CannotInfer(SyntaxNode rootNode, String type)
+      : super._(
+            'Cannot infer $type type in construction',
+            'Provide the $type type before the "." in this expression.',
+            rootNode,
+            1);
+}

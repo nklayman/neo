@@ -25,9 +25,11 @@ Expected? resolveBasicExpression<Expected extends Entity>(
 }
 
 Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
-    Expression exp, String? targetName, MetaType expectedType) {
+    Expression exp, String? targetName, MetaType expectedType,
+    {LogicTypeEntity? logicTypeHint}) {
   final ret = _resolveBasicExpressionUntyped(
-      errors, scope, exp, targetName, expectedType);
+      errors, scope, exp, targetName, expectedType,
+      logicTypeHint: logicTypeHint);
   if (ret == null || ret.type == expectedType) {
     return ret;
   } else {
@@ -39,7 +41,8 @@ Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
 LogicValEntity? resolveLogicExpression(List<NeoSymError> errors, Scope scope,
     Expression exp, String? targetName, LogicTypeEntity expected) {
   final ret = resolveBasicExpressionDynType(
-      errors, scope, exp, targetName, LogicValType()) as LogicValEntity?;
+      errors, scope, exp, targetName, LogicValType(),
+      logicTypeHint: expected) as LogicValEntity?;
   if (ret == null) {
     return null;
   }
@@ -51,7 +54,8 @@ LogicValEntity? resolveLogicExpression(List<NeoSymError> errors, Scope scope,
 }
 
 Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
-    Expression exp, String? targetName, MetaType? typeHint) {
+    Expression exp, String? targetName, MetaType? typeHint,
+    {LogicTypeEntity? logicTypeHint}) {
   switch (exp) {
     case NumberExpression():
       if (exp.width != null) {
@@ -169,20 +173,18 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         base = _resolveBasicExpressionUntyped(
             errors, scope, exp.base!, null, null);
       } else {
-        throw UnimplementedError();
-        // if (typeHint is LogicValType &&
-        //     typeHint.logicType is LogicEnumValType) {
-        //   base = typeHint.logicType!;
-        // } else {
-        //   errors.add(CannotInfer(exp, "Enum"));
-        //   return null;
-        // }
+        if (logicTypeHint is LogicEnumTypeEntity) {
+          base = logicTypeHint;
+        } else {
+          errors.add(CannotInfer(exp, "Enum"));
+          return null;
+        }
       }
       if (base == null) {
         return null;
       }
       // TODO: differentiate invalid field from no field
-      final ret = base.getField(exp.field);
+      final ret = base.getField(exp);
       if (ret != null) {
         return ret;
       } else {

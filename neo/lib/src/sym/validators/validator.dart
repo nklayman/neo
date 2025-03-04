@@ -75,11 +75,11 @@ class StructValidator extends UserTypeValidator {
     // This is used for testing getters
     final resolvedFields = <String, LogicValEntity?>{};
 
-    for (final MapEntry(key: name, value: value) in struct.fields.entries) {
-      final val = resolveBasicExpression<LogicTypeEntity>(
-          errors, fileScope, value, null);
-      resolvedFields[name] = val?.instantiateUnnamed(struct, null);
-      entries[name] = (exp: val != null ? value : null, isGetter: false);
+    for (final MapEntry(key: name, value: typeExp) in struct.fields.entries) {
+      final type = resolveBasicExpression<LogicTypeEntity>(
+          errors, fileScope, typeExp, null);
+      resolvedFields[name] = type?.instantiateUnnamed(struct, null);
+      entries[name] = (exp: type != null ? typeExp : null, isGetter: false);
     }
 
     for (final MapEntry(key: name, value: (getter: getter, type: typeExp))
@@ -107,6 +107,6 @@ class StructValidator extends UserTypeValidator {
     // Symbolic validation should ensure that no entry fails to resolve
     assert(errors.isEmpty);
     return LogicStructTypeEntity(
-        scope, struct, namedArgs, struct.name, resolvedEntries);
+        struct, namedArgs, struct.name, resolvedEntries);
   }
 }
