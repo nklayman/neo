@@ -333,6 +333,10 @@ class Parser {
 
     final exp = _parseExpression();
     if (exp is BlockExpression) {
+      if (exp.returnExpression != null) {
+        _tokenizer.errors
+            .add(TrailingExpressionInModuleBody(exp.returnExpression!.span));
+      }
       if (name != null) {
         return ParsedModule(
             name, spanToEnd(start), parameters, io, isTop, exp.statements);

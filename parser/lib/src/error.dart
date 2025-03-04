@@ -67,3 +67,9 @@ class DuplicateName extends ParseError {
       : super._('Duplicate name',
             'The name $name has already been declared in this file.', span);
 }
+
+class TrailingExpressionInModuleBody extends ParseError {
+  TrailingExpressionInModuleBody(FileSpan span)
+      : super._('Trailing expression in module body',
+            'A module body cannot have a trailing (return) expression.', span);
+}
