@@ -181,12 +181,17 @@ class ModuleValidator {
             case ModuleInstantiationStatement():
               throw "Module instantiation not yet supported in a block";
             case LogicDeclarationStatement():
+              // TODO: make sure we clean up z3 state after this block
               final newLogic = _handleLogicDeclaration(newScope, statement);
               if (newLogic != null && statement.value != null) {
                 // TODO: do we want to check other assignments in the value
                 // block if the target fails to resolve?
                 assignments.addAll(_checkConditionalAssignments(
                     scope, statement.value!, clock, newLogic));
+                // We don't want this assignment to be included in the returned
+                // assignments since the target is local to this block
+                assignments.remove(newLogic);
+                newLogic.setAssigned();
               }
           }
         }
