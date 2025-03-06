@@ -125,23 +125,28 @@ class ModuleValidator {
   LogicValEntity? _handleLogicDeclaration(
       Scope scope, LogicDeclarationStatement statement) {
     final NatEntity? cycle;
+    final bool cycleResolveFail;
     if (statement.cycle != null) {
       cycle = resolveBasicExpression<NatEntity>(
           errors, scope, statement.cycle!, null);
+      cycleResolveFail = cycle == null;
     } else {
       cycle = null;
+      cycleResolveFail = false;
     }
     final type = resolveBasicExpression<LogicTypeEntity>(
         errors, scope, statement.type, null);
     if (scope.containsKey(statement.name)) {
       errors.add(DuplicateLogic(statement, scope[statement.name]!.rootNode));
       return null;
-    } else if (cycle == null || type == null) {
+    } else if (cycleResolveFail || type == null) {
       // This prevents additional errors
       scope[statement.name] = null;
       return null;
     } else {
-      final timing = LogicTiming(neoContext.defaultClock, cycle, null);
+      final timing = cycle == null
+          ? null
+          : LogicTiming(neoContext.defaultClock, cycle, null);
       final newWire =
           type.instantiateNamed(statement, timing, statement.name, true);
       scope[statement.name] = newWire;
