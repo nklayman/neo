@@ -331,19 +331,16 @@ class ModuleInstanceVal extends Val {
             return null;
           }
 
-          final condition = switchExp.logicType.variants[variantName];
-          if (condition == null) {
-            return null;
-          }
+          final condition = switchExp.logicType.variants[variantName]!;
 
           VariableScope newScope = logicScope;
           if (dataName != null) {
             final data = switchExp.getDataVariant(variantName);
             if (data == null) {
               errors.add(UnionVariantNoData(dataName, variantName));
-              return null;
+            } else {
+              newScope = Map.of(logicScope)..[dataName.value] = data;
             }
-            newScope = Map.of(logicScope)..[dataName.value] = data;
           }
 
           final value = _computeConditionalAssignments(newScope, val, ret);

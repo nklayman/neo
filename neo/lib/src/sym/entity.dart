@@ -153,6 +153,38 @@ class MemoizedFnVal extends FunctionEntity {
   }
 }
 
+class UnionVariantConstructor extends FunctionEntity {
+  final LogicUnionTypeEntity base;
+  final LogicTypeEntity? dataType;
+
+  UnionVariantConstructor(this.base, this.dataType)
+      : super([if (dataType != null) ("data", LogicValType())], LogicValType());
+
+  @override
+  Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      List<Entity> args, String? targetName) {
+    if (dataType != null) {
+      final data = args[0] as LogicValEntity;
+      if (!data.logicType.eq(dataType!)) {
+        throw [
+          ArgumentInvariantException(0,
+              'Unexpected logic type "${data.logicType.logicTypeString()}", expected "${dataType!.logicTypeString()}".')
+        ];
+      }
+    }
+    if (targetName != null) {
+      return base.instantiateNamed(
+          rootNode,
+          (args.elementAtOrNull(0) as LogicValEntity?)?.timing,
+          targetName,
+          false);
+    } else {
+      return base.instantiateUnnamed(
+          rootNode, (args.elementAtOrNull(0) as LogicValEntity?)?.timing);
+    }
+  }
+}
+
 // TODO: UserFunctionEntity
 
 class ModuleReferenceEntity extends FunctionEntity {
@@ -453,6 +485,45 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   LogicStructEntity instantiateUnnamed(
       SyntaxNode rootNode, LogicTiming? timing) {
     return LogicStructEntity.unnamed(rootNode, timing, this);
+  }
+}
+
+class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
+  @override
+  final String name;
+  @override
+  final List<(String, Entity)> parameters;
+  final Map<String, LogicTypeEntity?> variants;
+  @override
+  String logicTypeString() => 'union $nameWithParameters';
+
+  LogicUnionTypeEntity(
+      super.rootNode, this.parameters, this.name, this.variants);
+
+  @override
+  LogicUnionEntity instantiateNamed(
+      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+    return LogicUnionEntity.named(rootNode, timing, assignable, name, this);
+  }
+
+  @override
+  LogicUnionEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTiming? timing) {
+    return LogicUnionEntity.unnamed(rootNode, timing, this);
+  }
+
+  @override
+  bool eq(Entity other) {
+    return this == other;
+  }
+
+  @override
+  UnionVariantConstructor? getField(FieldAccessExpression exp) {
+    if (variants.containsKey(exp.field)) {
+      return UnionVariantConstructor(this, variants[exp.field]);
+    } else {
+      return null;
+    }
   }
 }
 
@@ -811,6 +882,30 @@ class LogicStructEntity extends LogicValEntity {
   Entity? getField(FieldAccessExpression exp) {
     return entries[exp.field];
   }
+
+  @override
+  LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {
+    return null;
+  }
+}
+
+class LogicUnionEntity extends LogicValEntity {
+  @override
+  final LogicUnionTypeEntity logicType;
+
+  LogicUnionEntity.named(
+    super.rootNode,
+    super.timing,
+    super.assignable,
+    super.name,
+    this.logicType,
+  ) : super.named();
+
+  LogicUnionEntity.unnamed(
+    super.rootNode,
+    super.timing,
+    this.logicType,
+  ) : super.unnamed();
 
   @override
   LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {

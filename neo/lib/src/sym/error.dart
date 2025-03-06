@@ -233,3 +233,30 @@ class CannotInfer extends NeoSymError {
             rootNode,
             1);
 }
+
+class MultipleDefaultCases extends NeoSymError {
+  MultipleDefaultCases(SyntaxNode rootNode)
+      : super._(
+            'Multiple default cases',
+            'Only one default case is allowed in a case statement.',
+            rootNode,
+            1);
+}
+
+class UnionVariantNoData extends NeoSymError {
+  UnionVariantNoData(SyntaxNode rootNode, String variant)
+      : super._(
+            'Union variant "$variant" does not have associated data.',
+            'Union variants without data should not have parenthesis in match cases.',
+            rootNode,
+            1);
+}
+
+class UnknownUnionVariant extends NeoSymError {
+  UnknownUnionVariant(IdentifierExpression rootNode, LogicUnionEntity union)
+      : super._(
+            'Unknown union variant "${rootNode.value}"',
+            'The variant "${rootNode.value}" does not exist on "${union.logicType.logicTypeString()}".',
+            rootNode,
+            1);
+}

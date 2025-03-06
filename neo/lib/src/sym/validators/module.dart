@@ -64,7 +64,8 @@ class ModuleValidator {
             final newLogic = _handleLogicDeclaration(_modScope, statement);
             if (newLogic != null && statement.value != null) {
               final value = resolveBasicExpression<LogicValEntity>(
-                  errors, _modScope, statement.value!, statement.name);
+                  errors, _modScope, statement.value!, statement.name,
+                  logicTypeHint: newLogic.logicType);
               if (value != null) {
                 checkAssignmentValidityAndAssign(
                     newLogic, value, statement, statement.value!);
@@ -229,54 +230,61 @@ class ModuleValidator {
         return _ensureConsistentAssignments(assignments);
 
       case MatchExpression():
-        throw UnimplementedError();
-      // var switchExp =
-      //     resolveBasicExpression<UnionInstance>(errors, logicScope, exp.exp);
-      // if (switchExp == null) {
-      //   return ConditionalGroup([]);
-      // }
+        var switchVal = resolveBasicExpression<LogicUnionEntity>(
+            errors, scope, exp.exp, null);
+        if (switchVal == null) {
+          // TODO: still attempt to validate cases?
+          return {};
+        }
 
-      // List<Conditional>? defaultCase;
+        bool hasDefaultCase = false;
 
-      // CaseItem? caseMap(
-      //     (IdentifierExpression, IdentifierExpression?, Expression) c) {
-      //   final (cond, dataName, val) = c;
-      //   final variantName = cond.value;
+        (SyntaxNode, Set<LogicValEntity>)? caseMap(
+            (IdentifierExpression, IdentifierExpression?, Expression) c) {
+          final (matchExp, dataName, bodyExp) = c;
+          final variantName = matchExp.value;
 
-      //   if (variantName == "_") {
-      //     if (defaultCase != null) {
-      //       errors.add(MultipleDefaultCases(cond));
-      //     } else {
-      //       defaultCase = [
-      //         _computeConditionalAssignments(logicScope, val, ret)
-      //       ];
-      //     }
-      //     return null;
-      //   }
+          if (variantName == "_") {
+            if (hasDefaultCase) {
+              errors.add(MultipleDefaultCases(matchExp));
+              return null;
+            } else {
+              hasDefaultCase = true;
+              return (
+                bodyExp,
+                _checkConditionalAssignments(scope, bodyExp, clock, ret)
+              );
+            }
+          }
 
-      //   final condition = switchExp.logicType.variants[variantName];
-      //   if (condition == null) {
-      //     return null;
-      //   }
+          final validVariant =
+              switchVal.logicType.variants.containsKey(matchExp.value);
+          if (!validVariant) {
+            errors.add(UnknownUnionVariant(matchExp, switchVal));
+          }
 
-      //   VariableScope newScope = logicScope;
-      //   if (dataName != null) {
-      //     final data = switchExp.getDataVariant(variantName);
-      //     if (data == null) {
-      //       errors.add(UnionVariantNoData(dataName, variantName));
-      //       return null;
-      //     }
-      //     newScope = Map.of(logicScope)..[dataName.value] = data;
-      //   }
+          Scope newScope = scope;
+          if (dataName != null) {
+            if (!validVariant) {
+              newScope = Map.of(scope)..[dataName.value] = null;
+            } else {
+              final data = switchVal.logicType.variants[variantName];
+              if (data == null) {
+                errors.add(UnionVariantNoData(dataName, variantName));
+              } else {
+                newScope = Map.of(scope)
+                  ..[dataName.value] = data.instantiateNamed(
+                      dataName, switchVal.timing, dataName.value, false);
+              }
+            }
+          }
+          final assignments =
+              _checkConditionalAssignments(newScope, bodyExp, clock, ret);
+          return (bodyExp, assignments);
+        }
 
-      //   final value = _computeConditionalAssignments(newScope, val, ret);
-      //   return CaseItem(
-      //       Const(condition.$1, width: switchExp.logicType.tagWidth),
-      //       [value]);
-      // }
-      // final cases = exp.cases.map(caseMap).nonNulls.toList();
-
-      // return Case(switchExp.tagLogic, cases, defaultItem: defaultCase);
+        final cases = exp.cases.map(caseMap).nonNulls.toList();
+        return _ensureConsistentAssignments(cases);
       case _:
         if (ret == null) {
           errors.add(UnexpectedReturn(exp));

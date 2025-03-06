@@ -1,0 +1,21 @@
+union MyUnion(t: LogicType) {
+  A,
+  B(Int(32)),
+  C(t)
+}
+
+module Union {
+  input in(1): MyUnion(Bits(1)),
+  output out(1): Int(32)
+} {
+  logic a: MyUnion(Bits(1)) = MyUnion(Bits(1)).A();
+  logic b: MyUnion(Bits(1)) = .B(42#32);
+  logic c: MyUnion(Bits(1)) = .C(1);
+  comb {
+    out = match in {
+      A => 1#32,
+      B(x) => x,
+      C(x) => if x {42#32} else {0#32}
+    }
+  }
+}

@@ -45,6 +45,11 @@ class NeoSolver {
           structValidator.validate();
           symErrors.addAll(structValidator.errors);
           fileScope[parsedItem.name] = structValidator.makeFnOrInstantiate();
+        case ParsedUnion():
+          final unionValidator = UnionValidator(fileScope, parsedItem);
+          unionValidator.validate();
+          symErrors.addAll(unionValidator.errors);
+          fileScope[parsedItem.name] = unionValidator.makeFnOrInstantiate();
         case ParsedInterface():
           throw UnimplementedError();
         case ParsedModule():

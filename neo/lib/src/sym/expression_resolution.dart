@@ -9,10 +9,12 @@ import 'package:collection/collection.dart';
 typedef FileScope = Map<String, Entity?>;
 
 Expected? resolveBasicExpression<Expected extends Entity>(
-    List<NeoSymError> errors, Scope scope, Expression exp, String? targetName) {
+    List<NeoSymError> errors, Scope scope, Expression exp, String? targetName,
+    {LogicTypeEntity? logicTypeHint}) {
   // TODO: Do we want to pass the type hint through somehow?
-  final ret =
-      _resolveBasicExpressionUntyped(errors, scope, exp, targetName, null);
+  final ret = _resolveBasicExpressionUntyped(
+      errors, scope, exp, targetName, null,
+      logicTypeHint: logicTypeHint);
   if (ret is Expected) {
     return ret;
   } else {
@@ -94,22 +96,19 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
       final fnExp = exp.fn;
       final FunctionEntity? fn;
       if (fnExp is FieldAccessExpression && fnExp.base == null) {
-        // // Inferring union variants
-        // if (typeHint is LogicValType && typeHint.logicType is LogicUnionType) {
-        //   final variant =
-        //       (typeHint.logicType as LogicUnionType).variants[fnExp.field];
-        //   if (variant == null) {
-        //     errors.add(UnknownField(fnExp, typeHint.typeString));
-        //     return null;
-        //   } else {
-        //     fn = UnionVarientVar(
-        //         typeHint.logicType as LogicUnionType, variant.$1, variant.$2);
-        //   }
-        // } else {
-        //   errors.add(CannotInfer(exp, "Union"));
-        //   fn = null;
-        // }
-        throw UnimplementedError();
+        // Inferring union variants
+        if (logicTypeHint is LogicUnionTypeEntity) {
+          if (logicTypeHint.variants.containsKey(fnExp.field)) {
+            fn = UnionVariantConstructor(
+                logicTypeHint, logicTypeHint.variants[fnExp.field]);
+          } else {
+            errors.add(UnknownField(fnExp, logicTypeHint.logicTypeString()));
+            return null;
+          }
+        } else {
+          errors.add(CannotInfer(exp, "Union"));
+          fn = null;
+        }
       } else {
         fn =
             resolveBasicExpression<FunctionEntity>(errors, scope, exp.fn, null);
