@@ -119,14 +119,15 @@ class FunctionArgumentList {
             return false;
           }
         }
+        return true;
       }
     }
     return false;
   }
 
   @override
-  // TODO: this may not be correct
-  int get hashCode => ListEquality().hash(_list);
+  // TODO: generate a better hash?
+  int get hashCode => 0;
 }
 
 class MemoizedFnVal extends FunctionEntity {

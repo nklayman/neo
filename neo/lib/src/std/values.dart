@@ -158,6 +158,8 @@ class NativeFnVal extends FnVal {
   }
 }
 
+// TODO: this hashcode/equality might be wrong, but in theory this won't be
+// necessary at all since sym does type checking
 class ListWithEqualityCompare {
   final List<Val> _list;
 
