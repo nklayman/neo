@@ -650,7 +650,7 @@ class LogicBitsEntity extends LogicValEntity {
   @override
   Entity? getField(FieldAccessExpression exp) {
     return super.getField(exp) ??
-        switch (name) {
+        switch (exp.field) {
           "repeat" => NativeFunctionEntity(
                 [
                   ("count", NatType())
