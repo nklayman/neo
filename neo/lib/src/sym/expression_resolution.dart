@@ -41,14 +41,15 @@ Entity? resolveBasicExpressionDynType(List<NeoSymError> errors, Scope scope,
 }
 
 LogicValEntity? resolveLogicExpression(List<NeoSymError> errors, Scope scope,
-    Expression exp, String? targetName, LogicTypeEntity expected) {
+    Expression exp, String? targetName, LogicTypeEntity? expected) {
   final ret = resolveBasicExpressionDynType(
       errors, scope, exp, targetName, LogicValType(),
       logicTypeHint: expected) as LogicValEntity?;
   if (ret == null) {
     return null;
   }
-  if (checkLogictypeMatch(errors, expected, ret.logicType, exp)) {
+  if (expected == null ||
+      checkLogictypeMatch(errors, expected, ret.logicType, exp)) {
     return ret;
   } else {
     return null;
@@ -239,6 +240,43 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
       }
       return LogicBitsTypeEntity(null, $(exp.value.length))
           .instantiateUnnamed(exp, null);
+
+    case StructInstantiationExpression():
+      final LogicStructTypeEntity? struct;
+      if (exp.struct != null) {
+        struct = resolveBasicExpression<LogicStructTypeEntity>(
+            errors, scope, exp.struct!, null);
+      } else {
+        if (logicTypeHint is LogicStructTypeEntity) {
+          struct = logicTypeHint;
+        } else {
+          errors.add(CannotInfer(exp, "Struct"));
+          return null;
+        }
+      }
+      if (struct == null) {
+        return null;
+      }
+      // TODO: ensure all fields are present
+      for (final (fieldName, valueExp) in exp.fields) {
+        final field = struct.entries[fieldName.value];
+        if (field == null || field.isGetter) {
+          errors.add(UnknownField.staticInstantiation(
+              fieldName, struct.logicTypeString()));
+          return null;
+        }
+        // Just check that the type matches, we don't need the result
+        resolveLogicExpression(
+            errors, scope, valueExp ?? fieldName, null, field.type);
+      }
+      final LogicStructEntity ret;
+      // TODO: How do we determine/validate timing?
+      if (targetName != null) {
+        ret = struct.instantiateNamed(exp, null, targetName, false);
+      } else {
+        ret = struct.instantiateUnnamed(exp, null);
+      }
+      return ret;
     default:
       throw UnimplementedError();
   }
