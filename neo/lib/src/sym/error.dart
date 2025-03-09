@@ -260,3 +260,12 @@ class UnknownUnionVariant extends NeoSymError {
             rootNode,
             1);
 }
+
+class StructLiteralMissingFields extends NeoSymError {
+  StructLiteralMissingFields(SyntaxNode rootNode, List<String> missingFields)
+      : super._(
+            'Struct literal missing fields',
+            'The struct literal is missing the following fields: ${missingFields.join(", ")}',
+            rootNode,
+            1);
+}

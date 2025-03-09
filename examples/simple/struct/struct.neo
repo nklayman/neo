@@ -3,7 +3,7 @@ struct MyStruct {
   b: Int(32),
 }
 
-module Struct() {
+module Struct {
   input in(1): MyStruct,
   output out(1): MyStruct,
 } {
@@ -11,9 +11,15 @@ module Struct() {
   assign out.b = in.b;
 }
 
-module FullAssignment() {
+module FullAssignment {
   input in(1): MyStruct,
   output out(1): MyStruct,
 } {
   assign out = in;
+}
+
+module StructLiteral {
+  output out(1): MyStruct,
+} {
+  assign out = MyStruct.{a: 1#32, b: 2#32};
 }

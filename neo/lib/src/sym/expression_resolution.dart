@@ -257,7 +257,7 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
       if (struct == null) {
         return null;
       }
-      // TODO: ensure all fields are present
+
       for (final (fieldName, valueExp) in exp.fields) {
         final field = struct.entries[fieldName.value];
         if (field == null || field.isGetter) {
@@ -269,6 +269,19 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         resolveLogicExpression(
             errors, scope, valueExp ?? fieldName, null, field.type);
       }
+
+      final missingFields = <String>[];
+      for (final field in struct.entries.entries) {
+        if (!field.value.isGetter &&
+            !exp.fields.map((e) => e.$1.value).contains(field.key)) {
+          missingFields.add(field.key);
+        }
+      }
+      if (missingFields.isNotEmpty) {
+        errors.add(StructLiteralMissingFields(exp, missingFields));
+        return null;
+      }
+
       final LogicStructEntity ret;
       // TODO: How do we determine/validate timing?
       if (targetName != null) {
