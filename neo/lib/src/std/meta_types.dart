@@ -1,4 +1,4 @@
-import 'package:neo/neo.dart';
+import 'package:neo/src/error.dart';
 import 'package:neo/src/std/values.dart';
 import 'package:neo_parser/neo_parser.dart';
 import 'package:meta/meta.dart';

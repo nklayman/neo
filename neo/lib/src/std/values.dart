@@ -1,7 +1,7 @@
 import 'dart:math';
 
 import 'package:collection/collection.dart';
-import 'package:neo/neo.dart';
+import 'package:neo/src/error.dart';
 import 'package:neo/src/expression_resolution.dart';
 import 'package:neo_parser/neo_parser.dart';
 import 'package:rohd/rohd.dart';

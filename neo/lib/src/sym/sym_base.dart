@@ -18,6 +18,10 @@ class NeoSolver {
 
   NeoSolver(this.entryUri);
 
+  void overrideFileContents(Uri uri, String contents) {
+    _contentOverrides[uri] = contents;
+  }
+
   (List<ParseError>, List<NeoSymError>, Scope) validateFile(Uri uri) {
     // Set the solver context
     solver.setAsCurrent();
