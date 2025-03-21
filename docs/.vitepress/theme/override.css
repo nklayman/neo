@@ -1,0 +1,7 @@
+div.VPHero span.text>div {
+  display: inline-block;
+  font-size: 0.6em;
+  line-height: 1em;
+  margin-top: 0.2em;
+  max-width: 80%;
+}
