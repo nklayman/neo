@@ -1,6 +1,6 @@
 # Unions
 
-Unions are defined by a list of variants that optionally data of a specific `LogicType`. If specified, that logic type will be required when constructing that variant, and can be accessed when matching on it. This enables a single logic value to contain differently typed values while maintaining type safety.
+In Neo, a `union` (commonly known as a tagged union or sum type) enables a logic value to contain different data types. The union contains a tag, which functions like an enum where each variant is associated with a `LogicType` representing one of the data types. The tag is checked via a match expression before accessing the data, which ensures the data on the wire is always interpreted as the correct type.
 
 ## Validator
 

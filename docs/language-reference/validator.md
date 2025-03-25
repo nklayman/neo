@@ -27,10 +27,6 @@ All array indexes are ensured to be within bounds. This also applies to arrays t
 <!-- TODO: link to bit selections page? -->
 Any bit selections are ensured to be within the bounds of the base value.
 
-### Truncated Constants
-
-Numeric constants are checked to ensure the specified width is enough to contain the constant value.
-
 ### Minor Checks
 
 <!-- TODO: elaborate/fully list all checks? -->

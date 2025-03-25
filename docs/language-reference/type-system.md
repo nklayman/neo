@@ -22,7 +22,7 @@ A `LogicVal` is similar to a `logic` or `wire` in Verilog. It has no value in th
 
 ### Function Reference
 
-Neo treats [functions as first-class](https://en.wikipedia.org/wiki/First-class_function), so you can pass them to other functions, return them from functions, and so on.
+Neo treats [functions as first-class](https://en.wikipedia.org/wiki/First-class_function), so you can pass them to other functions, return them from functions, and so on. A function's type signature include the argument types and the return type.
 
 ### Module Reference
 
