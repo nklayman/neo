@@ -31,7 +31,12 @@ export default defineConfig({
         {
           text: 'Documentation',
           items: [
+            { text: 'Modules', link: '/guide/modules' },
+            { text: 'Logic Values', link: '/guide/logic-values' },
+            { text: 'Bits and Int', link: '/guide/bits-and-int' },
+            { text: 'Enums', link: '/guide/enums' },
             { text: 'Structs', link: '/guide/structs' },
+            { text: 'Unions', link: '/guide/unions' },
             { text: 'Parameterization', link: '/guide/parameterization' },
           ]
         },

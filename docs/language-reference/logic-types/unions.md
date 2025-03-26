@@ -4,13 +4,13 @@ In Neo, a `union` (commonly known as a tagged union or sum type) enables a logic
 
 ## Validator
 
-Unions have a single assignability status and timing. Unions can only be assigned from other instances of the same union. To acess the value of a union, a match expression is used. The validator ensures each case matches a valid variant of the union and contains an identifier for the associated data value if and only if that variant has a data value. That value will have the type specified by the variant and the same timing as the union. It cannot be assigned.
+Unions have a single assignability status and timing. Unions can only be assigned from other instances of the same union. To access the value of a union, a match expression is used. The validator ensures each case matches a valid variant of the union and contains an identifier for the associated data value if and only if that variant has a data value. That value will have the type specified by the variant and the same timing as the union. It cannot be assigned.
 
 To construct a variant of a union, the union's `LogicType` value contains methods for each variant. For variants with data, the method requires an argument of the variant's specified `LogicType`, and that value's timing will apply to the instance of the union. For variants without data, the method takes no arguments and the instantiated value will be a constant.
 
 ## Generator
 
-Unions are implemented as structs with two fields, `tag` and `data`. `tag`'s width is the minimum number of bits required to represent each variant (log2 rounded up). Tag values are assigned to variants by the order they are listed, starting at 0. `data`s width is that of the widest data variant. If there is only one variant with data, the data wire from the struct is used directly. If there are multiple data variants, a wire named `[union name]_data__variant_[variant name]` is created and assigned from the appropriantly wide slice of the struct's data wire. Match expressions are translated into Verilog `case` statements, switching on the tag value.
+Unions are implemented as structs with two fields, `tag` and `data`. `tag`'s width is the minimum number of bits required to represent each variant (log2 rounded up). Tag values are assigned to variants by the order they are listed, starting at 0. `data`'s width is that of the widest data variant. If there is only one variant with data, the data wire from the struct is used directly. If there are multiple data variants, a wire named `[union name]_data__variant_[variant name]` is created and assigned from the appropriantly wide slice of the struct's data wire. Match expressions are translated into Verilog `case` statements, switching on the tag value.
 
 ### Example
 

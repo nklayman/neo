@@ -29,4 +29,6 @@ logic my_struct: MyStruct(Bits(64));
 // my_struct.a and .b are both Bits(64)
 ```
 
-Using parameterized modules and types may look like function calls, and that's because they are. You can learn more about that in the [language reference](/language-reference/type-system#logic-types).
+\[Once if, for, etc... are supported that will be documented here\]
+
+Using parameterized modules and types may look like function calls, and that's because they are. You can learn more about that in the [language reference](/language-reference/type-system#logic-types). Since Neo parameters are more flexible than SystemVerilog, parameterized modules will apply their parameters upon instantiation and generate a static SystemVerilog module. Type parameterization is also applied at generation time, though this is less apparent as the types themselves don't translate into SystemVerilog and are instead converted into simple wires.

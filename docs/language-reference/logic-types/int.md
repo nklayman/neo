@@ -19,7 +19,3 @@ Like with operators, all `Bits` methods are supported, as well as:
 - `slte(other: LogicVal)`: signed less than or equal comparison with other, where other is an `Int` of the same width.
 - `sgt(other: LogicVal)`: signed greater than comparison with other, where other is an `Int` of the same width.
 - `sgte(other: LogicVal)`: signed greater than or equal comparison with other, where other is an `Int` of the same width.
-
-## Bit Selections
-
-Bit selections are supported in the same fashion as `Bits`.
