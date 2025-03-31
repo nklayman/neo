@@ -269,3 +269,12 @@ class StructLiteralMissingFields extends NeoSymError {
             rootNode,
             1);
 }
+
+class InvalidTopLevelExpression extends NeoSymError {
+  const InvalidTopLevelExpression(SyntaxNode rootNode)
+      : super._(
+            'Invalid top level expression',
+            'Top level expressions must be a function call, otherwise they must be in an assign, comb, or sequential block',
+            rootNode,
+            1);
+}

@@ -113,8 +113,13 @@ class ModuleValidator {
             final mod = resolveBasicExpression<ModuleInstanceEntity>(
                 errors, _modScope, statement.instantiation, statement.name);
             _modScope[statement.name] = mod;
-          case _:
-            throw UnimplementedError();
+          case ExpressionStatement():
+            if (statement.expression is FunctionCallExpression) {
+              resolveBasicExpression(
+                  errors, _modScope, statement.expression, null);
+            } else {
+              errors.add(InvalidTopLevelExpression(statement));
+            }
         }
       }
     } finally {
