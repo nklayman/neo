@@ -120,6 +120,9 @@ class ModuleValidator {
             } else {
               errors.add(InvalidTopLevelExpression(statement));
             }
+          case LetStatement():
+            _modScope[statement.ident.value] = resolveBasicExpression(
+                errors, _modScope, statement.value, statement.ident.value);
         }
       }
     } finally {
@@ -198,6 +201,9 @@ class ModuleValidator {
                 assignments.remove(newLogic);
                 newLogic.setAssigned();
               }
+            case LetStatement():
+              newScope[statement.ident.value] = resolveBasicExpression(
+                  errors, newScope, statement.value, statement.ident.value);
           }
         }
         if (exp.returnExpression != null) {

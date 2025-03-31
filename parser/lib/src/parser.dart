@@ -428,6 +428,22 @@ class Parser {
         _tokenizer.requireSymbol(Symbol.semicolon);
         return ModuleInstantiationStatement(
             spanToEnd(startSpan), name, instantiationExpression, assignments);
+      case "let":
+        _tokenizer.moveNext();
+        final name = _tokenizer.takeIdent();
+        if (name == null) {
+          return null;
+        }
+        Expression? value;
+        if (_tokenizer.requireOperator(Operator.assign)) {
+          value = _parseExpression();
+        }
+        _tokenizer.requireSymbol(Symbol.semicolon);
+        if (value == null) {
+          return null;
+        }
+        return LetStatement(
+            spanToEnd(startSpan), IdentifierExpression(name), value);
     }
 
     return null;
@@ -1020,6 +1036,13 @@ class LogicDeclarationStatement extends Statement {
 
   @override
   String toString() => "logic $name: $type${value != null ? " = $value" : ""};";
+}
+
+class LetStatement extends Statement {
+  final IdentifierExpression ident;
+  final Expression value;
+
+  LetStatement(super.span, this.ident, this.value);
 }
 
 class ModuleInstantiationStatement extends Statement {

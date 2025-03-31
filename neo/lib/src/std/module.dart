@@ -206,6 +206,9 @@ class ModuleInstanceVal extends Val {
           // top-level expressions
           errors.add(TopLevelExpression(statement));
         }
+      case LetStatement():
+        _modScope[statement.ident.value] =
+            resolveBasicExpression(errors, _modScope, statement.value);
     }
   }
 
@@ -247,6 +250,9 @@ class ModuleInstanceVal extends Val {
                 }
                 newScope[statement.name] = newWire;
               }
+            case LetStatement():
+              newScope[statement.ident.value] =
+                  resolveBasicExpression(errors, newScope, statement.value);
           }
         }
         if (exp.returnExpression != null) {
