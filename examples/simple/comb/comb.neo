@@ -1,9 +1,9 @@
 @top
-module Comb() {
-  input sel(1),
-  input a(1): Int(32),
-  input b(1): Int(32),
-  output out(1): Int(32),
+module Comb(t: Timing) {
+  input sel(t),
+  input a(t): Int(32),
+  input b(t): Int(32),
+  output out(t): Int(32),
 } {
   comb {
     if sel {

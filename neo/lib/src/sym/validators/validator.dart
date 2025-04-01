@@ -6,22 +6,6 @@ import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:neo_parser/neo_parser.dart';
 
-Scope makeSymbolicParameters(
-    List<(ParameterDeclaration, MetaType?)> parameters) {
-  final scope = Scope();
-  for (final (paramExpr, type) in parameters) {
-    final Entity? param = switch (type) {
-      null => null,
-      NatType() => NatEntity.named(paramExpr, paramExpr.name.value),
-      LTType() => scope[paramExpr.name.value] =
-          GenericLogicTypeEntity(paramExpr.name, paramExpr.name.value),
-      _ => throw UnimplementedError(),
-    };
-    scope[paramExpr.name.value] = param;
-  }
-  return scope;
-}
-
 // TODO: could ModuleValidator extend from this?
 sealed class UserTypeValidator {
   final Scope fileScope;
@@ -35,20 +19,20 @@ sealed class UserTypeValidator {
   @nonVirtual
   void validate() {
     errors.clear();
-    final symbolicParamScope = Scope.of(fileScope);
-    symbolicParamScope.addAll(makeSymbolicParameters(parameters));
+    final symbolicParamScope =
+        fileScope.cloneWithSymbolicParameters(parameters);
     _validate(symbolicParamScope);
   }
 
   void _validate(Scope symbolicParamScope);
 
-  LogicTypeEntity _build(List<(String, Entity)> namedArgs, Scope scope);
+  Entity _build(List<(String, Entity)> namedArgs, Scope scope);
 
   Entity makeFnOrInstantiate() {
     Entity instantiateFn(List<Entity> args) {
       final namedArgs =
           args.mapIndexed((i, v) => (parameters[i].$1.name.value, v)).toList();
-      final scope = Scope.of(fileScope);
+      final scope = fileScope.clone();
       for (final (name, val) in namedArgs) {
         scope[name] = val;
       }
@@ -100,8 +84,8 @@ class StructValidator extends UserTypeValidator {
       if (type != null) {
         // Make sure the getter exp matches that type, but we don't care about the actual result
         // TODO: make "this" available to the getter expressions?
-        resolveLogicExpression(errors,
-            {...symbolicParamScope, ...resolvedFields}, getter, null, type);
+        final getterScope = symbolicParamScope.clone()..addAll(resolvedFields);
+        resolveLogicExpression(errors, getterScope, getter, null, type);
       }
     }
   }

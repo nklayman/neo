@@ -96,7 +96,12 @@ class NeoCompiler {
     for (final parsedItem in fileScope.values) {
       if (parsedItem is ModuleReferenceVal) {
         if (parsedItem.module.isTop) {
-          var mod = parsedItem.call(instantiationErrors, []);
+          // Top-level modules can have a single arg to serve as the root timing object
+          final args = <Val>[];
+          if (parsedItem.type.args[0] == LogicTimingType()) {
+            args.add(LogicTimingVal());
+          }
+          var mod = parsedItem.call(instantiationErrors, args);
 
           if (mod.errors.isEmpty) {
             await mod.build();

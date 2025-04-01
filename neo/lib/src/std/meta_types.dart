@@ -160,6 +160,17 @@ class InterfaceInstanceType extends MetaType {
   int get hashCode => 0;
 }
 
+class LogicTimingType implements MetaType {
+  @override
+  String get typeString => 'Timing';
+
+  @override
+  bool operator ==(Object other) => other is LogicTimingType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class VoidType extends MetaType {
   @override
   String get typeString => "Void";
@@ -192,6 +203,8 @@ MetaType? resolveMetaType(List<NeoError> errors, IdentifierExpression exp) {
       return NatType();
     case 'LogicType':
       return LTType();
+    case 'Timing':
+      return LogicTimingType();
     default:
       errors.add(UnknownType(exp));
       return null;

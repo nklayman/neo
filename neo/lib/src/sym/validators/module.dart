@@ -3,8 +3,8 @@ import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/init_solver.dart';
+import 'package:neo/src/sym/timing.dart';
 import 'package:neo/src/sym/types.dart';
-import 'package:neo/src/sym/validators/validator.dart';
 import 'package:neo_parser/neo_parser.dart';
 
 class ModuleHeader {
@@ -21,37 +21,34 @@ class ModuleHeader {
 }
 
 class ModuleValidator {
-  final Scope _modScope;
+  final Scope fileScope;
   final ModuleHeader header;
   final List<NeoSymError> errors = [];
 
-  ModuleValidator(Scope fileScope, this.header)
-      : _modScope = Scope.from(fileScope);
+  ModuleValidator(this.fileScope, this.header);
 
   void validateModule() {
     neoContext.s.push();
 
     try {
-      _modScope.addAll(makeSymbolicParameters(header.parameters));
+      final modScope = fileScope.cloneWithSymbolicParameters(header.parameters);
 
       for (final io in header.module.io) {
         switch (io) {
           case LogicIO():
             final type = resolveBasicExpression<LogicTypeEntity>(
-                errors, _modScope, io.type, null);
+                errors, modScope, io.type, null);
 
-            final cycle = resolveBasicExpression<NatEntity>(
-                errors, _modScope, io.cycle, null);
-            if (_modScope.containsKey(io.name)) {
-              errors.add(DuplicateIO(io, _modScope[io.name]!.rootNode));
-            } else if (type == null || cycle == null) {
+            final timing = resolveTiming(errors, modScope, io.timing);
+            if (modScope.containsKey(io.name)) {
+              errors.add(DuplicateIO(io, modScope[io.name]!.rootNode));
+            } else if (type == null || timing == null) {
               // This prevents additional errors
-              _modScope[io.name] = null;
+              modScope[io.name] = null;
             } else {
-              final timing = LogicTiming(neoContext.defaultClock, cycle, null);
               final newWire =
                   type.instantiateNamed(io, timing, io.name, !io.isInput);
-              _modScope[io.name] = newWire;
+              modScope[io.name] = newWire;
             }
           case InterfaceIO():
             throw UnimplementedError();
@@ -61,10 +58,10 @@ class ModuleValidator {
       for (final statement in header.module.statements) {
         switch (statement) {
           case LogicDeclarationStatement():
-            final newLogic = _handleLogicDeclaration(_modScope, statement);
+            final newLogic = _handleLogicDeclaration(modScope, statement);
             if (newLogic != null && statement.value != null) {
               final value = resolveBasicExpression<LogicValEntity>(
-                  errors, _modScope, statement.value!, statement.name,
+                  errors, modScope, statement.value!, statement.name,
                   logicTypeHint: newLogic.logicType);
               if (value != null) {
                 checkAssignmentValidityAndAssign(
@@ -81,48 +78,49 @@ class ModuleValidator {
                 } else {
                   final exp = statement.exp as AssignmentExpression;
                   final target = resolveBasicExpression<LogicValEntity>(
-                      errors, _modScope, exp.target, null);
+                      errors, modScope, exp.target, null);
                   final value = resolveBasicExpression<LogicValEntity>(
-                      errors, _modScope, exp.value, null);
+                      errors, modScope, exp.value, null);
                   if (target != null && value != null) {
                     checkAssignmentValidityAndAssign(
                         target, value, exp, exp.value);
                   }
                 }
               case LogicType.comb || LogicType.seq:
-                final ClockEntity? clock;
+                final Clock? clock;
                 if (statement.type == LogicType.comb) {
                   clock = null;
                 } else {
                   if (statement.clock != null) {
-                    clock = resolveBasicExpression<ClockEntity>(
-                            errors, _modScope, statement.clock!, null) ??
-                        // TODO: how do we handle an invalid custom clock?
-                        neoContext.defaultClock;
+                    throw UnimplementedError();
+                    // clock = resolveBasicExpression<ClockEntity>(
+                    //         errors, modScope, statement.clock!, null) ??
+                    //     // TODO: how do we handle an invalid custom clock?
+                    //     neoContext.defaultClock;
                   } else {
                     clock = neoContext.defaultClock;
                   }
                 }
                 final assignments = _checkConditionalAssignments(
-                    _modScope, statement.exp, clock, null);
+                    modScope, statement.exp, clock, null);
                 for (final assignment in assignments) {
                   assignment.setAssigned();
                 }
             }
           case ModuleInstantiationStatement():
             final mod = resolveBasicExpression<ModuleInstanceEntity>(
-                errors, _modScope, statement.instantiation, statement.name);
-            _modScope[statement.name] = mod;
+                errors, modScope, statement.instantiation, statement.name);
+            modScope[statement.name] = mod;
           case ExpressionStatement():
             if (statement.expression is FunctionCallExpression) {
               resolveBasicExpression(
-                  errors, _modScope, statement.expression, null);
+                  errors, modScope, statement.expression, null);
             } else {
               errors.add(InvalidTopLevelExpression(statement));
             }
           case LetStatement():
-            _modScope[statement.ident.value] = resolveBasicExpression(
-                errors, _modScope, statement.value, statement.ident.value);
+            modScope[statement.ident.value] = resolveBasicExpression(
+                errors, modScope, statement.value, statement.ident.value);
         }
       }
     } finally {
@@ -133,29 +131,17 @@ class ModuleValidator {
   /// NOTE: this does not handle the assignment of the statement's value
   LogicValEntity? _handleLogicDeclaration(
       Scope scope, LogicDeclarationStatement statement) {
-    final NatEntity? cycle;
-    final bool cycleResolveFail;
-    if (statement.cycle != null) {
-      cycle = resolveBasicExpression<NatEntity>(
-          errors, scope, statement.cycle!, null);
-      cycleResolveFail = cycle == null;
-    } else {
-      cycle = null;
-      cycleResolveFail = false;
-    }
+    final timing = resolveTiming(errors, scope, statement.timing);
     final type = resolveBasicExpression<LogicTypeEntity>(
         errors, scope, statement.type, null);
     if (scope.containsKey(statement.name)) {
       errors.add(DuplicateLogic(statement, scope[statement.name]!.rootNode));
       return null;
-    } else if (cycleResolveFail || type == null) {
+    } else if (timing == null || type == null) {
       // This prevents additional errors
       scope[statement.name] = null;
       return null;
     } else {
-      final timing = cycle == null
-          ? null
-          : LogicTiming(neoContext.defaultClock, cycle, null);
       final newWire =
           type.instantiateNamed(statement, timing, statement.name, true);
       scope[statement.name] = newWire;
@@ -164,7 +150,7 @@ class ModuleValidator {
   }
 
   Set<LogicValEntity> _checkConditionalAssignments(
-      Scope scope, Expression exp, ClockEntity? clock, LogicValEntity? ret) {
+      Scope scope, Expression exp, Clock? clock, LogicValEntity? ret) {
     switch (exp) {
       case AssignmentExpression():
         final target = resolveBasicExpression<LogicValEntity>(
@@ -178,7 +164,7 @@ class ModuleValidator {
         return {};
       case BlockExpression():
         final assignments = <LogicValEntity>{};
-        final newScope = Map.of(scope);
+        final newScope = scope.clone();
         for (var statement in exp.statements) {
           switch (statement) {
             case ExpressionStatement():
@@ -282,13 +268,13 @@ class ModuleValidator {
           Scope newScope = scope;
           if (dataName != null) {
             if (!validVariant) {
-              newScope = Map.of(scope)..[dataName.value] = null;
+              newScope = scope.clone()..[dataName.value] = null;
             } else {
               final data = switchVal.logicType.variants[variantName];
               if (data == null) {
                 errors.add(UnionVariantNoData(dataName, variantName));
               } else {
-                newScope = Map.of(scope)
+                newScope = scope.clone()
                   ..[dataName.value] = data.instantiateNamed(
                       dataName, switchVal.timing, dataName.value, false);
               }
@@ -310,14 +296,16 @@ class ModuleValidator {
           final value = resolveLogicExpression(
               errors, scope, exp, ret.name, ret.logicType);
           if (value != null) {
-            final validTiming = checkAssignmentTiming(errors, exp, ret, value,
+            // TODO: reimplement seq block clock checking
+            /* final validTiming =  */ checkAssignmentTiming(
+                errors, exp, ret, value,
                 isClocked: clock != null);
-            if (validTiming && clock != null) {
-              final assignmentClock = ret.timing?.clock ?? value.timing?.clock;
-              if (assignmentClock != null && assignmentClock != clock) {
-                errors.add(SeqBlockClockMismatch(exp, clock, assignmentClock));
-              }
-            }
+            // if (validTiming && clock != null) {
+            //   final assignmentClock = ret.timing?.clock ?? value.timing?.clock;
+            //   if (assignmentClock != null && assignmentClock != clock) {
+            //     errors.add(SeqBlockClockMismatch(exp, clock, assignmentClock));
+            //   }
+            // }
           }
           return {ret};
         }

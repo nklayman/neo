@@ -1,12 +1,13 @@
-union MyUnion(t: LogicType) {
+union MyUnion(T: LogicType) {
   A,
   B(Int(32)),
-  C(t)
+  C(T)
 }
 
-module Union {
-  input in(1): MyUnion(Bits(1)),
-  output out(1): Int(32)
+@top
+module Union(t: Timing) {
+  input in(t): MyUnion(Bits(1)),
+  output out(t): Int(32)
 } {
   logic a: MyUnion(Bits(1)) = MyUnion(Bits(1)).A();
   logic b: MyUnion(Bits(1)) = .B(42#32);

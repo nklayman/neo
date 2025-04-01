@@ -1,9 +1,9 @@
 @top
-module Seq() {
-  input sel(1),
-  input a(1): Int(32),
-  input b(1): Int(32),
-  output out(2): Int(32),
+module Seq(t: Timing) {
+  input sel(t),
+  input a(t): Int(32),
+  input b(t): Int(32),
+  output out(t+1): Int(32),
 } {
   seq {
     if sel {

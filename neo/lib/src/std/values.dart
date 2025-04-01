@@ -515,6 +515,32 @@ class NatVal extends Val {
   String toString() => value.toString();
 }
 
+// This is just a dummy value in the generator, the validator performs all timing checks
+class LogicTimingVal extends Val {
+  @override
+  final type = LogicTimingType();
+
+  LogicTimingVal();
+
+  @override
+  Val? operation(Operator op, Val other) {
+    if (other is NatVal && op == Operator.plus) {
+      return this;
+    }
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  Val? getField(String name) {
+    return null;
+  }
+}
+
 class BoolVal extends Val {
   final bool value;
   @override

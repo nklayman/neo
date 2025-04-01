@@ -140,8 +140,8 @@ class UnboundModule extends NeoSymError {
             1);
 }
 
-class InvalidTiming extends NeoSymError {
-  InvalidTiming(SyntaxNode rootNode, String expected, String actual)
+class InvalidTimingError extends NeoSymError {
+  InvalidTimingError(SyntaxNode rootNode, String expected, String actual)
       : super._('Invalid timing', 'Expected timing "$expected", got "$actual".',
             rootNode, 1);
 }
@@ -178,16 +178,6 @@ class InconsistentConditionalAssignments extends NeoSymError {
       : super._(
             'Inconsistent conditional assignments',
             'All branches of a conditional must have the same set of assignments.',
-            rootNode,
-            1);
-}
-
-class SeqBlockClockMismatch extends NeoSymError {
-  const SeqBlockClockMismatch(
-      SyntaxNode rootNode, ClockEntity expected, ClockEntity actual)
-      : super._(
-            'Clock mismatch in sequential block',
-            'The assignment under clock "$actual" does not match the block\'s clock "$expected"',
             rootNode,
             1);
 }

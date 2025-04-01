@@ -34,7 +34,7 @@ class NeoSolver {
     }
 
     final symErrors = <NeoSymError>[];
-    final fileScope = Scope.from(solver.baseScope);
+    final fileScope = Scope();
 
     final (parseErrors, parsedItems) = parseFile(contents, uri);
     final toValidate = Queue<ModuleHeader>();

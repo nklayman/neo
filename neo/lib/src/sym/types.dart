@@ -10,6 +10,8 @@ String getGenericTypeName<T extends Entity>() {
     LogicTypeEntity: 'LogicType',
     LogicValEntity: 'LogicVal',
     FunctionEntity: 'Function',
+    ModuleInstanceEntity: 'ModuleInstance',
+    LogicTimingEntity: 'LogicTiming',
   };
 
   return typeMap[T]!;
@@ -110,6 +112,17 @@ class ClockType implements MetaType {
   int get hashCode => 0;
 }
 
+class LogicTimingType implements MetaType {
+  @override
+  String get typeString => 'Timing';
+
+  @override
+  bool operator ==(Object other) => other is LogicTimingType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class LTType extends MetaType {
   @override
   String get typeString => 'LogicType';
@@ -139,6 +152,7 @@ List<(ParameterDeclaration, MetaType?)> resolveParams(
     final MetaType? type = switch (param.type.value) {
       'Nat' => NatType(),
       'LogicType' => LTType(),
+      'Timing' => LogicTimingType(),
       _ => null,
     };
     if (type == null) {

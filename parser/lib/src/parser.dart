@@ -249,6 +249,23 @@ class Parser {
     return null;
   }
 
+  TimingExpression _parseTimingExpression() {
+    final start = _tokenizer.current.span;
+    if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
+      if (_tokenizer.takeIfOperator(Operator.multiply)) {
+        _tokenizer.requireSymbol(Symbol.rightParenthesis);
+        return DynamicTimingExpression(spanToEnd(start));
+      } else {
+        final timing = _parseExpression();
+        _tokenizer.requireSymbol(Symbol.rightParenthesis);
+        return SingleCycleTimingExpression(spanToEnd(start), timing);
+      }
+    } else {
+      // TODO: Should constant timing be (_) instead of nothing?
+      return ConstantTimingExpression(spanToEnd(start));
+    }
+  }
+
   ParsedModule? _parseModule() {
     var isTop = false;
 
@@ -296,21 +313,14 @@ class Parser {
           if (name == null) {
             return;
           }
-          // TODO: support specifying close cycle
-          Expression? cycle;
-          if (_tokenizer.requireSymbol(Symbol.leftParenthesis)) {
-            cycle = _parseInnerExpression();
-            _tokenizer.requireSymbol(Symbol.rightParenthesis);
-          }
+          final timing = _parseTimingExpression();
           final Expression type;
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
             type = _parseExpression();
           } else {
             type = defaultType();
           }
-          if (cycle != null) {
-            io.add(LogicIO(spanToEnd(ioStart), cycle, name, type, isInput));
-          }
+          io.add(LogicIO(spanToEnd(ioStart), timing, name, type, isInput));
         } else if (keyword == "consumes" || keyword == "provides") {
           _tokenizer.moveNext();
           final isConsumer = keyword == "consumes";
@@ -362,11 +372,7 @@ class Parser {
           return null;
         }
 
-        Expression? cycle;
-        if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
-          cycle = _parseExpression();
-          _tokenizer.requireSymbol(Symbol.rightParenthesis);
-        }
+        final timing = _parseTimingExpression();
 
         final Expression type;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
@@ -381,9 +387,8 @@ class Parser {
         }
 
         _tokenizer.requireSymbol(Symbol.semicolon);
-
         return LogicDeclarationStatement(
-            spanToEnd(startSpan), cycle, name, value, type);
+            spanToEnd(startSpan), timing, name, value, type);
       case "assign" || "comb" || "seq":
         _tokenizer.moveNext();
 
@@ -414,6 +419,7 @@ class Parser {
           _tokenizer.takeUntil([Symbol.semicolon, Symbol.rightBrace]);
           return null;
         }
+        final timing = _parseTimingExpression();
         _tokenizer.requireOperator(Operator.assign);
 
         // The module instantiation will get parsed as a function call
@@ -426,8 +432,8 @@ class Parser {
           assignments = _parseExpression() as BlockExpression;
         }
         _tokenizer.requireSymbol(Symbol.semicolon);
-        return ModuleInstantiationStatement(
-            spanToEnd(startSpan), name, instantiationExpression, assignments);
+        return ModuleInstantiationStatement(spanToEnd(startSpan), name, timing,
+            instantiationExpression, assignments);
       case "let":
         _tokenizer.moveNext();
         final name = _tokenizer.takeIdent();
@@ -762,12 +768,11 @@ sealed class ModuleIO extends SyntaxNode {
 }
 
 class LogicIO extends ModuleIO {
-  // TODO: support different open/close cycles
-  final Expression cycle;
+  final TimingExpression timing;
   final Expression type;
   final bool isInput;
 
-  LogicIO(super.span, this.cycle, super.name, this.type, this.isInput);
+  LogicIO(super.span, this.timing, super.name, this.type, this.isInput);
 
   @override
   String toString() => "${isInput ? "input" : "output"} $name: $type;";
@@ -1004,6 +1009,36 @@ class TupleExpression extends Expression {
   String toString() => "(${values.join(", ")})";
 }
 
+// It extends SyntaxNode instead of Expression because it is only used in
+// certain places, and therefore doesn't need to be matched on when handling
+// expressions
+sealed class TimingExpression extends SyntaxNode {
+  TimingExpression(super.span);
+}
+
+class DynamicTimingExpression extends TimingExpression {
+  DynamicTimingExpression(super.span);
+
+  @override
+  String toString() => "(*)";
+}
+
+class SingleCycleTimingExpression extends TimingExpression {
+  final Expression timing;
+
+  SingleCycleTimingExpression(super.span, this.timing);
+
+  @override
+  String toString() => "($timing)";
+}
+
+class ConstantTimingExpression extends TimingExpression {
+  ConstantTimingExpression(super.span);
+
+  @override
+  String toString() => "(_)";
+}
+
 class InvalidExpression extends Expression {
   InvalidExpression(super.span);
 
@@ -1027,12 +1062,12 @@ class ExpressionStatement extends Statement {
 class LogicDeclarationStatement extends Statement {
   final String name;
 
-  final Expression? cycle;
+  final TimingExpression timing;
   final Expression type;
   final Expression? value;
 
   LogicDeclarationStatement(
-      super.span, this.cycle, this.name, this.value, this.type);
+      super.span, this.timing, this.name, this.value, this.type);
 
   @override
   String toString() => "logic $name: $type${value != null ? " = $value" : ""};";
@@ -1047,13 +1082,12 @@ class LetStatement extends Statement {
 
 class ModuleInstantiationStatement extends Statement {
   final String name;
-
   final Expression instantiation;
-
+  final TimingExpression timing;
   final BlockExpression? assignments;
 
   ModuleInstantiationStatement(
-      super.span, this.name, this.instantiation, this.assignments);
+      super.span, this.name, this.timing, this.instantiation, this.assignments);
 
   @override
   String toString() {

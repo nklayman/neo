@@ -3,23 +3,26 @@ struct MyStruct {
   b: Int(32),
 }
 
-module Struct {
-  input in(1): MyStruct,
-  output out(1): MyStruct,
+@top
+module Struct(t: Timing) {
+  input in(t): MyStruct,
+  output out(t): MyStruct,
 } {
   assign out.a = in.a;
   assign out.b = in.b;
 }
 
-module FullAssignment {
-  input in(1): MyStruct,
-  output out(1): MyStruct,
+@top
+module FullAssignment(t: Timing) {
+  input in(t): MyStruct,
+  output out(t): MyStruct,
 } {
   assign out = in;
 }
 
-module StructLiteral {
-  output out(1): MyStruct,
+@top
+module StructLiteral(t: Timing) {
+  output out(t): MyStruct,
 } {
   assign out = MyStruct.{a: 1#32, b: 2#32};
 }

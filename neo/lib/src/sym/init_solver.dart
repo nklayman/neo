@@ -1,6 +1,5 @@
-import 'package:neo/src/sym/types.dart';
-import 'package:neo/src/sym/entity.dart';
 import 'package:fixed_z3/z3.dart';
+import 'package:neo/src/sym/timing.dart';
 
 enum Assignability {
   assignable,
@@ -16,44 +15,9 @@ SolverContext? _solverContext;
 
 class SolverContext {
   final Solver s = solver();
-  late final Scope baseScope;
 
-  final defaultClock = ClockEntity(null, "__default_clock");
-
-  SolverContext() {
-    baseScope = {
-      "Bits": NativeFunctionEntity(
-          [("width", NatType())],
-          LTType(),
-          (errors, exp, args, name) =>
-              LogicBitsTypeEntity(exp, (args[0] as NatEntity).z3Expr),
-          name: "Bits"),
-      "Int": NativeFunctionEntity(
-          [("width", NatType())],
-          LTType(),
-          (errors, exp, args, name) =>
-              LogicIntTypeEntity(exp, (args[0] as NatEntity).z3Expr),
-          name: "Int"),
-      "Reg": NativeFunctionEntity([("value", LogicValType())], LogicValType(),
-          (errors, exp, args, name) {
-        final val = args[0] as LogicValEntity;
-        final type = val.logicType;
-        LogicTiming? timing;
-        if (val.timing != null) {
-          timing = LogicTiming(
-              val.timing!.clock,
-              NatEntity(null, val.timing!.open.z3Expr + IntNumeral.from(1)),
-              null);
-        }
-
-        if (name != null) {
-          return type.instantiateNamed(exp, timing, name, false);
-        } else {
-          return type.instantiateUnnamed(exp, timing);
-        }
-      }, name: "Reg"),
-    };
-  }
+  // TODO: should this exist?
+  final defaultClock = Clock("__default_clock");
 
   bool exprValidity(Expr expr) {
     s.push();

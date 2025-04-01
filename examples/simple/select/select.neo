@@ -1,6 +1,7 @@
-module Select() {
-  input in(1): Int(32),
-  output out(1): Int(10),
+@top
+module Select(t: Timing) {
+  input in(t): Int(32),
+  output out(t): Int(10),
 } {
   assign out = in{31:23, 4};
 }

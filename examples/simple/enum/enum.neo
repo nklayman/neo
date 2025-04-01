@@ -4,9 +4,10 @@ enum MyEnum {
     C = 2,
 }
 
-module Enum() {
-    input in(1): MyEnum,
-    output out(1): Int(32),
+@top
+module Enum(t: Timing) {
+    input in(t): MyEnum,
+    output out(t): Int(32),
 } {
   comb {
     case in {

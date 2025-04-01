@@ -4,9 +4,10 @@ struct MyStruct {
   get cat: Int(64) => a ## b,
 }
 
-module Getters() {
-  input in(1): MyStruct,
-  output out(1): Int(64),
+@top
+module Getters(t: Timing) {
+  input in(t): MyStruct,
+  output out(t): Int(64),
 } {
   assign out = in.cat;
 }

@@ -4,12 +4,85 @@ import 'package:collection/collection.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/init_solver.dart';
+import 'package:neo/src/sym/timing.dart';
 import 'package:neo/src/sym/validators/module.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:fixed_z3/z3.dart';
 import 'package:neo_parser/neo_parser.dart';
 
-typedef Scope = Map<String, Entity?>;
+class Scope {
+  final Map<String, Entity?> _map;
+
+  Entity? operator [](String key) => _map[key];
+  void operator []=(String key, Entity? value) {
+    _map[key] = value;
+  }
+
+  bool containsKey(String key) => _map.containsKey(key);
+  void addAll(Map<String, Entity?> values) => _map.addAll(values);
+
+  Scope() : _map = {} {
+    _map.addAll({
+      "Bits": NativeFunctionEntity(
+          [("width", NatType())],
+          LTType(),
+          (errors, exp, args, name) =>
+              LogicBitsTypeEntity(exp, (args[0] as NatEntity).z3Expr),
+          name: "Bits"),
+      "Int": NativeFunctionEntity(
+          [("width", NatType())],
+          LTType(),
+          (errors, exp, args, name) =>
+              LogicIntTypeEntity(exp, (args[0] as NatEntity).z3Expr),
+          name: "Int"),
+      "Reg": NativeFunctionEntity([("value", LogicValType())], LogicValType(),
+          (errors, exp, args, name) {
+        final val = args[0] as LogicValEntity;
+        final type = val.logicType;
+        final timing = val.timing?.addCycles(IntNumeral.one);
+
+        if (name != null) {
+          return type.instantiateNamed(exp, timing, name, false);
+        } else {
+          return type.instantiateUnnamed(exp, timing);
+        }
+      }, name: "Reg"),
+      "Timing": NativeFunctionEntity([], LogicTimingType(),
+          (errors, exp, args, name) {
+        return LogicTimingEntity(
+            exp,
+            SingleCycleTiming(
+                TimingTrigger(name ?? "unnamed_trigger"), IntNumeral.zero));
+      }, name: "Timing"),
+    });
+  }
+
+  Scope._from(Scope other) : _map = Map.from(other._map);
+
+  Scope clone() {
+    return Scope._from(this);
+  }
+
+  Scope cloneWithSymbolicParameters(
+      List<(ParameterDeclaration, MetaType?)> parameters) {
+    final scope = clone();
+    for (final (paramExpr, type) in parameters) {
+      final Entity? param = switch (type) {
+        null => null,
+        NatType() => NatEntity.named(paramExpr, paramExpr.name.value),
+        LTType() => scope[paramExpr.name.value] =
+            GenericLogicTypeEntity(paramExpr.name, paramExpr.name.value),
+        LogicTimingType() => LogicTimingEntity(
+            paramExpr,
+            SingleCycleTiming(
+                TimingTrigger(paramExpr.name.value), IntNumeral.zero)),
+        _ => throw UnimplementedError(),
+      };
+      scope[paramExpr.name.value] = param;
+    }
+    return scope;
+  }
+}
 
 sealed class Entity {
   MetaType get type;
@@ -218,25 +291,19 @@ class ModuleInstanceEntity extends Entity {
       this.header, List<Entity> args, Scope fileScope, String instanceName)
       : io = {},
         super(rootNode, false) {
-    final scope = Scope.from(fileScope);
+    final scope = fileScope.clone();
     for (final (i, val) in args.indexed) {
       final name = header.parameters[i].$1.name.value;
       scope[name] = val;
     }
 
-    final clockOffset =
-        ConstVar(Sym("__${instanceName}_clock_offset"), IntSort());
-
     for (final ioEntry in header.module.io) {
       switch (ioEntry) {
         case LogicIO():
-          final cycle = resolveBasicExpression<NatEntity>(
-              errors, scope, ioEntry.cycle, null);
+          final timing = resolveTiming(errors, scope, ioEntry.timing);
           final type = resolveBasicExpression<LogicTypeEntity>(
               errors, scope, ioEntry.type, null);
-          if (cycle != null && type != null) {
-            final timing = LogicTiming(neoContext.defaultClock,
-                NatEntity(null, cycle.z3Expr + clockOffset), null);
+          if (timing != null && type != null) {
             io[ioEntry.name] = type.instantiateNamed(ioEntry, timing,
                 "${instanceName}_${ioEntry.name}", ioEntry.isInput);
           } else {
@@ -320,34 +387,14 @@ class NatEntity extends Entity {
   }
 }
 
-class ClockEntity extends Entity {
-  final String name;
-  final ConstVar baseTime;
-  @override
-  final MetaType type = ClockType();
-
-  ClockEntity(SyntaxNode? rootNode, this.name)
-      : baseTime = ConstVar(Sym(name), intSort),
-        super(rootNode, false);
-
-  @override
-  String toString() {
-    return name;
-  }
-
-  @override
-  bool eq(Entity other) {
-    return this == other;
-  }
-}
-
 sealed class LogicTypeEntity extends Entity {
   @override
   final MetaType type = LTType();
 
-  LogicValEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable);
-  LogicValEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing);
+  LogicValEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable);
+  LogicValEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTimingEntity? timing);
 
   String logicTypeString();
 
@@ -367,13 +414,14 @@ class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
         super(null);
 
   @override
-  LogicBitsEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+  LogicBitsEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable) {
     return LogicBitsEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
-  LogicBitsEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing) {
+  LogicBitsEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
     return LogicBitsEntity.unnamed(rootNode, timing, this);
   }
 
@@ -394,13 +442,14 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
   LogicIntTypeEntity(super.rootNode, super.width);
 
   @override
-  LogicIntEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+  LogicIntEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable) {
     return LogicIntEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
-  LogicIntEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing) {
+  LogicIntEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
     return LogicIntEntity.unnamed(rootNode, timing, this);
   }
 
@@ -428,13 +477,14 @@ class LogicEnumTypeEntity extends ConcreteLogicTypeEntity {
       : width = rootNode.values.values.fold(0, max).bitLength;
 
   @override
-  LogicEnumEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+  LogicEnumEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable) {
     return LogicEnumEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
-  LogicEnumEntity instantiateUnnamed(SyntaxNode rootNode, LogicTiming? timing) {
+  LogicEnumEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
     return LogicEnumEntity.unnamed(rootNode, timing, this);
   }
 
@@ -476,14 +526,14 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   }
 
   @override
-  LogicStructEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+  LogicStructEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable) {
     return LogicStructEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
   LogicStructEntity instantiateUnnamed(
-      SyntaxNode rootNode, LogicTiming? timing) {
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
     return LogicStructEntity.unnamed(rootNode, timing, this);
   }
 }
@@ -501,14 +551,14 @@ class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
       super.rootNode, this.parameters, this.name, this.variants);
 
   @override
-  LogicUnionEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+  LogicUnionEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable) {
     return LogicUnionEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
   LogicUnionEntity instantiateUnnamed(
-      SyntaxNode rootNode, LogicTiming? timing) {
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
     return LogicUnionEntity.unnamed(rootNode, timing, this);
   }
 
@@ -533,14 +583,14 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
   GenericLogicTypeEntity(super.rootNode, this.name);
 
   @override
-  GenericLogicEntity instantiateNamed(
-      SyntaxNode rootNode, LogicTiming? timing, String name, bool assignable) {
+  GenericLogicEntity instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, bool assignable) {
     return GenericLogicEntity.named(rootNode, timing, assignable, name, this);
   }
 
   @override
   GenericLogicEntity instantiateUnnamed(
-      SyntaxNode rootNode, LogicTiming? timing) {
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
     return GenericLogicEntity.unnamed(rootNode, timing, this);
   }
 
@@ -556,38 +606,43 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
   }
 }
 
-class LogicTiming {
-  final ClockEntity clock;
+class LogicTimingEntity extends Entity {
+  @override
+  final MetaType type = LogicTimingType();
 
-  final NatEntity open;
-  // If close is null, assume single-cycle availability
-  final NatEntity? close;
+  final LogicTiming timing;
 
-  LogicTiming(this.clock, this.open, this.close);
+  LogicTimingEntity(SyntaxNode? rootNode, this.timing) : super(rootNode, false);
 
   @override
   String toString() {
-    // TODO: Hide $clock if it's the default clock?
-    return "$clock($open${close != null ? ", $close" : ""})";
+    return timing.toString();
   }
 
-  bool eq(LogicTiming other) {
-    if (clock != other.clock) {
+  @override
+  bool eq(Entity other) {
+    if (other is! LogicTimingEntity) {
       return false;
     }
 
-    // TODO: check close cycle too
-    // TODO: We need to rework how we check for timing when it comes to module assignments
-    return neoContext.exprValidity(open.z3Expr.eq(other.open.z3Expr));
+    return timing.eq(other.timing);
   }
 
-  LogicTiming addCycles(int cycles) {
-    return LogicTiming(
-        clock,
-        NatEntity(null, open.z3Expr + IntNumeral.from(cycles)),
-        close == null
-            ? null
-            : NatEntity(null, close!.z3Expr + IntNumeral.from(cycles)));
+  bool canAssignFrom(LogicTimingEntity other) {
+    return timing.canAssignFrom(other.timing);
+  }
+
+  LogicTimingEntity addCycles(Expr cycles) {
+    return LogicTimingEntity(null, timing.addCycles(cycles));
+  }
+
+  @override
+  Entity? operation(OperatorExpression exp, Entity other) {
+    if (exp.operator == Operator.plus && other is NatEntity) {
+      return addCycles(other.z3Expr);
+    } else {
+      return null;
+    }
   }
 }
 
@@ -596,8 +651,7 @@ sealed class LogicValEntity extends Entity {
   @override
   final MetaType type = LogicValType();
   LogicTypeEntity get logicType;
-  // Timing of null means value is a constant
-  final LogicTiming? timing;
+  final LogicTimingEntity? timing;
 
   LogicValEntity.named(SyntaxNode super.rootNode, this.timing, super.assignable,
       String this.name);
@@ -965,17 +1019,17 @@ bool checkAssignmentTiming(List<NeoSymError> errors, SyntaxNode rootNode,
     errors.add(InvalidLogicConstAssignment(target.rootNode!, value.rootNode!));
     return false;
   } else if (target.timing != null && value.timing != null) {
-    final LogicTiming valueTiming;
+    final LogicTimingEntity valueTiming;
     if (isClocked) {
       // If it's a clocked assignment, the value should be one behind the target
-      valueTiming = value.timing!.addCycles(1);
+      valueTiming = value.timing!.addCycles(IntNumeral.one);
     } else {
       valueTiming = value.timing!;
     }
-    if (target.timing!.eq(valueTiming)) {
+    if (target.timing!.canAssignFrom(valueTiming)) {
       return true;
     } else {
-      errors.add(InvalidTiming(
+      errors.add(InvalidTimingError(
           rootNode, target.timing!.toString(), valueTiming.toString()));
       return false;
     }

@@ -1,19 +1,19 @@
 @top
-module TopMod() {
-  input a(1): Int(32),
-  input b(1): Int(32),
-  output out(2): Int(32),
+module TopMod(t: Timing) {
+  input a(t): Int(32),
+  input b(t): Int(32),
+  output out(t+1): Int(32),
 } {
-  mod adder = Adder(32);
+  mod adder = Adder(t, 32);
   assign adder.a = a;
   assign adder.b = b;
   assign out = adder.out;
 }
 
-module Adder(width: Nat) {
-  input a(1): Int(width),
-  input b(1): Int(width),
-  output out(2): Int(width),
+module Adder(t: Timing, width: Nat) {
+  input a(t): Int(width),
+  input b(t): Int(width),
+  output out(t+1): Int(width),
 } {
   assign out = Reg(a + b);
 }
