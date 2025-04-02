@@ -32,6 +32,7 @@ class ModuleValidator {
 
     try {
       final modScope = fileScope.cloneWithSymbolicParameters(header.parameters);
+      modScope["connect"] = InterfaceInstanceEntity.makeConnectFn(this);
 
       for (final io in header.module.io) {
         switch (io) {
@@ -51,7 +52,14 @@ class ModuleValidator {
               modScope[io.name] = newWire;
             }
           case InterfaceIO():
-            throw UnimplementedError();
+            final interfaceInstantiationFn =
+                resolveBasicExpression<InterfaceReferenceEntity>(
+                    errors, modScope, io.type, null);
+            if (interfaceInstantiationFn != null) {
+              final interfaceInstance =
+                  interfaceInstantiationFn.instantiate(io);
+              modScope[io.name] = interfaceInstance;
+            }
         }
       }
 

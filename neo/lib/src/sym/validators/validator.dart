@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
+import 'package:neo/src/sym/timing.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:neo_parser/neo_parser.dart';
 
@@ -28,6 +29,8 @@ sealed class UserTypeValidator {
 
   Entity _build(List<(String, Entity)> namedArgs, Scope scope);
 
+  MetaType get returnType => LTType();
+
   Entity makeFnOrInstantiate() {
     Entity instantiateFn(List<Entity> args) {
       final namedArgs =
@@ -46,10 +49,7 @@ sealed class UserTypeValidator {
       return MemoizedFnVal(
           // TODO: remove the ! once functions are refactored to support null (invalid) types in args
           parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
-          LTType(),
-          // declaration is ParsedInterface
-          //     ? InterfaceReferenceType()
-          //     : LTType(),
+          returnType,
           instantiateFn);
     }
   }
@@ -144,5 +144,54 @@ class UnionValidator extends UserTypeValidator {
     // Symbolic validation should ensure that no entry fails to resolve
     assert(errors.isEmpty);
     return LogicUnionTypeEntity(union, namedArgs, union.name, resolvedEntries);
+  }
+}
+
+class InterfaceValidator extends UserTypeValidator {
+  final ParsedInterface interface;
+  // Fields that fail symbolic checking will be excluded from this map to
+  // prevent errors upon instantiation
+  final entries = <String,
+      ({Expression typeExp, TimingExpression? timingExp, bool isOut})>{};
+
+  InterfaceValidator(Scope fileScope, this.interface)
+      : super(fileScope, interface.parameters);
+
+  @override
+  MetaType get returnType => InterfaceReferenceType();
+
+  @override
+  void _validate(Scope symbolicParamScope) {
+    for (final field in interface.fields) {
+      final type = resolveBasicExpression<LogicTypeEntity>(
+          errors, symbolicParamScope, field.type, null);
+      final timing = resolveTiming(errors, symbolicParamScope, field.timing);
+      // TODO: propagate null to reduce further errors instead of not adding
+      if (type != null) {
+        entries[field.name] = (
+          typeExp: field.type,
+          timingExp: timing != null ? field.timing : null,
+          isOut: field.isOut
+        );
+      }
+    }
+  }
+
+  @override
+  InterfaceReferenceEntity _build(
+      List<(String, Entity)> namedArgs, Scope scope) {
+    final errors = <NeoSymError>[];
+    final resolvedEntries = entries.map((key, value) {
+      final type = resolveBasicExpression<LogicTypeEntity>(
+          errors, scope, value.typeExp, null)!;
+      final timing = value.timingExp == null
+          ? null
+          : resolveTiming(errors, scope, value.timingExp!);
+      return MapEntry(key, (type: type, timing: timing, isOut: value.isOut));
+    });
+    // Symbolic validation should ensure that no entry fails to resolve
+    assert(errors.isEmpty);
+    return InterfaceReferenceEntity(
+        interface, namedArgs, interface.name, resolvedEntries);
   }
 }

@@ -222,7 +222,7 @@ class Parser {
 
     final parameters = _parseParameters();
 
-    final fields = <String, ({bool isOut, Expression type})>{};
+    final fields = <ParsedInterfaceField>[];
     if (_tokenizer.requireSymbol(Symbol.leftBrace)) {
       _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
         final isOut = _tokenizer.takeIfKeyword("output");
@@ -234,13 +234,15 @@ class Parser {
         if (fieldName == null) {
           return;
         }
+        final timing = _parseTimingExpression();
         final Expression fieldType;
         if (_tokenizer.takeIfSymbol(Symbol.colon)) {
           fieldType = _parseExpression();
         } else {
           fieldType = defaultType();
         }
-        fields[fieldName.value] = (isOut: isOut, type: fieldType);
+        fields.add(ParsedInterfaceField(
+            spanToEnd(start), fieldName.value, timing, isOut, fieldType));
       });
 
       return ParsedInterface(name, spanToEnd(start), parameters, fields);

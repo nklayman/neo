@@ -61,11 +61,8 @@ class ModuleReferenceType extends FnType {
   int get hashCode => args.hashCode ^ returnType.hashCode;
 }
 
-// It's a function that takes the parent module and direction (in form of isConsumer bool)
-// It should be automatically called by syntax sugar for declarations
-class InterfaceReferenceType extends FnType {
-  InterfaceReferenceType()
-      : super([ModuleInstanceType(), BoolType()], LTType());
+class InterfaceReferenceType extends MetaType {
+  InterfaceReferenceType();
 
   @override
   String get typeString => 'Interface';

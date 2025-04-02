@@ -12,6 +12,8 @@ String getGenericTypeName<T extends Entity>() {
     FunctionEntity: 'Function',
     ModuleInstanceEntity: 'ModuleInstance',
     LogicTimingEntity: 'LogicTiming',
+    InterfaceReferenceEntity: 'InterfaceReference',
+    InterfaceInstanceEntity: 'InterfaceInstance',
   };
 
   return typeMap[T]!;
@@ -90,6 +92,32 @@ class ModuleInstanceType extends MetaType {
   int get hashCode => 0;
 }
 
+class InterfaceReferenceType extends MetaType {
+  @override
+  String get typeString => 'Interface';
+
+  // We want to check based on identity as parameterized interfaces are created
+  // by a memoized function, so all instances with the same parameters are the
+  // same object
+  @override
+  bool operator ==(Object other) => identical(this, other);
+
+  @override
+  int get hashCode => identityHashCode(this);
+}
+
+class InterfaceInstanceType extends MetaType {
+  @override
+  String get typeString => "InterfaceInstance";
+
+  @override
+  // We rely on arg invariants to ensure that the fields are the same
+  bool operator ==(Object other) => other is InterfaceInstanceType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class NatType implements MetaType {
   @override
   String get typeString => 'Nat';
@@ -140,6 +168,17 @@ class LogicValType extends MetaType {
 
   @override
   bool operator ==(Object other) => other is LogicValType;
+
+  @override
+  int get hashCode => 0;
+}
+
+class VoidType implements MetaType {
+  @override
+  String get typeString => 'Void';
+
+  @override
+  bool operator ==(Object other) => other is VoidType;
 
   @override
   int get hashCode => 0;

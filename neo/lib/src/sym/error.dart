@@ -63,9 +63,12 @@ class IncorrectLogicType extends NeoSymError {
 }
 
 class MultiAssignment extends NeoSymError {
-  MultiAssignment(SyntaxNode rootNode)
-      : super._('Multi assignment',
-            'Cannot assign to the same wire more than once.', rootNode, 1);
+  MultiAssignment(SyntaxNode rootNode, String? name)
+      : super._(
+            'Multi assignment',
+            'Logic value ${name == null ? "" : "\"$name\" "}has already been assigned.',
+            rootNode,
+            1);
 }
 
 class ArgumentCountMistmatch extends NeoSymError {

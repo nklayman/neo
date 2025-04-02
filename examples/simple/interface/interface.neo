@@ -1,0 +1,28 @@
+interface Intf(t: Timing) {
+  input a(t): Int(32),
+  output b(t): Int(32),
+}
+
+@top
+module Top(t: Timing) {
+  output out(t): Int(32),
+} {
+  mod prov = Provider(t);
+  mod cons = Consumer(t);
+  connect(prov.a, cons.a);
+  assign out = cons.out;
+}
+
+module Provider(t: Timing) {
+  provides a: Intf(t),
+} {
+  assign a.b = a.a + 1#32;
+}
+
+module Consumer(t: Timing) {
+  consumes a: Intf(t),
+  output out(t): Int(32),
+} {
+  assign a.a = 0#32;
+  assign out = a.b;
+}

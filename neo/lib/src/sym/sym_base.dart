@@ -55,7 +55,10 @@ class NeoSolver {
           symErrors.addAll(unionValidator.errors);
           fileScope[parsedItem.name] = unionValidator.makeFnOrInstantiate();
         case ParsedInterface():
-          throw UnimplementedError();
+          final interfaceValidator = InterfaceValidator(fileScope, parsedItem);
+          interfaceValidator.validate();
+          symErrors.addAll(interfaceValidator.errors);
+          fileScope[parsedItem.name] = interfaceValidator.makeFnOrInstantiate();
         case ParsedModule():
           final header = ModuleHeader(symErrors, fileScope, parsedItem);
           fileScope[parsedItem.name] = ModuleReferenceEntity(header, fileScope);

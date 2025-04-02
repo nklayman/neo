@@ -281,10 +281,112 @@ class ModuleReferenceEntity extends FunctionEntity {
   }
 }
 
+class InterfaceReferenceEntity extends Entity with UserDefinedType {
+  @override
+  final MetaType type = InterfaceReferenceType();
+  @override
+  final String name;
+  @override
+  final List<(String, Entity)> parameters;
+  @override
+  // This is a bit of a lie as there is one interface type, not one for each
+  // interface. However, to users it appears that each one is its own type.
+  String get typeString => "interface $nameWithParameters";
+
+  final Map<String,
+      ({LogicTypeEntity type, LogicTimingEntity? timing, bool isOut})> fields;
+
+  InterfaceReferenceEntity(
+    SyntaxNode rootNode,
+    this.parameters,
+    this.name,
+    this.fields,
+  ) : super(rootNode, false);
+
+  InterfaceInstanceEntity instantiate(InterfaceIO declaration,
+      {String namePrefix = "", bool isForInstantiatedMod = false}) {
+    return InterfaceInstanceEntity(declaration, this,
+        namePrefix: namePrefix, isForInstantiatedMod: isForInstantiatedMod);
+  }
+
+  @override
+  bool eq(Entity other) {
+    return this == other;
+  }
+}
+
+class InterfaceInstanceEntity extends Entity {
+  @override
+  final type = InterfaceInstanceType();
+  final String name;
+  final bool isConsumer;
+  final Map<String, ({bool isOut, LogicValEntity logic})> fields;
+  final InterfaceReferenceEntity ref;
+
+  InterfaceInstanceEntity(InterfaceIO declaration, this.ref,
+      {String namePrefix = "", bool isForInstantiatedMod = false})
+      : name = declaration.name,
+        isConsumer = declaration.isConsumer,
+        fields = ref.fields.map((k, v) => MapEntry(k, (
+              isOut: v.isOut,
+              logic: v.type.instantiateNamed(
+                declaration,
+                v.timing,
+                "$namePrefix${declaration.name}_$k",
+                v.isOut ^ declaration.isConsumer ^ isForInstantiatedMod,
+              )
+            ))),
+        super(declaration, false);
+
+  @override
+  Entity? getField(FieldAccessExpression exp) {
+    return fields[exp.field]?.logic;
+  }
+
+  @override
+  bool eq(Entity other) => this == other;
+
+  void connectTo(
+      ModuleValidator mod, InterfaceInstanceEntity other, SyntaxNode exp) {
+    for (final MapEntry(key: name, value: v) in fields.entries) {
+      final otherV = other.fields[name]!;
+      if (v.isOut ^ isConsumer) {
+        mod.checkAssignmentValidityAndAssign(otherV.logic, v.logic, exp, exp);
+      } else {
+        mod.checkAssignmentValidityAndAssign(v.logic, otherV.logic, exp, exp);
+      }
+    }
+  }
+
+  static NativeFunctionEntity makeConnectFn(ModuleValidator mod) {
+    return NativeFunctionEntity(
+        [("a", InterfaceInstanceType()), ("b", InterfaceInstanceType())],
+        VoidType(), (errors, exp, args, name) {
+      // (src/dst interchangable)
+      final src = args[0] as InterfaceInstanceEntity;
+      final dst = args[1] as InterfaceInstanceEntity;
+      if (src == dst) {
+        throw [
+          ArgumentInvariantException(1, "Cannot connect interface to itself")
+        ];
+      }
+      if (src.ref != dst.ref) {
+        throw [
+          ArgumentInvariantException(
+              1, "Only identical interfaces can be connected")
+        ];
+      }
+      src.connectTo(mod, dst, exp);
+      return null;
+    });
+  }
+}
+
 class ModuleInstanceEntity extends Entity {
   @override
   final type = ModuleInstanceType();
   final Map<String, LogicValEntity?> io;
+  final Map<String, InterfaceInstanceEntity> interfaces = {};
   final ModuleHeader header;
 
   ModuleInstanceEntity(List<NeoSymError> errors, SyntaxNode rootNode,
@@ -311,14 +413,23 @@ class ModuleInstanceEntity extends Entity {
             io[ioEntry.name] = null;
           }
         case InterfaceIO():
-          throw UnimplementedError();
+          final interfaceInstantiationFn =
+              resolveBasicExpression<InterfaceReferenceEntity>(
+                  errors, scope, ioEntry.type, null);
+          if (interfaceInstantiationFn != null) {
+            final interfaceInstance = interfaceInstantiationFn.instantiate(
+                ioEntry,
+                namePrefix: "${instanceName}_",
+                isForInstantiatedMod: true);
+            interfaces[ioEntry.name] = interfaceInstance;
+          }
       }
     }
   }
 
   @override
   Entity? getField(FieldAccessExpression exp) {
-    return io[exp.field];
+    return io[exp.field] ?? interfaces[exp.field];
   }
 
   @override
@@ -994,7 +1105,7 @@ bool checkAssignability(
     errors.add(NonAssignable(rootNode, target.name));
     return false;
   } else if (target.assigned) {
-    errors.add(MultiAssignment(rootNode));
+    errors.add(MultiAssignment(rootNode, target.name));
     return false;
   } else {
     return true;

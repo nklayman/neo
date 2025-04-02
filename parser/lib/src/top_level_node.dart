@@ -69,20 +69,32 @@ class ParsedUnion extends TopLevelNode with ParameterizableType {
   }
 }
 
+class ParsedInterfaceField extends SyntaxNode {
+  final String name;
+  final bool isOut;
+  final Expression type;
+  final TimingExpression timing;
+
+  ParsedInterfaceField(
+      super.span, this.name, this.timing, this.isOut, this.type);
+
+  @override
+  String toString() => "${isOut ? "output" : "input"} $name$timing: $type";
+}
+
 class ParsedInterface extends TopLevelNode with ParameterizableType {
   @override
   final List<ParameterDeclaration> parameters;
-  final Map<String, ({bool isOut, Expression type})> fields;
+  final List<ParsedInterfaceField> fields;
 
   ParsedInterface(super.name, super.span, this.parameters, this.fields);
 
   @override
   String toString() {
-    var entries = fields.entries
-        .map((e) =>
-            "  ${e.value.isOut ? "output" : "input"} ${e.key}: ${e.value.type}")
-        .join(",\n");
-    return "interface $name {\n$entries\n}";
+    final parameters =
+        this.parameters.isEmpty ? "" : "(${this.parameters.join(", ")})";
+    final entries = fields.join(",\n");
+    return "interface $name$parameters {\n$entries\n}";
   }
 }
 

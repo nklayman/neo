@@ -332,10 +332,10 @@ class InterfaceReferenceVal extends Val with UserDefinedType {
       ParsedInterface parsed,
       List<(String, Val)> parameters) {
     final fields = <String, ({bool isOut, LTVal type})>{};
-    for (final MapEntry(key: name, value: field) in parsed.fields.entries) {
+    for (final field in parsed.fields) {
       final type = resolveBasicExpression<LTVal>(errors, scope, field.type);
       if (type != null) {
-        fields[name] = (isOut: field.isOut, type: type);
+        fields[field.name] = (isOut: field.isOut, type: type);
       }
     }
 
