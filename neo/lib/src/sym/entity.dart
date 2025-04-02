@@ -84,15 +84,56 @@ class Scope {
   }
 }
 
+sealed class Assignability {
+  bool assignable();
+}
+
+class Unassignable extends Assignability {
+  @override
+  bool assignable() => false;
+}
+
+class Assignable extends Assignability {
+  bool assigned = false;
+
+  Assignable(String name);
+
+  @override
+  bool assignable() => !assigned;
+
+  void setAssigned() {
+    assigned = true;
+  }
+
+  // For when we have conditionals...
+  // final Expr assigned;
+
+  // Assignable(String name)
+  //     : assigned = ConstVar(Sym("_${name}_assigned"), boolSort);
+
+  // @override
+  // // This needs to check if the variable has been set to true under any condition
+  // // Because as a free var it could always be true
+  // bool assignable() => neoContext.exprValidity(not(assigned));
+
+  // void setAssigned() {
+  //   neoContext.s.add(assigned.eq(true));
+  // }
+}
+
 sealed class Entity {
   MetaType get type;
-  SyntaxNode? rootNode;
-  final bool assignable;
-  bool assigned = false;
+  final SyntaxNode? rootNode;
+  final String? name;
+  final Assignability assignability;
 
   String get typeString => type.typeString;
 
-  Entity(this.rootNode, this.assignable);
+  Entity(this.rootNode, this.assignability, this.name);
+  Entity.assignable(SyntaxNode this.rootNode, String this.name)
+      : assignability = Assignable(name);
+  Entity.unassignable(this.rootNode, {this.name})
+      : assignability = Unassignable();
 
   Entity? operation(OperatorExpression exp, Entity other) {
     return null;
@@ -111,6 +152,7 @@ sealed class Entity {
 }
 
 mixin UserDefinedType on Entity {
+  @override
   String get name;
   List<(String, Entity)> get parameters;
 
@@ -129,15 +171,14 @@ sealed class FunctionEntity extends Entity {
   @override
   final FnType type;
   final List<String> argNames;
-  final String? name;
 
-  FunctionEntity(List<(String, MetaType)> args, MetaType returnType,
-      {MetaType? restType, SyntaxNode? rootNode, this.name})
+  FunctionEntity(
+      super.rootNode, List<(String, MetaType)> args, MetaType returnType,
+      {MetaType? restType, super.name})
       : argNames = args.map((e) => e.$1).toList(),
         type = FnType(args.map((e) => e.$2).toList(), returnType,
             restType: restType),
-        super(rootNode, false);
-  // FunctionEntity._(super.rootNode, this.argNames, this.type);
+        super.unassignable();
 
   // We assume type checking took place before calling this
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
@@ -161,12 +202,12 @@ class NativeFunctionEntity extends FunctionEntity {
       List<NeoSymError>, FunctionCallExpression, List<Entity>, String?) _fn;
 
   NativeFunctionEntity(
-    super.args,
-    super.returnType,
+    List<(String, MetaType)> args,
+    MetaType returnType,
     this._fn, {
-    super.restType,
-    super.name,
-  });
+    MetaType? restType,
+    String? name,
+  }) : super(null, args, returnType, restType: restType, name: name);
 
   @override
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
@@ -210,7 +251,8 @@ class MemoizedFnVal extends FunctionEntity {
   // parameterized logic type equality is just object identicality.
   final Map<FunctionArgumentList, Entity?> _cache = {};
 
-  MemoizedFnVal(super.parameters, super.returnType, this.compute);
+  MemoizedFnVal(
+      super.rootNode, super.parameters, super.returnType, this.compute);
 
   @override
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
@@ -230,8 +272,9 @@ class UnionVariantConstructor extends FunctionEntity {
   final LogicUnionTypeEntity base;
   final LogicTypeEntity? dataType;
 
-  UnionVariantConstructor(this.base, this.dataType)
-      : super([if (dataType != null) ("data", LogicValType())], LogicValType());
+  UnionVariantConstructor(SyntaxNode? rootNode, this.base, this.dataType)
+      : super(rootNode, [if (dataType != null) ("data", LogicValType())],
+            LogicValType());
 
   @override
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
@@ -266,7 +309,9 @@ class ModuleReferenceEntity extends FunctionEntity {
 
   ModuleReferenceEntity(this.header, this.fileScope)
       // TODO: once functions are refactored to support null (invalid) types in args, we can remove the ! here
-      : super(header.parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
+      : super(
+            header.module,
+            header.parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
             ModuleInstanceType());
 
   @override
@@ -285,7 +330,7 @@ class InterfaceReferenceEntity extends Entity with UserDefinedType {
   @override
   final MetaType type = InterfaceReferenceType();
   @override
-  final String name;
+  String get name => super.name!;
   @override
   final List<(String, Entity)> parameters;
   @override
@@ -297,11 +342,11 @@ class InterfaceReferenceEntity extends Entity with UserDefinedType {
       ({LogicTypeEntity type, LogicTimingEntity? timing, bool isOut})> fields;
 
   InterfaceReferenceEntity(
-    SyntaxNode rootNode,
+    super.rootNode,
     this.parameters,
-    this.name,
+    String name,
     this.fields,
-  ) : super(rootNode, false);
+  ) : super.unassignable(name: name);
 
   InterfaceInstanceEntity instantiate(InterfaceIO declaration,
       {String namePrefix = "", bool isForInstantiatedMod = false}) {
@@ -318,15 +363,13 @@ class InterfaceReferenceEntity extends Entity with UserDefinedType {
 class InterfaceInstanceEntity extends Entity {
   @override
   final type = InterfaceInstanceType();
-  final String name;
   final bool isConsumer;
   final Map<String, ({bool isOut, LogicValEntity logic})> fields;
   final InterfaceReferenceEntity ref;
 
-  InterfaceInstanceEntity(InterfaceIO declaration, this.ref,
+  InterfaceInstanceEntity(InterfaceIO super.declaration, this.ref,
       {String namePrefix = "", bool isForInstantiatedMod = false})
-      : name = declaration.name,
-        isConsumer = declaration.isConsumer,
+      : isConsumer = declaration.isConsumer,
         fields = ref.fields.map((k, v) => MapEntry(k, (
               isOut: v.isOut,
               logic: v.type.instantiateNamed(
@@ -336,7 +379,7 @@ class InterfaceInstanceEntity extends Entity {
                 v.isOut ^ declaration.isConsumer ^ isForInstantiatedMod,
               )
             ))),
-        super(declaration, false);
+        super.unassignable(name: declaration.name);
 
   @override
   Entity? getField(FieldAccessExpression exp) {
@@ -389,10 +432,10 @@ class ModuleInstanceEntity extends Entity {
   final Map<String, InterfaceInstanceEntity> interfaces = {};
   final ModuleHeader header;
 
-  ModuleInstanceEntity(List<NeoSymError> errors, SyntaxNode rootNode,
-      this.header, List<Entity> args, Scope fileScope, String instanceName)
+  ModuleInstanceEntity(List<NeoSymError> errors, super.rootNode, this.header,
+      List<Entity> args, Scope fileScope, String instanceName)
       : io = {},
-        super(rootNode, false) {
+        super.unassignable() {
     final scope = fileScope.clone();
     for (final (i, val) in args.indexed) {
       final name = header.parameters[i].$1.name.value;
@@ -443,11 +486,11 @@ class NatEntity extends Entity {
   @override
   final MetaType type = NatType();
 
-  NatEntity(SyntaxNode? rootNode, this.z3Expr) : super(rootNode, false);
+  NatEntity(super.rootNode, this.z3Expr) : super.unassignable();
 
-  NatEntity.named(SyntaxNode rootNode, String name)
+  NatEntity.named(super.rootNode, super.name)
       : z3Expr = ConstVar(Sym(name), intSort),
-        super(rootNode, true) {
+        super.assignable() {
     // Nats are always >= 1, useful for ensuring valid widths
     neoContext.s.add(z3Expr >= IntNumeral.from(1));
   }
@@ -503,17 +546,24 @@ sealed class LogicTypeEntity extends Entity {
   final MetaType type = LTType();
 
   LogicValEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable);
+      LogicTimingEntity? timing, String name, bool assignable) {
+    return _instantiateNamed(
+        rootNode, timing, name, assignable ? Assignable(name) : Unassignable());
+  }
+
+  LogicValEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability);
+
   LogicValEntity instantiateUnnamed(
       SyntaxNode rootNode, LogicTimingEntity? timing);
 
   String logicTypeString();
 
-  LogicTypeEntity(SyntaxNode? rootNode) : super(rootNode, false);
+  LogicTypeEntity(super.rootNode, {super.name}) : super.unassignable();
 }
 
 sealed class ConcreteLogicTypeEntity extends LogicTypeEntity {
-  ConcreteLogicTypeEntity(super.rootNode);
+  ConcreteLogicTypeEntity(super.rootNode, {super.name});
 }
 
 class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
@@ -525,9 +575,9 @@ class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
         super(null);
 
   @override
-  LogicBitsEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable) {
-    return LogicBitsEntity.named(rootNode, timing, assignable, name, this);
+  LogicBitsEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return LogicBitsEntity.named(rootNode, timing, assignability, name, this);
   }
 
   @override
@@ -553,9 +603,9 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
   LogicIntTypeEntity(super.rootNode, super.width);
 
   @override
-  LogicIntEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable) {
-    return LogicIntEntity.named(rootNode, timing, assignable, name, this);
+  LogicIntEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return LogicIntEntity.named(rootNode, timing, assignability, name, this);
   }
 
   @override
@@ -588,9 +638,9 @@ class LogicEnumTypeEntity extends ConcreteLogicTypeEntity {
       : width = rootNode.values.values.fold(0, max).bitLength;
 
   @override
-  LogicEnumEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable) {
-    return LogicEnumEntity.named(rootNode, timing, assignable, name, this);
+  LogicEnumEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return LogicEnumEntity.named(rootNode, timing, assignability, name, this);
   }
 
   @override
@@ -618,7 +668,7 @@ class LogicEnumTypeEntity extends ConcreteLogicTypeEntity {
 class LogicStructTypeEntity extends ConcreteLogicTypeEntity
     with UserDefinedType {
   @override
-  final String name;
+  String get name => super.name!;
   @override
   final List<(String, Entity)> parameters;
   final Map<String, ({LogicTypeEntity? type, bool isGetter})> entries;
@@ -627,7 +677,8 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   String logicTypeString() => 'struct $nameWithParameters';
 
   LogicStructTypeEntity(
-      super.rootNode, this.parameters, this.name, this.entries);
+      super.rootNode, this.parameters, String name, this.entries)
+      : super(name: name);
 
   @override
   bool eq(Entity other) {
@@ -637,9 +688,9 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   }
 
   @override
-  LogicStructEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable) {
-    return LogicStructEntity.named(rootNode, timing, assignable, name, this);
+  LogicStructEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return LogicStructEntity.named(rootNode, timing, assignability, name, this);
   }
 
   @override
@@ -651,7 +702,7 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
 
 class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
   @override
-  final String name;
+  String get name => super.name!;
   @override
   final List<(String, Entity)> parameters;
   final Map<String, LogicTypeEntity?> variants;
@@ -659,12 +710,13 @@ class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
   String logicTypeString() => 'union $nameWithParameters';
 
   LogicUnionTypeEntity(
-      super.rootNode, this.parameters, this.name, this.variants);
+      super.rootNode, this.parameters, String name, this.variants)
+      : super(name: name);
 
   @override
-  LogicUnionEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable) {
-    return LogicUnionEntity.named(rootNode, timing, assignable, name, this);
+  LogicUnionEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return LogicUnionEntity.named(rootNode, timing, assignability, name, this);
   }
 
   @override
@@ -681,7 +733,8 @@ class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
   @override
   UnionVariantConstructor? getField(FieldAccessExpression exp) {
     if (variants.containsKey(exp.field)) {
-      return UnionVariantConstructor(this, variants[exp.field]);
+      // TODO: include syntax node of variant declaration
+      return UnionVariantConstructor(null, this, variants[exp.field]);
     } else {
       return null;
     }
@@ -689,14 +742,13 @@ class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
 }
 
 class GenericLogicTypeEntity extends LogicTypeEntity {
-  final String name;
-
-  GenericLogicTypeEntity(super.rootNode, this.name);
+  GenericLogicTypeEntity(super.rootNode, String name) : super(name: name);
 
   @override
-  GenericLogicEntity instantiateNamed(SyntaxNode rootNode,
-      LogicTimingEntity? timing, String name, bool assignable) {
-    return GenericLogicEntity.named(rootNode, timing, assignable, name, this);
+  GenericLogicEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return GenericLogicEntity.named(
+        rootNode, timing, assignability, name, this);
   }
 
   @override
@@ -713,7 +765,7 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
 
   @override
   String logicTypeString() {
-    return name;
+    return name!;
   }
 }
 
@@ -723,7 +775,7 @@ class LogicTimingEntity extends Entity {
 
   final LogicTiming timing;
 
-  LogicTimingEntity(SyntaxNode? rootNode, this.timing) : super(rootNode, false);
+  LogicTimingEntity(super.rootNode, this.timing) : super.unassignable();
 
   @override
   String toString() {
@@ -758,27 +810,18 @@ class LogicTimingEntity extends Entity {
 }
 
 sealed class LogicValEntity extends Entity {
-  final String? name;
   @override
   final MetaType type = LogicValType();
   LogicTypeEntity get logicType;
   final LogicTimingEntity? timing;
 
-  LogicValEntity.named(SyntaxNode super.rootNode, this.timing, super.assignable,
-      String this.name);
+  LogicValEntity.named(
+      SyntaxNode super.rootNode, this.timing, super.assignability, super.name);
 
   LogicValEntity.unnamed(
-    SyntaxNode rootNode,
+    SyntaxNode super.rootNode,
     this.timing,
-  )   : name = null,
-        super(rootNode, false);
-
-  void setAssigned() {
-    assert(assignable);
-    assert(!assigned);
-    // TODO: this will need to support assignments that only happen in a certain branch
-    assigned = true;
-  }
+  ) : super.unassignable();
 
   // This is the actual operation logic, the public function also checks the cycle
   LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other);
@@ -824,7 +867,7 @@ class LogicBitsEntity extends LogicValEntity {
   @override
   final LogicBitsTypeEntity logicType;
 
-  LogicBitsEntity.named(super.rootNode, super.timing, super.assignable,
+  LogicBitsEntity.named(super.rootNode, super.timing, super.assignability,
       super.name, this.logicType)
       : super.named();
   LogicBitsEntity.unnamed(super.rootNode, super.timing, this.logicType)
@@ -928,7 +971,7 @@ class LogicIntEntity extends LogicBitsEntity {
   LogicIntEntity.named(
     super.rootNode,
     super.timing,
-    super.assignable,
+    super.assignability,
     super.name,
     LogicIntTypeEntity super.logicType,
   ) : super.named();
@@ -991,7 +1034,7 @@ class LogicEnumEntity extends LogicValEntity {
   LogicEnumEntity.named(
     super.rootNode,
     super.timing,
-    super.assignable,
+    super.assignability,
     super.name,
     this.logicType,
   ) : super.named();
@@ -1026,13 +1069,13 @@ class LogicStructEntity extends LogicValEntity {
   LogicStructEntity.named(
     super.rootNode,
     super.timing,
-    super.assignable,
+    super.assignability,
     super.name,
     this.logicType,
   )   : entries = logicType.entries.map((fieldName, v) => MapEntry(
             fieldName,
             v.type?.instantiateNamed(rootNode, timing, "${name}_$fieldName",
-                assignable && !v.isGetter))),
+                (assignability is Assignable) && !v.isGetter))),
         super.named();
 
   LogicStructEntity.unnamed(
@@ -1061,7 +1104,7 @@ class LogicUnionEntity extends LogicValEntity {
   LogicUnionEntity.named(
     super.rootNode,
     super.timing,
-    super.assignable,
+    super.assignability,
     super.name,
     this.logicType,
   ) : super.named();
@@ -1085,7 +1128,7 @@ class GenericLogicEntity extends LogicValEntity {
   GenericLogicEntity.named(
     super.rootNode,
     super.timing,
-    super.assignable,
+    super.assignability,
     super.name,
     this.logicType,
   ) : super.named();
@@ -1101,10 +1144,10 @@ class GenericLogicEntity extends LogicValEntity {
 
 bool checkAssignability(
     List<NeoSymError> errors, LogicValEntity target, SyntaxNode rootNode) {
-  if (!target.assignable) {
+  if (target.assignability is! Assignable) {
     errors.add(NonAssignable(rootNode, target.name));
     return false;
-  } else if (target.assigned) {
+  } else if (!target.assignability.assignable()) {
     errors.add(MultiAssignment(rootNode, target.name));
     return false;
   } else {

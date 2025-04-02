@@ -99,10 +99,8 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
       if (fnExp is FieldAccessExpression && fnExp.base == null) {
         // Inferring union variants
         if (logicTypeHint is LogicUnionTypeEntity) {
-          if (logicTypeHint.variants.containsKey(fnExp.field)) {
-            fn = UnionVariantConstructor(
-                logicTypeHint, logicTypeHint.variants[fnExp.field]);
-          } else {
+          fn = logicTypeHint.getField(fnExp);
+          if (fn == null) {
             errors.add(UnknownField(fnExp, logicTypeHint.logicTypeString()));
             return null;
           }
@@ -285,7 +283,8 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
       final LogicStructEntity ret;
       // TODO: How do we determine/validate timing?
       if (targetName != null) {
-        ret = struct.instantiateNamed(exp, null, targetName, false);
+        ret = struct.instantiateNamed(exp, null, targetName, false)
+            as LogicStructEntity;
       } else {
         ret = struct.instantiateUnnamed(exp, null);
       }

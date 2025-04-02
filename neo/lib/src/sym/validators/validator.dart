@@ -12,6 +12,7 @@ sealed class UserTypeValidator {
   final Scope fileScope;
   final List<NeoSymError> errors = [];
   late final List<(ParameterDeclaration, MetaType?)> parameters;
+  SyntaxNode get rootNode;
 
   UserTypeValidator(this.fileScope, List<ParameterDeclaration> parameters) {
     this.parameters = resolveParams(errors, parameters);
@@ -47,6 +48,7 @@ sealed class UserTypeValidator {
       return instantiateFn([]);
     } else {
       return MemoizedFnVal(
+          rootNode,
           // TODO: remove the ! once functions are refactored to support null (invalid) types in args
           parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
           returnType,
@@ -57,6 +59,8 @@ sealed class UserTypeValidator {
 
 class StructValidator extends UserTypeValidator {
   final ParsedStruct struct;
+  @override
+  SyntaxNode get rootNode => struct;
   // Fields that fail symbolic checking will be nullified in this map to prevent
   // errors upon instantiation
   final entries = <String, ({Expression? exp, bool isGetter})>{};
@@ -107,6 +111,8 @@ class StructValidator extends UserTypeValidator {
 
 class UnionValidator extends UserTypeValidator {
   final ParsedUnion union;
+  @override
+  SyntaxNode get rootNode => union;
   // Fields that fail symbolic checking will be nullified in this list to prevent
   // errors upon instantiation
   final entries = <(String, Expression?)>[];
@@ -149,6 +155,8 @@ class UnionValidator extends UserTypeValidator {
 
 class InterfaceValidator extends UserTypeValidator {
   final ParsedInterface interface;
+  @override
+  SyntaxNode get rootNode => interface;
   // Fields that fail symbolic checking will be excluded from this map to
   // prevent errors upon instantiation
   final entries = <String,

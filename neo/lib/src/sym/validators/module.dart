@@ -112,7 +112,8 @@ class ModuleValidator {
                 final assignments = _checkConditionalAssignments(
                     modScope, statement.exp, clock, null);
                 for (final assignment in assignments) {
-                  assignment.setAssigned();
+                  // _checkConditionalAssignments shouldn't return any illegal assignments
+                  (assignment.assignability as Assignable).setAssigned();
                 }
             }
           case ModuleInstantiationStatement():
@@ -193,7 +194,7 @@ class ModuleValidator {
                 // We don't want this assignment to be included in the returned
                 // assignments since the target is local to this block
                 assignments.remove(newLogic);
-                newLogic.setAssigned();
+                (newLogic.assignability as Assignable).setAssigned();
               }
             case LetStatement():
               newScope[statement.ident.value] = resolveBasicExpression(
@@ -349,7 +350,7 @@ class ModuleValidator {
     checkAssignmentTiming(errors, valueNode, target, value);
     checkLogictypeMatch(errors, target.logicType, value.logicType, valueNode);
     if (checkAssignability(errors, target, rootNode)) {
-      target.setAssigned();
+      (target.assignability as Assignable).setAssigned();
     }
   }
 }
