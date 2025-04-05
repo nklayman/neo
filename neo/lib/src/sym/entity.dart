@@ -103,14 +103,19 @@ class Unassignable extends Assignability {
   bool assignable() => false;
 }
 
-class Assignable extends Assignability {
+sealed class Assignable extends Assignability {
+  void setAssigned();
+}
+
+class SingleAssignment extends Assignable {
   bool assigned = false;
 
-  Assignable(String name);
+  SingleAssignment(String name);
 
   @override
   bool assignable() => !assigned;
 
+  @override
   void setAssigned() {
     assigned = true;
   }
@@ -131,6 +136,38 @@ class Assignable extends Assignability {
   // }
 }
 
+class ArrayAssignment {
+  final assignments = <Expr>[];
+
+  bool assignable(Expr idx) {
+    for (final assignment in assignments) {
+      if (!(neoContext.exprValidity(idx.notEq(assignment)))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void setAssigned(Expr idx) {
+    assignments.add(idx);
+  }
+}
+
+class ArrayElementAssignment extends Assignable {
+  final ArrayAssignment assignment;
+  final Expr index;
+
+  ArrayElementAssignment(this.assignment, this.index);
+
+  @override
+  bool assignable() => assignment.assignable(index);
+
+  @override
+  void setAssigned() {
+    assignment.setAssigned(index);
+  }
+}
+
 sealed class Entity {
   MetaType get type;
   final SyntaxNode? rootNode;
@@ -141,7 +178,7 @@ sealed class Entity {
 
   Entity(this.rootNode, this.assignability, this.name);
   Entity.assignable(SyntaxNode this.rootNode, String this.name)
-      : assignability = Assignable(name);
+      : assignability = SingleAssignment(name);
   Entity.unassignable(this.rootNode, {this.name})
       : assignability = Unassignable();
 
@@ -568,11 +605,11 @@ sealed class LogicTypeEntity extends Entity {
 
   LogicValEntity instantiateNamed(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, bool assignable) {
-    return _instantiateNamed(
-        rootNode, timing, name, assignable ? Assignable(name) : Unassignable());
+    return instantiateNamedAssignability(rootNode, timing, name,
+        assignable ? SingleAssignment(name) : Unassignable());
   }
 
-  LogicValEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicValEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability);
 
   LogicValEntity instantiateUnnamed(
@@ -596,7 +633,7 @@ class LogicBitsTypeEntity extends ConcreteLogicTypeEntity {
         super(null);
 
   @override
-  LogicBitsEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicBitsEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return LogicBitsEntity.named(rootNode, timing, assignability, name, this);
   }
@@ -624,7 +661,7 @@ class LogicIntTypeEntity extends LogicBitsTypeEntity {
   LogicIntTypeEntity(super.rootNode, super.width);
 
   @override
-  LogicIntEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicIntEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return LogicIntEntity.named(rootNode, timing, assignability, name, this);
   }
@@ -659,7 +696,7 @@ class LogicEnumTypeEntity extends ConcreteLogicTypeEntity {
       : width = rootNode.values.values.fold(0, max).bitLength;
 
   @override
-  LogicEnumEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicEnumEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return LogicEnumEntity.named(rootNode, timing, assignability, name, this);
   }
@@ -709,7 +746,7 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   }
 
   @override
-  LogicStructEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicStructEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return LogicStructEntity.named(rootNode, timing, assignability, name, this);
   }
@@ -732,7 +769,7 @@ class LogicArrayTypeEntity extends LogicTypeEntity {
       'Array(${elementType.logicTypeString()}, ${simplify(length)})';
 
   @override
-  LogicArrayEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicArrayEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return LogicArrayEntity.named(rootNode, timing, assignability, name, this);
   }
@@ -765,7 +802,7 @@ class LogicUnionTypeEntity extends LogicTypeEntity with UserDefinedType {
       : super(name: name);
 
   @override
-  LogicUnionEntity _instantiateNamed(SyntaxNode rootNode,
+  LogicUnionEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return LogicUnionEntity.named(rootNode, timing, assignability, name, this);
   }
@@ -796,7 +833,7 @@ class GenericLogicTypeEntity extends LogicTypeEntity {
   GenericLogicTypeEntity(super.rootNode, String name) : super(name: name);
 
   @override
-  GenericLogicEntity _instantiateNamed(SyntaxNode rootNode,
+  GenericLogicEntity instantiateNamedAssignability(SyntaxNode rootNode,
       LogicTimingEntity? timing, String name, Assignability assignability) {
     return GenericLogicEntity.named(
         rootNode, timing, assignability, name, this);
@@ -1155,6 +1192,7 @@ mixin Indexable on Entity {
 
 class LogicArrayEntity extends LogicValEntity with Indexable {
   LogicTypeEntity get elementType => logicType.elementType;
+  ArrayAssignment? assignment;
 
   @override
   final LogicArrayTypeEntity logicType;
@@ -1165,7 +1203,8 @@ class LogicArrayEntity extends LogicValEntity with Indexable {
     super.assignability,
     super.name,
     this.logicType,
-  ) : super.named();
+  )   : assignment = assignability is Assignable ? ArrayAssignment() : null,
+        super.named();
 
   LogicArrayEntity.unnamed(
     super.rootNode,
@@ -1179,7 +1218,18 @@ class LogicArrayEntity extends LogicValEntity with Indexable {
         and(i.z3Expr >= IntNumeral.zero, i.z3Expr < logicType.length))) {
       return null;
     }
-    return elementType.instantiateUnnamed(exp, timing);
+    if (name != null) {
+      final Assignability assignability;
+      if (assignment != null) {
+        assignability = ArrayElementAssignment(assignment!, i.z3Expr);
+      } else {
+        assignability = Unassignable();
+      }
+      return elementType.instantiateNamedAssignability(
+          exp, timing, "${name}_$i", assignability);
+    } else {
+      return elementType.instantiateUnnamed(exp, timing);
+    }
   }
 
   @override

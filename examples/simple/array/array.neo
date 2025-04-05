@@ -11,4 +11,5 @@ module Arr(t: Timing, len: Nat) {
 } {
   logic data(t): Array(Bits(8), len);
   assign rdata = Reg(data.select(raddr));
+  assign data[len - 1] = 0#8;
 }

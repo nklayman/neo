@@ -66,7 +66,7 @@ class MultiAssignment extends NeoSymError {
   MultiAssignment(SyntaxNode rootNode, String? name)
       : super._(
             'Multi assignment',
-            'Logic value ${name == null ? "" : "\"$name\" "}has already been assigned.',
+            'Logic value ${name == null ? "" : "\"$name\" "}may have already been assigned.',
             rootNode,
             1);
 }
