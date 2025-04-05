@@ -35,6 +35,12 @@ class Scope {
           (errors, exp, args, name) =>
               LogicIntTypeEntity(exp, (args[0] as NatEntity).z3Expr),
           name: "Int"),
+      "Array": NativeFunctionEntity(
+          [("element_type", LTType()), ("length", NatType())],
+          LTType(),
+          (errors, exp, args, name) => LogicArrayTypeEntity(
+              exp, args[0] as LogicTypeEntity, (args[1] as NatEntity).z3Expr),
+          name: "Array"),
       "Reg": NativeFunctionEntity([("value", LogicValType())], LogicValType(),
           (errors, exp, args, name) {
         final val = args[0] as LogicValEntity;
@@ -54,6 +60,10 @@ class Scope {
             SingleCycleTiming(
                 TimingTrigger(name ?? "unnamed_trigger"), IntNumeral.zero));
       }, name: "Timing"),
+      "clog2": NativeFunctionEntity([("value", NatType())], NatType(),
+          (errors, exp, args, name) {
+        return (args[0] as NatEntity).clog2(exp, name);
+      }, name: "clog2"),
     });
   }
 
@@ -539,6 +549,17 @@ class NatEntity extends Entity {
     return other is NatEntity &&
         neoContext.exprValidity(z3Expr.eq(other.z3Expr));
   }
+
+  NatEntity clog2(SyntaxNode exp, String? name) {
+    final simple = simplify(z3Expr);
+    if (simple is IntNumeral) {
+      final val = simple.value.toInt();
+      assert(val > 0);
+      return NatEntity(exp, IntNumeral.from((val - 1).bitLength));
+    } else {
+      return NatEntity(exp, neoContext.clog2.call(z3Expr));
+    }
+  }
 }
 
 sealed class LogicTypeEntity extends Entity {
@@ -697,6 +718,36 @@ class LogicStructTypeEntity extends ConcreteLogicTypeEntity
   LogicStructEntity instantiateUnnamed(
       SyntaxNode rootNode, LogicTimingEntity? timing) {
     return LogicStructEntity.unnamed(rootNode, timing, this);
+  }
+}
+
+class LogicArrayTypeEntity extends LogicTypeEntity {
+  final LogicTypeEntity elementType;
+  final Expr length;
+
+  LogicArrayTypeEntity(super.rootNode, this.elementType, this.length);
+
+  @override
+  String logicTypeString() =>
+      'Array(${elementType.logicTypeString()}, ${simplify(length)})';
+
+  @override
+  LogicArrayEntity _instantiateNamed(SyntaxNode rootNode,
+      LogicTimingEntity? timing, String name, Assignability assignability) {
+    return LogicArrayEntity.named(rootNode, timing, assignability, name, this);
+  }
+
+  @override
+  LogicArrayEntity instantiateUnnamed(
+      SyntaxNode rootNode, LogicTimingEntity? timing) {
+    return LogicArrayEntity.unnamed(rootNode, timing, this);
+  }
+
+  @override
+  bool eq(Object other) {
+    return other is LogicArrayTypeEntity &&
+        neoContext.exprValidity(other.length.eq(length)) &&
+        other.elementType.eq(elementType);
   }
 }
 
@@ -1094,6 +1145,108 @@ class LogicStructEntity extends LogicValEntity {
   @override
   LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {
     return null;
+  }
+}
+
+mixin Indexable on Entity {
+  // TODO: we need to be able to index 0, so nats don't work
+  LogicValEntity? index(NatEntity i, IndexExpression exp);
+}
+
+class LogicArrayEntity extends LogicValEntity with Indexable {
+  LogicTypeEntity get elementType => logicType.elementType;
+
+  @override
+  final LogicArrayTypeEntity logicType;
+
+  LogicArrayEntity.named(
+    super.rootNode,
+    super.timing,
+    super.assignability,
+    super.name,
+    this.logicType,
+  ) : super.named();
+
+  LogicArrayEntity.unnamed(
+    super.rootNode,
+    super.timing,
+    this.logicType,
+  ) : super.unnamed();
+
+  @override
+  LogicValEntity? index(NatEntity i, IndexExpression exp) {
+    if (!neoContext.exprValidity(
+        and(i.z3Expr >= IntNumeral.zero, i.z3Expr < logicType.length))) {
+      return null;
+    }
+    return elementType.instantiateUnnamed(exp, timing);
+  }
+
+  @override
+  LogicValEntity? _operation(OperatorExpression exp, LogicValEntity other) {
+    return null;
+  }
+
+  @override
+  Entity? getField(FieldAccessExpression exp) {
+    return switch (exp.field) {
+      // "map" => NativeFnVal([
+      //     ("fn", FnType([(LogicValType(elementType))], LogicValType(null)))
+      //   ], LogicValType(null), (errors, args) {
+      //     final fn = args[0] as UserFnVal;
+
+      //     // We need to run the first iteration separately to determine the resulting array type
+      //     final first = fn.call(errors, [index(0)]) as LogicVal?;
+      //     if (first == null) {
+      //       return null;
+      //     }
+      //     final newType = LogicArrayType(first.logicType, len);
+      //     final mapped = newType.instantiate("${logic.name}_mapped");
+      //     mapped.logic.elements[0] <= first.logic;
+      //     for (var i = 1; i < len; i++) {
+      //       final newElement = fn.call(errors, [index(i)]) as LogicVal?;
+      //       if (newElement != null) {
+      //         if (newElement.isTypeEquivalent(first)) {
+      //           mapped.logic.elements[i] <= newElement.logic;
+      //         } else {
+      //           // TODO: do we want to indicate the iteration that caused the failure?
+      //           errors.add(IncorrectType(
+      //               fn.body, first.typeString, newElement.typeString));
+      //         }
+      //       }
+      //     }
+      //     return mapped;
+      //   }),
+      "select" =>
+        NativeFunctionEntity([("index", LogicValType())], LogicValType(),
+            // Will result in cleaner SV generation
+            (errors, exp, args, name) {
+          final index = (args[0] as LogicValEntity);
+          if (!index.logicType.eq(LogicBitsTypeEntity(rootNode,
+              NatEntity(rootNode, logicType.length).clog2(exp, null).z3Expr))) {
+            throw [
+              ArgumentInvariantException(
+                  0, "Index must be Bits(clog2(array len))")
+            ];
+          }
+          if (index.timing != null && timing != null) {
+            if (!(timing!.eq(index.timing!))) {
+              throw [
+                ArgumentInvariantException(
+                    0, "Index and array must have same timing")
+              ];
+            }
+          }
+          if (name != null) {
+            // TODO: assignable array elements
+            return elementType.instantiateNamed(
+                exp, timing, "${name}_$index", false);
+          } else {
+            return elementType.instantiateUnnamed(exp, timing);
+          }
+        }),
+      _ => null,
+    };
   }
 }
 

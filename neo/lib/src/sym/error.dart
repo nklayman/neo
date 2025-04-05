@@ -271,3 +271,15 @@ class InvalidTopLevelExpression extends NeoSymError {
             rootNode,
             1);
 }
+
+class IndexNotSupported extends NeoSymError {
+  IndexNotSupported(SyntaxNode rootNode, String type)
+      : super._('Index not supported',
+            'Indexing is not supported for type $type.', rootNode, 1);
+}
+
+class IndexOutOfBounds extends NeoSymError {
+  IndexOutOfBounds(SyntaxNode rootNode, NatEntity index)
+      : super._('Index out of bounds', 'Index $index may be out of bounds.',
+            rootNode, 1);
+}

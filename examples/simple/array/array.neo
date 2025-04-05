@@ -1,0 +1,14 @@
+@top
+module Top(t: Timing) {} {
+  mod arr = Arr(t, 32);
+  assign arr.raddr = 3#5;
+  logic data(t+1): Bits(8) = arr.rdata;
+}
+
+module Arr(t: Timing, len: Nat) {
+  input raddr(t): Bits(clog2(len)),
+  output rdata(t+1): Bits(8),
+} {
+  logic data(t): Array(Bits(8), len);
+  assign rdata = Reg(data.select(raddr));
+}

@@ -289,6 +289,25 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         ret = struct.instantiateUnnamed(exp, null);
       }
       return ret;
+    case IndexExpression():
+      final base =
+          _resolveBasicExpressionUntyped(errors, scope, exp.base, null, null);
+      final index =
+          resolveBasicExpression<NatEntity>(errors, scope, exp.index, null);
+      if (index == null || base == null) {
+        return null;
+      }
+      if (base is! Indexable) {
+        errors.add(IndexNotSupported(exp, base.typeString));
+        return null;
+      } else {
+        final ret = base.index(index, exp);
+        if (ret == null) {
+          errors.add(IndexOutOfBounds(exp, index));
+        }
+        return ret;
+      }
+
     default:
       throw UnimplementedError();
   }
