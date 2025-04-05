@@ -39,7 +39,7 @@ VariableScope makeDefaultScope() {
       return LogicTupleType(args.cast());
     }),
     "clog2": NativeFnVal([("value", NatType())], NatType(),
-        (_, args) => NatVal((args[0] as NatVal).value.bitLength)),
+        (_, args) => NatVal(((args[0] as NatVal).value - 1).bitLength)),
     "Timing": NativeFnVal([], LogicTimingType(), (_, args) => LogicTimingVal()),
   };
   return base;
