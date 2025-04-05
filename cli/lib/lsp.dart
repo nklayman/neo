@@ -139,7 +139,7 @@ Diagnostic _convertParseErrorToDiagnostic(ParseError error) {
         character: error.location.end.column,
       ),
     ),
-    message: error.message,
+    message: "${error.title}\n${error.message}",
     severity: DiagnosticSeverity.Error,
   );
 }
@@ -156,7 +156,7 @@ Diagnostic _convertInstantiationErrorToDiagnostic(NeoSymError error) {
         character: error.rootNode.span.end.column,
       ),
     ),
-    message: error.message,
+    message: "${error.title}\n${error.message}",
     severity: DiagnosticSeverity(error.severity),
   );
 }
