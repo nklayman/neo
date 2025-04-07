@@ -39,11 +39,11 @@
 				},
 				{
 				"name": "keyword.declaration.neo",
-				"match": "\\b(module|enum|struct|interface|union|import|from)\\b"
+				"match": "\\b(module|enum|struct|interface|union|import|from|where)\\b"
 				},
 				{
 				"name": "storage.type.neo",
-				"match": "\\b(input|output|logic|mod|provides|consumes|get)\\b"
+				"match": "\\b(input|output|logic|mod|provides|consumes|get|let)\\b"
 				},
 				{
 				"name": "keyword.cast.neo",
@@ -52,12 +52,6 @@
 			]
 		},
 		"type-identifier": {
-			"patterns": [
-				{
-					"match": "(?<!\\$)\\b(bits|int|clock|nat)\\b(?!\\$)",
-					"name": "support.type.primitive.neo"
-				}
-			]
 		},
 		"module-identifier": {
 			"patterns": [
