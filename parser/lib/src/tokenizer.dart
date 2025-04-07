@@ -29,7 +29,8 @@ class Tokenizer implements Iterator<Token> {
     errors.add(UnexpectedToken(actual ?? current, expected));
   }
 
-  void commaSeparateUntil(Symbol end, void Function() callback) {
+  void commaSeparateUntil(Symbol end, void Function() callback,
+      {bool takeEnd = true}) {
     while (current is! SymbolToken || (current as SymbolToken).symbol != end) {
       if (current is EndOfFile) {
         break;
@@ -41,7 +42,7 @@ class Tokenizer implements Iterator<Token> {
       }
       takeIfSymbol(Symbol.comma);
     }
-    requireSymbol(end);
+    requireSymbol(end, moveNext: takeEnd);
   }
 
   bool isAfterParenthesis(Symbol symbol) {
@@ -88,8 +89,13 @@ class Tokenizer implements Iterator<Token> {
       final token = current;
 
       if (token is SymbolToken) {
-        if ([Symbol.leftBrace, Symbol.leftParenthesis, Symbol.leftBracket]
-            .contains(token.symbol)) {
+        if (braceCount == 0 && terminators.contains(token.symbol)) {
+          break;
+        } else if ([
+          Symbol.leftBrace,
+          Symbol.leftParenthesis,
+          Symbol.leftBracket
+        ].contains(token.symbol)) {
           braceStack.addLast(token.symbol);
         } else if ([
           Symbol.rightBrace,
@@ -103,8 +109,6 @@ class Tokenizer implements Iterator<Token> {
               braceStack.removeLast();
             }
           }
-        } else if (braceCount == 0 && terminators.contains(token.symbol)) {
-          break;
         }
       }
 
@@ -134,19 +138,21 @@ class Tokenizer implements Iterator<Token> {
     return true;
   }
 
-  bool takeIfSymbol(Symbol symbol) {
+  bool takeIfSymbol(Symbol symbol, {bool moveNext = true}) {
     final token = current;
 
     if (token is SymbolToken && token.symbol == symbol) {
-      moveNext();
+      if (moveNext) {
+        this.moveNext();
+      }
       return true;
     }
 
     return false;
   }
 
-  bool requireSymbol(Symbol symbol) {
-    if (!takeIfSymbol(symbol)) {
+  bool requireSymbol(Symbol symbol, {bool moveNext = true}) {
+    if (!takeIfSymbol(symbol, moveNext: moveNext)) {
       unexpected(symbol);
       return false;
     }

@@ -201,7 +201,7 @@ class MemoizedFnVal extends FnVal {
 
 Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
     VariableScope fileScope, ParameterizableType declaration) {
-  final parameters = declaration.parameters;
+  final parameters = declaration.parameters.parameters;
 
   Val instantiate(List<Val> args) {
     final namedParameters =
@@ -225,7 +225,8 @@ Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
     // If there are no paraemeters, we just instantiate the type here and return it
     return instantiate([]);
   } else {
-    final (resolved, hasInvalidParameter) = resolveParams(errors, parameters);
+    final (resolved, hasInvalidParameter) =
+        resolveParams(errors, declaration.parameters.parameters);
 
     return hasInvalidParameter
         ? null

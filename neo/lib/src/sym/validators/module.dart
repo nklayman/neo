@@ -10,13 +10,15 @@ import 'package:neo_parser/neo_parser.dart';
 class ModuleHeader {
   final ParsedModule module;
   late final List<(ParameterDeclaration, MetaType?)> parameters;
+  final List<InvariantDeclaration> invariants;
   // TODO: invalid parameters won't appear in the parameters list, which means
   // instantitations could have lots of unecessary errors. It'd be better to
   // have null entries in the list so valid parameters aren't moved around
   late final bool hasInvalidParameter;
 
-  ModuleHeader(List<NeoSymError> errors, Scope fileScope, this.module) {
-    parameters = resolveParams(errors, module.parameters);
+  ModuleHeader(List<NeoSymError> errors, Scope fileScope, this.module)
+      : invariants = module.parameters.invariants {
+    parameters = resolveParams(errors, module.parameters.parameters);
   }
 }
 
@@ -31,7 +33,8 @@ class ModuleValidator {
     neoContext.s.push();
 
     try {
-      final modScope = fileScope.cloneWithSymbolicParameters(header.parameters);
+      final modScope = fileScope.cloneWithSymbolicParameters(
+          errors, header.parameters, header.invariants);
       modScope["connect"] = InterfaceInstanceEntity.makeConnectFn(this);
 
       for (final io in header.module.io) {

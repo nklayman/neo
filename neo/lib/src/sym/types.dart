@@ -129,6 +129,17 @@ class NatType implements MetaType {
   int get hashCode => 0;
 }
 
+class BoolType implements MetaType {
+  @override
+  String get typeString => 'Bool';
+
+  @override
+  bool operator ==(Object other) => other is BoolType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class ClockType implements MetaType {
   @override
   String get typeString => 'Clock';

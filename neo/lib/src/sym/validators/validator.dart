@@ -1,8 +1,8 @@
-import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/expression_resolution.dart';
+import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/timing.dart';
 import 'package:neo/src/sym/types.dart';
 import 'package:neo_parser/neo_parser.dart';
@@ -12,46 +12,54 @@ sealed class UserTypeValidator {
   final Scope fileScope;
   final List<NeoSymError> errors = [];
   late final List<(ParameterDeclaration, MetaType?)> parameters;
+  final List<InvariantDeclaration> invariants;
   SyntaxNode get rootNode;
+  String get name;
 
-  UserTypeValidator(this.fileScope, List<ParameterDeclaration> parameters) {
-    this.parameters = resolveParams(errors, parameters);
+  UserTypeValidator(this.fileScope, ParameterBlock parameters)
+      : invariants = parameters.invariants {
+    this.parameters = resolveParams(errors, parameters.parameters);
   }
 
   @nonVirtual
   void validate() {
+    neoContext.s.push();
     errors.clear();
     final symbolicParamScope =
-        fileScope.cloneWithSymbolicParameters(parameters);
+        fileScope.cloneWithSymbolicParameters(errors, parameters, invariants);
     _validate(symbolicParamScope);
+    neoContext.s.pop();
   }
 
   void _validate(Scope symbolicParamScope);
 
-  Entity _build(List<(String, Entity)> namedArgs, Scope scope);
+  Entity _build(List<(String, Entity)> namedParameters, Scope scope);
 
   MetaType get returnType => LTType();
 
   Entity makeFnOrInstantiate() {
-    Entity instantiateFn(List<Entity> args) {
-      final namedArgs =
-          args.mapIndexed((i, v) => (parameters[i].$1.name.value, v)).toList();
-      final scope = fileScope.clone();
-      for (final (name, val) in namedArgs) {
-        scope[name] = val;
-      }
-      return _build(namedArgs, scope);
+    Entity instantiateFn(Scope scope) {
+      // This list is used for printing the name of the instantiated type so that it includes parameters
+      final namedParameters = parameters
+          .map((v) => v.$1.name.value)
+          .map((name) => (name, scope[name]!))
+          .toList();
+      return _build(namedParameters, scope);
     }
 
     if (parameters.isEmpty) {
       // If there are no parameters, we just instantiate the type here and return it
-      return instantiateFn([]);
+      // TODO: are there concerns with not cloning the scope? I don't think so
+      return instantiateFn(fileScope);
     } else {
-      return MemoizedFnVal(
+      return MemoizedFunctionEntity(
           rootNode,
+          name,
           // TODO: remove the ! once functions are refactored to support null (invalid) types in args
           parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
           returnType,
+          fileScope,
+          invariants,
           instantiateFn);
     }
   }
@@ -61,6 +69,8 @@ class StructValidator extends UserTypeValidator {
   final ParsedStruct struct;
   @override
   SyntaxNode get rootNode => struct;
+  @override
+  String get name => struct.name;
   // Fields that fail symbolic checking will be nullified in this map to prevent
   // errors upon instantiation
   final entries = <String, ({Expression? exp, bool isGetter})>{};
@@ -95,7 +105,8 @@ class StructValidator extends UserTypeValidator {
   }
 
   @override
-  LogicStructTypeEntity _build(List<(String, Entity)> namedArgs, Scope scope) {
+  LogicStructTypeEntity _build(
+      List<(String, Entity)> namedParameters, Scope scope) {
     final errors = <NeoSymError>[];
     final resolvedEntries = entries.map((key, value) {
       final type = resolveBasicExpression<LogicTypeEntity>(
@@ -105,7 +116,7 @@ class StructValidator extends UserTypeValidator {
     // Symbolic validation should ensure that no entry fails to resolve
     assert(errors.isEmpty);
     return LogicStructTypeEntity(
-        struct, namedArgs, struct.name, resolvedEntries);
+        struct, namedParameters, struct.name, resolvedEntries);
   }
 }
 
@@ -113,6 +124,8 @@ class UnionValidator extends UserTypeValidator {
   final ParsedUnion union;
   @override
   SyntaxNode get rootNode => union;
+  @override
+  String get name => union.name;
   // Fields that fail symbolic checking will be nullified in this list to prevent
   // errors upon instantiation
   final entries = <(String, Expression?)>[];
@@ -137,7 +150,8 @@ class UnionValidator extends UserTypeValidator {
   }
 
   @override
-  LogicUnionTypeEntity _build(List<(String, Entity)> namedArgs, Scope scope) {
+  LogicUnionTypeEntity _build(
+      List<(String, Entity)> namedParameters, Scope scope) {
     final errors = <NeoSymError>[];
     final resolvedEntries = Map.fromEntries(entries.map((e) {
       final (name, typeExp) = e;
@@ -149,7 +163,8 @@ class UnionValidator extends UserTypeValidator {
     }));
     // Symbolic validation should ensure that no entry fails to resolve
     assert(errors.isEmpty);
-    return LogicUnionTypeEntity(union, namedArgs, union.name, resolvedEntries);
+    return LogicUnionTypeEntity(
+        union, namedParameters, union.name, resolvedEntries);
   }
 }
 
@@ -157,6 +172,8 @@ class InterfaceValidator extends UserTypeValidator {
   final ParsedInterface interface;
   @override
   SyntaxNode get rootNode => interface;
+  @override
+  String get name => interface.name;
   // Fields that fail symbolic checking will be excluded from this map to
   // prevent errors upon instantiation
   final entries = <String,
@@ -187,7 +204,7 @@ class InterfaceValidator extends UserTypeValidator {
 
   @override
   InterfaceReferenceEntity _build(
-      List<(String, Entity)> namedArgs, Scope scope) {
+      List<(String, Entity)> namedParameters, Scope scope) {
     final errors = <NeoSymError>[];
     final resolvedEntries = entries.map((key, value) {
       final type = resolveBasicExpression<LogicTypeEntity>(
@@ -200,6 +217,6 @@ class InterfaceValidator extends UserTypeValidator {
     // Symbolic validation should ensure that no entry fails to resolve
     assert(errors.isEmpty);
     return InterfaceReferenceEntity(
-        interface, namedArgs, interface.name, resolvedEntries);
+        interface, namedParameters, interface.name, resolvedEntries);
   }
 }

@@ -40,8 +40,8 @@ class NeoCompiler {
           fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
               instantiationErrors, fileScope, parsedItem);
         case ParsedModule():
-          final (parameters, hasInvalidParameter) =
-              resolveParams(instantiationErrors, parsedItem.parameters);
+          final (parameters, hasInvalidParameter) = resolveParams(
+              instantiationErrors, parsedItem.parameters.parameters);
           fileScope[parsedItem.name] = hasInvalidParameter
               ? null
               : ModuleReferenceVal(parsedItem, fileScope, parameters);

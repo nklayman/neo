@@ -1,0 +1,27 @@
+@top
+module Top(t: Timing) {} {
+  mod inv = Inv(4, 4, 8);
+  mod inv2 = Inv2(2, 4);
+}
+
+module Inv(a_width: Nat, b_width: Nat, total_width: Nat)
+  where total_width: total_width == a_width + b_width {
+  input a: Bits(a_width),
+  output b: Bits(b_width),
+  output out: Bits(total_width),
+} {
+  assign out = a ## b;
+}
+
+module Inv2(a_width: Nat, b_width: Nat) {
+  provides intf: Intf(a_width, b_width, a_width + b_width),
+} {
+  assign intf.out = intf.a ## intf.b;
+}
+
+interface Intf(a_width: Nat, b_width: Nat, total_width: Nat)
+  where total_width: total_width == a_width + b_width {
+  input a: Bits(a_width),
+  input b: Bits(b_width),
+  output out: Bits(total_width),
+}

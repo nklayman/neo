@@ -152,6 +152,7 @@ const keywords = [
   'union',
   'match',
   'let',
+  'where',
 ];
 
 class KeywordToken extends Token {

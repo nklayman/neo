@@ -10,7 +10,7 @@ sealed class TopLevelNode extends SyntaxNode {
 }
 
 mixin ParameterizableType on TopLevelNode {
-  List<ParameterDeclaration> get parameters;
+  ParameterBlock get parameters;
 }
 
 class ParsedImportStatement extends TopLevelNode {
@@ -38,7 +38,7 @@ class ParsedEnum extends TopLevelNode {
 
 class ParsedStruct extends TopLevelNode with ParameterizableType {
   @override
-  final List<ParameterDeclaration> parameters;
+  final ParameterBlock parameters;
   final Map<String, Expression> fields;
   final Map<String, ({Expression type, Expression getter})> getters;
 
@@ -55,7 +55,7 @@ class ParsedStruct extends TopLevelNode with ParameterizableType {
 
 class ParsedUnion extends TopLevelNode with ParameterizableType {
   @override
-  final List<ParameterDeclaration> parameters;
+  final ParameterBlock parameters;
   final List<(String, Expression?)> variants;
 
   ParsedUnion(super.name, super.span, this.parameters, this.variants);
@@ -84,22 +84,20 @@ class ParsedInterfaceField extends SyntaxNode {
 
 class ParsedInterface extends TopLevelNode with ParameterizableType {
   @override
-  final List<ParameterDeclaration> parameters;
+  final ParameterBlock parameters;
   final List<ParsedInterfaceField> fields;
 
   ParsedInterface(super.name, super.span, this.parameters, this.fields);
 
   @override
   String toString() {
-    final parameters =
-        this.parameters.isEmpty ? "" : "(${this.parameters.join(", ")})";
     final entries = fields.join(",\n");
     return "interface $name$parameters {\n$entries\n}";
   }
 }
 
 class ParsedModule extends TopLevelNode {
-  final List<ParameterDeclaration> parameters;
+  final ParameterBlock parameters;
   final List<ModuleIO> io;
   final List<Statement> statements;
   final bool isTop;
@@ -109,7 +107,6 @@ class ParsedModule extends TopLevelNode {
 
   @override
   String toString() {
-    var stringified = parameters.join(", ");
-    return "module $name($stringified)";
+    return "module $name$parameters";
   }
 }

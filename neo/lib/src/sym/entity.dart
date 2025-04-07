@@ -74,7 +74,9 @@ class Scope {
   }
 
   Scope cloneWithSymbolicParameters(
-      List<(ParameterDeclaration, MetaType?)> parameters) {
+      List<NeoSymError> errors,
+      List<(ParameterDeclaration, MetaType?)> parameters,
+      List<InvariantDeclaration> invariants) {
     final scope = clone();
     for (final (paramExpr, type) in parameters) {
       final Entity? param = switch (type) {
@@ -90,6 +92,17 @@ class Scope {
       };
       scope[paramExpr.name.value] = param;
     }
+
+    for (final inv in invariants) {
+      for (final cond in inv.conditions) {
+        final value =
+            resolveBasicExpression<BoolEntity>(errors, scope, cond, null);
+        if (value != null) {
+          neoContext.s.add(value.z3Expr);
+        }
+      }
+    }
+
     return scope;
   }
 }
@@ -263,6 +276,49 @@ class NativeFunctionEntity extends FunctionEntity {
   }
 }
 
+// This handles invariant checking and creating a scope from arg values
+sealed class UserFunctionEntity extends FunctionEntity {
+  final Scope capturedScope;
+  final List<InvariantDeclaration> invariants;
+
+  UserFunctionEntity(
+    super.rootNode,
+    String name,
+    super.args,
+    super.returnType,
+    this.capturedScope,
+    this.invariants,
+  ) : super(name: name);
+
+  @override
+  Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      List<Entity> args, String? targetName) {
+    final scope = capturedScope.clone();
+    for (final (i, arg) in args.indexed) {
+      final name = argNames[i];
+      scope[name] = arg;
+    }
+
+    for (final inv in invariants) {
+      for (final cond in inv.conditions) {
+        final value =
+            resolveBasicExpression<BoolEntity>(errors, scope, cond, null)!;
+        if (!neoContext.exprValidity(value.z3Expr)) {
+          final idx = argNames.indexWhere((e) => e == inv.target.value);
+          throw [
+            ArgumentInvariantException(idx, "Invariant condition failed: $cond")
+          ];
+        }
+      }
+    }
+
+    return _call(errors, rootNode, scope, targetName);
+  }
+
+  Entity? _call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      Scope scope, String? targetName);
+}
+
 // This has to exist for the hashmap to work with deep equality
 class FunctionArgumentList {
   final List<Entity> _list;
@@ -291,15 +347,15 @@ class FunctionArgumentList {
   int get hashCode => 0;
 }
 
-class MemoizedFnVal extends FunctionEntity {
-  final Entity Function(List<Entity>) compute;
+class MemoizedFunctionEntity extends UserFunctionEntity {
+  final Entity Function(Scope) compute;
   // This cache isn't for performance, it's so that every generic type
   // instantiation with the same parameters is the same object. This means
   // parameterized logic type equality is just object identicality.
   final Map<FunctionArgumentList, Entity?> _cache = {};
 
-  MemoizedFnVal(
-      super.rootNode, super.parameters, super.returnType, this.compute);
+  MemoizedFunctionEntity(super.rootNode, super.name, super.args,
+      super.returnType, super.capturedScope, super.invariants, this.compute);
 
   @override
   Entity? call(List<NeoSymError> errors, FunctionCallExpression rootNode,
@@ -308,10 +364,16 @@ class MemoizedFnVal extends FunctionEntity {
     if (_cache.containsKey(cacheArgs)) {
       return _cache[cacheArgs];
     } else {
-      final result = compute(args);
+      final result = super.call(errors, rootNode, args, targetName);
       _cache[cacheArgs] = result;
       return result;
     }
+  }
+
+  @override
+  Entity? _call(List<NeoSymError> errors, FunctionCallExpression rootNode,
+      Scope scope, String? targetName) {
+    return compute(scope);
   }
 }
 
@@ -350,26 +412,27 @@ class UnionVariantConstructor extends FunctionEntity {
 
 // TODO: UserFunctionEntity
 
-class ModuleReferenceEntity extends FunctionEntity {
+class ModuleReferenceEntity extends UserFunctionEntity {
   final ModuleHeader header;
-  final Scope fileScope;
 
-  ModuleReferenceEntity(this.header, this.fileScope)
-      // TODO: once functions are refactored to support null (invalid) types in args, we can remove the ! here
+  ModuleReferenceEntity(this.header, Scope fileScope)
       : super(
             header.module,
+            header.module.name,
+            // TODO: once functions are refactored to support null (invalid) types in args, we can remove the ! here
             header.parameters.map((e) => (e.$1.name.value, e.$2!)).toList(),
-            ModuleInstanceType());
+            ModuleInstanceType(),
+            fileScope,
+            header.invariants);
 
   @override
-  ModuleInstanceEntity? call(List<NeoSymError> errors,
-      FunctionCallExpression rootNode, List<Entity> args, String? targetName) {
+  ModuleInstanceEntity? _call(List<NeoSymError> errors,
+      FunctionCallExpression rootNode, Scope scope, String? targetName) {
     if (targetName == null) {
       errors.add(UnboundModule(rootNode));
       return null;
     }
-    return ModuleInstanceEntity(
-        errors, rootNode, header, args, fileScope, targetName);
+    return ModuleInstanceEntity(errors, rootNode, header, scope, targetName);
   }
 }
 
@@ -480,15 +543,9 @@ class ModuleInstanceEntity extends Entity {
   final ModuleHeader header;
 
   ModuleInstanceEntity(List<NeoSymError> errors, super.rootNode, this.header,
-      List<Entity> args, Scope fileScope, String instanceName)
+      Scope scope, String instanceName)
       : io = {},
         super.unassignable() {
-    final scope = fileScope.clone();
-    for (final (i, val) in args.indexed) {
-      final name = header.parameters[i].$1.name.value;
-      scope[name] = val;
-    }
-
     for (final ioEntry in header.module.io) {
       switch (ioEntry) {
         case LogicIO():
@@ -543,7 +600,7 @@ class NatEntity extends Entity {
   }
 
   @override
-  NatEntity? operation(OperatorExpression exp, Entity other) {
+  Entity? operation(OperatorExpression exp, Entity other) {
     // TODO: add check to ensure value doesn't go below 1
     if (other is NatEntity) {
       switch (exp.operator) {
@@ -558,17 +615,17 @@ class NatEntity extends Entity {
         case Operator.modulo:
           return NatEntity(exp, z3Expr % other.z3Expr);
         case Operator.lessThan:
-          return NatEntity(exp, z3Expr < other.z3Expr);
+          return BoolEntity(exp, z3Expr < other.z3Expr);
         case Operator.lessThanOrEqual:
-          return NatEntity(exp, z3Expr <= other.z3Expr);
+          return BoolEntity(exp, z3Expr <= other.z3Expr);
         case Operator.greaterThan:
-          return NatEntity(exp, z3Expr > other.z3Expr);
+          return BoolEntity(exp, z3Expr > other.z3Expr);
         case Operator.greaterThanOrEqual:
-          return NatEntity(exp, z3Expr >= other.z3Expr);
+          return BoolEntity(exp, z3Expr >= other.z3Expr);
         case Operator.equal:
-          return NatEntity(exp, z3Expr.eq(other.z3Expr));
+          return BoolEntity(exp, z3Expr.eq(other.z3Expr));
         case Operator.notEqual:
-          return NatEntity(exp, z3Expr.notEq(other.z3Expr));
+          return BoolEntity(exp, z3Expr.notEq(other.z3Expr));
         default:
           return null;
       }
@@ -596,6 +653,49 @@ class NatEntity extends Entity {
     } else {
       return NatEntity(exp, neoContext.clog2.call(z3Expr));
     }
+  }
+}
+
+class BoolEntity extends Entity {
+  final Expr z3Expr;
+  @override
+  final MetaType type = BoolType();
+
+  BoolEntity(super.rootNode, this.z3Expr) : super.unassignable();
+
+  BoolEntity.named(super.rootNode, super.name)
+      : z3Expr = ConstVar(Sym(name), boolSort),
+        super.assignable();
+
+  @override
+  bool eq(Entity other) {
+    return other is BoolEntity &&
+        neoContext.exprValidity(z3Expr.eq(other.z3Expr));
+  }
+
+  @override
+  String toString() {
+    return simplify(z3Expr).toString();
+  }
+
+  @override
+  BoolEntity? operation(OperatorExpression exp, Entity other) {
+    if (other is BoolEntity) {
+      switch (exp.operator) {
+        case Operator.and:
+          return BoolEntity(exp, and(z3Expr, other.z3Expr));
+        case Operator.or:
+          return BoolEntity(exp, or(z3Expr, other.z3Expr));
+        case Operator.bitXor:
+          return BoolEntity(exp, xor(z3Expr, other.z3Expr));
+        case Operator.equal:
+          return BoolEntity(exp, z3Expr.eq(other.z3Expr));
+        case Operator.notEqual:
+          return BoolEntity(exp, z3Expr.notEq(other.z3Expr));
+        case _:
+      }
+    }
+    return null;
   }
 }
 

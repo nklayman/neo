@@ -457,9 +457,10 @@ class Parser {
     return null;
   }
 
-  List<ParameterDeclaration> _parseParameters() {
+  ParameterBlock _parseParameters() {
     // TODO: named, optional parameters like dart has for functions
     final parameters = <ParameterDeclaration>[];
+    final start = _tokenizer.current.span;
 
     if (_tokenizer.takeIfSymbol(Symbol.leftParenthesis)) {
       _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
@@ -480,11 +481,38 @@ class Parser {
         }
       });
     }
-    return parameters;
+
+    final invariants = <InvariantDeclaration>[];
+
+    if (_tokenizer.takeIfKeyword("where")) {
+      _tokenizer.commaSeparateUntil(Symbol.leftBrace, () {
+        final conditions = <Expression>[];
+        final target = _tokenizer.takeIdent();
+        if (target == null) {
+          return;
+        }
+        _tokenizer.requireSymbol(Symbol.colon);
+        if (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
+          _tokenizer.commaSeparateUntil(Symbol.rightBracket, () {
+            final condition = _parseExpression();
+            conditions.add(condition);
+          });
+        } else {
+          final condition = _parseExpression(stopAtBrace: true);
+          conditions.add(condition);
+        }
+        invariants.add(InvariantDeclaration(
+            spanToEnd(target.span), IdentifierExpression(target), conditions));
+      }, takeEnd: false);
+    }
+
+    return ParameterBlock(spanToEnd(start), parameters, invariants);
   }
 
   Expression _parseExpression(
-      {stopAtBrace = false, stopAtAssign = false, Operator? prevOperator}) {
+      {bool stopAtBrace = false,
+      bool stopAtAssign = false,
+      Operator? prevOperator}) {
     var left = _parseInnerExpression(stopAtBrace: stopAtBrace);
 
     while (_tokenizer.current is OperatorToken) {
@@ -1113,6 +1141,19 @@ class LogicStatement extends Statement {
   String toString() => "${type.name}${clock != null ? " on $clock" : ""} $exp;";
 }
 
+class ParameterBlock extends SyntaxNode {
+  final List<ParameterDeclaration> parameters;
+
+  final List<InvariantDeclaration> invariants;
+
+  ParameterBlock(super.span, this.parameters, this.invariants);
+
+  @override
+  String toString() {
+    return "(${parameters.join(", ")})${invariants.isEmpty ? '' : ' where ${invariants.join(", ")}'}";
+  }
+}
+
 class ParameterDeclaration extends SyntaxNode {
   final IdentifierExpression name;
 
@@ -1122,4 +1163,15 @@ class ParameterDeclaration extends SyntaxNode {
 
   @override
   String toString() => "$name: $type";
+}
+
+class InvariantDeclaration extends SyntaxNode {
+  final IdentifierExpression target;
+
+  final List<Expression> conditions;
+
+  InvariantDeclaration(super.span, this.target, this.conditions);
+
+  @override
+  String toString() => "$target: ${conditions.join(", ")}";
 }
