@@ -725,15 +725,12 @@ class Parser {
         });
         ret = FunctionCallExpression(spanToEnd(ret), ret, args);
       } else if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
-        final selections = <(int, int?)>[];
+        final selections = <(Expression, Expression?)>[];
         _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
-          final start = _tokenizer.takeNumber();
-          if (start == null) {
-            return;
-          }
-          int? end;
+          final start = _parseExpression();
+          Expression? end;
           if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-            end = _tokenizer.takeNumber();
+            end = _parseExpression();
           }
           selections.add((start, end));
         });
@@ -926,7 +923,7 @@ class TernaryExpression extends Expression {
 class SelectExpression extends Expression {
   final Expression value;
 
-  final List<(int, int?)> selections;
+  final List<(Expression, Expression?)> selections;
 
   SelectExpression(super.span, this.value, this.selections);
 

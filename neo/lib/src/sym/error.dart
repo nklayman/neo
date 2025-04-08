@@ -192,7 +192,7 @@ class InvalidBitString extends NeoSymError {
 }
 
 class SelectOutOfBounds extends NeoSymError {
-  SelectOutOfBounds(SyntaxNode rootNode, int index, String width)
+  SelectOutOfBounds(SyntaxNode rootNode, NatEntity index, String width)
       : super._(
             'Select out of bounds',
             'Select index $index is out of bounds for width $width.',

@@ -275,16 +275,27 @@ Val? _resolveBasicExpressionUntyped(
       } else if (value is Bits) {
         final toSwizzle = <Logic>[];
         for (final r in exp.selections) {
-          if (r.$1 >= value.logic.width) {
-            errors.add(SelectOutOfBounds(exp, r.$1, value.logic.width));
+          final start =
+              resolveBasicExpression<NatVal>(errors, scope, r.$1)?.value;
+          if (start == null) {
             return null;
-          } else if (r.$2 != null && r.$2! >= value.logic.width) {
-            errors.add(SelectOutOfBounds(exp, r.$2!, value.logic.width));
-            return null;
-          } else if (r.$2 != null) {
-            toSwizzle.add(value.logic.slice(r.$1, r.$2!));
+          }
+          final int? end;
+          if (r.$2 != null) {
+            end = resolveBasicExpression<NatVal>(errors, scope, r.$2!)?.value;
           } else {
-            toSwizzle.add(value.logic[r.$1]);
+            end = null;
+          }
+          if (start >= value.logic.width) {
+            errors.add(SelectOutOfBounds(exp, start, value.logic.width));
+            return null;
+          } else if (end != null && end >= value.logic.width) {
+            errors.add(SelectOutOfBounds(exp, end, value.logic.width));
+            return null;
+          } else if (end != null) {
+            toSwizzle.add(value.logic.slice(start, end));
+          } else {
+            toSwizzle.add(value.logic[start]);
           }
         }
 

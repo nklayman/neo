@@ -215,17 +215,31 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         }
         final widths = <Expr>[];
         for (final r in exp.selections) {
-          if (!neoContext.exprValidity($(r.$1) < value.logicType.width)) {
-            errors.add(SelectOutOfBounds(
-                exp, r.$1, simplify(value.logicType.width).toString()));
+          final start =
+              resolveBasicExpression<NatEntity>(errors, scope, r.$1, null);
+          if (start == null) {
             return null;
-          } else if (r.$2 != null &&
-              !neoContext.exprValidity($(r.$2!) < value.logicType.width)) {
+          }
+          final NatEntity? end;
+          if (r.$2 != null) {
+            end = resolveBasicExpression<NatEntity>(errors, scope, r.$2!, null);
+            if (end == null) {
+              return null;
+            }
+          } else {
+            end = null;
+          }
+          if (!neoContext.exprValidity(start.z3Expr < value.logicType.width)) {
             errors.add(SelectOutOfBounds(
-                exp, r.$2!, simplify(value.logicType.width).toString()));
+                exp, start, simplify(value.logicType.width).toString()));
             return null;
-          } else if (r.$2 != null) {
-            widths.add(abs($(r.$1) - $(r.$2!)) + 1);
+          } else if (end != null &&
+              !neoContext.exprValidity(end.z3Expr < value.logicType.width)) {
+            errors.add(SelectOutOfBounds(
+                exp, end, simplify(value.logicType.width).toString()));
+            return null;
+          } else if (end != null) {
+            widths.add(abs(start.z3Expr - end.z3Expr) + 1);
           } else {
             widths.add($(1));
           }
