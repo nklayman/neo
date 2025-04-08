@@ -199,7 +199,7 @@ sealed class Entity {
     return null;
   }
 
-  Entity? unaryOperation(Operator op) {
+  Entity? unaryOperation(UnaryOperatorExpression exp) {
     return null;
   }
 
@@ -697,6 +697,14 @@ class BoolEntity extends Entity {
     }
     return null;
   }
+
+  @override
+  BoolEntity? unaryOperation(UnaryOperatorExpression exp) {
+    return switch (exp.operator) {
+      Operator.bitNot => BoolEntity(exp, not(z3Expr)),
+      _ => null,
+    };
+  }
 }
 
 sealed class LogicTypeEntity extends Entity {
@@ -1112,6 +1120,21 @@ class LogicBitsEntity extends LogicValEntity {
       }
     }
     return null;
+  }
+
+  @override
+  LogicValEntity? unaryOperation(UnaryOperatorExpression exp) {
+    return switch (exp.operator) {
+      // Reductions, so result is one-wide
+      Operator.not ||
+      Operator.bitAnd ||
+      Operator.bitOr ||
+      Operator.bitXor =>
+        LogicBitsTypeEntity.oneWide().instantiateUnnamed(exp, timing),
+      // Inversion, so result is same width
+      Operator.bitNot => logicType.instantiateUnnamed(exp, timing),
+      _ => null,
+    };
   }
 
   @override

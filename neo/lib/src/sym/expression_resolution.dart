@@ -165,6 +165,20 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
             left.typeString, right.typeString));
       }
       return opResult;
+    case UnaryOperatorExpression():
+      final expVal =
+          _resolveBasicExpressionUntyped(errors, scope, exp.exp, null, null);
+      if (expVal == null) {
+        return null;
+      }
+      final opResult = expVal.unaryOperation(exp);
+      if (opResult != null) {
+        return opResult;
+      } else {
+        errors.add(UnsupportedOperator(
+            exp, operatorSymbols[exp.operator]!, expVal.typeString, null));
+        return null;
+      }
     case FieldAccessExpression():
       final Entity? base;
       if (exp.base != null) {
