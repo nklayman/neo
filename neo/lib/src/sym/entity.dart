@@ -390,7 +390,7 @@ class UnionVariantConstructor extends FunctionEntity {
       List<Entity> args, String? targetName) {
     if (dataType != null) {
       final data = args[0] as LogicValEntity;
-      if (!data.logicType.eq(dataType!)) {
+      if (!dataType!.eq(data.logicType)) {
         throw [
           ArgumentInvariantException(0,
               'Unexpected logic type "${data.logicType.logicTypeString()}", expected "${dataType!.logicTypeString()}".')
