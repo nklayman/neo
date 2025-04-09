@@ -38,6 +38,7 @@ export default defineConfig({
             { text: 'Structs', link: '/guide/structs' },
             { text: 'Unions', link: '/guide/unions' },
             { text: 'Parameterization', link: '/guide/parameterization' },
+            { text: 'Decoupled Pipelines', link: '/guide/decoupled' },
           ]
         },
       ],
@@ -50,6 +51,7 @@ export default defineConfig({
             { text: 'Type System', link: '/language-reference/type-system' },
             { text: 'Validator', link: '/language-reference/validator' },
             { text: 'Generator', link: '/language-reference/generator' },
+            { text: 'Timing', link: '/language-reference/timing' },
           ]
         },
         {
