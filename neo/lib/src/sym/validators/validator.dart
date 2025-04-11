@@ -5,24 +5,26 @@ import 'package:neo/src/sym/expression_resolution.dart';
 import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/timing.dart';
 import 'package:neo/src/sym/types.dart';
+import 'package:neo/src/sym/validators/module.dart';
 import 'package:neo_parser/neo_parser.dart';
 
 // TODO: could ModuleValidator extend from this?
-sealed class UserTypeValidator {
+sealed class UserEntityValidator {
   final Scope fileScope;
   final List<NeoSymError> errors = [];
-  late final List<(ParameterDeclaration, MetaType?)> parameters;
+  var parameters = <(ParameterDeclaration, MetaType?)>[];
   final List<InvariantDeclaration> invariants;
+  final List<ParameterDeclaration> unresolvedParameters;
   SyntaxNode get rootNode;
-  String get name;
+  String? get name;
 
-  UserTypeValidator(this.fileScope, ParameterBlock parameters)
-      : invariants = parameters.invariants {
-    this.parameters = resolveParams(errors, parameters.parameters);
-  }
-
+  // TODO: should parameters and invariants only be part of UserTypeValidator
+  // Logic functions don't (currently) use them
+  UserEntityValidator(
+      this.fileScope, this.unresolvedParameters, this.invariants);
   @nonVirtual
   void validate() {
+    parameters = resolveParams(errors, unresolvedParameters);
     neoContext.s.push();
     errors.clear();
     final symbolicParamScope =
@@ -33,11 +35,23 @@ sealed class UserTypeValidator {
 
   void _validate(Scope symbolicParamScope);
 
-  Entity _build(List<(String, Entity)> namedParameters, Scope scope);
+  Entity makeInstanceOf();
 
   MetaType get returnType => LTType();
+}
 
-  Entity makeFnOrInstantiate() {
+// TODO: This (and modules) should ensure no return type in signature
+sealed class UserTypeValidator extends UserEntityValidator {
+  UserTypeValidator(Scope fileScope, ParameterBlock parameterBlock)
+      : super(fileScope, parameterBlock.parameters, parameterBlock.invariants);
+
+  @override
+  String get name;
+
+  Entity _build(List<(String, Entity)> namedParameters, Scope scope);
+
+  @override
+  Entity makeInstanceOf() {
     Entity instantiateFn(Scope scope) {
       // This list is used for printing the name of the instantiated type so that it includes parameters
       final namedParameters = parameters
@@ -218,5 +232,69 @@ class InterfaceValidator extends UserTypeValidator {
     assert(errors.isEmpty);
     return InterfaceReferenceEntity(
         interface, namedParameters, interface.name, resolvedEntries);
+  }
+}
+
+class LogicFunctionValidator extends UserEntityValidator {
+  final LogicFunctionExpression function;
+  @override
+  SyntaxNode get rootNode => function;
+  @override
+  final String? name;
+  List<ResolvedIO> args = [];
+  ({LogicTimingEntity? timing, LogicTypeEntity type})? retVal;
+
+  LogicFunctionValidator(Scope fileScope, this.function, {this.name})
+      : super(fileScope, [], []);
+
+  @override
+  LogicFunctionEntity makeInstanceOf() {
+    return LogicFunctionEntity(function, fileScope,
+        LogicFunctionSignature(args, retVal), function.body);
+  }
+
+  @override
+  void _validate(Scope symbolicParamScope) {
+    final retTypeExp = function.returnType;
+    if (retTypeExp != null) {
+      // TODO: better handling of functions trying to return an interface
+      retTypeExp as LogicIO;
+
+      final retValTiming =
+          resolveTiming(errors, symbolicParamScope, retTypeExp.timing);
+      final retValType = resolveBasicExpression<LogicTypeEntity>(
+          errors, symbolicParamScope, retTypeExp.type, null);
+      if (retValType != null) {
+        retVal = (
+          timing: retValTiming,
+          type: retValType,
+        );
+      }
+    }
+    final dummyRet = retVal?.type.instantiateUnnamed(rootNode, retVal?.timing);
+
+    args.clear();
+    for (final arg in function.args) {
+      final resolved = resolveIO(errors, symbolicParamScope, arg);
+      if (resolved != null) {
+        args.add(resolved);
+        instantiateIOInScope(symbolicParamScope, resolved);
+      }
+    }
+
+    final assignments = checkConditionalAssignments(
+        errors, symbolicParamScope, function.body, null, dummyRet);
+
+    if (dummyRet != null) {
+      if (!assignments.contains(dummyRet)) {
+        errors.add(MissingReturn(function.body));
+      }
+    }
+
+    for (final assignment in assignments) {
+      if (assignment != dummyRet) {
+        errors.add(InvalidFunctionAssignment(rootNode, assignment.name!));
+      }
+    }
   }
 }

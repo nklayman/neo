@@ -309,7 +309,8 @@ Val? _resolveBasicExpressionUntyped(
         errors.add(SelectNotSupported(exp, value.typeString));
         return null;
       }
-
+    case LogicFunctionExpression():
+      return LogicFunctionVal(exp, scope);
     // TODO: meta ternaries?
     case TernaryExpression():
       final condition = resolveLogicExpression(

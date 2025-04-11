@@ -113,6 +113,7 @@ enum Symbol {
   dot,
   colon,
   semicolon,
+  arrow,
   fatArrow,
   hash,
   questionMark,

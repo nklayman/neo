@@ -48,17 +48,17 @@ class NeoSolver {
           final structValidator = StructValidator(fileScope, parsedItem);
           structValidator.validate();
           symErrors.addAll(structValidator.errors);
-          fileScope[parsedItem.name] = structValidator.makeFnOrInstantiate();
+          fileScope[parsedItem.name] = structValidator.makeInstanceOf();
         case ParsedUnion():
           final unionValidator = UnionValidator(fileScope, parsedItem);
           unionValidator.validate();
           symErrors.addAll(unionValidator.errors);
-          fileScope[parsedItem.name] = unionValidator.makeFnOrInstantiate();
+          fileScope[parsedItem.name] = unionValidator.makeInstanceOf();
         case ParsedInterface():
           final interfaceValidator = InterfaceValidator(fileScope, parsedItem);
           interfaceValidator.validate();
           symErrors.addAll(interfaceValidator.errors);
-          fileScope[parsedItem.name] = interfaceValidator.makeFnOrInstantiate();
+          fileScope[parsedItem.name] = interfaceValidator.makeInstanceOf();
         case ParsedModule():
           final header = ModuleHeader(symErrors, fileScope, parsedItem);
           fileScope[parsedItem.name] = ModuleReferenceEntity(header, fileScope);

@@ -3,6 +3,7 @@ import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/types.dart';
+import 'package:neo/src/sym/validators/validator.dart';
 import 'package:neo_parser/neo_parser.dart';
 import 'package:collection/collection.dart';
 
@@ -144,8 +145,10 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         return fn.call(errors, exp, args.nonNulls.toList(), targetName);
       } on List<ArgumentInvariantException> catch (argErrors) {
         // Attach the invariant errors to the call site expression
-        errors.addAll(
-            argErrors.map((e) => ArgumentInvariantError(exp.args[e.i], e.msg)));
+        errors.addAll(argErrors.map((e) {
+          final rootNode = e.i == -1 ? exp : exp.args[e.i];
+          return ArgumentInvariantError(rootNode, e.msg);
+        }));
         return null;
       }
     case OperatorExpression():
@@ -335,6 +338,12 @@ Entity? _resolveBasicExpressionUntyped(List<NeoSymError> errors, Scope scope,
         }
         return ret;
       }
+
+    case LogicFunctionExpression():
+      final validator = LogicFunctionValidator(scope, exp);
+      validator.validate();
+      errors.addAll(validator.errors);
+      return validator.makeInstanceOf();
 
     default:
       throw UnimplementedError();

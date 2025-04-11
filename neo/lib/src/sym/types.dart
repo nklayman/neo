@@ -184,6 +184,17 @@ class LogicValType extends MetaType {
   int get hashCode => 0;
 }
 
+class LogicFunctionType extends MetaType {
+  @override
+  String get typeString => 'LogicFunction';
+
+  @override
+  bool operator ==(Object other) => other is LogicFunctionType;
+
+  @override
+  int get hashCode => 0;
+}
+
 class VoidType implements MetaType {
   @override
   String get typeString => 'Void';

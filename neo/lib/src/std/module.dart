@@ -167,8 +167,8 @@ class ModuleInstanceVal extends Val {
               }
             }
           case LogicType.comb || LogicType.seq:
-            final assignments =
-                _computeConditionalAssignments(_modScope, statement.exp, null);
+            final assignments = computeConditionalAssignments(
+                errors, _modScope, statement.exp, null);
             if (statement.type == LogicType.comb) {
               Combinational([assignments]);
             } else {
@@ -212,176 +212,6 @@ class ModuleInstanceVal extends Val {
     }
   }
 
-  Conditional _computeConditionalAssignments(
-      VariableScope logicScope, Expression exp, LogicVal? ret) {
-    switch (exp) {
-      case AssignmentExpression():
-        final target =
-            resolveBasicExpression<LogicVal>(errors, logicScope, exp.target);
-        if (target == null) {
-          return ConditionalGroup([]);
-        }
-        if (target.logic.srcConnection != null) {
-          errors.add(MultiAssignment(exp));
-          return ConditionalGroup([]);
-        }
-        // We recurse to support complex expressions like if&case returning a value
-        return _computeConditionalAssignments(logicScope, exp.value, target);
-      case BlockExpression():
-        final assignments = <Conditional>[];
-        final newScope = Map.of(logicScope);
-        for (var statement in exp.statements) {
-          switch (statement) {
-            case ExpressionStatement():
-              assignments.add(_computeConditionalAssignments(
-                  newScope, statement.expression, null));
-            case LogicStatement():
-              errors.add(NestedLogicBlock(statement));
-            case ModuleInstantiationStatement():
-              throw "Module instantiation not yet supported in a block";
-            case LogicDeclarationStatement():
-              final type = resolveBasicExpression<LTVal>(
-                  errors, newScope, statement.type);
-              if (type != null) {
-                final newWire = type.instantiate(statement.name);
-                if (statement.value != null) {
-                  assignments.add(_computeConditionalAssignments(
-                      newScope, statement.value!, newWire));
-                }
-                newScope[statement.name] = newWire;
-              }
-            case LetStatement():
-              newScope[statement.ident.value] =
-                  resolveBasicExpression(errors, newScope, statement.value);
-          }
-        }
-        if (exp.returnExpression != null) {
-          assignments.add(_computeConditionalAssignments(
-              newScope, exp.returnExpression!, ret));
-        }
-        return ConditionalGroup(assignments);
-      case IfExpression():
-        final condition = resolveLogicExpression(
-            errors, logicScope, exp.condition, LogicBitsType(1));
-
-        if (condition == null) {
-          return ConditionalGroup([]);
-        }
-        return If(condition.logic,
-            then: [
-              _computeConditionalAssignments(logicScope, exp.trueBranch, ret)
-            ],
-            orElse: exp.falseBranch != null
-                ? [
-                    _computeConditionalAssignments(
-                        logicScope, exp.falseBranch!, ret)
-                  ]
-                : null);
-      case CaseExpression():
-        var switchExp =
-            resolveBasicExpression<LogicVal>(errors, logicScope, exp.exp);
-
-        if (switchExp == null) {
-          return ConditionalGroup([]);
-        }
-
-        List<Conditional>? defaultCase;
-
-        CaseItem? caseMap((Expression, Expression) c) {
-          final (cond, val) = c;
-
-          if (cond is IdentifierExpression && cond.value == "_") {
-            if (defaultCase != null) {
-              errors.add(MultipleDefaultCases(cond));
-            } else {
-              defaultCase = [
-                _computeConditionalAssignments(logicScope, val, ret)
-              ];
-            }
-            return null;
-          }
-
-          final condition = resolveLogicExpression(
-              errors, logicScope, cond, switchExp.logicType);
-          if (condition == null) {
-            return null;
-          }
-          final value = _computeConditionalAssignments(logicScope, val, ret);
-          return CaseItem(condition.logic, [value]);
-        }
-        final cases = exp.cases.map(caseMap).nonNulls.toList();
-
-        return Case(switchExp.logic, cases, defaultItem: defaultCase);
-      case MatchExpression():
-        var switchExp =
-            resolveBasicExpression<UnionInstance>(errors, logicScope, exp.exp);
-        if (switchExp == null) {
-          return ConditionalGroup([]);
-        }
-
-        List<Conditional>? defaultCase;
-
-        CaseItem? caseMap(
-            (IdentifierExpression, IdentifierExpression?, Expression) c) {
-          final (cond, dataName, val) = c;
-          final variantName = cond.value;
-
-          if (variantName == "_") {
-            if (defaultCase != null) {
-              errors.add(MultipleDefaultCases(cond));
-            } else {
-              defaultCase = [
-                _computeConditionalAssignments(logicScope, val, ret)
-              ];
-            }
-            return null;
-          }
-
-          final condition = switchExp.logicType.variants[variantName]!;
-
-          VariableScope newScope = logicScope;
-          if (dataName != null) {
-            final data = switchExp.getDataVariant(variantName);
-            if (data == null) {
-              errors.add(UnionVariantNoData(dataName, variantName));
-            } else {
-              newScope = Map.of(logicScope)..[dataName.value] = data;
-            }
-          }
-
-          final value = _computeConditionalAssignments(newScope, val, ret);
-          return CaseItem(
-              Const(condition.$1, width: switchExp.logicType.tagWidth),
-              [value]);
-        }
-        final cases = exp.cases.map(caseMap).nonNulls.toList();
-
-        return Case(switchExp.tagLogic, cases, defaultItem: defaultCase);
-      case _:
-        if (ret == null) {
-          errors.add(UnexpectedReturn(exp));
-          return ConditionalGroup([]);
-        } else {
-          // Simple expressions can just be resolved to a logic value
-          final val =
-              resolveLogicExpression(errors, logicScope, exp, ret.logicType);
-          if (val == null) {
-            return ConditionalGroup([]);
-          }
-          final cAssign = ret.conditionalAssignFrom(val);
-          if (cAssign == null) {
-            // TODO: it's not really that the assignment is incompatible since
-            // we already type checked, but that the target is not assignable
-            errors.add(
-                IncompatibleAssignment(exp, val.typeString, ret.typeString));
-            return ConditionalGroup([]);
-          } else {
-            return cAssign;
-          }
-        }
-    }
-  }
-
   @override
   Val? operation(Operator op, Val other) {
     return null;
@@ -390,6 +220,178 @@ class ModuleInstanceVal extends Val {
   @override
   Val? unaryOperation(Operator op) {
     return null;
+  }
+}
+
+Conditional computeConditionalAssignments(List<NeoError> errors,
+    VariableScope logicScope, Expression exp, LogicVal? ret) {
+  switch (exp) {
+    case AssignmentExpression():
+      final target =
+          resolveBasicExpression<LogicVal>(errors, logicScope, exp.target);
+      if (target == null) {
+        return ConditionalGroup([]);
+      }
+      if (target.logic.srcConnection != null) {
+        errors.add(MultiAssignment(exp));
+        return ConditionalGroup([]);
+      }
+      // We recurse to support complex expressions like if&case returning a value
+      return computeConditionalAssignments(
+          errors, logicScope, exp.value, target);
+    case BlockExpression():
+      final assignments = <Conditional>[];
+      final newScope = Map.of(logicScope);
+      for (var statement in exp.statements) {
+        switch (statement) {
+          case ExpressionStatement():
+            assignments.add(computeConditionalAssignments(
+                errors, newScope, statement.expression, null));
+          case LogicStatement():
+            errors.add(NestedLogicBlock(statement));
+          case ModuleInstantiationStatement():
+            throw "Module instantiation not yet supported in a block";
+          case LogicDeclarationStatement():
+            final type =
+                resolveBasicExpression<LTVal>(errors, newScope, statement.type);
+            if (type != null) {
+              final newWire = type.instantiate(statement.name);
+              if (statement.value != null) {
+                assignments.add(computeConditionalAssignments(
+                    errors, newScope, statement.value!, newWire));
+              }
+              newScope[statement.name] = newWire;
+            }
+          case LetStatement():
+            newScope[statement.ident.value] =
+                resolveBasicExpression(errors, newScope, statement.value);
+        }
+      }
+      if (exp.returnExpression != null) {
+        assignments.add(computeConditionalAssignments(
+            errors, newScope, exp.returnExpression!, ret));
+      }
+      return ConditionalGroup(assignments);
+    case IfExpression():
+      final condition = resolveLogicExpression(
+          errors, logicScope, exp.condition, LogicBitsType(1));
+
+      if (condition == null) {
+        return ConditionalGroup([]);
+      }
+      return If(condition.logic,
+          then: [
+            computeConditionalAssignments(
+                errors, logicScope, exp.trueBranch, ret)
+          ],
+          orElse: exp.falseBranch != null
+              ? [
+                  computeConditionalAssignments(
+                      errors, logicScope, exp.falseBranch!, ret)
+                ]
+              : null);
+    case CaseExpression():
+      var switchExp =
+          resolveBasicExpression<LogicVal>(errors, logicScope, exp.exp);
+
+      if (switchExp == null) {
+        return ConditionalGroup([]);
+      }
+
+      List<Conditional>? defaultCase;
+
+      CaseItem? caseMap((Expression, Expression) c) {
+        final (cond, val) = c;
+
+        if (cond is IdentifierExpression && cond.value == "_") {
+          if (defaultCase != null) {
+            errors.add(MultipleDefaultCases(cond));
+          } else {
+            defaultCase = [
+              computeConditionalAssignments(errors, logicScope, val, ret)
+            ];
+          }
+          return null;
+        }
+
+        final condition = resolveLogicExpression(
+            errors, logicScope, cond, switchExp.logicType);
+        if (condition == null) {
+          return null;
+        }
+        final value =
+            computeConditionalAssignments(errors, logicScope, val, ret);
+        return CaseItem(condition.logic, [value]);
+      }
+      final cases = exp.cases.map(caseMap).nonNulls.toList();
+
+      return Case(switchExp.logic, cases, defaultItem: defaultCase);
+    case MatchExpression():
+      var switchExp =
+          resolveBasicExpression<UnionInstance>(errors, logicScope, exp.exp);
+      if (switchExp == null) {
+        return ConditionalGroup([]);
+      }
+
+      List<Conditional>? defaultCase;
+
+      CaseItem? caseMap(
+          (IdentifierExpression, IdentifierExpression?, Expression) c) {
+        final (cond, dataName, val) = c;
+        final variantName = cond.value;
+
+        if (variantName == "_") {
+          if (defaultCase != null) {
+            errors.add(MultipleDefaultCases(cond));
+          } else {
+            defaultCase = [
+              computeConditionalAssignments(errors, logicScope, val, ret)
+            ];
+          }
+          return null;
+        }
+
+        final condition = switchExp.logicType.variants[variantName]!;
+
+        VariableScope newScope = logicScope;
+        if (dataName != null) {
+          final data = switchExp.getDataVariant(variantName);
+          if (data == null) {
+            errors.add(UnionVariantNoData(dataName, variantName));
+          } else {
+            newScope = Map.of(logicScope)..[dataName.value] = data;
+          }
+        }
+
+        final value = computeConditionalAssignments(errors, newScope, val, ret);
+        return CaseItem(
+            Const(condition.$1, width: switchExp.logicType.tagWidth), [value]);
+      }
+      final cases = exp.cases.map(caseMap).nonNulls.toList();
+
+      return Case(switchExp.tagLogic, cases, defaultItem: defaultCase);
+    case _:
+      if (ret == null) {
+        errors.add(UnexpectedReturn(exp));
+        return ConditionalGroup([]);
+      } else {
+        // Simple expressions can just be resolved to a logic value
+        final val =
+            resolveLogicExpression(errors, logicScope, exp, ret.logicType);
+        if (val == null) {
+          return ConditionalGroup([]);
+        }
+        final cAssign = ret.conditionalAssignFrom(val);
+        if (cAssign == null) {
+          // TODO: it's not really that the assignment is incompatible since
+          // we already type checked, but that the target is not assignable
+          errors
+              .add(IncompatibleAssignment(exp, val.typeString, ret.typeString));
+          return ConditionalGroup([]);
+        } else {
+          return cAssign;
+        }
+      }
   }
 }
 

@@ -303,42 +303,10 @@ class Parser {
     final parameters = _parseParameters();
 
     // Parse the IO block
-    final io = <ModuleIO>[];
+    final io = <ModuleIO?>[];
     if (_tokenizer.requireSymbol(Symbol.leftBrace)) {
-      _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
-        final ioStart = _tokenizer.current.span;
-        final keyword = _tokenizer.peekKeyword();
-        if (keyword == "input" || keyword == "output") {
-          _tokenizer.moveNext();
-          final isInput = keyword == "input";
-          final name = _tokenizer.takeIdent()?.value;
-          if (name == null) {
-            return;
-          }
-          final timing = _parseTimingExpression();
-          final Expression type;
-          if (_tokenizer.takeIfSymbol(Symbol.colon)) {
-            type = _parseExpression();
-          } else {
-            type = defaultType();
-          }
-          io.add(LogicIO(spanToEnd(ioStart), timing, name, type, isInput));
-        } else if (keyword == "consumes" || keyword == "provides") {
-          _tokenizer.moveNext();
-          final isConsumer = keyword == "consumes";
-          final name = _tokenizer.takeIdent()?.value;
-          if (name == null) {
-            return;
-          }
-          _tokenizer.requireSymbol(Symbol.colon);
-          final type = _parseExpression();
-          io.add(InterfaceIO(spanToEnd(ioStart), name, type, isConsumer));
-        } else {
-          _tokenizer.errors
-              .add(UnexpectedToken(_tokenizer.current, "IO declaration"));
-          _tokenizer.moveNext();
-        }
-      });
+      _tokenizer.commaSeparateUntil(
+          Symbol.rightBrace, () => io.add(_parseIoDeclaration()));
     } else {
       return null;
     }
@@ -350,13 +318,49 @@ class Parser {
             .add(TrailingExpressionInModuleBody(exp.returnExpression!.span));
       }
       if (name != null) {
-        return ParsedModule(
-            name, spanToEnd(start), parameters, io, isTop, exp.statements);
+        return ParsedModule(name, spanToEnd(start), parameters,
+            io.nonNulls.toList(), isTop, exp.statements);
       }
     } else {
       _tokenizer.errors.add(MissingModuleBody(exp.span));
     }
     return null;
+  }
+
+  ModuleIO? _parseIoDeclaration() {
+    final ioStart = _tokenizer.current.span;
+    final keyword = _tokenizer.peekKeyword();
+    if (keyword == "input" || keyword == "output") {
+      _tokenizer.moveNext();
+      final isInput = keyword == "input";
+      final name = _tokenizer.takeIdent()?.value;
+      if (name == null) {
+        return null;
+      }
+      final timing = _parseTimingExpression();
+      final Expression type;
+      if (_tokenizer.takeIfSymbol(Symbol.colon)) {
+        type = _parseExpression();
+      } else {
+        type = defaultType();
+      }
+      return LogicIO(spanToEnd(ioStart), timing, name, type, isInput);
+    } else if (keyword == "consumes" || keyword == "provides") {
+      _tokenizer.moveNext();
+      final isConsumer = keyword == "consumes";
+      final name = _tokenizer.takeIdent()?.value;
+      if (name == null) {
+        return null;
+      }
+      _tokenizer.requireSymbol(Symbol.colon);
+      final type = _parseExpression();
+      return InterfaceIO(spanToEnd(ioStart), name, type, isConsumer);
+    } else {
+      _tokenizer.errors
+          .add(UnexpectedToken(_tokenizer.current, "IO declaration"));
+      _tokenizer.moveNext();
+      return null;
+    }
   }
 
   Statement? _parseStatement() {
@@ -568,6 +572,7 @@ class Parser {
     Expression ret;
 
     if (_tokenizer.current is OperatorToken) {
+      // TODO: these spans may be off
       final operator = (_tokenizer.current as OperatorToken).operator;
       if (unaryOperators.contains(operator)) {
         _tokenizer.moveNext();
@@ -606,6 +611,25 @@ class Parser {
           ret = exp;
         }
       }
+    } else if (_tokenizer.takeIfSymbol(Symbol.hash)) {
+      final start = _tokenizer.current.span;
+      _tokenizer.requireSymbol(Symbol.leftParenthesis);
+      final args = <ModuleIO>[];
+      _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
+        final decl = _parseIoDeclaration();
+        if (decl != null) {
+          args.add(decl);
+        }
+      });
+      final ModuleIO? returnType;
+      if (_tokenizer.takeIfSymbol(Symbol.arrow)) {
+        returnType = _parseIoDeclaration();
+      } else {
+        returnType = null;
+      }
+      _tokenizer.requireSymbol(Symbol.fatArrow);
+      final body = _parseExpression();
+      return LogicFunctionExpression(spanToEnd(start), args, returnType, body);
     } else if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       // Handle blocks
       final startSpan = _tokenizer.current.span;
@@ -987,6 +1011,18 @@ class FunctionExpression extends Expression {
     final parametersString = parameters.join(", ");
     return "($parametersString) => $body";
   }
+}
+
+class LogicFunctionExpression extends Expression {
+  final List<ModuleIO> args;
+  final ModuleIO? returnType;
+  final Expression body;
+
+  LogicFunctionExpression(super.span, this.args, this.returnType, this.body);
+
+  @override
+  String toString() =>
+      "#(${args.map((e) => e.toString()).join(", ")}) ${returnType == null ? "" : "-> $returnType "}=> $body";
 }
 
 class CaseExpression extends Expression {

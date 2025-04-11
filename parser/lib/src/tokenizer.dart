@@ -365,6 +365,9 @@ class Tokenizer implements Iterator<Token> {
     }
 
     if (char == '-') {
+      if (_input.takeCharIf('>')) {
+        return SymbolToken(_takenSpan, Symbol.arrow);
+      }
       return OperatorToken(_takenSpan, Operator.minus);
     }
 

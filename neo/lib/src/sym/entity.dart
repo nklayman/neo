@@ -377,6 +377,82 @@ class MemoizedFunctionEntity extends UserFunctionEntity {
   }
 }
 
+class LogicFunctionSignature {
+  final List<ResolvedIO> args;
+  final ({LogicTimingEntity? timing, LogicTypeEntity type})? retVal;
+
+  LogicFunctionSignature(this.args, this.retVal);
+
+  bool eq(LogicFunctionSignature expected, {bool requireAnyReturn = false}) {
+    if (args.length != expected.args.length) {
+      return false;
+    }
+    for (final [arg, expectedArg] in IterableZip([args, expected.args])) {
+      switch (arg) {
+        case ResolvedLogicIO():
+          if (expectedArg is! ResolvedLogicIO) {
+            return false;
+          } else {
+            if (arg.isInput != expectedArg.isInput ||
+                !arg.type.eq(expectedArg.type) ||
+                (expectedArg.timing != null &&
+                    arg.timing != null &&
+                    !expectedArg.timing!.eq(arg.timing!))) {
+              return false;
+            }
+          }
+        case ResolvedInterfaceIO():
+          if (expectedArg is! ResolvedInterfaceIO) {
+            return false;
+          } else if (arg.isConsumer != expectedArg.isConsumer ||
+              !arg.interface.eq(expectedArg.interface)) {
+            return false;
+          }
+      }
+    }
+
+    if (requireAnyReturn) {
+      if (retVal == null) {
+        return false;
+      }
+    } else {
+      if (retVal == null) {
+        if (expected.retVal != null) {
+          return false;
+        }
+      } else if (expected.retVal == null) {
+        return false;
+      } else if (!retVal!.type.eq(expected.retVal!.type)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+}
+
+// TODO: potential to merge with ModuleInstanceEntity
+// A logic function is really just an inline module with scope capture
+class LogicFunctionEntity extends Entity {
+  @override
+  final type = LogicFunctionType();
+
+  final Scope capturedScope;
+  final LogicFunctionSignature signature;
+  final Expression body;
+
+  LogicFunctionEntity(
+      super.rootNode, this.capturedScope, this.signature, this.body,
+      {super.name})
+      : super.unassignable();
+
+  @override
+  bool eq(Entity other) {
+    // TODO: can non-identical functions be equal
+    return this == other;
+  }
+}
+
 class UnionVariantConstructor extends FunctionEntity {
   final LogicUnionTypeEntity base;
   final LogicTypeEntity? dataType;
@@ -546,6 +622,7 @@ class ModuleInstanceEntity extends Entity {
       Scope scope, String instanceName)
       : io = {},
         super.unassignable() {
+    // TODO: this will throw errors from the source mod at instantiation time
     for (final ioEntry in header.module.io) {
       switch (ioEntry) {
         case LogicIO():
@@ -1363,33 +1440,35 @@ class LogicArrayEntity extends LogicValEntity with Indexable {
   @override
   Entity? getField(FieldAccessExpression exp) {
     return switch (exp.field) {
-      // "map" => NativeFnVal([
-      //     ("fn", FnType([(LogicValType(elementType))], LogicValType(null)))
-      //   ], LogicValType(null), (errors, args) {
-      //     final fn = args[0] as UserFnVal;
+      "map" =>
+        NativeFunctionEntity([("fn", LogicFunctionType())], LogicValType(),
+            (errors, exp, args, targetName) {
+          final fn = args[0] as LogicFunctionEntity;
 
-      //     // We need to run the first iteration separately to determine the resulting array type
-      //     final first = fn.call(errors, [index(0)]) as LogicVal?;
-      //     if (first == null) {
-      //       return null;
-      //     }
-      //     final newType = LogicArrayType(first.logicType, len);
-      //     final mapped = newType.instantiate("${logic.name}_mapped");
-      //     mapped.logic.elements[0] <= first.logic;
-      //     for (var i = 1; i < len; i++) {
-      //       final newElement = fn.call(errors, [index(i)]) as LogicVal?;
-      //       if (newElement != null) {
-      //         if (newElement.isTypeEquivalent(first)) {
-      //           mapped.logic.elements[i] <= newElement.logic;
-      //         } else {
-      //           // TODO: do we want to indicate the iteration that caused the failure?
-      //           errors.add(IncorrectType(
-      //               fn.body, first.typeString, newElement.typeString));
-      //         }
-      //       }
-      //     }
-      //     return mapped;
-      //   }),
+          final functionMatch = fn.signature.eq(
+              LogicFunctionSignature(
+                  [ResolvedLogicIO(true, "element", timing, elementType)],
+                  null),
+              requireAnyReturn: true);
+
+          if (!functionMatch) {
+            // TODO: this error message should have detail
+            throw [ArgumentInvariantException(0, "Invalid mapping function")];
+          }
+
+          // TODO: make sure logic function doesn't have external assignments
+
+          final newArrayType = LogicArrayTypeEntity(
+              exp, fn.signature.retVal!.type, logicType.length);
+
+          // We don't actually need to call the function as it's not allowed to have external assignments
+          if (targetName != null) {
+            return newArrayType.instantiateNamed(
+                exp, timing, targetName, false);
+          } else {
+            return newArrayType.instantiateUnnamed(exp, timing);
+          }
+        }),
       "select" =>
         NativeFunctionEntity([("index", LogicValType())], LogicValType(),
             // Will result in cleaner SV generation

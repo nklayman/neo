@@ -199,6 +199,60 @@ class MemoizedFnVal extends FnVal {
   }
 }
 
+class LogicFunctionVal extends Val {
+  @override
+  final type = LogicFunctionType();
+  final LogicFunctionExpression decl;
+  final VariableScope capturedScope;
+
+  LogicFunctionVal(this.decl, VariableScope capturedScope)
+      : capturedScope = VariableScope.of(capturedScope);
+
+  LTVal? getReturnType() {
+    if (decl.returnType != null) {
+      // TODO: ideally we would avoid computing the return type in advance and
+      // computeConditionAssignments would be able to return whatever
+      // That probably can't happen until logic types are removed from the generator
+      final typeExp = (decl.returnType as LogicIO).type;
+      final errors = <NeoError>[];
+      final type =
+          resolveBasicExpression<LTVal>(errors, capturedScope, typeExp)!;
+      assert(errors.isEmpty);
+      return type;
+    } else {
+      return null;
+    }
+  }
+
+  LogicVal? call(List<NeoError> errors, List<LogicVal> args, {String? name}) {
+    final scope = VariableScope.of(capturedScope);
+    for (final [decl, arg] in IterableZip([decl.args, args])) {
+      decl as LogicIO;
+      scope[decl.name] = arg as LogicVal;
+    }
+    final LogicVal? retVal = getReturnType()?.instantiate(null);
+    final assignments =
+        computeConditionalAssignments(errors, scope, decl.body, retVal);
+    Combinational([assignments], name: name ?? 'unnamed_logic_function_call');
+    return retVal;
+  }
+
+  @override
+  Val? operation(Operator op, Val other) {
+    return null;
+  }
+
+  @override
+  Val? unaryOperation(Operator op) {
+    return null;
+  }
+
+  @override
+  Val? getField(String name) {
+    return null;
+  }
+}
+
 Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
     VariableScope fileScope, ParameterizableType declaration) {
   final parameters = declaration.parameters.parameters;
@@ -1575,29 +1629,17 @@ class Array extends LogicVal {
   @override
   Val? getField(String name) {
     return switch (name) {
-      "map" => NativeFnVal([
-          ("fn", FnType([(LogicValType(elementType))], LogicValType(null)))
-        ], LogicValType(null), (errors, args) {
-          final fn = args[0] as UserFnVal;
+      "map" => NativeFnVal([("fn", LogicFunctionType())], LogicValType(null),
+            (errors, args) {
+          final fn = args[0] as LogicFunctionVal;
 
-          // We need to run the first iteration separately to determine the resulting array type
-          final first = fn.call(errors, [index(0)]) as LogicVal?;
-          if (first == null) {
-            return null;
-          }
-          final newType = LogicArrayType(first.logicType, len);
+          final newType = LogicArrayType(fn.getReturnType()!, len);
           final mapped = newType.instantiate("${logic.name}_mapped");
-          mapped.logic.elements[0] <= first.logic;
-          for (var i = 1; i < len; i++) {
-            final newElement = fn.call(errors, [index(i)]) as LogicVal?;
+          for (var i = 0; i < len; i++) {
+            final newElement =
+                fn.call(errors, [index(i)], name: "${logic.name}_map_$i");
             if (newElement != null) {
-              if (newElement.isTypeEquivalent(first)) {
-                mapped.logic.elements[i] <= newElement.logic;
-              } else {
-                // TODO: do we want to indicate the iteration that caused the failure?
-                errors.add(IncorrectType(
-                    fn.body, first.typeString, newElement.typeString));
-              }
+              mapped.logic.elements[i] <= newElement.logic;
             }
           }
           return mapped;

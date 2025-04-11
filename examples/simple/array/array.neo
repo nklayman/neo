@@ -13,3 +13,12 @@ module Arr(t: Timing, len: Nat) {
   assign rdata = Reg(data.select(raddr));
   assign data[len - 1] = 0#8;
 }
+
+
+@top
+module Map(t: Timing) {
+  input in(t): Array(Int(32), 4),
+  output out(t): Array(Int(32), 4),
+} {
+  assign out = in.map(#(input el(t): Int(32)) -> output out(t): Int(32) => el + 1#32);
+}

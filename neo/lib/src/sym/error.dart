@@ -283,3 +283,18 @@ class IndexOutOfBounds extends NeoSymError {
       : super._('Index out of bounds', 'Index $index may be out of bounds.',
             rootNode, 1);
 }
+
+class MissingReturn extends NeoSymError {
+  const MissingReturn(SyntaxNode rootNode)
+      : super._('Missing return',
+            'Expression must return a value, but none was found', rootNode, 1);
+}
+
+class InvalidFunctionAssignment extends NeoSymError {
+  InvalidFunctionAssignment(SyntaxNode rootNode, String logicName)
+      : super._(
+            'Invalid assignment',
+            'Logic "$logicName" was not marked for assignment in this function',
+            rootNode,
+            1);
+}
