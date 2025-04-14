@@ -378,12 +378,16 @@ class MemoizedFunctionEntity extends UserFunctionEntity {
 }
 
 class LogicFunctionSignature {
+  final bool hasAssignments;
   final List<ResolvedIO> args;
   final ({LogicTimingEntity? timing, LogicTypeEntity type})? retVal;
 
-  LogicFunctionSignature(this.args, this.retVal);
+  LogicFunctionSignature(this.hasAssignments, this.args, this.retVal);
 
   bool eq(LogicFunctionSignature expected, {bool requireAnyReturn = false}) {
+    if (hasAssignments && !expected.hasAssignments) {
+      return false;
+    }
     if (args.length != expected.args.length) {
       return false;
     }
@@ -439,10 +443,11 @@ class LogicFunctionEntity extends Entity {
 
   final Scope capturedScope;
   final LogicFunctionSignature signature;
+  final Set<LogicValEntity> assignments;
   final Expression body;
 
-  LogicFunctionEntity(
-      super.rootNode, this.capturedScope, this.signature, this.body,
+  LogicFunctionEntity(super.rootNode, this.capturedScope, this.signature,
+      this.assignments, this.body,
       {super.name})
       : super.unassignable();
 
@@ -1451,6 +1456,7 @@ class LogicArrayEntity extends LogicValEntity with Indexable {
 
           final functionMatch = fn.signature.eq(
               LogicFunctionSignature(
+                  false,
                   [ResolvedLogicIO(true, "element", timing, elementType)],
                   null),
               requireAnyReturn: true);
@@ -1459,8 +1465,6 @@ class LogicArrayEntity extends LogicValEntity with Indexable {
             // TODO: this error message should have detail
             throw [ArgumentInvariantException(0, "Invalid mapping function")];
           }
-
-          // TODO: make sure logic function doesn't have external assignments
 
           final newArrayType = LogicArrayTypeEntity(
               exp, fn.signature.retVal!.type, logicType.length);

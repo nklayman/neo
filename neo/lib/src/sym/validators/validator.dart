@@ -241,6 +241,7 @@ class LogicFunctionValidator extends UserEntityValidator {
   SyntaxNode get rootNode => function;
   @override
   final String? name;
+  final Set<LogicValEntity> assignments = {};
   List<ResolvedIO> args = [];
   ({LogicTimingEntity? timing, LogicTypeEntity type})? retVal;
 
@@ -249,8 +250,12 @@ class LogicFunctionValidator extends UserEntityValidator {
 
   @override
   LogicFunctionEntity makeInstanceOf() {
-    return LogicFunctionEntity(function, fileScope,
-        LogicFunctionSignature(args, retVal), function.body);
+    return LogicFunctionEntity(
+        function,
+        fileScope,
+        LogicFunctionSignature(assignments.isNotEmpty, args, retVal),
+        assignments,
+        function.body);
   }
 
   @override
@@ -273,6 +278,15 @@ class LogicFunctionValidator extends UserEntityValidator {
     }
     final dummyRet = retVal?.type.instantiateUnnamed(rootNode, retVal?.timing);
 
+    assignments.clear();
+    for (final val in function.assignments) {
+      final resolved = resolveBasicExpression<LogicValEntity>(
+          errors, symbolicParamScope, val, null);
+      if (resolved != null) {
+        assignments.add(resolved);
+      }
+    }
+
     args.clear();
     for (final arg in function.args) {
       final resolved = resolveIO(errors, symbolicParamScope, arg);
@@ -282,17 +296,18 @@ class LogicFunctionValidator extends UserEntityValidator {
       }
     }
 
-    final assignments = checkConditionalAssignments(
+    final resultingAssignments = checkConditionalAssignments(
         errors, symbolicParamScope, function.body, null, dummyRet);
 
     if (dummyRet != null) {
-      if (!assignments.contains(dummyRet)) {
+      if (!resultingAssignments.contains(dummyRet)) {
         errors.add(MissingReturn(function.body));
       }
     }
 
-    for (final assignment in assignments) {
-      if (assignment != dummyRet) {
+    // TODO: warn for unassigned values
+    for (final assignment in resultingAssignments) {
+      if (assignment != dummyRet && !assignments.contains(assignment)) {
         errors.add(InvalidFunctionAssignment(rootNode, assignment.name!));
       }
     }

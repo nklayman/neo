@@ -370,6 +370,13 @@ Conditional computeConditionalAssignments(List<NeoError> errors,
       final cases = exp.cases.map(caseMap).nonNulls.toList();
 
       return Case(switchExp.tagLogic, cases, defaultItem: defaultCase);
+    case LogicFunctionCallExpression():
+      final fn =
+          resolveBasicExpression<LogicFunctionVal>(errors, logicScope, exp.fn)!;
+      final args = exp.args
+          .map((e) => resolveBasicExpression<LogicVal>(errors, logicScope, e)!)
+          .toList();
+      return fn.call(errors, args, ret);
     case _:
       if (ret == null) {
         errors.add(UnexpectedReturn(exp));

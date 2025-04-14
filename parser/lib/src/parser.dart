@@ -613,6 +613,12 @@ class Parser {
       }
     } else if (_tokenizer.takeIfSymbol(Symbol.hash)) {
       final start = _tokenizer.current.span;
+      final assignments = <Expression>[];
+      if (_tokenizer.takeIfSymbol(Symbol.leftBracket)) {
+        _tokenizer.commaSeparateUntil(Symbol.rightBracket, () {
+          assignments.add(_parseExpression());
+        });
+      }
       _tokenizer.requireSymbol(Symbol.leftParenthesis);
       final args = <ModuleIO>[];
       _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
@@ -629,7 +635,8 @@ class Parser {
       }
       _tokenizer.requireSymbol(Symbol.fatArrow);
       final body = _parseExpression();
-      return LogicFunctionExpression(spanToEnd(start), args, returnType, body);
+      return LogicFunctionExpression(
+          spanToEnd(start), assignments, args, returnType, body);
     } else if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
       // Handle blocks
       final startSpan = _tokenizer.current.span;
@@ -663,6 +670,8 @@ class Parser {
 
         case NumberToken():
           Expression? width;
+          // TODO: width specification should be supported on non-immediate values
+          // note that there may be parsing conflicts with logic function calls
           if (_tokenizer.takeIfSymbol(Symbol.hash)) {
             width = _parseInnerExpression();
           }
@@ -748,6 +757,14 @@ class Parser {
           args.add(arg);
         });
         ret = FunctionCallExpression(spanToEnd(ret), ret, args);
+      } else if (_tokenizer.takeIfSymbol(Symbol.hash)) {
+        _tokenizer.requireSymbol(Symbol.leftParenthesis);
+        final args = <Expression>[];
+        _tokenizer.commaSeparateUntil(Symbol.rightParenthesis, () {
+          final arg = _parseExpression();
+          args.add(arg);
+        });
+        ret = LogicFunctionCallExpression(spanToEnd(ret), ret, args);
       } else if (!stopAtBrace && _tokenizer.takeIfSymbol(Symbol.leftBrace)) {
         final selections = <(Expression, Expression?)>[];
         _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
@@ -999,6 +1016,16 @@ class FunctionCallExpression extends Expression {
   String toString() => "$fn(${args.join(", ")})";
 }
 
+class LogicFunctionCallExpression extends Expression {
+  final Expression fn;
+  final List<Expression> args;
+
+  LogicFunctionCallExpression(super.span, this.fn, this.args);
+
+  @override
+  String toString() => "$fn#(${args.join(", ")})";
+}
+
 class FunctionExpression extends Expression {
   final List<String> parameters;
 
@@ -1014,11 +1041,13 @@ class FunctionExpression extends Expression {
 }
 
 class LogicFunctionExpression extends Expression {
+  final List<Expression> assignments;
   final List<ModuleIO> args;
   final ModuleIO? returnType;
   final Expression body;
 
-  LogicFunctionExpression(super.span, this.args, this.returnType, this.body);
+  LogicFunctionExpression(
+      super.span, this.assignments, this.args, this.returnType, this.body);
 
   @override
   String toString() =>

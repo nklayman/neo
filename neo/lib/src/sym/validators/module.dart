@@ -363,6 +363,33 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
 
       final cases = exp.cases.map(caseMap).nonNulls.toList();
       return _ensureConsistentAssignments(errors, cases);
+    case LogicFunctionCallExpression():
+      final fn = resolveBasicExpression<LogicFunctionEntity>(
+          errors, scope, exp.fn, null);
+      if (fn == null) {
+        return {if (ret != null) ret};
+      }
+      final retVal = fn.signature.retVal;
+      if (retVal != null) {
+        if (ret == null) {
+          errors.add(UnexpectedReturn(exp));
+        } else {
+          final LogicValEntity value;
+          if (ret.name != null) {
+            value = retVal.type
+                .instantiateNamed(exp, retVal.timing, ret.name!, false);
+          } else {
+            value = retVal.type.instantiateUnnamed(exp, retVal.timing);
+          }
+          checkLogictypeMatch(errors, ret.logicType, value.logicType, exp);
+          checkAssignmentTiming(errors, exp, ret, value,
+              isClocked: clock != null);
+        }
+      } else if (ret != null) {
+        errors.add(MissingReturn(exp));
+      }
+      return {if (ret != null) ret, ...fn.assignments};
+
     case _:
       if (ret == null) {
         errors.add(UnexpectedReturn(exp));

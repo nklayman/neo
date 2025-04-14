@@ -332,7 +332,8 @@ Val? _resolveBasicExpressionUntyped(
           IfExpression() ||
           CaseExpression() ||
           BlockExpression() ||
-          MatchExpression():
+          MatchExpression() ||
+          LogicFunctionCallExpression():
       errors.add(IllegalComplexExpression(exp));
       return null;
     case InvalidExpression():

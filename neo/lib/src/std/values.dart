@@ -224,17 +224,14 @@ class LogicFunctionVal extends Val {
     }
   }
 
-  LogicVal? call(List<NeoError> errors, List<LogicVal> args, {String? name}) {
+  Conditional call(
+      List<NeoError> errors, List<LogicVal> args, LogicVal? retVal) {
     final scope = VariableScope.of(capturedScope);
     for (final [decl, arg] in IterableZip([decl.args, args])) {
       decl as LogicIO;
       scope[decl.name] = arg as LogicVal;
     }
-    final LogicVal? retVal = getReturnType()?.instantiate(null);
-    final assignments =
-        computeConditionalAssignments(errors, scope, decl.body, retVal);
-    Combinational([assignments], name: name ?? 'unnamed_logic_function_call');
-    return retVal;
+    return computeConditionalAssignments(errors, scope, decl.body, retVal);
   }
 
   @override
@@ -1633,15 +1630,18 @@ class Array extends LogicVal {
             (errors, args) {
           final fn = args[0] as LogicFunctionVal;
 
-          final newType = LogicArrayType(fn.getReturnType()!, len);
+          final retType = fn.getReturnType()!;
+          final newType = LogicArrayType(retType, len);
           final mapped = newType.instantiate("${logic.name}_mapped");
+          final assignments = <Conditional>[];
           for (var i = 0; i < len; i++) {
-            final newElement =
-                fn.call(errors, [index(i)], name: "${logic.name}_map_$i");
-            if (newElement != null) {
-              mapped.logic.elements[i] <= newElement.logic;
-            }
+            final retVal =
+                retType.instantiateFromLogic(mapped.logic.elements[i]);
+            assignments.add(fn.call(errors, [index(i)], retVal));
           }
+          // The validator enforces that the mapping function has no external
+          // assignments so it can execute unconditionally
+          Combinational(assignments, name: "${logic.name}.map()");
           return mapped;
         }),
       "select" => NativeFnVal(
