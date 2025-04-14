@@ -1103,7 +1103,11 @@ sealed class LogicValEntity extends Entity {
   LogicValEntity? operation(OperatorExpression exp, Entity other) {
     if (other is LogicValEntity &&
         // TODO: figure out how to report timing errors as something better than the invalid operands message
-        (timing == null || other.timing == null || timing!.eq(other.timing!))) {
+        (timing == null ||
+            other.timing == null ||
+            // If either one can be assigned to the other, it's valid to do the operation
+            timing!.canAssignFrom(other.timing!) ||
+            other.timing!.canAssignFrom(timing!))) {
       return _operation(exp, other);
     } else {
       return null;
