@@ -279,8 +279,14 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
           checkConditionalAssignments(
               errors, scope, exp.falseBranch!, clock, ret)
         ));
+      } else {
+        if (assignments[0].$2.isNotEmpty) {
+          // TODO: more helpful error
+          errors.add(InconsistentConditionalAssignments(exp));
+        }
       }
       return _ensureConsistentAssignments(errors, assignments);
+    // TODO: ensure cases cover all possibilities or have no assignments
     case CaseExpression():
       final assignments = <(SyntaxNode, Set<LogicValEntity>)>[];
       var switchExp =
@@ -300,6 +306,7 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
 
       return _ensureConsistentAssignments(errors, assignments);
 
+    // TODO: ensure cases cover all possibilities or have no assignments
     case MatchExpression():
       var switchVal = resolveBasicExpression<LogicUnionEntity>(
           errors, scope, exp.exp, null);
