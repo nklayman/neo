@@ -66,14 +66,13 @@ class ModuleInstanceVal extends Val {
             }
           }
         case InterfaceIO():
-          final interfaceInstantiationFn =
-              resolveBasicExpression<InterfaceReferenceVal>(
-                  errors, _modScope, ioEntry.type);
-          if (interfaceInstantiationFn != null) {
-            final interfaceInstance = interfaceInstantiationFn.instantiate(
-                rohdMod, ioEntry.isConsumer);
-            _modScope[ioEntry.name] = interfaceInstance;
-            interfaces[ioEntry.name] = interfaceInstance;
+          final ref = resolveBasicExpression<InterfaceReferenceVal>(
+              errors, _modScope, ioEntry.type);
+          if (ref != null) {
+            final (internal, external) =
+                ref.instantiatePair(rohdMod, ioEntry.isConsumer, ioEntry.name);
+            _modScope[ioEntry.name] = internal;
+            interfaces[ioEntry.name] = external;
           }
       }
     }

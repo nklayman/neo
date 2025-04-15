@@ -362,6 +362,8 @@ class ModuleReferenceVal extends FnVal {
   }
 }
 
+typedef InterfaceFields = Map<String, ({bool isOut, LogicVal logic})>;
+
 class InterfaceReferenceVal extends Val with UserDefinedType {
   @override
   final MetaType type = InterfaceReferenceType();
@@ -394,8 +396,42 @@ class InterfaceReferenceVal extends Val with UserDefinedType {
     return InterfaceReferenceVal(fields, parsed.name, parameters);
   }
 
-  InterfaceInstanceVal instantiate(Module mod, bool isConsumer) {
-    return InterfaceInstanceVal(mod, isConsumer, this);
+  (PairInterface, InterfaceFields) _instantiateFields(String instanceName) {
+    final intf = PairInterface();
+    final instantiatedFields = fields.map((k, v) => MapEntry(
+        k, (isOut: v.isOut, logic: v.type.instantiate("${instanceName}_$k"))));
+    for (final field in instantiatedFields.values) {
+      // ignore: invalid_use_of_protected_member
+      intf.setPorts([
+        field.logic.logic
+      ], [
+        field.isOut ? PairDirection.fromProvider : PairDirection.fromConsumer
+      ]);
+    }
+    return (intf, instantiatedFields);
+  }
+
+  (InterfaceInstanceVal, InterfaceInstanceVal) instantiatePair(
+      Module mod, bool isConsumer, String instanceName) {
+    // TODO: This works, but it creates duplicate wires. Ideally, there would be
+    // a single external interface that both internal interfaces clone from,
+    // instead of having two external interfaces that are just wired together
+    final (external, externalFields) = _instantiateFields(instanceName);
+    final (internal, internalFields) = _instantiateFields(instanceName);
+
+    internal.pairConnectIO(
+        mod, external, isConsumer ? PairRole.consumer : PairRole.provider);
+
+    return (
+      _instantiate(isConsumer, this, internalFields, internal),
+      _instantiate(!isConsumer, this, externalFields, external)
+    );
+  }
+
+  // This is a separate method so that DecoupledInterface can override it
+  InterfaceInstanceVal _instantiate(bool isConsumer, InterfaceReferenceVal ref,
+      InterfaceFields fields, PairInterface rohdInterface) {
+    return InterfaceInstanceVal._(isConsumer, this, fields, rohdInterface);
   }
 
   @override
@@ -418,28 +454,12 @@ class InterfaceInstanceVal extends Val {
   @override
   final type = InterfaceInstanceType();
   final PairInterface interface;
-  final Module owner;
   final bool isConsumer;
-  final Map<String, ({bool isOut, LogicVal logic})> fields;
+  final InterfaceFields fields;
   final InterfaceReferenceVal ref;
 
-  InterfaceInstanceVal(this.owner, this.isConsumer, this.ref)
-      : interface = PairInterface(),
-        fields = ref.fields.map((k, v) => MapEntry(k, (
-              isOut: v.isOut,
-              // TODO: we should prefix the name with the instance name
-              // Ideally, every function called should get the var name it's assigned to
-              logic: v.type.instantiate(k)
-            ))) {
-    for (final field in fields.values) {
-      // ignore: invalid_use_of_protected_member
-      interface.setPorts([
-        field.logic.logic
-      ], [
-        field.isOut ? PairDirection.fromProvider : PairDirection.fromConsumer
-      ]);
-    }
-  }
+  InterfaceInstanceVal._(
+      this.isConsumer, this.ref, this.fields, this.interface);
 
   @override
   Val? operation(Operator op, Val other) {
@@ -457,20 +477,14 @@ class InterfaceInstanceVal extends Val {
   }
 
   void connectTo(Module mod, InterfaceInstanceVal other) {
-    // TODO: ensure that we aren't connecting the same interface to itself
-    // Also make sure that none of the inputs are already connected
-
-    if (owner != mod && other.owner != mod) {
-      // If we are connecting interfaces from child modules, we need a parent
-      // interface that belongs to this module
-      final parent = PairInterface.clone(interface);
-      interface.pairConnectIO(
-          owner, parent, isConsumer ? PairRole.consumer : PairRole.provider);
-      other.interface.pairConnectIO(other.owner, parent,
-          !isConsumer ? PairRole.consumer : PairRole.provider);
-    } else {
-      interface.pairConnectIO(owner, other.interface,
-          isConsumer ? PairRole.consumer : PairRole.provider);
+    for (final field in fields.entries) {
+      final a = field.value;
+      final b = other.fields[field.key]!;
+      if (a.isOut ^ !isConsumer) {
+        b.logic.logic.gets(a.logic.logic);
+      } else {
+        a.logic.logic.gets(b.logic.logic);
+      }
     }
   }
 

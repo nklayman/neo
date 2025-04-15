@@ -584,7 +584,8 @@ class InterfaceInstanceEntity extends Entity {
       ModuleValidator mod, InterfaceInstanceEntity other, SyntaxNode exp) {
     for (final MapEntry(key: name, value: v) in fields.entries) {
       final otherV = other.fields[name]!;
-      if (v.isOut ^ isConsumer) {
+      // TODO: is this really a sane way to determine connection direction?
+      if (v.logic.assignability is Unassignable) {
         mod.checkAssignmentValidityAndAssign(otherV.logic, v.logic, exp, exp);
       } else {
         mod.checkAssignmentValidityAndAssign(v.logic, otherV.logic, exp, exp);
