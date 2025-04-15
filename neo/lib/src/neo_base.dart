@@ -98,7 +98,7 @@ class NeoCompiler {
         if (parsedItem.module.isTop) {
           // Top-level modules can have a single arg to serve as the root timing object
           final args = <Val>[];
-          if (parsedItem.type.args[0] == LogicTimingType()) {
+          if (parsedItem.type.args.firstOrNull == LogicTimingType()) {
             args.add(LogicTimingVal());
           }
           var mod = parsedItem.call(instantiationErrors, args);
