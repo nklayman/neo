@@ -20,7 +20,7 @@ Expected? resolveBasicExpression<Expected extends Entity>(
     return ret;
   } else {
     if (ret != null) {
-      final expectedTypeString = getGenericTypeName<Expected>();
+      final expectedTypeString = Expected.toString();
       errors.add(IncorrectMetaType(exp, expectedTypeString, ret.typeString));
     }
     return null;

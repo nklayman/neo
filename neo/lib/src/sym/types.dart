@@ -1,23 +1,7 @@
 import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
-import 'package:neo/src/sym/entity.dart';
 import 'package:neo/src/sym/error.dart';
 import 'package:neo_parser/neo_parser.dart';
-
-String getGenericTypeName<T extends Entity>() {
-  final typeMap = {
-    NatEntity: 'Nat',
-    LogicTypeEntity: 'LogicType',
-    LogicValEntity: 'LogicVal',
-    FunctionEntity: 'Function',
-    ModuleInstanceEntity: 'ModuleInstance',
-    LogicTimingEntity: 'LogicTiming',
-    InterfaceReferenceEntity: 'InterfaceReference',
-    InterfaceInstanceEntity: 'InterfaceInstance',
-  };
-
-  return typeMap[T]!;
-}
 
 sealed class MetaType {
   String get typeString;
