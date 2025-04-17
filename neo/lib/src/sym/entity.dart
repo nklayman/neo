@@ -1581,28 +1581,17 @@ bool checkLogictypeMatch(List<NeoSymError> errors, LogicTypeEntity expected,
 }
 
 bool checkAssignmentTiming(List<NeoSymError> errors, SyntaxNode rootNode,
-    LogicValEntity target, LogicValEntity value,
-    {bool isClocked = false}) {
-  if (target.timing == null && value.timing != null) {
-    errors.add(InvalidLogicConstAssignment(target.rootNode!, value.rootNode!));
-    return false;
-  } else if (target.timing != null && value.timing != null) {
-    final LogicTimingEntity valueTiming;
-    if (isClocked) {
-      // If it's a clocked assignment, the value should be one behind the target
-      valueTiming = value.timing!.addCycles(IntNumeral.one);
-    } else {
-      valueTiming = value.timing!;
-    }
-    if (target.timing!.canAssignFrom(valueTiming)) {
+    LogicValEntity target, LogicValEntity value) {
+  if (target.timing != null && value.timing != null) {
+    if (target.timing!.canAssignFrom(value.timing!)) {
       return true;
     } else {
       errors.add(InvalidTimingError(
-          rootNode, target.timing!.toString(), valueTiming.toString()));
+          rootNode, target.timing!.toString(), value.timing!.toString()));
       return false;
     }
   } else {
-    // If the the value is a const, the assignment is always valid timing-wise
+    // Null timings mean failure to resolve, so no need to error again
     return true;
   }
 }

@@ -149,15 +149,6 @@ class InvalidTimingError extends NeoSymError {
             rootNode, 1);
 }
 
-class InvalidLogicConstAssignment extends NeoSymError {
-  InvalidLogicConstAssignment(SyntaxNode target, SyntaxNode value)
-      : super._(
-            'Invalid logic constant assignment',
-            'Cannot assign a non-const logic to a const logic value.',
-            target,
-            1);
-}
-
 class NestedLogicBlock extends NeoSymError {
   const NestedLogicBlock(SyntaxNode rootNode)
       : super._(

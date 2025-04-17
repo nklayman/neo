@@ -382,8 +382,7 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
             value = retVal.type.instantiateUnnamed(exp, retVal.timing);
           }
           checkLogictypeMatch(errors, ret.logicType, value.logicType, exp);
-          checkAssignmentTiming(errors, exp, ret, value,
-              isClocked: clock != null);
+          checkAssignmentTiming(errors, exp, ret, value);
         }
       } else if (ret != null) {
         errors.add(MissingReturn(exp));
@@ -401,8 +400,7 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
         if (value != null) {
           // TODO: reimplement seq block clock checking
           /* final validTiming =  */ checkAssignmentTiming(
-              errors, exp, ret, value,
-              isClocked: clock != null);
+              errors, exp, ret, value);
           // if (validTiming && clock != null) {
           //   final assignmentClock = ret.timing?.clock ?? value.timing?.clock;
           //   if (assignmentClock != null && assignmentClock != clock) {
