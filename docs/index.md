@@ -4,7 +4,7 @@ layout: home
 
 hero:
   name: "Neo"
-  text: "<div>A modern HDL for writing trustworthy hardware</div>"
+  text: "<div>A modern HDL for building hardware you can trust</div>"
   actions:
     - theme: brand
       text: Get Started

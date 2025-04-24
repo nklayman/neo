@@ -7,7 +7,7 @@ import neoSyntax from "../../vscode-extension/syntaxes/neo.tmLanguage.json"
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   title: "Neo HDL",
-  description: "A modern HDL for writing trustworthy hardware",
+  description: "A modern HDL for building hardware you can trust",
   markdown: {
     languages: [neoSyntax]
   },
