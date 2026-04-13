@@ -874,9 +874,9 @@ class LogicUnionType extends LTVal with UserDefinedType {
   @override
   UnionInstance instantiateFromLogic(Logic logic) {
     assert(width == logic.width);
-    final tag = Logic(width: tagWidth, name: "${logic.name}_tag")
+    final tag = Logic(width: tagWidth, name: "tag")
       ..gets(logic.slice(tagWidth - 1, 0));
-    final data = Logic(width: dataWidth, name: "${logic.name}_data")
+    final data = Logic(width: dataWidth, name: "data")
       ..gets(logic.slice(width - 1, tagWidth));
     return UnionInstance._fromParts(this, tag, data, name: logic.name);
   }
@@ -1445,10 +1445,10 @@ class UnionInstance extends LogicVal {
             type,
             Logic(
                 width: type.tagWidth,
-                name: name != null ? "${name}_tag" : null),
+                name: name != null ? "tag" : null),
             Logic(
                 width: type.dataWidth,
-                name: name != null ? "${name}_data" : null),
+                name: name != null ? "data" : null),
             name: name);
   UnionInstance._fromParts(LogicUnionType type, Logic tag, Logic data,
       {String? name})
@@ -1464,7 +1464,8 @@ class UnionInstance extends LogicVal {
         if (logicType.hasMultipleDataVariants) {
           // If there are multiple ways of interpreting the data, we want a
           // named wire for each of them for readability in generated SV
-          newLogic = type.instantiate("${dataLogic.name}__variant_$name")
+          final baseName = logic.name != null ? "${logic.name}_${dataLogic.name}" : dataLogic.name;
+          newLogic = type.instantiate("${baseName}__variant_$name")
             ..logic.gets(sliced);
         } else {
           newLogic = type.instantiateFromLogic(sliced);
@@ -1497,7 +1498,7 @@ class StructInstance extends LogicVal {
 
   factory StructInstance._(LogicStructType type, {String? name}) {
     final fields = type.fields.map((fieldName, value) => MapEntry(fieldName,
-        value.instantiate(name != null ? "${name}_$fieldName" : null)));
+        value.instantiate(name != null ? fieldName : null)));
     return StructInstance._fromFields(type, fields, name: name);
   }
   StructInstance._fromFields(LogicStructType type, this.fields, {String? name})
@@ -1576,7 +1577,7 @@ class Tuple extends LogicVal {
 
   factory Tuple._(LogicTupleType type, {String? name}) {
     final values = type.elements
-        .mapIndexed((i, e) => e.instantiate(name != null ? "${name}_$i" : null))
+        .mapIndexed((i, e) => e.instantiate(name != null ? "$i" : null))
         .toList();
     return Tuple._fromFields(type, values, name);
   }
