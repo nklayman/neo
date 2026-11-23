@@ -1,0 +1,21 @@
+{
+  "name": "Dart CLI + Antigravity",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers-extra/features/dart:1": {
+      "version": "latest"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "Dart-Code.dart-code",
+        "Google.google-antigravity"
+      ],
+      "settings": {
+        "dart.checkForSdkUpdates": false
+      }
+    }
+  },
+  "postCreateCommand": "dart --version && find . -name 'pubspec.yaml' -not -path '*/.*' -execdir dart pub get \\;"
+}
