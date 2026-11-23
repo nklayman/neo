@@ -299,7 +299,7 @@ Val? _resolveBasicExpressionUntyped(
           }
         }
 
-        final swizzled = toSwizzle.swizzle();
+        final swizzled = toSwizzle.concat();
         if (swizzled.width > 1 && value is Int) {
           return LogicIntType(swizzled.width).instantiateFromLogic(swizzled);
         } else {

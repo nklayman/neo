@@ -4,7 +4,7 @@
  * ------------------------------------------------------------------------------------------ */
 import * as path from 'path';
 import {
-	workspace as Workspace, window as Window, ExtensionContext, TextDocument, OutputChannel, WorkspaceFolder, Uri
+	workspace as Workspace, window as Window, ExtensionContext, TextDocument, LogOutputChannel, WorkspaceFolder, Uri
 } from 'vscode';
 
 import {
@@ -52,7 +52,7 @@ export function activate(context: ExtensionContext) {
 	const neoDir = context.asAbsolutePath(
 		path.join('../', 'cli')
 	);
-	const outputChannel: OutputChannel = Window.createOutputChannel('neo-lsp');
+	const outputChannel: LogOutputChannel = Window.createOutputChannel('neo-lsp', { log: true });
 	const serverOptions: ServerOptions = {
 		run: { command, args: ["--lsp"], transport: TransportKind.stdio },
 		debug: { command: "dart", args: ["run", "neo_cli", "--lsp"], options: {cwd: neoDir}, transport: TransportKind.stdio }
@@ -69,19 +69,21 @@ export function activate(context: ExtensionContext) {
 
 		// Untitled files go to a default client.
 		// If we don't have a folder, we also use the default client.
-		if ((uri.scheme === 'untitled' || !folder) && !defaultClient) {
-			const clientOptions: LanguageClientOptions = {
-				documentSelector: [
-					{ scheme: 'untitled', language: 'neo' },
-					// If there wasn't a folder, it should handle all files.
-					folder ? null : { scheme: 'file', language: 'neo' }
-				],
-				diagnosticCollectionName: 'neo-lsp',
-				outputChannel: outputChannel
-			};
-			Window.showInformationMessage("neo LSP started")
-			defaultClient = new LanguageClient('neoTooling', 'neo LSP', serverOptions, clientOptions);
-			defaultClient.start();
+		if (uri.scheme === 'untitled' || !folder) {
+			if (!defaultClient) {
+				const clientOptions: LanguageClientOptions = {
+					documentSelector: [
+						{ scheme: 'untitled', language: 'neo' },
+						// If there wasn't a folder, it should handle all files.
+						...(folder ? [] : [{ scheme: 'file', language: 'neo' }])
+					],
+					diagnosticCollectionName: 'neo-lsp',
+					outputChannel: outputChannel
+				};
+				Window.showInformationMessage("neo LSP started")
+				defaultClient = new LanguageClient('neoTooling', 'neo LSP', serverOptions, clientOptions);
+				defaultClient.start();
+			}
 			return;
 		}
 

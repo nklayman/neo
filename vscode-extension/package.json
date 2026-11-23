@@ -5,7 +5,7 @@
   "version": "0.0.1",
   "main": "./out/lsp_client.js",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.146.0"
   },
   "categories": [
     "Programming Languages"
@@ -73,11 +73,11 @@
     }
   },
   "dependencies": {
-    "vscode-languageclient": "^7.0.0"
+    "vscode-languageclient": "^11.0.1"
   },
   "devDependencies": {
-    "@types/node": "^20.10.8",
-    "@types/vscode": "^1.85.0",
-    "typescript": "^5.3.3"
+    "@types/node": "^26.6.6",
+    "@types/vscode": "^1.146.0",
+    "typescript": "^7.0.2"
   }
 }

@@ -37,7 +37,7 @@ void compile(ArgResults args) async {
     final generatedVerilog = StringBuffer();
 
     for (final module in topModules) {
-      generatedVerilog.writeln(module.rohdMod.generateSynth());
+      generatedVerilog.writeln(module.rohdMod.dumpSystemVerilog());
     }
 
     var outPath = "${path.replaceAll(RegExp(r"\.neo$"), "")}.sv";

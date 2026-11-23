@@ -1226,7 +1226,7 @@ class Bits extends LogicVal {
     Operator.rightShiftArithmetic: (a, b) => a >> b,
     Operator.equal: (a, b) => a.eq(b),
     Operator.notEqual: (a, b) => a.neq(b),
-    Operator.cat: (a, b) => [a, b].swizzle(),
+    Operator.cat: (a, b) => [a, b].concat(),
   };
   static const _variableWidthOperations = {
     Operator.cat,

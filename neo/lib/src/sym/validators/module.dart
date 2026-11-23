@@ -367,7 +367,7 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
       final fn = resolveBasicExpression<LogicFunctionEntity>(
           errors, scope, exp.fn, null);
       if (fn == null) {
-        return {if (ret != null) ret};
+        return {?ret};
       }
       final retVal = fn.signature.retVal;
       if (retVal != null) {
@@ -387,7 +387,7 @@ Set<LogicValEntity> checkConditionalAssignments(List<NeoSymError> errors,
       } else if (ret != null) {
         errors.add(MissingReturn(exp));
       }
-      return {if (ret != null) ret, ...fn.assignments};
+      return {?ret, ...fn.assignments};
 
     case _:
       if (ret == null) {
