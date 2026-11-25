@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:meta/meta.dart';
+import 'package:neo/src/project.dart' show neoProjectFileName;
 import 'package:neo_parser/neo_parser.dart';
 import 'package:path/path.dart' as p;
 
@@ -262,7 +263,8 @@ class ImportOutsideRootIssue extends ScopeIssue {
   @override
   String get message =>
       'Module "$modulePath" resolves outside of the source root. Imports may '
-      'only reference files inside the source root.';
+      'only reference files inside the project\'s source root (configure it '
+      'with "root" in $neoProjectFileName or --root).';
 }
 
 class CircularImportIssue extends ScopeIssue {

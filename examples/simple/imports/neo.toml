@@ -1,0 +1,3 @@
+[project]
+root = "src"
+entry = "src/main.neo"

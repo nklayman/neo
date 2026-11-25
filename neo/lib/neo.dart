@@ -24,6 +24,7 @@ export 'src/import_resolution.dart'
         PrivateImportIssue,
         UnknownImportIssue,
         DuplicateNameIssue;
+export 'src/project.dart';
 export 'src/diagnostic_format.dart' show formatDiagnostic;
 export 'src/sym/sym_base.dart';
 export 'package:neo_parser/src/error.dart';
