@@ -13,7 +13,11 @@
         "Google.google-antigravity"
       ],
       "settings": {
-        "dart.checkForSdkUpdates": false
+        "dart.checkForSdkUpdates": false,
+        "dart.getDartSdkCommand": {
+          "executable": "asdf",
+          "args": ["where", "dart"]
+        }
       }
     }
   },
