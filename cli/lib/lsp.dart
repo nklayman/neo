@@ -23,6 +23,7 @@ class _NeoLspServer {
   final _dependencies = DependencyGraph();
   final _openDocuments = <Uri, String>{};
   final _clientUris = <Uri, Uri>{};
+  var _supportsDynamicWatchedFiles = false;
   var _initialized = false;
   Future<void> _validationChain = Future<void>.value();
 
@@ -35,6 +36,13 @@ class _NeoLspServer {
     _connection.onDidOpenTextDocument(_onDidOpen);
     _connection.onDidChangeTextDocument(_onDidChange);
     _connection.onDidCloseTextDocument(_onDidClose);
+    _connection.onNotification('workspace/didChangeWatchedFiles',
+        (params) async {
+      final watchedParams = DidChangeWatchedFilesParams.fromJson(
+        params.value as Map<String, dynamic>,
+      );
+      await _onDidChangeWatchedFiles(watchedParams);
+    });
   }
 
   Future<void> listen() async {
@@ -43,6 +51,11 @@ class _NeoLspServer {
   }
 
   Future<InitializeResult> _onInitialize(InitializeParams params) async {
+    _supportsDynamicWatchedFiles =
+        params.capabilities.workspace?.didChangeWatchedFiles
+                ?.dynamicRegistration ??
+            false;
+
     final folders = params.workspaceFolders;
     if (folders != null) {
       for (final workspace in folders) {
@@ -100,6 +113,73 @@ class _NeoLspServer {
   Future<void> _onInitialized(InitializedParams params) async {
     _initialized = true;
     _publishManifestDiagnostics();
+    if (!_supportsDynamicWatchedFiles) {
+      return;
+    }
+    try {
+      await _connection.sendRequest(
+        'client/registerCapability',
+        RegistrationParams(
+          registrations: [
+            Registration(
+              id: 'neo-watched-files',
+              method: 'workspace/didChangeWatchedFiles',
+              registerOptions: DidChangeWatchedFilesRegistrationOptions(
+                watchers: [
+                  FileSystemWatcher(globPattern: Either2.t1('**/neo.toml')),
+                  FileSystemWatcher(globPattern: Either2.t1('**/*.neo')),
+                ],
+              ).toJson(),
+            ),
+          ],
+        ).toJson(),
+      );
+    } catch (e) {
+      stderr.writeln('Failed to register file watchers: $e');
+    }
+  }
+
+  Future<void> _onDidChangeWatchedFiles(
+    DidChangeWatchedFilesParams params,
+  ) async {
+    var shouldReloadProjects = false;
+    final changedNeoFiles = <Uri>{};
+
+    for (final change in params.changes) {
+      if (!isFileUri(change.uri, allowEmptyScheme: false)) {
+        continue;
+      }
+      final normUri = normalizeFileUri(change.uri);
+      final fileName =
+          normUri.pathSegments.isNotEmpty ? normUri.pathSegments.last : '';
+
+      if (fileName == neoProjectFileName) {
+        shouldReloadProjects = true;
+      } else if (fileName.endsWith('.neo')) {
+        if (change.type != FileChangeType.Changed &&
+            (fileName == 'main.neo' || _projects.isEntryUri(normUri))) {
+          shouldReloadProjects = true;
+        }
+        if (!_openDocuments.containsKey(normUri)) {
+          changedNeoFiles.add(normUri);
+        }
+      }
+    }
+
+    if (shouldReloadProjects) {
+      _projects.reload();
+      _dependencies.clear();
+      for (final openUri in _openDocuments.keys) {
+        _projects.ensureProjectDiscovered(openUri);
+        _enqueueValidation(openUri);
+      }
+      _publishManifestDiagnostics();
+      return;
+    }
+
+    for (final fileUri in changedNeoFiles) {
+      _enqueueValidation(fileUri);
+    }
   }
 
   Future<void> _onDidOpen(DidOpenTextDocumentParams params) async {

@@ -56,6 +56,8 @@ class _LspTestHarness {
     String tempPrefix,
     Map<String, String> files, {
     String workspaceName = 'test',
+    bool dynamicWatchedFiles = false,
+    List<RegistrationParams>? registeredCapabilitiesOut,
   }) async {
     final workspace = Directory.systemTemp.createTempSync(tempPrefix);
     addTearDown(() => workspace.deleteSync(recursive: true));
@@ -87,6 +89,19 @@ class _LspTestHarness {
       diagnosticsQueue.add(parsed);
     });
 
+    final registrationCompleter = Completer<void>();
+    if (dynamicWatchedFiles) {
+      await clientConn.onRequest('client/registerCapability', (params) async {
+        registeredCapabilitiesOut?.add(
+          RegistrationParams.fromJson(params.value as Map<String, dynamic>),
+        );
+        if (!registrationCompleter.isCompleted) {
+          registrationCompleter.complete();
+        }
+        return null;
+      });
+    }
+
     unawaited(runLsp(serverConn));
     unawaited(clientConn.listen());
 
@@ -99,7 +114,16 @@ class _LspTestHarness {
     await clientConn.sendRequest(
       'initialize',
       InitializeParams(
-        capabilities: ClientCapabilities(),
+        capabilities: ClientCapabilities(
+          workspace: dynamicWatchedFiles
+              ? WorkspaceClientCapabilities(
+                  didChangeWatchedFiles:
+                      DidChangeWatchedFilesClientCapabilities(
+                    dynamicRegistration: true,
+                  ),
+                )
+              : null,
+        ),
         workspaceFolders: [
           WorkspaceFolder(name: workspaceName, uri: workspace.uri),
         ],
@@ -110,6 +134,9 @@ class _LspTestHarness {
       'initialized',
       InitializedParams().toJson(),
     );
+    if (dynamicWatchedFiles) {
+      await registrationCompleter.future;
+    }
 
     return harness;
   }
@@ -178,6 +205,19 @@ class _LspTestHarness {
       'textDocument/didClose',
       DidCloseTextDocumentParams(
         textDocument: TextDocumentIdentifier(uri: uri(relativePath)),
+      ).toJson(),
+    );
+  }
+
+  void notifyWatchedFiles(
+      List<(String relativePath, FileChangeType type)> events) {
+    _clientConn.sendNotification(
+      'workspace/didChangeWatchedFiles',
+      DidChangeWatchedFilesParams(
+        changes: [
+          for (final (path, type) in events)
+            FileEvent(uri: uri(path), type: type),
+        ],
       ).toJson(),
     );
   }
@@ -382,21 +422,119 @@ pub module FlagPass(t: Timing) {
     expect((await aluBFuture).diagnostics, isEmpty);
   });
 
-  test('LSP publishes neo.toml errors at position 0:0', () async {
+  test(
+      'LSP dynamically registers watched file patterns and reloads on neo.toml and external .neo changes',
+      () async {
+    final registrations = <RegistrationParams>[];
+    final lsp = await _LspTestHarness.start(
+      'neo_lsp_watch_',
+      {
+        'neo.toml': '[project]\nroot = "src"\n',
+        'lib/types.neo': _pubPair,
+        'lib/app.neo': _pairConsumer('types::Pair', moduleName: 'App'),
+      },
+      workspaceName: 'watch_test',
+      dynamicWatchedFiles: true,
+      registeredCapabilitiesOut: registrations,
+    );
+
+    expect(registrations, hasLength(1));
+    final registration = registrations.single.registrations.single;
+    expect(registration.method, 'workspace/didChangeWatchedFiles');
+    final options = DidChangeWatchedFilesRegistrationOptions.fromJson(
+      registration.registerOptions as Map<String, Object?>,
+    );
+    final globs = options.watchers
+        .map((w) => w.globPattern.map((s) => s, (p) => p.pattern))
+        .toList();
+    expect(globs, containsAll(['**/neo.toml', '**/*.neo']));
+
+    // Initially neo.toml points at `src`, so lib/app.neo fails to find types::Pair
+    final initialDiagFuture = lsp.nextDiagnosticsFor('lib/app.neo');
+    lsp.open('lib/app.neo');
+    final initialDiag = await initialDiagFuture;
+    expect(initialDiag.diagnostics, isNotEmpty);
+    expect(initialDiag.diagnostics.first.message, contains('Module not found'));
+
+    // Update neo.toml on disk to point at `lib` and notify watcher -> clears
+    lsp
+        .file('neo.toml')
+        .writeAsStringSync('[project]\nroot = "lib"\nentry = "lib/app.neo"\n');
+    final reloadedDiagFuture = lsp.nextDiagnosticsFor('lib/app.neo');
+    lsp.notifyWatchedFiles([('neo.toml', FileChangeType.Changed)]);
+    expect((await reloadedDiagFuture).diagnostics, isEmpty);
+
+    // Modify unopened lib/types.neo on disk -> lib/app.neo gets PrivateImport
+    lsp.file('lib/types.neo').writeAsStringSync(_privatePair);
+    final externalEditFuture = lsp.nextDiagnosticsFor('lib/app.neo');
+    lsp.notifyWatchedFiles([('lib/types.neo', FileChangeType.Changed)]);
+    final externalEditDiag = await externalEditFuture;
+    expect(externalEditDiag.diagnostics, isNotEmpty);
+    expect(
+        externalEditDiag.diagnostics.first.message, contains('Private import'));
+
+    // Delete unopened lib/types.neo -> ImportNotFound, then recreate -> clears
+    lsp.file('lib/types.neo').deleteSync();
+    final deletedFuture = lsp.nextDiagnosticsFor('lib/app.neo');
+    lsp.notifyWatchedFiles([('lib/types.neo', FileChangeType.Deleted)]);
+    final deletedDiag = await deletedFuture;
+    expect(deletedDiag.diagnostics, isNotEmpty);
+    expect(deletedDiag.diagnostics.first.message, contains('Module not found'));
+
+    lsp.file('lib/types.neo').writeAsStringSync(_pubPair);
+    final recreatedFuture = lsp.nextDiagnosticsFor('lib/app.neo');
+    lsp.notifyWatchedFiles([('lib/types.neo', FileChangeType.Created)]);
+    expect((await recreatedFuture).diagnostics, isEmpty);
+  });
+
+  test('LSP publishes neo.toml problems at position 0:0 and clears when fixed',
+      () async {
+    final mainSource = _passThrough('Top', top: true);
     final lsp = await _LspTestHarness.start(
       'neo_lsp_manifest_',
       {
         'neo.toml': '[project]\nroot = 123\n',
-        'src/main.neo': _passThrough('Top', top: true),
+        'src/main.neo': mainSource,
       },
       workspaceName: 'manifest',
+      dynamicWatchedFiles: true,
     );
 
+    // 1. Malformed manifest -> error diagnostic on neo.toml at 0:0.
     final broken = await lsp.latestDiagnosticsFor('neo.toml');
     expect(broken.diagnostics, hasLength(1));
     expect(broken.diagnostics.single.severity, DiagnosticSeverity.Error);
     expect(broken.diagnostics.single.message, contains('"root" must be'));
     expect(broken.diagnostics.single.range.start.line, 0);
     expect(broken.diagnostics.single.range.start.character, 0);
+
+    // 2. Unknown key and missing entry -> warnings at 0:0.
+    final warned = lsp.nextDiagnosticsFor('neo.toml');
+    lsp.file('neo.toml').writeAsStringSync(
+        '[project]\nroot = "src"\nentry = "src/top.neo"\nentrypoint = "x"\n');
+    lsp.notifyWatchedFiles([('neo.toml', FileChangeType.Changed)]);
+    final warnings = (await warned).diagnostics;
+    expect(warnings, hasLength(2));
+    expect(warnings.map((d) => d.severity),
+        everyElement(DiagnosticSeverity.Warning));
+    expect(warnings.map((d) => d.message),
+        containsAll([contains('"entrypoint"'), contains('does not exist')]));
+    expect(warnings.every((d) => d.range.start.line == 0), isTrue);
+
+    // 3. Creating the configured entry reloads the project and clears that warning.
+    final afterCreate = lsp.nextDiagnosticsFor('neo.toml');
+    lsp.file('src/top.neo').writeAsStringSync(mainSource);
+    lsp.notifyWatchedFiles([('src/top.neo', FileChangeType.Created)]);
+    final remaining = (await afterCreate).diagnostics;
+    expect(remaining, hasLength(1));
+    expect(remaining.single.message, contains('"entrypoint"'));
+
+    // 4. Fully fixed -> diagnostics cleared.
+    final cleared = lsp.nextDiagnosticsFor('neo.toml');
+    lsp
+        .file('neo.toml')
+        .writeAsStringSync('[project]\nroot = "src"\nentry = "src/top.neo"\n');
+    lsp.notifyWatchedFiles([('neo.toml', FileChangeType.Changed)]);
+    expect((await cleared).diagnostics, isEmpty);
   });
 }
