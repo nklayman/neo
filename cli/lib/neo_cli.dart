@@ -179,5 +179,5 @@ Future<void> verify(ArgResults args) {
 
 Future<void> lsp() async {
   final connection = Connection(stdin, stdout);
-  runLsp(connection);
+  await runLsp(connection);
 }

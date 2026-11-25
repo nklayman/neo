@@ -1,19 +1,52 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:neo/neo.dart';
 import 'package:lsp_server/lsp_server.dart';
+import 'package:neo/neo.dart';
+import 'package:neo_cli/src/lsp/dependency_graph.dart';
+import 'package:neo_cli/src/lsp/project_registry.dart';
+import 'package:source_span/source_span.dart';
 
-final compilers = <Uri, NeoSolver>{};
+/// Runs the Neo language server on [connection].
+Future<void> runLsp(Connection connection) {
+  return _NeoLspServer(connection).listen();
+}
 
-void runLsp(Connection connection) async {
-  connection.onInitialize((params) async {
-    // Initialize a compiler for each workspace if it has a main.neo file
-    if (params.workspaceFolders != null) {
-      for (final workspace in params.workspaceFolders!) {
-        var mainUri = Uri.file("${workspace.uri.toFilePath()}/src/main.neo");
-        if (File(mainUri.toFilePath()).existsSync()) {
-          compilers[workspace.uri] = NeoSolver(mainUri);
-        }
+final _zeroRange = Range(
+  start: Position(line: 0, character: 0),
+  end: Position(line: 0, character: 0),
+);
+
+class _NeoLspServer {
+  final Connection _connection;
+  final _projects = ProjectRegistry();
+  final _dependencies = DependencyGraph();
+  final _openDocuments = <Uri, String>{};
+  final _clientUris = <Uri, Uri>{};
+  var _initialized = false;
+  Future<void> _validationChain = Future<void>.value();
+
+  /// Manifest problems last sent to the client, keyed by manifest URI.
+  final _publishedManifestProblems = <Uri, List<ManifestProblem>>{};
+
+  _NeoLspServer(this._connection) {
+    _connection.onInitialize(_onInitialize);
+    _connection.onInitialized(_onInitialized);
+    _connection.onDidOpenTextDocument(_onDidOpen);
+    _connection.onDidChangeTextDocument(_onDidChange);
+    _connection.onDidCloseTextDocument(_onDidClose);
+  }
+
+  Future<void> listen() async {
+    stderr.writeln("Listening for LSP connections");
+    await _connection.listen();
+  }
+
+  Future<InitializeResult> _onInitialize(InitializeParams params) async {
+    final folders = params.workspaceFolders;
+    if (folders != null) {
+      for (final workspace in folders) {
+        _projects.registerWorkspaceFolder(workspace.uri);
       }
     }
 
@@ -22,141 +55,296 @@ void runLsp(Connection connection) async {
         textDocumentSync: const Either2.t1(TextDocumentSyncKind.Full),
       ),
     );
-  });
+  }
 
-  // Register a listener for when the client sends a notification when a text
-  // document was opened.
-  connection.onDidOpenTextDocument((params) async {
-    // Our custom validation logic
-    var diagnostics = await _validateTextDocument(
-      params.textDocument.uri,
-      params.textDocument.text,
-    );
+  /// Publishes file-level diagnostics (at position 0:0) for every `neo.toml`
+  /// whose problems changed since the last call, and clears fixed ones.
+  void _publishManifestDiagnostics() {
+    if (!_initialized) {
+      return;
+    }
+    final current = _projects.manifestProblems;
+    final uris = {...current.keys, ..._publishedManifestProblems.keys};
+    for (final manifestUri in uris) {
+      final problems = current[manifestUri] ?? const <ManifestProblem>[];
+      final published = _publishedManifestProblems[manifestUri] ?? const [];
+      if (problems.length == published.length &&
+          Iterable<int>.generate(problems.length)
+              .every((i) => problems[i] == published[i])) {
+        continue;
+      }
+      if (problems.isEmpty) {
+        _publishedManifestProblems.remove(manifestUri);
+      } else {
+        _publishedManifestProblems[manifestUri] = problems;
+      }
+      _connection.sendDiagnostics(
+        PublishDiagnosticsParams(
+          uri: manifestUri,
+          diagnostics: [
+            for (final problem in problems)
+              Diagnostic(
+                range: _zeroRange,
+                message: problem.message,
+                severity: problem.isError
+                    ? DiagnosticSeverity.Error
+                    : DiagnosticSeverity.Warning,
+                source: 'neo',
+              ),
+          ],
+        ),
+      );
+    }
+  }
 
-    // Send back an event notifying the client of issues we want them to render.
-    // To clear issues the server is responsible for sending an empty list.
-    connection.sendDiagnostics(
-      PublishDiagnosticsParams(
-        diagnostics: diagnostics,
-        uri: params.textDocument.uri,
-      ),
-    );
-  });
+  Future<void> _onInitialized(InitializedParams params) async {
+    _initialized = true;
+    _publishManifestDiagnostics();
+  }
 
-  // Register a listener for when the client sends a notification when a text
-  // document was changed.
-  connection.onDidChangeTextDocument((params) async {
-    // We extract the document changes.
-    var contentChanges = params.contentChanges
+  Future<void> _onDidOpen(DidOpenTextDocumentParams params) async {
+    final normUri = normalizeFileUri(params.textDocument.uri);
+    _openDocuments[normUri] = params.textDocument.text;
+    _clientUris[normUri] = params.textDocument.uri;
+    _projects.ensureProjectDiscovered(normUri);
+    _publishManifestDiagnostics();
+
+    _enqueueValidation(normUri);
+  }
+
+  Future<void> _onDidChange(DidChangeTextDocumentParams params) async {
+    final contentChanges = params.contentChanges
         .map((e) => TextDocumentContentChangeEvent2.fromJson(
             e.toJson() as Map<String, dynamic>))
         .toList();
+    if (contentChanges.isEmpty) {
+      return;
+    }
 
-    // Our custom validation logic
-    var diagnostics = await _validateTextDocument(
-      params.textDocument.uri,
-      contentChanges.last.text,
+    final normUri = normalizeFileUri(params.textDocument.uri);
+    _openDocuments[normUri] = contentChanges.last.text;
+    _clientUris[normUri] = params.textDocument.uri;
+
+    _enqueueValidation(normUri);
+  }
+
+  Future<void> _onDidClose(DidCloseTextDocumentParams params) async {
+    final normUri = normalizeFileUri(params.textDocument.uri);
+    _openDocuments.remove(normUri);
+    final closedClientUri =
+        _clientUris.remove(normUri) ?? params.textDocument.uri;
+
+    _projects.removeFileOverride(normUri);
+    _enqueueValidation(
+      normUri,
+      closedUri: normUri,
+      closedClientUri: closedClientUri,
     );
+  }
 
-    // Send back an event notifying the client of issues we want them to render.
-    // To clear issues the server is responsible for sending an empty list.
-    connection.sendDiagnostics(
-      PublishDiagnosticsParams(
-        diagnostics: diagnostics,
-        uri: params.textDocument.uri,
-      ),
-    );
-  });
+  void _enqueueValidation(
+    Uri normUri, {
+    Uri? closedUri,
+    Uri? closedClientUri,
+  }) {
+    _validationChain = _validationChain.then((_) async {
+      try {
+        await _validateAndPublish(
+          normUri,
+          closedUri: closedUri,
+          closedClientUri: closedClientUri,
+        );
+      } catch (e) {
+        stderr.writeln('LSP validation error: $e');
+      }
+    });
+  }
 
-  stderr.writeln("Listening for LSP connections");
+  void _syncOverrides(NeoSolver solver) {
+    for (final MapEntry(key: docUri, value: text) in _openDocuments.entries) {
+      solver.overrideFileContents(docUri, text);
+    }
+  }
 
-  await connection.listen();
-}
+  Future<Map<Uri, List<Diagnostic>>> _runSolver(NeoSolver solver) async {
+    _syncOverrides(solver);
+    await solver.run();
 
-/// Gets the compiler from the workspace which most directly contains the given uri
-NeoSolver? _getWorkspaceCompiler(Uri uri) {
-  var bestDepth = -1;
-  NeoSolver? best;
-  for (final MapEntry(key: workspace, value: compiler) in compilers.entries) {
-    if (uri.toString().startsWith(workspace.toString())) {
-      final depth = workspace.pathSegments.length;
-      if (depth > bestDepth) {
-        bestDepth = depth;
-        best = compiler;
+    for (final entry in solver.importsByFile.entries) {
+      _dependencies.updateImports(entry.key, entry.value);
+    }
+
+    return {
+      for (final MapEntry(key: fileUri, value: fileErrors)
+          in solver.errorsByFile.entries)
+        fileUri: [
+          ...fileErrors.parseErrors.map(_convertParseErrorToDiagnostic),
+          ...fileErrors.symErrors.map(_convertSymErrorToDiagnostic),
+        ],
+    };
+  }
+
+  Future<void> _validateWorkspaceEntry(
+    Uri changedNormUri,
+    Set<Uri> affectedAll,
+    Map<Uri, List<Diagnostic>> diagnosticsByUri,
+  ) async {
+    final workspaceCompiler = _projects.resolveProject(changedNormUri)?.compiler;
+    if (workspaceCompiler == null) {
+      return;
+    }
+
+    final entryUri = workspaceCompiler.entryUri;
+    if (!_openDocuments.containsKey(entryUri) &&
+        !File(entryUri.toFilePath()).existsSync()) {
+      return;
+    }
+
+    final shouldRunWorkspace =
+        !_dependencies.hasIndexed(entryUri) || affectedAll.contains(entryUri);
+    if (!shouldRunWorkspace) {
+      return;
+    }
+
+    try {
+      diagnosticsByUri.addAll(await _runSolver(workspaceCompiler));
+    } catch (e) {
+      _dependencies.ensureIndexed(entryUri);
+      diagnosticsByUri[entryUri] = [_internalErrorDiagnostic(e)];
+    }
+  }
+
+  Future<void> _validateOpenTargets(
+    Set<Uri> targetsToPublish,
+    Map<Uri, List<Diagnostic>> diagnosticsByUri,
+  ) async {
+    for (final targetUri in targetsToPublish) {
+      if (diagnosticsByUri.containsKey(targetUri)) {
+        continue;
+      }
+      try {
+        final rootUri = _projects.resolveProject(targetUri)?.rootUri;
+        final fileSolver = NeoSolver(targetUri, rootUri: rootUri);
+        final fileResults = await _runSolver(fileSolver);
+        for (final entry in fileResults.entries) {
+          if (entry.key == targetUri ||
+              (rootUri != null &&
+                  _projects.resolveProject(entry.key)?.rootUri == rootUri)) {
+            diagnosticsByUri.putIfAbsent(entry.key, () => entry.value);
+          }
+        }
+        diagnosticsByUri.putIfAbsent(targetUri, () => const []);
+      } catch (e) {
+        diagnosticsByUri[targetUri] = [_internalErrorDiagnostic(e)];
       }
     }
   }
-  return best;
-}
 
-Future<List<Diagnostic>> _validateTextDocument(Uri uri, String content) async {
-  try {
-    final diagnostics = <Diagnostic>[];
-
-    // Use the workspace compiler if it exists, otherwise create a new one for just that file
-    final compiler = _getWorkspaceCompiler(uri) ?? NeoSolver(uri);
-
-    compiler.overrideFileContents(uri, content);
-
-    var (parseErrors, instantiationErrors) = await compiler.run();
-
-    parseErrors = parseErrors.where((e) => e.location.file.url == uri).toList();
-    instantiationErrors = instantiationErrors
-        .where((e) => e.rootNode.span.file.url == uri)
-        .toList();
-
-    if (parseErrors.isNotEmpty) {
-      diagnostics.addAll(parseErrors.map(_convertParseErrorToDiagnostic));
+  void _publishDiagnostics(
+    Set<Uri> targetsToPublish,
+    Map<Uri, List<Diagnostic>> diagnosticsByUri, {
+    Uri? closedUri,
+    Uri? closedClientUri,
+  }) {
+    for (final targetUri in targetsToPublish) {
+      if (!_openDocuments.containsKey(targetUri)) {
+        continue;
+      }
+      final diagnostics = diagnosticsByUri[targetUri];
+      if (diagnostics != null) {
+        _connection.sendDiagnostics(
+          PublishDiagnosticsParams(
+            diagnostics: diagnostics,
+            uri: _clientUris[targetUri] ?? targetUri,
+          ),
+        );
+      }
     }
 
-    if (instantiationErrors.isNotEmpty) {
-      diagnostics.addAll(
-          instantiationErrors.map(_convertInstantiationErrorToDiagnostic));
+    if (closedUri != null && !_openDocuments.containsKey(closedUri)) {
+      _connection.sendDiagnostics(
+        PublishDiagnosticsParams(
+          diagnostics: diagnosticsByUri[closedUri] ?? const [],
+          uri: closedClientUri ?? closedUri,
+        ),
+      );
     }
-    return diagnostics;
-  } catch (e) {
-    // Report the error to the ide instead of crashing for easier debugging
-    return [
-      Diagnostic(
-          message: e.toString(),
-          range: Range(
-              start: Position(line: 0, character: 0),
-              end: Position(line: 0, character: 0)),
-          severity: DiagnosticSeverity.Error)
-    ];
+  }
+
+  Future<void> _validateAndPublish(
+    Uri changedNormUri, {
+    Uri? closedUri,
+    Uri? closedClientUri,
+  }) async {
+    final diagnosticsByUri = <Uri, List<Diagnostic>>{};
+    final affectedAll = _dependencies.transitiveDependents(changedNormUri);
+    final affectedOpen = <Uri>{
+      for (final uri in affectedAll)
+        if (_openDocuments.containsKey(uri)) uri,
+    };
+
+    await _validateWorkspaceEntry(
+        changedNormUri, affectedAll, diagnosticsByUri);
+
+    // Recompute affected open files in case priming the project compiler
+    // discovered new dependency edges.
+    final targetsToPublish = <Uri>{
+      ...affectedOpen,
+      for (final uri in _dependencies.transitiveDependents(changedNormUri))
+        if (_openDocuments.containsKey(uri)) uri,
+    };
+
+    await _validateOpenTargets(targetsToPublish, diagnosticsByUri);
+
+    _publishDiagnostics(
+      targetsToPublish,
+      diagnosticsByUri,
+      closedUri: closedUri,
+      closedClientUri: closedClientUri,
+    );
   }
 }
 
-Diagnostic _convertParseErrorToDiagnostic(ParseError error) {
+Range _rangeOf(FileSpan span) => Range(
+      start: Position(line: span.start.line, character: span.start.column),
+      end: Position(line: span.end.line, character: span.end.column),
+    );
+
+Diagnostic _buildDiagnostic({
+  required FileSpan span,
+  required String title,
+  required String message,
+  required DiagnosticSeverity severity,
+}) {
   return Diagnostic(
-    range: Range(
-      start: Position(
-        line: error.location.start.line,
-        character: error.location.start.column,
-      ),
-      end: Position(
-        line: error.location.end.line,
-        character: error.location.end.column,
-      ),
-    ),
-    message: "${error.title}\n${error.message}",
+    range: _rangeOf(span),
+    message: "$title\n$message",
+    severity: severity,
+  );
+}
+
+Diagnostic _internalErrorDiagnostic(Object error) {
+  return Diagnostic(
+    message: error.toString(),
+    range: _zeroRange,
     severity: DiagnosticSeverity.Error,
   );
 }
 
-Diagnostic _convertInstantiationErrorToDiagnostic(NeoSymError error) {
-  return Diagnostic(
-    range: Range(
-      start: Position(
-        line: error.rootNode.span.start.line,
-        character: error.rootNode.span.start.column,
-      ),
-      end: Position(
-        line: error.rootNode.span.end.line,
-        character: error.rootNode.span.end.column,
-      ),
-    ),
-    message: "${error.title}\n${error.message}",
+Diagnostic _convertParseErrorToDiagnostic(ParseError error) {
+  return _buildDiagnostic(
+    span: error.location,
+    title: error.title,
+    message: error.message,
+    severity: DiagnosticSeverity.Error,
+  );
+}
+
+Diagnostic _convertSymErrorToDiagnostic(NeoSymError error) {
+  return _buildDiagnostic(
+    span: error.rootNode.span,
+    title: error.title,
+    message: error.message,
     severity: DiagnosticSeverity(error.severity),
   );
 }

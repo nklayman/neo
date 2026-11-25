@@ -17,6 +17,7 @@ dependencies:
   neo:
     path: ../neo
   lsp_server: ^0.4.0
+  source_span: ^1.10.2
   # path: ^1.8.0
 
 dev_dependencies:
