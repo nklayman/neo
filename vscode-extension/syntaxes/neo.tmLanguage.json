@@ -21,10 +21,10 @@
 			"include": "#numbers"
 		},
 		{
-			"include": "#operators"
+			"include": "#punctuation"
 		},
 		{
-			"include": "#punctuation"
+			"include": "#operators"
 		},
 		{
 			"include": "#variables"
@@ -39,7 +39,7 @@
 				},
 				{
 				"name": "keyword.declaration.neo",
-				"match": "\\b(module|enum|struct|interface|union|import|from|where)\\b"
+				"match": "\\b(module|enum|struct|interface|union|import|pub|where)\\b"
 				},
 				{
 				"name": "storage.type.neo",
@@ -78,7 +78,7 @@
 			"patterns": [
 				{
 					"name": "keyword.operator.ternary.neo",
-					"match": "\\?|:"
+					"match": "\\?|:(?!:)"
 				},
 				{
 					"name": "keyword.operator.fatArrow.neo",
@@ -120,6 +120,10 @@
 		},
 		"punctuation": {
 			"patterns": [
+				{
+					"name": "punctuation.separator.namespace.neo",
+					"match": "::"
+				},
 				{
 					"name": "punctuation.comma.neo",
 					"match": ","

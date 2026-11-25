@@ -16,7 +16,8 @@ dependencies:
   meta: ^1.19.0
   rohd: ^0.7.5
   fixed_z3: ^0.1.1
-  # path: ^1.8.0
+  source_span: ^1.10.2
+  path: ^1.9.0
 
 dev_dependencies:
   lints: ^6.1.0

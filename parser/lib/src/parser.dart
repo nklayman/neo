@@ -3,19 +3,19 @@ import 'package:neo_parser/src/precedence.dart';
 import 'package:neo_parser/src/tokenizer.dart';
 import 'package:source_span/source_span.dart';
 
-(List<ParseError>, Map<String, TopLevelNode>) parseFile(
-    String input, Object filename) {
+(List<ParseError>, ParsedFile) parseFile(String input, Object filename) {
   final parser = Parser._(input, filename);
 
-  final modules = parser.parse();
+  final file = parser.parse();
 
-  return (parser.errors, modules);
+  return (parser.errors, file);
 }
 
 class Parser {
   final Tokenizer _tokenizer;
 
-  final _topLevel = <String, TopLevelNode>{};
+  final _imports = <ParsedImportStatement>[];
+  final _declarations = <String, TopLevelNode>{};
 
   List<ParseError> get errors => _tokenizer.errors;
 
@@ -35,71 +35,193 @@ class Parser {
         "Invalid start argument: $start, must be a FileSpan or SyntaxNode");
   }
 
-  Map<String, TopLevelNode> parse() {
+  static const _topLevelKeywords = {
+    "module",
+    "pub",
+    "import",
+    "enum",
+    "struct",
+    "union",
+    "interface",
+  };
+
+  bool _isAtTopLevelStart() {
+    final cur = _tokenizer.current;
+    return cur is EndOfFile ||
+        (cur is SymbolToken && cur.symbol == Symbol.at) ||
+        (cur is KeywordToken && _topLevelKeywords.contains(cur.keyword));
+  }
+
+  ({bool isTop, bool isPublic}) _parseTopLevelModifiers() {
+    var isTop = false;
+    var isPublic = false;
+
+    // Accept `@top` and `pub` in either order before a top-level item.
+    while (true) {
+      if (_tokenizer.takeIfSymbol(Symbol.at)) {
+        final atSpan = _tokenizer.prevSpan;
+        final annotationName = _tokenizer.takeIfIdent();
+        if (annotationName == null) {
+          _tokenizer.errors
+              .add(UnexpectedToken(_tokenizer.current, "annotation name"));
+          if (!_isAtTopLevelStart()) {
+            _tokenizer.moveNext();
+          }
+        } else if (annotationName.value == "top") {
+          if (isTop) {
+            _tokenizer.errors.add(DuplicateModifier(
+                "@top", atSpan.expand(annotationName.span)));
+          }
+          isTop = true;
+        } else {
+          _tokenizer.errors.add(
+              UnknownAnnotation(annotationName.value, annotationName.span));
+        }
+      } else if (_tokenizer.takeIfKeyword("pub")) {
+        if (isPublic) {
+          _tokenizer.errors.add(DuplicateModifier("pub", _tokenizer.prevSpan));
+        }
+        isPublic = true;
+      } else {
+        break;
+      }
+    }
+
+    return (isTop: isTop, isPublic: isPublic);
+  }
+
+  ParsedFile parse() {
     while (_tokenizer.current is! EndOfFile) {
-      TopLevelNode? entry = _tryParseEnum();
-      entry ??= _tryParseUnion();
-      entry ??= _tryParseImport();
-      entry ??= _tryParseStruct();
-      entry ??= _tryParseInterface();
-      entry ??= _parseModule();
+      final itemStart = _tokenizer.current.span;
+      final (:isTop, :isPublic) = _parseTopLevelModifiers();
+
+      if (!isTop && _tokenizer.peekKeyword() == "import") {
+        final imp = _parseImport(isPublic: isPublic, startSpan: itemStart);
+        if (imp != null) {
+          _imports.add(imp);
+        }
+        continue;
+      }
+
+      final TopLevelNode? entry;
+      if (isTop) {
+        entry = _parseModule(
+            isTop: true, isPublic: isPublic, startSpan: itemStart);
+      } else {
+        entry = switch (_tokenizer.peekKeyword()) {
+          "enum" => _parseEnum(isPublic: isPublic, startSpan: itemStart),
+          "union" => _parseUnion(isPublic: isPublic, startSpan: itemStart),
+          "struct" => _parseStruct(isPublic: isPublic, startSpan: itemStart),
+          "interface" =>
+            _parseInterface(isPublic: isPublic, startSpan: itemStart),
+          _ => _parseModule(
+              isTop: false, isPublic: isPublic, startSpan: itemStart),
+        };
+      }
 
       if (entry != null) {
-        if (_topLevel.containsKey(entry.name)) {
+        if (_declarations.containsKey(entry.name)) {
           _tokenizer.errors.add(DuplicateName(entry.name, entry.span));
         } else {
-          _topLevel[entry.name] = entry;
+          _declarations[entry.name] = entry;
         }
-        _topLevel[entry.name] = entry;
       }
     }
 
     _tokenizer.takeEnd();
 
-    return _topLevel;
+    return ParsedFile(_imports, _declarations);
+  }
+
+  ParsedImportItem _parseImportItem(IdentifierExpression symbol) {
+    // Program can give a different name to alias the import under
+    var alias = symbol;
+    if (_tokenizer.takeIfKeyword("as")) {
+      final aliasToken = _tokenizer.takeIdent();
+      if (aliasToken != null) {
+        alias = IdentifierExpression(aliasToken);
+      }
+    }
+    return ParsedImportItem(symbol, alias);
   }
 
   // TODO: Should all of these be moved to their respective classes?
-  ParsedImportStatement? _tryParseImport() {
-    final start = _tokenizer.current.span;
+  ParsedImportStatement? _parseImport(
+      {bool isPublic = false, FileSpan? startSpan}) {
+    final start = startSpan ?? _tokenizer.current.span;
     if (!_tokenizer.takeIfKeyword("import")) {
       return null;
     }
 
-    final imports = <IdentifierExpression, IdentifierExpression>{};
-    _tokenizer.requireSymbol(Symbol.leftBrace);
-    _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
-      final importToken = _tokenizer.takeIdent();
-      if (importToken == null) {
-        return;
-      }
-      final import = IdentifierExpression(importToken);
-
-      // Program can give a different name to alias the import under
-      var alias = import;
-      if (_tokenizer.takeIfKeyword("as")) {
-        final aliasToken = _tokenizer.takeIdent();
-        if (aliasToken != null) {
-          alias = IdentifierExpression(aliasToken);
-        }
-      }
-
-      imports[import] = alias;
-    });
-
-    _tokenizer.requireKeyword("from");
-
-    final path = _tokenizer.requireString();
-    _tokenizer.requireSymbol(Symbol.semicolon);
-    if (path == null) {
+    final firstSegment = _tokenizer.takeIdent();
+    if (firstSegment == null) {
+      _recoverImport();
       return null;
     }
 
-    return ParsedImportStatement(path, imports, spanToEnd(start));
+    final segments = <IdentifierExpression>[IdentifierExpression(firstSegment)];
+    final imports = <ParsedImportItem>[];
+    var parsedGroup = false;
+    FileSpan? groupSpan;
+
+    while (_tokenizer.takeIfSymbol(Symbol.doubleColon)) {
+      if (_tokenizer.takeIfSymbol(Symbol.leftBrace)) {
+        final braceStart = _tokenizer.prevSpan;
+        parsedGroup = true;
+        _tokenizer.commaSeparateUntil(Symbol.rightBrace, () {
+          final importToken = _tokenizer.takeIdent();
+          if (importToken == null) {
+            return;
+          }
+          imports.add(_parseImportItem(IdentifierExpression(importToken)));
+        });
+        groupSpan = spanToEnd(braceStart);
+        break;
+      } else {
+        final nextSegment = _tokenizer.takeIdent();
+        if (nextSegment == null) {
+          _recoverImport();
+          return null;
+        }
+        segments.add(IdentifierExpression(nextSegment));
+      }
+    }
+
+    if (!parsedGroup) {
+      if (segments.length < 2) {
+        _tokenizer.errors.add(UnexpectedToken(_tokenizer.current, "::"));
+        _recoverImport();
+        return null;
+      }
+      imports.add(_parseImportItem(segments.removeLast()));
+    }
+
+    if (!_tokenizer.requireSymbol(Symbol.semicolon)) {
+      _recoverImport();
+    }
+
+    if (parsedGroup && imports.isEmpty) {
+      _tokenizer.errors.add(EmptyImportGroup(groupSpan ?? spanToEnd(start)));
+      return null;
+    }
+
+    final pathSpan = segments.first.span.expand(segments.last.span);
+
+    return ParsedImportStatement(segments, pathSpan, imports, spanToEnd(start),
+        isPublic: isPublic, isGroup: parsedGroup);
   }
 
-  ParsedEnum? _tryParseEnum() {
-    final start = _tokenizer.current.span;
+  void _recoverImport() {
+    while (!_isAtTopLevelStart()) {
+      if (_tokenizer.takeIfSymbol(Symbol.semicolon)) {
+        break;
+      }
+      _tokenizer.moveNext();
+    }
+  }
+
+  ParsedEnum? _parseEnum({bool isPublic = false, FileSpan? startSpan}) {
+    final start = startSpan ?? _tokenizer.current.span;
     if (!_tokenizer.takeIfKeyword("enum")) {
       return null;
     }
@@ -124,11 +246,11 @@ class Parser {
       }
     });
 
-    return ParsedEnum(name, spanToEnd(start), entries);
+    return ParsedEnum(name, spanToEnd(start), entries, isPublic: isPublic);
   }
 
-  ParsedUnion? _tryParseUnion() {
-    final start = _tokenizer.current.span;
+  ParsedUnion? _parseUnion({bool isPublic = false, FileSpan? startSpan}) {
+    final start = startSpan ?? _tokenizer.current.span;
     if (!_tokenizer.takeIfKeyword("union")) {
       return null;
     }
@@ -156,11 +278,12 @@ class Parser {
       }
     });
 
-    return ParsedUnion(name, spanToEnd(start), parameters, entries);
+    return ParsedUnion(name, spanToEnd(start), parameters, entries,
+        isPublic: isPublic);
   }
 
-  ParsedStruct? _tryParseStruct() {
-    final start = _tokenizer.current.span;
+  ParsedStruct? _parseStruct({bool isPublic = false, FileSpan? startSpan}) {
+    final start = startSpan ?? _tokenizer.current.span;
     if (!_tokenizer.takeIfKeyword("struct")) {
       return null;
     }
@@ -206,11 +329,13 @@ class Parser {
       fields[fieldName] = fieldType;
     });
 
-    return ParsedStruct(name, spanToEnd(start), parameters, fields, getters);
+    return ParsedStruct(name, spanToEnd(start), parameters, fields, getters,
+        isPublic: isPublic);
   }
 
-  ParsedInterface? _tryParseInterface() {
-    final start = _tokenizer.current.span;
+  ParsedInterface? _parseInterface(
+      {bool isPublic = false, FileSpan? startSpan}) {
+    final start = startSpan ?? _tokenizer.current.span;
     if (!_tokenizer.takeIfKeyword("interface")) {
       return null;
     }
@@ -245,7 +370,8 @@ class Parser {
             spanToEnd(start), fieldName.value, timing, isOut, fieldType));
       });
 
-      return ParsedInterface(name, spanToEnd(start), parameters, fields);
+      return ParsedInterface(name, spanToEnd(start), parameters, fields,
+          isPublic: isPublic);
     }
 
     return null;
@@ -268,31 +394,13 @@ class Parser {
     }
   }
 
-  ParsedModule? _parseModule() {
-    var isTop = false;
-
-    if (_tokenizer.takeIfSymbol(Symbol.at)) {
-      final annotationName = _tokenizer.takeIdent();
-      if (annotationName is! IdentifierToken) {
-        _tokenizer.errors
-            .add(UnexpectedToken(_tokenizer.current, "annotation name"));
-      } else {
-        if (annotationName.value == "top") {
-          isTop = true;
-        } else {
-          _tokenizer.errors.add(
-              UnknownAnnotation(annotationName.value, _tokenizer.current.span));
-        }
-      }
-    }
-
-    final start = _tokenizer.current.span;
+  ParsedModule? _parseModule(
+      {bool isTop = false, bool isPublic = false, FileSpan? startSpan}) {
+    final start = startSpan ?? _tokenizer.current.span;
 
     if (!_tokenizer.requireKeyword("module")) {
-      // Clean out tokens until the next module or EOF
-      while (_tokenizer.current is! EndOfFile &&
-          !(_tokenizer.current is KeywordToken &&
-              (_tokenizer.current as KeywordToken).keyword == "module")) {
+      // Clean out tokens until the next top-level item or EOF
+      while (!_isAtTopLevelStart()) {
         _tokenizer.moveNext();
       }
       return null;
@@ -319,7 +427,8 @@ class Parser {
       }
       if (name != null) {
         return ParsedModule(name, spanToEnd(start), parameters,
-            io.nonNulls.toList(), isTop, exp.statements);
+            io.nonNulls.toList(), isTop, exp.statements,
+            isPublic: isPublic);
       }
     } else {
       _tokenizer.errors.add(MissingModuleBody(exp.span));

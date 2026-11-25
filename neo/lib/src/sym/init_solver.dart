@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fixed_z3/z3.dart';
 import 'package:neo/src/sym/timing.dart';
 
@@ -7,11 +9,26 @@ enum Assignability {
   assigned,
 }
 
-SolverContext get neoContext =>
-    /* (Zone.current[#z3_context] as SolverContext?) ?? */ rootContext;
+final Object _solverContextZoneKey = Object();
 
-SolverContext get rootContext => _solverContext ??= SolverContext();
-SolverContext? _solverContext;
+/// The [SolverContext] bound by the innermost [SolverContext.runScoped] call.
+///
+/// Throws a [StateError] when accessed outside a scoped run: silently falling
+/// back to a shared global context would mix Z3 assertions between
+/// independent solvers and produce wrong (rather than crashing) results.
+SolverContext get neoContext {
+  final context = currentSolverContextOrNull;
+  if (context == null) {
+    throw StateError('neoContext was accessed outside of '
+        'SolverContext.runScoped(); wrap symbolic evaluation in '
+        'solverContext.runScoped(() => ...).');
+  }
+  return context;
+}
+
+/// The [SolverContext] bound to the current [Zone], or `null` if none is.
+SolverContext? get currentSolverContextOrNull =>
+    Zone.current[_solverContextZoneKey] as SolverContext?;
 
 class SolverContext {
   final Solver s = solver();
@@ -38,8 +55,9 @@ class SolverContext {
     return ret;
   }
 
-  void setAsCurrent() {
-    _solverContext = this;
-    // Zone.current[#z3_context] = this;
+  /// Runs [body] with this [SolverContext] bound as [neoContext] for the
+  /// duration of the [Zone], avoiding global mutable state collisions.
+  R runScoped<R>(R Function() body) {
+    return runZoned(body, zoneValues: {_solverContextZoneKey: this});
   }
 }

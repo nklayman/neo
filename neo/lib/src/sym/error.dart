@@ -1,3 +1,5 @@
+import 'package:neo/src/diagnostic_format.dart';
+import 'package:neo/src/import_resolution.dart' show ScopeIssue;
 import 'package:neo/src/sym/entity.dart';
 import 'package:neo_parser/neo_parser.dart';
 
@@ -9,13 +11,11 @@ sealed class NeoSymError {
   final SyntaxNode rootNode;
   final int severity;
 
-  String printable() {
-    var sb = StringBuffer();
-    sb.writeln("\u001b[31mERROR: $title\u001b[0m");
-    sb.writeln(rootNode.span.message("", color: "\u001b[31m"));
-    sb.writeln(message);
-    return sb.toString();
-  }
+  /// Whether this diagnostic should fail a build (LSP severity 1).
+  bool get isError => severity == 1;
+
+  String printable() =>
+      formatDiagnostic(title, message, rootNode.span, severity);
 }
 
 class NonAssignable extends NeoSymError {
@@ -288,4 +288,14 @@ class InvalidFunctionAssignment extends NeoSymError {
             'Logic "$logicName" was not marked for assignment in this function',
             rootNode,
             1);
+}
+
+/// A problem resolving an import or binding a top-level name. The specific
+/// kind (missing module, private import, duplicate name, ...) and its details
+/// are in [issue]; see [ScopeIssue] for why these share one class.
+class ScopeError extends NeoSymError {
+  final ScopeIssue issue;
+
+  ScopeError(this.issue)
+      : super._(issue.title, issue.message, issue.node, 1);
 }

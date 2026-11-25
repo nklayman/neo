@@ -19,6 +19,7 @@ class Scope {
   }
 
   bool containsKey(String key) => _map.containsKey(key);
+  Iterable<String> get keys => _map.keys;
   void addAll(Map<String, Entity?> values) => _map.addAll(values);
 
   Scope() : _map = {} {

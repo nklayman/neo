@@ -73,3 +73,15 @@ class TrailingExpressionInModuleBody extends ParseError {
       : super._('Trailing expression in module body',
             'A module body cannot have a trailing (return) expression.', span);
 }
+
+class DuplicateModifier extends ParseError {
+  DuplicateModifier(String modifier, FileSpan span)
+      : super._('Duplicate modifier',
+            'The modifier "$modifier" cannot be specified more than once.', span);
+}
+
+class EmptyImportGroup extends ParseError {
+  EmptyImportGroup(FileSpan span)
+      : super._('Empty import group',
+            'An import group must contain at least one symbol.', span);
+}

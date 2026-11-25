@@ -1,116 +1,123 @@
-import 'dart:io';
-
 import 'package:neo/src/error.dart';
+import 'package:neo/src/import_resolution.dart';
 import 'package:neo/src/std/default_scope.dart';
 import 'package:neo/src/std/meta_types.dart';
 import 'package:neo/src/std/values.dart';
 import 'package:neo_parser/neo_parser.dart';
 
-class NeoCompiler {
-  final Uri entryUri;
+class NeoCompiler extends NeoMultiFilePipeline<Val, NeoError> {
+  final _localDeclarations = <Uri, VariableScope>{};
 
-  // For LSP, we want to be able to pass in the contents of the file directly
-  final _contentOverrides = <Uri, String>{};
-  final _files = <Uri, VariableScope>{};
+  NeoCompiler(super.entryUri, {super.rootUri});
 
-  NeoCompiler(this.entryUri);
-
-  void overrideFileContents(Uri uri, String contents) {
-    _contentOverrides[uri] = contents;
-  }
+  /// Names provided by [makeDefaultScope]; these may not be redefined.
+  static final _builtinNames = makeDefaultScope().keys.toSet();
 
   (List<ParseError>, List<NeoError>, VariableScope) compileFile(Uri uri) {
-    String contents;
-    if (_contentOverrides.containsKey(uri)) {
-      contents = _contentOverrides[uri]!;
-    } else {
-      contents = File(uri.toFilePath()).readAsStringSync();
-    }
+    final normalizedUri = normalizeFileUri(uri);
+    return trackInProgress(normalizedUri, () {
+      final contents = readFileContents(normalizedUri);
+      final instantiationErrors = <NeoError>[];
+      final fileScope = makeDefaultScope();
+      final publicExports = <String, Val?>{};
+      final allDeclaredNames = <String>{};
+      final localDeclarations = <String, Val?>{};
+      final boundNames = <String, SyntaxNode>{};
+      void onIssue(ScopeIssue issue) =>
+          instantiationErrors.add(ScopeError(issue));
 
-    final instantiationErrors = <NeoError>[];
-    final fileScope = makeDefaultScope();
+      final (parseErrors, parsedFile) = parseFile(contents, normalizedUri);
 
-    final (parseErrors, parsedItems) = parseFile(contents, uri);
-    for (final parsedItem in parsedItems.values) {
-      switch (parsedItem) {
-        // TODO: duplicate names
-        case ParsedEnum():
-          fileScope[parsedItem.name] = LogicEnumValType(parsedItem);
-        case ParameterizableType():
-          fileScope[parsedItem.name] = resolveParameterizableTypeDeclaration(
-              instantiationErrors, fileScope, parsedItem);
-        case ParsedModule():
-          final (parameters, hasInvalidParameter) = resolveParams(
-              instantiationErrors, parsedItem.parameters.parameters);
-          fileScope[parsedItem.name] = hasInvalidParameter
-              ? null
-              : ModuleReferenceVal(parsedItem, fileScope, parameters);
-        case ParsedImportStatement():
-          // TODO: absolute paths should resolve relative to entry
-          final importUri = uri.resolve(parsedItem.path);
-          if (!_files.containsKey(importUri)) {
-            final (parseErrors_, instantiationErrors_, fileScope) =
-                compileFile(importUri);
+      // Phase 1: Resolve imports.
+      resolveImportsForFile(
+        currentFileUri: normalizedUri,
+        imports: parsedFile.imports,
+        processFile: compileFile,
+        boundNames: boundNames,
+        builtinNames: _builtinNames,
+        bindInScope: (name, value) => fileScope[name] = value,
+        publicExports: publicExports,
+        allDeclaredNames: allDeclaredNames,
+        onIssue: onIssue,
+      );
 
-            // TODO: is this the best way to handle nested errors?
-            // A class-level error list could be better.
-            parseErrors.addAll(parseErrors_);
-            instantiationErrors.addAll(instantiationErrors_);
+      // Phase 2: Register top-level declarations in this file.
+      for (final parsedItem in parsedFile.declarations.values) {
+        final name = parsedItem.name;
+        if (!claimName(name, parsedItem,
+            boundNames: boundNames,
+            builtinNames: _builtinNames,
+            onIssue: onIssue)) {
+          continue;
+        }
 
-            _files[importUri] = fileScope;
-          }
+        final Val? val;
+        switch (parsedItem) {
+          case ParsedEnum():
+            val = LogicEnumValType(parsedItem);
+          case ParameterizableType():
+            val = resolveParameterizableTypeDeclaration(
+                instantiationErrors, fileScope, parsedItem);
+          case ParsedModule():
+            final (parameters, hasInvalidParameter) = resolveParams(
+                instantiationErrors, parsedItem.parameters.parameters);
+            val = hasInvalidParameter
+                ? null
+                : ModuleReferenceVal(parsedItem, fileScope, parameters);
+        }
 
-          final availableImports = _files[importUri]!;
-
-          for (final entry in parsedItem.imports.entries) {
-            final import = entry.key;
-            final alias = entry.value.value;
-            if (fileScope.containsKey(alias)) {
-              // TODO: duplicate names
-            } else {
-              final toImport = availableImports[import.value];
-              if (toImport == null) {
-                instantiationErrors
-                    .add(UnknownImport(import, importUri.toString()));
-              } else {
-                fileScope[alias] = toImport;
-              }
-            }
-          }
+        fileScope[parsedItem.name] = val;
+        localDeclarations[parsedItem.name] = val;
+        allDeclaredNames.add(parsedItem.name);
+        if (parsedItem.isPublic) {
+          publicExports[parsedItem.name] = val;
+        }
       }
-    }
 
-    return (parseErrors, instantiationErrors, fileScope);
+      exports[normalizedUri] =
+          FileExports<Val>(publicExports, allDeclaredNames);
+      _localDeclarations[normalizedUri] = localDeclarations;
+      parseErrorsByFile[normalizedUri] = parseErrors;
+      fileErrorsByFile[normalizedUri] = instantiationErrors;
+
+      return (parseErrors, instantiationErrors, fileScope);
+    });
   }
 
   Future<(List<ParseError>, List<NeoError>, List<ModuleInstanceVal>)>
       run() async {
-    // Make sure that files get recompiled
-    _files.clear();
+    // Make sure that files get recompiled cleanly.
+    resetPipelineState();
+    _localDeclarations.clear();
 
     final topModules = <ModuleInstanceVal>[];
+    final topLevelErrors = <NeoError>[];
 
-    final (parseErrors, instantiationErrors, fileScope) = compileFile(entryUri);
+    compileFile(entryUri);
 
-    // We build the modules after scanning the whole file to allow for forward references
-    for (final parsedItem in fileScope.values) {
-      if (parsedItem is ModuleReferenceVal) {
-        if (parsedItem.module.isTop) {
-          // Top-level modules can have a single arg to serve as the root timing object
-          final args = <Val>[];
-          if (parsedItem.type.args.firstOrNull == LogicTimingType()) {
-            args.add(LogicTimingVal());
-          }
-          var mod = parsedItem.call(instantiationErrors, args);
+    final entryDeclarations = _localDeclarations[entryUri]!;
 
-          if (mod.errors.isEmpty) {
-            await mod.build();
-            topModules.add(mod);
-          }
+    // Only build @top modules declared in the entry file (not imported ones).
+    for (final parsedItem in entryDeclarations.values) {
+      if (parsedItem is ModuleReferenceVal && parsedItem.module.isTop) {
+        // Top-level modules can have a single arg to serve as the root timing object.
+        final args = <Val>[];
+        if (parsedItem.type.args.firstOrNull == LogicTimingType()) {
+          args.add(LogicTimingVal());
+        }
+        final mod = parsedItem.call(topLevelErrors, args);
+
+        if (mod.errors.isEmpty) {
+          await mod.build();
+          topModules.add(mod);
         }
       }
     }
 
-    return (parseErrors, instantiationErrors, topModules);
+    return (
+      collectParseErrors(),
+      [...collectFileErrors(), ...topLevelErrors],
+      topModules,
+    );
   }
 }

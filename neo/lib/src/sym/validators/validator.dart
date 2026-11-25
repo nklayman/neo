@@ -24,13 +24,16 @@ sealed class UserEntityValidator {
       this.fileScope, this.unresolvedParameters, this.invariants);
   @nonVirtual
   void validate() {
+    errors.clear();
     parameters = resolveParams(errors, unresolvedParameters);
     neoContext.s.push();
-    errors.clear();
-    final symbolicParamScope =
-        fileScope.cloneWithSymbolicParameters(errors, parameters, invariants);
-    _validate(symbolicParamScope);
-    neoContext.s.pop();
+    try {
+      final symbolicParamScope =
+          fileScope.cloneWithSymbolicParameters(errors, parameters, invariants);
+      _validate(symbolicParamScope);
+    } finally {
+      neoContext.s.pop();
+    }
   }
 
   void _validate(Scope symbolicParamScope);
@@ -123,8 +126,10 @@ class StructValidator extends UserTypeValidator {
       List<(String, Entity)> namedParameters, Scope scope) {
     final errors = <NeoSymError>[];
     final resolvedEntries = entries.map((key, value) {
-      final type = resolveBasicExpression<LogicTypeEntity>(
-          errors, scope, value.exp!, null);
+      final type = value.exp == null
+          ? null
+          : resolveBasicExpression<LogicTypeEntity>(
+              errors, scope, value.exp!, null);
       return MapEntry(key, (type: type, isGetter: value.isGetter));
     });
     // Symbolic validation should ensure that no entry fails to resolve

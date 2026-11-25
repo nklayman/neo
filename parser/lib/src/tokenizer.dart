@@ -338,6 +338,11 @@ class Tokenizer implements Iterator<Token> {
     }
 
     if (char == ':') {
+      final start = _input.previ;
+      if (_input.takeCharIf(':')) {
+        return SymbolToken(
+            _sourceFile.span(start, _input.index), Symbol.doubleColon);
+      }
       return SymbolToken(_takenSpan, Symbol.colon);
     }
 

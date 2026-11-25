@@ -2,70 +2,108 @@ import 'package:neo_parser/neo_parser.dart';
 import 'package:neo_parser/src/parser.dart';
 import 'package:source_span/source_span.dart';
 
+class ParsedFile {
+  final List<ParsedImportStatement> imports;
+  final Map<String, TopLevelNode> declarations;
+
+  ParsedFile(this.imports, this.declarations);
+}
+
 sealed class TopLevelNode extends SyntaxNode {
-  // TODO: imports don't have names, so it might not make sense for this to be a field on every top level node
   final String name;
+  final bool isPublic;
 
-  TopLevelNode(this.name, super.span);
+  TopLevelNode(this.name, super.span, {this.isPublic = false});
 }
 
-mixin ParameterizableType on TopLevelNode {
-  ParameterBlock get parameters;
+sealed class ParameterizableType extends TopLevelNode {
+  final ParameterBlock parameters;
+
+  ParameterizableType(super.name, super.span, this.parameters,
+      {super.isPublic = false});
 }
 
-class ParsedImportStatement extends TopLevelNode {
-  final String path;
-  final Map<IdentifierExpression, IdentifierExpression> imports;
+class ParsedImportItem {
+  final IdentifierExpression symbol;
+  final IdentifierExpression alias;
 
-  ParsedImportStatement(this.path, this.imports, FileSpan span)
-      : super("import '$path'", span);
+  ParsedImportItem(this.symbol, this.alias);
 
   @override
-  String toString() => "import $path";
+  String toString() =>
+      symbol == alias ? symbol.value : '${symbol.value} as ${alias.value}';
+}
+
+class ParsedImportStatement extends SyntaxNode {
+  final bool isPublic;
+
+  /// Module path segments, e.g. `['alu', 'adder']` or `['super', 'types']`.
+  final List<IdentifierExpression> modulePath;
+
+  /// Span covering the full module path (e.g. `alu::adder`).
+  final FileSpan pathSpan;
+
+  /// Imported symbol entries in declaration order.
+  final List<ParsedImportItem> imports;
+
+  /// Whether the symbols were written as a `{...}` group (even of one item).
+  final bool isGroup;
+
+  String get modulePathString => modulePath.map((e) => e.value).join('::');
+
+  ParsedImportStatement(
+      this.modulePath, this.pathSpan, this.imports, super.span,
+      {this.isPublic = false, bool? isGroup})
+      : isGroup = isGroup ?? imports.length != 1;
+
+  @override
+  String toString() {
+    final items =
+        isGroup ? '{${imports.join(', ')}}' : imports.single.toString();
+    return "${isPublic ? 'pub ' : ''}import $modulePathString::$items;";
+  }
 }
 
 class ParsedEnum extends TopLevelNode {
   final Map<String, int> values;
 
-  ParsedEnum(super.name, super.span, this.values);
+  ParsedEnum(super.name, super.span, this.values, {super.isPublic = false});
 
   @override
   String toString() {
     var entries = values.entries.map((e) => "${e.key}: ${e.value}").join(",\n");
-    return "enum $name {\n$entries\n  }";
+    return "${isPublic ? 'pub ' : ''}enum $name {\n$entries\n  }";
   }
 }
 
-class ParsedStruct extends TopLevelNode with ParameterizableType {
-  @override
-  final ParameterBlock parameters;
+class ParsedStruct extends ParameterizableType {
   final Map<String, Expression> fields;
   final Map<String, ({Expression type, Expression getter})> getters;
 
   ParsedStruct(
-      super.name, super.span, this.parameters, this.fields, this.getters);
+      super.name, super.span, super.parameters, this.fields, this.getters,
+      {super.isPublic = false});
 
   @override
   String toString() {
     var entries =
         fields.entries.map((e) => "  ${e.key}: ${e.value}").join(",\n");
-    return "struct $name {\n$entries\n}";
+    return "${isPublic ? 'pub ' : ''}struct $name {\n$entries\n}";
   }
 }
 
-class ParsedUnion extends TopLevelNode with ParameterizableType {
-  @override
-  final ParameterBlock parameters;
+class ParsedUnion extends ParameterizableType {
   final List<(String, Expression?)> variants;
 
-  ParsedUnion(super.name, super.span, this.parameters, this.variants);
+  ParsedUnion(super.name, super.span, super.parameters, this.variants,
+      {super.isPublic = false});
 
   @override
   String toString() {
     var entries = variants
         .map((e) => "  ${e.$1}${e.$2 != null ? "(${e.$2})" : ""},")
         .join(",\n");
-    return "union $name {\n$entries\n}";
+    return "${isPublic ? 'pub ' : ''}union $name {\n$entries\n}";
   }
 }
 
@@ -82,17 +120,16 @@ class ParsedInterfaceField extends SyntaxNode {
   String toString() => "${isOut ? "output" : "input"} $name$timing: $type";
 }
 
-class ParsedInterface extends TopLevelNode with ParameterizableType {
-  @override
-  final ParameterBlock parameters;
+class ParsedInterface extends ParameterizableType {
   final List<ParsedInterfaceField> fields;
 
-  ParsedInterface(super.name, super.span, this.parameters, this.fields);
+  ParsedInterface(super.name, super.span, super.parameters, this.fields,
+      {super.isPublic = false});
 
   @override
   String toString() {
     final entries = fields.join(",\n");
-    return "interface $name$parameters {\n$entries\n}";
+    return "${isPublic ? 'pub ' : ''}interface $name$parameters {\n$entries\n}";
   }
 }
 
@@ -103,10 +140,11 @@ class ParsedModule extends TopLevelNode {
   final bool isTop;
 
   ParsedModule(super.name, super.span, this.parameters, this.io, this.isTop,
-      this.statements);
+      this.statements,
+      {super.isPublic = false});
 
   @override
   String toString() {
-    return "module $name$parameters";
+    return "${isPublic ? 'pub ' : ''}module $name$parameters";
   }
 }

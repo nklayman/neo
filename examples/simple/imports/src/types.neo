@@ -1,0 +1,13 @@
+pub struct Pair {
+  a: Int(32),
+  b: Int(32),
+}
+
+pub enum Op {
+  Add = 0,
+  Sub = 1,
+}
+
+struct InternalOnly {
+  x: Bits(1),
+}

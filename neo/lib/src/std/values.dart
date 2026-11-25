@@ -178,7 +178,7 @@ class ListWithEqualityCompare {
 }
 
 class MemoizedFnVal extends FnVal {
-  final Val Function(List<Val>) compute;
+  final Val Function(List<NeoError>, List<Val>) compute;
   // This cache isn't for performance, it's so that every generic type
   // instantiation with the same parameters is the same object. This means logic
   // type equality is just object identicality.
@@ -192,7 +192,7 @@ class MemoizedFnVal extends FnVal {
     if (_cache.containsKey(cacheArgs)) {
       return _cache[cacheArgs];
     } else {
-      final result = compute(args);
+      final result = compute(errors, args);
       _cache[cacheArgs] = result;
       return result;
     }
@@ -254,7 +254,7 @@ Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
     VariableScope fileScope, ParameterizableType declaration) {
   final parameters = declaration.parameters.parameters;
 
-  Val instantiate(List<Val> args) {
+  Val instantiate(List<NeoError> instantiateErrors, List<Val> args) {
     final namedParameters =
         args.mapIndexed((i, v) => (parameters[i].name.value, v)).toList();
     final scope = Map.of(fileScope);
@@ -262,19 +262,18 @@ Val? resolveParameterizableTypeDeclaration(List<NeoError> errors,
       scope[parameters[i].name.value] = arg;
     }
     return switch (declaration) {
-      ParsedUnion() =>
-        LogicUnionType.fromParsed(errors, scope, declaration, namedParameters),
-      ParsedStruct() =>
-        LogicStructType.fromParsed(errors, scope, declaration, namedParameters),
+      ParsedUnion() => LogicUnionType.fromParsed(
+          instantiateErrors, scope, declaration, namedParameters),
+      ParsedStruct() => LogicStructType.fromParsed(
+          instantiateErrors, scope, declaration, namedParameters),
       ParsedInterface() => InterfaceReferenceVal.fromParsed(
-          errors, scope, declaration, namedParameters),
-      _ => throw "unreachable",
+          instantiateErrors, scope, declaration, namedParameters),
     };
   }
 
   if (parameters.isEmpty) {
     // If there are no paraemeters, we just instantiate the type here and return it
-    return instantiate([]);
+    return instantiate(errors, []);
   } else {
     final (resolved, hasInvalidParameter) =
         resolveParams(errors, declaration.parameters.parameters);

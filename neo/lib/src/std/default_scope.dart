@@ -5,11 +5,11 @@ VariableScope makeDefaultScope() {
   var optionFn = MemoizedFnVal(
       [("data", LTType())],
       LTType(),
-      (args) => LogicUnionType(
+      (_, args) => LogicUnionType(
           "Option",
           {"Valid": (1, args[0] as LTVal), "Invalid": (0, null)},
           [("data", args[0])]));
-  final base = {
+  final VariableScope base = {
     // TODO: should these functions be memoized? Then type comparison would be
     // object identity instead of checking widths
     "Bits": NativeFnVal([("width", NatType())], LTType(),
@@ -27,10 +27,13 @@ VariableScope makeDefaultScope() {
     "Decoupled": MemoizedFnVal(
         [("data", LTType())],
         InterfaceReferenceType(),
-        (args) => InterfaceReferenceVal(
+        (errors, args) => InterfaceReferenceVal(
             {
               "ready": (isOut: false, type: LogicBitsType(1)),
-              "req": (isOut: true, type: optionFn.call([], [args[0]]) as LTVal),
+              "req": (
+                isOut: true,
+                type: optionFn.call(errors, [args[0]]) as LTVal
+              ),
             },
             "Decoupled",
             [("data", args[0])])),

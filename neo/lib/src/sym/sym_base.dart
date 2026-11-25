@@ -1,126 +1,141 @@
 import 'dart:collection';
-import 'dart:io';
 
-import 'package:neo/src/sym/error.dart';
+import 'package:neo/src/import_resolution.dart';
 import 'package:neo/src/sym/entity.dart';
+import 'package:neo/src/sym/error.dart';
 import 'package:neo/src/sym/init_solver.dart';
 import 'package:neo/src/sym/validators/module.dart';
 import 'package:neo/src/sym/validators/validator.dart';
 import 'package:neo_parser/neo_parser.dart';
 
-class NeoSolver {
-  final Uri entryUri;
+class NeoSolver extends NeoMultiFilePipeline<Entity, NeoSymError> {
+  SolverContext solver = SolverContext();
+  final _importsByFile = <Uri, Set<Uri>>{};
 
-  // For LSP, we want to be able to pass in the contents of the file directly
-  final _contentOverrides = <Uri, String>{};
-  final solver = SolverContext();
-  final _files = <Uri, Scope>{};
+  NeoSolver(super.entryUri, {super.rootUri});
 
-  NeoSolver(this.entryUri);
-
-  void overrideFileContents(Uri uri, String contents) {
-    _contentOverrides[uri] = contents;
+  Map<Uri, ({List<ParseError> parseErrors, List<NeoSymError> symErrors})>
+      get errorsByFile {
+    final allUris = <Uri>{
+      ...parseErrorsByFile.keys,
+      ...fileErrorsByFile.keys,
+    };
+    return {
+      for (final uri in allUris)
+        uri: (
+          parseErrors: List.unmodifiable(parseErrorsByFile[uri] ?? const []),
+          symErrors: List.unmodifiable(fileErrorsByFile[uri] ?? const []),
+        ),
+    };
   }
 
+  Map<Uri, Set<Uri>> get importsByFile => {
+        for (final entry in _importsByFile.entries)
+          entry.key: Set.unmodifiable(entry.value),
+      };
+
   (List<ParseError>, List<NeoSymError>, Scope) validateFile(Uri uri) {
-    // Set the solver context
-    solver.setAsCurrent();
+    return solver.runScoped(() {
+      final normalizedUri = normalizeFileUri(uri);
+      return trackInProgress(normalizedUri, () {
+        final contents = readFileContents(normalizedUri);
+        final symErrors = <NeoSymError>[];
+        final fileScope = Scope();
+        final publicExports = <String, Entity?>{};
+        final allDeclaredNames = <String>{};
+        final boundNames = <String, SyntaxNode>{};
+        // Everything in a fresh Scope is a built-in prelude name.
+        final builtinNames = fileScope.keys.toSet();
+        void onIssue(ScopeIssue issue) => symErrors.add(ScopeError(issue));
 
-    String contents;
-    if (_contentOverrides.containsKey(uri)) {
-      contents = _contentOverrides[uri]!;
-    } else {
-      contents = File(uri.toFilePath()).readAsStringSync();
-    }
+        final (parseErrors, parsedFile) = parseFile(contents, normalizedUri);
+        final toValidate = Queue<ModuleHeader>();
+        final directImports = <Uri>{};
 
-    final symErrors = <NeoSymError>[];
-    final fileScope = Scope();
+        // Phase 1: Resolve imports.
+        resolveImportsForFile(
+          currentFileUri: normalizedUri,
+          imports: parsedFile.imports,
+          processFile: validateFile,
+          boundNames: boundNames,
+          builtinNames: builtinNames,
+          bindInScope: (name, value) => fileScope[name] = value,
+          publicExports: publicExports,
+          allDeclaredNames: allDeclaredNames,
+          onIssue: onIssue,
+          directImportsOut: directImports,
+        );
 
-    final (parseErrors, parsedItems) = parseFile(contents, uri);
-    final toValidate = Queue<ModuleHeader>();
+        // Phase 2: Register top-level declarations in this file.
+        for (final parsedItem in parsedFile.declarations.values) {
+          final name = parsedItem.name;
+          if (!claimName(name, parsedItem,
+              boundNames: boundNames,
+              builtinNames: builtinNames,
+              onIssue: onIssue)) {
+            continue;
+          }
 
-    for (final parsedItem in parsedItems.values) {
-      switch (parsedItem) {
-        // TODO: duplicate names
-        case ParsedEnum():
-          fileScope[parsedItem.name] = LogicEnumTypeEntity(parsedItem);
-        case ParsedStruct():
-          final structValidator = StructValidator(fileScope, parsedItem);
-          structValidator.validate();
-          symErrors.addAll(structValidator.errors);
-          fileScope[parsedItem.name] = structValidator.makeInstanceOf();
-        case ParsedUnion():
-          final unionValidator = UnionValidator(fileScope, parsedItem);
-          unionValidator.validate();
-          symErrors.addAll(unionValidator.errors);
-          fileScope[parsedItem.name] = unionValidator.makeInstanceOf();
-        case ParsedInterface():
-          final interfaceValidator = InterfaceValidator(fileScope, parsedItem);
-          interfaceValidator.validate();
-          symErrors.addAll(interfaceValidator.errors);
-          fileScope[parsedItem.name] = interfaceValidator.makeInstanceOf();
-        case ParsedModule():
-          final header = ModuleHeader(symErrors, fileScope, parsedItem);
-          fileScope[parsedItem.name] = ModuleReferenceEntity(header, fileScope);
-          toValidate.add(header);
-        // final (parameters, hasInvalidParameter) =
-        //     resolveParams(instantiationErrors, parsedItem.parameters);
-        // fileScope[parsedItem.name] = hasInvalidParameter
-        //     ? null
-        //     : ModuleReferenceVal(parsedItem, fileScope, parameters);
-        // case ParsedImportStatement():
-        //   // TODO: absolute paths should resolve relative to entry
-        //   final importUri = uri.resolve(parsedItem.path);
-        //   if (!_files.containsKey(importUri)) {
-        //     final (parseErrors_, instantiationErrors_, fileScope) =
-        //         compileFile(importUri);
+          final Entity? entity;
+          switch (parsedItem) {
+            case ParsedEnum():
+              entity = LogicEnumTypeEntity(parsedItem);
+            case ParsedStruct():
+              final structValidator = StructValidator(fileScope, parsedItem);
+              structValidator.validate();
+              symErrors.addAll(structValidator.errors);
+              entity = structValidator.makeInstanceOf();
+            case ParsedUnion():
+              final unionValidator = UnionValidator(fileScope, parsedItem);
+              unionValidator.validate();
+              symErrors.addAll(unionValidator.errors);
+              entity = unionValidator.makeInstanceOf();
+            case ParsedInterface():
+              final interfaceValidator =
+                  InterfaceValidator(fileScope, parsedItem);
+              interfaceValidator.validate();
+              symErrors.addAll(interfaceValidator.errors);
+              entity = interfaceValidator.makeInstanceOf();
+            case ParsedModule():
+              final header = ModuleHeader(symErrors, fileScope, parsedItem);
+              entity = ModuleReferenceEntity(header, fileScope);
+              toValidate.add(header);
+          }
 
-        //     // TODO: is this the best way to handle nested errors?
-        //     // A class-level error list could be better.
-        //     parseErrors.addAll(parseErrors_);
-        //     instantiationErrors.addAll(instantiationErrors_);
+          fileScope[parsedItem.name] = entity;
+          allDeclaredNames.add(parsedItem.name);
+          if (parsedItem.isPublic) {
+            publicExports[parsedItem.name] = entity;
+          }
+        }
 
-        //     _files[importUri] = fileScope;
-        //   }
+        // Phase 3: Validate module bodies.
+        while (toValidate.isNotEmpty) {
+          final header = toValidate.removeFirst();
+          final moduleSolver = ModuleValidator(fileScope, header);
+          moduleSolver.validateModule();
+          symErrors.addAll(moduleSolver.errors);
+        }
 
-        //   final availableImports = _files[importUri]!;
+        exports[normalizedUri] =
+            FileExports<Entity>(publicExports, allDeclaredNames);
+        parseErrorsByFile[normalizedUri] = parseErrors;
+        fileErrorsByFile[normalizedUri] = symErrors;
+        _importsByFile[normalizedUri] = directImports;
 
-        //   for (final entry in parsedItem.imports.entries) {
-        //     final import = entry.key;
-        //     final alias = entry.value.value;
-        //     if (fileScope.containsKey(alias)) {
-        //       // TODO: duplicate names
-        //     } else {
-        //       final toImport = availableImports[import.value];
-        //       if (toImport == null) {
-        //         instantiationErrors
-        //             .add(UnknownImport(import, importUri.toString()));
-        //       } else {
-        //         fileScope[alias] = toImport;
-        //       }
-        //     }
-        //   }
-        default:
-          throw UnimplementedError();
-      }
-    }
-
-    while (toValidate.isNotEmpty) {
-      final header = toValidate.removeFirst();
-      final moduleSolver = ModuleValidator(fileScope, header);
-      moduleSolver.validateModule();
-      symErrors.addAll(moduleSolver.errors);
-    }
-
-    return (parseErrors, symErrors, fileScope);
+        return (parseErrors, symErrors, fileScope);
+      });
+    });
   }
 
   Future<(List<ParseError>, List<NeoSymError>)> run() async {
-    // Make sure that files get recompiled
-    _files.clear();
+    // Make sure that files and Z3 solver state get revalidated cleanly.
+    solver = SolverContext();
+    resetPipelineState();
+    _importsByFile.clear();
 
-    final (parseErrors, symErrors, fileScope) = validateFile(entryUri);
+    validateFile(entryUri);
 
-    return (parseErrors, symErrors);
+    return (collectParseErrors(), collectFileErrors());
   }
 }

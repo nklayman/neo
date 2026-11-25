@@ -1,3 +1,5 @@
+import 'package:neo/src/diagnostic_format.dart';
+import 'package:neo/src/import_resolution.dart' show ScopeIssue;
 import 'package:neo_parser/neo_parser.dart';
 
 sealed class NeoError {
@@ -8,13 +10,11 @@ sealed class NeoError {
   final SyntaxNode rootNode;
   final int severity;
 
-  String printable() {
-    var sb = StringBuffer();
-    sb.writeln("\u001b[31mERROR: $title\u001b[0m");
-    sb.writeln(rootNode.span.message("", color: "\u001b[31m"));
-    sb.writeln(message);
-    return sb.toString();
-  }
+  /// Whether this diagnostic should fail a build (LSP severity 1).
+  bool get isError => severity == 1;
+
+  String printable() =>
+      formatDiagnostic(title, message, rootNode.span, severity);
 
   @override
   bool operator ==(Object other) =>
@@ -277,10 +277,14 @@ class UnknownField extends NeoError {
             1);
 }
 
-class UnknownImport extends NeoError {
-  UnknownImport(IdentifierExpression rootNode, String file)
-      : super._('Unknown import',
-            'File "$file" does not export ${rootNode.value}.', rootNode, 1);
+/// A problem resolving an import or binding a top-level name. The specific
+/// kind (missing module, private import, duplicate name, ...) and its details
+/// are in [issue]; see [ScopeIssue] for why these share one class.
+class ScopeError extends NeoError {
+  final ScopeIssue issue;
+
+  ScopeError(this.issue)
+      : super._(issue.title, issue.message, issue.node, 1);
 }
 
 class ArgumentCountMistmatch extends NeoError {

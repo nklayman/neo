@@ -1,0 +1,15 @@
+import types::Op as AluOp;
+import reexport::ReexportedPair;
+import alu::adder::Alu;
+
+@top
+module Top(t: Timing) {
+  input pair(t): ReexportedPair,
+  input op(t): AluOp,
+  output out(t): Int(32),
+} {
+  mod alu = Alu(t);
+  assign alu.pair = pair;
+  assign alu.op = op;
+  assign out = alu.out;
+}
