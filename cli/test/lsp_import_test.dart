@@ -58,6 +58,7 @@ class _LspTestHarness {
     String workspaceName = 'test',
     bool dynamicWatchedFiles = false,
     List<RegistrationParams>? registeredCapabilitiesOut,
+    Duration? debounce,
   }) async {
     final workspace = Directory.systemTemp.createTempSync(tempPrefix);
     addTearDown(() => workspace.deleteSync(recursive: true));
@@ -102,7 +103,9 @@ class _LspTestHarness {
       });
     }
 
-    unawaited(runLsp(serverConn));
+    unawaited(debounce == null
+        ? runLsp(serverConn)
+        : runLsp(serverConn, debounce: debounce));
     unawaited(clientConn.listen());
 
     addTearDown(() async {
@@ -536,5 +539,93 @@ pub module FlagPass(t: Timing) {
         .writeAsStringSync('[project]\nroot = "src"\nentry = "src/top.neo"\n');
     lsp.notifyWatchedFiles([('neo.toml', FileChangeType.Changed)]);
     expect((await cleared).diagnostics, isEmpty);
+  });
+
+  test('LSP drops superseded queued document versions during rapid edits',
+      () async {
+    final lsp = await _LspTestHarness.start(
+      'neo_lsp_coalesce_',
+      {'src/main.neo': _passThrough('Top', top: true)},
+      workspaceName: 'coalesce',
+    );
+
+    final initialFuture = lsp.nextDiagnosticsFor('src/main.neo');
+    lsp.open('src/main.neo');
+    expect((await initialFuture).diagnostics, isEmpty);
+
+    lsp.published.clear();
+    final finalDiagFuture = lsp.nextDiagnosticsFor('src/main.neo');
+    for (var v = 2; v <= 4; v++) {
+      lsp.change('src/main.neo', 'broken syntax $v', version: v);
+    }
+    lsp.change(
+      'src/main.neo',
+      '@top\nmodule Top(t: Timing) {\n  input x(t): Int(32),\n  output y(t): Int(32),\n} {\n  assign y = x + 1#32;\n}\n',
+      version: 5,
+    );
+
+    expect((await finalDiagFuture).diagnostics, isEmpty);
+
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(
+      lsp.published.where((d) => d.uri == lsp.uri('src/main.neo')),
+      hasLength(1),
+    );
+  });
+
+  test(
+      'LSP processes pending validations in LIFO order (most recently edited first)',
+      () async {
+    final lsp = await _LspTestHarness.start(
+      'neo_lsp_lifo_',
+      {
+        'src/a.neo': _passThrough('ModA'),
+        'src/b.neo': _passThrough('ModB'),
+      },
+      workspaceName: 'lifo',
+    );
+
+    final bothDone = Future.wait([
+      lsp.nextDiagnosticsFor('src/a.neo'),
+      lsp.nextDiagnosticsFor('src/b.neo'),
+    ]);
+    lsp.open('src/a.neo');
+    lsp.open('src/b.neo');
+    await bothDone;
+
+    expect(
+      lsp.published.map((d) => d.uri).toList(),
+      [lsp.uri('src/b.neo'), lsp.uri('src/a.neo')],
+    );
+  });
+
+  test('LSP debounces edits arriving within the quiet period into one solve',
+      () async {
+    final mainSource = _passThrough('Top', top: true);
+    final lsp = await _LspTestHarness.start(
+      'neo_lsp_debounce_',
+      {'src/main.neo': mainSource},
+      workspaceName: 'debounce',
+      debounce: const Duration(milliseconds: 300),
+    );
+
+    final initial = lsp.nextDiagnosticsFor('src/main.neo');
+    lsp.open('src/main.neo');
+    expect((await initial).diagnostics, isEmpty);
+
+    lsp.published.clear();
+    final finalDiag = lsp.nextDiagnosticsFor('src/main.neo');
+    for (var v = 2; v <= 4; v++) {
+      lsp.change('src/main.neo', 'broken syntax $v', version: v);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    lsp.change('src/main.neo', mainSource, version: 5);
+    expect((await finalDiag).diagnostics, isEmpty);
+
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    expect(
+      lsp.published.where((d) => d.uri == lsp.uri('src/main.neo')),
+      hasLength(1),
+    );
   });
 }

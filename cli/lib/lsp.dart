@@ -8,8 +8,14 @@ import 'package:neo_cli/src/lsp/project_registry.dart';
 import 'package:source_span/source_span.dart';
 
 /// Runs the Neo language server on [connection].
-Future<void> runLsp(Connection connection) {
-  return _NeoLspServer(connection).listen();
+///
+/// Validation waits for [debounce] of quiet time after the last edit, so a
+/// burst of keystrokes costs one Z3 run instead of one per keystroke.
+Future<void> runLsp(
+  Connection connection, {
+  Duration debounce = const Duration(milliseconds: 150),
+}) {
+  return _NeoLspServer(connection, debounce: debounce).listen();
 }
 
 final _zeroRange = Range(
@@ -23,14 +29,22 @@ class _NeoLspServer {
   final _dependencies = DependencyGraph();
   final _openDocuments = <Uri, String>{};
   final _clientUris = <Uri, Uri>{};
+  // Key: normalized file URI; value: client URI if triggered by didClose.
+  final _pendingValidations = <Uri, Uri?>{};
   var _supportsDynamicWatchedFiles = false;
+  var _isDraining = false;
   var _initialized = false;
-  Future<void> _validationChain = Future<void>.value();
+
+  final Duration _debounce;
+
+  /// Time since the most recent [_scheduleValidation] call.
+  final _sinceLastSchedule = Stopwatch();
 
   /// Manifest problems last sent to the client, keyed by manifest URI.
   final _publishedManifestProblems = <Uri, List<ManifestProblem>>{};
 
-  _NeoLspServer(this._connection) {
+  _NeoLspServer(this._connection, {required Duration debounce})
+      : _debounce = debounce {
     _connection.onInitialize(_onInitialize);
     _connection.onInitialized(_onInitialized);
     _connection.onDidOpenTextDocument(_onDidOpen);
@@ -171,14 +185,14 @@ class _NeoLspServer {
       _dependencies.clear();
       for (final openUri in _openDocuments.keys) {
         _projects.ensureProjectDiscovered(openUri);
-        _enqueueValidation(openUri);
+        _scheduleValidation(openUri);
       }
       _publishManifestDiagnostics();
       return;
     }
 
     for (final fileUri in changedNeoFiles) {
-      _enqueueValidation(fileUri);
+      _scheduleValidation(fileUri);
     }
   }
 
@@ -189,7 +203,7 @@ class _NeoLspServer {
     _projects.ensureProjectDiscovered(normUri);
     _publishManifestDiagnostics();
 
-    _enqueueValidation(normUri);
+    _scheduleValidation(normUri);
   }
 
   Future<void> _onDidChange(DidChangeTextDocumentParams params) async {
@@ -205,7 +219,7 @@ class _NeoLspServer {
     _openDocuments[normUri] = contentChanges.last.text;
     _clientUris[normUri] = params.textDocument.uri;
 
-    _enqueueValidation(normUri);
+    _scheduleValidation(normUri);
   }
 
   Future<void> _onDidClose(DidCloseTextDocumentParams params) async {
@@ -215,29 +229,7 @@ class _NeoLspServer {
         _clientUris.remove(normUri) ?? params.textDocument.uri;
 
     _projects.removeFileOverride(normUri);
-    _enqueueValidation(
-      normUri,
-      closedUri: normUri,
-      closedClientUri: closedClientUri,
-    );
-  }
-
-  void _enqueueValidation(
-    Uri normUri, {
-    Uri? closedUri,
-    Uri? closedClientUri,
-  }) {
-    _validationChain = _validationChain.then((_) async {
-      try {
-        await _validateAndPublish(
-          normUri,
-          closedUri: closedUri,
-          closedClientUri: closedClientUri,
-        );
-      } catch (e) {
-        stderr.writeln('LSP validation error: $e');
-      }
-    });
+    _scheduleValidation(normUri, closedClientUri: closedClientUri);
   }
 
   void _syncOverrides(NeoSolver solver) {
@@ -262,6 +254,19 @@ class _NeoLspServer {
           ...fileErrors.symErrors.map(_convertSymErrorToDiagnostic),
         ],
     };
+  }
+
+  bool _isTargetStale(Uri changedNormUri, Uri targetUri) {
+    if (_pendingValidations.isEmpty) {
+      return false;
+    }
+    if (_pendingValidations.containsKey(changedNormUri) ||
+        _pendingValidations.containsKey(targetUri)) {
+      return true;
+    }
+    return _dependencies
+        .transitiveDependentsOfAll(_pendingValidations.keys)
+        .contains(targetUri);
   }
 
   Future<void> _validateWorkspaceEntry(
@@ -295,11 +300,13 @@ class _NeoLspServer {
   }
 
   Future<void> _validateOpenTargets(
+    Uri changedNormUri,
     Set<Uri> targetsToPublish,
     Map<Uri, List<Diagnostic>> diagnosticsByUri,
   ) async {
     for (final targetUri in targetsToPublish) {
-      if (diagnosticsByUri.containsKey(targetUri)) {
+      if (diagnosticsByUri.containsKey(targetUri) ||
+          _isTargetStale(changedNormUri, targetUri)) {
         continue;
       }
       try {
@@ -321,13 +328,15 @@ class _NeoLspServer {
   }
 
   void _publishDiagnostics(
+    Uri changedNormUri,
     Set<Uri> targetsToPublish,
     Map<Uri, List<Diagnostic>> diagnosticsByUri, {
     Uri? closedUri,
     Uri? closedClientUri,
   }) {
     for (final targetUri in targetsToPublish) {
-      if (!_openDocuments.containsKey(targetUri)) {
+      if (!_openDocuments.containsKey(targetUri) ||
+          _isTargetStale(changedNormUri, targetUri)) {
         continue;
       }
       final diagnostics = diagnosticsByUri[targetUri];
@@ -341,7 +350,9 @@ class _NeoLspServer {
       }
     }
 
-    if (closedUri != null && !_openDocuments.containsKey(closedUri)) {
+    if (closedUri != null &&
+        !_openDocuments.containsKey(closedUri) &&
+        !_pendingValidations.containsKey(changedNormUri)) {
       _connection.sendDiagnostics(
         PublishDiagnosticsParams(
           diagnostics: diagnosticsByUri[closedUri] ?? const [],
@@ -365,6 +376,9 @@ class _NeoLspServer {
 
     await _validateWorkspaceEntry(
         changedNormUri, affectedAll, diagnosticsByUri);
+    if (_pendingValidations.containsKey(changedNormUri)) {
+      return;
+    }
 
     // Recompute affected open files in case priming the project compiler
     // discovered new dependency edges.
@@ -374,14 +388,64 @@ class _NeoLspServer {
         if (_openDocuments.containsKey(uri)) uri,
     };
 
-    await _validateOpenTargets(targetsToPublish, diagnosticsByUri);
+    await _validateOpenTargets(
+        changedNormUri, targetsToPublish, diagnosticsByUri);
+    if (_pendingValidations.containsKey(changedNormUri)) {
+      return;
+    }
 
     _publishDiagnostics(
+      changedNormUri,
       targetsToPublish,
       diagnosticsByUri,
       closedUri: closedUri,
       closedClientUri: closedClientUri,
     );
+  }
+
+  Future<void> _drainValidations() async {
+    if (_isDraining) {
+      return;
+    }
+    _isDraining = true;
+    try {
+      while (_pendingValidations.isNotEmpty) {
+        // Wait for a quiet period so bursts of edits coalesce into one solve.
+        // Always yield at least once so already-buffered notifications are seen.
+        await Future<void>.delayed(Duration.zero);
+        while (_sinceLastSchedule.elapsed < _debounce) {
+          await Future<void>.delayed(_debounce - _sinceLastSchedule.elapsed);
+        }
+        if (_pendingValidations.isEmpty) {
+          break;
+        }
+        final nextUri = _pendingValidations.keys.last;
+        final closedClientUri = _pendingValidations.remove(nextUri);
+        try {
+          await _validateAndPublish(
+            nextUri,
+            closedUri: closedClientUri != null ? nextUri : null,
+            closedClientUri: closedClientUri,
+          );
+        } catch (e) {
+          stderr.writeln('LSP validation error: $e');
+        }
+      }
+    } finally {
+      _isDraining = false;
+    }
+  }
+
+  void _scheduleValidation(Uri normUri, {Uri? closedClientUri}) {
+    // Move to the top of the LinkedHashMap so _drainValidations pops LIFO.
+    // Keep a pending "closed" marker if this re-schedule doesn't carry one
+    // (e.g. a watched-file event for a file that was just closed).
+    final previousClosedUri = _pendingValidations.remove(normUri);
+    _pendingValidations[normUri] = closedClientUri ?? previousClosedUri;
+    _sinceLastSchedule
+      ..reset()
+      ..start();
+    unawaited(_drainValidations());
   }
 }
 
