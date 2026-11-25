@@ -770,7 +770,7 @@ class LogicClockType extends LTVal {
   }
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicEnumValType extends LTVal {
@@ -1143,7 +1143,7 @@ class LogicArrayType extends LTVal {
   }
 
   @override
-  int get hashCode => elementType.hashCode ^ length.hashCode;
+  int get hashCode => Object.hash(elementType, length);
 }
 
 sealed class LogicVal extends Val {

@@ -344,8 +344,7 @@ class FunctionArgumentList {
   }
 
   @override
-  // TODO: generate a better hash?
-  int get hashCode => 0;
+  int get hashCode => _list.length.hashCode;
 }
 
 class MemoizedFunctionEntity extends UserFunctionEntity {

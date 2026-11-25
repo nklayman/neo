@@ -1,3 +1,4 @@
+import 'package:collection/collection.dart';
 import 'package:neo/src/error.dart';
 import 'package:neo/src/std/values.dart';
 import 'package:neo_parser/neo_parser.dart';
@@ -31,13 +32,14 @@ class FnType extends MetaType {
   @override
   bool operator ==(Object other) =>
       other is FnType &&
+      other.runtimeType == runtimeType &&
       // TODO: check rest type here?
       (returnType == null || returnType == other.returnType) &&
       args.length == other.args.length &&
       args.indexed.every((e) => e.$2 == null || e.$2 == other.args[e.$1]);
 
   @override
-  int get hashCode => args.hashCode ^ returnType.hashCode;
+  int get hashCode => args.length.hashCode;
 }
 
 class ModuleReferenceType extends FnType {
@@ -54,11 +56,11 @@ class ModuleReferenceType extends FnType {
   @override
   bool operator ==(Object other) =>
       other is ModuleReferenceType &&
-      other.args == args &&
+      const ListEquality().equals(other.args, args) &&
       other.returnType == returnType;
 
   @override
-  int get hashCode => args.hashCode ^ returnType.hashCode;
+  int get hashCode => Object.hash(Object.hashAll(args), returnType);
 }
 
 class InterfaceReferenceType extends MetaType {
@@ -85,7 +87,7 @@ class BoolType implements MetaType {
   bool operator ==(Object other) => other is BoolType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class NatType implements MetaType {
@@ -96,7 +98,7 @@ class NatType implements MetaType {
   bool operator ==(Object other) => other is NatType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LTType extends MetaType {
@@ -107,7 +109,7 @@ class LTType extends MetaType {
   bool operator ==(Object other) => other is LTType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicValType extends MetaType {
@@ -127,7 +129,7 @@ class LogicValType extends MetaType {
       (other.logicType == null || logicType == other.logicType);
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class ModuleInstanceType extends MetaType {
@@ -142,7 +144,7 @@ class ModuleInstanceType extends MetaType {
   bool operator ==(Object other) => other is ModuleInstanceType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class InterfaceInstanceType extends MetaType {
@@ -154,7 +156,7 @@ class InterfaceInstanceType extends MetaType {
   bool operator ==(Object other) => other is InterfaceInstanceType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicTimingType implements MetaType {
@@ -165,7 +167,7 @@ class LogicTimingType implements MetaType {
   bool operator ==(Object other) => other is LogicTimingType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicFunctionType extends MetaType {
@@ -176,7 +178,7 @@ class LogicFunctionType extends MetaType {
   bool operator ==(Object other) => other is LogicFunctionType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class VoidType extends MetaType {
@@ -187,7 +189,7 @@ class VoidType extends MetaType {
   bool operator ==(Object other) => other is VoidType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 (List<(String, MetaType)>, bool) resolveParams(

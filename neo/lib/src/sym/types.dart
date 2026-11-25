@@ -32,12 +32,13 @@ class FnType implements MetaType {
   @override
   bool operator ==(Object other) =>
       other is FnType &&
+      other.runtimeType == runtimeType &&
       (restType == other.restType) &&
       (returnType == other.returnType) &&
-      ListEquality().equals(args, other.args);
+      const ListEquality().equals(args, other.args);
 
   @override
-  int get hashCode => args.hashCode ^ returnType.hashCode;
+  int get hashCode => Object.hash(Object.hashAll(args), returnType, restType);
 }
 
 class ModuleReferenceType extends FnType {
@@ -54,11 +55,11 @@ class ModuleReferenceType extends FnType {
   @override
   bool operator ==(Object other) =>
       other is ModuleReferenceType &&
-      ListEquality().equals(args, other.args) &&
+      const ListEquality().equals(args, other.args) &&
       other.returnType == returnType;
 
   @override
-  int get hashCode => args.hashCode ^ returnType.hashCode;
+  int get hashCode => Object.hash(Object.hashAll(args), returnType);
 }
 
 class ModuleInstanceType extends MetaType {
@@ -73,7 +74,7 @@ class ModuleInstanceType extends MetaType {
   bool operator ==(Object other) => other is ModuleInstanceType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class InterfaceReferenceType extends MetaType {
@@ -99,7 +100,7 @@ class InterfaceInstanceType extends MetaType {
   bool operator ==(Object other) => other is InterfaceInstanceType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class NatType implements MetaType {
@@ -110,7 +111,7 @@ class NatType implements MetaType {
   bool operator ==(Object other) => other is NatType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class BoolType implements MetaType {
@@ -121,7 +122,7 @@ class BoolType implements MetaType {
   bool operator ==(Object other) => other is BoolType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class ClockType implements MetaType {
@@ -132,7 +133,7 @@ class ClockType implements MetaType {
   bool operator ==(Object other) => other is ClockType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicTimingType implements MetaType {
@@ -143,7 +144,7 @@ class LogicTimingType implements MetaType {
   bool operator ==(Object other) => other is LogicTimingType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LTType extends MetaType {
@@ -154,7 +155,7 @@ class LTType extends MetaType {
   bool operator ==(Object other) => other is LTType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicValType extends MetaType {
@@ -165,7 +166,7 @@ class LogicValType extends MetaType {
   bool operator ==(Object other) => other is LogicValType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class LogicFunctionType extends MetaType {
@@ -176,7 +177,7 @@ class LogicFunctionType extends MetaType {
   bool operator ==(Object other) => other is LogicFunctionType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 class VoidType implements MetaType {
@@ -187,7 +188,7 @@ class VoidType implements MetaType {
   bool operator ==(Object other) => other is VoidType;
 
   @override
-  int get hashCode => 0;
+  int get hashCode => runtimeType.hashCode;
 }
 
 List<(ParameterDeclaration, MetaType?)> resolveParams(

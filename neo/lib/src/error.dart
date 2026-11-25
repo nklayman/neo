@@ -24,7 +24,7 @@ sealed class NeoError {
           message == other.message;
 
   @override
-  int get hashCode => message.hashCode;
+  int get hashCode => Object.hash(runtimeType, message);
 }
 
 class UnexpectedReturn extends NeoError {
