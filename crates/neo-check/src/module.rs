@@ -71,6 +71,19 @@ impl Checker<'_> {
         self.record_dot_target(decl.name.span, &enum_ty);
         let mut seen_values: HashMap<u128, (&str, Span)> = HashMap::new();
         for v in &decl.variants {
+            if v.value > u64::MAX as u128 {
+                self.emit_error(
+                    "enum_value_out_of_range",
+                    v.span,
+                    format!(
+                        "Enum variant `{}.{}` discriminant `{}` exceeds the maximum supported 64-bit value ({}).",
+                        decl.name.name,
+                        v.name.name,
+                        v.value,
+                        u64::MAX
+                    ),
+                );
+            }
             if let Some(&(first_name, first_span)) = seen_values.get(&v.value) {
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -627,8 +640,9 @@ impl Checker<'_> {
                     self.is_output_driven(ety, &prefix.push(AssignStep::TupleIndex(i as u32)), tracker)
                 })
             }
-            // For arrays / bit-selected vectors, consider driven if any element/slice was written.
-            _ => tracker.has_any_for_root(&prefix.root),
+            // For arrays / bit-selected vectors, consider driven if any element/slice under
+            // this path prefix was written.
+            _ => tracker.has_any_with_prefix(prefix),
         }
     }
 
@@ -1368,6 +1382,7 @@ impl Checker<'_> {
             let mut interfaces = HashMap::new();
             let mut interface_order = Vec::new();
 
+            let mut io_scope = subst_scope.child();
             for io in &decl.io {
                 match io {
                     ModuleIo::Port {
@@ -1377,13 +1392,20 @@ impl Checker<'_> {
                         ty,
                         ..
                     } => {
-                        let t = this.resolve_timing_expr(timing, subst_scope);
-                        let lty = this.resolve_logic_type_opt(ty.as_ref(), subst_scope);
+                        let t = this.resolve_timing_expr(timing, &io_scope);
+                        let lty = this.resolve_logic_type_opt(ty.as_ref(), &io_scope);
                         let clock_id = if lty == LogicTy::Clock {
                             Some(this.fresh_clock_id(name.name.clone()))
                         } else {
                             None
                         };
+                        let mut port_val = LogicValInfo::rvalue(lty.clone(), t.clone());
+                        port_val.clock_id = clock_id;
+                        io_scope.insert(
+                            name.name.clone(),
+                            MetaVal::LogicVal(port_val),
+                            Some(name.span),
+                        );
                         port_order.push(name.name.clone());
                         ports.insert(
                             name.name.clone(),
@@ -1403,7 +1425,7 @@ impl Checker<'_> {
                         ty,
                         ..
                     } => {
-                        if let MetaVal::InterfaceRef(iref) = this.eval_expr(ty, subst_scope, None) {
+                        if let MetaVal::InterfaceRef(iref) = this.eval_expr(ty, &io_scope, None) {
                             let intf_inst_id = this.fresh_inst_id();
                             interface_order.push(name.name.clone());
                             interfaces.insert(
@@ -2437,17 +2459,25 @@ impl Checker<'_> {
                     if let Some(ref br) = base_reads {
                         self.active_comb_reads = Some(br.clone());
                     }
-                    self.check_case_arm_pattern(
+                    let pat_guard_pushed = if let Some((pt, ps)) = self.check_case_arm_pattern(
                         arm_idx,
                         arms.len(),
                         &arm.pattern,
                         scrutinee_val.as_ref().map(|v| &v.ty),
                         scope,
                         &mut case_state,
-                    );
+                    ) {
+                        self.active_guard_timings.push((pt, ps));
+                        true
+                    } else {
+                        false
+                    };
 
                     let arm_assigns =
                         self.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns);
+                    if pat_guard_pushed {
+                        self.active_guard_timings.pop();
+                    }
                     branch_groups.push((arm.body.span(), arm_assigns));
                     if let Some(ar) = self.active_comb_reads.take() {
                         branch_reads.push(ar);

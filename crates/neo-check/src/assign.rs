@@ -100,6 +100,24 @@ impl AssignTracker {
         self.assigned.iter().any(|p| &p.root == root)
     }
 
+    /// Returns whether any assignment targets `prefix` directly or a sub-path under `prefix`.
+    pub fn has_any_with_prefix(&self, prefix: &AssignPath) -> bool {
+        self.assigned.iter().any(|p| {
+            if p.root != prefix.root || p.steps.len() < prefix.steps.len() {
+                return false;
+            }
+            prefix
+                .steps
+                .iter()
+                .zip(p.steps.iter())
+                .all(|(a, b)| match (a, b) {
+                    (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
+                    (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
+                    _ => false,
+                })
+        })
+    }
+
     /// Returns whether `root` itself (with empty step list) has been directly assigned.
     pub fn has_full_root(&self, root: &AssignRoot) -> bool {
         self.assigned
@@ -127,25 +145,34 @@ impl AssignTracker {
     /// Z3-aware coverage check: returns `true` iff some recorded path in `self` provably
     /// covers all of `target` (including symbolic array indices and bit-select ranges).
     pub fn covers_path(&self, target: &AssignPath, solver: &Z3Solver) -> bool {
-        self.assigned.iter().any(|w| {
-            if w.root != target.root || w.steps.len() > target.steps.len() {
-                return false;
-            }
-            w.steps.iter().zip(target.steps.iter()).all(|(ws, ts)| match (ws, ts) {
-                (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
-                (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
-                (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
-                    solver.check_validity(&i1.eq(i2)) == Validity::Valid
-                }
-                (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => r2.iter().all(|(m2, l2)| {
-                    r1.iter().any(|(m1, l1)| {
-                        solver.check_validity(&m1.ge(m2).and(&l1.le(l2))) == Validity::Valid
-                    })
-                }),
-                _ => false,
-            })
-        })
+        self.assigned
+            .iter()
+            .any(|w| path_covers(w, target, solver))
     }
+}
+
+/// Z3-aware path containment check: returns `true` iff `wrapper` provably covers all of `target`.
+pub fn path_covers(wrapper: &AssignPath, target: &AssignPath, solver: &Z3Solver) -> bool {
+    if wrapper.root != target.root || wrapper.steps.len() > target.steps.len() {
+        return false;
+    }
+    wrapper
+        .steps
+        .iter()
+        .zip(target.steps.iter())
+        .all(|(ws, ts)| match (ws, ts) {
+            (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
+            (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
+            (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                solver.check_validity(&i1.eq(i2)) == Validity::Valid
+            }
+            (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => r2.iter().all(|(m2, l2)| {
+                r1.iter().any(|(m1, l1)| {
+                    solver.check_validity(&m1.ge(m2).and(&l1.le(l2))) == Validity::Valid
+                })
+            }),
+            _ => false,
+        })
 }
 
 /// Checks whether two assignment paths are provably disjoint.
@@ -157,6 +184,7 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
     if a.root != b.root {
         return Validity::Valid;
     }
+    let mut saw_unknown = false;
     for (s1, s2) in a.steps.iter().zip(b.steps.iter()) {
         match (s1, s2) {
             (AssignStep::Field(f1), AssignStep::Field(f2)) => {
@@ -172,7 +200,10 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
                 match solver.check_validity(&i1.neq(i2)) {
                     Validity::Valid => return Validity::Valid,
-                    Validity::Unknown => return Validity::Unknown,
+                    Validity::Unknown => {
+                        // Do not early-bail: a deeper step like `.a` vs `.b` may still prove disjointness.
+                        saw_unknown = true;
+                    }
                     Validity::Invalid => {
                         // Could be equal; continue checking deeper steps (e.g., `arr[i].a` vs `arr[i].b`).
                     }
@@ -182,14 +213,44 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
                 match bit_ranges_disjoint(r1, r2, solver) {
                     Validity::Valid => return Validity::Valid,
                     Validity::Unknown => return Validity::Unknown,
-                    Validity::Invalid => return Validity::Invalid,
+                    Validity::Invalid => {
+                        // If both bit-selects are identical, they share the same virtual bit
+                        // coordinates and deeper chained bit-selects (e.g. `x{7:4, 1:0}{5:4}`
+                        // vs `x{7:4, 1:0}{3:0}`) can still prove disjointness.
+                        if bit_ranges_equal(r1, r2, solver) != Validity::Valid {
+                            return Validity::Invalid;
+                        }
+                    }
                 }
             }
             _ => return Validity::Invalid,
         }
     }
-    // One path is a prefix of (or identical to) the other -> overlap!
-    Validity::Invalid
+    // One path is a prefix of (or identical to) the other -> overlap (or unknown if an index was undecided).
+    if saw_unknown {
+        Validity::Unknown
+    } else {
+        Validity::Invalid
+    }
+}
+
+fn bit_ranges_equal(
+    r1: &[(IntExpr, IntExpr)],
+    r2: &[(IntExpr, IntExpr)],
+    solver: &Z3Solver,
+) -> Validity {
+    if r1.len() != r2.len() {
+        return Validity::Invalid;
+    }
+    let mut acc = Validity::Valid;
+    for ((m1, l1), (m2, l2)) in r1.iter().zip(r2.iter()) {
+        match solver.check_validity(&m1.eq(m2).and(&l1.eq(l2))) {
+            Validity::Valid => {}
+            Validity::Invalid => return Validity::Invalid,
+            Validity::Unknown => acc = Validity::Unknown,
+        }
+    }
+    acc
 }
 
 /// Checks whether two assignment paths refer to the exact same location.

@@ -1224,9 +1224,12 @@ impl Checker<'_> {
                 return MetaVal::Invalid;
             }
         };
+        let prev_lhs = self.in_assign_lhs;
         self.in_projection_base = false;
+        self.in_assign_lhs = false;
         let idx_res = self.eval_expr(index, scope, None);
         self.in_projection_base = prev_proj;
+        self.in_assign_lhs = prev_lhs;
         let idx = match idx_res {
             MetaVal::UInt(n) => n,
             MetaVal::Invalid => return MetaVal::Invalid,
@@ -1321,10 +1324,13 @@ impl Checker<'_> {
         let mut total_w = self.ctx.int_val(0);
         let mut resolved_ranges: Vec<(IntExpr, IntExpr)> = Vec::with_capacity(ranges.len());
 
+        let prev_lhs = self.in_assign_lhs;
         for range in ranges {
             self.in_projection_base = false;
+            self.in_assign_lhs = false;
             let start_res = self.eval_expr(&range.msb, scope, None);
             self.in_projection_base = prev_proj;
+            self.in_assign_lhs = prev_lhs;
             let start = match start_res {
                 MetaVal::UInt(n) => n,
                 MetaVal::Invalid => return MetaVal::Invalid,
@@ -1347,8 +1353,10 @@ impl Checker<'_> {
 
             if let Some(ref end_expr) = range.lsb {
                 self.in_projection_base = false;
+                self.in_assign_lhs = false;
                 let end_res = self.eval_expr(end_expr, scope, None);
                 self.in_projection_base = prev_proj;
+                self.in_assign_lhs = prev_lhs;
                 let end = match end_res {
                     MetaVal::UInt(n) => n,
                     MetaVal::Invalid => return MetaVal::Invalid,
@@ -1379,6 +1387,42 @@ impl Checker<'_> {
             } else {
                 total_w = total_w.add(&one).simplify();
                 resolved_ranges.push((start.clone(), start));
+            }
+        }
+
+        // When used on the LHS of an assignment, ranges within a single bit-select must
+        // be pairwise disjoint (e.g., reject `assign x{3:0, 1:0} = ...`).
+        if self.in_assign_lhs && resolved_ranges.len() > 1 {
+            let mut reported_overlap = false;
+            for i in 0..resolved_ranges.len() {
+                for j in (i + 1)..resolved_ranges.len() {
+                    let (hi1, lo1) = &resolved_ranges[i];
+                    let (hi2, lo2) = &resolved_ranges[j];
+                    let disjoint = lo1.gt(hi2).or(&lo2.gt(hi1));
+                    match self.solver.check_validity(&disjoint) {
+                        Validity::Valid => {}
+                        Validity::Invalid => {
+                            if !reported_overlap {
+                                self.emit_error(
+                                    "multi_assignment",
+                                    span,
+                                    "Bit-select assignment target contains overlapping bit ranges.",
+                                );
+                                reported_overlap = true;
+                            }
+                        }
+                        Validity::Unknown => {
+                            if !reported_overlap {
+                                self.emit_error(
+                                    "solver_unknown",
+                                    span,
+                                    "Z3 could not prove that bit-select assignment ranges are disjoint.",
+                                );
+                                reported_overlap = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2081,14 +2125,16 @@ impl Checker<'_> {
         let mut acc_timing = scrutinee.timing.clone();
 
         for (arm_idx, arm) in arms.iter().enumerate() {
-            self.check_case_arm_pattern(
+            if let Some((pat_timing, pat_span)) = self.check_case_arm_pattern(
                 arm_idx,
                 arms.len(),
                 &arm.pattern,
                 Some(&scrutinee.ty),
                 scope,
                 &mut case_state,
-            );
+            ) {
+                acc_timing = self.join_timings(&acc_timing, &pat_timing, pat_span);
+            }
 
             match self.eval_expr(&arm.body, scope, expected_ty) {
                 MetaVal::LogicVal(bv) => {
@@ -2135,7 +2181,7 @@ impl Checker<'_> {
         scrutinee_ty: Option<&LogicTy>,
         scope: &Scope,
         state: &mut CaseCheckState,
-    ) {
+    ) -> Option<(TimingVal, Span)> {
         match pattern {
             CasePattern::Wildcard(ws) => {
                 if state.has_wildcard {
@@ -2155,6 +2201,7 @@ impl Checker<'_> {
                         );
                     }
                 }
+                None
             }
             CasePattern::Expr(pat_expr) => match self.eval_expr(pat_expr, scope, scrutinee_ty) {
                 MetaVal::LogicVal(pv) => {
@@ -2185,8 +2232,9 @@ impl Checker<'_> {
                             state.seen_consts.insert(cval, pat_expr.span());
                         }
                     }
+                    Some((pv.timing, pat_expr.span()))
                 }
-                MetaVal::Invalid => {}
+                MetaVal::Invalid => None,
                 other => {
                     self.emit_error(
                         "type_mismatch",
@@ -2196,6 +2244,7 @@ impl Checker<'_> {
                             other.kind_name()
                         ),
                     );
+                    None
                 }
             },
         }
@@ -2691,11 +2740,11 @@ impl Checker<'_> {
             body_tracker.remove_signal_root(id);
         }
 
-        // Verify every external assignment inside `body` was listed in `#[...]`.
+        // Verify every external assignment inside `body` is covered by a capture in `#[...]`.
         for assigned_path in body_tracker.assigned_paths() {
-            let allowed = external_assigns.iter().any(|cap| {
-                crate::assign::paths_disjoint(cap, assigned_path, &self.solver) != Validity::Valid
-            });
+            let allowed = external_assigns
+                .iter()
+                .any(|cap| crate::assign::path_covers(cap, assigned_path, &self.solver));
             if !allowed {
                 self.emit_error(
                     "unassignable_target",

@@ -22,6 +22,9 @@ use crate::types::{
 pub struct CheckOptions {
     pub z3_timeout_ms: u32,
     pub z3_rlimit: Option<u32>,
+    /// Collect IDE metadata (hovers, references, dot-completion targets).
+    /// Set to `false` in batch CLI workflows to avoid unnecessary work.
+    pub collect_ide_info: bool,
 }
 
 impl Default for CheckOptions {
@@ -29,6 +32,7 @@ impl Default for CheckOptions {
         Self {
             z3_timeout_ms: 2000,
             z3_rlimit: None,
+            collect_ide_info: true,
         }
     }
 }
@@ -178,7 +182,7 @@ pub(crate) struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    pub(crate) fn new(program: &'a LoadedProgram, ctx: Z3Context) -> Self {
+    pub(crate) fn new(program: &'a LoadedProgram, ctx: Z3Context, collect_ide_info: bool) -> Self {
         let solver = Rc::new(ctx.solver());
         // `program.diagnostics` already includes every visited file's parse_diagnostics
         // plus workspace-level import resolution diagnostics.
@@ -196,7 +200,7 @@ impl<'a> Checker<'a> {
             dot_targets: Vec::new(),
             trigger_names: HashMap::new(),
             generic_names: HashMap::new(),
-            suppress_ide_info: false,
+            suppress_ide_info: !collect_ide_info,
             next_trigger: 0,
             next_generic: 0,
             next_signal_id: 0,

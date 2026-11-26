@@ -873,6 +873,7 @@ module Caller(x: Pos, y: Pos, z: Pos) {} {
     let opts = CheckOptions {
         z3_timeout_ms: 2000,
         z3_rlimit: Some(1),
+        ..CheckOptions::default()
     };
     let checked = check_single_with_opts(src, &opts);
     assert!(
@@ -2727,6 +2728,309 @@ module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         !timing_err.message.contains("t#"),
         "leaked internal `t#` trigger ID in diagnostic: {}",
         timing_err.message
+    );
+}
+
+#[test]
+fn struct_and_tuple_partial_assignment_reports_undriven() {
+    let partial = check_single(
+        r#"
+struct Pair {
+  a: Bits(8),
+  b: Bits(8),
+}
+
+module PartialStruct(t: Timing) {
+  input x(t): Bits(8),
+  output out(t): Pair,
+  output tup(t): Tuple(Bits(8), Bits(8)),
+} {
+  assign out.a = x;
+  assign tup.0 = x;
+}
+"#,
+    );
+    let undriven_count = partial
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "undriven_output")
+        .count();
+    assert_eq!(
+        undriven_count, 2,
+        "expected undriven_output for both partially driven struct and tuple, got: {:?}",
+        partial.diagnostics
+    );
+
+    let full = check_single(
+        r#"
+struct Pair {
+  a: Bits(8),
+  b: Bits(8),
+}
+
+module FullStruct(t: Timing) {
+  input x(t): Bits(8),
+  output out(t): Pair,
+  output tup(t): Tuple(Bits(8), Bits(8)),
+} {
+  assign out.a = x;
+  assign out.b = x;
+  assign tup.0 = x;
+  assign tup.1 = x;
+}
+"#,
+    );
+    assert!(
+        full.diagnostics.is_empty(),
+        "expected no diagnostics when all struct/tuple fields are driven, got: {:?}",
+        full.diagnostics
+    );
+}
+
+#[test]
+fn reg_on_dynamic_any_binds_output_to_default_clock() {
+    let checked = check_single(
+        r#"
+module RegCdcCheck {
+  input clk_b: Clock,
+  input d(*): Int(8),
+  output q(Dynamic(clk_b)): Int(8),
+} {
+  let r = Reg(d);
+  seq clk_b {
+    q = r;
+  }
+}
+"#,
+    );
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "clock_domain_mismatch"),
+        "expected clock_domain_mismatch when reading Reg(...) inside seq clk_b, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn logic_fn_capture_requires_containment_not_overlap() {
+    let bad = check_single(
+        r#"
+struct Pair {
+  a: Bits(4),
+  b: Bits(4),
+}
+
+module CaptureContainment(t: Timing) {
+  input x(t): Bits(4),
+  output s(t): Pair,
+} {
+  let bad_fn = #[s.a]() => {
+    s = .{ a: x, b: x };
+  };
+  comb {
+    bad_fn#();
+  }
+}
+"#,
+    );
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|d| d.code == "unassignable_target"),
+        "expected unassignable_target when body writes `s` but only captured `s.a`, got: {:?}",
+        bad.diagnostics
+    );
+
+    let ok = check_single(
+        r#"
+struct Pair {
+  a: Bits(4),
+  b: Bits(4),
+}
+
+module CaptureContainmentOk(t: Timing) {
+  input x(t): Bits(4),
+  output s(t): Pair,
+} {
+  let ok_fn = #[s]() => {
+    s.a = x;
+    s.b = x;
+  };
+  comb {
+    ok_fn#();
+  }
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected no diagnostics when captured `s` covers `s.a` and `s.b`, got: {:?}",
+        ok.diagnostics
+    );
+}
+
+#[test]
+fn sized_literal_postfix_methods_typecheck() {
+    let checked = check_single(
+        r#"
+module LitPostfix(w: Pos, t: Timing) {
+  output a(t): Int(16),
+  output b(t): Int(8),
+  output c(t): Bits(4),
+  output d(t): Bits(w),
+} {
+  assign a = 0#8.zextend(16);
+  assign b = 1#4.repeat(2);
+  assign c = 0#8{3:0};
+  assign d = 0#w.castTo(Bits(w));
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.is_empty(),
+        "expected no diagnostics for sized-literal postfix methods, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn check_options_collect_ide_info_false_skips_ide_tables() {
+    let src = r#"
+module Simple(t: Timing) {
+  input a(t): Int(8),
+  output b(t): Int(8),
+} {
+  assign b = a + 1#8;
+}
+"#;
+    let with_ide = check_single(src);
+    let no_ide = check_single_with_opts(
+        src,
+        &CheckOptions {
+            collect_ide_info: false,
+            ..CheckOptions::default()
+        },
+    );
+
+    assert!(with_ide.diagnostics.is_empty());
+    assert!(no_ide.diagnostics.is_empty());
+    assert!(!with_ide.hovers.is_empty());
+    assert!(no_ide.hovers.is_empty());
+    assert!(no_ide.references.is_empty());
+    assert!(no_ide.dot_targets.is_empty());
+}
+
+#[test]
+fn enum_discriminant_over_u64_max_rejected() {
+    let checked = check_single(
+        r#"
+enum TooWide {
+  A = 0,
+  B = 18446744073709551616,
+}
+"#,
+    );
+    assert!(
+        error_codes(&checked).contains(&"enum_value_out_of_range"),
+        "expected enum_value_out_of_range, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn bit_select_lhs_self_overlap_rejected() {
+    let bad = check_single(
+        r#"
+module OverlapLhs(t: Timing) {
+  input v(t): Bits(6),
+  output x(t): Bits(8),
+} {
+  assign x{3:0, 1:0} = v;
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad).contains(&"multi_assignment"),
+        "expected multi_assignment for overlapping LHS bit-select ranges, got: {:?}",
+        bad.diagnostics
+    );
+
+    let ok = check_single(
+        r#"
+module DisjointLhs(t: Timing) {
+  input v(t): Bits(6),
+  input mid(t): Bits(2),
+  output x(t): Bits(8),
+} {
+  assign x{7:4, 1:0} = v;
+  assign x{3:2} = mid;
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected no diagnostics for disjoint LHS bit-select ranges, got: {:?}",
+        ok.diagnostics
+    );
+}
+
+#[test]
+fn module_instantiation_with_clock_port_referencing_earlier_clock_port() {
+    let checked = check_single(
+        r#"
+module SubClk {
+  input clk: Clock,
+  input d(Dynamic(clk)): Int(8),
+  output q(Dynamic(clk)): Int(8),
+} {
+  seq clk {
+    q = d;
+  }
+}
+
+module Parent {
+  input clk_a: Clock,
+  input d(*): Int(8),
+  output q(*): Int(8),
+} {
+  mod u = SubClk();
+  assign u.clk = clk_a;
+  assign u.d = d;
+  assign q = u.q;
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.is_empty(),
+        "expected no diagnostics when instantiating module whose ports reference an earlier Clock port, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn case_pattern_timing_and_clock_domain_checked() {
+    let bad = check_single(
+        r#"
+module CasePatternCdc {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input s(Dynamic(clk_a)): Int(4),
+  input p_other(Dynamic(clk_b)): Int(4),
+  output y(Dynamic(clk_a)): Int(4),
+} {
+  assign y = case s {
+    p_other => 1#4,
+    _ => 2#4,
+  };
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad).contains(&"clock_domain_mismatch"),
+        "expected clock_domain_mismatch for cross-domain case pattern, got: {:?}",
+        bad.diagnostics
     );
 }
 

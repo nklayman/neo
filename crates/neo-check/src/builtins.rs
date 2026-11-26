@@ -342,17 +342,19 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         };
         let mut reg_timing = val.timing;
-        if let Some(sig_clk) = reg_timing.clock_domain()
-            && !ClockDomain::compatible(&ClockDomain::Default, sig_clk)
-        {
-            self.emit_error(
-                "clock_domain_mismatch",
-                call_span,
-                format!(
-                    "`Reg(...)` is clocked by `__defaultClock`, which is incompatible with signal in clock domain `{sig_clk}`."
-                ),
-            );
-            reg_timing = reg_timing.with_clock(ClockDomain::Default);
+        if let Some(sig_clk) = reg_timing.clock_domain() {
+            if !ClockDomain::compatible(&ClockDomain::Default, sig_clk) {
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    call_span,
+                    format!(
+                        "`Reg(...)` is clocked by `__defaultClock`, which is incompatible with signal in clock domain `{sig_clk}`."
+                    ),
+                );
+            }
+            if !matches!(sig_clk, ClockDomain::Default) {
+                reg_timing = reg_timing.with_clock(ClockDomain::Default);
+            }
         }
         let one = self.ctx.int_val(1);
         MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, reg_timing.add_cycles(&one)))
