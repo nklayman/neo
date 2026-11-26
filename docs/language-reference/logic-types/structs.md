@@ -1,55 +1,69 @@
 # Structs
 
-## Validator
+A `struct` is a nominal, optionally parameterized product type packing named fields **LSB-first**, with optional read-only computed `get` getters.
 
-The validator treats struct similarly to a collection of logic values not in a struct. Field accesses just return the corresponding underlying logic value, so individual assignment and use is unchanged from values not in a struct. When the struct as a whole is assigned, it is checked that each underlying value has not been assigned and then sets each one to assigned. Since field value timings are guaranteed to match, the struct's own timing can be checked.
+## Syntax
 
-## Generator
+```neo
+pub struct Word(w: Pos) {
+  lo: Int(w),
+  hi: Int(w),
+  get sum: Int(w) => lo + hi,
+  get same => this.lo == this.hi,   // Omitted return type defaults to Bits(1)
+}
+```
 
-Neo Struct's are interpreted as [ROHD LogicStructures](https://intel.github.io/rohd-website/docs/logic-structures/). Structs do not generate SystemVerilog structs. Instead, they will generate a wire for each field, with the name `[var name]_[field name]`. When used in module IO, the field wires will be concatenated into a single wire.
+## Bit Layout (LSB-First)
 
-### Example:
+Fields are packed tightly in declaration order from **LSB to MSB**:
+
+- Field 0 occupies `[w0 - 1 : 0]`.
+- Field 1 occupies `[w0 + w1 - 1 : w0]`.
+- Field `k` occupies `[offset_k + wk - 1 : offset_k]`.
+- Total width `S.width` is the sum of all field widths.
+
+## Validation Rules
+
+- **Field access & partial assignment**: Accessing `s.field` projects the struct's `AssignPath` (`AssignStep::Field`), allowing disjoint fields of a struct to be assigned independently while rejecting double-writes (`multi_assignment`) and flagging undriven struct fields (`undriven_output` / `undriven_logic`).
+- **Struct literals**: Both explicit `MyStruct.{ a: x, b: y }` and context-inferred `.{ a: x, b: y }` (plus field punning `.{ a, b }`) require every declared field exactly once (`missing_struct_fields`, `duplicate_field`, `unknown_field`). The literal's timing is the **LUB** of all field timings.
+- **Getters (`get`)**:
+  - Inside a getter body, `this` (of the struct type), all fields, and sibling getters are in scope.
+  - Getters are read-only (`assign_path = None`) and inherit the receiver's timing.
+  - Direct and mutual recursion cycles between getters are statically rejected (`recursive_getter`).
+- **Parameterization**: Structs may take `UInt`, `Pos`, `Bool`, `LogicType`, and `Timing` parameters with `where` invariants. Two instantiations are equal iff they reference the same declaration and Z3 proves all parameter arguments equal.
+
+## Elaboration & Code Generation
+
+In `neo-ir` and SystemVerilog (`--format sv`), a struct lowers to a single packed bit vector of width `S.width` with LSB-first field slicing and MSB-first concatenation (`{hi, lo}`).
+
+### Example
 
 Source:
+
 ```neo
-struct MyStruct {
+struct Pair {
   a: Int(32),
   b: Int(32),
 }
 
 @top
-module Struct {
-  input in(1): MyStruct,
-  output out(1): MyStruct,
+module PassPair(t: Timing) {
+  input in(t): Pair,
+  output out(t): Pair,
 } {
-  assign out = in;
-  // Alternatively (generates same output):
-  // assign out.a = in.a;
-  // assign out.b = in.b;
+  assign out = .{ a: in.a, b: in.b };
 }
 ```
 
-Output:
-```system-verilog
-module Struct (
-input logic __defaultClock,
-// Structs become a single wire in IO
-input logic [63:0] in,
-output logic [63:0] out
+Generated SystemVerilog (combinational-only, so no `__defaultClock` port is emitted):
+
+```verilog
+module PassPair (
+  input logic [63:0] in,
+  output logic [63:0] out
 );
-// Each struct gets a wire per field
-logic [31:0] in_a;
-logic [31:0] in_b;
-logic [31:0] out_a;
-logic [31:0] out_b;
-
-// Wires are assigned individually, even if source code assigns as one
-assign out_a = in_a;
-assign out_b = in_b;
-
-// Automatic boilderplate for (de)constructing the single wires from field wires
-assign out = {out_b,out_a};
-assign in_b = in[63:32];
-assign in_a = in[31:0];
-endmodule : Struct
+  assign out = {in[63:32], in[31:0]};
+endmodule
 ```
+
+In FIRRTL (`--format firrtl`), partial field assignments (e.g., `assign out.a = ...; assign out.b = ...;`) are automatically combined via `neo-firrtl`'s partial-LValue bit splitter. In ROHD stubs (`--format rohd-stub`), `neo-sv` also emits Dart helper methods for LSB-first packing/unpacking of struct ports.

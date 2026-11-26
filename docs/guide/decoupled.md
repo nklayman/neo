@@ -1,34 +1,108 @@
-# Decoupled Pipelines
+# Interfaces & Decoupled
 
-Often in hardware design, pipelines cannot be statically timed to a number of cycles. Buffers can fill and stages can stall, necessitating all previous stages to hold their data until unblocked. In these cases, stages of a pipeline must be decoupled. Instead of knowing that an input will produce an output in a certain number of cycles, IO between stages is described using a decoupled interface. Decoupled interfaces are traditionally composed of three wires: data, valid, and ready. Ready is set by the consumer of the interface, and indicates if the consumer is not itself stalled and is able to receive the output from the provider. Valid indicates if the provider has data to provide that cycle, and data contains the output of the stage. When both ready and valid are set in the same cycle, the handshake is completed, meaning the consumer has processed the data from the provider. The provider now sets new data if it has any or sets valid to false otherwise.
+Interfaces bundle related directional wires (inputs and outputs) into a reusable port contract that modules can `provides` or `consumes`. Neo supports both user-defined `interface` declarations and the built-in `Decoupled(T)` ready/valid interface.
 
-Traditional HDLs force the architect to correctly implement this interface throughout a design, whereas Neo can guarantee soundess of decoupled pipelines through the `Decoupled` interface. `Decoupled` provides a safe abstraction that ensures the control wires are handled correctly.
+## Defining Custom Interfaces
 
-A `Decoupled` interface is instantiated as any other:
+An `interface` lists `input` and `output` fields from the **provider's** perspective. Like structs and modules, interfaces can be parameterized with `UInt`, `Pos`, `Bool`, `LogicType`, and `Timing` (plus `where` invariants):
+
 ```neo
-module IncrementStage {
-  consumes in: Decoupled(Int(64)),
-  provides out: Decoupled(Int(64)),
-} {
-  ...
+pub interface MemBus(addr_w: Pos, data_w: Pos, t: Timing) {
+  output req_valid(t),               // Defaults to Bits(1)
+  output addr(t): Bits(addr_w),
+  output wdata(t): Bits(data_w),
+  input rdata(t + 1): Bits(data_w),
 }
 ```
 
-To add a stage between two `Decoupled` interfaces, you can use the `in.stage_into(out)` method. It will connect the control signals between the interfaces and returns an assignable logic, which will be buffered to support the stalling of that stage. That logic will only accept assignments from logic values derived from the interface `in`, ensuring that all inputs of a stage are stalled when the output is.
+## `provides` and `consumes`
+
+A module exposes an interface in its I/O block using `provides` or `consumes`:
+
+- **`provides`**: The module is the provider—interface `output` fields are assignable inside the module, and `input` fields are read-only.
+- **`consumes`**: Directions are flipped—interface `input` fields are assignable inside the module, and `output` fields are read-only.
 
 ```neo
-module IncrementStage {
-  consumes in: Decoupled(Int(64)),
-  provides out: Decoupled(Int(64)),
+module Producer(t: Timing) {
+  provides bus: MemBus(16, 32, t),
 } {
-  let out_buffer = in.stage_into(out); // [!code ++]
-  out_buffer = in.data + 1; // [!code ++]
+  assign {
+    bus.req_valid = 1;
+    bus.addr = 0x1000#16;
+    bus.wdata = 42#32;
+  }
+}
+
+module Consumer(t: Timing) {
+  consumes bus: MemBus(16, 32, t),
+} {
+  seq {
+    bus.rdata = bus.wdata;
+  }
 }
 ```
 
-Sometimes, you may want to connect `Decoupled` interfaces without creating a registered stage, or otherwise have more control over the dataflow. The `.provide` method enables you to feed unbuffered data to a decoupled interface. It takes two functions, one that represents the dataflow when the consumer is ready, and one for when the consumer needs to stall.
+## Connecting Interfaces with `connect(a, b)`
 
-To consume data from a `Decoupled` interface, Neo provides the `.accept()` and `.stall()` functions. `.accept()` sets ready to true and returns a `Valid` union that contains the data set by the provider. `.stall()` sets ready to false and returns no data.
+At the top level of a module body, `connect(a, b)` wires every field between two compatible interfaces of opposite effective direction:
+
+- **Peer-to-peer**: Connect a submodule's `provides` interface to another submodule's `consumes` interface.
+- **Passthrough**: Connect a submodule's interface directly to the enclosing module's matching `provides` or `consumes` interface.
+
+```neo
+@top
+module System(t: Timing) {
+  provides ext_bus: MemBus(16, 32, t),
+} {
+  mod prod = Producer(t);
+  mod cons = Consumer(t);
+  connect(prod.bus, cons.bus);
+
+  // Passthrough from a submodule to the parent module's own port:
+  mod ext_prod = Producer(t);
+  connect(ext_prod.bus, ext_bus);
+}
+```
+
+Neo verifies that:
+
+- Both interfaces have the same nominal interface kind and Z3-equal parameter arguments (`connect_type_mismatch`).
+- The two sides have opposite effective directions (`connect_same_direction`).
+- None of the interface's assignable fields have already been driven (`multi_assignment`).
+- Any interface field left neither explicitly assigned nor connected via `connect(...)` triggers an `undriven_interface_field` warning.
+
+## Built-In `Decoupled(T)` Interface
+
+For ready/valid handshakes and dynamically stalled pipelines, Neo provides the built-in `Decoupled(T)` interface. From the **provider's** perspective, `Decoupled(T)` is equivalent to:
+
+```neo
+interface Decoupled(T: LogicType) {
+  input ready(*): Bits(1),    // Driven by consumer; dynamic (*) timing
+  output req(*): Option(T),   // Driven by provider; Valid(data) or Invalid
+}
+```
+
+Using `Option(T)` for `req` binds the valid bit and payload together in a single tagged union (`Invalid` = tag `0`, `Valid(T)` = tag `1`), so consumers must `match` on `req` before accessing the data.
+
+### Example: Register-Sliced / Combinational Pass-Through Stage
+
+```neo
+module IncrementStage {
+  consumes in: Decoupled(Int(32)),
+  provides out: Decoupled(Int(32)),
+} {
+  assign in.ready = out.ready;
+
+  comb {
+    out.req = match in.req {
+      Valid(x) => .Valid(x + 1#32),
+      Invalid => .Invalid,
+    };
+  }
+}
+```
+
+### Example: Priority Arbiter
 
 ```neo
 module Arbiter(T: LogicType) {
@@ -37,27 +111,24 @@ module Arbiter(T: LogicType) {
   provides out: Decoupled(T),
 } {
   comb {
-    out.provide(() => {
-      // The ready case function returns a logic which feeds the interface
-      match a.accept() {
-        Valid(a) => {
-          b.stall();
-          Valid(a)
-        },
-        None => b.accept(),
+    match a.req {
+      Valid(x) => {
+        out.req = .Valid(x);
+        a.ready = out.ready;
+        b.ready = 0;
       }
-      // The second function returns no data, as it represents the case where the consumer is not ready
-    }, () => {a.stall(); b.stall();});
+      Invalid => {
+        out.req = b.req;
+        a.ready = 0;
+        b.ready = out.ready;
+      }
+    }
   }
 }
 ```
 
-While it may appear easy to make mistakes when using `.provide` and `.accept`/`.stall`, there are actually many checks being performed in this example that eliminate common pipelining errors:
+Because `comb` enforces consistent branch assignments across all `match` arms, forgetting to drive `a.ready`, `b.ready`, or `out.req` in either branch is caught immediately at compile time.
 
-- `.provide` checks for consistent assignments across both functions. Since `.accept` sets `a`'s and `b`'s ready logic in `output`'s ready case, a missed call to `.stall` in the stall case will throw an error. This ensures all pipelines that provide data are explicitly stalled when the output is. (If you need to access data from a `Decoupled` interface without setting ready, use `.peek`).
-- `.provide` requires that the returned data in the ready case has a timing of `*` (always). This ensures that no cycle-timed logic is fed into an interface where the data may be ignored in the case of a stall. It also prevents using data from another decoupled interface that is not stalled when `out` is.
-- `.accept` ensures that ready is set to true in order to access the data, mitigating duplication of data in the pipeline from a missed handshake.
-- `.accept` returns a union that prevents accessing invalid data, ensuring bubbles in the pipeline don't cause unintended effects
+### Generated Port Flattening
 
-
-
+During elaboration, interface ports are flattened into deterministic, readable hardware ports prefixed with the interface instance name (e.g., `in_ready`, `in_req`, `out_ready`, `out_req`).

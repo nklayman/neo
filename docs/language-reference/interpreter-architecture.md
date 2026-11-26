@@ -1,7 +1,45 @@
-# Interpreter Architecture
+# Compiler Architecture
 
-Unlike other HDLs, Neo is an interpreted language. This may sound like an odd choice, but it results in powerful parameterization with a simple execution model. This design was inspired by embedded HDLs like Chisel, which are not an actual language, but rather a library for an off-the-shelf programming language. These libraries give you the ability to write a program than produces a hardware design upon execution. The benefit of this is that you can use the power of a full programming language to parameterize your designs, instead of having to rely on limited and complex generation primitives provided by a pure HDL like SystemVerilog. However, there are also significant drawbacks. Because they are just libraries, they have to work around the languages syntax and type system, resulting in many awkward edge cases. And, since they don't produce a hardware design until execution, there are two phases where you can get errors: the language's compiler can give errors such as invalid syntax or type mismatches, and you can get runtime errors for things like width mismatches, unnasigned wires, and so on.
+Neo is implemented as a modular Rust compiler and Language Server workspace. Rather than embedding hardware generation inside a general-purpose host language (where compile-time errors and elaboration-time errors are split across two phases), Neo provides a single unified pipeline that verifies parameterized designs symbolically before elaborating them to concrete hardware.
 
-By being an interpreted language designed only for generated hardware, Neo avoids the pitfalls of embedded HDLs while retaining the powerful parameterization ability. The syntax, exectution model, and type system were all designed to make describing hardware as powerful and intuitive as possible, so there's no conflicting keywords, operators, or types. Since it's interpreted, all errors in your design are reported at the same time with consistent formatting, clear messages, and points of origin that aren't cluttered by a runtime stack trace. This also enables all errors to be shown in your IDE as you type, instead of requiring a full execution of your program and then having to comb through the console output.
+## Compilation Pipeline
 
-Neo is comprised of two interpreters. First, a [symbolic validator](./validator) checks parameterized modules and types for _all possible_ input parameters. As long as it passes validation, no instantiation will ever throw an error. This enables you to write highly parameterized, resuable modules that are known to generate valid hardware with sound pipelines wherever they are used. If validation succeeds, the [generator engine](./generator.md), powered by [Intel's ROHD](https://intel.github.io/rohd-website/), produces human-readable and widely compatible SystemVerilog from your design. This engine is also compatible with ROHD's [Simulator](https://intel.github.io/rohd-website/docs/simulator/) and [Cosim](https://github.com/intel/rohd-cosim), enabling rapid testing of your designs without having to deal with lengthy compilation steps.
+```
+.neo source files + neo.toml
+  │
+  ├─▶ neo-syntax     UTF-8 lexer, partial-order precedence parser, AST
+  ├─▶ neo-workspace  Manifest discovery, module-path resolution, incremental dep graph
+  ├─▶ neo-check      Unified symbolic Z3 frontend (types, widths, bounds, timing, CDC,
+  │                  assignability, exhaustiveness, undriven sinks)
+  │
+  ▼ (only if zero errors)
+  ├─▶ neo-elab       Compile-time evaluator & monomorphizing elaborator
+  ├─▶ neo-ir         Versioned Concrete HW-IR (schema v1) + structural IR verifier
+  │
+  ▼
+  ├─▶ neo-sv         Synthesizable IEEE 1800-2012/2017 SystemVerilog + Dart ROHD stubs
+  └─▶ neo-firrtl     FIRRTL 3.3.0 emitter (for CIRCT / firtool) with partial-LValue splitting
+```
+
+## Workspace Crates
+
+| Crate | Responsibility |
+| --- | --- |
+| `neo-diag` | Unified diagnostics, UTF-8 byte spans, `relatedInformation` labels, and ANSI CLI rendering |
+| `neo-syntax` | UTF-8 lexer (24 keywords, 23 operators, 16 symbols), error-recovering parser, and AST |
+| `neo-z3` | Safe RAII wrapper over `z3-sys` providing symbolic integer/boolean expressions, solver scopes, and `clog2` axioms |
+| `neo-workspace` | `SourceProvider` abstraction (physical + in-memory LSP overlay), `neo.toml` manifests, `import` path resolution, and reverse-dependency tracking |
+| `neo-check` | Unified symbolic type, bit-width, array/slice bounds, timing, clock-domain, single-assignment, exhaustiveness, and undriven-sink checker |
+| `neo-ir` | Versioned post-monomorphization Concrete HW-IR (`IrDesign`, `IrModule`, `HwType`, `Expr`, `Stmt`), JSON serialization (`--format ir`), and structural verifier |
+| `neo-elab` | Concrete compile-time evaluator and monomorphizer lowering checked `@top` hierarchies into verified `neo-ir` |
+| `neo-sv` | Human-readable SystemVerilog emitter (`--format sv`) and Dart ROHD `ExternalSystemVerilogModule` stub generator (`--format rohd-stub`) |
+| `neo-firrtl` | FIRRTL 3.3.0 circuit emitter (`--format firrtl`) with partial-LValue bit splitting for CIRCT (`firtool`) |
+| `neo-cli` | Unified `neo` binary providing `neo check`, `neo build`, and `neo lsp` |
+
+## Why a Two-Stage Symbolic + Concrete Architecture?
+
+1. **Symbolic Frontend (`neo-check`)**: Every module, struct, union, and interface is checked *once* in topological file order by instantiating its parameters as symbolic Z3 constants constrained by their types (`UInt >= 0`, `Pos >= 1`, `where` invariants). Checking scales linearly with the codebase and guarantees that any valid instantiation is well-typed, in-bounds, latch-free, and timing/CDC-sound.
+2. **Monomorphizing Elaborator (`neo-elab`)**: Starting from `@top` modules in the entry file, the elaborator evaluates all compile-time parameters concretely, caches specializations by `(file, item, concrete_args)`, flattens aggregate types with deterministic LSB-first layouts, and emits verified Concrete HW-IR (`neo-ir`).
+3. **Incremental LSP Support (`neo lsp`)**: `neo-workspace` caches parsed ASTs by content hash and tracks forward/reverse file dependencies so the LSP server can quickly re-check edited files and their transitive dependents while serving live diagnostics, hover info, definitions, references, symbols, and completions.
+
+See [Symbolic Validator](/language-reference/validator) and [Elaboration & Backends](/language-reference/generator) for details on each stage.

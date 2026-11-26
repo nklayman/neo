@@ -1,21 +1,35 @@
 # Int
 
-The `Int` type extends `Bits` to support interger mathmatical operators.
+`Int(width)` is a subtype of `Bits(width)` (`Int(w) <: Bits(w)`) that adds integer arithmetic, unsigned comparisons, signed comparisons, and sign extension.
 
-## Constructor
+## Constructor & Constants
 
-`Int(width: Nat)`
+- `Int(width: UInt)` — requires `width >= 0` (Z3-checked). `Int(0)` is valid.
+- `Int(w).width` — evaluates to `w: UInt`.
+- **Sized constants**: `value#width` (decimal or hexadecimal `0x...#width`, including `0#0`) constructs a `Constant`-timed `Int(width)`. If `value` exceeds `width` bits, Neo emits a `truncated_constant` (or `possible_truncated_constant`) warning and masks to the low `width` bits.
+- **Bare `0` / `1`**: Coerce to `Int(1)` when `Int(1)` is expected.
+- **From `UInt`**: `n.toInt(w)` constructs an `Int(w)` constant.
+- **From `Bits(w)`**: `b.asInt()` converts `Bits(w)` to `Int(w)`.
 
 ## Operators
 
-`Int`s support all operators support by `Bits`, with the addition of `+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, and `>=`. These operators translate to verilog, but arithmetic operators have their results truncated to the width of the operands (ie, no carry bit and result will overflow).
+`Int(w)` supports all `Bits(w)` operators (`&`, `|`, `^`, `~`, `!`, reduction `&`/`|`/`^`, `&&`/`||` for width 1, `==`, `!=`, `<<`, `>>` logical right shift, `>>>` arithmetic right shift, `##`, and `{...}` bit selection) plus:
+
+| Operator | Operands | Result Type | Semantics |
+| --- | --- | --- | --- |
+| `+`, `-`, `*`, `/`, `%` | Equal-width `Int(w)` | `Int(w)` | Wrapping / truncated arithmetic (result width matches operand width) |
+| `<`, `<=`, `>`, `>=` | Equal-width `Int(w)` | `Bits(1)` | Unsigned integer comparisons |
+
+Note on bit selection: selecting more than 1 bit from an `Int` produces `Int(res_w)`, while selecting a single bit produces `Bits(1)`.
 
 ## Methods
 
-Like with operators, all `Bits` methods are supported, as well as:
+`Int(w)` supports all `Bits(w)` methods (`.asInt()`, `.zextend(w2)`, `.repeat(n)`, `.castTo(T)`) plus:
 
-- `sextend(width: Nat)`: sign extend the value to width `width`. Errors if `width` is less than the value's width.
-- `slt(other: LogicVal)`: signed less than comparison with other, where other is an `Int` of the same width.
-- `slte(other: LogicVal)`: signed less than or equal comparison with other, where other is an `Int` of the same width.
-- `sgt(other: LogicVal)`: signed greater than comparison with other, where other is an `Int` of the same width.
-- `sgte(other: LogicVal)`: signed greater than or equal comparison with other, where other is an `Int` of the same width.
+- `x.sextend(w2: UInt)` -> `Int(w2)`: Sign-extends `x` to width `w2` (Z3 verifies `w >= 1` and `w2 >= w`).
+- `x.slt(other: Int(w))` -> `Bits(1)`: Signed less-than comparison (`$signed(x) < $signed(other)`). Requires `w >= 1`.
+- `x.slte(other: Int(w))` -> `Bits(1)`: Signed less-than-or-equal comparison. Requires `w >= 1`.
+- `x.sgt(other: Int(w))` -> `Bits(1)`: Signed greater-than comparison. Requires `w >= 1`.
+- `x.sgte(other: Int(w))` -> `Bits(1)`: Signed greater-than-or-equal comparison. Requires `w >= 1`.
+
+All comparison methods join the timings of `x` and `other` via LUB.

@@ -1,43 +1,52 @@
 # Enums
 
-Enums are a simple, unparameterizable logic type that contain a list of variants, each with a specified numeric value. In the future, automatic value determination may be supported. Enums support equality and inequality operators, and assignments from other values of the same enum type. See [unions](./unions) for a Rust-like enum type, known as a tagged union or sum type.
+Enums define a nominal, unparameterized logic type with named variants mapped to explicit integer values. Enums support `==`, `!=`, and exhaustive `case` expressions. For variants that carry typed payloads, see [Unions & Option](/guide/unions).
 
 ## Definition
 
-Enums are defined like so:
 ```neo
-enum MyEnum {
-  A = 0,
-  B = 1,
-  C = 2,
+pub enum AluOp {
+  Add = 0,
+  Sub = 1,
+  And = 2,
+  Or = 3,
 }
 ```
 
-## Use
+The bit width of an enum is the minimum number of bits needed to represent its largest variant value, with a minimum width of `1` (so a 1-value enum such as `enum Unit { Only = 0 }` has width `1`). You can query the width at compile time via `AluOp.width`.
 
-From the above example, `MyEnum` becomes a valid logic type and can be instantiated:
-```neo
-logic my_enum_val: MyEnum;
-```
+## Usage
 
-You can check enum values with the equality operator:
-```neo
-if my_enum_val == MyEnum.A {
-  // ...
-}
-```
+An enum name evaluates directly to a `LogicType`, and its variants are accessed with `EnumName.Variant` (or leading-dot shorthand `.Variant` when the expected type is known):
 
-Or a case expression can be used to cover multiple variants:
 ```neo
-case my_enum_val {
-  .A => {
-    // ...
-  }
-  .B => {
-    // ...
-  }
-  .C => {
-    // ...
+module Alu(t: Timing) {
+  input op(t): AluOp,
+  input a(t): Int(32),
+  input b(t): Int(32),
+  output out(t): Int(32),
+} {
+  comb {
+    out = case op {
+      .Add => a + b,
+      .Sub => a - b,
+      .And => (a & b).asInt(),
+      .Or => (a | b).asInt(),
+    };
   }
 }
 ```
+
+You can also compare enum values with `==` and `!=`:
+
+```neo
+logic is_add(t): Bits(1) = op == AluOp.Add;
+```
+
+## Exhaustiveness Checking
+
+Neo statically verifies that `case` expressions on enums cover every variant:
+
+- Omitting a variant without a `_` wildcard arm produces a `non_exhaustive_case` error listing the missing variants.
+- Repeating a variant produces a `duplicate_case_arm` warning.
+- Including a `_` wildcard arm after all variants are already covered produces an `unreachable_wildcard` warning.

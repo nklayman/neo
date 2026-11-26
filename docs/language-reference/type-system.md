@@ -1,47 +1,87 @@
-# Type system
+# Type System
 
-There are two independent type systems within Neo. The meta type system is static and inextensible, and is used for the interpreter runtime. Types such as Nat (natural number) or a function delcaration are meta types. The logic type system applies to the hardware circuit being generated, and includes types such as Bits or a user-defined struct.
+Neo uses a two-level type system:
 
-## Meta Types
+1. **Compile-time meta types** govern parameters, expressions evaluated during checking/elaboration, and structural references (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, `LogicVal`, `InterfaceRef`, `InterfaceInst`, `ModuleInst`, lambdas, and logic functions).
+2. **Hardware logic types** (`LogicType` values) classify the signals, ports, wires, and registers that exist in the generated circuit (`Bits(w)`, `Int(w)`, `Clock`, `Enum`, `Struct`, `Union`, `Option(T)`, `Tuple(...)`, `Array(T, len)`).
 
-"Meta types" refer to the types used by the interpreter runtime. In a software programming language, this would be the only type system that exists. The available meta types are: `Nat`, `LogicType`, `LogicVal`, `FunctionReference`, `ModuleReference`, `ModuleInstance`, and `Clock`.
+## Compile-Time Meta Types
 
-<!-- TODO: should these sections have less detail? -->
+### `UInt` and `Pos`
 
-### Nat
+Neo provides two non-negative integer parameter types backed by Z3 integer expressions:
 
-A `Nat`, short for natural number, is an interger greater than 0. This invariant makes `Nat` particularly useful for specifying widths of wires.
+- **`UInt`** (`>= 0`): Non-negative compile-time integer.
+  - Supports `+`, `-`, `*`, `/`, `%`, and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=` returning `Bool`).
+  - Subtraction `a - b` is Z3-checked for `a >= b` (`uint_underflow`).
+  - Division `a / b` and modulo `a % b` are Z3-checked for `b >= 1` (`division_by_zero`).
+  - Supports zero-based array indexing (`arr[0]`), zero-width types (`Bits(0)`, `Int(0)`, `Array(T, 0)`), and zero-width constants (`0#0`).
+  - Methods: `.toBits(w: UInt)` -> `Bits(w)` constant, `.toInt(w: UInt)` -> `Int(w)` constant.
+- **`Pos`** (`>= 1`): Strictly positive compile-time integer.
+  - Inside a declaration body, Z3 assumes `param >= 1`.
+  - At every instantiation call site, Z3 proves the passed `UInt` argument satisfies `arg >= 1` (`argument_invariant_error`).
+  - Ideal for non-empty widths and lengths: `Array(T, len)` with `data[len - 1]`, `clog2(n)`, `.repeat(n)`, and `.sextend(w2)`.
 
-### Logic Type
+### `Bool`
 
-`LogicType` is the meta type for a value that is a logic type. See the [logic types section](#logic-types) for an explanation of why logic types are treated as values.
+Compile-time boolean with literals `true` and `false`:
 
-### Logic Val
+- **Unary**: `!b`
+- **Binary**: `&&`, `||`, `^`, `==`, `!=`
+- **Methods**: `b.toBits()` converts a compile-time `Bool` into a 1-bit `Constant`-timed `Bits(1)` hardware value.
+- **Control flow**: `if cond { ... } else { ... }` on a compile-time `Bool` evaluates statically (branching symbolically in Z3 when `cond` depends on symbolic parameters).
 
-A `LogicVal` is similar to a `logic` or `wire` in Verilog. It has no value in the interpreter as it only represents a wire to be generated. Instead of just having a width, `LogicVal`s are more strongly typed via an associated `LogicType`. While this distills down to a simple width in generated hardware, having strong types during development leads to more concise and error-free code.
+### `LogicType`
 
-### Function Reference
+`LogicType` is the meta type of hardware types treated as first-class compile-time values. Built-in type constructors (`Bits`, `Int`, `Array`, `Option`, `Tuple`) and parameterized `struct`/`union` declarations are compile-time callables returning a `LogicType`.
 
-Neo treats [functions as first-class](https://en.wikipedia.org/wiki/First-class_function), so you can pass them to other functions, return them from functions, and so on. A function's type signature include the argument types and the return type.
+Every `LogicType` exposes the `.width` property, which computes its packed bit width as a `UInt`:
 
-### Module Reference
+```neo
+let total_w = MyStruct.width;
+```
 
-Module references are an extension of function references. Their special treatment is mostly superficial, intented to ensure instantiations clearly defined and named for readability of both Neo and generated SystemVerilog code.
+### `Timing`
 
-### Module Instance
+Represents a cycle-accurate timing value in Neo's timing lattice (`Constant`, `SingleCycle(trigger, offset, clock)`, `Dynamic(clock)`). Supports `t + n` (`Timing + UInt`), `Timing()`, `Timing(clk)`, and `Dynamic(clk)`. See [Timing & Clock Domains](/language-reference/timing).
 
-Upon instantiating a module, the name becomes a variable with a `ModuleInstance` value. Unlike Verilog, IO connections are not specified in the instantiation statement. Instead, the returned `ModuleInstance` value provides accessors for IO.
+### `LogicVal`
 
-### Clock
+Represents a hardware wire, port, register, or combinational expression. Each `LogicVal` carries:
 
-TODO (still under development)
+- A `LogicType`
+- A `TimingVal` (including its `ClockDomain`)
+- Optional assignability metadata (`AssignPath`) when it refers to a drivable hardware sink
 
+Every `LogicVal` supports `.castTo(T: LogicType)`, which reinterprets its bit representation as `T` when Z3 proves equal bit widths.
 
-## Logic Types
+### `Clock`
 
-While software programming languages only have one type system, hardware design languages need a second type system that applies to the generated hardware. Logic types can be used to parameterize modules and are parameterizable themselves. This is implemented by treating logic types as values within the interpreter, hence the meta type `LogicType`.
+`Clock` is a built-in 1-bit `LogicType` representing a clock signal. `Clock`-typed ports and wires carry unique clock-domain identities used by `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }` for static clock-domain crossing (CDC) verification.
 
-A simple example of this types-as-values system is the language-provided `Bits` type, which represents a bitstring of some width (think of it as a simple wire in Verilog). While we think of `Bits` as a type, it's actually just a function. It takes a width as an argument, and returns a logic type. So, `Bits(32)` is an expression that will resolve to an instance of a `LogicType` with the specified width. This also applies to user-defined parameterized types. If you were to declare a parameterized struct, that would actually become a function declaration that returns a `LogicType`, just like `Bits`.
+### Interfaces, Modules, and Functions
 
-This concept of types as values is a little unintuitive at first, but results in great flexibility without the complexities of a standard generic type system. In other languages, a type with generic parameters is not that different from a function call. It's just designed to execute at compile time and to be restrictive enough that the langauge can reason about it statically for error checking. Since Neo is an interpreted language, there is no seperate compilation phase; types are evaluated at the same time as values. And thanks to the symbolic engine, any function can be reasoned about and validated by the language, ensuring no surprise errors from even the most complex parameterized types. Implementing types as values enables unrestricted parameterization without the overhead of [learning a complex type system](https://type-level-typescript.com/).
+- **Interface references & instances**: `interface` declarations and `Decoupled(T)` produce interface types used in `provides`/`consumes` clauses; instantiated interfaces expose directional fields and can be wired with `connect(a, b)`.
+- **Module references & instances**: `mod inst = MyMod(...);` binds a `ModuleInst` exposing its ports and interfaces as named fields.
+- **Compile-time lambdas**: `(a, b) => expr` abstract over compile-time expressions.
+- **Hardware logic functions**: `#[caps](input x(t): T) -> output y(t): U => expr` abstract over combinational hardware logic, invoked via `fn#(arg)` or passed to `Array.map(fn)`.
 
+## Hardware Logic Types & Subtyping
+
+| Hardware Type | Packed Width | Bit Layout |
+| --- | --- | --- |
+| `Bits(w)` | `w` | Raw bit vector (`w >= 0`) |
+| `Int(w)` | `w` | Integer bit vector (`Int(w) <: Bits(w)`) |
+| `Clock` | `1` | Single clock wire with unique domain identity |
+| `Enum` | `max(1, bit_len(max_val))` | Minimum unsigned width (at least 1 bit) |
+| `Struct` | `sum(field.width)` | LSB-first field packing |
+| `Union` | `tag_w + max(payload.width)` | `[data (MSB), tag (LSB)]`; 1-variant has `tag_w = 0` |
+| `Option(T)` | `1 + T.width` | `[payload (MSB), valid_tag (LSB)]` (`Invalid = 0`, `Valid = 1`) |
+| `Tuple(T0, ...)` | `sum(Ti.width)` | LSB-first element packing (`.0`, `.1`, ...) |
+| `Array(T, len)` | `len * T.width` | LSB-first element packing (`[0]` at LSB) |
+
+### Subtyping and Type Joins
+
+- **`Int(w) <: Bits(w)`**: Any `Int(w)` is implicitly assignable to `Bits(w)` (proven equal width via Z3). Converting `Bits(w)` back to `Int(w)` requires `.asInt()`.
+- **Branch type joins**: When branches of `if`, `case`, `match`, or ternary `?:` produce `Int(w)` and `Bits(w)` of equal width, the joined result widens to `Bits(w)`.
+- **Nominal identity**: Distinct `enum`, `struct`, `union`, and `interface` declarations are nominally typed and cannot be implicitly interchanged (use `.castTo(T)` for explicit same-width bit reinterpretation).

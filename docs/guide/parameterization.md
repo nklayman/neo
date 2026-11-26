@@ -1,34 +1,90 @@
 # Parameterization
 
-Modules, Structs, Unions, and Interfaces can all be parameterized. To do so, include a parameter list after the name in its declaration:
+Modules, structs, unions, and interfaces can all be parameterized at compile time. Because Neo's frontend checks every parameterized declaration symbolically with Z3, a declaration that passes `neo check` is verified for **all** valid parameter combinations—not just the ones instantiated in a testbench.
+
+## Compile-Time Parameter Types
+
+Declarations accept parameters of five compile-time meta types:
+
+| Parameter Type | Meaning | Typical Uses |
+| --- | --- | --- |
+| `UInt` | Non-negative integer (`>= 0`) | Zero-based indices, `Bits(w)`, `Array(T, n)`, `0#0` |
+| `Pos` | Strictly positive integer (`>= 1`) | Non-empty widths/lengths (`data[len - 1]`, `clog2(n)`, `.repeat(n)`) |
+| `Bool` | Compile-time boolean (`true` / `false`) | Conditional hardware generation (`if use_reg { ... } else { ... }`) |
+| `LogicType` | First-class hardware type value | Generic data containers, FIFOs, arbiters, pipelines |
+| `Timing` | Symbolic single-cycle timing trigger | Reusable cycle-accurate pipeline stages |
+
+### `UInt` vs `Pos`
+
+- **`UInt`** is assumed `>= 0`. Subtraction `a - b` is Z3-checked against underflow (`a >= b`, else `uint_underflow`), and `/` and `%` are Z3-checked against division by zero (`b >= 1`, else `division_by_zero`). `UInt` values also provide `.toBits(w)` and `.toInt(w)` to materialize hardware constants.
+- **`Pos`** is assumed `>= 1` inside the declaration body and verified `>= 1` at every call site (`argument_invariant_error`). Using `Pos` lets Z3 prove expressions like `len - 1`, `clog2(len)`, and `x.repeat(n)` are always safe without extra `where` clauses.
 
 ```neo
-// This module has a single parameter "width", which is a natural number
-module MyAdder(width: Nat) {
-  input a: Int(width),
-  input b: Int(width),
-  output out: Int(width),
+module ShiftReg(T: LogicType, width: Pos, t: Timing) {
+  input data(t): Array(T, width),
+  output head(t): T,
+  output tail(t): T,
 } {
-  assign out = a + b;
-}
-
-// This struct has a logic type parameter "t"
-struct MyStruct(t: LogicType) {
-  a: t,
-  b: t,
+  assign head = data[0];
+  assign tail = data[width - 1]; // Safe: width >= 1
 }
 ```
 
-Then, pass a value for each parameter when instantiating it:
+### `Bool` Parameters and Compile-Time `if`
+
+`Bool` supports `true`, `false`, `!`, `&&`, `||`, `^`, `==`, `!=`, and `.toBits()` (converting to a 1-bit `Constant` `Bits(1)`). Comparing two `UInt` values with `<`, `<=`, `>`, `>=`, `==`, or `!=` also produces a `Bool`.
+
+When an `if` condition is a compile-time `Bool`, Neo evaluates it at compile time (and pushes the branch condition into Z3 during symbolic checking):
 
 ```neo
-mod adder = MyAdder(32);
-// adder.a, .b, and .out are all Int(32)
-
-logic my_struct: MyStruct(Bits(64));
-// my_struct.a and .b are both Bits(64)
+module OptionalInvert(invert: Bool, w: Pos, t: Timing) {
+  input x(t): Bits(w),
+  output y(t): Bits(w),
+} {
+  assign y = if invert { ~x } else { x };
+}
 ```
 
-\[Once if, for, etc... are supported that will be documented here\]
+## `where` Invariants
 
-Using parameterized modules and types may look like function calls, and that's because they are. You can learn more about that in the [language reference](/language-reference/type-system#logic-types). Since Neo parameters are more flexible than SystemVerilog, parameterized modules will apply their parameters upon instantiation and generate a static SystemVerilog module. Type parameterization is also applied at generation time, though this is less apparent as the types themselves don't translate into SystemVerilog and are instead converted into simple wires.
+When parameter constraints go beyond `UInt` (`>= 0`) and `Pos` (`>= 1`), attach a `where` clause to any parameterized `module`, `struct`, `union`, or `interface`:
+
+```neo
+module SliceHigh(w: Pos, lo: UInt, t: Timing)
+where lo { lo < w } {
+  input x(t): Bits(w),
+  output y(t): Bits(w - lo),
+} {
+  assign y = x{w - 1 : lo};
+}
+```
+
+- Inside the body of `SliceHigh`, Z3 assumes `lo < w`, so `w - lo` cannot underflow and `x{w - 1 : lo}` is proven in bounds.
+- At every call site (e.g., `SliceHigh(16, 8, t)`), Z3 proves the `where` invariant holds and reports `argument_invariant_error` (with a related span pointing to the invariant declaration) if it can be violated.
+
+## `LogicType` Parameters and `.width`
+
+Types in Neo are first-class compile-time values (`LogicType`). Passing `Bits(32)`, `Int(w)`, `MyStruct`, or `Option(T)` works just like passing any other argument:
+
+```neo
+struct Tagged(T: LogicType, tag_w: Pos) {
+  tag: Bits(tag_w),
+  payload: T,
+}
+
+module Serializer(T: LogicType, t: Timing) {
+  input in(t): T,
+  output raw(t): Bits(T.width),
+} {
+  assign raw = in.castTo(Bits(T.width));
+}
+```
+
+## Compile-Time Lambdas and Logic Functions
+
+- **Compile-time lambdas** `(a, b) => a + b` abstract over compile-time values (`UInt`, `Bool`, `LogicType`, `Timing`).
+- **Hardware logic functions** `#[captures](input x(t): T) -> output y(t): U => expr` abstract over hardware logic expressions and can be invoked with `fn#(arg)` or passed to `Array.map(fn)`.
+
+## Monomorphization
+
+Parameters are evaluated completely during elaboration (`neo-elab`). Each distinct set of concrete non-timing arguments produces a specialized concrete module in `neo-ir`, SystemVerilog, and FIRRTL, with no SystemVerilog runtime parameters required.

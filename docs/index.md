@@ -8,17 +8,16 @@ hero:
   actions:
     - theme: brand
       text: Get Started
-      link: /guide
+      link: /guide/
     - theme: alt
       text: Language Reference
-      link: /language-reference
+      link: /language-reference/
 
 features:
   - title: Modern Features and Syntax
-    details: Neo includes features you wouldn't expect from a hardware language in an easy to use package. Write concise logic with an expression-based syntax and functional programming features, and simplify complex designs with powerful and parameterizable types like tagged unions.
-  - title: Instant and Comprehensive Validation
-    details: Neo's validator engine uses SMT-powered symbolic execution to catch your mistakes even before you've instantiated a module. Discover errors in your editor as you type, rather than waiting for slow simulator frameworks or FPGA tooling.
-  - title: Support For All Your Tooling
-    details: Neo generates human-readable SystemVerilog that is compatible with your simulation, synthesis, and validation toolchains. Your module hierarchy, wire names, and logic structure all all preserved, so you can use SystemVerilog tooling with ease.
+    details: Neo combines expression-based hardware design with first-class parameterizable types—structs with getters, tagged unions, Option, tuples, arrays, and directional interfaces—so complex RTL stays concise and safe.
+  - title: Instant Symbolic Z3 Verification
+    details: Neo's unified Rust frontend uses Z3 symbolic execution to verify parameter invariants, bit widths, array bounds, single-assignment rules, pipeline timing, clock domains, and pattern exhaustiveness for all possible instantiations—directly in your editor via LSP.
+  - title: Multi-Backend Hardware Compilation
+    details: Neo elaborates verified designs into a versioned Concrete HW-IR and emits human-readable IEEE 1800 SystemVerilog, FIRRTL 3.3.0 for CIRCT (firtool), or Dart ROHD ExternalSystemVerilogModule interop stubs.
 ---
-

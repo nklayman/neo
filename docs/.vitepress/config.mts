@@ -1,9 +1,6 @@
 import { defineConfig } from 'vitepress'
 import neoSyntax from "../../vscode-extension/syntaxes/neo.tmLanguage.json"
 
-
-// const neoSyntax = JSON.parse(fs.readFileSync('my-lang.json', 'utf8'))
-
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   title: "Neo HDL",
@@ -25,20 +22,22 @@ export default defineConfig({
           text: 'Getting Started',
           items: [
             { text: 'Introduction', link: '/guide/' },
-            { text: 'Installation', link: '/guide/installation' },
+            { text: 'Installation & CLI', link: '/guide/installation' },
+            { text: 'Projects & Imports', link: '/guide/projects-and-imports' },
           ]
         },
         {
-          text: 'Documentation',
+          text: 'Language Guide',
           items: [
             { text: 'Modules', link: '/guide/modules' },
-            { text: 'Logic Values', link: '/guide/logic-values' },
+            { text: 'Logic Values & Control Flow', link: '/guide/logic-values' },
             { text: 'Bits and Int', link: '/guide/bits-and-int' },
             { text: 'Enums', link: '/guide/enums' },
             { text: 'Structs', link: '/guide/structs' },
-            { text: 'Unions', link: '/guide/unions' },
+            { text: 'Unions & Option', link: '/guide/unions' },
+            { text: 'Arrays & Tuples', link: '/guide/arrays-and-tuples' },
             { text: 'Parameterization', link: '/guide/parameterization' },
-            { text: 'Decoupled Pipelines', link: '/guide/decoupled' },
+            { text: 'Interfaces & Decoupled', link: '/guide/decoupled' },
           ]
         },
       ],
@@ -47,11 +46,11 @@ export default defineConfig({
           text: 'Language Design',
           items: [
             { text: 'Introduction', link: '/language-reference/' },
-            { text: 'Interpreter Architecture', link: '/language-reference/interpreter-architecture' },
+            { text: 'Compiler Architecture', link: '/language-reference/interpreter-architecture' },
             { text: 'Type System', link: '/language-reference/type-system' },
-            { text: 'Validator', link: '/language-reference/validator' },
-            { text: 'Generator', link: '/language-reference/generator' },
-            { text: 'Timing', link: '/language-reference/timing' },
+            { text: 'Symbolic Validator', link: '/language-reference/validator' },
+            { text: 'Elaboration & Backends', link: '/language-reference/generator' },
+            { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
           ]
         },
         {
@@ -61,7 +60,8 @@ export default defineConfig({
             { text: 'Int', link: '/language-reference/logic-types/int' },
             { text: 'Enums', link: '/language-reference/logic-types/enums' },
             { text: 'Structs', link: '/language-reference/logic-types/structs' },
-            { text: 'Unions', link: '/language-reference/logic-types/unions' },
+            { text: 'Unions & Option', link: '/language-reference/logic-types/unions' },
+            { text: 'Arrays, Tuples & Interfaces', link: '/language-reference/logic-types/collections' },
           ]
         }
       ],

@@ -1,81 +1,87 @@
-# Unions
+# Unions & Option
 
-In Neo, a `union` (commonly known as a tagged union or sum type) enables a logic value to contain different data types. The union contains a tag, which functions like an enum where each variant is associated with a `LogicType` representing one of the data types. The tag is checked via a match expression before accessing the data, which ensures the data on the wire is always interpreted as the correct type.
+A `union` is a nominal, optionally parameterized tagged sum type with packed layout **`[data (MSB), tag (LSB)]`**. Neo also provides the built-in `Option(T)` union.
 
-## Validator
+## Syntax
 
-Unions have a single assignability status and timing. Unions can only be assigned from other instances of the same union. To access the value of a union, a match expression is used. The validator ensures each case matches a valid variant of the union and contains an identifier for the associated data value if and only if that variant has a data value. That value will have the type specified by the variant and the same timing as the union. It cannot be assigned.
+```neo
+pub union Packet(T: LogicType) {
+  Empty,
+  Word(Int(32)),
+  Custom(T),
+}
+```
 
-To construct a variant of a union, the union's `LogicType` value contains methods for each variant. For variants with data, the method requires an argument of the variant's specified `LogicType`, and that value's timing will apply to the instance of the union. For variants without data, the method takes no arguments and the instantiated value will be a constant.
+## Bit Layout (`[data (MSB), tag (LSB)]`)
 
-## Generator
+For a union with `N >= 1` variants:
 
-Unions are implemented as structs with two fields, `tag` and `data`. `tag`'s width is the minimum number of bits required to represent each variant (log2 rounded up). Tag values are assigned to variants by the order they are listed, starting at 0. `data`'s width is that of the widest data variant. If there is only one variant with data, the data wire from the struct is used directly. If there are multiple data variants, a wire named `[union name]_data__variant_[variant name]` is created and assigned from the appropriantly wide slice of the struct's data wire. Match expressions are translated into Verilog `case` statements, switching on the tag value.
+- **Tag field (LSB)**:
+  - `tag_width = 0` when `N == 1` (1-variant union).
+  - `tag_width = clog2(N)` when `N >= 2`.
+  - Tag values are assigned `0, 1, ..., N - 1` in declaration order.
+  - Occupies bits `[tag_width - 1 : 0]`.
+- **Data field (MSB)**:
+  - `data_width = max(payload_i.width)` across all variants with payloads (or `0` for a **tag-only union** where no variant has a payload).
+  - Occupies bits `[tag_width + data_width - 1 : tag_width]`.
+  - Payloads narrower than `data_width` are placed at the LSB of the data region (`[tag_width + pw - 1 : tag_width]`) and zero-padded in the upper bits.
+- **Total width**: `tag_width + data_width` (queryable via `Packet(T).width`).
+- Empty unions (0 variants) are rejected (`empty_union`).
+
+### Built-In `Option(T)`
+
+`Option(T)` is a built-in 2-variant union with fixed encoding:
+
+| Variant | Tag | Payload |
+| --- | --- | --- |
+| `Invalid` | `0` (`1'b0`) | None |
+| `Valid(T)` | `1` (`1'b1`) | `T` |
+
+- `tag_width = 1`, `data_width = T.width`, total width `1 + T.width`.
+- Bit `0` is the validity bit; bits `[T.width : 1]` carry the payload `T`.
+
+## Validation Rules
+
+- **Construction**:
+  - Payload variant: `U.Var(expr)` or inferred `.Var(expr)`. Inherits `expr`'s timing.
+  - Payload-less variant: `U.Var` or `U.Var()` (and `.Var` / `.Var()`). Has `Constant` timing.
+- **Pattern matching (`match`)**:
+  - Scrutinee must be a `union` or `Option(T)`.
+  - Each arm matches either a variant (`Var` or `Var(binding)`) or the catch-all wildcard `_`.
+  - When a payload binding `x` is present, `x` is bound as a read-only `LogicVal` with the variant's payload type and the scrutinee's timing.
+  - Checked for exhaustiveness (`non_exhaustive_match`), duplicate arms (`duplicate_match_arm`), multiple wildcards (`multiple_default_cases`), and unexpected bindings on payload-less variants (`union_variant_no_data`).
+  - Inside `comb`, all `match` arms must assign the exact same set of signals (`inconsistent_conditional_assignments`).
+
+## Elaboration & Code Generation
 
 ### Example
 
 Source:
+
 ```neo
-union MyUnion(t: LogicType) {
+union MyUnion(T: LogicType) {
   A,
   B(Int(32)),
-  C(t)
+  C(T),
 }
 
 @top
-module Union {
-  input in(1): MyUnion(Bits(1)),
-  output out(1): Int(32)
+module UnionMux(t: Timing) {
+  input in(t): MyUnion(Bits(1)),
+  output out(t): Int(32),
 } {
   comb {
     out = match in {
       A => 1#32,
       B(x) => x,
-      C(x) => if x {42#32} else {0#32}
-    }
+      C(x) => if x { 42#32 } else { 0#32 },
+    };
   }
 }
 ```
 
-Output:
-```system-verilog
-module Union (
-input logic __defaultClock,
-// Since unions are implemented as structs, they too get condensed to a single wire in module IO
-input logic [33:0] in,
-output logic [31:0] out
-);
-// Outside of module IO, the struct is split up into the tag and data fields
-logic [31:0] in_data;
-logic [1:0] in_tag;
+In `neo-ir` and SystemVerilog:
 
-// Since the union has multiple data variants, each one gets its own wire
-logic [31:0] in_data__variant_B;
-logic in_data__variant_C;
-assign in_data__variant_B = in_data;
-assign in_data__variant_C = in_data[0];
-
-always_comb begin
-  // The match expression becomes a case on the tag
-  case (in_tag)
-      2'h0 : begin
-          out = 32'h1;
-      end
-      2'h1 : begin
-          // Case bodies are able to access their respective data value
-          out = in_data__variant_B;
-      end
-      2'h2 : begin
-          if(in_data__variant_C) begin
-              out = 32'h2a;
-          end           else begin
-              out = 32'h0;
-          end
-      end
-  endcase
-end
-
-assign in_data = in[33:2];
-assign in_tag = in[1:0];
-endmodule : Union
-```
+- `in` has width `2 + 32 = 34` bits: `in[1:0]` is the tag (`A = 0`, `B = 1`, `C = 2`) and `in[33:2]` is the data region (`B`'s payload is `in[33:2]`, `C`'s 1-bit payload is `in[2:2]`).
+- `match` lowers to a `case (in[1:0])` block inside `always_comb`.
+- Because `UnionMux` has no sequential logic, no `__defaultClock` port is emitted.
