@@ -13,9 +13,16 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -b",
-    "watch": "tsc -b -w"
+    "watch": "tsc -b -w",
+    "test": "node --test test/workspace_folders.test.mjs"
   },
   "contributes": {
+    "commands": [
+      {
+        "command": "neoTooling.restartServer",
+        "title": "Neo: Restart Language Server"
+      }
+    ],
     "languages": [
       {
         "id": "neo",
@@ -50,7 +57,7 @@
           "scope": "resource",
           "type": "object",
           "default": {},
-          "description": "Additional options."
+          "description": "Additional LSP initialization options (`z3TimeoutMs`, `z3Rlimit`, `inlayHints`)."
         },
         "neoTooling.trace.server": {
           "scope": "window",

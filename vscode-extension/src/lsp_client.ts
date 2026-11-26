@@ -8,7 +8,6 @@ import {
 	Disposable,
 	ExtensionContext,
 	LogOutputChannel,
-	RelativePattern,
 	TextDocument,
 	Uri,
 	window as Window,
@@ -214,14 +213,11 @@ export function activate(context: ExtensionContext): void {
 			void stopManagedClient(existing, outermost.name);
 		}
 
-		const neoWatcher = Workspace.createFileSystemWatcher(new RelativePattern(outermost, '**/*.neo'));
-		const manifestWatcher = Workspace.createFileSystemWatcher(new RelativePattern(outermost, '**/neo.toml'));
+		// File watching for `**/*.neo` and `**/neo.toml` is registered dynamically by
+		// `neo lsp` via `client/registerCapability` so we avoid duplicate notifications.
 		const clientOptions: LanguageClientOptions = {
 			documentSelector: [buildFolderDocumentSelector(outermost.uri.toString())],
 			workspaceFolder: outermost,
-			synchronize: {
-				fileEvents: [neoWatcher, manifestWatcher],
-			},
 		};
 
 		const managed = startManagedClient(
@@ -233,7 +229,6 @@ export function activate(context: ExtensionContext): void {
 					folderClients.delete(key);
 				}
 			},
-			[neoWatcher, manifestWatcher],
 		);
 		folderClients.set(key, managed);
 	}
@@ -350,7 +345,29 @@ export function activate(context: ExtensionContext): void {
 		}
 	}
 
+	async function restartAllClients(): Promise<void> {
+		const stops: Promise<void>[] = [];
+		if (untitledClient) {
+			const existing = untitledClient;
+			untitledClient = undefined;
+			stops.push(stopManagedClient(existing, 'untitled'));
+		}
+		for (const [key, managed] of folderClients.entries()) {
+			folderClients.delete(key);
+			stops.push(stopManagedClient(managed, key));
+		}
+		for (const [key, managed] of looseFileClients.entries()) {
+			looseFileClients.delete(key);
+			stops.push(stopManagedClient(managed, key));
+		}
+		await Promise.all(stops);
+		reconcileAllClients();
+	}
+
 	context.subscriptions.push(
+		Commands.registerCommand('neoTooling.restartServer', async () => {
+			await restartAllClients();
+		}),
 		Workspace.onDidOpenTextDocument(handleOpenDocument),
 		Workspace.onDidCloseTextDocument((document) => {
 			if (!isNeoDocument(document)) {
