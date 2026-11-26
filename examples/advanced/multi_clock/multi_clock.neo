@@ -1,0 +1,41 @@
+// Combinational datapath stage parameterized over width and clock-domain timing.
+pub module DomainAlu(w: Pos, t: Timing) {
+  input d(t): Int(w),
+  output y(t): Int(w),
+} {
+  assign y = (d + 1#w) ^ (d >> 1#w);
+}
+
+// Multi-clock domain top module demonstrating explicit `Clock` ports (`clk_a`, `clk_b`),
+// domain-scoped `Dynamic(clk)` timing, isolated `seq clk_a` / `seq clk_b` blocks,
+// and domain-polymorphic submodules instantiated per clock domain.
+@top
+module DualClockTop {
+  input clk_a: Clock,
+  input en_a(Dynamic(clk_a)): Bits(1),
+  input in_a(Dynamic(clk_a)): Int(16),
+  output out_a(Dynamic(clk_a)): Int(16),
+
+  input clk_b: Clock,
+  input en_b(Dynamic(clk_b)): Bits(1),
+  input in_b(Dynamic(clk_b)): Int(8),
+  output out_b(Dynamic(clk_b)): Int(8),
+} {
+  mod alu_a = DomainAlu(16, Dynamic(clk_a));
+  mod alu_b = DomainAlu(8, Dynamic(clk_b));
+
+  assign alu_a.d = in_a;
+  assign alu_b.d = in_b;
+
+  seq clk_a {
+    if en_a {
+      out_a = alu_a.y;
+    }
+  }
+
+  seq clk_b {
+    if en_b {
+      out_b = alu_b.y;
+    }
+  }
+}

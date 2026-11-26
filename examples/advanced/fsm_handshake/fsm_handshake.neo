@@ -1,0 +1,98 @@
+pub enum AccumState {
+  Idle  = 0,
+  Accum = 1,
+  Emit  = 2,
+}
+
+// Ready/valid FSM that accumulates 4 incoming `Int(w)` beats into a single sum
+// and emits the accumulated result over a `Decoupled(Int(w))` interface.
+pub module PacketAccumulator(w: Pos) {
+  input rst(*): Bits(1),
+  consumes req: Decoupled(Int(w)),
+  provides resp: Decoupled(Int(w)),
+} {
+  logic state(*): AccumState;
+  logic acc(*): Int(w);
+  logic count(*): Int(2);
+
+  logic next_state(*): AccumState;
+  logic next_acc(*): Int(w);
+  logic next_count(*): Int(2);
+
+  comb {
+    case state {
+      .Idle => {
+        req.ready = 1;
+        resp.req = .Invalid;
+        match req.req {
+          Valid(v) => {
+            next_state = .Accum;
+            next_acc = v;
+            next_count = 1#2;
+          },
+          Invalid => {
+            next_state = .Idle;
+            next_acc = acc;
+            next_count = count;
+          },
+        }
+      },
+      .Accum => {
+        req.ready = 1;
+        resp.req = .Invalid;
+        match req.req {
+          Valid(v) => {
+            next_acc = acc + v;
+            if count == 3#2 {
+              next_state = .Emit;
+              next_count = 0#2;
+            } else {
+              next_state = .Accum;
+              next_count = count + 1#2;
+            }
+          },
+          Invalid => {
+            next_state = .Accum;
+            next_acc = acc;
+            next_count = count;
+          },
+        }
+      },
+      .Emit => {
+        req.ready = 0;
+        resp.req = .Valid(acc);
+        next_acc = acc;
+        next_count = count;
+        if resp.ready {
+          next_state = .Idle;
+        } else {
+          next_state = .Emit;
+        }
+      },
+    }
+  }
+
+  seq {
+    if rst {
+      state = .Idle;
+      acc = 0#w;
+      count = 0#2;
+    } else {
+      state = next_state;
+      acc = next_acc;
+      count = next_count;
+    }
+  }
+}
+
+@top
+module Top {
+  input rst(*): Bits(1),
+  consumes req: Decoupled(Int(16)),
+  provides resp: Decoupled(Int(16)),
+} {
+  mod dut = PacketAccumulator(16);
+  assign dut.rst = rst;
+  connect(req, dut.req);
+  connect(dut.resp, resp);
+}

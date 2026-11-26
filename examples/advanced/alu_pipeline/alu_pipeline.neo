@@ -1,0 +1,70 @@
+pub enum AluOp {
+  Add = 0,
+  Sub = 1,
+  And = 2,
+  Or  = 3,
+  Xor = 4,
+  Shl = 5,
+  Shr = 6,
+  Sar = 7,
+}
+
+pub struct AluReq(w: Pos)
+  where w: w >= 4 {
+  op: AluOp,
+  a: Int(w),
+  b: Int(w),
+  shamt: Bits(clog2(w)),
+}
+
+pub struct AluResp(w: Pos) {
+  result: Int(w),
+  zero: Bits(1),
+  lt_signed: Bits(1),
+}
+
+// 2-stage cycle-accurate pipelined ALU:
+// - Stage 1 (t -> t + 1): compute arithmetic/logic result and signed comparison.
+// - Stage 2 (t + 1 -> t + 2): compute zero flag and register final response.
+pub module PipelinedAlu(w: Pos, t: Timing)
+  where w: w >= 4 {
+  input req(t): AluReq(w),
+  output resp(t + 2): AluResp(w),
+} {
+  logic s1_result(t + 1): Int(w);
+  logic s1_lt(t + 1): Bits(1);
+
+  seq {
+    logic comb_res(t): Int(w) = case req.op {
+      .Add => req.a + req.b,
+      .Sub => req.a - req.b,
+      .And => req.a & req.b,
+      .Or  => req.a | req.b,
+      .Xor => req.a ^ req.b,
+      .Shl => (req.a << req.shamt).asInt(),
+      .Shr => (req.a >> req.shamt).asInt(),
+      .Sar => (req.a >>> req.shamt).asInt(),
+    };
+    s1_result = comb_res;
+    s1_lt = req.a.slt(req.b);
+  }
+
+  logic s2_zero(t + 2): Bits(1) = Reg(s1_result == 0#w);
+  assign resp = .{
+    result: Reg(s1_result),
+    zero: s2_zero,
+    lt_signed: Reg(s1_lt),
+  };
+}
+
+@top
+module Top(t: Timing) {
+  input req(t): AluReq(16),
+  output resp(t + 2): AluResp(16),
+} {
+  mod alu = PipelinedAlu(16, t);
+  assign {
+    alu.req = req;
+    resp = alu.resp;
+  }
+}

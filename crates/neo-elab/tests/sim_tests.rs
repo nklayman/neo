@@ -304,7 +304,7 @@ fn all_simple_examples_pass_verilator_lint_and_firtool() {
         ("interface/interface.neo", false),
         ("logic_functions/logic_functions.neo", false),
         ("module/module.neo", false),
-        ("parameter_invariants/parameter_invariants.neo", true),
+        ("parameter_invariants/parameter_invariants.neo", false),
         ("select/select.neo", true),
         ("seq/seq.neo", false),
         ("struct/struct.neo", false),
@@ -1670,4 +1670,58 @@ endmodule
 "#;
 
     diff_sim(src, "ChainedLhs", tb);
+}
+
+#[test]
+fn all_advanced_examples_pass_check_verilator_lint_and_firtool() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("repo root")
+        .join("examples/advanced");
+    let examples = [
+        "alu_pipeline/alu_pipeline.neo",
+        "fsm_handshake/fsm_handshake.neo",
+        "sync_fifo/sync_fifo.neo",
+        "multi_clock/multi_clock.neo",
+    ];
+
+    let provider = PhysicalSourceProvider::new();
+    for rel in examples {
+        let path = base.join(rel);
+        let mut ws = Workspace::new();
+        let (_cfg, prog) = ws
+            .load_project(&path, &provider, None)
+            .unwrap_or_else(|e| panic!("load_project failed for {rel}: {e}"));
+        let checked = check_program(&prog);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "expected zero errors and zero warnings for {rel}, got: {:?}",
+            checked.diagnostics
+        );
+        let elab = elaborate(&prog, &checked);
+        assert!(
+            elab.diagnostics.is_empty(),
+            "unexpected elab diagnostics for {rel}: {:?}",
+            elab.diagnostics
+        );
+        let design = elab.design.expect("elaborated design");
+        verify_design(&design).unwrap_or_else(|e| panic!("verify_design failed for {rel}: {e:?}"));
+        let top_name = design
+            .top_modules
+            .first()
+            .and_then(|&id| design.module(id))
+            .expect("top module")
+            .name
+            .clone();
+        let sv = emit_sv(&design, &SvOptions::default());
+        verilator_lint(&sv, &top_name, false);
+        let firrtl = emit_firrtl(&design, &FirrtlOptions::default())
+            .unwrap_or_else(|e| panic!("emit_firrtl failed for {rel}: {e}"));
+        let circt_sv = firtool_to_sv(&firrtl);
+        assert!(
+            circt_sv.contains(&format!("module {top_name}")),
+            "circt output missing module {top_name} for {rel}"
+        );
+    }
 }
