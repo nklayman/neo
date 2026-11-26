@@ -1,9 +1,11 @@
 //! Safe wrapper around the public `z3` crate for Neo's symbolic integer/boolean reasoning.
 
-use std::fmt;
+mod fmt;
+
+use std::fmt as std_fmt;
 use std::rc::Rc;
 
-use z3::ast::Ast;
+use z3::ast::{Ast, Dynamic};
 
 /// Default solver timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
@@ -23,8 +25,8 @@ pub struct Z3Context {
     inner: Rc<ContextInner>,
 }
 
-impl fmt::Debug for Z3Context {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std_fmt::Debug for Z3Context {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
         f.debug_struct("Z3Context")
             .field("timeout_ms", &self.inner.timeout_ms)
             .field("rlimit", &self.inner.rlimit)
@@ -201,15 +203,15 @@ impl FuncDecl {
     }
 }
 
-impl fmt::Display for FuncDecl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+impl std_fmt::Display for FuncDecl {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        std_fmt::Display::fmt(&self.0, f)
     }
 }
 
-impl fmt::Debug for FuncDecl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+impl std_fmt::Debug for FuncDecl {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        std_fmt::Display::fmt(self, f)
     }
 }
 
@@ -299,17 +301,21 @@ impl IntExpr {
         }
         ast.as_i64()
     }
-}
-
-impl fmt::Display for IntExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+    /// Returns the raw Z3 SMT-LIB2 string representation (useful for solver debugging).
+    pub fn to_smtlib(&self) -> String {
+        self.0.to_string()
     }
 }
 
-impl fmt::Debug for IntExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+impl std_fmt::Display for IntExpr {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        fmt::format_dynamic(&Dynamic::from_ast(&self.0), f)
+    }
+}
+
+impl std_fmt::Debug for IntExpr {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        std_fmt::Display::fmt(self, f)
     }
 }
 
@@ -372,17 +378,21 @@ impl BoolExpr {
     pub fn as_bool(&self) -> Option<bool> {
         self.0.as_bool().or_else(|| self.0.simplify().as_bool())
     }
-}
-
-impl fmt::Display for BoolExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+    /// Returns the raw Z3 SMT-LIB2 string representation (useful for solver debugging).
+    pub fn to_smtlib(&self) -> String {
+        self.0.to_string()
     }
 }
 
-impl fmt::Debug for BoolExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+impl std_fmt::Display for BoolExpr {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        fmt::format_dynamic(&Dynamic::from_ast(&self.0), f)
+    }
+}
+
+impl std_fmt::Debug for BoolExpr {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        std_fmt::Display::fmt(self, f)
     }
 }
 
@@ -783,6 +793,76 @@ mod tests {
             drop(kept_bool);
             drop(kept_expr);
             drop(kept_solver);
+        });
+    }
+
+    #[test]
+    fn pretty_display_strips_fresh_suffixes_and_formats_neo_syntax() {
+        with_default_context(|ctx| {
+            let len = ctx.fresh_int("len");
+            let w = ctx.fresh_int("w");
+            let a = ctx.fresh_int("a");
+            let b = ctx.fresh_int("b");
+            let en = ctx.fresh_bool("en");
+            let flag = ctx.fresh_bool("flag");
+            let zero = ctx.int_val(0);
+            let one = ctx.int_val(1);
+            let two = ctx.int_val(2);
+            let eight = ctx.int_val(8);
+
+            // Fresh symbolic constants strip Z3's `!<id>` suffix in Display while preserving raw SMT-LIB2.
+            assert_eq!(format!("{len}"), "len");
+            assert_eq!(format!("{len:?}"), "len");
+            assert!(len.to_smtlib().starts_with("len!"));
+            assert_eq!(format!("{en}"), "en");
+            assert!(en.to_smtlib().starts_with("en!"));
+
+            // Uninterpreted function calls (`clog2`).
+            let clog = ctx.clog2_expr(&len);
+            assert_eq!(format!("{clog}"), "clog2(len)");
+            let clog_plus_one = ctx.clog2_expr(&len.add(&one).simplify());
+            assert_eq!(format!("{clog_plus_one}"), "clog2(len + 1)");
+
+            // Arithmetic & Z3-simplified subtraction/negation ordering.
+            assert_eq!(format!("{}", w.add(&one).simplify()), "w + 1");
+            assert_eq!(format!("{}", w.sub(&one).simplify()), "w - 1");
+            assert_eq!(format!("{}", a.sub(&b).simplify()), "a - b");
+            assert_eq!(format!("{}", one.sub(&a).simplify()), "1 - a");
+            assert_eq!(format!("{}", a.sub(&b).add(&one).simplify()), "a - b + 1");
+            assert_eq!(format!("{}", two.mul(&a.add(&b))), "2 * (a + b)");
+            assert_eq!(format!("{}", a.div(&b.add(&one))), "a / (b + 1)");
+            assert_eq!(format!("{}", a.modulo(&b)), "a % b");
+            assert_eq!(format!("{}", a.rem(&b)), "rem(a, b)");
+            assert_eq!(format!("{}", a.neg().simplify()), "-a");
+            assert_eq!(format!("{}", ctx.int_val(-42)), "-42");
+
+            // Boolean operators, negated comparisons, precedence, and ternary ITE.
+            assert_eq!(format!("{}", w.ge(&eight)), "w >= 8");
+            assert_eq!(format!("{}", w.neq(&zero)), "w != 0");
+            assert_eq!(format!("{}", a.le(&b).not()), "a > b");
+            assert_eq!(format!("{}", a.ge(&b).not()), "a < b");
+            assert_eq!(format!("{}", a.lt(&b).not()), "a >= b");
+            assert_eq!(format!("{}", a.gt(&b).not()), "a <= b");
+            assert_eq!(format!("{}", en.and(&flag).not()), "!(en && flag)");
+            assert_eq!(format!("{}", en.and(&flag).or(&w.eq(&eight))), "(en && flag) || w == 8");
+            assert_eq!(format!("{}", en.implies(&flag)), "en => flag");
+            assert_eq!(format!("{}", a.ge(&b).ite_int(&a, &b)), "a >= b ? a : b");
+
+            // Generic width convention `<name>.width!<gid>` formats cleanly as `<name>.width`.
+            let tw = ctx.int_const("T.width!0");
+            assert_eq!(format!("{tw}"), "T.width");
+            assert_eq!(format!("{}", one.add(&tw).simplify()), "T.width + 1");
+
+            // Distinct fresh constants sharing the same prefix in a single expression are disambiguated
+            // cleanly using `#` instead of leaking Z3's `!`.
+            let dup1 = ctx.fresh_int("dup");
+            let dup2 = ctx.fresh_int("dup");
+            let dup_sum = format!("{}", dup1.add(&dup2));
+            assert!(!dup_sum.contains('!'), "unexpected `!` in {dup_sum}");
+            assert!(
+                dup_sum.contains("dup#"),
+                "expected disambiguated `#` suffixes in {dup_sum}"
+            );
         });
     }
 }

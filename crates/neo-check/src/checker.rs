@@ -153,6 +153,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) hovers: Vec<HoverInfo>,
     pub(crate) dot_targets: Vec<DotTargetInfo>,
     pub(crate) trigger_names: HashMap<u32, String>,
+    pub(crate) generic_names: HashMap<u32, String>,
     pub(crate) suppress_ide_info: bool,
     pub(crate) next_trigger: u32,
     pub(crate) next_generic: u32,
@@ -194,6 +195,7 @@ impl<'a> Checker<'a> {
             hovers: Vec::new(),
             dot_targets: Vec::new(),
             trigger_names: HashMap::new(),
+            generic_names: HashMap::new(),
             suppress_ide_info: false,
             next_trigger: 0,
             next_generic: 0,
@@ -667,6 +669,31 @@ impl<'a> Checker<'a> {
         let ctx = self.ctx.clone();
         crate::types::bit_width(ty, self, &ctx)
     }
+
+    /// Formats a [`LogicTy`] using declaration, generic parameter, and timing trigger names.
+    pub(crate) fn format_ty(&self, ty: &LogicTy) -> String {
+        crate::types::format_logic_ty_with_names(
+            ty,
+            &self.decls,
+            &self.generic_names,
+            &self.trigger_names,
+        )
+    }
+
+    /// Formats a [`TypeArg`] using declaration, generic parameter, and timing trigger names.
+    pub(crate) fn format_type_arg(&self, arg: &TypeArg) -> String {
+        crate::types::format_type_arg_with_names(
+            arg,
+            &self.decls,
+            &self.generic_names,
+            &self.trigger_names,
+        )
+    }
+
+    /// Formats a [`TimingVal`] for diagnostics using recorded trigger names where available.
+    pub(crate) fn format_timing(&self, timing: &TimingVal) -> String {
+        timing.format_with_names(&self.trigger_names)
+    }
 }
 
 impl TypeWidthResolver for Checker<'_> {
@@ -692,5 +719,9 @@ impl TypeWidthResolver for Checker<'_> {
     ) -> Option<Vec<Option<LogicTy>>> {
         let variants = self.instantiate_union_variants(decl, args)?;
         Some(variants.into_iter().map(|(_, p, _)| p).collect())
+    }
+
+    fn generic_type_name(&self, id: u32) -> Option<&str> {
+        self.generic_names.get(&id).map(String::as_str)
     }
 }

@@ -5,7 +5,7 @@ use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     BoolMethodKind, BuiltinKind, DeclId, DeclKind, InterfaceInstInfo, InterfaceKind,
     InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal, ModuleInstInfo, UIntMethodKind,
-    ValueMethodKind, format_logic_ty, format_type_arg,
+    ValueMethodKind,
 };
 
 impl Checker<'_> {
@@ -63,11 +63,7 @@ impl Checker<'_> {
                     .get(trigger)
                     .cloned()
                     .unwrap_or_else(|| format!("t#{trigger}"));
-                let cycle = if offset.as_i64() == Some(0) {
-                    base
-                } else {
-                    format!("{base} + {offset}")
-                };
+                let cycle = crate::timing::format_timing_offset(&base, offset);
                 match clock {
                     ClockDomain::Default => format!("{cycle} (__defaultClock)"),
                     ClockDomain::Signal { name, .. } => format!("{cycle} ({name})"),
@@ -97,7 +93,7 @@ impl Checker<'_> {
     pub(crate) fn format_interface_kind(&self, kind: &InterfaceKind, args: &[crate::types::TypeArg]) -> String {
         match kind {
             InterfaceKind::Decoupled(inner) => {
-                format!("Decoupled({})", format_logic_ty(inner, &self.decls))
+                format!("Decoupled({})", self.format_ty(inner))
             }
             InterfaceKind::User(decl_id) => {
                 let name = &self.decls.get(*decl_id).name;
@@ -106,7 +102,7 @@ impl Checker<'_> {
                 } else {
                     let rendered: Vec<String> = args
                         .iter()
-                        .map(|a| format_type_arg(a, &self.decls))
+                        .map(|a| self.format_type_arg(a))
                         .collect();
                     format!("{name}({})", rendered.join(", "))
                 }
@@ -127,7 +123,7 @@ impl Checker<'_> {
             .filter_map(|fname| fields.get(fname))
             .map(|f| {
                 let dir = if f.is_output { "output" } else { "input" };
-                format!("{dir} {}: {}", f.name, format_logic_ty(&f.ty, &self.decls))
+                format!("{dir} {}: {}", f.name, self.format_ty(&f.ty))
             })
             .collect();
         format!("fields: {}", items.join(", "))
@@ -141,7 +137,7 @@ impl Checker<'_> {
                 parts.push(format!(
                     "{dir} {}: {}",
                     p.name,
-                    format_logic_ty(&p.ty, &self.decls)
+                    self.format_ty(&p.ty)
                 ));
             }
         }
@@ -266,7 +262,7 @@ impl Checker<'_> {
         match val {
             MetaVal::Invalid | MetaVal::Void => {}
             MetaVal::LogicVal(lv) => {
-                let ty_str = format_logic_ty(&lv.ty, &self.decls);
+                let ty_str = self.format_ty(&lv.ty);
                 let detail = self.format_logic_val_detail(&lv.ty, &lv.timing);
                 self.record_hover(span, format!("{name}: {ty_str}"), detail);
             }
@@ -289,7 +285,7 @@ impl Checker<'_> {
                     self.record_decl_hover(span, *decl)
                 }
                 _ => {
-                    let ty_str = format_logic_ty(ty, &self.decls);
+                    let ty_str = self.format_ty(ty);
                     let detail = if let Some(w) = self.compute_bit_width_silent(ty) {
                         format!("type: {ty_str}, width: {w}")
                     } else {
@@ -364,7 +360,7 @@ impl Checker<'_> {
                 for pname in &inst.port_order {
                     if let Some(port) = inst.ports.get(pname) {
                         let dir = if port.is_output { "output" } else { "input" };
-                        let ty_str = format_logic_ty(&port.ty, &self.decls);
+                        let ty_str = self.format_ty(&port.ty);
                         let timing_str = self.format_timing_hover(&port.timing);
                         members.push(CompletionItemInfo {
                             label: port.name.clone(),
@@ -423,7 +419,7 @@ impl Checker<'_> {
         for fname in &intf.field_order {
             if let Some(f) = intf.fields.get(fname) {
                 let dir = if f.is_output { "output" } else { "input" };
-                let ty_str = format_logic_ty(&f.ty, &self.decls);
+                let ty_str = self.format_ty(&f.ty);
                 let timing_str = self.format_timing_hover(&f.timing);
                 members.push(CompletionItemInfo {
                     label: f.name.clone(),
@@ -455,7 +451,7 @@ impl Checker<'_> {
                 if let Some(variants) = self.instantiate_union_variants(*decl, args) {
                     for (vname, payload, _) in variants {
                         let detail = match payload {
-                            Some(pty) => Some(format_logic_ty(&pty, &self.decls)),
+                            Some(pty) => Some(self.format_ty(&pty)),
                             None => Some("unit variant".to_string()),
                         };
                         members.push(CompletionItemInfo {
@@ -467,7 +463,7 @@ impl Checker<'_> {
                 }
             }
             LogicTy::Option(inner) => {
-                let inner_str = format_logic_ty(inner, &self.decls);
+                let inner_str = self.format_ty(inner);
                 members.push(CompletionItemInfo {
                     label: "Valid".to_string(),
                     kind: CompletionKind::Variant,
@@ -502,7 +498,7 @@ impl Checker<'_> {
                         members.push(CompletionItemInfo {
                             label: fname,
                             kind: CompletionKind::Field,
-                            detail: Some(format_logic_ty(&fty, &self.decls)),
+                            detail: Some(self.format_ty(&fty)),
                         });
                     }
                 }
@@ -517,7 +513,7 @@ impl Checker<'_> {
                         members.push(CompletionItemInfo {
                             label: gname,
                             kind: CompletionKind::Field,
-                            detail: Some(format!("get: {}", format_logic_ty(&gty, &self.decls))),
+                            detail: Some(format!("get: {}", self.format_ty(&gty))),
                         });
                     }
                 }
@@ -529,7 +525,7 @@ impl Checker<'_> {
                     members.push(CompletionItemInfo {
                         label: i.to_string(),
                         kind: CompletionKind::Field,
-                        detail: Some(format_logic_ty(ety, &self.decls)),
+                        detail: Some(self.format_ty(ety)),
                     });
                 }
                 members.push(cast_to_item());

@@ -669,6 +669,22 @@ pub trait TypeWidthResolver {
     fn enum_bit_width(&self, decl: DeclId) -> i64;
     fn struct_field_types(&mut self, decl: DeclId, args: &[TypeArg]) -> Option<Vec<LogicTy>>;
     fn union_variant_payloads(&mut self, decl: DeclId, args: &[TypeArg]) -> Option<Vec<Option<LogicTy>>>;
+    /// Optional source parameter name for `LogicTy::Generic(id)` (e.g. `"T"`).
+    fn generic_type_name(&self, _id: u32) -> Option<&str> {
+        None
+    }
+}
+
+/// Returns the unique Z3 symbolic bit-width constant for `LogicTy::Generic(id)`.
+///
+/// Uses `<name>.width!<id>` so distinct generic parameters remain unique in Z3 while
+/// pretty-printing cleanly as `<name>.width` (e.g. `T.width`) in diagnostics and hovers.
+pub fn generic_width_expr(ctx: &Z3Context, id: u32, name: Option<&str>) -> IntExpr {
+    let sym = match name {
+        Some(n) => format!("{n}.width!{id}"),
+        None => format!("T#{id}.width!{id}"),
+    };
+    ctx.int_const(&sym)
 }
 
 /// Computes the symbolic bit width of `ty`, guarding against recursive nominal types.
@@ -739,13 +755,24 @@ fn bit_width_inner(
             let ew = bit_width_inner(elem, resolver, ctx, visiting)?;
             Some(len.mul(&ew).simplify())
         }
-        LogicTy::Generic(id) => Some(ctx.int_const(&format!("__generic_width_{id}"))),
+        LogicTy::Generic(id) => Some(generic_width_expr(ctx, *id, resolver.generic_type_name(*id))),
         LogicTy::Invalid => None,
     }
 }
 
 /// Formats a [`LogicTy`] for diagnostics using declaration names from [`DeclStore`].
 pub fn format_logic_ty(ty: &LogicTy, decls: &DeclStore) -> String {
+    let empty = HashMap::new();
+    format_logic_ty_with_names(ty, decls, &empty, &empty)
+}
+
+/// Formats a [`LogicTy`] for diagnostics and hovers using declaration, generic, and timing names.
+pub fn format_logic_ty_with_names(
+    ty: &LogicTy,
+    decls: &DeclStore,
+    generic_names: &HashMap<u32, String>,
+    trigger_names: &HashMap<u32, String>,
+) -> String {
     match ty {
         LogicTy::Bits(w) => format!("Bits({w})"),
         LogicTy::Int(w) => format!("Int({w})"),
@@ -756,27 +783,52 @@ pub fn format_logic_ty(ty: &LogicTy, decls: &DeclStore) -> String {
             if args.is_empty() {
                 name.clone()
             } else {
-                let rendered: Vec<String> = args.iter().map(|a| format_type_arg(a, decls)).collect();
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|a| format_type_arg_with_names(a, decls, generic_names, trigger_names))
+                    .collect();
                 format!("{name}({})", rendered.join(", "))
             }
         }
-        LogicTy::Option(inner) => format!("Option({})", format_logic_ty(inner, decls)),
+        LogicTy::Option(inner) => format!(
+            "Option({})",
+            format_logic_ty_with_names(inner, decls, generic_names, trigger_names)
+        ),
         LogicTy::Tuple(elems) => {
-            let rendered: Vec<String> = elems.iter().map(|e| format_logic_ty(e, decls)).collect();
+            let rendered: Vec<String> = elems
+                .iter()
+                .map(|e| format_logic_ty_with_names(e, decls, generic_names, trigger_names))
+                .collect();
             format!("Tuple({})", rendered.join(", "))
         }
-        LogicTy::Array { elem, len } => format!("Array({}, {len})", format_logic_ty(elem, decls)),
-        LogicTy::Generic(id) => format!("T#{id}"),
+        LogicTy::Array { elem, len } => format!(
+            "Array({}, {len})",
+            format_logic_ty_with_names(elem, decls, generic_names, trigger_names)
+        ),
+        LogicTy::Generic(id) => generic_names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| format!("T#{id}")),
         LogicTy::Invalid => "<invalid>".to_string(),
     }
 }
 
 pub fn format_type_arg(arg: &TypeArg, decls: &DeclStore) -> String {
+    let empty = HashMap::new();
+    format_type_arg_with_names(arg, decls, &empty, &empty)
+}
+
+pub fn format_type_arg_with_names(
+    arg: &TypeArg,
+    decls: &DeclStore,
+    generic_names: &HashMap<u32, String>,
+    trigger_names: &HashMap<u32, String>,
+) -> String {
     match arg {
         TypeArg::UInt(n) => n.to_string(),
         TypeArg::Bool(b) => b.to_string(),
-        TypeArg::LogicType(t) => format_logic_ty(t, decls),
-        TypeArg::Timing(t) => t.to_string(),
+        TypeArg::LogicType(t) => format_logic_ty_with_names(t, decls, generic_names, trigger_names),
+        TypeArg::Timing(t) => t.format_with_names(trigger_names),
         TypeArg::Invalid => "<invalid>".to_string(),
     }
 }

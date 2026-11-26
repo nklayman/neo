@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 
 use neo_z3::{IntExpr, Validity, Z3Solver};
@@ -118,6 +119,34 @@ impl TimingVal {
     /// Formats this timing along with its clock domain for diagnostics and hover display.
     pub fn display_with_clock(&self) -> String {
         self.to_string()
+    }
+
+    /// Formats this timing using human-readable trigger names where available
+    /// (falling back to `t#<id>` for unnamed triggers).
+    pub fn format_with_names(&self, trigger_names: &HashMap<u32, String>) -> String {
+        match self {
+            Self::Constant => "const".to_string(),
+            Self::Dynamic { clock } => match clock {
+                ClockDomain::Any => "(*)".to_string(),
+                _ => format!("Dynamic({clock})"),
+            },
+            Self::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => {
+                let base = trigger_names
+                    .get(trigger)
+                    .cloned()
+                    .unwrap_or_else(|| format!("t#{trigger}"));
+                let cycle = format_timing_offset(&base, offset);
+                match clock {
+                    ClockDomain::Any => cycle,
+                    _ => format!("{cycle} @{clock}"),
+                }
+            }
+            Self::Invalid => "<invalid timing>".to_string(),
+        }
     }
 
     /// Checks symbolic equality between two timings.
@@ -292,6 +321,26 @@ impl TimingVal {
     }
 }
 
+/// Formats a trigger base name combined with a symbolic cycle offset,
+/// omitting `+ 0` and rendering negative offsets using `-`.
+pub fn format_timing_offset(base: &str, offset: &IntExpr) -> String {
+    if let Some(n) = offset.as_i64() {
+        if n == 0 {
+            return base.to_string();
+        }
+        if n < 0 {
+            return format!("{base} - {}", n.unsigned_abs());
+        }
+        return format!("{base} + {n}");
+    }
+    let rendered = offset.to_string();
+    if let Some(rest) = rendered.strip_prefix('-') {
+        format!("{base} - {rest}")
+    } else {
+        format!("{base} + {rendered}")
+    }
+}
+
 impl fmt::Display for TimingVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -305,11 +354,8 @@ impl fmt::Display for TimingVal {
                 offset,
                 clock,
             } => {
-                if let Some(0) = offset.as_i64() {
-                    write!(f, "t#{trigger}")?;
-                } else {
-                    write!(f, "t#{trigger} + {offset}")?;
-                }
+                let cycle = format_timing_offset(&format!("t#{trigger}"), offset);
+                f.write_str(&cycle)?;
                 match clock {
                     ClockDomain::Any => Ok(()),
                     _ => write!(f, " @{clock}"),

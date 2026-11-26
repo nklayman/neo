@@ -2590,6 +2590,147 @@ module DeepLambda() {
     );
 }
 
+#[test]
+fn symbolic_hovers_and_diagnostics_use_clean_neo_formatting() {
+    // 1. Parameterized array module: hovers must display clean Neo syntax without Z3 `!0`
+    //    suffixes, SMT-LIB2 s-expressions, `T#0`, or `__generic_width_0`.
+    let ok_src = r#"
+module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
+  input raddr(t): Bits(clog2(len)),
+  output rdata(t): T,
+} {
+  let addr_w = clog2(len);
+  logic mem(t): Array(T, len);
+  assign rdata = mem.select(raddr);
+}
+"#;
+    let checked = check_single(ok_src);
+    assert!(
+        error_codes(&checked).is_empty(),
+        "Unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let raddr_pos = ok_src.find("mem.select(raddr)").unwrap() + "mem.select(".len();
+    let raddr_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= raddr_pos && raddr_pos < h.span.end)
+        .expect("hover on `raddr`");
+    assert_eq!(raddr_hover.title, "raddr: Bits(clog2(len))");
+    assert_eq!(raddr_hover.detail, "timing: t (*), width: clog2(len)");
+
+    let rdata_pos = ok_src.find("assign rdata =").unwrap() + "assign ".len();
+    let rdata_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= rdata_pos && rdata_pos < h.span.end)
+        .expect("hover on `rdata`");
+    assert_eq!(rdata_hover.title, "rdata: T");
+    assert_eq!(rdata_hover.detail, "timing: t (*), width: T.width");
+
+    let mem_pos = ok_src.find("logic mem(").unwrap() + "logic ".len();
+    let mem_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= mem_pos && mem_pos < h.span.end)
+        .expect("hover on `mem`");
+    assert_eq!(mem_hover.title, "logic mem: Array(T, len)");
+    assert!(
+        mem_hover.detail.contains("timing: t (*)")
+            && mem_hover.detail.contains("T.width")
+            && mem_hover.detail.contains("len"),
+        "expected clean symbolic array width in mem hover, got: {mem_hover:?}"
+    );
+    assert!(
+        !mem_hover.detail.contains('!') && !mem_hover.detail.contains("__generic_width_"),
+        "leaked internal Z3 symbol in mem hover: {mem_hover:?}"
+    );
+
+    let addr_w_pos = ok_src.find("let addr_w =").unwrap() + "let ".len();
+    let addr_w_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= addr_w_pos && addr_w_pos < h.span.end)
+        .expect("hover on `addr_w`");
+    assert_eq!(addr_w_hover.title, "addr_w: UInt");
+    assert_eq!(addr_w_hover.detail, "value: clog2(len)");
+
+    // 2. Compiler diagnostics: type mismatch, `where` invariant failure, and timing mismatch
+    //    must all render clean symbolic expressions, generic names, and trigger names.
+    let err_src = r#"
+module NeedsWide(w: Pos) where w: w >= 8 {
+  input x(*): Bits(w),
+  output y(*): Bits(w),
+} {
+  assign y = x;
+}
+
+module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
+  input raddr(t): Bits(clog2(len)),
+  input wide_in(t): Bits(len),
+  input a(t): T,
+  output bad_w(t): Bits(len + 1),
+  output bad_t(t + 1): T,
+} {
+  mod sub = NeedsWide(len);
+  assign sub.x = wide_in;
+  assign bad_w = raddr;
+  assign bad_t = a;
+}
+"#;
+    let bad = check_single(err_src);
+
+    let type_err = bad
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "type_mismatch" && d.message.contains("Bits(len + 1)"))
+        .expect("expected type_mismatch mentioning `Bits(len + 1)`");
+    assert!(
+        type_err.message.contains("Bits(clog2(len))"),
+        "expected clean `Bits(clog2(len))` in diagnostic, got: {}",
+        type_err.message
+    );
+    assert!(
+        !type_err.message.contains('!'),
+        "leaked `!` in type_mismatch diagnostic: {}",
+        type_err.message
+    );
+
+    let inv_err = bad
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "argument_invariant_error")
+        .expect("expected argument_invariant_error");
+    assert!(
+        !inv_err.message.contains('!') && !inv_err.message.contains("(>="),
+        "leaked raw SMT-LIB2 in where-invariant diagnostic: {}",
+        inv_err.message
+    );
+    assert!(
+        inv_err.message.contains("len") && inv_err.message.contains("8"),
+        "expected clean symbolic invariant in diagnostic, got: {}",
+        inv_err.message
+    );
+
+    let timing_err = bad
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "timing_mismatch")
+        .expect("expected timing_mismatch");
+    assert!(
+        timing_err.message.contains("`t + 1`") && timing_err.message.contains("`t`"),
+        "expected real trigger names `t + 1` and `t`, got: {}",
+        timing_err.message
+    );
+    assert!(
+        !timing_err.message.contains("t#"),
+        "leaked internal `t#` trigger ID in diagnostic: {}",
+        timing_err.message
+    );
+}
+
+
 
 
 

@@ -10,8 +10,8 @@ use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 use crate::types::{
     AssignPath, BoolMethodKind, BuiltinKind, InterfaceFieldInfo, InterfaceKind, InterfaceRefInfo,
-    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind, format_logic_ty,
-    interface_kind_eq, is_assignable_to,
+    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind, interface_kind_eq,
+    is_assignable_to,
 };
 
 impl Checker<'_> {
@@ -285,7 +285,7 @@ impl Checker<'_> {
             MetaVal::Invalid => None,
             other => {
                 let got = match &other {
-                    MetaVal::LogicVal(lv) => format_logic_ty(&lv.ty, &self.decls),
+                    MetaVal::LogicVal(lv) => self.format_ty(&lv.ty),
                     _ => other.kind_name().to_string(),
                 };
                 self.emit_error(
@@ -506,8 +506,8 @@ impl Checker<'_> {
         match is_assignable_to(&val.ty, &payload_ty, &self.solver) {
             Validity::Valid => {}
             Validity::Invalid => {
-                let exp_str = format_logic_ty(&payload_ty, &self.decls);
-                let act_str = format_logic_ty(&val.ty, &self.decls);
+                let exp_str = self.format_ty(&payload_ty);
+                let act_str = self.format_ty(&val.ty);
                 self.emit_error(
                     "type_mismatch",
                     args[0].span(),
@@ -615,8 +615,8 @@ impl Checker<'_> {
                 let src_w = self.compute_bit_width(&receiver.ty);
                 let dst_w = self.compute_bit_width(&target_ty);
                 if let (Some(sw), Some(dw)) = (src_w, dst_w) {
-                    let src_name = format_logic_ty(&receiver.ty, &self.decls);
-                    let dst_name = format_logic_ty(&target_ty, &self.decls);
+                    let src_name = self.format_ty(&receiver.ty);
+                    let dst_name = self.format_ty(&target_ty);
                     self.require_valid(&sw.eq(&dw), call_span, "type_mismatch", || {
                         format!(
                             "Cannot `castTo`: width of `{src_name}` ({sw}) does not match width of `{dst_name}` ({dw})."
@@ -760,7 +760,7 @@ impl Checker<'_> {
                     }
                     LogicTy::Invalid => {}
                     _ => {
-                        let got = format_logic_ty(&other.ty, &self.decls);
+                        let got = self.format_ty(&other.ty);
                         self.emit_error(
                             "type_mismatch",
                             args[0].span(),
@@ -804,15 +804,21 @@ impl Checker<'_> {
                             args[0].span(),
                             "type_mismatch",
                             || {
-                                format!(
-                                    "`select` index must have width `clog2({len})` ({expected_idx_w}), got `{w}`."
-                                )
+                                if expected_idx_w.as_i64().is_some() {
+                                    format!(
+                                        "`select` index must have width `clog2({len})` ({expected_idx_w}), got `{w}`."
+                                    )
+                                } else {
+                                    format!(
+                                        "`select` index must have width `{expected_idx_w}`, got `{w}`."
+                                    )
+                                }
                             },
                         );
                     }
                     LogicTy::Invalid => {}
                     other => {
-                        let got = format_logic_ty(other, &self.decls);
+                        let got = self.format_ty(other);
                         self.emit_error(
                             "type_mismatch",
                             args[0].span(),
@@ -879,8 +885,8 @@ impl Checker<'_> {
                 match is_assignable_to(&elem_ty, &in_param.ty, &self.solver) {
                     Validity::Valid => {}
                     Validity::Invalid => {
-                        let e_str = format_logic_ty(&elem_ty, &self.decls);
-                        let p_str = format_logic_ty(&in_param.ty, &self.decls);
+                        let e_str = self.format_ty(&elem_ty);
+                        let p_str = self.format_ty(&in_param.ty);
                         self.emit_error(
                             "type_mismatch",
                             in_param.span,
@@ -909,12 +915,13 @@ impl Checker<'_> {
                         );
                     }
                     TimingAssign::TimingMismatch => {
+                        let param_t = self.format_timing(&in_param.timing);
+                        let recv_t = self.format_timing(&receiver.timing);
                         self.emit_error(
                             "timing_mismatch",
                             in_param.span,
                             format!(
-                                "`Array.map` function input timing `{}` cannot accept array timing `{}`.",
-                                in_param.timing, receiver.timing
+                                "`Array.map` function input timing `{param_t}` cannot accept array timing `{recv_t}`."
                             ),
                         );
                     }
@@ -951,18 +958,22 @@ impl Checker<'_> {
                 TimingVal::Invalid
             }
             TimingJoin::Mismatch => {
+                let sa = self.format_timing(a);
+                let sb = self.format_timing(b);
                 self.emit_error(
                     "timing_mismatch",
                     span,
-                    format!("Incompatible timings `{a}` and `{b}`."),
+                    format!("Incompatible timings `{sa}` and `{sb}`."),
                 );
                 TimingVal::Invalid
             }
             TimingJoin::Unknown => {
+                let sa = self.format_timing(a);
+                let sb = self.format_timing(b);
                 self.emit_error(
                     "solver_unknown",
                     span,
-                    format!("Z3 solver could not prove timings `{a}` and `{b}` compatible."),
+                    format!("Z3 solver could not prove timings `{sa}` and `{sb}` compatible."),
                 );
                 TimingVal::Invalid
             }

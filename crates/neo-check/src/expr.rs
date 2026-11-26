@@ -14,7 +14,7 @@ use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo,
     LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind,
-    format_logic_ty, is_assignable_to, join_logic_ty,
+    is_assignable_to, join_logic_ty,
 };
 
 pub(crate) const MAX_EXPR_DEPTH: usize = 256;
@@ -516,7 +516,7 @@ impl Checker<'_> {
                 continue;
             };
             self.record_ref(lit_field.name.span, *def_span);
-            let fty_str = format_logic_ty(expected_field_ty, &self.decls);
+            let fty_str = self.format_ty(expected_field_ty);
             let sname = self.decls.get(decl).name.clone();
             let width_suffix = self
                 .compute_bit_width_silent(expected_field_ty)
@@ -738,7 +738,7 @@ impl Checker<'_> {
                         self.check_seq_read_clock(&mut info, ident.span);
                     }
                     let dir = if port.is_output { "output" } else { "input" };
-                    let ty_str = format_logic_ty(&info.ty, &self.decls);
+                    let ty_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
                     self.record_hover(
                         ident.span,
@@ -800,7 +800,7 @@ impl Checker<'_> {
                     self.check_seq_read_clock(&mut info, ident.span);
                 }
                 let dir = if finfo.is_output { "output" } else { "input" };
-                let ty_str = format_logic_ty(&info.ty, &self.decls);
+                let ty_str = self.format_ty(&info.ty);
                 let detail = self.format_logic_val_detail(&info.ty, &info.timing);
                 self.record_hover(
                     ident.span,
@@ -874,10 +874,10 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 };
                 self.record_ref(ident.span, def_span);
-                let union_str = format_logic_ty(ty, &self.decls);
+                let union_str = self.format_ty(ty);
                 match payload {
                     Some(payload_ty) => {
-                        let pty_str = format_logic_ty(&payload_ty, &self.decls);
+                        let pty_str = self.format_ty(&payload_ty);
                         self.record_hover(
                             ident.span,
                             format!("{union_str}.{}({pty_str})", ident.name),
@@ -901,7 +901,7 @@ impl Checker<'_> {
             }
             LogicTy::Option(inner) => match ident.name.as_str() {
                 "Valid" => {
-                    let inner_str = format_logic_ty(inner, &self.decls);
+                    let inner_str = self.format_ty(inner);
                     self.record_hover(
                         ident.span,
                         format!("Option.Valid({inner_str})"),
@@ -914,7 +914,7 @@ impl Checker<'_> {
                     })
                 }
                 "Invalid" => {
-                    let opt_str = format_logic_ty(ty, &self.decls);
+                    let opt_str = self.format_ty(ty);
                     self.record_hover(
                         ident.span,
                         format!("{opt_str}.Invalid"),
@@ -932,7 +932,7 @@ impl Checker<'_> {
                 }
             },
             other => {
-                let tname = format_logic_ty(other, &self.decls);
+                let tname = self.format_ty(other);
                 self.emit_error(
                     "unknown_field",
                     ident.span,
@@ -967,14 +967,14 @@ impl Checker<'_> {
                     let mut info = LogicValInfo::rvalue(elem_ty.clone(), val.timing);
                     info.assign_path = val.assign_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
                     info.is_seq_local = val.is_seq_local;
-                    let elem_str = format_logic_ty(&info.ty, &self.decls);
+                    let elem_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
                     self.record_hover(*idx_span, format!(".{idx}: {elem_str}"), detail);
                     MetaVal::LogicVal(info)
                 }
                 LogicTy::Invalid => MetaVal::Invalid,
                 other => {
-                    let tname = format_logic_ty(&other, &self.decls);
+                    let tname = self.format_ty(&other);
                     self.emit_error(
                         "unknown_field",
                         *idx_span,
@@ -1028,7 +1028,7 @@ impl Checker<'_> {
                     m
                 }
                 other => {
-                    let tname = format_logic_ty(&val.ty, &self.decls);
+                    let tname = self.format_ty(&val.ty);
                     self.emit_error(
                         "unknown_field",
                         ident.span,
@@ -1104,7 +1104,7 @@ impl Checker<'_> {
                     m
                 }
                 other => {
-                    let tname = format_logic_ty(&val.ty, &self.decls);
+                    let tname = self.format_ty(&val.ty);
                     self.emit_error(
                         "unknown_field",
                         ident.span,
@@ -1132,7 +1132,7 @@ impl Checker<'_> {
                     m
                 }
                 other => {
-                    let tname = format_logic_ty(&val.ty, &self.decls);
+                    let tname = self.format_ty(&val.ty);
                     self.emit_error(
                         "unknown_field",
                         ident.span,
@@ -1155,7 +1155,7 @@ impl Checker<'_> {
                         .assign_path
                         .map(|p| p.push(AssignStep::Field(ident.name.clone())));
                     info.is_seq_local = val.is_seq_local;
-                    let fty_str = format_logic_ty(&info.ty, &self.decls);
+                    let fty_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
                     self.record_hover(ident.span, format!("{}: {fty_str}", ident.name), detail);
                     return MetaVal::LogicVal(info);
@@ -1179,7 +1179,7 @@ impl Checker<'_> {
                         return MetaVal::Invalid;
                     }
                     let info = LogicValInfo::rvalue(gty, val.timing);
-                    let gty_str = format_logic_ty(&info.ty, &self.decls);
+                    let gty_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
                     self.record_hover(ident.span, format!("get {}: {gty_str}", ident.name), detail);
                     return MetaVal::LogicVal(info);
@@ -1195,7 +1195,7 @@ impl Checker<'_> {
             }
 
             other => {
-                let tname = format_logic_ty(other, &self.decls);
+                let tname = self.format_ty(other);
                 self.emit_error(
                     "unknown_field",
                     ident.span,
@@ -1255,7 +1255,7 @@ impl Checker<'_> {
             }
             LogicTy::Invalid => MetaVal::Invalid,
             other => {
-                let tname = format_logic_ty(&other, &self.decls);
+                let tname = self.format_ty(&other);
                 self.emit_error(
                     "type_mismatch",
                     base.span(),
@@ -1298,7 +1298,7 @@ impl Checker<'_> {
             LogicTy::Int(w) => (w.clone(), true),
             LogicTy::Invalid => return MetaVal::Invalid,
             other => {
-                let tname = format_logic_ty(other, &self.decls);
+                let tname = self.format_ty(other);
                 self.emit_error(
                     "type_mismatch",
                     base.span(),
@@ -1424,7 +1424,7 @@ impl Checker<'_> {
                         ))
                     }
                     _ => {
-                        let tname = format_logic_ty(&lv.ty, &self.decls);
+                        let tname = self.format_ty(&lv.ty);
                         self.emit_error(
                             "unsupported_operator",
                             span,
@@ -1435,7 +1435,7 @@ impl Checker<'_> {
                 },
                 LogicTy::Invalid => MetaVal::Invalid,
                 other => {
-                    let tname = format_logic_ty(other, &self.decls);
+                    let tname = self.format_ty(other);
                     self.emit_error(
                         "unsupported_operator",
                         span,
@@ -1725,8 +1725,8 @@ impl Checker<'_> {
                     | Operator::Div
                     | Operator::Mod => {
                         if !both_int {
-                            let t1 = format_logic_ty(&a.ty, &self.decls);
-                            let t2 = format_logic_ty(&b.ty, &self.decls);
+                            let t1 = self.format_ty(&a.ty);
+                            let t2 = self.format_ty(&b.ty);
                             self.emit_error(
                                 "unsupported_operator",
                                 span,
@@ -1754,8 +1754,8 @@ impl Checker<'_> {
 
                     Operator::Lt | Operator::Le | Operator::Gt | Operator::Ge => {
                         if !both_int {
-                            let t1 = format_logic_ty(&a.ty, &self.decls);
-                            let t2 = format_logic_ty(&b.ty, &self.decls);
+                            let t1 = self.format_ty(&a.ty);
+                            let t2 = self.format_ty(&b.ty);
                             self.emit_error(
                                 "unsupported_operator",
                                 span,
@@ -1777,8 +1777,8 @@ impl Checker<'_> {
                     }
 
                     _ => {
-                        let t1 = format_logic_ty(&a.ty, &self.decls);
-                        let t2 = format_logic_ty(&b.ty, &self.decls);
+                        let t1 = self.format_ty(&a.ty);
+                        let t2 = self.format_ty(&b.ty);
                         self.emit_error(
                             "unsupported_operator",
                             span,
@@ -1790,8 +1790,8 @@ impl Checker<'_> {
             }
 
             (t1, t2) => {
-                let s1 = format_logic_ty(t1, &self.decls);
-                let s2 = format_logic_ty(t2, &self.decls);
+                let s1 = self.format_ty(t1);
+                let s2 = self.format_ty(t2);
                 self.emit_error(
                     "unsupported_operator",
                     span,
@@ -2248,7 +2248,7 @@ impl Checker<'_> {
                     let missing_count = (0..total)
                         .filter(|v| !state.seen_consts.contains_key(v))
                         .count();
-                    let tname = format_logic_ty(scrutinee_ty, &self.decls);
+                    let tname = self.format_ty(scrutinee_ty);
                     if missing_count == 0 {
                         if let Some(ws) = state.wildcard_span {
                             self.emit_warning(
@@ -2269,7 +2269,7 @@ impl Checker<'_> {
                         );
                     }
                 } else if !state.has_wildcard {
-                    let tname = format_logic_ty(scrutinee_ty, &self.decls);
+                    let tname = self.format_ty(scrutinee_ty);
                     self.emit_error(
                         "non_exhaustive_case",
                         case_span,
@@ -2281,7 +2281,7 @@ impl Checker<'_> {
             }
             other => {
                 if !state.has_wildcard {
-                    let tname = format_logic_ty(other, &self.decls);
+                    let tname = self.format_ty(other);
                     self.emit_error(
                         "non_exhaustive_case",
                         case_span,
@@ -2401,7 +2401,7 @@ impl Checker<'_> {
             ]),
             LogicTy::Invalid => None,
             other => {
-                let tname = format_logic_ty(other, &self.decls);
+                let tname = self.format_ty(other);
                 self.emit_error(
                     "type_mismatch",
                     span,
@@ -2437,7 +2437,7 @@ impl Checker<'_> {
                 let mut arm_scope = scope.child();
                 let found = variants.iter().find(|v| v.name == name.name);
                 let Some(variant) = found else {
-                    let tname = format_logic_ty(&scrutinee.ty, &self.decls);
+                    let tname = self.format_ty(&scrutinee.ty);
                     self.emit_error(
                         "unknown_variant",
                         name.span,
@@ -2451,12 +2451,12 @@ impl Checker<'_> {
                 if let Some(ds) = variant.def_span {
                     self.record_ref(name.span, ds);
                 }
-                let scrutinee_ty_str = format_logic_ty(&scrutinee.ty, &self.decls);
+                let scrutinee_ty_str = self.format_ty(&scrutinee.ty);
                 let variant_title = match &variant.payload {
                     Some(pty) => format!(
                         "{scrutinee_ty_str}.{}({})",
                         name.name,
-                        format_logic_ty(pty, &self.decls)
+                        self.format_ty(pty)
                     ),
                     None => format!("{scrutinee_ty_str}.{}", name.name),
                 };
@@ -2828,7 +2828,7 @@ impl Checker<'_> {
             }
             LogicTy::Invalid => {}
             other => {
-                let tname = format_logic_ty(other, &self.decls);
+                let tname = self.format_ty(other);
                 self.emit_error(
                     "type_mismatch",
                     span,
@@ -2842,8 +2842,8 @@ impl Checker<'_> {
         match is_assignable_to(src, dst, &self.solver) {
             Validity::Valid => {}
             Validity::Invalid => {
-                let dst_s = format_logic_ty(dst, &self.decls);
-                let src_s = format_logic_ty(src, &self.decls);
+                let dst_s = self.format_ty(dst);
+                let src_s = self.format_ty(src);
                 self.emit_error(
                     "type_mismatch",
                     span,
@@ -2851,8 +2851,8 @@ impl Checker<'_> {
                 );
             }
             Validity::Unknown => {
-                let dst_s = format_logic_ty(dst, &self.decls);
-                let src_s = format_logic_ty(src, &self.decls);
+                let dst_s = self.format_ty(dst);
+                let src_s = self.format_ty(src);
                 self.emit_error(
                     "solver_unknown",
                     span,
@@ -2908,17 +2908,21 @@ impl Checker<'_> {
                 );
             }
             TimingAssign::TimingMismatch => {
+                let target_s = self.format_timing(target);
+                let source_s = self.format_timing(source);
                 self.emit_error(
                     "timing_mismatch",
                     span,
-                    format!("Expected timing `{target}`, but got `{source}`."),
+                    format!("Expected timing `{target_s}`, but got `{source_s}`."),
                 );
             }
             TimingAssign::Unknown => {
+                let target_s = self.format_timing(target);
+                let source_s = self.format_timing(source);
                 self.emit_error(
                     "solver_unknown",
                     span,
-                    format!("Z3 solver could not prove timing `{source}` matches `{target}`."),
+                    format!("Z3 solver could not prove timing `{source_s}` matches `{target_s}`."),
                 );
             }
         }
@@ -2933,8 +2937,8 @@ impl Checker<'_> {
         match join_logic_ty(a, b, &self.solver) {
             Ok(ty) => ty,
             Err(Validity::Invalid) => {
-                let sa = format_logic_ty(a, &self.decls);
-                let sb = format_logic_ty(b, &self.decls);
+                let sa = self.format_ty(a);
+                let sb = self.format_ty(b);
                 self.emit_error(
                     "type_mismatch",
                     span,
@@ -2943,8 +2947,8 @@ impl Checker<'_> {
                 LogicTy::Invalid
             }
             Err(Validity::Unknown) => {
-                let sa = format_logic_ty(a, &self.decls);
-                let sb = format_logic_ty(b, &self.decls);
+                let sa = self.format_ty(a);
+                let sb = self.format_ty(b);
                 self.emit_error(
                     "solver_unknown",
                     span,

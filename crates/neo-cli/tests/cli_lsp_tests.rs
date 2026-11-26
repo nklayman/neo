@@ -1883,3 +1883,117 @@ fn cli_lsp_accepts_stdio_flag() {
         other => panic!("expected Command::Lsp, got {other:?}"),
     }
 }
+
+#[test]
+fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
+    let tmp = TempDir::new("lsp_symbolic_hover");
+    let src = concat!(
+        "module ArrayEx(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {\n",
+        "  input raddr(t): Bits(clog2(len)),\n",
+        "  output rdata(t): T,\n",
+        "} {\n",
+        "  logic mem(t): Array(T, len);\n",
+        "  assign rdata = mem.select(raddr);\n",
+        "}\n",
+    );
+    let path = tmp.write_file("array_ex.neo", src);
+    let uri = path_to_uri(&path);
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": uri,
+                "languageId": "neo",
+                "version": 1,
+                "text": src
+            }
+        }
+    })));
+    // Hover on `raddr` in `assign rdata = mem.select(raddr);` (line 5, col 30).
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": uri },
+            "position": { "line": 5, "character": 30 }
+        }
+    })));
+    // Hover on `rdata` in `assign rdata = mem.select(raddr);` (line 5, col 10).
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": uri },
+            "position": { "line": 5, "character": 10 }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    run_lsp_io(Cursor::new(input), &mut output).expect("run LSP session");
+    let responses = decode_lsp_messages(&output);
+
+    let raddr_val = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .and_then(|m| m.pointer("/result/contents/value"))
+        .and_then(Value::as_str)
+        .expect("hover response for `raddr`");
+    assert!(
+        raddr_val.contains("raddr: Bits(clog2(len))"),
+        "expected clean type in raddr hover, got:\n{raddr_val}"
+    );
+    assert!(
+        raddr_val.contains("timing: t (*), width: clog2(len)"),
+        "expected clean width in raddr hover, got:\n{raddr_val}"
+    );
+    assert!(
+        !raddr_val.contains('!'),
+        "unexpected Z3 fresh suffix `!` in raddr hover:\n{raddr_val}"
+    );
+
+    let rdata_val = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.pointer("/result/contents/value"))
+        .and_then(Value::as_str)
+        .expect("hover response for `rdata`");
+    assert!(
+        rdata_val.contains("rdata: T"),
+        "expected generic parameter name `T` in rdata hover, got:\n{rdata_val}"
+    );
+    assert!(
+        rdata_val.contains("timing: t (*), width: T.width"),
+        "expected clean `T.width` in rdata hover, got:\n{rdata_val}"
+    );
+    assert!(
+        !rdata_val.contains('!') && !rdata_val.contains("T#") && !rdata_val.contains("__generic_width_"),
+        "leaked internal identifier in rdata hover:\n{rdata_val}"
+    );
+}

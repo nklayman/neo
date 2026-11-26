@@ -15,7 +15,7 @@ use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, ExternalAssignTiming,
     InterfaceFieldInfo, InterfaceInstInfo, InterfaceKind, InterfaceRefInfo, LogicTy, LogicValInfo,
-    MetaVal, ModuleInstInfo, PortInfo, TypeArg, format_logic_ty,
+    MetaVal, ModuleInstInfo, PortInfo, TypeArg,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -107,7 +107,7 @@ impl Checker<'_> {
             for field in &decl.fields {
                 let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
                 this.check_type_for_recursion(&fty, field.span);
-                let fty_str = format_logic_ty(&fty, &this.decls);
+                let fty_str = this.format_ty(&fty);
                 let width_suffix = this
                     .compute_bit_width_silent(&fty)
                     .map(|w| format!(", width: {w}"))
@@ -126,7 +126,7 @@ impl Checker<'_> {
             let mut getter_ret_tys: Vec<(String, LogicTy, Span)> = Vec::new();
             for getter in &decl.getters {
                 let gty = this.resolve_logic_type_opt(getter.ty.as_ref(), &param_scope);
-                let gty_str = format_logic_ty(&gty, &this.decls);
+                let gty_str = this.format_ty(&gty);
                 let width_suffix = this
                     .compute_bit_width_silent(&gty)
                     .map(|w| format!(", width: {w}"))
@@ -306,7 +306,7 @@ impl Checker<'_> {
                 if let Some(ref payload) = variant.payload {
                     let pty = this.resolve_logic_type(payload, &param_scope);
                     this.check_type_for_recursion(&pty, variant.span);
-                    let pty_str = format_logic_ty(&pty, &this.decls);
+                    let pty_str = this.format_ty(&pty);
                     this.record_hover(
                         variant.name.span,
                         format!("{}.{}({pty_str})", decl.name.name, variant.name.name),
@@ -351,7 +351,7 @@ impl Checker<'_> {
                 let timing = this.resolve_timing_expr(&field.timing, &param_scope);
                 let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
                 let dir = if field.is_output { "output" } else { "input" };
-                let fty_str = format_logic_ty(&fty, &this.decls);
+                let fty_str = this.format_ty(&fty);
                 let detail = this.format_logic_val_detail(&fty, &timing);
                 this.record_hover(
                     field.name.span,
@@ -415,7 +415,7 @@ impl Checker<'_> {
                         let t = this.resolve_timing_expr(timing, &mod_scope);
                         let lty = this.resolve_logic_type_opt(ty.as_ref(), &mod_scope);
                         let dir = if *is_output { "output" } else { "input" };
-                        let ty_str = format_logic_ty(&lty, &this.decls);
+                        let ty_str = this.format_ty(&lty);
                         let detail = this.format_logic_val_detail(&lty, &t);
                         this.record_hover(
                             name.span,
@@ -688,7 +688,12 @@ impl Checker<'_> {
                 }
                 "LogicType" => {
                     let gid = self.fresh_generic();
-                    let w = self.ctx.int_const(&format!("__generic_width_{gid}"));
+                    self.generic_names.insert(gid, param.name.name.clone());
+                    let w = crate::types::generic_width_expr(
+                        &self.ctx,
+                        gid,
+                        Some(&param.name.name),
+                    );
                     let zero = self.ctx.int_val(0);
                     self.solver.assert(&w.ge(&zero));
                     let ty = LogicTy::Generic(gid);
@@ -1717,7 +1722,7 @@ impl Checker<'_> {
         if lty == LogicTy::Clock {
             val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
         }
-        let ty_str = format_logic_ty(&lty, &self.decls);
+        let ty_str = self.format_ty(&lty);
         let detail = self.format_logic_val_detail(&lty, &t);
         self.record_hover(name.span, format!("logic {}: {ty_str}", name.name), detail);
         let meta_val = MetaVal::LogicVal(val_info.clone());
