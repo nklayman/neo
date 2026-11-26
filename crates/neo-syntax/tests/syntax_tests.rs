@@ -738,3 +738,240 @@ fn trailing_expression_in_module_body_and_recovery_cases() {
     let res = parse_file(FileId(0), malformed);
     assert!(!res.diagnostics.is_empty());
 }
+
+#[test]
+fn utf8_bom_prefix_lexes_and_parses_cleanly() {
+    let src = "\u{FEFF}pub enum Flag { Off = 0, On = 1 }\n";
+    let lexed = lex(FileId(0), src);
+    assert!(lexed.diagnostics.is_empty(), "{:?}", lexed.diagnostics);
+    assert_eq!(lexed.tokens[0].kind, TokenKind::Keyword(Keyword::Pub));
+    assert_eq!(slice(src, lexed.tokens[0].span), "pub");
+
+    let parsed = parse_file(FileId(0), src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert!(matches!(
+        parsed.ast.find_item("Flag"),
+        Some(TopLevelItem::Enum(e)) if e.is_public && e.variants.len() == 2
+    ));
+
+    // BOM-only file
+    let bom_only = "\u{FEFF}";
+    let empty_res = parse_file(FileId(1), bom_only);
+    assert!(empty_res.diagnostics.is_empty());
+    assert!(empty_res.ast.items.is_empty());
+}
+
+#[test]
+fn seq_bit_select_lhs_vs_clocked_block() {
+    let src = r#"
+module M() {} {
+  seq q{0} = d;
+  seq q{7:0} = d;
+  seq q{7, 3:0} = d;
+  seq q{0}.field = d;
+  seq clk {
+    q = d;
+  }
+  seq clk2 {
+    logic x: Int(8) = 0;
+    q{0} = d;
+  }
+}
+"#;
+    let parsed = parse_file(FileId(0), src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    let TopLevelItem::Module(m) = &parsed.ast.items[0] else {
+        panic!("expected module M");
+    };
+    assert_eq!(m.body.stmts.len(), 6);
+
+    // `seq q{0} = d;` -> clock is None, body is Assign(BitSelect(q, [0]), d)
+    assert!(matches!(
+        &m.body.stmts[0],
+        Stmt::Seq {
+            clock: None,
+            body: Expr::Assign { lhs, .. },
+            ..
+        } if matches!(lhs.as_ref(), Expr::BitSelect { base, ranges, .. }
+            if matches!(base.as_ref(), Expr::Ident(id) if id.name == "q") && ranges.len() == 1)
+    ));
+
+    // `seq q{7:0} = d;` -> clock is None, BitSelect with range
+    assert!(matches!(
+        &m.body.stmts[1],
+        Stmt::Seq {
+            clock: None,
+            body: Expr::Assign { lhs, .. },
+            ..
+        } if matches!(lhs.as_ref(), Expr::BitSelect { ranges, .. }
+            if ranges.len() == 1 && ranges[0].lsb.is_some())
+    ));
+
+    // `seq q{7, 3:0} = d;` -> clock is None, BitSelect with 2 ranges
+    assert!(matches!(
+        &m.body.stmts[2],
+        Stmt::Seq {
+            clock: None,
+            body: Expr::Assign { lhs, .. },
+            ..
+        } if matches!(lhs.as_ref(), Expr::BitSelect { ranges, .. } if ranges.len() == 2)
+    ));
+
+    // `seq q{0}.field = d;` -> clock is None, FieldAccess on BitSelect
+    assert!(matches!(
+        &m.body.stmts[3],
+        Stmt::Seq {
+            clock: None,
+            body: Expr::Assign { lhs, .. },
+            ..
+        } if matches!(lhs.as_ref(), Expr::FieldAccess { base: Some(b), .. }
+            if matches!(b.as_ref(), Expr::BitSelect { .. }))
+    ));
+
+    // `seq clk { q = d; }` -> clock is Some("clk"), body is Block
+    assert!(matches!(
+        &m.body.stmts[4],
+        Stmt::Seq {
+            clock: Some(clk),
+            body: Expr::Block(_),
+            ..
+        } if clk.name == "clk"
+    ));
+
+    // `seq clk2 { logic x: Int(8) = 0; q{0} = d; }` -> clock is Some("clk2"), body is Block
+    assert!(matches!(
+        &m.body.stmts[5],
+        Stmt::Seq {
+            clock: Some(clk),
+            body: Expr::Block(b),
+            ..
+        } if clk.name == "clk2" && b.stmts.len() == 2
+    ));
+}
+
+#[test]
+fn deep_nesting_returns_clean_error_and_else_if_and_flat_chains_succeed() {
+    // 1,000 nested `(` -> clean `max_nesting_depth_exceeded`, no stack overflow
+    let deep_parens = format!(
+        "module M() {{}} {{ assign x = {}1{}; }}",
+        "(".repeat(1000),
+        ")".repeat(1000)
+    );
+    let res_parens = parse_file(FileId(0), &deep_parens);
+    assert!(
+        res_parens
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "max_nesting_depth_exceeded"),
+        "expected max_nesting_depth_exceeded, got {:?}",
+        res_parens.diagnostics
+    );
+
+    // 1,000 nested `{` -> clean `max_nesting_depth_exceeded`, no stack overflow
+    let deep_braces = format!(
+        "module M() {{}} {{ assign x = {}1{}; }}",
+        "{ ".repeat(1000),
+        " }".repeat(1000)
+    );
+    let res_braces = parse_file(FileId(1), &deep_braces);
+    assert!(
+        res_braces
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "max_nesting_depth_exceeded"),
+        "expected max_nesting_depth_exceeded, got {:?}",
+        res_braces.diagnostics
+    );
+
+    // 1,000-branch `else if` decoder parses cleanly with 0 diagnostics
+    let mut else_if = String::from("module M() {} { comb { if sel == 0 { out = 0; }");
+    for i in 1..1000 {
+        else_if.push_str(&format!(" else if sel == {i} {{ out = {i}; }}"));
+    }
+    else_if.push_str(" else { out = 1000; }; } }");
+    let res_if = parse_file(FileId(2), &else_if);
+    assert!(
+        res_if.diagnostics.is_empty(),
+        "expected 0 diagnostics for 1000-branch else-if, got {:?}",
+        res_if.diagnostics
+    );
+
+    // 1,200-term flat binary expression `a + a + ... + a` parses cleanly iteratively
+    let mut flat_chain = String::from("module M() {} { assign x = a");
+    for _ in 0..1200 {
+        flat_chain.push_str(" + a");
+    }
+    flat_chain.push_str("; }");
+    let res_flat = parse_file(FileId(3), &flat_chain);
+    assert!(
+        res_flat.diagnostics.is_empty(),
+        "expected 0 diagnostics for flat binary chain, got {:?}",
+        res_flat.diagnostics
+    );
+}
+
+#[test]
+fn unclosed_parens_do_not_cause_quadratic_lookahead() {
+    let mut src = String::from("module M() {} {\n");
+    for _ in 0..2000 {
+        src.push_str("  assign x = (a;\n");
+    }
+    src.push_str("}\n");
+
+    let start = std::time::Instant::now();
+    let res = parse_file(FileId(0), &src);
+    let elapsed = start.elapsed();
+
+    assert!(!res.diagnostics.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "parsing 2,000 unclosed parens took {elapsed:?} (expected <200ms)"
+    );
+}
+
+#[test]
+fn invalid_unary_plus_minus_emits_single_error_and_bitnot_is_not_mis_parsed_as_unary_lhs() {
+    // `assign x = + 1;` and `assign x = - 1;` must each emit EXACTLY ONE diagnostic
+    for expr in ["+ 1", "- 1"] {
+        let src = format!("module M() {{}} {{ assign x = {expr}; }}");
+        let parsed = parse_file(FileId(0), &src);
+        assert_eq!(
+            parsed.diagnostics.len(),
+            1,
+            "expected exactly 1 diagnostic for `{expr}`, got {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(parsed.diagnostics[0].code, "invalid_unary_operator");
+    }
+
+    // Explicit `a ~ b` test asserting no `Unary(~, a)` misparse
+    let src = "module M() {} { assign x = a ~ b; }";
+    let parsed = parse_file(FileId(1), src);
+    assert!(
+        !parsed.diagnostics.is_empty(),
+        "expected error diagnostic for `a ~ b`"
+    );
+    let TopLevelItem::Module(m) = &parsed.ast.items[0] else {
+        panic!("expected module M");
+    };
+    let Stmt::Assign {
+        body: AssignBody::Expr(Expr::Assign { rhs, .. }),
+        ..
+    } = &m.body.stmts[0]
+    else {
+        panic!("expected assign statement");
+    };
+    assert!(
+        !matches!(
+            rhs.as_ref(),
+            Expr::Unary {
+                op: Operator::BitNot,
+                operand,
+                ..
+            } if matches!(operand.as_ref(), Expr::Ident(id) if id.name == "a")
+        ),
+        "`a ~ b` must not misparse as `Unary(~, a)`, got {rhs:?}"
+    );
+    assert!(matches!(rhs.as_ref(), Expr::Ident(id) if id.name == "a"));
+}

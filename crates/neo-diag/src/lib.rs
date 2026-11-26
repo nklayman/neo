@@ -166,9 +166,24 @@ pub struct SourceFile {
 impl SourceFile {
     pub fn new(id: FileId, name: impl Into<String>, path: Option<PathBuf>, text: String) -> Self {
         let mut line_starts = vec![0];
-        for (idx, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(idx + 1);
+        let bytes = text.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'\n' => {
+                    line_starts.push(idx + 1);
+                    idx += 1;
+                }
+                b'\r' => {
+                    if bytes.get(idx + 1) == Some(&b'\n') {
+                        line_starts.push(idx + 2);
+                        idx += 2;
+                    } else {
+                        line_starts.push(idx + 1);
+                        idx += 1;
+                    }
+                }
+                _ => idx += 1,
             }
         }
         Self {
@@ -429,11 +444,64 @@ mod tests {
     #[test]
     fn utf16_roundtrip_handles_multibyte_chars() {
         let mut db = SourceDb::new();
-        let f = db.add_file("u.neo", None, "// café 🚀\nlet a = 1;\n");
+        let f = db.add_file("u.neo", None, "// café 🚀 end\nlet a = 1;\n");
         let file = db.get(f).unwrap();
         let pos = file.line_col(file.text.find("let").unwrap());
         assert_eq!(pos.line, 1);
         assert_eq!(pos.col, 0);
         assert_eq!(file.offset_from_utf16(0, 7), "// café".len());
+
+        // Offset after the 4-byte non-BMP emoji `🚀` (1 Unicode scalar, 2 UTF-16 code units).
+        let end_offset = file.text.find("end").unwrap();
+        let end_pos = file.line_col(end_offset);
+        assert_eq!(end_pos.line, 0);
+        assert_eq!(end_pos.col, 10);
+        assert_eq!(end_pos.utf16_col, 11);
+        assert_ne!(end_pos.utf16_col, end_pos.col);
+        assert_eq!(file.offset_from_utf16(0, end_pos.utf16_col), end_offset);
+    }
+
+    #[test]
+    fn cr_only_and_crlf_line_endings_report_accurate_line_col() {
+        let mut db = SourceDb::new();
+        let f_cr = db.add_file("cr.neo", None, "line0\rline1\rline2");
+        let cr = db.get(f_cr).unwrap();
+        assert_eq!(cr.line_count(), 3);
+        assert_eq!(cr.line_text(0), "line0");
+        assert_eq!(cr.line_text(1), "line1");
+        assert_eq!(cr.line_text(2), "line2");
+
+        let off1 = cr.text.find("line1").unwrap();
+        assert_eq!(
+            cr.line_col(off1 + 3),
+            LineCol {
+                line: 1,
+                col: 3,
+                utf16_col: 3,
+            }
+        );
+        let off2 = cr.text.find("line2").unwrap();
+        assert_eq!(
+            cr.line_col(off2),
+            LineCol {
+                line: 2,
+                col: 0,
+                utf16_col: 0,
+            }
+        );
+        assert_eq!(cr.offset_from_utf16(2, 0), off2);
+
+        // Mixed CRLF, standalone CR, and LF
+        let f_mix = db.add_file("mix.neo", None, "a\r\nb\rc\r\r\nd");
+        let mix = db.get(f_mix).unwrap();
+        assert_eq!(mix.line_count(), 5);
+        assert_eq!(mix.line_text(0), "a");
+        assert_eq!(mix.line_text(1), "b");
+        assert_eq!(mix.line_text(2), "c");
+        assert_eq!(mix.line_text(3), "");
+        assert_eq!(mix.line_text(4), "d");
+        let off_d = mix.text.find('d').unwrap();
+        assert_eq!(mix.line_col(off_d).line, 4);
+        assert_eq!(mix.line_col(off_d).col, 0);
     }
 }

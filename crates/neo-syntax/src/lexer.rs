@@ -39,11 +39,16 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(file: FileId, src: &'a str) -> Self {
+        let pos = if src.starts_with('\u{FEFF}') {
+            '\u{FEFF}'.len_utf8()
+        } else {
+            0
+        };
         Self {
             file,
             src,
             bytes: src.as_bytes(),
-            pos: 0,
+            pos,
             diagnostics: Vec::new(),
         }
     }

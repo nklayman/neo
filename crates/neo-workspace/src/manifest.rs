@@ -1,10 +1,50 @@
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::source::{SourceProvider, normalize_lexical_path};
 
 pub const MANIFEST_FILE_NAME: &str = "neo.toml";
+
+/// Checks whether `candidate` (after lexical normalization) stays within `dir`.
+/// When `allow_equal` is `false`, `candidate == dir` is rejected.
+fn is_within_dir(candidate: &Path, dir: &Path, allow_equal: bool) -> bool {
+    let norm_cand = normalize_lexical_path(candidate);
+    let norm_dir = normalize_lexical_path(dir);
+    if norm_dir == Path::new(".") {
+        if norm_cand.is_absolute()
+            || matches!(norm_cand.components().next(), Some(Component::ParentDir))
+        {
+            return false;
+        }
+        allow_equal || norm_cand != Path::new(".")
+    } else {
+        norm_cand.starts_with(&norm_dir) && (allow_equal || norm_cand != norm_dir)
+    }
+}
+
+fn validate_manifest_path(
+    manifest_path: &Path,
+    project_dir: &Path,
+    field: &str,
+    raw: &str,
+    resolved: &Path,
+    allow_equal: bool,
+) -> Result<(), ManifestError> {
+    let lexical = normalize_lexical_path(&project_dir.join(raw));
+    if !is_within_dir(&lexical, project_dir, allow_equal)
+        || !is_within_dir(resolved, project_dir, allow_equal)
+    {
+        return Err(ManifestError::InvalidSchema {
+            path: manifest_path.to_path_buf(),
+            message: format!(
+                "`{field}` path `{raw}` must stay within project directory `{}`",
+                project_dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// Parsed contents of a `neo.toml` project manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,7 +89,7 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 impl ProjectManifest {
-    /// Parses a `neo.toml` string, rejecting top-level `root`/`entry` keys and malformed TOML.
+    /// Parses a `neo.toml` string, rejecting unknown keys, malformed TOML, and escaping paths.
     pub fn parse(path: &Path, source: &str) -> Result<Self, ManifestError> {
         let table: toml::Table =
             toml::from_str(source).map_err(|err| ManifestError::ParseError {
@@ -57,16 +97,30 @@ impl ProjectManifest {
                 message: err.to_string(),
             })?;
 
-        for forbidden in ["root", "entry"] {
-            if table.contains_key(forbidden) {
+        for key in table.keys() {
+            if matches!(key.as_str(), "root" | "entry") {
                 return Err(ManifestError::InvalidSchema {
                     path: path.to_path_buf(),
                     message: format!(
-                        "top-level key `{forbidden}` is not allowed; move it under `[project]`"
+                        "top-level key `{key}` is not allowed; move it under `[project]`"
+                    ),
+                });
+            }
+            if key != "project" {
+                return Err(ManifestError::InvalidSchema {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "unknown top-level key `{key}` in manifest; only `[project]` is supported"
                     ),
                 });
             }
         }
+
+        let manifest_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(normalize_lexical_path)
+            .unwrap_or_else(|| PathBuf::from("."));
 
         let mut manifest = ProjectManifest::default();
 
@@ -78,6 +132,17 @@ impl ProjectManifest {
                         path: path.to_path_buf(),
                         message: "`project` must be a TOML table".to_string(),
                     })?;
+
+            for key in project_table.keys() {
+                if !matches!(key.as_str(), "root" | "entry") {
+                    return Err(ManifestError::InvalidSchema {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "unknown key `project.{key}` in manifest; supported keys are `root` and `entry`"
+                        ),
+                    });
+                }
+            }
 
             if let Some(root_val) = project_table.get("root") {
                 let root_str = root_val
@@ -92,6 +157,15 @@ impl ProjectManifest {
                         message: "`project.root` must not be empty".to_string(),
                     });
                 }
+                let lexical_root = normalize_lexical_path(&manifest_dir.join(root_str));
+                validate_manifest_path(
+                    path,
+                    &manifest_dir,
+                    "project.root",
+                    root_str,
+                    &lexical_root,
+                    true,
+                )?;
                 manifest.root = Some(root_str.to_string());
             }
 
@@ -109,6 +183,15 @@ impl ProjectManifest {
                         message: "`project.entry` must not be empty".to_string(),
                     });
                 }
+                let lexical_entry = normalize_lexical_path(&manifest_dir.join(entry_str));
+                validate_manifest_path(
+                    path,
+                    &manifest_dir,
+                    "project.entry",
+                    entry_str,
+                    &lexical_entry,
+                    false,
+                )?;
                 manifest.entry = Some(entry_str.to_string());
             }
         }
@@ -182,20 +265,51 @@ pub fn discover_project(
             })?;
         let manifest = ProjectManifest::parse(&manifest_path, &text)?;
 
+        // Enforce that resolved `root` and `entry` paths in `neo.toml` stay within `manifest_dir`
+        // (including after canonicalization, to prevent symlink escapes).
+        let validated_manifest_root = match &manifest.root {
+            Some(rel) => {
+                let resolved = resolve_path(manifest_dir.join(rel));
+                validate_manifest_path(
+                    &manifest_path,
+                    &manifest_dir,
+                    "project.root",
+                    rel,
+                    &resolved,
+                    true,
+                )?;
+                Some(resolved)
+            }
+            None => None,
+        };
+        let validated_manifest_entry = match &manifest.entry {
+            Some(rel) => {
+                let resolved = resolve_path(manifest_dir.join(rel));
+                validate_manifest_path(
+                    &manifest_path,
+                    &manifest_dir,
+                    "project.entry",
+                    rel,
+                    &resolved,
+                    false,
+                )?;
+                Some(resolved)
+            }
+            None => None,
+        };
+
         let root_dir = if let Some(override_root) = root_override {
             resolve_path(override_root.to_path_buf())
+        } else if let Some(manifest_root) = validated_manifest_root {
+            manifest_root
         } else {
-            let raw_root = match &manifest.root {
-                Some(rel) => manifest_dir.join(rel),
-                None => manifest_dir.join("src"),
-            };
-            resolve_path(raw_root)
+            resolve_path(manifest_dir.join("src"))
         };
 
         let entry_file = if target_is_source_file {
             Some(resolved_target)
-        } else if let Some(rel_entry) = &manifest.entry {
-            Some(resolve_path(manifest_dir.join(rel_entry)))
+        } else if let Some(manifest_entry) = validated_manifest_entry {
+            Some(manifest_entry)
         } else {
             let default_entry = root_dir.join("main.neo");
             if provider.exists(&default_entry) && !provider.is_dir(&default_entry) {

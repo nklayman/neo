@@ -376,6 +376,12 @@ impl Workspace {
                     }
                 }
                 Err(err) => {
+                    if let ImportResolveError::NotFound { ref path } = err {
+                        let expected = normalize_lexical_path(path);
+                        if !direct_deps.iter().any(|p| p == &expected) {
+                            direct_deps.push(expected);
+                        }
+                    }
                     let message =
                         format_import_resolve_error(&module_display, &err, &state.canon_root);
                     let diag =
@@ -438,6 +444,9 @@ impl Workspace {
             for old_dep in old_deps {
                 if let Some(rev) = self.reverse_deps.get_mut(&old_dep) {
                     rev.retain(|p| p != importer);
+                    if rev.is_empty() {
+                        self.reverse_deps.remove(&old_dep);
+                    }
                 }
             }
         }
@@ -1088,6 +1097,48 @@ mod tests {
         assert!(err3.to_string().contains("entry"));
     }
 
+    #[test]
+    fn manifest_rejects_unknown_keys_and_escaping_paths() {
+        // Unknown key inside `[project]` (e.g. typo `entyr`)
+        let provider_typo = MemorySourceProvider::new()
+            .with_file("/proj/neo.toml", "[project]\nentyr = \"src/main.neo\"\n")
+            .with_file("/proj/src/main.neo", "");
+        let err_typo = discover_project(Path::new("/proj"), &provider_typo, None).unwrap_err();
+        assert!(matches!(err_typo, ManifestError::InvalidSchema { .. }));
+        assert!(err_typo.to_string().contains("entyr"));
+
+        // Unknown top-level key/section
+        let provider_top = MemorySourceProvider::new()
+            .with_file("/proj/neo.toml", "[workspace]\nmembers = []\n")
+            .with_file("/proj/src/main.neo", "");
+        let err_top = discover_project(Path::new("/proj"), &provider_top, None).unwrap_err();
+        assert!(matches!(err_top, ManifestError::InvalidSchema { .. }));
+        assert!(err_top.to_string().contains("workspace"));
+
+        // Absolute escaping `root = "/"`
+        let provider_abs_root = MemorySourceProvider::new()
+            .with_file("/proj/neo.toml", "[project]\nroot = \"/\"\n")
+            .with_file("/proj/src/main.neo", "");
+        let err_root = discover_project(Path::new("/proj"), &provider_abs_root, None).unwrap_err();
+        assert!(matches!(err_root, ManifestError::InvalidSchema { .. }));
+
+        // `..` escaping `entry = "../../etc/passwd"`
+        let provider_esc_entry = MemorySourceProvider::new()
+            .with_file("/proj/neo.toml", "[project]\nentry = \"../../etc/passwd\"\n")
+            .with_file("/proj/src/main.neo", "");
+        let err_entry =
+            discover_project(Path::new("/proj"), &provider_esc_entry, None).unwrap_err();
+        assert!(matches!(err_entry, ManifestError::InvalidSchema { .. }));
+
+        // `..` escaping `root = "../other"`
+        let provider_esc_root = MemorySourceProvider::new()
+            .with_file("/proj/neo.toml", "[project]\nroot = \"../other\"\n")
+            .with_file("/proj/src/main.neo", "");
+        let err_esc_root =
+            discover_project(Path::new("/proj"), &provider_esc_root, None).unwrap_err();
+        assert!(matches!(err_esc_root, ManifestError::InvalidSchema { .. }));
+    }
+
     // -------------------------------------------------------------------------
     // 2. Module-path resolution (self::, super::, root-relative, escapes)
     // -------------------------------------------------------------------------
@@ -1295,6 +1346,53 @@ mod tests {
         assert_eq!(prog.diagnostics.len(), 1);
         assert_eq!(prog.diagnostics[0].code, "import_not_found");
         assert!(prog.resolved_imports[&(prog.entry_file, 0)].is_err());
+    }
+
+    #[test]
+    fn affected_files_tracks_unresolved_import_until_file_is_created() {
+        let base = MemorySourceProvider::new()
+            .with_file("/proj/src/main.neo", "import mid::M;\npub enum Top { T = 0 }\n")
+            .with_file(
+                "/proj/src/mid.neo",
+                "import sub::missing::Foo;\npub enum M { M = 0 }\n",
+            );
+        let mut overlay = OverlaySourceProvider::new(base);
+        let mut ws = Workspace::new();
+
+        // Initial load fails to find `sub/missing.neo`.
+        let prog1 = ws
+            .load_program(
+                Path::new("/proj/src/main.neo"),
+                Path::new("/proj/src"),
+                &overlay,
+            )
+            .unwrap();
+        assert_eq!(prog1.diagnostics.len(), 1);
+        assert_eq!(prog1.diagnostics[0].code, "import_not_found");
+
+        // When the missing file is later created, `affected_files` must return both
+        // its direct importer (`mid.neo`) and transitive importer (`main.neo`).
+        let created = Path::new("/proj/src/sub/missing.neo");
+        assert_eq!(
+            ws.affected_files(created),
+            vec![
+                PathBuf::from("/proj/src/sub/missing.neo"),
+                PathBuf::from("/proj/src/mid.neo"),
+                PathBuf::from("/proj/src/main.neo"),
+            ]
+        );
+
+        // Creating the file via overlay and reloading clears `import_not_found`.
+        overlay.set_overlay(created, "pub enum Foo { A = 0 }\n");
+        let prog2 = ws
+            .load_program(
+                Path::new("/proj/src/main.neo"),
+                Path::new("/proj/src"),
+                &overlay,
+            )
+            .unwrap();
+        assert!(prog2.diagnostics.is_empty(), "{:?}", prog2.diagnostics);
+        assert_eq!(prog2.files.len(), 3);
     }
 
     // -------------------------------------------------------------------------

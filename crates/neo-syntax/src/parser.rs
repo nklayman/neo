@@ -18,10 +18,13 @@ pub fn parse_file(file: FileId, source: &str) -> ParseResult {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 256;
+
 struct Parser {
     file: FileId,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -31,6 +34,7 @@ impl Parser {
             file,
             tokens,
             pos: 0,
+            depth: 0,
             diagnostics,
         }
     }
@@ -192,29 +196,153 @@ impl Parser {
         ));
     }
 
-    /// Look ahead past balanced parentheses (assuming the opening `(` was just
-    /// consumed) and check whether the immediately following token is `symbol`.
-    /// Because lexing is already complete, this never duplicates lexical errors.
-    fn is_after_paren(&self, symbol: Symbol) -> bool {
+    /// Look ahead from just after `(` to determine if this starts a lambda
+    /// parameter list `([ident (, ident)* [,]?]) =>`.
+    /// Bails out immediately on any token not valid in a lambda parameter list
+    /// so unclosed `(` never causes quadratic scanning.
+    fn is_lambda_start(&self) -> bool {
         let mut idx = self.pos;
-        let mut depth = 1usize;
         while let Some(tok) = self.tokens.get(idx) {
-            if matches!(tok.kind, TokenKind::Eof) {
-                return false;
-            }
-            if depth == 0 {
-                return matches!(tok.kind, TokenKind::Symbol(s) if s == symbol);
-            }
-            if let TokenKind::Symbol(sym) = tok.kind {
-                if sym == Symbol::LParen {
-                    depth += 1;
-                } else if sym == Symbol::RParen {
-                    depth -= 1;
+            match tok.kind {
+                TokenKind::Ident(_) | TokenKind::Symbol(Symbol::Comma) => {
+                    idx += 1;
                 }
+                TokenKind::Symbol(Symbol::RParen) => {
+                    return matches!(
+                        self.tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::Symbol(Symbol::FatArrow))
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Look ahead when parsing `seq <ident> { ... }` to distinguish a bit-select
+    /// expression (e.g. `seq q{0} = d;` or `seq q{7:0} = d;`) from a clocked block
+    /// (`seq clk { stmt; }`).
+    ///
+    /// Assumes `self.current()` is `Ident` and `self.peek_kind(1)` is `{`.
+    fn is_seq_ident_bit_select(&self) -> bool {
+        let mut idx = self.pos + 2;
+        let mut brace_depth = 1usize;
+        let mut inner_delim_depth = 0usize;
+        let mut ternary_depth = 0usize;
+        let mut has_bit_select_punct = false;
+
+        while let Some(tok) = self.tokens.get(idx) {
+            match &tok.kind {
+                TokenKind::Eof => return false,
+                TokenKind::Symbol(Symbol::LBrace) => {
+                    brace_depth += 1;
+                }
+                TokenKind::Symbol(Symbol::RBrace) => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        let next_kind = self
+                            .tokens
+                            .get(idx + 1)
+                            .map(|t| &t.kind)
+                            .unwrap_or(&TokenKind::Eof);
+                        let continues_expr = match next_kind {
+                            TokenKind::Operator(op) => !op.is_unary_only(),
+                            TokenKind::Symbol(
+                                Symbol::Dot
+                                | Symbol::LBracket
+                                | Symbol::LParen
+                                | Symbol::LBrace
+                                | Symbol::Hash
+                                | Symbol::Question,
+                            ) => true,
+                            _ => false,
+                        };
+                        return continues_expr || has_bit_select_punct;
+                    }
+                }
+                TokenKind::Symbol(Symbol::LParen | Symbol::LBracket) => {
+                    if brace_depth == 1 {
+                        inner_delim_depth += 1;
+                    }
+                }
+                TokenKind::Symbol(Symbol::RParen | Symbol::RBracket) => {
+                    if brace_depth == 1 {
+                        inner_delim_depth = inner_delim_depth.saturating_sub(1);
+                    }
+                }
+                _ if brace_depth == 1 && inner_delim_depth == 0 => match tok.kind {
+                    // Block-only constructs cannot appear at top level of a bit-select.
+                    TokenKind::Symbol(Symbol::Semicolon)
+                    | TokenKind::Operator(Operator::Assign)
+                    | TokenKind::Keyword(
+                        Keyword::Logic
+                            | Keyword::Assign
+                            | Keyword::Comb
+                            | Keyword::Seq
+                            | Keyword::Mod
+                            | Keyword::Let,
+                    ) => return false,
+                    TokenKind::Symbol(Symbol::Question) => {
+                        ternary_depth += 1;
+                    }
+                    TokenKind::Symbol(Symbol::Colon) => {
+                        if ternary_depth > 0 {
+                            ternary_depth -= 1;
+                        } else {
+                            has_bit_select_punct = true;
+                        }
+                    }
+                    TokenKind::Symbol(Symbol::Comma) => {
+                        has_bit_select_punct = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
             idx += 1;
         }
         false
+    }
+
+    /// Emit `max_nesting_depth_exceeded` and iteratively skip over the deeply nested
+    /// construct so unwinding finishes cleanly without cascading errors or stack overflow.
+    fn handle_depth_exceeded(&mut self) -> Expr {
+        let span = self.current().span;
+        self.diagnostics.push(Diagnostic::error(
+            "max_nesting_depth_exceeded",
+            span,
+            format!("Maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded."),
+        ));
+        if let TokenKind::Symbol(sym) = self.current().kind
+            && let Some(close) = sym.matching_close()
+        {
+            self.advance();
+            let mut stack = vec![close];
+            while !self.is_eof() && !stack.is_empty() {
+                if let TokenKind::Symbol(s) = self.current().kind {
+                    if let Some(c) = s.matching_close() {
+                        stack.push(c);
+                    } else if s.is_closing_delimiter()
+                        && let Some(idx) = stack.iter().rposition(|&c| c == s)
+                    {
+                        stack.truncate(idx);
+                    }
+                }
+                self.advance();
+            }
+        } else {
+            let skipped = self.take_until(&[
+                Symbol::Semicolon,
+                Symbol::RBrace,
+                Symbol::RParen,
+                Symbol::RBracket,
+                Symbol::Comma,
+            ]);
+            if skipped.is_empty() && !self.is_eof() {
+                self.advance();
+            }
+        }
+        Expr::Error(span)
     }
 
     /// Consume tokens until a terminator in `terminators` is encountered at
@@ -1066,19 +1194,20 @@ impl Parser {
             Keyword::Seq => {
                 self.advance();
                 let clock = if matches!(self.current().kind, TokenKind::Ident(_))
-                    && !matches!(
-                        self.peek_kind(1),
+                    && match self.peek_kind(1) {
                         TokenKind::Operator(_)
-                            | TokenKind::Symbol(
-                                Symbol::Dot
-                                    | Symbol::LBracket
-                                    | Symbol::LParen
-                                    | Symbol::Hash
-                                    | Symbol::Semicolon
-                                    | Symbol::RBrace
-                                    | Symbol::Question
-                            )
-                    ) {
+                        | TokenKind::Symbol(
+                            Symbol::Dot
+                                | Symbol::LBracket
+                                | Symbol::LParen
+                                | Symbol::Hash
+                                | Symbol::Semicolon
+                                | Symbol::RBrace
+                                | Symbol::Question,
+                        ) => false,
+                        TokenKind::Symbol(Symbol::LBrace) => !self.is_seq_ident_bit_select(),
+                        _ => true,
+                    } {
                     self.take_if_ident()
                 } else {
                     None
@@ -1185,6 +1314,7 @@ impl Parser {
         }
     }
 
+    #[inline(always)]
     fn parse_expression(&mut self) -> Expr {
         self.parse_expression_opts(false, false, None)
     }
@@ -1195,6 +1325,11 @@ impl Parser {
         stop_at_assign: bool,
         prev_op: Option<Operator>,
     ) -> Expr {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return self.handle_depth_exceeded();
+        }
+        self.depth += 1;
+
         let mut left = self.parse_inner_expression(stop_at_brace);
 
         while let Some(op) = self.current_operator() {
@@ -1216,92 +1351,126 @@ impl Parser {
 
             self.advance();
             let right = self.parse_expression_opts(stop_at_brace, stop_at_assign, Some(op));
-            let span = left.span().merge(right.span());
-            left = if op == Operator::Assign {
-                Expr::Assign {
-                    lhs: Box::new(left),
-                    rhs: Box::new(right),
-                    span,
-                }
-            } else {
-                Expr::Binary {
-                    op,
-                    lhs: Box::new(left),
-                    rhs: Box::new(right),
-                    span,
-                }
-            };
-
-            if prec == Precedence::Ambiguous {
-                let msg = match prev_op {
-                    Some(prev) => format!(
-                        "Precedence between `{prev}` and `{op}` is ambiguous; use parentheses to clarify."
-                    ),
-                    None => format!("The operator `{op}` is ambiguous in this context."),
-                };
-                self.diagnostics.push(Diagnostic::error(
-                    "ambiguous_operator_precedence",
-                    left.span(),
-                    msg,
-                ));
-            }
+            left = self.build_binary_or_assign(left, op, right, prec, prev_op);
         }
 
         // Ternary `cond ? then_expr : else_expr`
         if (prev_op.is_none() || prev_op == Some(Operator::Assign))
             && self.take_if_symbol(Symbol::Question)
         {
-            let then_expr = self.parse_expression();
-            self.require_symbol(Symbol::Colon);
-            let else_expr = self.parse_expression_opts(stop_at_brace, stop_at_assign, None);
-            let span = left.span().merge(else_expr.span());
-            left = Expr::Ternary {
-                cond: Box::new(left),
-                then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
-                span,
-            };
+            left = self.parse_ternary_tail(left, stop_at_brace, stop_at_assign);
         }
 
+        self.depth -= 1;
         left
+    }
+
+    #[inline(never)]
+    fn build_binary_or_assign(
+        &mut self,
+        left: Expr,
+        op: Operator,
+        right: Expr,
+        prec: Precedence,
+        prev_op: Option<Operator>,
+    ) -> Expr {
+        let span = left.span().merge(right.span());
+        let expr = if op == Operator::Assign {
+            Expr::Assign {
+                lhs: Box::new(left),
+                rhs: Box::new(right),
+                span,
+            }
+        } else {
+            Expr::Binary {
+                op,
+                lhs: Box::new(left),
+                rhs: Box::new(right),
+                span,
+            }
+        };
+
+        if prec == Precedence::Ambiguous {
+            let msg = match prev_op {
+                Some(prev) => format!(
+                    "Precedence between `{prev}` and `{op}` is ambiguous; use parentheses to clarify."
+                ),
+                None => format!("The operator `{op}` is ambiguous in this context."),
+            };
+            self.diagnostics.push(Diagnostic::error(
+                "ambiguous_operator_precedence",
+                expr.span(),
+                msg,
+            ));
+        }
+
+        expr
+    }
+
+    #[inline(never)]
+    fn parse_ternary_tail(
+        &mut self,
+        cond: Expr,
+        stop_at_brace: bool,
+        stop_at_assign: bool,
+    ) -> Expr {
+        let then_expr = self.parse_expression();
+        self.require_symbol(Symbol::Colon);
+        let else_expr = self.parse_expression_opts(stop_at_brace, stop_at_assign, None);
+        let span = cond.span().merge(else_expr.span());
+        Expr::Ternary {
+            cond: Box::new(cond),
+            then_expr: Box::new(then_expr),
+            else_expr: Box::new(else_expr),
+            span,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_if_expression(&mut self, first_if_span: Span) -> Expr {
+        // Parse `else if` chains iteratively so deeply chained decoders do not
+        // exhaust the call stack or hit `MAX_PARSE_DEPTH`.
+        let mut branches: Vec<(Span, Expr, Expr)> = Vec::new();
+        let mut current_if_span = first_if_span;
+        let final_else = loop {
+            let cond = self.parse_expression_opts(true, false, None);
+            let then_branch = self.parse_expression();
+            branches.push((current_if_span, cond, then_branch));
+            if self.take_if_keyword(Keyword::Else) {
+                if self.take_if_keyword(Keyword::If) {
+                    current_if_span = self.prev_span();
+                    continue;
+                }
+                break Some(Box::new(self.parse_expression()));
+            }
+            break None;
+        };
+
+        let mut current: Option<Box<Expr>> = final_else;
+        while let Some((if_span, cond, then_branch)) = branches.pop() {
+            let tail_span = current
+                .as_ref()
+                .map(|e| e.span())
+                .unwrap_or_else(|| then_branch.span());
+            let span = if_span.merge(tail_span);
+            current = Some(Box::new(Expr::If {
+                cond: Box::new(cond),
+                then_branch: Box::new(then_branch),
+                else_branch: current,
+                span,
+            }));
+        }
+
+        *current.expect("branches always has at least one entry")
     }
 
     fn parse_inner_expression(&mut self, stop_at_brace: bool) -> Expr {
         let mut ret = if let Some(op) = self.current_operator() {
-            let op_tok = self.advance();
-            if op.is_unary() {
-                let operand = self.parse_inner_expression(stop_at_brace);
-                let span = op_tok.span.merge(operand.span());
-                Expr::Unary {
-                    op,
-                    operand: Box::new(operand),
-                    span,
-                }
-            } else {
-                self.diagnostics.push(Diagnostic::error(
-                    "invalid_unary_operator",
-                    op_tok.span,
-                    format!("The operator `{op}` cannot be used as a unary operator."),
-                ));
-                Expr::Error(op_tok.span)
-            }
+            self.parse_unary_expression(op, stop_at_brace)
         } else if self.take_if_symbol(Symbol::LParen) {
             let start_span = self.prev_span();
-            if self.is_after_paren(Symbol::FatArrow) {
-                let mut params = Vec::new();
-                self.comma_separate_until(Symbol::RParen, true, |p| {
-                    if let Some(ident) = p.take_ident() {
-                        params.push(ident);
-                    }
-                });
-                self.require_symbol(Symbol::FatArrow);
-                let body = self.parse_expression();
-                let span = start_span.merge(body.span());
-                Expr::Lambda {
-                    params,
-                    body: Box::new(body),
-                    span,
-                }
+            if self.is_lambda_start() {
+                self.parse_lambda_tail(start_span)
             } else if self.take_if_symbol(Symbol::RParen) {
                 Expr::Tuple {
                     elements: Vec::new(),
@@ -1310,14 +1479,7 @@ impl Parser {
             } else {
                 let first = self.parse_expression();
                 if self.take_if_symbol(Symbol::Comma) {
-                    let mut elements = vec![first];
-                    self.comma_separate_until(Symbol::RParen, true, |p| {
-                        elements.push(p.parse_expression());
-                    });
-                    Expr::Tuple {
-                        elements,
-                        span: self.span_from(start_span),
-                    }
+                    self.parse_tuple_tail(start_span, first)
                 } else {
                     self.require_symbol(Symbol::RParen);
                     Expr::Paren {
@@ -1328,227 +1490,330 @@ impl Parser {
             }
         } else if self.take_if_symbol(Symbol::Hash) {
             let start_span = self.prev_span();
-            let mut assigns = Vec::new();
-            if self.take_if_symbol(Symbol::LBracket) {
-                self.comma_separate_until(Symbol::RBracket, true, |p| {
-                    assigns.push(p.parse_expression());
-                });
-            }
-            self.require_symbol(Symbol::LParen);
-            let mut inputs = Vec::new();
-            self.comma_separate_until(Symbol::RParen, true, |p| {
-                if let Some(io) = p.parse_module_io() {
-                    inputs.push(io);
-                }
-            });
-            let output = if self.take_if_symbol(Symbol::Arrow) {
-                self.parse_module_io().map(Box::new)
-            } else {
-                None
-            };
-            self.require_symbol(Symbol::FatArrow);
-            let body = self.parse_expression();
-            let span = start_span.merge(body.span());
-            return Expr::LogicFn {
-                assigns,
-                inputs,
-                output,
-                body: Box::new(body),
-                span,
-            };
+            return self.parse_logic_fn_tail(start_span);
         } else if self.take_if_symbol(Symbol::LBrace) {
             let start_span = self.prev_span();
             Expr::Block(self.parse_block(start_span))
         } else {
-            let tok = self.advance();
-            match tok.kind {
-                TokenKind::Ident(name) => Expr::Ident(Ident::new(name, tok.span)),
-                TokenKind::Number(value) => {
-                    let width = if self.take_if_symbol(Symbol::Hash) {
-                        Some(Box::new(self.parse_inner_expression(stop_at_brace)))
-                    } else {
-                        None
-                    };
-                    let span = match &width {
-                        Some(w) => tok.span.merge(w.span()),
-                        None => tok.span,
-                    };
-                    Expr::Number { value, width, span }
-                }
-                TokenKind::String(value) => Expr::BitString {
-                    value,
-                    span: tok.span,
-                },
-                TokenKind::Keyword(Keyword::If) => {
-                    let cond = self.parse_expression_opts(true, false, None);
-                    let then_branch = self.parse_expression();
-                    let else_branch = if self.take_if_keyword(Keyword::Else) {
-                        Some(Box::new(self.parse_expression()))
-                    } else {
-                        None
-                    };
-                    let span = tok.span.merge(self.prev_span());
-                    Expr::If {
-                        cond: Box::new(cond),
-                        then_branch: Box::new(then_branch),
-                        else_branch,
-                        span,
-                    }
-                }
-                TokenKind::Keyword(Keyword::Case) => {
-                    let scrutinee = self.parse_expression_opts(true, false, None);
-                    let mut arms = Vec::new();
-                    if self.require_symbol(Symbol::LBrace) {
-                        self.comma_separate_until(Symbol::RBrace, true, |p| {
-                            let pattern = match &p.current().kind {
-                                TokenKind::Ident(s)
-                                    if s == "_"
-                                        && matches!(
-                                            p.peek_kind(1),
-                                            TokenKind::Symbol(Symbol::FatArrow)
-                                        ) =>
-                                {
-                                    let ws = p.advance().span;
-                                    CasePattern::Wildcard(ws)
-                                }
-                                _ => CasePattern::Expr(p.parse_expression()),
-                            };
-                            p.require_symbol(Symbol::FatArrow);
-                            let body = p.parse_expression();
-                            let span = pattern.span().merge(body.span());
-                            arms.push(CaseArm {
-                                pattern,
-                                body,
-                                span,
-                            });
-                        });
-                    }
-                    let span = tok.span.merge(self.prev_span());
-                    Expr::Case {
-                        scrutinee: Box::new(scrutinee),
-                        arms,
-                        span,
-                    }
-                }
-                TokenKind::Keyword(Keyword::Match) => {
-                    let scrutinee = self.parse_expression_opts(true, false, None);
-                    let mut arms = Vec::new();
-                    if self.require_symbol(Symbol::LBrace) {
-                        self.comma_separate_until(Symbol::RBrace, true, |p| {
-                            let variant = p.take_ident();
-                            let pattern = if let Some(v) = variant {
-                                if v.name == "_" && !p.is_symbol(Symbol::LParen) {
-                                    Some(MatchPattern::Wildcard(v.span))
-                                } else {
-                                    let binding = if p.take_if_symbol(Symbol::LParen) {
-                                        let b = p.take_ident();
-                                        p.require_symbol(Symbol::RParen);
-                                        b
-                                    } else {
-                                        None
-                                    };
-                                    let pspan = p.span_from(v.span);
-                                    Some(MatchPattern::Variant {
-                                        name: v,
-                                        binding,
-                                        span: pspan,
-                                    })
-                                }
-                            } else {
-                                None
-                            };
-                            p.require_symbol(Symbol::FatArrow);
-                            let body = p.parse_expression();
-                            if let Some(pattern) = pattern {
-                                let span = pattern.span().merge(body.span());
-                                arms.push(MatchArm {
-                                    pattern,
-                                    body,
-                                    span,
-                                });
-                            }
-                        });
-                    }
-                    let span = tok.span.merge(self.prev_span());
-                    Expr::Match {
-                        scrutinee: Box::new(scrutinee),
-                        arms,
-                        span,
-                    }
-                }
-                TokenKind::Symbol(Symbol::Dot) => self.parse_field_access(None, tok.span),
-                TokenKind::Invalid(_) => Expr::Error(tok.span),
-                _ => {
-                    self.unexpected_token(&tok, "expression");
-                    Expr::Error(tok.span)
-                }
-            }
+            self.parse_primary_atom(stop_at_brace)
         };
 
         // Postfix operations: `[i]`, `.field`, `.{ ... }`, `(args)`, `#(args)`, `{msb:lsb, ...}`
-        loop {
-            if self.take_if_symbol(Symbol::LBracket) {
-                let index = self.parse_expression();
-                self.require_symbol(Symbol::RBracket);
-                let span = ret.span().merge(self.prev_span());
-                ret = Expr::Index {
-                    base: Box::new(ret),
-                    index: Box::new(index),
-                    span,
-                };
-            } else if self.take_if_symbol(Symbol::Dot) {
-                let start = ret.span();
-                ret = self.parse_field_access(Some(ret), start);
-            } else if self.take_if_symbol(Symbol::LParen) {
-                let mut args = Vec::new();
-                self.comma_separate_until(Symbol::RParen, true, |p| {
-                    args.push(p.parse_expression());
-                });
-                let span = ret.span().merge(self.prev_span());
-                ret = Expr::Call {
-                    callee: Box::new(ret),
-                    args,
-                    span,
-                };
-            } else if self.take_if_symbol(Symbol::Hash) {
-                self.require_symbol(Symbol::LParen);
-                let mut args = Vec::new();
-                self.comma_separate_until(Symbol::RParen, true, |p| {
-                    args.push(p.parse_expression());
-                });
-                let span = ret.span().merge(self.prev_span());
-                ret = Expr::LogicCall {
-                    callee: Box::new(ret),
-                    args,
-                    span,
-                };
-            } else if !stop_at_brace && self.take_if_symbol(Symbol::LBrace) {
-                let mut ranges = Vec::new();
-                self.comma_separate_until(Symbol::RBrace, true, |p| {
-                    let msb = p.parse_expression();
-                    let lsb = if p.take_if_symbol(Symbol::Colon) {
-                        Some(p.parse_expression())
-                    } else {
-                        None
-                    };
-                    let span = match &lsb {
-                        Some(l) => msb.span().merge(l.span()),
-                        None => msb.span(),
-                    };
-                    ranges.push(BitRange { msb, lsb, span });
-                });
-                let span = ret.span().merge(self.prev_span());
-                ret = Expr::BitSelect {
-                    base: Box::new(ret),
-                    ranges,
-                    span,
-                };
-            } else {
-                break;
-            }
+        while self.is_postfix_start(stop_at_brace) {
+            ret = self.parse_postfix_step(ret);
         }
 
         ret
+    }
+
+    fn is_postfix_start(&self, stop_at_brace: bool) -> bool {
+        match self.current().kind {
+            TokenKind::Symbol(
+                Symbol::LBracket | Symbol::Dot | Symbol::LParen | Symbol::Hash,
+            ) => true,
+            TokenKind::Symbol(Symbol::LBrace) => !stop_at_brace,
+            _ => false,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_postfix_step(&mut self, ret: Expr) -> Expr {
+        if self.take_if_symbol(Symbol::LBracket) {
+            let index = self.parse_expression();
+            self.require_symbol(Symbol::RBracket);
+            let span = ret.span().merge(self.prev_span());
+            Expr::Index {
+                base: Box::new(ret),
+                index: Box::new(index),
+                span,
+            }
+        } else if self.take_if_symbol(Symbol::Dot) {
+            let start = ret.span();
+            self.parse_field_access(Some(ret), start)
+        } else if self.take_if_symbol(Symbol::LParen) {
+            let mut args = Vec::new();
+            self.comma_separate_until(Symbol::RParen, true, |p| {
+                args.push(p.parse_expression());
+            });
+            let span = ret.span().merge(self.prev_span());
+            Expr::Call {
+                callee: Box::new(ret),
+                args,
+                span,
+            }
+        } else if self.take_if_symbol(Symbol::Hash) {
+            self.require_symbol(Symbol::LParen);
+            let mut args = Vec::new();
+            self.comma_separate_until(Symbol::RParen, true, |p| {
+                args.push(p.parse_expression());
+            });
+            let span = ret.span().merge(self.prev_span());
+            Expr::LogicCall {
+                callee: Box::new(ret),
+                args,
+                span,
+            }
+        } else if self.take_if_symbol(Symbol::LBrace) {
+            let mut ranges = Vec::new();
+            self.comma_separate_until(Symbol::RBrace, true, |p| {
+                let msb = p.parse_expression();
+                let lsb = if p.take_if_symbol(Symbol::Colon) {
+                    Some(p.parse_expression())
+                } else {
+                    None
+                };
+                let span = match &lsb {
+                    Some(l) => msb.span().merge(l.span()),
+                    None => msb.span(),
+                };
+                ranges.push(BitRange { msb, lsb, span });
+            });
+            let span = ret.span().merge(self.prev_span());
+            Expr::BitSelect {
+                base: Box::new(ret),
+                ranges,
+                span,
+            }
+        } else {
+            ret
+        }
+    }
+
+    #[inline(never)]
+    fn parse_unary_expression(&mut self, op: Operator, stop_at_brace: bool) -> Expr {
+        let op_tok = self.advance();
+        if op.is_unary() {
+            let operand = if self.depth >= MAX_PARSE_DEPTH {
+                self.handle_depth_exceeded()
+            } else {
+                self.depth += 1;
+                let inner = self.parse_inner_expression(stop_at_brace);
+                self.depth -= 1;
+                inner
+            };
+            let span = op_tok.span.merge(operand.span());
+            Expr::Unary {
+                op,
+                operand: Box::new(operand),
+                span,
+            }
+        } else {
+            self.diagnostics.push(Diagnostic::error(
+                "invalid_unary_operator",
+                op_tok.span,
+                format!("The operator `{op}` cannot be used as a unary operator."),
+            ));
+            if !matches!(
+                self.current().kind,
+                TokenKind::Eof
+                    | TokenKind::Symbol(
+                        Symbol::Semicolon
+                            | Symbol::Comma
+                            | Symbol::RParen
+                            | Symbol::RBracket
+                            | Symbol::RBrace
+                            | Symbol::Colon
+                            | Symbol::FatArrow
+                    )
+            ) {
+                let operand = if self.depth >= MAX_PARSE_DEPTH {
+                    self.handle_depth_exceeded()
+                } else {
+                    self.depth += 1;
+                    let inner = self.parse_inner_expression(stop_at_brace);
+                    self.depth -= 1;
+                    inner
+                };
+                Expr::Error(op_tok.span.merge(operand.span()))
+            } else {
+                Expr::Error(op_tok.span)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parse_lambda_tail(&mut self, start_span: Span) -> Expr {
+        let mut params = Vec::new();
+        self.comma_separate_until(Symbol::RParen, true, |p| {
+            if let Some(ident) = p.take_ident() {
+                params.push(ident);
+            }
+        });
+        self.require_symbol(Symbol::FatArrow);
+        let body = self.parse_expression();
+        let span = start_span.merge(body.span());
+        Expr::Lambda {
+            params,
+            body: Box::new(body),
+            span,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_tuple_tail(&mut self, start_span: Span, first: Expr) -> Expr {
+        let mut elements = vec![first];
+        self.comma_separate_until(Symbol::RParen, true, |p| {
+            elements.push(p.parse_expression());
+        });
+        Expr::Tuple {
+            elements,
+            span: self.span_from(start_span),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_logic_fn_tail(&mut self, start_span: Span) -> Expr {
+        let mut assigns = Vec::new();
+        if self.take_if_symbol(Symbol::LBracket) {
+            self.comma_separate_until(Symbol::RBracket, true, |p| {
+                assigns.push(p.parse_expression());
+            });
+        }
+        self.require_symbol(Symbol::LParen);
+        let mut inputs = Vec::new();
+        self.comma_separate_until(Symbol::RParen, true, |p| {
+            if let Some(io) = p.parse_module_io() {
+                inputs.push(io);
+            }
+        });
+        let output = if self.take_if_symbol(Symbol::Arrow) {
+            self.parse_module_io().map(Box::new)
+        } else {
+            None
+        };
+        self.require_symbol(Symbol::FatArrow);
+        let body = self.parse_expression();
+        let span = start_span.merge(body.span());
+        Expr::LogicFn {
+            assigns,
+            inputs,
+            output,
+            body: Box::new(body),
+            span,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_primary_atom(&mut self, stop_at_brace: bool) -> Expr {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Ident(name) => Expr::Ident(Ident::new(name, tok.span)),
+            TokenKind::Number(value) => {
+                let width = if self.take_if_symbol(Symbol::Hash) {
+                    let w = if self.depth >= MAX_PARSE_DEPTH {
+                        self.handle_depth_exceeded()
+                    } else {
+                        self.depth += 1;
+                        let inner = self.parse_inner_expression(stop_at_brace);
+                        self.depth -= 1;
+                        inner
+                    };
+                    Some(Box::new(w))
+                } else {
+                    None
+                };
+                let span = match &width {
+                    Some(w) => tok.span.merge(w.span()),
+                    None => tok.span,
+                };
+                Expr::Number { value, width, span }
+            }
+            TokenKind::String(value) => Expr::BitString {
+                value,
+                span: tok.span,
+            },
+            TokenKind::Keyword(Keyword::If) => self.parse_if_expression(tok.span),
+            TokenKind::Keyword(Keyword::Case) => self.parse_case_expression(tok.span),
+            TokenKind::Keyword(Keyword::Match) => self.parse_match_expression(tok.span),
+            TokenKind::Symbol(Symbol::Dot) => self.parse_field_access(None, tok.span),
+            TokenKind::Invalid(_) => Expr::Error(tok.span),
+            _ => {
+                self.unexpected_token(&tok, "expression");
+                Expr::Error(tok.span)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parse_case_expression(&mut self, start_span: Span) -> Expr {
+        let scrutinee = self.parse_expression_opts(true, false, None);
+        let mut arms = Vec::new();
+        if self.require_symbol(Symbol::LBrace) {
+            self.comma_separate_until(Symbol::RBrace, true, |p| {
+                let pattern = match &p.current().kind {
+                    TokenKind::Ident(s)
+                        if s == "_"
+                            && matches!(p.peek_kind(1), TokenKind::Symbol(Symbol::FatArrow)) =>
+                    {
+                        let ws = p.advance().span;
+                        CasePattern::Wildcard(ws)
+                    }
+                    _ => CasePattern::Expr(p.parse_expression()),
+                };
+                p.require_symbol(Symbol::FatArrow);
+                let body = p.parse_expression();
+                let span = pattern.span().merge(body.span());
+                arms.push(CaseArm {
+                    pattern,
+                    body,
+                    span,
+                });
+            });
+        }
+        let span = start_span.merge(self.prev_span());
+        Expr::Case {
+            scrutinee: Box::new(scrutinee),
+            arms,
+            span,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_match_expression(&mut self, start_span: Span) -> Expr {
+        let scrutinee = self.parse_expression_opts(true, false, None);
+        let mut arms = Vec::new();
+        if self.require_symbol(Symbol::LBrace) {
+            self.comma_separate_until(Symbol::RBrace, true, |p| {
+                let variant = p.take_ident();
+                let pattern = if let Some(v) = variant {
+                    if v.name == "_" && !p.is_symbol(Symbol::LParen) {
+                        Some(MatchPattern::Wildcard(v.span))
+                    } else {
+                        let binding = if p.take_if_symbol(Symbol::LParen) {
+                            let b = p.take_ident();
+                            p.require_symbol(Symbol::RParen);
+                            b
+                        } else {
+                            None
+                        };
+                        let pspan = p.span_from(v.span);
+                        Some(MatchPattern::Variant {
+                            name: v,
+                            binding,
+                            span: pspan,
+                        })
+                    }
+                } else {
+                    None
+                };
+                p.require_symbol(Symbol::FatArrow);
+                let body = p.parse_expression();
+                if let Some(pattern) = pattern {
+                    let span = pattern.span().merge(body.span());
+                    arms.push(MatchArm {
+                        pattern,
+                        body,
+                        span,
+                    });
+                }
+            });
+        }
+        let span = start_span.merge(self.prev_span());
+        Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+            span,
+        }
     }
 
     fn parse_field_access(&mut self, base: Option<Expr>, start_span: Span) -> Expr {
