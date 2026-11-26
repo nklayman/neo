@@ -865,6 +865,7 @@ module BadBits(t: Timing) {
         references: Vec::new(),
         hovers: Vec::new(),
         dot_targets: Vec::new(),
+        inlay_hints: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     assert!(res.design.is_none());
@@ -1049,6 +1050,7 @@ module Rec(t: Timing) {
         references: Vec::new(),
         hovers: Vec::new(),
         dot_targets: Vec::new(),
+        inlay_hints: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     assert!(res.design.is_none());
@@ -1098,6 +1100,7 @@ module Top(t: Timing) {
         references: Vec::new(),
         hovers: Vec::new(),
         dot_targets: Vec::new(),
+        inlay_hints: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     assert!(res.design.is_none());
@@ -1152,6 +1155,7 @@ module LongSum(t: Timing) {{
         references: Vec::new(),
         hovers: Vec::new(),
         dot_targets: Vec::new(),
+        inlay_hints: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);

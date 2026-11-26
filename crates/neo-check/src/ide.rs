@@ -1,6 +1,8 @@
 use neo_diag::Span;
 
-use crate::checker::{Checker, CompletionItemInfo, CompletionKind, DotTargetInfo, HoverInfo};
+use crate::checker::{
+    Checker, CompletionItemInfo, CompletionKind, DotTargetInfo, HoverInfo, InlayHintInfo,
+};
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     BoolMethodKind, BuiltinKind, DeclId, DeclKind, InterfaceInstInfo, InterfaceKind,
@@ -34,6 +36,46 @@ impl Checker<'_> {
             span,
             title: title.into(),
             detail: detail.into(),
+        });
+    }
+
+    pub(crate) fn record_type_inlay_hint(&mut self, name_span: Span, val: &MetaVal) {
+        if self.suppress_ide_info || name_span.is_empty() {
+            return;
+        }
+        let (label, tooltip) = match val {
+            MetaVal::LogicVal(lv) => {
+                if matches!(lv.ty, LogicTy::Invalid) {
+                    return;
+                }
+                let ty_str = self.format_ty(&lv.ty);
+                let detail = self.format_logic_val_detail(&lv.ty, &lv.timing);
+                (format!(": {ty_str}"), Some(detail))
+            }
+            MetaVal::UInt(n) => (": UInt".to_string(), Some(format!("value: {n}"))),
+            MetaVal::Bool(b) => (": Bool".to_string(), Some(format!("value: {b}"))),
+            MetaVal::Timing(t) => (
+                ": Timing".to_string(),
+                Some(format!("timing: {}", self.format_timing_hover(t))),
+            ),
+            MetaVal::LogicType(ty) if !matches!(ty, LogicTy::Invalid) => (
+                ": LogicType".to_string(),
+                Some(format!("type: {}", self.format_ty(ty))),
+            ),
+            MetaVal::InterfaceInst(intf) => {
+                let ty_str = self.format_interface_kind(&intf.kind, &intf.args);
+                (format!(": {ty_str}"), None)
+            }
+            MetaVal::ModuleInst(inst) => {
+                let decl_name = self.decls.get(inst.decl).name.clone();
+                (format!(": {decl_name}"), None)
+            }
+            _ => return,
+        };
+        self.inlay_hints.push(InlayHintInfo {
+            span: name_span,
+            label,
+            tooltip,
         });
     }
 
@@ -318,7 +360,7 @@ impl Checker<'_> {
                 self.record_hover(span, format!("interface {ty_str}"), detail);
             }
             MetaVal::BuiltinFn(kind) => {
-                let (title, detail) = format_builtin_hover(name, kind);
+                let (title, detail) = format_builtin_hover(kind);
                 self.record_hover(span, title, detail);
             }
             MetaVal::Lambda(_) => {
@@ -652,7 +694,7 @@ fn format_decl_header(kw: &str, name: &str, params: &neo_syntax::ParamBlock) -> 
     }
 }
 
-fn format_builtin_hover(name: &str, kind: &BuiltinKind) -> (String, String) {
+fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
     match kind {
         BuiltinKind::Bits => (
             "Bits(w: UInt) -> LogicType".to_string(),
@@ -731,16 +773,5 @@ fn format_builtin_hover(name: &str, kind: &BuiltinKind) -> (String, String) {
             format!("{variant_name}(payload)"),
             "union variant constructor".to_string(),
         ),
-    }
-    .tap_name(name)
-}
-
-trait HoverTupleExt {
-    fn tap_name(self, _name: &str) -> Self;
-}
-
-impl HoverTupleExt for (String, String) {
-    fn tap_name(self, _name: &str) -> Self {
-        self
     }
 }

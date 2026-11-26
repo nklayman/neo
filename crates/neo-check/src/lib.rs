@@ -14,7 +14,7 @@ use neo_workspace::LoadedProgram;
 
 pub use checker::{
     CheckOptions, CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo,
-    FileSymbolTable, HoverInfo, SymbolInfo, SymbolKind, SymbolRef,
+    FileSymbolTable, HoverInfo, InlayHintInfo, SymbolInfo, SymbolKind, SymbolRef,
 };
 pub use timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 pub use types::{

@@ -1654,6 +1654,7 @@ impl Checker<'_> {
                     self.record_trigger_name(tv, &name.name);
                 }
                 self.record_meta_val_hover(name.span, &name.name, &val);
+                self.record_type_inlay_hint(name.span, &val);
                 self.record_dot_target(name.span, &val);
                 scope.insert(name.name.clone(), val, Some(name.span));
             }
@@ -1748,6 +1749,9 @@ impl Checker<'_> {
         let detail = self.format_logic_val_detail(&lty, &t);
         self.record_hover(name.span, format!("logic {}: {ty_str}", name.name), detail);
         let meta_val = MetaVal::LogicVal(val_info.clone());
+        if ty.is_none() {
+            self.record_type_inlay_hint(name.span, &meta_val);
+        }
         self.record_dot_target(name.span, &meta_val);
         scope.insert(name.name.clone(), meta_val, Some(name.span));
 
@@ -1896,6 +1900,7 @@ impl Checker<'_> {
                         self.record_trigger_name(tv, &name.name);
                     }
                     self.record_meta_val_hover(name.span, &name.name, &v);
+                    self.record_type_inlay_hint(name.span, &v);
                     self.record_dot_target(name.span, &v);
                     child.insert(name.name.clone(), v, Some(name.span));
                 }
@@ -2212,6 +2217,7 @@ impl Checker<'_> {
                                 self.record_trigger_name(tv, &name.name);
                             }
                             self.record_meta_val_hover(name.span, &name.name, &v);
+                            self.record_type_inlay_hint(name.span, &v);
                             self.record_dot_target(name.span, &v);
                             child.insert(name.name.clone(), v, Some(name.span));
                         }

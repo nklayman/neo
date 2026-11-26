@@ -1917,6 +1917,7 @@ impl Checker<'_> {
                         self.record_trigger_name(tv, &name.name);
                     }
                     self.record_meta_val_hover(name.span, &name.name, &v);
+                    self.record_type_inlay_hint(name.span, &v);
                     self.record_dot_target(name.span, &v);
                     child.insert(name.name.clone(), v, Some(name.span));
                 }
@@ -2525,6 +2526,7 @@ impl Checker<'_> {
                                 scrutinee.timing.clone(),
                             ));
                             self.record_meta_val_hover(b.span, &b.name, &meta);
+                            self.record_type_inlay_hint(b.span, &meta);
                             self.record_dot_target(b.span, &meta);
                             arm_scope.insert(b.name.clone(), meta, Some(b.span));
                         }

@@ -128,6 +128,14 @@ pub struct DotTargetInfo {
     pub members: Vec<CompletionItemInfo>,
 }
 
+/// Inline type hint metadata recorded during type checking (powers LSP `textDocument/inlayHint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlayHintInfo {
+    pub span: Span,
+    pub label: String,
+    pub tooltip: Option<String>,
+}
+
 /// Complete output of symbolically checking a [`LoadedProgram`].
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
@@ -136,6 +144,7 @@ pub struct CheckedProgram {
     pub references: Vec<SymbolRef>,
     pub hovers: Vec<HoverInfo>,
     pub dot_targets: Vec<DotTargetInfo>,
+    pub inlay_hints: Vec<InlayHintInfo>,
 }
 
 impl CheckedProgram {
@@ -156,6 +165,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) references: Vec<SymbolRef>,
     pub(crate) hovers: Vec<HoverInfo>,
     pub(crate) dot_targets: Vec<DotTargetInfo>,
+    pub(crate) inlay_hints: Vec<InlayHintInfo>,
     pub(crate) trigger_names: HashMap<u32, String>,
     pub(crate) generic_names: HashMap<u32, String>,
     pub(crate) suppress_ide_info: bool,
@@ -198,6 +208,7 @@ impl<'a> Checker<'a> {
             references: Vec::new(),
             hovers: Vec::new(),
             dot_targets: Vec::new(),
+            inlay_hints: Vec::new(),
             trigger_names: HashMap::new(),
             generic_names: HashMap::new(),
             suppress_ide_info: !collect_ide_info,
@@ -234,6 +245,7 @@ impl<'a> Checker<'a> {
             references: self.references,
             hovers: self.hovers,
             dot_targets: self.dot_targets,
+            inlay_hints: self.inlay_hints,
         }
     }
 
