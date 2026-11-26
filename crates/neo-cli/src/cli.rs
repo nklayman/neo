@@ -216,7 +216,13 @@ fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
         }
     };
 
-    let checked = neo_check::check_program(&program);
+    let checked = neo_check::check_program_with_options(
+        &program,
+        &neo_check::CheckOptions {
+            collect_ide_info: false,
+            ..neo_check::CheckOptions::default()
+        },
+    );
     write_diagnostics(stderr, &checked.diagnostics, &workspace, use_color);
 
     if checked.has_errors() { 1 } else { 0 }
@@ -236,7 +242,13 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         }
     };
 
-    let checked = neo_check::check_program(&program);
+    let checked = neo_check::check_program_with_options(
+        &program,
+        &neo_check::CheckOptions {
+            collect_ide_info: false,
+            ..neo_check::CheckOptions::default()
+        },
+    );
     write_diagnostics(stderr, &checked.diagnostics, &workspace, use_color);
     if checked.has_errors() {
         return 1;
@@ -333,7 +345,9 @@ fn primary_top_name(design: &IrDesign) -> String {
 }
 
 fn resolve_output_path(out_path: &Path, design: &IrDesign, format: BuildFormat) -> PathBuf {
-    if out_path.is_dir() {
+    let raw = out_path.as_os_str().to_string_lossy();
+    let has_trailing_sep = raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR);
+    if out_path.is_dir() || has_trailing_sep {
         let filename = format!("{}.{}", primary_top_name(design), format.extension());
         out_path.join(filename)
     } else {

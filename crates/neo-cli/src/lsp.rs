@@ -17,7 +17,7 @@ use neo_workspace::{
 use serde_json::{Value, json};
 
 const SERVER_NAME: &str = "neo";
-const SERVER_VERSION: &str = "0.1.0";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum permitted LSP JSON-RPC payload size (64 MiB).
 pub const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;

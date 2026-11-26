@@ -1997,3 +1997,53 @@ fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
         "leaked internal identifier in rdata hover:\n{rdata_val}"
     );
 }
+
+#[test]
+fn cli_build_out_trailing_slash_creates_directory_and_writes_top_file() {
+    let dir = TempDir::new("cli_out_dir_slash");
+    let src_path = dir.path().join("top.neo");
+    std::fs::write(
+        &src_path,
+        r#"
+@top
+module TrailingDirTop(t: Timing) {
+  input a(t): Bits(4),
+  output b(t): Bits(4),
+} {
+  assign b = a;
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir_with_slash = format!("{}/", dir.path().join("new_out_dir").display());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli(
+        [
+            "neo",
+            "build",
+            src_path.to_str().unwrap(),
+            "--format",
+            "sv",
+            "--out",
+            &out_dir_with_slash,
+        ],
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(
+        code,
+        0,
+        "expected exit code 0, stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let expected_file = dir.path().join("new_out_dir").join("TrailingDirTop.sv");
+    assert!(
+        expected_file.is_file(),
+        "expected output file at {}",
+        expected_file.display()
+    );
+    let contents = std::fs::read_to_string(&expected_file).unwrap();
+    assert!(contents.contains("module TrailingDirTop"));
+}
