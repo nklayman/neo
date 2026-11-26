@@ -200,12 +200,71 @@ impl<'a> ModuleEmitter<'a> {
         if stmts_buf.is_empty() && init_temps.is_empty() {
             return;
         }
+        // Pre-initialize any target written inside an incomplete `if` or `case`
+        // so synthesizers and linters (e.g. Verilator -Wall) never infer latches.
+        let mut cond_inits: Vec<(String, u32)> = Vec::new();
+        let mut seen_inits: HashSet<String> = HashSet::new();
+        self.collect_incomplete_comb_targets(&block.stmts, false, &mut seen_inits, &mut cond_inits);
+
         let _ = writeln!(out, "  always_comb begin");
+        for (target, w) in &cond_inits {
+            let _ = writeln!(out, "    {target} = {};", sv_zero_literal(*w));
+        }
         for (tname, w) in &init_temps {
             let _ = writeln!(out, "    {tname} = {};", sv_zero_literal(*w));
         }
         out.push_str(&stmts_buf);
         let _ = writeln!(out, "  end");
+    }
+
+    fn collect_incomplete_comb_targets(
+        &self,
+        stmts: &[Stmt],
+        in_incomplete: bool,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(String, u32)>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Assign { lhs, .. } => {
+                    if in_incomplete
+                        && let Some(lhs_str) = self.format_lvalue(lhs)
+                    {
+                        let w = match lhs {
+                            LValue::Whole { signal } => {
+                                self.sig_map.get(signal).map_or(0, |s| s.width)
+                            }
+                            LValue::Slice { width, .. } => *width,
+                        };
+                        if w > 0 && seen.insert(lhs_str.clone()) {
+                            out.push((lhs_str, w));
+                        }
+                    }
+                }
+                Stmt::If {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } => {
+                    let inc = in_incomplete || else_stmts.is_empty();
+                    self.collect_incomplete_comb_targets(then_stmts, inc, seen, out);
+                    self.collect_incomplete_comb_targets(else_stmts, inc, seen, out);
+                }
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    let full = case_is_full(scrutinee.width(), items, default);
+                    let inc = in_incomplete || !full;
+                    for item in items {
+                        self.collect_incomplete_comb_targets(&item.stmts, inc, seen, out);
+                    }
+                    self.collect_incomplete_comb_targets(default, in_incomplete, seen, out);
+                }
+            }
+        }
     }
 
     fn emit_comb_stmt(
@@ -283,6 +342,8 @@ impl<'a> ModuleEmitter<'a> {
                         self.emit_comb_stmt(s, indent + 2, init_temps, out);
                     }
                     let _ = writeln!(out, "{pad}  end");
+                } else if !case_is_full(scrutinee.width(), items, default) {
+                    let _ = writeln!(out, "{pad}  default: ;");
                 }
                 let _ = writeln!(out, "{pad}endcase");
             }
@@ -365,6 +426,8 @@ impl<'a> ModuleEmitter<'a> {
                         self.emit_seq_stmt(s, indent + 2, out);
                     }
                     let _ = writeln!(out, "{pad}  end");
+                } else if !case_is_full(scrutinee.width(), items, default) {
+                    let _ = writeln!(out, "{pad}  default: ;");
                 }
                 let _ = writeln!(out, "{pad}endcase");
             }
@@ -632,15 +695,28 @@ impl<'a> ModuleEmitter<'a> {
                 }
             }
             Expr::Slice { operand, hi, lo } => {
-                let ow = operand.width();
-                if *lo == 0 && *hi + 1 == ow {
-                    self.lower_expr(operand, need_ident, sensitive_ctx, sink)
+                let mut cur_op = operand.as_ref();
+                let mut eff_lo = *lo;
+                let mut eff_hi = *hi;
+                while let Expr::Slice {
+                    operand: inner,
+                    lo: inner_lo,
+                    ..
+                } = cur_op
+                {
+                    eff_lo += inner_lo;
+                    eff_hi += inner_lo;
+                    cur_op = inner.as_ref();
+                }
+                let ow = cur_op.width();
+                if eff_lo == 0 && eff_hi + 1 == ow {
+                    self.lower_expr(cur_op, need_ident, sensitive_ctx, sink)
                 } else {
-                    let base = self.lower_expr(operand, true, true, sink);
-                    if hi == lo {
-                        format!("{base}[{lo}]")
+                    let base = self.lower_expr(cur_op, true, true, sink);
+                    if eff_hi == eff_lo {
+                        format!("{base}[{eff_lo}]")
                     } else {
-                        format!("{base}[{hi}:{lo}]")
+                        format!("{base}[{eff_hi}:{eff_lo}]")
                     }
                 }
             }
@@ -742,6 +818,25 @@ fn is_context_width_sensitive(expr: &Expr) -> bool {
         Expr::Mux { .. } | Expr::Select { .. } => true,
         _ => false,
     }
+}
+
+fn case_is_full(scrutinee_width: u32, items: &[neo_ir::CaseItem], default: &[Stmt]) -> bool {
+    if !default.is_empty() {
+        return true;
+    }
+    if scrutinee_width == 0 || scrutinee_width > 16 {
+        return false;
+    }
+    let total = 1usize << scrutinee_width;
+    let mut covered = HashSet::new();
+    for item in items {
+        for pat in &item.patterns {
+            if let Some(v) = pat.as_u128() {
+                covered.insert(v);
+            }
+        }
+    }
+    covered.len() >= total
 }
 
 fn sv_logic_prefix(width: u32) -> String {

@@ -30,5 +30,7 @@ pub fn check_program_with_options(
     program: &LoadedProgram,
     opts: &CheckOptions,
 ) -> CheckedProgram {
-    checker::Checker::new(program, opts).run()
+    neo_z3::with_context(opts.z3_timeout_ms, opts.z3_rlimit, |ctx| {
+        checker::Checker::new(program, ctx).run()
+    })
 }

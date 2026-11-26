@@ -37,20 +37,28 @@ pub(crate) fn make_concat(parts: Vec<Expr>) -> Expr {
     }
 }
 
-/// Constructs a slice `[hi:lo]` (avoiding redundant full-width slices and invalid 0-width slices).
+/// Constructs a slice `[hi:lo]` (avoiding redundant full-width slices, collapsing nested slices,
+/// and returning 0-width on invalid ranges).
 pub(crate) fn make_slice(operand: Expr, hi: u32, lo: u32) -> Expr {
     let ow = operand.width();
     if ow == 0 || lo > hi || hi >= ow {
         return Expr::Const(BitConst::zero(0));
     }
     if lo == 0 && hi + 1 == ow {
-        operand
-    } else {
-        Expr::Slice {
-            operand: Box::new(operand),
-            hi,
-            lo,
-        }
+        return operand;
+    }
+    if let Expr::Slice {
+        operand: inner,
+        lo: inner_lo,
+        ..
+    } = operand
+    {
+        return make_slice(*inner, inner_lo + hi, inner_lo + lo);
+    }
+    Expr::Slice {
+        operand: Box::new(operand),
+        hi,
+        lo,
     }
 }
 

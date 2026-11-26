@@ -115,8 +115,7 @@ pub(crate) struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    pub(crate) fn new(program: &'a LoadedProgram, opts: &CheckOptions) -> Self {
-        let ctx = Z3Context::new(opts.z3_timeout_ms, opts.z3_rlimit);
+    pub(crate) fn new(program: &'a LoadedProgram, ctx: Z3Context) -> Self {
         let solver = Rc::new(ctx.solver());
         // `program.diagnostics` already includes every visited file's parse_diagnostics
         // plus workspace-level import resolution diagnostics.

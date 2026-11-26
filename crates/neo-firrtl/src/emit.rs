@@ -224,6 +224,46 @@ impl<'a> ModuleEmitter<'a> {
             let _ = writeln!(out, "    {dir} {pname} : {fty}");
         }
 
+        // Collect all combinational sinks already initialized by continuous assigns,
+        // instance outputs, or comb_blocks so undriven wires/outputs/leaves get `invalidate`.
+        let mut initialized_sinks: HashSet<String> = HashSet::new();
+        for inst in &self.module.instances {
+            if let Some(cm) = self.design.module(inst.module) {
+                for (port_name, parent_sig_id) in &inst.connections {
+                    if let Some(cp) = cm.port_by_name(port_name)
+                        && cp.dir == PortDir::Output
+                    {
+                        initialized_sinks.insert(self.sig_name(*parent_sig_id).to_string());
+                    }
+                }
+            }
+        }
+        for assign in &self.module.assigns {
+            let sig_id = assign.lhs.signal();
+            if let Some(sig) = self.sig_map.get(&sig_id)
+                && sig.width > 0
+            {
+                if let Some(split) = self.split_plan.splits.get(&sig_id) {
+                    let (lo, hi_excl) = match assign.lhs {
+                        LValue::Whole { .. } => (0, sig.width),
+                        LValue::Slice { lo, width, .. } => (lo, lo.saturating_add(width)),
+                    };
+                    for leaf in &split.leaves {
+                        if leaf.lo >= lo && leaf.hi_excl <= hi_excl {
+                            initialized_sinks.insert(leaf.name.clone());
+                        }
+                    }
+                } else {
+                    initialized_sinks.insert(self.sig_name(sig_id).to_string());
+                }
+            }
+        }
+        let mut comb_targets = BTreeSet::new();
+        for comb in &self.module.comb_blocks {
+            self.collect_comb_targets(&comb.stmts, &mut comb_targets);
+        }
+        initialized_sinks.extend(comb_targets);
+
         // Emit any inverted clock helper nodes needed before register declarations.
         let mut clk_nodes_buf = String::new();
         let mut decls_buf = String::new();
@@ -260,6 +300,9 @@ impl<'a> ModuleEmitter<'a> {
                         }
                     } else {
                         let _ = writeln!(decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
+                        if !initialized_sinks.contains(&leaf.name) {
+                            let _ = writeln!(decls_buf, "    invalidate {}", leaf.name);
+                        }
                     }
                 }
                 continue;
@@ -268,9 +311,17 @@ impl<'a> ModuleEmitter<'a> {
             let sname = self.sig_name(sig.id).to_string();
             let fty = firrtl_type(&sig.hw_type, sig.width);
             match sig.kind {
-                SignalKind::PortInput | SignalKind::PortOutput => {}
+                SignalKind::PortInput => {}
+                SignalKind::PortOutput => {
+                    if !initialized_sinks.contains(&sname) {
+                        let _ = writeln!(decls_buf, "    invalidate {sname}");
+                    }
+                }
                 SignalKind::Wire => {
                     let _ = writeln!(decls_buf, "    wire {sname} : {fty}");
+                    if !initialized_sinks.contains(&sname) {
+                        let _ = writeln!(decls_buf, "    invalidate {sname}");
+                    }
                 }
                 SignalKind::Reg => {
                     let clk_pair = self

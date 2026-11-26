@@ -4,4 +4,4 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-z3-sys.workspace = true
+z3.workspace = true
