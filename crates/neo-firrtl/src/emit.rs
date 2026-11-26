@@ -47,11 +47,7 @@ pub fn emit_firrtl(design: &IrDesign, _opts: &FirrtlOptions) -> Result<String, F
         .or_else(|| design.modules.iter().find(|m| m.is_top).map(|m| m.id))
         .unwrap_or(design.modules[0].id);
 
-    let mod_names: HashMap<ModuleId, String> = design
-        .modules
-        .iter()
-        .map(|m| (m.id, sanitize_ident(&m.name)))
-        .collect();
+    let mod_names: HashMap<ModuleId, String> = neo_ir::design_module_names(design);
     let child_port_names: HashMap<ModuleId, HashMap<String, String>> = design
         .modules
         .iter()
@@ -177,6 +173,33 @@ impl<'a> ModuleEmitter<'a> {
         self.sig_names.get(&id).map(String::as_str).unwrap_or("_unk")
     }
 
+    /// Peels nested static `Expr::Slice` nodes down to an underlying `Expr::Signal`
+    /// that has been partitioned in `self.split_plan.splits`, returning
+    /// `(signal_id, abs_lo, abs_hi)` (inclusive bounds).
+    fn peel_split_signal_slice(&self, expr: &Expr) -> Option<(SignalId, u32, u32)> {
+        let mut cur = expr;
+        let mut total_lo = 0u32;
+        let mut width: Option<u32> = None;
+        while let Expr::Slice { operand, hi, lo } = cur {
+            if width.is_none() {
+                width = Some(hi.saturating_sub(*lo).saturating_add(1));
+            }
+            total_lo = total_lo.saturating_add(*lo);
+            cur = operand;
+        }
+        let w = width?;
+        if w == 0 {
+            return None;
+        }
+        let Expr::Signal { id, .. } = cur else {
+            return None;
+        };
+        if !self.split_plan.splits.contains_key(id) {
+            return None;
+        }
+        Some((*id, total_lo, total_lo + w - 1))
+    }
+
     fn fresh_node(&mut self, prefix: &str) -> String {
         loop {
             let cand = format!("{prefix}{}", self.node_counter);
@@ -300,9 +323,14 @@ impl<'a> ModuleEmitter<'a> {
         }
         initialized_sinks.extend(comb_targets.into_keys());
 
-        // Emit any inverted clock helper nodes needed before register declarations.
+        // Emit declarations in three phases so internal clock wires are always
+        // declared before inverted-clock nodes and register declarations:
+        //   1. wire declarations (and initial invalidates)
+        //   2. inverted clock helper nodes (`_negclk_*`)
+        //   3. register declarations
+        let mut wire_decls_buf = String::new();
         let mut clk_nodes_buf = String::new();
-        let mut decls_buf = String::new();
+        let mut reg_decls_buf = String::new();
 
         // Declare internal signals (wires, regs, and split leaf wires/regs).
         let signals: Vec<&IrSignal> = self.module.signals.iter().collect();
@@ -315,7 +343,7 @@ impl<'a> ModuleEmitter<'a> {
                 if matches!(sig.kind, SignalKind::Wire | SignalKind::Reg) {
                     let sname = self.sig_name(sig.id);
                     let fty = firrtl_type(&sig.hw_type, sig.width);
-                    let _ = writeln!(decls_buf, "    wire {sname} : {fty}");
+                    let _ = writeln!(wire_decls_buf, "    wire {sname} : {fty}");
                 }
                 for leaf in &split.leaves {
                     let lw = leaf.width();
@@ -326,18 +354,18 @@ impl<'a> ModuleEmitter<'a> {
                         if let Some((clk_id, edge)) = clk_pair {
                             let clk_expr = self.clock_expr_for(clk_id, edge, &mut clk_nodes_buf);
                             let _ = writeln!(
-                                decls_buf,
+                                reg_decls_buf,
                                 "    reg {} : UInt<{lw}>, {clk_expr}",
                                 leaf.name
                             );
                         } else {
-                            let _ = writeln!(decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
-                            let _ = writeln!(decls_buf, "    invalidate {}", leaf.name);
+                            let _ = writeln!(wire_decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
+                            let _ = writeln!(wire_decls_buf, "    invalidate {}", leaf.name);
                         }
                     } else {
-                        let _ = writeln!(decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
+                        let _ = writeln!(wire_decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
                         if !initialized_sinks.contains(&leaf.name) {
-                            let _ = writeln!(decls_buf, "    invalidate {}", leaf.name);
+                            let _ = writeln!(wire_decls_buf, "    invalidate {}", leaf.name);
                         }
                     }
                 }
@@ -350,13 +378,13 @@ impl<'a> ModuleEmitter<'a> {
                 SignalKind::PortInput => {}
                 SignalKind::PortOutput => {
                     if !initialized_sinks.contains(&sname) {
-                        let _ = writeln!(decls_buf, "    invalidate {sname}");
+                        let _ = writeln!(wire_decls_buf, "    invalidate {sname}");
                     }
                 }
                 SignalKind::Wire => {
-                    let _ = writeln!(decls_buf, "    wire {sname} : {fty}");
+                    let _ = writeln!(wire_decls_buf, "    wire {sname} : {fty}");
                     if !initialized_sinks.contains(&sname) {
-                        let _ = writeln!(decls_buf, "    invalidate {sname}");
+                        let _ = writeln!(wire_decls_buf, "    invalidate {sname}");
                     }
                 }
                 SignalKind::Reg => {
@@ -368,10 +396,10 @@ impl<'a> ModuleEmitter<'a> {
                         .or_else(|| self.fallback_clock().map(|c| (c, ClockEdge::Posedge)));
                     if let Some((clk_id, edge)) = clk_pair {
                         let clk_expr = self.clock_expr_for(clk_id, edge, &mut clk_nodes_buf);
-                        let _ = writeln!(decls_buf, "    reg {sname} : {fty}, {clk_expr}");
+                        let _ = writeln!(reg_decls_buf, "    reg {sname} : {fty}, {clk_expr}");
                     } else {
-                        let _ = writeln!(decls_buf, "    wire {sname} : {fty}");
-                        let _ = writeln!(decls_buf, "    invalidate {sname}");
+                        let _ = writeln!(wire_decls_buf, "    wire {sname} : {fty}");
+                        let _ = writeln!(wire_decls_buf, "    invalidate {sname}");
                     }
                 }
             }
@@ -418,11 +446,16 @@ impl<'a> ModuleEmitter<'a> {
             }
         }
 
-        if clk_nodes_buf.is_empty() && decls_buf.is_empty() && body_buf.is_empty() {
+        if wire_decls_buf.is_empty()
+            && clk_nodes_buf.is_empty()
+            && reg_decls_buf.is_empty()
+            && body_buf.is_empty()
+        {
             let _ = writeln!(out, "    skip");
         } else {
+            out.push_str(&wire_decls_buf);
             out.push_str(&clk_nodes_buf);
-            out.push_str(&decls_buf);
+            out.push_str(&reg_decls_buf);
             out.push_str(&body_buf);
         }
 
@@ -569,9 +602,34 @@ impl<'a> ModuleEmitter<'a> {
                     else_stmts,
                     ..
                 } => {
-                    let zero = needs_zero_init || else_stmts.is_empty();
-                    self.collect_comb_targets(then_stmts, zero, targets);
-                    self.collect_comb_targets(else_stmts, zero, targets);
+                    if needs_zero_init || else_stmts.is_empty() {
+                        self.collect_comb_targets(then_stmts, true, targets);
+                        self.collect_comb_targets(else_stmts, true, targets);
+                    } else {
+                        let mut then_targets = BTreeMap::new();
+                        let mut else_targets = BTreeMap::new();
+                        self.collect_comb_targets(then_stmts, false, &mut then_targets);
+                        self.collect_comb_targets(else_stmts, false, &mut else_targets);
+                        let then_keys: HashSet<String> = then_targets.keys().cloned().collect();
+                        for (name, mut info) in then_targets {
+                            if !else_targets.contains_key(&name) {
+                                info.zero_init = true;
+                            }
+                            targets
+                                .entry(name)
+                                .and_modify(|e| e.zero_init |= info.zero_init)
+                                .or_insert(info);
+                        }
+                        for (name, mut info) in else_targets {
+                            if !then_keys.contains(&name) {
+                                info.zero_init = true;
+                            }
+                            targets
+                                .entry(name)
+                                .and_modify(|e| e.zero_init |= info.zero_init)
+                                .or_insert(info);
+                        }
+                    }
                 }
                 Stmt::Case { items, default, .. } => {
                     // Pre-initialize targets written inside Case with deterministic 0 (matching
@@ -881,6 +939,24 @@ impl<'a> ModuleEmitter<'a> {
                 })
             }
             Expr::Slice { operand, hi, lo } => {
+                if let Some((sig_id, abs_lo, abs_hi)) = self.peel_split_signal_slice(expr) {
+                    let split = &self.split_plan.splits[&sig_id];
+                    let mut parts = Vec::new();
+                    for leaf in split.leaves.iter().rev() {
+                        if leaf.hi_excl > abs_lo && leaf.lo <= abs_hi {
+                            let seg_lo = abs_lo.max(leaf.lo);
+                            let seg_hi_excl = (abs_hi + 1).min(leaf.hi_excl);
+                            let rel_lo = seg_lo - leaf.lo;
+                            let rel_hi = seg_hi_excl - 1 - leaf.lo;
+                            if rel_lo == 0 && rel_hi + 1 == leaf.width() {
+                                parts.push(leaf.name.clone());
+                            } else {
+                                parts.push(format!("bits({}, {rel_hi}, {rel_lo})", leaf.name));
+                            }
+                        }
+                    }
+                    return Ok(fold_cat(&parts));
+                }
                 let ow = operand.width();
                 let x = self.lower_expr(operand, indent, out)?;
                 if *lo == 0 && *hi + 1 == ow {

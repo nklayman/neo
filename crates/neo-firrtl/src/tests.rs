@@ -624,3 +624,116 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
     assert!(fir.contains("connect _case_0.reg_, x"), "{fir}");
     assert!(fir.contains("connect inst_out, _case_0.reg__1"), "{fir}");
 }
+
+#[test]
+fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "NegClkOrder".to_string(),
+        source_name: "NegClkOrder".to_string(),
+        is_top: true,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "clk_in".to_string(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "d".to_string(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(2),
+                name: "q".to_string(),
+                dir: PortDir::Output,
+                is_default_clock: false,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: SignalId(0),
+                name: "clk_in".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Clock,
+            },
+            IrSignal {
+                id: SignalId(1),
+                name: "d".to_string(),
+                kind: SignalKind::PortInput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(2),
+                name: "q".to_string(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            // Register declared BEFORE internal clock wire `c_int`.
+            IrSignal {
+                id: SignalId(3),
+                name: "r".to_string(),
+                kind: SignalKind::Reg,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(4),
+                name: "c_int".to_string(),
+                kind: SignalKind::Wire,
+                width: 1,
+                hw_type: HwType::Clock,
+            },
+        ],
+        instances: vec![],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(4) },
+                rhs: Expr::Signal {
+                    id: SignalId(0),
+                    width: 1,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(2) },
+                rhs: Expr::Signal {
+                    id: SignalId(3),
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![],
+        seq_blocks: vec![IrSeqBlock {
+            name: None,
+            clock: SignalId(4),
+            edge: ClockEdge::Negedge,
+            stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: SignalId(3) },
+                rhs: Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                },
+            }],
+        }],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
+    let wire_pos = fir.find("wire c_int : Clock").expect("wire c_int");
+    let node_pos = fir.find("node _negclk_0 = asClock(not(asUInt(c_int)))").expect("negclk node");
+    let reg_pos = fir.find("reg r : UInt<8>, _negclk_0").expect("reg r");
+    assert!(
+        wire_pos < node_pos && node_pos < reg_pos,
+        "expected wire < negclk node < reg, got:\n{fir}"
+    );
+}

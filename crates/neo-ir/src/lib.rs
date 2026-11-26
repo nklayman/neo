@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub mod types;
 pub mod verify;
@@ -57,6 +57,22 @@ pub fn module_port_names(module: &IrModule) -> Vec<(SignalId, String)> {
             let base = sanitize_ident(&port.name);
             let unique = alloc_unique_ident(&base, &mut used);
             (port.signal, unique)
+        })
+        .collect()
+}
+
+/// Computes deterministic sanitized and uniquified module names for `design` in module
+/// declaration order so SystemVerilog, FIRRTL, and ROHD-stub emitters agree 1:1 even when
+/// two raw module names sanitize to the same identifier (e.g. `reg` and `reg_`).
+pub fn design_module_names(design: &IrDesign) -> HashMap<ModuleId, String> {
+    let mut used = HashSet::new();
+    design
+        .modules
+        .iter()
+        .map(|m| {
+            let base = sanitize_ident(&m.name);
+            let unique = alloc_unique_ident(&base, &mut used);
+            (m.id, unique)
         })
         .collect()
 }

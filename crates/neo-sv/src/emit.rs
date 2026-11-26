@@ -28,11 +28,7 @@ pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
 }
 
 fn build_module_name_map(design: &IrDesign) -> HashMap<ModuleId, String> {
-    let mut map = HashMap::new();
-    for m in &design.modules {
-        map.insert(m.id, sanitize_ident(&m.name));
-    }
-    map
+    neo_ir::design_module_names(design)
 }
 
 fn build_child_port_name_map(design: &IrDesign) -> HashMap<ModuleId, HashMap<String, String>> {
@@ -232,11 +228,17 @@ impl<'a> ModuleEmitter<'a> {
         if stmts_buf.is_empty() && init_temps.is_empty() {
             return;
         }
-        // Pre-initialize any target written inside an incomplete `if` or `case`
-        // so synthesizers and linters (e.g. Verilator -Wall) never infer latches.
-        let mut cond_inits: Vec<(String, u32)> = Vec::new();
-        let mut seen_inits: HashSet<String> = HashSet::new();
-        self.collect_incomplete_comb_targets(&block.stmts, false, &mut seen_inits, &mut cond_inits);
+        // Pre-initialize any target that is not definitely assigned along every
+        // path through the block so synthesizers and linters (e.g. Verilator -Wall)
+        // never infer latches.
+        let mut ordered_targets: Vec<(String, u32)> = Vec::new();
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        let (all_written, definitely_written) =
+            self.analyze_comb_stmts(&block.stmts, &mut seen_targets, &mut ordered_targets);
+        let cond_inits: Vec<(String, u32)> = ordered_targets
+            .into_iter()
+            .filter(|(t, _)| all_written.contains(t) && !definitely_written.contains(t))
+            .collect();
 
         let _ = writeln!(out, "  always_comb begin");
         for (target, w) in &cond_inits {
@@ -249,52 +251,96 @@ impl<'a> ModuleEmitter<'a> {
         let _ = writeln!(out, "  end");
     }
 
-    fn collect_incomplete_comb_targets(
+    fn analyze_comb_stmts(
         &self,
         stmts: &[Stmt],
-        in_incomplete: bool,
-        seen: &mut HashSet<String>,
-        out: &mut Vec<(String, u32)>,
-    ) {
+        seen_order: &mut HashSet<String>,
+        ordered_targets: &mut Vec<(String, u32)>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut all_written = HashSet::new();
+        let mut definitely_written = HashSet::new();
         for stmt in stmts {
-            match stmt {
-                Stmt::Assign { lhs, .. } => {
-                    if in_incomplete
-                        && let Some(lhs_str) = self.format_lvalue(lhs)
-                    {
-                        let w = match lhs {
-                            LValue::Whole { signal } => {
-                                self.sig_map.get(signal).map_or(0, |s| s.width)
-                            }
-                            LValue::Slice { width, .. } => *width,
-                        };
-                        if w > 0 && seen.insert(lhs_str.clone()) {
-                            out.push((lhs_str, w));
+            let (s_all, s_def) = self.analyze_comb_stmt(stmt, seen_order, ordered_targets);
+            all_written.extend(s_all);
+            definitely_written.extend(s_def);
+        }
+        (all_written, definitely_written)
+    }
+
+    fn analyze_comb_stmt(
+        &self,
+        stmt: &Stmt,
+        seen_order: &mut HashSet<String>,
+        ordered_targets: &mut Vec<(String, u32)>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        match stmt {
+            Stmt::Assign { lhs, .. } => {
+                let mut set = HashSet::new();
+                if let Some(lhs_str) = self.format_lvalue(lhs) {
+                    let w = match lhs {
+                        LValue::Whole { signal } => self.sig_map.get(signal).map_or(0, |s| s.width),
+                        LValue::Slice { width, .. } => *width,
+                    };
+                    if w > 0 {
+                        if seen_order.insert(lhs_str.clone()) {
+                            ordered_targets.push((lhs_str.clone(), w));
                         }
+                        set.insert(lhs_str);
                     }
                 }
-                Stmt::If {
-                    then_stmts,
-                    else_stmts,
-                    ..
-                } => {
-                    let inc = in_incomplete || else_stmts.is_empty();
-                    self.collect_incomplete_comb_targets(then_stmts, inc, seen, out);
-                    self.collect_incomplete_comb_targets(else_stmts, inc, seen, out);
+                (set.clone(), set)
+            }
+            Stmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                let (all_t, def_t) =
+                    self.analyze_comb_stmts(then_stmts, seen_order, ordered_targets);
+                let (all_e, def_e) =
+                    self.analyze_comb_stmts(else_stmts, seen_order, ordered_targets);
+                let mut all = all_t;
+                all.extend(all_e);
+                let def = if else_stmts.is_empty() {
+                    HashSet::new()
+                } else {
+                    def_t.intersection(&def_e).cloned().collect()
+                };
+                (all, def)
+            }
+            Stmt::Case {
+                scrutinee,
+                items,
+                default,
+                ..
+            } => {
+                let mut all = HashSet::new();
+                let mut branch_defs: Vec<HashSet<String>> = Vec::new();
+                for item in items {
+                    let (i_all, i_def) =
+                        self.analyze_comb_stmts(&item.stmts, seen_order, ordered_targets);
+                    all.extend(i_all);
+                    branch_defs.push(i_def);
                 }
-                Stmt::Case {
-                    scrutinee,
-                    items,
-                    default,
-                    ..
-                } => {
-                    let full = case_is_full(scrutinee.width(), items, default);
-                    let inc = in_incomplete || !full;
-                    for item in items {
-                        self.collect_incomplete_comb_targets(&item.stmts, inc, seen, out);
+                let (d_all, d_def) = self.analyze_comb_stmts(default, seen_order, ordered_targets);
+                all.extend(d_all);
+
+                let full = case_is_full(scrutinee.width(), items, default);
+                let def = if !full {
+                    HashSet::new()
+                } else {
+                    let items_alone_full = case_is_full(scrutinee.width(), items, &[]);
+                    if !default.is_empty() || !items_alone_full {
+                        branch_defs.push(d_def);
                     }
-                    self.collect_incomplete_comb_targets(default, in_incomplete, seen, out);
-                }
+                    let mut iter = branch_defs.into_iter();
+                    if let Some(first) = iter.next() {
+                        iter.fold(first, |acc, b| acc.intersection(&b).cloned().collect())
+                    } else {
+                        HashSet::new()
+                    }
+                };
+                (all, def)
             }
         }
     }

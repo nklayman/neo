@@ -83,11 +83,18 @@ pub fn verify_design(design: &IrDesign) -> Result<(), Vec<VerifyError>> {
     }
 
     let mut module_map: HashMap<ModuleId, &IrModule> = HashMap::new();
+    let mut seen_mod_names: HashSet<&str> = HashSet::new();
     for m in &design.modules {
         if module_map.insert(m.id, m).is_some() {
             errors.push(VerifyError::in_module(
                 &m.name,
                 format!("duplicate ModuleId({})", m.id.0),
+            ));
+        }
+        if !seen_mod_names.insert(m.name.as_str()) {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                format!("duplicate module name '{}'", m.name),
             ));
         }
     }
@@ -677,11 +684,21 @@ fn verify_module(
     }
 
     let mut seen_ports: HashSet<&str> = HashSet::new();
+    let mut seen_port_signals: HashSet<SignalId> = HashSet::new();
     for port in &m.ports {
         if !seen_ports.insert(port.name.as_str()) {
             errors.push(VerifyError::in_module(
                 &m.name,
                 format!("duplicate port name '{}'", port.name),
+            ));
+        }
+        if !seen_port_signals.insert(port.signal) {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                format!(
+                    "port '{}' references SignalId({}) which is already bound to another port",
+                    port.name, port.signal.0
+                ),
             ));
         }
         match sig_map.get(&port.signal) {
@@ -728,7 +745,14 @@ fn verify_module(
     let mut drives: HashMap<SignalId, Vec<BitDrive>> = HashMap::new();
 
     // Check instances.
+    let mut seen_inst_names: HashSet<&str> = HashSet::new();
     for (inst_idx, inst) in m.instances.iter().enumerate() {
+        if !seen_inst_names.insert(inst.name.as_str()) {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                format!("duplicate instance name '{}'", inst.name),
+            ));
+        }
         let Some(child) = module_map.get(&inst.module) else {
             errors.push(VerifyError::in_module(
                 &m.name,

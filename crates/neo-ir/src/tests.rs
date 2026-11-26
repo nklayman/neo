@@ -1085,3 +1085,73 @@ fn verifier_catches_errors() {
     assert!(all.iter().any(|s| s.contains("case scrutinee cannot have width 0")), "{all:?}");
     assert!(all.iter().any(|s| s.contains("multiple clock domains")), "{all:?}");
 }
+
+#[test]
+fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "DupName".to_string(),
+        source_name: "DupName".to_string(),
+        is_top: false,
+        ports: vec![],
+        interfaces: vec![],
+        signals: vec![],
+        instances: vec![],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let top = IrModule {
+        id: ModuleId(0),
+        name: "DupName".to_string(),
+        source_name: "DupName".to_string(),
+        is_top: true,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "p0".to_string(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(0),
+                name: "p1".to_string(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![IrSignal {
+            id: SignalId(0),
+            name: "p0".to_string(),
+            kind: SignalKind::PortInput,
+            width: 1,
+            hw_type: HwType::Bits { width: 1 },
+        }],
+        instances: vec![
+            IrInstance {
+                name: "u0".to_string(),
+                module: ModuleId(1),
+                connections: vec![],
+            },
+            IrInstance {
+                name: "u0".to_string(),
+                module: ModuleId(1),
+                connections: vec![],
+            },
+        ],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child, top],
+    };
+    let errs = verify_design(&design).unwrap_err();
+    let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("duplicate module name")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("already bound to another port")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("duplicate instance name")), "{msgs:?}");
+}

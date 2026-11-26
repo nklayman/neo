@@ -198,8 +198,14 @@ impl HwType {
         match self {
             HwType::Bits { width } | HwType::Int { width } | HwType::Enum { width, .. } => *width,
             HwType::Clock => 1,
-            HwType::Struct { fields, .. } => fields.iter().map(|f| f.ty.width()).sum(),
-            HwType::Tuple { elements } => elements.iter().map(HwType::width).sum(),
+            HwType::Struct { fields, .. } => fields
+                .iter()
+                .map(|f| f.ty.width())
+                .fold(0u32, u32::saturating_add),
+            HwType::Tuple { elements } => elements
+                .iter()
+                .map(HwType::width)
+                .fold(0u32, u32::saturating_add),
             HwType::Union {
                 tag_width,
                 data_width,

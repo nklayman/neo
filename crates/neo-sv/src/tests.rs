@@ -879,3 +879,107 @@ fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
         "Expected deduplicated PacketHelper class:\n{stub}"
     );
 }
+
+#[test]
+fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
+    let inner = HwType::Struct {
+        name: "Inner".to_string(),
+        fields: vec![StructField {
+            name: "v".to_string(),
+            ty: HwType::Bits { width: 4 },
+        }],
+    };
+    let pkt8 = HwType::Struct {
+        name: "Packet".to_string(),
+        fields: vec![
+            StructField {
+                name: "inner".to_string(),
+                ty: inner,
+            },
+            StructField {
+                name: "data".to_string(),
+                ty: HwType::Bits { width: 4 },
+            },
+        ],
+    };
+    let pkt16 = HwType::Struct {
+        name: "Packet".to_string(),
+        fields: vec![StructField {
+            name: "data".to_string(),
+            ty: HwType::Bits { width: 16 },
+        }],
+    };
+    let m1 = IrModule {
+        id: ModuleId(0),
+        name: "reg_".to_string(),
+        source_name: "reg_".to_string(),
+        is_top: true,
+        ports: vec![
+            port(0, "build", PortDir::Input, false),
+            port(1, "signals", PortDir::Input, false),
+            port(2, "Logic", PortDir::Input, false),
+            port(3, "p8", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "build", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(1, "signals", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "Logic", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(3, "p8", SignalKind::PortOutput, pkt8),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(3) },
+            rhs: Expr::Signal { id: SignalId(0), width: 8 },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let m2 = IrModule {
+        id: ModuleId(1),
+        name: "reg".to_string(),
+        source_name: "reg".to_string(),
+        is_top: true,
+        ports: vec![
+            port(0, "p16_in", PortDir::Input, false),
+            port(1, "p16_out", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "p16_in", SignalKind::PortInput, pkt16.clone()),
+            sig(1, "p16_out", SignalKind::PortOutput, pkt16),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Signal { id: SignalId(0), width: 16 },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0), ModuleId(1)],
+        modules: vec![m1, m2],
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let sv = emit_sv(&design, &SvOptions::default());
+    let stub = emit_rohd_stubs(&design);
+
+    // Module names `reg_` and `reg` sanitize to unique `reg_` and `reg__1` in both SV and ROHD.
+    assert!(sv.contains("module reg_ ("), "{sv}");
+    assert!(sv.contains("module reg__1 ("), "{sv}");
+    assert!(stub.contains("definitionName: 'reg_'"), "{stub}");
+    assert!(stub.contains("definitionName: 'reg__1'"), "{stub}");
+
+    // Dart superclass/type collisions (`build`, `signals`, `Logic`) are avoided.
+    assert!(stub.contains("required Logic build_1,"), "{stub}");
+    assert!(stub.contains("required Logic signals_1,"), "{stub}");
+    assert!(stub.contains("required Logic Logic_1,"), "{stub}");
+
+    // Both parameterized `Packet` layouts AND nested `Inner` receive distinct helper classes.
+    assert!(stub.contains("abstract class PacketHelper {"), "{stub}");
+    assert!(stub.contains("abstract class PacketHelper_1 {"), "{stub}");
+    assert!(stub.contains("abstract class InnerHelper {"), "{stub}");
+}
