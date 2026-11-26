@@ -1,0 +1,7 @@
+[package]
+name = "neo-z3"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+z3-sys.workspace = true

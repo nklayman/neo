@@ -1,0 +1,565 @@
+use serde::{Deserialize, Serialize};
+
+use crate::IR_SCHEMA_VERSION;
+
+/// Unique identifier for a module within an [`IrDesign`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ModuleId(pub u32);
+
+/// Unique identifier for a signal within an [`IrModule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SignalId(pub u32);
+
+/// Top-level concrete hardware IR container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrDesign {
+    pub schema_version: u32,
+    pub top_modules: Vec<ModuleId>,
+    pub modules: Vec<IrModule>,
+}
+
+impl IrDesign {
+    /// Creates an empty design stamped with [`IR_SCHEMA_VERSION`].
+    pub fn new() -> Self {
+        Self {
+            schema_version: IR_SCHEMA_VERSION,
+            top_modules: Vec::new(),
+            modules: Vec::new(),
+        }
+    }
+
+    /// Looks up a module by its [`ModuleId`].
+    pub fn module(&self, id: ModuleId) -> Option<&IrModule> {
+        self.modules.iter().find(|m| m.id == id)
+    }
+
+    /// Serializes this design to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Deserializes a design from JSON.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+}
+
+impl Default for IrDesign {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A single monomorphized hardware module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrModule {
+    pub id: ModuleId,
+    pub name: String,
+    pub source_name: String,
+    pub is_top: bool,
+    pub ports: Vec<IrPort>,
+    pub interfaces: Vec<InterfacePortMeta>,
+    pub signals: Vec<IrSignal>,
+    pub instances: Vec<IrInstance>,
+    pub assigns: Vec<IrAssign>,
+    pub comb_blocks: Vec<IrCombBlock>,
+    pub seq_blocks: Vec<IrSeqBlock>,
+}
+
+impl IrModule {
+    /// Looks up a signal by its [`SignalId`].
+    pub fn signal(&self, id: SignalId) -> Option<&IrSignal> {
+        self.signals.iter().find(|s| s.id == id)
+    }
+
+    /// Looks up a port by its port name.
+    pub fn port_by_name(&self, name: &str) -> Option<&IrPort> {
+        self.ports.iter().find(|p| p.name == name)
+    }
+}
+
+/// Direction of a module port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PortDir {
+    Input,
+    Output,
+}
+
+/// A concrete port on an [`IrModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrPort {
+    pub signal: SignalId,
+    pub name: String,
+    pub dir: PortDir,
+    pub is_default_clock: bool,
+}
+
+/// Metadata recording how a Neo interface port was flattened into scalar ports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfacePortMeta {
+    pub name: String,
+    pub interface_type: String,
+    pub fields: Vec<InterfaceFieldPort>,
+}
+
+/// A single flattened field port belonging to an [`InterfacePortMeta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceFieldPort {
+    pub field_path: String,
+    pub port_name: String,
+    pub signal: SignalId,
+    pub dir: PortDir,
+}
+
+/// Storage/port classification of a signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SignalKind {
+    PortInput,
+    PortOutput,
+    Wire,
+    Reg,
+}
+
+/// A concrete hardware signal within a module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrSignal {
+    pub id: SignalId,
+    pub name: String,
+    pub kind: SignalKind,
+    pub width: u32,
+    pub hw_type: HwType,
+}
+
+/// Named field within an [`HwType::Struct`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: HwType,
+}
+
+/// Named variant within an [`HwType::Enum`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariant {
+    pub name: String,
+    pub value: u64,
+}
+
+/// Named variant within an [`HwType::Union`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnionVariant {
+    pub name: String,
+    pub tag: u64,
+    pub payload: Option<HwType>,
+}
+
+/// Concrete hardware type with deterministic LSB-first bit-packing layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HwType {
+    Bits {
+        width: u32,
+    },
+    Int {
+        width: u32,
+    },
+    Clock,
+    Enum {
+        name: String,
+        width: u32,
+        variants: Vec<EnumVariant>,
+    },
+    Struct {
+        name: String,
+        fields: Vec<StructField>,
+    },
+    Tuple {
+        elements: Vec<HwType>,
+    },
+    Union {
+        name: String,
+        tag_width: u32,
+        data_width: u32,
+        variants: Vec<UnionVariant>,
+    },
+    Array {
+        element: Box<HwType>,
+        length: u32,
+    },
+}
+
+impl HwType {
+    /// Returns the total packed bit width of this hardware type.
+    ///
+    /// Packing rules (LSB-first):
+    /// - `Struct`: fields packed from index 0 (LSB) upward.
+    /// - `Tuple`: elements packed from index 0 (LSB) upward.
+    /// - `Array`: elements packed from index 0 (LSB) upward.
+    /// - `Union`: `[tag (LSB), data (MSB)]`, width = `tag_width + data_width`.
+    pub fn width(&self) -> u32 {
+        match self {
+            HwType::Bits { width } | HwType::Int { width } | HwType::Enum { width, .. } => *width,
+            HwType::Clock => 1,
+            HwType::Struct { fields, .. } => fields.iter().map(|f| f.ty.width()).sum(),
+            HwType::Tuple { elements } => elements.iter().map(HwType::width).sum(),
+            HwType::Union {
+                tag_width,
+                data_width,
+                ..
+            } => tag_width.saturating_add(*data_width),
+            HwType::Array { element, length } => element.width().saturating_mul(*length),
+        }
+    }
+
+    /// Returns `(lo, width, field_ty)` for a named field of a `Struct` (LSB-first packing).
+    pub fn struct_field_range(&self, name: &str) -> Option<(u32, u32, &HwType)> {
+        let HwType::Struct { fields, .. } = self else {
+            return None;
+        };
+        let mut lo = 0u32;
+        for field in fields {
+            let w = field.ty.width();
+            if field.name == name {
+                return Some((lo, w, &field.ty));
+            }
+            lo = lo.saturating_add(w);
+        }
+        None
+    }
+
+    /// Returns `(lo, width, elem_ty)` for element `idx` of a `Tuple` (LSB-first packing).
+    pub fn tuple_elem_range(&self, idx: usize) -> Option<(u32, u32, &HwType)> {
+        let HwType::Tuple { elements } = self else {
+            return None;
+        };
+        let mut lo = 0u32;
+        for (i, elem) in elements.iter().enumerate() {
+            let w = elem.width();
+            if i == idx {
+                return Some((lo, w, elem));
+            }
+            lo = lo.saturating_add(w);
+        }
+        None
+    }
+
+    /// Returns `(lo, width, elem_ty)` for element `idx` of an `Array` (LSB-first packing).
+    pub fn array_elem_range(&self, idx: u32) -> Option<(u32, u32, &HwType)> {
+        let HwType::Array { element, length } = self else {
+            return None;
+        };
+        if idx >= *length {
+            return None;
+        }
+        let w = element.width();
+        let lo = idx.saturating_mul(w);
+        Some((lo, w, element.as_ref()))
+    }
+
+    /// Returns `(lo, width)` for the tag field of a `Union` (always at LSB `lo = 0`).
+    pub fn union_tag_range(&self) -> Option<(u32, u32)> {
+        let HwType::Union { tag_width, .. } = self else {
+            return None;
+        };
+        Some((0, *tag_width))
+    }
+
+    /// Returns `(tag_value, payload_lo, payload_width, payload_ty)` for a named `Union` variant.
+    pub fn union_variant_range(&self, name: &str) -> Option<(u64, u32, u32, Option<&HwType>)> {
+        let HwType::Union {
+            tag_width,
+            variants,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let variant = variants.iter().find(|v| v.name == name)?;
+        let payload_w = variant.payload.as_ref().map_or(0, HwType::width);
+        Some((variant.tag, *tag_width, payload_w, variant.payload.as_ref()))
+    }
+}
+
+/// Instantiation of a child [`IrModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrInstance {
+    pub name: String,
+    pub module: ModuleId,
+    /// `(child_port_name, parent_signal_id)`
+    pub connections: Vec<(String, SignalId)>,
+}
+
+/// Continuous combinational assignment (`assign lhs = rhs;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrAssign {
+    pub lhs: LValue,
+    pub rhs: Expr,
+}
+
+/// Combinational procedural block (`always_comb`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrCombBlock {
+    pub name: Option<String>,
+    pub stmts: Vec<Stmt>,
+}
+
+/// Active edge for sequential blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClockEdge {
+    Posedge,
+    Negedge,
+}
+
+/// Sequential procedural block (`always_ff`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrSeqBlock {
+    pub name: Option<String>,
+    pub clock: SignalId,
+    pub edge: ClockEdge,
+    pub stmts: Vec<Stmt>,
+}
+
+/// Assignment target: either a whole signal or a constant bit slice `[lo + width - 1 : lo]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LValue {
+    Whole { signal: SignalId },
+    Slice { signal: SignalId, lo: u32, width: u32 },
+}
+
+impl LValue {
+    /// Returns the target [`SignalId`].
+    pub fn signal(&self) -> SignalId {
+        match self {
+            LValue::Whole { signal } | LValue::Slice { signal, .. } => *signal,
+        }
+    }
+}
+
+/// A single arm of a [`Stmt::Case`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseItem {
+    pub patterns: Vec<BitConst>,
+    pub stmts: Vec<Stmt>,
+}
+
+/// Procedural statement inside a combinational or sequential block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stmt {
+    Assign {
+        lhs: LValue,
+        rhs: Expr,
+    },
+    If {
+        cond: Expr,
+        then_stmts: Vec<Stmt>,
+        else_stmts: Vec<Stmt>,
+    },
+    Case {
+        scrutinee: Expr,
+        unique: bool,
+        items: Vec<CaseItem>,
+        default: Vec<Stmt>,
+    },
+}
+
+/// Four-state bit-vector constant (MSB-first string of `'0'`, `'1'`, `'x'`, `'z'`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BitConst {
+    pub width: u32,
+    pub bits: String,
+}
+
+impl BitConst {
+    /// Creates a two-state constant from a `u64` truncated/zero-extended to `width` bits.
+    pub fn from_u64(val: u64, width: u32) -> Self {
+        Self::from_u128(val as u128, width)
+    }
+
+    /// Creates a two-state constant from a `u128` truncated/zero-extended to `width` bits.
+    pub fn from_u128(val: u128, width: u32) -> Self {
+        let mut bits = String::with_capacity(width as usize);
+        for bit_idx in (0..width).rev() {
+            if bit_idx < 128 && ((val >> bit_idx) & 1) == 1 {
+                bits.push('1');
+            } else {
+                bits.push('0');
+            }
+        }
+        Self { width, bits }
+    }
+
+    /// Creates an all-zero constant of `width` bits.
+    pub fn zero(width: u32) -> Self {
+        Self {
+            width,
+            bits: "0".repeat(width as usize),
+        }
+    }
+
+    /// Parses a 4-state MSB-first bit string (`'0'`, `'1'`, `'x'`, `'X'`, `'z'`, `'Z'`).
+    pub fn from_bit_str(s: &str) -> Result<Self, String> {
+        let mut normalized = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '0' | '1' | 'x' | 'z' => normalized.push(ch),
+                'X' => normalized.push('x'),
+                'Z' => normalized.push('z'),
+                other => {
+                    return Err(format!(
+                        "invalid character '{other}' in bit string \"{s}\" (expected 0, 1, x, or z)"
+                    ));
+                }
+            }
+        }
+        let width = u32::try_from(normalized.len())
+            .map_err(|_| "bit string exceeds u32 width".to_string())?;
+        Ok(Self {
+            width,
+            bits: normalized,
+        })
+    }
+
+    /// Returns `true` if every bit is `'0'` or `'1'` (no `'x'` or `'z'`).
+    pub fn is_two_state(&self) -> bool {
+        self.bits.bytes().all(|b| b == b'0' || b == b'1')
+    }
+
+    /// Converts a two-state constant to `u64` if its value fits in 64 bits.
+    pub fn as_u64(&self) -> Option<u64> {
+        let v = self.as_u128()?;
+        u64::try_from(v).ok()
+    }
+
+    /// Converts a two-state constant to `u128` if its value fits in 128 bits.
+    pub fn as_u128(&self) -> Option<u128> {
+        if !self.is_two_state() {
+            return None;
+        }
+        let mut acc = 0u128;
+        let len = self.bits.len();
+        for (idx, b) in self.bits.bytes().enumerate() {
+            let bit_pos = len - 1 - idx;
+            if b == b'1' {
+                if bit_pos >= 128 {
+                    return None;
+                }
+                acc |= 1u128 << bit_pos;
+            }
+        }
+        Some(acc)
+    }
+}
+
+/// Unary hardware expression operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnaryOp {
+    BitNot,
+    LogNot,
+    RedAnd,
+    RedOr,
+    RedXor,
+}
+
+/// Binary hardware expression operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BinaryOp {
+    BitAnd,
+    BitOr,
+    BitXor,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    LShr,
+    AShr,
+    Eq,
+    Neq,
+    ULt,
+    ULte,
+    UGt,
+    UGte,
+    SLt,
+    SLte,
+    SGt,
+    SGte,
+}
+
+/// Concrete bit-vector hardware expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expr {
+    Const(BitConst),
+    Signal {
+        id: SignalId,
+        width: u32,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+        width: u32,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        width: u32,
+    },
+    Slice {
+        operand: Box<Expr>,
+        hi: u32,
+        lo: u32,
+    },
+    Concat {
+        parts: Vec<Expr>,
+        width: u32,
+    },
+    Repeat {
+        operand: Box<Expr>,
+        count: u32,
+        width: u32,
+    },
+    ZeroExtend {
+        operand: Box<Expr>,
+        width: u32,
+    },
+    SignExtend {
+        operand: Box<Expr>,
+        width: u32,
+    },
+    Mux {
+        cond: Box<Expr>,
+        then_val: Box<Expr>,
+        else_val: Box<Expr>,
+        width: u32,
+    },
+    Select {
+        index: Box<Expr>,
+        elements: Vec<Expr>,
+        default_zero: bool,
+        width: u32,
+    },
+}
+
+impl Expr {
+    /// Returns the bit width of this expression.
+    pub fn width(&self) -> u32 {
+        match self {
+            Expr::Const(c) => c.width,
+            Expr::Signal { width, .. }
+            | Expr::Unary { width, .. }
+            | Expr::Binary { width, .. }
+            | Expr::Concat { width, .. }
+            | Expr::Repeat { width, .. }
+            | Expr::ZeroExtend { width, .. }
+            | Expr::SignExtend { width, .. }
+            | Expr::Mux { width, .. }
+            | Expr::Select { width, .. } => *width,
+            Expr::Slice { hi, lo, .. } => {
+                if hi >= lo {
+                    hi - lo + 1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}

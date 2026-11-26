@@ -1,0 +1,15 @@
+[package]
+name = "neo-elab"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+neo-diag.workspace = true
+neo-syntax.workspace = true
+neo-workspace.workspace = true
+neo-check.workspace = true
+neo-ir.workspace = true
+
+[dev-dependencies]
+neo-sv.workspace = true
+neo-firrtl.workspace = true

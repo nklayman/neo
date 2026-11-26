@@ -1,0 +1,1899 @@
+use std::collections::{HashMap, HashSet};
+
+use neo_diag::{Diagnostic, Span};
+use neo_syntax::{
+    AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, ModuleIo, ParamBlock, Stmt,
+    TimingExpr,
+};
+use neo_z3::Validity;
+
+use crate::assign::{AssignOutcome, AssignTracker};
+use crate::checker::Checker;
+use crate::scope::Scope;
+use crate::timing::TimingVal;
+use crate::types::{
+    AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, InterfaceFieldInfo,
+    InterfaceInstInfo, InterfaceKind, InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal,
+    ModuleInstInfo, PortInfo, TypeArg,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogicMode {
+    Comb,
+    Seq,
+}
+
+impl Checker<'_> {
+    // =========================================================================
+    // Top-level declaration validation
+    // =========================================================================
+
+    pub(crate) fn check_enum(&mut self, _decl_id: DeclId) {
+        // Parser already checks duplicate variants; enum width is >= 1 (Q12).
+    }
+
+    pub(crate) fn check_struct(&mut self, decl_id: DeclId, file_scope: &Scope) {
+        let decl = self.get_struct_decl(decl_id);
+        self.with_solver_scope(|this| {
+            let (param_scope, param_args) =
+                this.bind_symbolic_params(file_scope, &decl.params);
+
+            // Validate field types
+            let mut field_entries: Vec<(String, LogicTy, Span)> = Vec::new();
+            for field in &decl.fields {
+                let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
+                field_entries.push((field.name.name.clone(), fty, field.name.span));
+            }
+
+            if decl.getters.is_empty() {
+                return;
+            }
+
+            // Detect direct & mutual getter recursion cycles before evaluating bodies.
+            this.check_getter_cycles(decl_id);
+
+            // Build getter evaluation scope: `this` + all fields + declared getter signatures.
+            let self_ty = LogicTy::Struct {
+                decl: decl_id,
+                args: param_args,
+            };
+            let mut getter_scope = param_scope.child();
+            getter_scope.insert(
+                "this",
+                MetaVal::LogicVal(LogicValInfo::rvalue(self_ty, TimingVal::Constant)),
+                Some(decl.name.span),
+            );
+            for (fname, fty, fspan) in &field_entries {
+                getter_scope.insert(
+                    fname.clone(),
+                    MetaVal::LogicVal(LogicValInfo::rvalue(fty.clone(), TimingVal::Constant)),
+                    Some(*fspan),
+                );
+            }
+
+            let mut getter_ret_tys: Vec<(String, LogicTy, Span)> = Vec::new();
+            for getter in &decl.getters {
+                let gty = this.resolve_logic_type_opt(getter.ty.as_ref(), &param_scope);
+                getter_scope.insert(
+                    getter.name.name.clone(),
+                    MetaVal::LogicVal(LogicValInfo::rvalue(gty.clone(), TimingVal::Constant)),
+                    Some(getter.name.span),
+                );
+                getter_ret_tys.push((getter.name.name.clone(), gty, getter.name.span));
+            }
+
+            for (getter, (_, ret_ty, _)) in decl.getters.iter().zip(getter_ret_tys.iter()) {
+                this.active_getters
+                    .insert((decl_id, getter.name.name.clone()));
+                let body_val = this.eval_expr(&getter.body, &getter_scope, Some(ret_ty));
+                this.active_getters
+                    .remove(&(decl_id, getter.name.name.clone()));
+
+                match body_val {
+                    MetaVal::LogicVal(lv) => {
+                        this.check_logic_assignable(&lv.ty, ret_ty, getter.body.span());
+                    }
+                    MetaVal::Invalid => {}
+                    other => {
+                        this.emit_error(
+                            "type_mismatch",
+                            getter.body.span(),
+                            format!(
+                                "Struct getter `{}` must return a logic value, got `{}`.",
+                                getter.name.name,
+                                other.kind_name()
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn check_getter_cycles(&mut self, decl_id: DeclId) {
+        let decl = self.get_struct_decl(decl_id);
+        let getter_names: HashSet<&str> = decl
+            .getters
+            .iter()
+            .map(|g| g.name.name.as_str())
+            .collect();
+        let mut deps: HashMap<&str, Vec<(&str, Span)>> = HashMap::new();
+        for g in &decl.getters {
+            let mut refs = Vec::new();
+            collect_getter_refs(&g.body, &getter_names, &mut refs);
+            deps.insert(g.name.name.as_str(), refs);
+        }
+
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut on_stack: HashSet<&str> = HashSet::new();
+        let mut reported: HashSet<&str> = HashSet::new();
+
+        for g in &decl.getters {
+            let start = g.name.name.as_str();
+            if !visited.contains(start) {
+                self.dfs_getter_cycle(
+                    decl.name.name.as_str(),
+                    start,
+                    &deps,
+                    &mut visited,
+                    &mut on_stack,
+                    &mut reported,
+                );
+            }
+        }
+    }
+
+    fn dfs_getter_cycle<'s>(
+        &mut self,
+        struct_name: &str,
+        node: &'s str,
+        deps: &HashMap<&'s str, Vec<(&'s str, Span)>>,
+        visited: &mut HashSet<&'s str>,
+        on_stack: &mut HashSet<&'s str>,
+        reported: &mut HashSet<&'s str>,
+    ) {
+        visited.insert(node);
+        on_stack.insert(node);
+        if let Some(edges) = deps.get(node) {
+            for &(target, span) in edges {
+                if on_stack.contains(target) {
+                    if reported.insert(target) {
+                        self.emit_error(
+                            "recursive_getter",
+                            span,
+                            format!(
+                                "Recursive getter cycle detected involving `{struct_name}.{target}`."
+                            ),
+                        );
+                    }
+                } else if !visited.contains(target) {
+                    self.dfs_getter_cycle(struct_name, target, deps, visited, on_stack, reported);
+                }
+            }
+        }
+        on_stack.remove(node);
+    }
+
+    pub(crate) fn check_union(&mut self, decl_id: DeclId, file_scope: &Scope) {
+        let decl = self.get_union_decl(decl_id);
+        if decl.variants.is_empty() {
+            self.emit_error(
+                "empty_union",
+                decl.span,
+                format!("Union `{}` must declare at least one variant.", decl.name.name),
+            );
+            return;
+        }
+        self.with_solver_scope(|this| {
+            let (param_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            for variant in &decl.variants {
+                if let Some(ref payload) = variant.payload {
+                    this.resolve_logic_type(payload, &param_scope);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn check_interface(&mut self, decl_id: DeclId, file_scope: &Scope) {
+        let decl = self.get_interface_decl(decl_id);
+        self.with_solver_scope(|this| {
+            let (param_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            for field in &decl.fields {
+                this.resolve_timing_expr(&field.timing, &param_scope);
+                this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
+            }
+        });
+    }
+
+    pub(crate) fn check_module(&mut self, decl_id: DeclId, file_scope: &Scope) {
+        let decl = self.get_module_decl(decl_id);
+        self.with_solver_scope(|this| {
+            let (mut mod_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            mod_scope.insert("connect", MetaVal::BuiltinFn(BuiltinKind::Connect), None);
+
+            // Track outputs and assignable interface fields for undriven-output warnings (Q13).
+            let mut outputs_to_check: Vec<(String, LogicTy, AssignRoot, Span)> = Vec::new();
+            let mut seen_io: HashMap<String, Span> = HashMap::new();
+
+            for io in &decl.io {
+                let io_ident = io.name();
+                if let Some(&prev_span) = seen_io.get(&io_ident.name) {
+                    this.diagnostics.push(
+                        Diagnostic::error(
+                            "duplicate_declaration",
+                            io_ident.span,
+                            format!(
+                                "Port or interface `{}` has already been declared on module `{}`.",
+                                io_ident.name, decl.name.name
+                            ),
+                        )
+                        .with_related(prev_span, "first declared here"),
+                    );
+                    continue;
+                }
+                seen_io.insert(io_ident.name.clone(), io_ident.span);
+
+                match io {
+                    ModuleIo::Port {
+                        is_output,
+                        name,
+                        timing,
+                        ty,
+                        ..
+                    } => {
+                        let t = this.resolve_timing_expr(timing, &mod_scope);
+                        let lty = this.resolve_logic_type_opt(ty.as_ref(), &mod_scope);
+                        let val = if *is_output {
+                            let sid = this.fresh_signal_id();
+                            let path = AssignPath::signal(sid, name.name.clone());
+                            outputs_to_check.push((
+                                name.name.clone(),
+                                lty.clone(),
+                                path.root.clone(),
+                                name.span,
+                            ));
+                            LogicValInfo::assignable(lty, t, path)
+                        } else {
+                            LogicValInfo::rvalue(lty, t)
+                        };
+                        mod_scope.insert(
+                            name.name.clone(),
+                            MetaVal::LogicVal(val),
+                            Some(name.span),
+                        );
+                    }
+                    ModuleIo::Interface {
+                        is_consumer,
+                        name,
+                        ty,
+                        ..
+                    } => {
+                        let intf_ref = match this.eval_expr(ty, &mod_scope, None) {
+                            MetaVal::InterfaceRef(r) => r,
+                            MetaVal::Invalid => {
+                                mod_scope.insert(
+                                    name.name.clone(),
+                                    MetaVal::Invalid,
+                                    Some(name.span),
+                                );
+                                continue;
+                            }
+                            other => {
+                                this.emit_error(
+                                    "type_mismatch",
+                                    ty.span(),
+                                    format!(
+                                        "Expected an `interface` type, got `{}`.",
+                                        other.kind_name()
+                                    ),
+                                );
+                                mod_scope.insert(
+                                    name.name.clone(),
+                                    MetaVal::Invalid,
+                                    Some(name.span),
+                                );
+                                continue;
+                            }
+                        };
+
+                        let inst_id = this.fresh_inst_id();
+                        let inst = InterfaceInstInfo {
+                            kind: intf_ref.kind,
+                            args: intf_ref.args,
+                            inst_id,
+                            inst_name: name.name.clone(),
+                            is_consumer: *is_consumer,
+                            from_submodule: false,
+                            fields: intf_ref.fields,
+                            field_order: intf_ref.field_order,
+                            def_span: name.span,
+                        };
+                        for fname in &inst.field_order {
+                            let finfo = &inst.fields[fname];
+                            if inst.field_is_assignable(finfo) {
+                                outputs_to_check.push((
+                                    format!("{}.{}", name.name, finfo.name),
+                                    finfo.ty.clone(),
+                                    AssignRoot::InterfaceField {
+                                        inst_id,
+                                        inst_name: name.name.clone(),
+                                        field: finfo.name.clone(),
+                                    },
+                                    name.span,
+                                ));
+                            }
+                        }
+                        mod_scope.insert(
+                            name.name.clone(),
+                            MetaVal::InterfaceInst(inst),
+                            Some(name.span),
+                        );
+                    }
+                }
+            }
+
+            let prev_assigns = this.active_module_assigns.replace(AssignTracker::new());
+
+            for stmt in &decl.body.stmts {
+                this.check_module_stmt(stmt, &mut mod_scope);
+            }
+
+            let final_assigns = this.active_module_assigns.take().unwrap_or_default();
+            this.active_module_assigns = prev_assigns;
+
+            // Q13: Warn (not error) for undriven outputs.
+            for (display_name, ty, root, span) in outputs_to_check {
+                if !this.is_output_driven(&ty, &AssignPath { root, steps: Vec::new() }, &final_assigns)
+                {
+                    this.emit_warning(
+                        "undriven_output",
+                        span,
+                        format!("Output `{display_name}` is never assigned."),
+                    );
+                }
+            }
+        });
+    }
+
+    fn is_output_driven(
+        &mut self,
+        ty: &LogicTy,
+        prefix: &AssignPath,
+        tracker: &AssignTracker,
+    ) -> bool {
+        if tracker.is_path_covered(prefix) {
+            return true;
+        }
+        match ty {
+            LogicTy::Struct { decl, args } => {
+                let Some(fields) = self.instantiate_struct_fields(*decl, args) else {
+                    return true;
+                };
+                if fields.is_empty() {
+                    return true;
+                }
+                fields.iter().all(|(fname, fty, _)| {
+                    self.is_output_driven(fty, &prefix.push(AssignStep::Field(fname.clone())), tracker)
+                })
+            }
+            LogicTy::Tuple(elems) => {
+                if elems.is_empty() {
+                    return true;
+                }
+                elems.iter().enumerate().all(|(i, ety)| {
+                    self.is_output_driven(ety, &prefix.push(AssignStep::TupleIndex(i as u32)), tracker)
+                })
+            }
+            // For arrays / bit-selected vectors, consider driven if any element/slice was written.
+            _ => tracker.has_any_for_root(&prefix.root),
+        }
+    }
+
+    // =========================================================================
+    // Symbolic parameters, `where` invariants & declaration instantiation
+    // =========================================================================
+
+    fn bind_symbolic_params(
+        &mut self,
+        parent_scope: &Scope,
+        param_block: &ParamBlock,
+    ) -> (Scope, Vec<TypeArg>) {
+        let mut scope = parent_scope.child();
+        let mut args = Vec::with_capacity(param_block.params.len());
+        let mut param_names = HashSet::new();
+
+        for param in &param_block.params {
+            if !param_names.insert(param.name.name.clone()) {
+                self.emit_error(
+                    "duplicate_declaration",
+                    param.name.span,
+                    format!("Duplicate parameter `{}`.", param.name.name),
+                );
+                args.push(TypeArg::Invalid);
+                continue;
+            }
+            match param.ty.name.as_str() {
+                // Q1: Nat and Pos both create fresh Z3 IntExpr assumed >= 1.
+                "Nat" | "Pos" => {
+                    let sym = self.ctx.fresh_int(&param.name.name);
+                    let one = self.ctx.int_val(1);
+                    self.solver.assert(&sym.ge(&one));
+                    scope.insert(
+                        param.name.name.clone(),
+                        MetaVal::Nat(sym.clone()),
+                        Some(param.name.span),
+                    );
+                    args.push(TypeArg::Nat(sym));
+                }
+                "LogicType" => {
+                    let gid = self.fresh_generic();
+                    let w = self.ctx.int_const(&format!("__generic_width_{gid}"));
+                    let zero = self.ctx.int_val(0);
+                    self.solver.assert(&w.ge(&zero));
+                    let ty = LogicTy::Generic(gid);
+                    scope.insert(
+                        param.name.name.clone(),
+                        MetaVal::LogicType(ty.clone()),
+                        Some(param.name.span),
+                    );
+                    args.push(TypeArg::LogicType(ty));
+                }
+                "Timing" => {
+                    let trigger = self.fresh_trigger();
+                    let tv = TimingVal::SingleCycle {
+                        trigger,
+                        offset: self.ctx.int_val(0),
+                    };
+                    scope.insert(
+                        param.name.name.clone(),
+                        MetaVal::Timing(tv.clone()),
+                        Some(param.name.span),
+                    );
+                    args.push(TypeArg::Timing(tv));
+                }
+                "Bool" => {
+                    let b = self.ctx.fresh_bool(&param.name.name);
+                    scope.insert(
+                        param.name.name.clone(),
+                        MetaVal::Bool(b.clone()),
+                        Some(param.name.span),
+                    );
+                    args.push(TypeArg::Bool(b));
+                }
+                unknown => {
+                    self.emit_error(
+                        "unknown_type",
+                        param.ty.span,
+                        format!("Unknown parameter type `{unknown}`."),
+                    );
+                    scope.insert(
+                        param.name.name.clone(),
+                        MetaVal::Invalid,
+                        Some(param.name.span),
+                    );
+                    args.push(TypeArg::Invalid);
+                }
+            }
+        }
+
+        // Evaluate and assume `where` invariants inside the current solver scope.
+        for inv in &param_block.invariants {
+            if !param_names.contains(&inv.target.name) {
+                self.emit_error(
+                    "unknown_identifier",
+                    inv.target.span,
+                    format!(
+                        "`where` invariant target `{}` is not a declared parameter.",
+                        inv.target.name
+                    ),
+                );
+            }
+            for cond_expr in &inv.conditions {
+                match self.eval_expr(cond_expr, &scope, None) {
+                    MetaVal::Bool(b) => {
+                        self.solver.assert(&b);
+                    }
+                    MetaVal::Invalid => {}
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            cond_expr.span(),
+                            format!(
+                                "`where` invariant must evaluate to `Bool`, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        (scope, args)
+    }
+
+    /// Evaluates arguments at a declaration call site, verifies `where` invariants via Z3,
+    /// and returns the instantiated `LogicType`, `InterfaceRef`, or `ModuleInst`.
+    pub(crate) fn instantiate_decl_call(
+        &mut self,
+        decl_id: DeclId,
+        arg_exprs: &[Expr],
+        call_span: Span,
+        caller_scope: &Scope,
+    ) -> MetaVal {
+        let entry = self.decls.get(decl_id).clone();
+        let params: &ParamBlock = match entry.kind {
+            DeclKind::Struct => &self.get_struct_decl(decl_id).params,
+            DeclKind::Union => &self.get_union_decl(decl_id).params,
+            DeclKind::Interface => &self.get_interface_decl(decl_id).params,
+            DeclKind::Module => &self.get_module_decl(decl_id).params,
+            DeclKind::Enum => {
+                self.emit_error(
+                    "not_callable",
+                    call_span,
+                    format!("Enum `{}` does not take parameters.", entry.name),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+
+        if arg_exprs.len() != params.params.len() {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                format!(
+                    "`{}` expects {} argument(s), but got {}.",
+                    entry.name,
+                    params.params.len(),
+                    arg_exprs.len()
+                ),
+            );
+            return MetaVal::Invalid;
+        }
+
+        let Some(decl_file_scope) = self.file_scopes.get(&entry.file_id).cloned() else {
+            return MetaVal::Invalid;
+        };
+        let mut subst_scope = decl_file_scope.child();
+        let mut type_args = Vec::with_capacity(arg_exprs.len());
+        let mut args_valid = true;
+
+        for (param, arg_expr) in params.params.iter().zip(arg_exprs.iter()) {
+            let val = self.eval_expr(arg_expr, caller_scope, None);
+            if matches!(val, MetaVal::Invalid) {
+                args_valid = false;
+                subst_scope.insert(param.name.name.clone(), MetaVal::Invalid, Some(param.name.span));
+                type_args.push(TypeArg::Invalid);
+                continue;
+            }
+            match param.ty.name.as_str() {
+                "Nat" | "Pos" => match val {
+                    MetaVal::Nat(n) => {
+                        let one = self.ctx.int_val(1);
+                        self.require_valid(
+                            &n.ge(&one),
+                            arg_expr.span(),
+                            "argument_invariant_error",
+                            || {
+                                format!(
+                                    "Parameter `{}` of `{}` requires value >= 1, got `{n}`.",
+                                    param.name.name, entry.name
+                                )
+                            },
+                        );
+                        subst_scope.insert(
+                            param.name.name.clone(),
+                            MetaVal::Nat(n.clone()),
+                            Some(param.name.span),
+                        );
+                        type_args.push(TypeArg::Nat(n));
+                    }
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            arg_expr.span(),
+                            format!(
+                                "Parameter `{}` expects `Nat`, got `{}`.",
+                                param.name.name,
+                                other.kind_name()
+                            ),
+                        );
+                        args_valid = false;
+                        type_args.push(TypeArg::Invalid);
+                    }
+                },
+                "LogicType" => match val {
+                    MetaVal::LogicType(ty) => {
+                        subst_scope.insert(
+                            param.name.name.clone(),
+                            MetaVal::LogicType(ty.clone()),
+                            Some(param.name.span),
+                        );
+                        type_args.push(TypeArg::LogicType(ty));
+                    }
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            arg_expr.span(),
+                            format!(
+                                "Parameter `{}` expects `LogicType`, got `{}`.",
+                                param.name.name,
+                                other.kind_name()
+                            ),
+                        );
+                        args_valid = false;
+                        type_args.push(TypeArg::Invalid);
+                    }
+                },
+                "Timing" => match val {
+                    MetaVal::Timing(t) => {
+                        subst_scope.insert(
+                            param.name.name.clone(),
+                            MetaVal::Timing(t.clone()),
+                            Some(param.name.span),
+                        );
+                        type_args.push(TypeArg::Timing(t));
+                    }
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            arg_expr.span(),
+                            format!(
+                                "Parameter `{}` expects `Timing`, got `{}`.",
+                                param.name.name,
+                                other.kind_name()
+                            ),
+                        );
+                        args_valid = false;
+                        type_args.push(TypeArg::Invalid);
+                    }
+                },
+                "Bool" => match val {
+                    MetaVal::Bool(b) => {
+                        subst_scope.insert(
+                            param.name.name.clone(),
+                            MetaVal::Bool(b.clone()),
+                            Some(param.name.span),
+                        );
+                        type_args.push(TypeArg::Bool(b));
+                    }
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            arg_expr.span(),
+                            format!(
+                                "Parameter `{}` expects `Bool`, got `{}`.",
+                                param.name.name,
+                                other.kind_name()
+                            ),
+                        );
+                        args_valid = false;
+                        type_args.push(TypeArg::Invalid);
+                    }
+                },
+                _ => {
+                    args_valid = false;
+                    type_args.push(TypeArg::Invalid);
+                }
+            }
+        }
+
+        // Verify `where` invariants at the instantiation site using Z3.
+        if args_valid {
+            for inv in &params.invariants {
+                for cond_expr in &inv.conditions {
+                    if let MetaVal::Bool(b) = self.eval_expr(cond_expr, &subst_scope, None) {
+                        match self.solver.check_validity(&b) {
+                            Validity::Valid => {}
+                            Validity::Invalid => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "argument_invariant_error",
+                                        call_span,
+                                        format!(
+                                            "Parameter invariant `{b}` for `{}` on `{}` is not satisfied.",
+                                            inv.target.name, entry.name
+                                        ),
+                                    )
+                                    .with_related(cond_expr.span(), "invariant declared here"),
+                                );
+                            }
+                            Validity::Unknown => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "solver_unknown",
+                                        call_span,
+                                        format!(
+                                            "Z3 solver could not verify parameter invariant `{b}` for `{}`.",
+                                            entry.name
+                                        ),
+                                    )
+                                    .with_related(cond_expr.span(), "invariant declared here"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        match entry.kind {
+            DeclKind::Struct => MetaVal::LogicType(LogicTy::Struct {
+                decl: decl_id,
+                args: type_args,
+            }),
+            DeclKind::Union => MetaVal::LogicType(LogicTy::Union {
+                decl: decl_id,
+                args: type_args,
+            }),
+            DeclKind::Interface => self.instantiate_interface_ref(decl_id, &type_args, call_span),
+            DeclKind::Module => {
+                self.instantiate_module(decl_id, &type_args, &subst_scope, call_span)
+            }
+            DeclKind::Enum => unreachable!(),
+        }
+    }
+
+    fn build_subst_scope(&self, decl_id: DeclId, params: &ParamBlock, args: &[TypeArg]) -> Option<Scope> {
+        let entry = self.decls.get(decl_id);
+        let file_scope = self.file_scopes.get(&entry.file_id)?;
+        let mut scope = file_scope.child();
+        for (param, arg) in params.params.iter().zip(args.iter()) {
+            let val = match arg {
+                TypeArg::Nat(n) => MetaVal::Nat(n.clone()),
+                TypeArg::Bool(b) => MetaVal::Bool(b.clone()),
+                TypeArg::LogicType(t) => MetaVal::LogicType(t.clone()),
+                TypeArg::Timing(t) => MetaVal::Timing(t.clone()),
+                TypeArg::Invalid => MetaVal::Invalid,
+            };
+            scope.insert(param.name.name.clone(), val, Some(param.name.span));
+        }
+        Some(scope)
+    }
+
+    pub(crate) fn instantiate_struct_fields(
+        &mut self,
+        decl_id: DeclId,
+        args: &[TypeArg],
+    ) -> Option<Vec<(String, LogicTy, Span)>> {
+        let decl = self.get_struct_decl(decl_id);
+        let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
+        let mut out = Vec::with_capacity(decl.fields.len());
+        for field in &decl.fields {
+            let ty = self.resolve_logic_type_opt(field.ty.as_ref(), &scope);
+            out.push((field.name.name.clone(), ty, field.name.span));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn instantiate_struct_getter(
+        &mut self,
+        decl_id: DeclId,
+        args: &[TypeArg],
+        getter_name: &str,
+    ) -> Option<(LogicTy, Span)> {
+        let decl = self.get_struct_decl(decl_id);
+        let getter = decl.getters.iter().find(|g| g.name.name == getter_name)?;
+        let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
+        let ty = self.resolve_logic_type_opt(getter.ty.as_ref(), &scope);
+        Some((ty, getter.name.span))
+    }
+
+    pub(crate) fn instantiate_union_variants(
+        &mut self,
+        decl_id: DeclId,
+        args: &[TypeArg],
+    ) -> Option<Vec<(String, Option<LogicTy>, Span)>> {
+        let decl = self.get_union_decl(decl_id);
+        let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
+        let mut out = Vec::with_capacity(decl.variants.len());
+        for variant in &decl.variants {
+            let payload = variant
+                .payload
+                .as_ref()
+                .map(|e| self.resolve_logic_type(e, &scope));
+            out.push((variant.name.name.clone(), payload, variant.name.span));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn instantiate_interface_ref(
+        &mut self,
+        decl_id: DeclId,
+        args: &[TypeArg],
+        _span: Span,
+    ) -> MetaVal {
+        let decl = self.get_interface_decl(decl_id);
+        let Some(scope) = self.build_subst_scope(decl_id, &decl.params, args) else {
+            return MetaVal::Invalid;
+        };
+        let mut fields = HashMap::new();
+        let mut field_order = Vec::with_capacity(decl.fields.len());
+        for field in &decl.fields {
+            let timing = self.resolve_timing_expr(&field.timing, &scope);
+            let ty = self.resolve_logic_type_opt(field.ty.as_ref(), &scope);
+            field_order.push(field.name.name.clone());
+            fields.insert(
+                field.name.name.clone(),
+                InterfaceFieldInfo {
+                    name: field.name.name.clone(),
+                    is_output: field.is_output,
+                    ty,
+                    timing,
+                    span: field.name.span,
+                },
+            );
+        }
+        MetaVal::InterfaceRef(InterfaceRefInfo {
+            kind: InterfaceKind::User(decl_id),
+            args: args.to_vec(),
+            fields,
+            field_order,
+        })
+    }
+
+    fn instantiate_module(
+        &mut self,
+        decl_id: DeclId,
+        args: &[TypeArg],
+        subst_scope: &Scope,
+        call_span: Span,
+    ) -> MetaVal {
+        let decl = self.get_module_decl(decl_id);
+        let mod_inst_id = self.fresh_inst_id();
+        let mut ports = HashMap::new();
+        let mut interfaces = HashMap::new();
+
+        for io in &decl.io {
+            match io {
+                ModuleIo::Port {
+                    is_output,
+                    name,
+                    timing,
+                    ty,
+                    ..
+                } => {
+                    let t = self.resolve_timing_expr(timing, subst_scope);
+                    let lty = self.resolve_logic_type_opt(ty.as_ref(), subst_scope);
+                    ports.insert(
+                        name.name.clone(),
+                        PortInfo {
+                            name: name.name.clone(),
+                            is_output: *is_output,
+                            ty: lty,
+                            timing: t,
+                            def_span: name.span,
+                        },
+                    );
+                }
+                ModuleIo::Interface {
+                    is_consumer,
+                    name,
+                    ty,
+                    ..
+                } => {
+                    if let MetaVal::InterfaceRef(iref) = self.eval_expr(ty, subst_scope, None) {
+                        let intf_inst_id = self.fresh_inst_id();
+                        interfaces.insert(
+                            name.name.clone(),
+                            InterfaceInstInfo {
+                                kind: iref.kind,
+                                args: iref.args,
+                                inst_id: intf_inst_id,
+                                inst_name: name.name.clone(),
+                                is_consumer: *is_consumer,
+                                from_submodule: true,
+                                fields: iref.fields,
+                                field_order: iref.field_order,
+                                def_span: name.span,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        MetaVal::ModuleInst(ModuleInstInfo {
+            decl: decl_id,
+            args: args.to_vec(),
+            inst_id: mod_inst_id,
+            inst_name: decl.name.name.clone(),
+            ports,
+            interfaces,
+            def_span: call_span,
+        })
+    }
+
+    // =========================================================================
+    // Module statements & logic blocks (`assign`, `comb`, `seq`)
+    // =========================================================================
+
+    fn check_module_stmt(&mut self, stmt: &Stmt, scope: &mut Scope) {
+        match stmt {
+            Stmt::LogicDecl {
+                name,
+                timing,
+                ty,
+                init,
+                span,
+            } => {
+                let mut tracker = self.active_module_assigns.take().unwrap_or_default();
+                self.check_logic_decl_stmt(
+                    name,
+                    timing,
+                    ty.as_ref(),
+                    init.as_ref(),
+                    *span,
+                    scope,
+                    &mut tracker,
+                    false,
+                );
+                self.active_module_assigns = Some(tracker);
+            }
+
+            Stmt::Assign { body, .. } => match body {
+                AssignBody::Expr(expr) => {
+                    let mut tracker = self.active_module_assigns.take().unwrap_or_default();
+                    self.check_single_assign(expr, scope, &mut tracker);
+                    self.active_module_assigns = Some(tracker);
+                }
+                AssignBody::Block(block) => {
+                    let mut tracker = self.active_module_assigns.take().unwrap_or_default();
+                    self.check_assign_block(block, scope, &mut tracker);
+                    self.active_module_assigns = Some(tracker);
+                }
+            },
+
+            Stmt::Comb { body, .. } => {
+                let outer = self.active_module_assigns.take().unwrap_or_default();
+                let prev_in = self.in_logic_block;
+                self.in_logic_block = true;
+                let block_assigns =
+                    self.check_logic_block_expr(body, scope, LogicMode::Comb, None, &outer);
+                self.in_logic_block = prev_in;
+                let mut merged = outer;
+                for path in block_assigns.assigned_paths() {
+                    self.record_module_assign(path.clone(), body.span(), &mut merged);
+                }
+                self.active_module_assigns = Some(merged);
+            }
+
+            Stmt::Seq { clock, body, .. } => {
+                if let Some(clk_ident) = clock {
+                    self.validate_clock_ident(clk_ident, scope);
+                }
+                let outer = self.active_module_assigns.take().unwrap_or_default();
+                let prev_in = self.in_logic_block;
+                self.in_logic_block = true;
+                let block_assigns =
+                    self.check_logic_block_expr(body, scope, LogicMode::Seq, None, &outer);
+                self.in_logic_block = prev_in;
+                let mut merged = outer;
+                for path in block_assigns.assigned_paths() {
+                    self.record_module_assign(path.clone(), body.span(), &mut merged);
+                }
+                self.active_module_assigns = Some(merged);
+            }
+
+            Stmt::ModInst { name, expr, .. } => {
+                if let Some(prev) = scope.get_local(&name.name) {
+                    let mut diag = Diagnostic::error(
+                        "duplicate_declaration",
+                        name.span,
+                        format!("`{}` has already been declared in this scope.", name.name),
+                    );
+                    if let Some(ps) = prev.def_span {
+                        diag = diag.with_related(ps, "first declared here");
+                    }
+                    self.diagnostics.push(diag);
+                }
+                match self.eval_expr(expr, scope, None) {
+                    MetaVal::ModuleInst(mut inst) => {
+                        inst.inst_name = name.name.clone();
+                        for intf in inst.interfaces.values_mut() {
+                            intf.inst_name = format!("{}.{}", name.name, intf.inst_name);
+                        }
+                        scope.insert(name.name.clone(), MetaVal::ModuleInst(inst), Some(name.span));
+                    }
+                    MetaVal::Invalid => {
+                        scope.insert(name.name.clone(), MetaVal::Invalid, Some(name.span));
+                    }
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            expr.span(),
+                            format!(
+                                "`mod` statement requires a module instantiation, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        scope.insert(name.name.clone(), MetaVal::Invalid, Some(name.span));
+                    }
+                }
+            }
+
+            Stmt::Let { name, expr, .. } => {
+                if let Some(prev) = scope.get_local(&name.name) {
+                    let mut diag = Diagnostic::error(
+                        "duplicate_declaration",
+                        name.span,
+                        format!("`{}` has already been declared in this scope.", name.name),
+                    );
+                    if let Some(ps) = prev.def_span {
+                        diag = diag.with_related(ps, "first declared here");
+                    }
+                    self.diagnostics.push(diag);
+                }
+                let val = self.eval_expr(expr, scope, None);
+                scope.insert(name.name.clone(), val, Some(name.span));
+            }
+
+            Stmt::ExprStmt { expr, span } => {
+                if matches!(expr, Expr::Call { .. }) {
+                    self.eval_expr(expr, scope, None);
+                } else {
+                    self.emit_error(
+                        "invalid_top_level_expression",
+                        *span,
+                        "Only function calls (such as `connect(...)`) are allowed as top-level expressions in a module.",
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_clock_ident(&mut self, clk: &Ident, scope: &Scope) {
+        let Some(binding) = scope.lookup(&clk.name) else {
+            self.emit_error(
+                "unknown_identifier",
+                clk.span,
+                format!("Could not find clock identifier `{}`.", clk.name),
+            );
+            return;
+        };
+        if let Some(ds) = binding.def_span {
+            self.record_ref(clk.span, ds);
+        }
+        match &binding.val {
+            MetaVal::LogicVal(lv) if matches!(lv.ty, LogicTy::Clock | LogicTy::Invalid) => {}
+            MetaVal::Invalid => {}
+            _ => {
+                self.emit_error(
+                    "invalid_clock",
+                    clk.span,
+                    format!("`seq` clock `{}` must have type `Clock`.", clk.name),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_logic_decl_stmt(
+        &mut self,
+        name: &Ident,
+        timing: &TimingExpr,
+        ty: Option<&Expr>,
+        init: Option<&Expr>,
+        span: Span,
+        scope: &mut Scope,
+        tracker: &mut AssignTracker,
+        is_seq_local: bool,
+    ) -> Option<u32> {
+        if let Some(prev) = scope.get_local(&name.name) {
+            let mut diag = Diagnostic::error(
+                "duplicate_declaration",
+                name.span,
+                format!("Logic signal `{}` has already been declared in this scope.", name.name),
+            );
+            if let Some(ps) = prev.def_span {
+                diag = diag.with_related(ps, "first declared here");
+            }
+            self.diagnostics.push(diag);
+            return None;
+        }
+
+        let t = self.resolve_timing_expr(timing, scope);
+        let lty = self.resolve_logic_type_opt(ty, scope);
+        let sid = self.fresh_signal_id();
+        let path = AssignPath::signal(sid, name.name.clone());
+
+        let mut val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path.clone());
+        val_info.is_seq_local = is_seq_local;
+        scope.insert(name.name.clone(), MetaVal::LogicVal(val_info), Some(name.span));
+
+        if let Some(init_expr) = init {
+            match self.eval_expr(init_expr, scope, Some(&lty)) {
+                MetaVal::LogicVal(rv) => {
+                    self.check_logic_assignable(&rv.ty, &lty, init_expr.span());
+                    // Note: Q9 — local `logic` inside `seq` is a combinational wire (no +1 delay).
+                    self.check_timing_assignable(&t, &rv.timing, init_expr.span());
+                }
+                MetaVal::Invalid => {}
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        init_expr.span(),
+                        format!(
+                            "Initializer for `{}` must be a logic value, got `{}`.",
+                            name.name,
+                            other.kind_name()
+                        ),
+                    );
+                }
+            }
+            self.record_module_assign(path, span, tracker);
+        }
+
+        Some(sid)
+    }
+
+    fn check_single_assign(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        tracker: &mut AssignTracker,
+    ) {
+        let Expr::Assign { lhs, rhs, span } = expr else {
+            self.emit_error(
+                "non_assignment_expression",
+                expr.span(),
+                "Expected an assignment expression `lhs = rhs` after `assign`.",
+            );
+            return;
+        };
+
+        let target = match self.eval_expr(lhs, scope, None) {
+            MetaVal::LogicVal(lv) => lv,
+            MetaVal::Invalid => {
+                self.eval_expr(rhs, scope, None);
+                return;
+            }
+            other => {
+                self.emit_error(
+                    "unassignable_target",
+                    lhs.span(),
+                    format!(
+                        "Cannot assign to expression of kind `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                self.eval_expr(rhs, scope, None);
+                return;
+            }
+        };
+
+        let Some(path) = target.assign_path.clone() else {
+            self.emit_error(
+                "unassignable_target",
+                lhs.span(),
+                "Target is not assignable (it may be an input or computed expression).",
+            );
+            self.eval_expr(rhs, scope, Some(&target.ty));
+            return;
+        };
+
+        match self.eval_expr(rhs, scope, Some(&target.ty)) {
+            MetaVal::LogicVal(rv) => {
+                self.check_logic_assignable(&rv.ty, &target.ty, rhs.span());
+                self.check_timing_assignable(&target.timing, &rv.timing, rhs.span());
+            }
+            MetaVal::Invalid => {}
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    rhs.span(),
+                    format!(
+                        "Assignment RHS must be a logic value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+            }
+        }
+
+        self.record_module_assign(path, *span, tracker);
+    }
+
+    fn check_assign_block(
+        &mut self,
+        block: &BlockExpr,
+        scope: &Scope,
+        tracker: &mut AssignTracker,
+    ) {
+        let mut child = scope.child();
+        let mut local_ids = Vec::new();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::ExprStmt { expr, .. } => {
+                    self.check_single_assign(expr, &child, tracker);
+                }
+                Stmt::Let { name, expr, .. } => {
+                    let v = self.eval_expr(expr, &child, None);
+                    child.insert(name.name.clone(), v, Some(name.span));
+                }
+                Stmt::LogicDecl {
+                    name,
+                    timing,
+                    ty,
+                    init,
+                    span,
+                } => {
+                    if let Some(sid) = self.check_logic_decl_stmt(
+                        name,
+                        timing,
+                        ty.as_ref(),
+                        init.as_ref(),
+                        *span,
+                        &mut child,
+                        tracker,
+                        false,
+                    ) {
+                        local_ids.push(sid);
+                    }
+                }
+                Stmt::Comb { span, .. } | Stmt::Seq { span, .. } | Stmt::Assign { span, .. } => {
+                    self.emit_error(
+                        "nested_logic_block",
+                        *span,
+                        "Logic blocks cannot be nested inside an `assign` block.",
+                    );
+                }
+                Stmt::ModInst { span, .. } => {
+                    self.emit_error(
+                        "invalid_statement",
+                        *span,
+                        "Module instantiation is not allowed inside an `assign` block.",
+                    );
+                }
+            }
+        }
+        if let Some(ref tail) = block.tail {
+            self.check_single_assign(tail, &child, tracker);
+        }
+        for sid in local_ids {
+            tracker.remove_signal_root(sid);
+        }
+    }
+
+    fn record_module_assign(
+        &mut self,
+        path: AssignPath,
+        span: Span,
+        tracker: &mut AssignTracker,
+    ) {
+        match tracker.record(path.clone(), &self.solver) {
+            AssignOutcome::Ok => {}
+            AssignOutcome::Conflict => {
+                self.emit_error(
+                    "multi_assignment",
+                    span,
+                    format!(
+                        "Signal `{}` may have already been assigned.",
+                        path.display_name()
+                    ),
+                );
+            }
+            AssignOutcome::SolverUnknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    span,
+                    format!(
+                        "Z3 solver could not prove `{}` is disjoint from prior assignments.",
+                        path.display_name()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Recursively checks expressions inside `comb` / `seq` blocks and returns the set of
+    /// assigned targets produced by this expression.
+    pub(crate) fn check_logic_block_expr(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        mode: LogicMode,
+        ret: Option<&LogicValInfo>,
+        outer_assigns: &AssignTracker,
+    ) -> AssignTracker {
+        match expr {
+            Expr::Error(_) => AssignTracker::new(),
+
+            Expr::Paren { expr, .. } => {
+                self.check_logic_block_expr(expr, scope, mode, ret, outer_assigns)
+            }
+
+            Expr::Assign { lhs, rhs, span } => {
+                if ret.is_some() {
+                    self.emit_error(
+                        "unexpected_assignment",
+                        *span,
+                        "Assignment expression cannot be used where a value is expected.",
+                    );
+                    return AssignTracker::new();
+                }
+                let target = match self.eval_expr(lhs, scope, None) {
+                    MetaVal::LogicVal(lv) => lv,
+                    MetaVal::Invalid => {
+                        self.eval_expr(rhs, scope, None);
+                        return AssignTracker::new();
+                    }
+                    other => {
+                        self.emit_error(
+                            "unassignable_target",
+                            lhs.span(),
+                            format!(
+                                "Cannot assign to expression of kind `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        self.eval_expr(rhs, scope, None);
+                        return AssignTracker::new();
+                    }
+                };
+                if target.assign_path.is_none() {
+                    self.emit_error(
+                        "unassignable_target",
+                        lhs.span(),
+                        "Target is not assignable (it may be an input or computed expression).",
+                    );
+                    self.eval_expr(rhs, scope, Some(&target.ty));
+                    return AssignTracker::new();
+                }
+                self.check_logic_block_expr(rhs, scope, mode, Some(&target), outer_assigns)
+            }
+
+            Expr::Block(block) => {
+                let mut child = scope.child();
+                let mut block_tracker = AssignTracker::new();
+                let mut combined_prior = outer_assigns.clone();
+                let mut local_ids = Vec::new();
+
+                for stmt in &block.stmts {
+                    match stmt {
+                        Stmt::Comb { span, .. }
+                        | Stmt::Seq { span, .. }
+                        | Stmt::Assign { span, .. } => {
+                            self.emit_error(
+                                "nested_logic_block",
+                                *span,
+                                "Logic blocks (`assign`, `comb`, `seq`) cannot be nested.",
+                            );
+                        }
+                        Stmt::ModInst { span, .. } => {
+                            self.emit_error(
+                                "invalid_statement",
+                                *span,
+                                "Module instantiation is not allowed inside a `comb`/`seq` block.",
+                            );
+                        }
+                        Stmt::Let { name, expr, .. } => {
+                            let v = self.eval_expr(expr, &child, None);
+                            child.insert(name.name.clone(), v, Some(name.span));
+                        }
+                        Stmt::LogicDecl {
+                            name,
+                            timing,
+                            ty,
+                            init,
+                            span,
+                        } => {
+                            // Q9: local `logic` inside `seq` is a combinational wire.
+                            if let Some(sid) = self.check_logic_decl_stmt(
+                                name,
+                                timing,
+                                ty.as_ref(),
+                                init.as_ref(),
+                                *span,
+                                &mut child,
+                                &mut block_tracker,
+                                mode == LogicMode::Seq,
+                            ) {
+                                local_ids.push(sid);
+                                if init.is_some() {
+                                    combined_prior.insert_unchecked(
+                                        AssignPath::signal(sid, name.name.clone()),
+                                        &self.solver,
+                                    );
+                                }
+                            }
+                        }
+                        Stmt::ExprStmt { expr, span } => {
+                            let stmt_assigns = self.check_logic_block_expr(
+                                expr,
+                                &child,
+                                mode,
+                                None,
+                                &combined_prior,
+                            );
+                            for path in stmt_assigns.assigned_paths() {
+                                self.record_module_assign(path.clone(), *span, &mut block_tracker);
+                                combined_prior.insert_unchecked(path.clone(), &self.solver);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref tail) = block.tail {
+                    let tail_assigns =
+                        self.check_logic_block_expr(tail, &child, mode, ret, &combined_prior);
+                    for path in tail_assigns.assigned_paths() {
+                        self.record_module_assign(path.clone(), tail.span(), &mut block_tracker);
+                    }
+                }
+
+                for sid in local_ids {
+                    block_tracker.remove_signal_root(sid);
+                }
+                block_tracker
+            }
+
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                let one_bit = LogicTy::Bits(self.ctx.int_val(1));
+                let cond_val = self.eval_expr(cond, scope, Some(&one_bit));
+                match cond_val {
+                    MetaVal::LogicVal(lv) => {
+                        self.require_one_bit_condition(&lv.ty, cond.span());
+                    }
+                    MetaVal::Bool(b) => {
+                        // Compile-time conditional inside comb/seq
+                        if let Some(true) = b.as_bool() {
+                            return self.check_logic_block_expr(
+                                then_branch,
+                                scope,
+                                mode,
+                                ret,
+                                outer_assigns,
+                            );
+                        }
+                        if let Some(false) = b.as_bool() {
+                            return match else_branch {
+                                Some(eb) => {
+                                    self.check_logic_block_expr(eb, scope, mode, ret, outer_assigns)
+                                }
+                                None => AssignTracker::new(),
+                            };
+                        }
+                    }
+                    MetaVal::Invalid => {}
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            cond.span(),
+                            format!(
+                                "`if` condition must be a 1-bit logic value, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                    }
+                }
+
+                let then_assigns =
+                    self.check_logic_block_expr(then_branch, scope, mode, ret, outer_assigns);
+
+                if let Some(else_e) = else_branch {
+                    let else_assigns =
+                        self.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns);
+                    self.merge_branch_assignments(
+                        mode,
+                        vec![
+                            (then_branch.span(), then_assigns),
+                            (else_e.span(), else_assigns),
+                        ],
+                    )
+                } else {
+                    if ret.is_some() {
+                        self.emit_error(
+                            "inconsistent_conditional_assignments",
+                            *span,
+                            "`if` returning a value must include an `else` branch.",
+                        );
+                    } else if mode == LogicMode::Comb && !then_assigns.is_empty() {
+                        // Q5: `comb` requires `else` when `then` makes any assignment (no latches).
+                        self.emit_error(
+                            "inconsistent_conditional_assignments",
+                            *span,
+                            "`if` inside a `comb` block makes assignments without an `else` branch (would infer a latch).",
+                        );
+                    }
+                    // In `seq`, partial/missing `else` is allowed (flip-flop holds previous value).
+                    then_assigns
+                }
+            }
+
+            Expr::Case {
+                scrutinee,
+                arms,
+                ..
+            } => {
+                let scrutinee_val = match self.eval_expr(scrutinee, scope, None) {
+                    MetaVal::LogicVal(v) => Some(v),
+                    MetaVal::Invalid => None,
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            scrutinee.span(),
+                            format!(
+                                "`case` scrutinee must be a logic value, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        None
+                    }
+                };
+
+                let mut has_wildcard = false;
+                let mut branch_groups = Vec::with_capacity(arms.len());
+
+                for arm in arms {
+                    match &arm.pattern {
+                        CasePattern::Wildcard(ws) => {
+                            if has_wildcard {
+                                self.emit_error(
+                                    "multiple_default_cases",
+                                    *ws,
+                                    "Only one wildcard `_` arm is allowed in a `case` statement.",
+                                );
+                            }
+                            has_wildcard = true;
+                        }
+                        CasePattern::Expr(pat_expr) => {
+                            let hint = scrutinee_val.as_ref().map(|v| &v.ty);
+                            match self.eval_expr(pat_expr, scope, hint) {
+                                MetaVal::LogicVal(pv) => {
+                                    if let Some(ref sv) = scrutinee_val {
+                                        self.check_logic_assignable(&pv.ty, &sv.ty, pat_expr.span());
+                                    }
+                                }
+                                MetaVal::Invalid => {}
+                                other => {
+                                    self.emit_error(
+                                        "type_mismatch",
+                                        pat_expr.span(),
+                                        format!(
+                                            "`case` pattern must be a logic value, got `{}`.",
+                                            other.kind_name()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    let arm_assigns =
+                        self.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns);
+                    branch_groups.push((arm.body.span(), arm_assigns));
+                }
+
+                self.merge_branch_assignments(mode, branch_groups)
+            }
+
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let scrutinee_val = match self.eval_expr(scrutinee, scope, None) {
+                    MetaVal::LogicVal(v) => v,
+                    MetaVal::Invalid => return AssignTracker::new(),
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            scrutinee.span(),
+                            format!(
+                                "`match` scrutinee must be a union or `Option`, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        return AssignTracker::new();
+                    }
+                };
+                let Some(variants) =
+                    self.get_matchable_variants(&scrutinee_val.ty, scrutinee.span())
+                else {
+                    return AssignTracker::new();
+                };
+
+                let mut covered = HashSet::new();
+                let mut has_wildcard = false;
+                let mut branch_groups = Vec::with_capacity(arms.len());
+
+                for arm in arms {
+                    let arm_scope = self.bind_match_pattern(
+                        &arm.pattern,
+                        &variants,
+                        &scrutinee_val,
+                        scope,
+                        &mut covered,
+                        &mut has_wildcard,
+                    );
+                    let arm_assigns =
+                        self.check_logic_block_expr(&arm.body, &arm_scope, mode, ret, outer_assigns);
+                    branch_groups.push((arm.body.span(), arm_assigns));
+                }
+
+                self.check_match_exhaustiveness(&variants, &covered, has_wildcard, *span);
+                self.merge_branch_assignments(mode, branch_groups)
+            }
+
+            Expr::LogicCall { callee, args, span } => {
+                let mut tracker = AssignTracker::new();
+                let Some(info) = self.validate_logic_call_args(callee, args, *span, scope) else {
+                    if let Some(r) = ret
+                        && let Some(ref p) = r.assign_path
+                    {
+                        tracker.insert_unchecked(p.clone(), &self.solver);
+                    }
+                    return tracker;
+                };
+
+                for ext_path in &info.external_assigns {
+                    if outer_assigns.check_conflict(ext_path, &self.solver) == AssignOutcome::Conflict
+                    {
+                        self.emit_error(
+                            "multi_assignment",
+                            *span,
+                            format!(
+                                "Signal `{}` assigned by logic function may have already been assigned.",
+                                ext_path.display_name()
+                            ),
+                        );
+                    }
+                    tracker.insert_unchecked(ext_path.clone(), &self.solver);
+                }
+
+                match (&info.output, ret) {
+                    (Some(out), Some(target)) => {
+                        self.check_logic_assignable(&out.ty, &target.ty, *span);
+                        let effective_src_timing = self.effective_source_timing(&out.timing, mode, target);
+                        self.check_timing_assignable(&target.timing, &effective_src_timing, *span);
+                        if let Some(ref p) = target.assign_path {
+                            tracker.insert_unchecked(p.clone(), &self.solver);
+                        }
+                    }
+                    (Some(_), None) => {
+                        self.emit_error(
+                            "unexpected_return",
+                            *span,
+                            "Logic function returns a value, but it is not assigned to anything.",
+                        );
+                    }
+                    (None, Some(_)) => {
+                        self.emit_error(
+                            "missing_return",
+                            *span,
+                            "Logic function does not return a value.",
+                        );
+                    }
+                    (None, None) => {}
+                }
+                tracker
+            }
+
+            _ => {
+                let Some(target) = ret else {
+                    self.emit_error(
+                        "unexpected_return",
+                        expr.span(),
+                        "Expression evaluates to a value inside a logic block without being assigned.",
+                    );
+                    self.eval_expr(expr, scope, None);
+                    return AssignTracker::new();
+                };
+
+                match self.eval_expr(expr, scope, Some(&target.ty)) {
+                    MetaVal::LogicVal(rv) => {
+                        self.check_logic_assignable(&rv.ty, &target.ty, expr.span());
+                        let effective_src_timing =
+                            self.effective_source_timing(&rv.timing, mode, target);
+                        self.check_timing_assignable(
+                            &target.timing,
+                            &effective_src_timing,
+                            expr.span(),
+                        );
+                    }
+                    MetaVal::Invalid => {}
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            expr.span(),
+                            format!(
+                                "Expected a logic value for assignment, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                    }
+                }
+
+                let mut tracker = AssignTracker::new();
+                if let Some(ref path) = target.assign_path {
+                    tracker.insert_unchecked(path.clone(), &self.solver);
+                }
+                tracker
+            }
+        }
+    }
+
+    /// Q5 & Q9: In `seq`, assigning to a non-local register advances source timing by `+1` cycle.
+    fn effective_source_timing(
+        &self,
+        source: &TimingVal,
+        mode: LogicMode,
+        target: &LogicValInfo,
+    ) -> TimingVal {
+        if mode == LogicMode::Seq && !target.is_seq_local {
+            let one = self.ctx.int_val(1);
+            source.add_cycles(&one)
+        } else {
+            source.clone()
+        }
+    }
+
+    fn merge_branch_assignments(
+        &mut self,
+        mode: LogicMode,
+        branches: Vec<(Span, AssignTracker)>,
+    ) -> AssignTracker {
+        let Some((_, first)) = branches.first() else {
+            return AssignTracker::new();
+        };
+        match mode {
+            LogicMode::Comb => {
+                for (span, other) in branches.iter().skip(1) {
+                    if !first.same_target_set(other, &self.solver) {
+                        self.emit_error(
+                            "inconsistent_conditional_assignments",
+                            *span,
+                            "All branches of a conditional inside `comb` must assign the exact same set of signals.",
+                        );
+                    }
+                }
+                first.clone()
+            }
+            LogicMode::Seq => {
+                let mut union = AssignTracker::new();
+                for (_, branch) in branches {
+                    for p in branch.assigned_paths() {
+                        union.insert_unchecked(p.clone(), &self.solver);
+                    }
+                }
+                union
+            }
+        }
+    }
+}
+
+/// Walks an expression collecting references to other getters on the same struct
+/// (both `this.g` and direct `g`).
+fn collect_getter_refs<'a>(
+    expr: &Expr,
+    getter_names: &HashSet<&'a str>,
+    out: &mut Vec<(&'a str, Span)>,
+) {
+    match expr {
+        Expr::Ident(id) => {
+            if let Some(&name) = getter_names.get(id.name.as_str()) {
+                out.push((name, id.span));
+            }
+        }
+        Expr::FieldAccess { base, field, .. } => {
+            if let Some(b) = base {
+                if let Expr::Ident(bid) = b.as_ref()
+                    && bid.name == "this"
+                    && let FieldName::Named(fid) = field
+                    && let Some(&name) = getter_names.get(fid.name.as_str())
+                {
+                    out.push((name, fid.span));
+                }
+                collect_getter_refs(b, getter_names, out);
+            }
+        }
+        Expr::Paren { expr, .. } | Expr::Unary { operand: expr, .. } => {
+            collect_getter_refs(expr, getter_names, out);
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs, .. } => {
+            collect_getter_refs(lhs, getter_names, out);
+            collect_getter_refs(rhs, getter_names, out);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_getter_refs(cond, getter_names, out);
+            collect_getter_refs(then_expr, getter_names, out);
+            collect_getter_refs(else_expr, getter_names, out);
+        }
+        Expr::Index { base, index, .. } => {
+            collect_getter_refs(base, getter_names, out);
+            collect_getter_refs(index, getter_names, out);
+        }
+        Expr::BitSelect { base, ranges, .. } => {
+            collect_getter_refs(base, getter_names, out);
+            for r in ranges {
+                collect_getter_refs(&r.msb, getter_names, out);
+                if let Some(ref l) = r.lsb {
+                    collect_getter_refs(l, getter_names, out);
+                }
+            }
+        }
+        Expr::Call { callee, args, .. } | Expr::LogicCall { callee, args, .. } => {
+            collect_getter_refs(callee, getter_names, out);
+            for a in args {
+                collect_getter_refs(a, getter_names, out);
+            }
+        }
+        Expr::Tuple { elements, .. } => {
+            for e in elements {
+                collect_getter_refs(e, getter_names, out);
+            }
+        }
+        Expr::StructLit { target, fields, .. } => {
+            if let Some(t) = target {
+                collect_getter_refs(t, getter_names, out);
+            }
+            for f in fields {
+                if let Some(ref v) = f.value {
+                    collect_getter_refs(v, getter_names, out);
+                } else if let Some(&name) = getter_names.get(f.name.name.as_str()) {
+                    out.push((name, f.name.span));
+                }
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_getter_refs(cond, getter_names, out);
+            collect_getter_refs(then_branch, getter_names, out);
+            if let Some(eb) = else_branch {
+                collect_getter_refs(eb, getter_names, out);
+            }
+        }
+        Expr::Case {
+            scrutinee, arms, ..
+        } => {
+            collect_getter_refs(scrutinee, getter_names, out);
+            for arm in arms {
+                if let CasePattern::Expr(pe) = &arm.pattern {
+                    collect_getter_refs(pe, getter_names, out);
+                }
+                collect_getter_refs(&arm.body, getter_names, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_getter_refs(scrutinee, getter_names, out);
+            for arm in arms {
+                collect_getter_refs(&arm.body, getter_names, out);
+            }
+        }
+        Expr::Block(b) => {
+            for s in &b.stmts {
+                match s {
+                    Stmt::ExprStmt { expr, .. } | Stmt::Let { expr, .. } => {
+                        collect_getter_refs(expr, getter_names, out);
+                    }
+                    Stmt::LogicDecl { init: Some(e), .. } => {
+                        collect_getter_refs(e, getter_names, out);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ref t) = b.tail {
+                collect_getter_refs(t, getter_names, out);
+            }
+        }
+        Expr::Lambda { body, .. } | Expr::LogicFn { body, .. } => {
+            collect_getter_refs(body, getter_names, out);
+        }
+        Expr::Number { .. } | Expr::BitString { .. } | Expr::Error(_) => {}
+    }
+}

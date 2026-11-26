@@ -1,0 +1,7 @@
+[package]
+name = "neo-firrtl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+neo-ir.workspace = true

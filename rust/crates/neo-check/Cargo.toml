@@ -1,0 +1,10 @@
+[package]
+name = "neo-check"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+neo-diag.workspace = true
+neo-syntax.workspace = true
+neo-workspace.workspace = true
+neo-z3.workspace = true

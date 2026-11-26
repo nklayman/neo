@@ -1,0 +1,259 @@
+//! Monomorphizing concrete elaborator lowering checked Neo programs to [`neo_ir::IrDesign`].
+
+mod builder;
+mod eval;
+mod lower;
+mod value;
+
+use std::collections::{HashMap, HashSet};
+
+use neo_check::CheckedProgram;
+use neo_diag::{Diagnostic, FileId, Span};
+use neo_ir::{IrDesign, IrModule, ModuleId, sanitize_ident, verify_design};
+use neo_syntax::TopLevelItem;
+use neo_workspace::LoadedProgram;
+
+use crate::value::{Builtin, CallArg, ConcreteArg, ElabType, Scope, Val};
+
+/// Output of monomorphizing elaboration.
+#[derive(Debug, Clone)]
+pub struct ElabResult {
+    pub design: Option<IrDesign>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Elaborates all `@top` modules in `program.entry_file` and their transitive specializations
+/// into a verified [`IrDesign`].
+pub fn elaborate(program: &LoadedProgram, checked: &CheckedProgram) -> ElabResult {
+    if checked.has_errors() {
+        return ElabResult {
+            design: None,
+            diagnostics: Vec::new(),
+        };
+    }
+
+    let elab = Elaborator::new(program);
+    elab.run()
+}
+
+pub(crate) struct ElaboratedIfaceMeta {
+    pub(crate) name: String,
+    pub(crate) is_consumer: bool,
+    /// `(field_name, field_is_output, field_ty, flattened_port_name)`
+    pub(crate) fields: Vec<(String, bool, ElabType, String)>,
+}
+
+pub(crate) struct ElaboratedModMeta {
+    /// `(port_name, is_output, port_ty)`
+    pub(crate) ports: Vec<(String, bool, ElabType)>,
+    pub(crate) interfaces: Vec<ElaboratedIfaceMeta>,
+}
+
+pub(crate) struct Elaborator<'a> {
+    pub(crate) program: &'a LoadedProgram,
+    pub(crate) file_scopes: HashMap<FileId, Scope>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) spec_cache: HashMap<(FileId, usize, Vec<ConcreteArg>), ModuleId>,
+    pub(crate) module_meta: HashMap<ModuleId, ElaboratedModMeta>,
+    pub(crate) modules: Vec<IrModule>,
+    pub(crate) top_modules: Vec<ModuleId>,
+    pub(crate) used_module_names: HashSet<String>,
+    pub(crate) next_module_id: u32,
+}
+
+impl<'a> Elaborator<'a> {
+    fn new(program: &'a LoadedProgram) -> Self {
+        Self {
+            program,
+            file_scopes: HashMap::new(),
+            diagnostics: Vec::new(),
+            spec_cache: HashMap::new(),
+            module_meta: HashMap::new(),
+            modules: Vec::new(),
+            top_modules: Vec::new(),
+            used_module_names: HashSet::new(),
+            next_module_id: 0,
+        }
+    }
+
+    pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
+        self.diagnostics.push(Diagnostic::error(code, span, msg));
+    }
+
+    pub(crate) fn get_item(&self, file_id: FileId, item_idx: usize) -> &'a TopLevelItem {
+        &self.program.files[&file_id].ast.items[item_idx]
+    }
+
+    pub(crate) fn alloc_module_id(&mut self) -> ModuleId {
+        let id = ModuleId(self.next_module_id);
+        self.next_module_id += 1;
+        id
+    }
+
+    pub(crate) fn alloc_module_name(&mut self, raw: &str, keep_exact: bool) -> String {
+        let base = if keep_exact {
+            raw.to_string()
+        } else {
+            sanitize_ident(raw)
+        };
+        if self.used_module_names.insert(base.clone()) {
+            return base;
+        }
+        let mut idx = 1u32;
+        loop {
+            let cand = format!("{base}_{idx}");
+            if self.used_module_names.insert(cand.clone()) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
+    fn make_global_scope() -> Scope {
+        let mut scope = Scope::new();
+        scope.insert("Bits", Val::Builtin(Builtin::Bits));
+        scope.insert("Int", Val::Builtin(Builtin::Int));
+        scope.insert("Array", Val::Builtin(Builtin::Array));
+        scope.insert("Clock", Val::LogicType(ElabType::Clock));
+        scope.insert("Option", Val::Builtin(Builtin::Option));
+        scope.insert("Decoupled", Val::Builtin(Builtin::Decoupled));
+        scope.insert("Tuple", Val::Builtin(Builtin::Tuple));
+        scope.insert("clog2", Val::Builtin(Builtin::Clog2));
+        scope.insert("Timing", Val::Builtin(Builtin::Timing));
+        scope.insert("Reg", Val::Builtin(Builtin::Reg));
+        scope.insert("true", Val::Bool(true));
+        scope.insert("false", Val::Bool(false));
+        scope
+    }
+
+    fn build_file_scopes(&mut self) {
+        let mut file_exports: HashMap<FileId, HashMap<String, (FileId, usize)>> = HashMap::new();
+
+        for &file_id in &self.program.topo_order {
+            let Some(unit) = self.program.files.get(&file_id) else {
+                continue;
+            };
+            let mut scope = Self::make_global_scope();
+            let mut exports: HashMap<String, (FileId, usize)> = HashMap::new();
+
+            // 1. Resolve imports.
+            for (import_idx, import_decl) in unit.ast.imports.iter().enumerate() {
+                if let Some(Ok(target_fid)) =
+                    self.program.resolved_imports.get(&(file_id, import_idx))
+                    && let Some(target_exports) = file_exports.get(target_fid)
+                {
+                    for item in &import_decl.items {
+                        if let Some(&origin) = target_exports.get(&item.symbol.name) {
+                            let local = item.local_name().name.clone();
+                            scope.insert(local.clone(), Val::DeclRef(origin.0, origin.1));
+                            if import_decl.is_public {
+                                exports.insert(local, origin);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Register local top-level declarations.
+            for (item_idx, item) in unit.ast.items.iter().enumerate() {
+                let name = item.name().name.clone();
+                scope.insert(name.clone(), Val::DeclRef(file_id, item_idx));
+                if item.is_public() {
+                    exports.insert(name, (file_id, item_idx));
+                }
+            }
+
+            self.file_scopes.insert(file_id, scope);
+            file_exports.insert(file_id, exports);
+        }
+    }
+
+    fn run(mut self) -> ElabResult {
+        self.build_file_scopes();
+
+        let entry_file = self.program.entry_file;
+        let Some(entry_unit) = self.program.files.get(&entry_file) else {
+            self.emit_error(
+                "no_top_module",
+                Span::point(entry_file, 0),
+                "Entry file is missing from loaded program.",
+            );
+            return ElabResult {
+                design: None,
+                diagnostics: self.diagnostics,
+            };
+        };
+
+        let mut top_indices: Vec<usize> = Vec::new();
+        for (idx, item) in entry_unit.ast.items.iter().enumerate() {
+            if let TopLevelItem::Module(m) = item
+                && m.is_top
+            {
+                top_indices.push(idx);
+            }
+        }
+
+        if top_indices.is_empty() {
+            self.emit_error(
+                "no_top_module",
+                Span::point(entry_file, 0),
+                "No `@top` module found in the entry file.",
+            );
+            return ElabResult {
+                design: None,
+                diagnostics: self.diagnostics,
+            };
+        }
+
+        for idx in top_indices {
+            let TopLevelItem::Module(m) = self.get_item(entry_file, idx) else {
+                continue;
+            };
+            let params = &m.params.params;
+            if params.is_empty() {
+                self.elaborate_module(entry_file, idx, &[], true, m.span);
+            } else if params.len() == 1 && params[0].ty.name == "Timing" {
+                self.elaborate_module(entry_file, idx, &[CallArg::Timing], true, m.span);
+            } else {
+                self.emit_error(
+                    "invalid_top_module_params",
+                    m.params.span,
+                    format!(
+                        "`@top` module `{}` may only take zero parameters or a single `Timing` parameter.",
+                        m.name.name
+                    ),
+                );
+            }
+        }
+
+        if Diagnostic::has_errors(&self.diagnostics) {
+            return ElabResult {
+                design: None,
+                diagnostics: self.diagnostics,
+            };
+        }
+
+        let mut design = IrDesign::new();
+        design.top_modules = self.top_modules;
+        design.modules = self.modules;
+
+        if let Err(verify_errors) = verify_design(&design) {
+            for err in verify_errors {
+                self.diagnostics.push(Diagnostic::error(
+                    "ir_verification_error",
+                    Span::point(entry_file, 0),
+                    err.to_string(),
+                ));
+            }
+            return ElabResult {
+                design: None,
+                diagnostics: self.diagnostics,
+            };
+        }
+
+        ElabResult {
+            design: Some(design),
+            diagnostics: self.diagnostics,
+        }
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "neo-workspace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+neo-diag.workspace = true
+neo-syntax.workspace = true
+serde.workspace = true
+toml.workspace = true

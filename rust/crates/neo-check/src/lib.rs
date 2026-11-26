@@ -1,0 +1,34 @@
+//! Unified symbolic type, width, timing, clock, assignability, and exhaustiveness checker for Neo.
+
+pub mod assign;
+mod builtins;
+mod checker;
+mod expr;
+mod module;
+pub mod scope;
+pub mod timing;
+pub mod types;
+
+use neo_workspace::LoadedProgram;
+
+pub use checker::{
+    CheckOptions, CheckedProgram, FileSymbolTable, SymbolInfo, SymbolKind, SymbolRef,
+};
+pub use timing::{TimingJoin, TimingVal};
+pub use types::{
+    AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, InterfaceKind, LogicTy,
+    LogicValInfo, MetaVal, TypeArg, bit_width, is_assignable_to, logic_ty_eq,
+};
+
+/// Runs symbolic checking on a [`LoadedProgram`] using default options (`z3_timeout_ms = 2000`).
+pub fn check_program(program: &LoadedProgram) -> CheckedProgram {
+    check_program_with_options(program, &CheckOptions::default())
+}
+
+/// Runs symbolic checking on a [`LoadedProgram`] with custom Z3 solver options.
+pub fn check_program_with_options(
+    program: &LoadedProgram,
+    opts: &CheckOptions,
+) -> CheckedProgram {
+    checker::Checker::new(program, opts).run()
+}

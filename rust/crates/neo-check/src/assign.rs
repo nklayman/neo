@@ -1,0 +1,240 @@
+use neo_z3::{IntExpr, Validity, Z3Solver};
+
+use crate::types::{AssignPath, AssignRoot, AssignStep};
+
+/// Result of attempting to record an assignment to an [`AssignPath`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOutcome {
+    /// Target was not previously assigned and is now recorded.
+    Ok,
+    /// Target (or an overlapping parent/child path) was already assigned.
+    Conflict,
+    /// Z3 could not prove two symbolic array indices or bit ranges disjoint.
+    SolverUnknown,
+}
+
+/// Tracks hierarchical hardware assignments within a module or logic block.
+#[derive(Debug, Clone, Default)]
+pub struct AssignTracker {
+    assigned: Vec<AssignPath>,
+}
+
+impl AssignTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn assigned_paths(&self) -> &[AssignPath] {
+        &self.assigned
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.assigned.is_empty()
+    }
+
+    /// Checks whether `path` overlaps any already-recorded assignment without recording it.
+    pub fn check_conflict(&self, path: &AssignPath, solver: &Z3Solver) -> AssignOutcome {
+        let mut saw_unknown = false;
+        for existing in &self.assigned {
+            match paths_disjoint(existing, path, solver) {
+                Validity::Valid => {}
+                Validity::Invalid => return AssignOutcome::Conflict,
+                Validity::Unknown => saw_unknown = true,
+            }
+        }
+        if saw_unknown {
+            AssignOutcome::SolverUnknown
+        } else {
+            AssignOutcome::Ok
+        }
+    }
+
+    /// Records `path` as assigned, returning [`AssignOutcome::Conflict`] or
+    /// [`AssignOutcome::SolverUnknown`] if it may overlap a previous assignment.
+    pub fn record(&mut self, path: AssignPath, solver: &Z3Solver) -> AssignOutcome {
+        let outcome = self.check_conflict(&path, solver);
+        if outcome == AssignOutcome::Ok {
+            self.assigned.push(path);
+        }
+        outcome
+    }
+
+    /// Inserts `path` without conflict checking (used when merging branch unions).
+    pub fn insert_unchecked(&mut self, path: AssignPath, solver: &Z3Solver) {
+        if !self.contains_exact(&path, solver) {
+            self.assigned.push(path);
+        }
+    }
+
+    /// Removes all assignments targeting a specific local signal root.
+    pub fn remove_signal_root(&mut self, signal_id: u32) {
+        self.assigned.retain(|p| {
+            !matches!(p.root, AssignRoot::Signal { id, .. } if id == signal_id)
+        });
+    }
+
+    /// Checks whether `self` contains an equivalent assignment path to `target`.
+    pub fn contains_exact(&self, target: &AssignPath, solver: &Z3Solver) -> bool {
+        self.assigned
+            .iter()
+            .any(|p| paths_equal(p, target, solver) == Validity::Valid)
+    }
+
+    /// Checks whether two branch assignment sets assign the exact same set of targets.
+    pub fn same_target_set(&self, other: &Self, solver: &Z3Solver) -> bool {
+        for p in &self.assigned {
+            if !other.contains_exact(p, solver) {
+                return false;
+            }
+        }
+        for p in &other.assigned {
+            if !self.contains_exact(p, solver) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns whether any assignment targets `root` directly or via sub-paths.
+    pub fn has_any_for_root(&self, root: &AssignRoot) -> bool {
+        self.assigned.iter().any(|p| &p.root == root)
+    }
+
+    /// Returns whether `root` itself (with empty step list) has been directly assigned.
+    pub fn has_full_root(&self, root: &AssignRoot) -> bool {
+        self.assigned
+            .iter()
+            .any(|p| &p.root == root && p.steps.is_empty())
+    }
+
+    /// Returns whether `prefix` (or any ancestor of `prefix`) has been assigned.
+    pub fn is_path_covered(&self, prefix: &AssignPath) -> bool {
+        self.assigned.iter().any(|p| {
+            if p.root != prefix.root {
+                return false;
+            }
+            if p.steps.len() > prefix.steps.len() {
+                return false;
+            }
+            p.steps.iter().zip(prefix.steps.iter()).all(|(a, b)| match (a, b) {
+                (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
+                (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
+                _ => false,
+            })
+        })
+    }
+}
+
+/// Checks whether two assignment paths are provably disjoint.
+///
+/// - `Valid`: definitely disjoint (safe to assign both).
+/// - `Invalid`: definitely or possibly overlapping (conflict).
+/// - `Unknown`: Z3 could not decide disjointness.
+pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Validity {
+    if a.root != b.root {
+        return Validity::Valid;
+    }
+    for (s1, s2) in a.steps.iter().zip(b.steps.iter()) {
+        match (s1, s2) {
+            (AssignStep::Field(f1), AssignStep::Field(f2)) => {
+                if f1 != f2 {
+                    return Validity::Valid;
+                }
+            }
+            (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => {
+                if i1 != i2 {
+                    return Validity::Valid;
+                }
+            }
+            (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                match solver.check_validity(&i1.neq(i2)) {
+                    Validity::Valid => return Validity::Valid,
+                    Validity::Unknown => return Validity::Unknown,
+                    Validity::Invalid => {
+                        // Could be equal; continue checking deeper steps (e.g., `arr[i].a` vs `arr[i].b`).
+                    }
+                }
+            }
+            (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => {
+                match bit_ranges_disjoint(r1, r2, solver) {
+                    Validity::Valid => return Validity::Valid,
+                    Validity::Unknown => return Validity::Unknown,
+                    Validity::Invalid => return Validity::Invalid,
+                }
+            }
+            _ => return Validity::Invalid,
+        }
+    }
+    // One path is a prefix of (or identical to) the other -> overlap!
+    Validity::Invalid
+}
+
+/// Checks whether two assignment paths refer to the exact same location.
+pub fn paths_equal(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Validity {
+    if a.root != b.root || a.steps.len() != b.steps.len() {
+        return Validity::Invalid;
+    }
+    let mut acc = Validity::Valid;
+    for (s1, s2) in a.steps.iter().zip(b.steps.iter()) {
+        let eq = match (s1, s2) {
+            (AssignStep::Field(f1), AssignStep::Field(f2)) => {
+                if f1 == f2 {
+                    Validity::Valid
+                } else {
+                    Validity::Invalid
+                }
+            }
+            (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => {
+                if i1 == i2 {
+                    Validity::Valid
+                } else {
+                    Validity::Invalid
+                }
+            }
+            (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                solver.check_validity(&i1.eq(i2))
+            }
+            (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => {
+                if r1.len() != r2.len() {
+                    Validity::Invalid
+                } else {
+                    let mut r_acc = Validity::Valid;
+                    for ((m1, l1), (m2, l2)) in r1.iter().zip(r2.iter()) {
+                        let cond = m1.eq(m2).and(&l1.eq(l2));
+                        r_acc = crate::types::combine_validity(r_acc, solver.check_validity(&cond));
+                        if r_acc == Validity::Invalid {
+                            break;
+                        }
+                    }
+                    r_acc
+                }
+            }
+            _ => Validity::Invalid,
+        };
+        acc = crate::types::combine_validity(acc, eq);
+        if acc == Validity::Invalid {
+            return Validity::Invalid;
+        }
+    }
+    acc
+}
+
+fn bit_ranges_disjoint(
+    r1: &[(IntExpr, IntExpr)],
+    r2: &[(IntExpr, IntExpr)],
+    solver: &Z3Solver,
+) -> Validity {
+    // Each pair is (msb, lsb) with msb >= lsb. Two ranges [l1, m1] and [l2, m2] are disjoint
+    // iff m1 < l2 || m2 < l1.
+    let mut acc = Validity::Valid;
+    for (m1, l1) in r1 {
+        for (m2, l2) in r2 {
+            let cond = m1.lt(l2).or(&m2.lt(l1));
+            acc = crate::types::combine_validity(acc, solver.check_validity(&cond));
+            if acc == Validity::Invalid {
+                return Validity::Invalid;
+            }
+        }
+    }
+    acc
+}

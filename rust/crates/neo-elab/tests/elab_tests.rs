@@ -1,0 +1,749 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use neo_check::{CheckedProgram, check_program};
+use neo_diag::{DiagnosticFormatter, Severity};
+use neo_elab::{ElabResult, elaborate};
+use neo_firrtl::{FirrtlOptions, emit_firrtl};
+use neo_ir::{Expr, HwType, IrDesign, PortDir, SignalKind, Stmt, verify_design};
+use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv};
+use neo_workspace::{LoadedProgram, MemorySourceProvider, PhysicalSourceProvider, Workspace};
+
+fn load_and_check_single(src: &str) -> (Workspace, LoadedProgram, CheckedProgram) {
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program failed");
+    let checked = check_program(&prog);
+    (ws, prog, checked)
+}
+
+fn elaborate_ok(src: &str) -> IrDesign {
+    let (ws, prog, checked) = load_and_check_single(src);
+    if checked.has_errors() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "Check errors:\n{}",
+            fmt.format_all(&checked.diagnostics, ws.source_db())
+        );
+    }
+    let res = elaborate(&prog, &checked);
+    if !res.diagnostics.is_empty() || res.design.is_none() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "Elaboration failed:\n{}",
+            fmt.format_all(&res.diagnostics, ws.source_db())
+        );
+    }
+    let design = res.design.unwrap();
+    verify_design(&design).expect("verify_design failed");
+    design
+}
+
+fn assert_full_pipeline(design: &IrDesign) -> (String, String, String) {
+    verify_design(design).expect("verify_design failed");
+    let sv = emit_sv(design, &SvOptions::default());
+    assert!(sv.contains("endmodule"), "Expected valid SV:\n{sv}");
+    let firrtl = emit_firrtl(design, &FirrtlOptions::default())
+        .unwrap_or_else(|e| panic!("emit_firrtl failed: {e}"));
+    assert!(
+        firrtl.starts_with("FIRRTL version 3.3.0"),
+        "Expected FIRRTL 3.3.0 header:\n{firrtl}"
+    );
+    let stubs = emit_rohd_stubs(design);
+    assert!(
+        stubs.contains("ExternalSystemVerilogModule"),
+        "Expected ROHD stubs:\n{stubs}"
+    );
+    (sv, firrtl, stubs)
+}
+
+// =============================================================================
+// 1. All 14 `@top`-containing examples in `examples/simple/`
+// =============================================================================
+
+#[test]
+fn all_simple_examples_elaborate_verify_and_emit_sv_firrtl_rohd() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let examples_dir = manifest_dir
+        .ancestors()
+        .nth(3)
+        .expect("repo root")
+        .join("examples/simple");
+
+    let top_examples = [
+        "add/add.neo",
+        "array/array.neo",
+        "comb/comb.neo",
+        "enum/enum.neo",
+        "getters/getters.neo",
+        "imports/src/main.neo",
+        "interface/interface.neo",
+        "logic_functions/logic_functions.neo",
+        "module/module.neo",
+        "parameter_invariants/parameter_invariants.neo",
+        "select/select.neo",
+        "seq/seq.neo",
+        "struct/struct.neo",
+        "union/union.neo",
+    ];
+
+    let provider = PhysicalSourceProvider;
+    for rel in top_examples {
+        let file_path = examples_dir.join(rel);
+        let mut ws = Workspace::new();
+        let (_cfg, prog) = ws
+            .load_project(&file_path, &provider, None)
+            .unwrap_or_else(|e| panic!("Failed to load {rel}: {e}"));
+        let checked = check_program(&prog);
+        assert!(
+            !checked.has_errors(),
+            "Example {rel} had check errors:\n{}",
+            DiagnosticFormatter::new(false).format_all(&checked.diagnostics, ws.source_db())
+        );
+
+        let res = elaborate(&prog, &checked);
+        assert!(
+            res.diagnostics.is_empty(),
+            "Example {rel} had elab diagnostics:\n{}",
+            DiagnosticFormatter::new(false).format_all(&res.diagnostics, ws.source_db())
+        );
+        let design = res
+            .design
+            .unwrap_or_else(|| panic!("Example {rel} returned None design"));
+
+        assert!(
+            !design.top_modules.is_empty(),
+            "Example {rel} produced no top_modules"
+        );
+        let (sv, firrtl, stubs) = assert_full_pipeline(&design);
+
+        // Verify JSON roundtrip on every single example design!
+        let json = design.to_json_pretty().expect("serialize IrDesign");
+        let parsed = IrDesign::from_json(&json).expect("deserialize IrDesign");
+        assert_eq!(design, parsed, "JSON roundtrip mismatch for {rel}");
+
+        // Sanity checks on specific examples.
+        if rel == "interface/interface.neo" {
+            assert!(sv.contains("a_asd"), "Expected flattened interface port in SV:\n{sv}");
+            assert!(sv.contains("a_b"), "Expected flattened interface port in SV:\n{sv}");
+            assert!(firrtl.contains("inst prov of Provider"));
+            assert!(firrtl.contains("inst cons of Consumer"));
+        }
+        if rel == "imports/src/main.neo" {
+            assert!(sv.contains("module Top"));
+            assert!(sv.contains("module Alu"));
+            assert!(stubs.contains("class Top extends ExternalSystemVerilogModule"));
+        }
+        if rel == "module/module.neo" {
+            assert!(sv.contains("module Adder_32"), "Expected mangled child name:\n{sv}");
+        }
+        if rel == "seq/seq.neo" {
+            assert!(sv.contains("always_ff @(posedge __defaultClock)"));
+            assert!(sv.contains("out_q"), "Expected PortOutput seq promotion:\n{sv}");
+        }
+    }
+}
+
+// =============================================================================
+// 2. One-variant union & match (no 0-width case) + tag-only union (data_width == 0)
+// =============================================================================
+
+#[test]
+fn one_variant_union_and_tag_only_union_match() {
+    let design = elaborate_ok(
+        r#"
+union Single {
+  Only(Int(8)),
+}
+
+union TagOnly {
+  Alpha,
+  Beta,
+  Gamma,
+}
+
+@top
+module UnionEdge(t: Timing) {
+  input s(t): Single,
+  input tag(t): TagOnly,
+  output out_s(t): Int(8),
+  output out_t(t): Int(4),
+  output built_s(t): Single,
+  output built_t(t): TagOnly,
+} {
+  assign built_s = Single.Only(7#8);
+  assign built_t = TagOnly.Gamma;
+  comb {
+    out_s = match s {
+      Only(v) => v + 1#8,
+    };
+    out_t = match tag {
+      Alpha => 1#4,
+      Beta => 2#4,
+      Gamma => 3#4,
+    };
+  }
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    // Verify `Single` has tag_width == 0 and data_width == 8.
+    let s_sig = top.signals.iter().find(|s| s.name == "s").unwrap();
+    assert_eq!(s_sig.width, 8);
+    assert!(matches!(
+        s_sig.hw_type,
+        HwType::Union {
+            tag_width: 0,
+            data_width: 8,
+            ..
+        }
+    ));
+
+    // Verify `TagOnly` has tag_width == 2 and data_width == 0.
+    let t_sig = top.signals.iter().find(|s| s.name == "tag").unwrap();
+    assert_eq!(t_sig.width, 2);
+    assert!(matches!(
+        t_sig.hw_type,
+        HwType::Union {
+            tag_width: 2,
+            data_width: 0,
+            ..
+        }
+    ));
+
+    // The comb block should have 1 direct assign (for Single) and 1 Case (for TagOnly).
+    assert_eq!(top.comb_blocks.len(), 1);
+    assert!(matches!(top.comb_blocks[0].stmts[0], Stmt::Assign { .. }));
+    assert!(matches!(top.comb_blocks[0].stmts[1], Stmt::Case { .. }));
+
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+    assert!(sv.contains("case (tag)"));
+    assert!(firrtl.contains("when eq(tag, UInt<2>(0))"));
+}
+
+// =============================================================================
+// 3. One-value all-zero enum inside struct & array (`width == 1`)
+// =============================================================================
+
+#[test]
+fn one_value_zero_enum_in_struct_and_array() {
+    let design = elaborate_ok(
+        r#"
+enum ZeroOnly {
+  Z = 0,
+}
+
+struct Wrap {
+  e: ZeroOnly,
+  x: Int(8),
+}
+
+@top
+module EnumWrap(t: Timing) {
+  input arr(t): Array(Wrap, 2),
+  output out(t): Wrap,
+} {
+  assign out = Wrap.{ e: ZeroOnly.Z, x: arr[1].x };
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    let out_sig = top.signals.iter().find(|s| s.name == "out").unwrap();
+    // ZeroOnly has width 1, Int(8) has width 8 => Wrap has width 9.
+    assert_eq!(out_sig.width, 9);
+    let arr_sig = top.signals.iter().find(|s| s.name == "arr").unwrap();
+    assert_eq!(arr_sig.width, 18);
+
+    assert_full_pipeline(&design);
+}
+
+// =============================================================================
+// 4. 1-element Array.select(0#0) — direct passthrough, no 0-width Select/case
+// =============================================================================
+
+#[test]
+fn one_element_array_select_passthrough() {
+    let design = elaborate_ok(
+        r#"
+@top
+module SingleSelect(t: Timing) {
+  input arr(t): Array(Bits(8), 1),
+  output out(t): Bits(8),
+} {
+  assign out = arr.select(0#0);
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    assert_eq!(top.assigns.len(), 1);
+    assert!(
+        !matches!(top.assigns[0].rhs, Expr::Select { .. }),
+        "1-element select should bypass Expr::Select"
+    );
+    let (sv, _, _) = assert_full_pipeline(&design);
+    assert!(!sv.contains("case"), "No case should be emitted:\n{sv}");
+}
+
+// =============================================================================
+// 5. Tuple `(x, x)`, `Option(Int(8)).Valid(arr[0])`, Ternary on `Option(Pair)`
+// =============================================================================
+
+#[test]
+fn tuple_option_and_ternary_on_option_struct() {
+    let design = elaborate_ok(
+        r#"
+struct Pair {
+  lo: Bits(4),
+  hi: Bits(4),
+}
+
+@top
+module Aggregates(t: Timing) {
+  input sel(t),
+  input x(t): Int(8),
+  input arr(t): Array(Int(8), 2),
+  input p(t): Pair,
+  output out_tup(t): Tuple(Int(8), Int(8)),
+  output out_opt(t): Option(Int(8)),
+  output out_tern(t): Option(Pair),
+  output out_elem0(t): Int(8),
+} {
+  logic pair_tup(t): Tuple(Int(8), Int(8)) = (x, x);
+  assign out_tup = pair_tup;
+  assign out_elem0 = pair_tup.0;
+  assign out_opt = Option(Int(8)).Valid(arr[0]);
+  assign out_tern = sel ? Option(Pair).Valid(p) : Option(Pair).Invalid;
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    assert_eq!(
+        top.signals.iter().find(|s| s.name == "out_tup").unwrap().width,
+        16
+    );
+    // Option(Int(8)): 1 tag + 8 data = 9 bits.
+    assert_eq!(
+        top.signals.iter().find(|s| s.name == "out_opt").unwrap().width,
+        9
+    );
+    // Option(Pair): 1 tag + 8 data = 9 bits.
+    assert_eq!(
+        top.signals.iter().find(|s| s.name == "out_tern").unwrap().width,
+        9
+    );
+
+    assert_full_pipeline(&design);
+}
+
+// =============================================================================
+// 6. Composite `Array(Pair, 2)` writes + `Array.map` returning structs
+// =============================================================================
+
+#[test]
+fn composite_array_struct_writes_and_map_returning_structs() {
+    let design = elaborate_ok(
+        r#"
+struct Pair {
+  a: Int(8),
+  b: Int(8),
+}
+
+@top
+module MapStructs(t: Timing) {
+  input inp(t): Array(Pair, 2),
+  output copied(t): Array(Pair, 2),
+} {
+  logic mapped(t): Array(Pair, 2) = inp.map(
+    #(input p(t): Pair) -> output q(t): Pair => Pair.{ a: p.a + 1#8, b: p.b }
+  );
+  assign copied[0] = mapped[0];
+  assign copied[1] = mapped[1];
+}
+"#,
+    );
+
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+    assert!(sv.contains("copied[15:0]"));
+    assert!(sv.contains("copied[31:16]"));
+    // FIRRTL must split partial-LValue writes on `copied` into leaf wires and reassemble with `cat`.
+    assert!(firrtl.contains("copied__s0_15"), "Expected FIRRTL split leaf:\n{firrtl}");
+    assert!(firrtl.contains("copied__s16_31"), "Expected FIRRTL split leaf:\n{firrtl}");
+    assert!(firrtl.contains("cat(copied__s16_31, copied__s0_15)"));
+}
+
+// =============================================================================
+// 7. Int(1)+Int(1), signed `.slt`/`.sextend`, `seq` optional `else` hold,
+//    `seq`-local combinational wire (Q9), `Decoupled` + `connect` passthrough
+// =============================================================================
+
+#[test]
+fn arithmetic_signed_seq_hold_seq_local_and_decoupled_passthrough() {
+    let design = elaborate_ok(
+        r#"
+module Producer(t: Timing) {
+  input d(t): Int(8),
+  provides bus: Decoupled(Int(8)),
+} {
+  assign bus.req = Option(Int(8)).Valid(d);
+}
+
+module Passthrough(t: Timing) {
+  input d(t): Int(8),
+  provides bus: Decoupled(Int(8)),
+} {
+  mod prod = Producer(t);
+  assign prod.d = d;
+  connect(prod.bus, bus);
+}
+
+@top
+module MixedFeatures(t: Timing) {
+  input a1(t): Int(1),
+  input b1(t): Int(1),
+  input x(t): Int(8),
+  input y(t): Int(8),
+  input en(t),
+  provides bus: Decoupled(Int(8)),
+  output sum1(t): Int(1),
+  output lt_signed(t),
+  output ext(t): Int(16),
+  output held(t + 1): Int(8),
+  output local_sum(t + 1): Int(8),
+} {
+  mod pass = Passthrough(t);
+  assign pass.d = x;
+  connect(pass.bus, bus);
+
+  assign sum1 = a1 + b1;
+  assign lt_signed = x.slt(y);
+  assign ext = x.sextend(16);
+
+  seq {
+    logic tmp(t): Int(8) = x + y;
+    local_sum = tmp;
+    if en {
+      held = x;
+    }
+  }
+}
+"#,
+    );
+
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "MixedFeatures")
+        .unwrap();
+
+    // Verify Q9: `tmp` is a SignalKind::Wire (NOT a Reg!), driven by continuous assign.
+    let tmp_sig = top.signals.iter().find(|s| s.name == "tmp").unwrap();
+    assert_eq!(tmp_sig.kind, SignalKind::Wire);
+
+    // Verify `held` and `local_sum` were promoted to `_q` registers.
+    assert!(
+        top.signals
+            .iter()
+            .any(|s| s.name == "held_q" && s.kind == SignalKind::Reg)
+    );
+    assert!(
+        top.signals
+            .iter()
+            .any(|s| s.name == "local_sum_q" && s.kind == SignalKind::Reg)
+    );
+
+    // Verify Decoupled interface metadata was recorded on top module.
+    assert_eq!(top.interfaces.len(), 1);
+    assert_eq!(top.interfaces[0].name, "bus");
+    assert_eq!(top.interfaces[0].interface_type, "Decoupled");
+    assert_eq!(top.interfaces[0].fields[0].port_name, "bus_ready");
+    assert_eq!(top.interfaces[0].fields[0].dir, PortDir::Input);
+    assert_eq!(top.interfaces[0].fields[1].port_name, "bus_req");
+    assert_eq!(top.interfaces[0].fields[1].dir, PortDir::Output);
+
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+    assert!(sv.contains("$signed(x) < $signed(y)"));
+    assert!(firrtl.contains("lt(asSInt(x), asSInt(y))"));
+    assert!(firrtl.contains("asUInt(pad(asSInt(x), 16))"));
+}
+
+// =============================================================================
+// 8. Reversed bit-select `x{0:3}` lowers to MSB-first concat of bits 0, 1, 2, 3
+// =============================================================================
+
+#[test]
+fn reversed_bit_select_lowers_to_single_bit_concat() {
+    let src = r#"
+@top
+module RevBits(t: Timing) {
+  input x(t): Bits(4),
+  output y(t): Bits(4),
+} {
+  assign y = x{0:3};
+}
+"#;
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .unwrap();
+    // Pass a clean CheckedProgram so we directly verify neo-elab's reversed bit-range lowering.
+    let clean_checked = CheckedProgram {
+        diagnostics: Vec::new(),
+        file_symbols: HashMap::new(),
+        references: Vec::new(),
+    };
+    let res = elaborate(&prog, &clean_checked);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    let design = res.design.expect("expected design");
+
+    let top = &design.modules[0];
+    assert_eq!(top.assigns.len(), 1);
+    match &top.assigns[0].rhs {
+        Expr::Concat { parts, width } => {
+            assert_eq!(*width, 4);
+            assert_eq!(parts.len(), 4);
+            for (idx, part) in parts.iter().enumerate() {
+                match part {
+                    Expr::Slice { hi, lo, .. } => {
+                        assert_eq!(*hi, idx as u32);
+                        assert_eq!(*lo, idx as u32);
+                    }
+                    other => panic!("Expected single-bit Slice, got {other:?}"),
+                }
+            }
+        }
+        other => panic!("Expected Concat for reversed bit select, got {other:?}"),
+    }
+
+    let (sv, _, _) = assert_full_pipeline(&design);
+    assert!(sv.contains("{x[0], x[1], x[2], x[3]}"), "SV:\n{sv}");
+}
+
+// =============================================================================
+// 9. Specialization deduplication & mangling
+// =============================================================================
+
+#[test]
+fn specialization_deduplication_and_mangling() {
+    let design = elaborate_ok(
+        r#"
+module Inc(t: Timing, w: Nat) {
+  input x(t): Int(w),
+  output y(t): Int(w),
+} {
+  assign y = x + (1).toInt(w);
+}
+
+@top
+module Top(t: Timing) {
+  input a(t): Int(8),
+  input b(t): Int(8),
+  input c(t): Int(16),
+  output oa(t): Int(8),
+  output ob(t): Int(8),
+  output oc(t): Int(16),
+} {
+  mod i1 = Inc(t, 8);
+  mod i2 = Inc(t, 8);
+  mod i3 = Inc(t, 16);
+  assign i1.x = a;
+  assign i2.x = b;
+  assign i3.x = c;
+  assign oa = i1.y;
+  assign ob = i2.y;
+  assign oc = i3.y;
+}
+"#,
+    );
+
+    // Expect exactly 3 modules total: Inc_8 (shared by i1 & i2), Inc_16, and Top.
+    assert_eq!(design.modules.len(), 3);
+    let names: Vec<&str> = design.modules.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.contains(&"Inc_8"), "{names:?}");
+    assert!(names.contains(&"Inc_16"), "{names:?}");
+    assert!(names.contains(&"Top"), "{names:?}");
+
+    let top = design.modules.iter().find(|m| m.name == "Top").unwrap();
+    assert_eq!(top.instances.len(), 3);
+    assert_eq!(
+        top.instances[0].module, top.instances[1].module,
+        "Identical specializations must share the same ModuleId"
+    );
+    assert_ne!(top.instances[0].module, top.instances[2].module);
+
+    assert_full_pipeline(&design);
+}
+
+// =============================================================================
+// 10. Error handling: checked errors, no_top_module, invalid_top_module_params
+// =============================================================================
+
+#[test]
+fn error_gates_checked_errors_no_top_and_invalid_top_params() {
+    // 1. CheckedProgram with errors -> immediate empty ElabResult { design: None, diagnostics: [] }.
+    let (_ws, prog, checked) = load_and_check_single(
+        r#"
+@top
+module Bad(t: Timing) {
+  input a(t): Int(8),
+  output out(t): Int(16),
+} {
+  assign out = a;
+}
+"#,
+    );
+    assert!(checked.has_errors());
+    let res: ElabResult = elaborate(&prog, &checked);
+    assert!(res.design.is_none());
+    assert!(res.diagnostics.is_empty());
+
+    // 2. No @top module -> `no_top_module`.
+    let (_ws, prog, checked) = load_and_check_single(
+        r#"
+module Helper(t: Timing) {
+  input a(t): Int(8),
+  output out(t): Int(8),
+} {
+  assign out = a;
+}
+"#,
+    );
+    assert!(!checked.has_errors());
+    let res = elaborate(&prog, &checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "no_top_module" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+
+    // 3. Invalid @top params -> `invalid_top_module_params`.
+    let (_ws, prog, checked) = load_and_check_single(
+        r#"
+@top
+module ParamTop(t: Timing, w: Nat) {
+  input a(t): Int(w),
+  output out(t): Int(w),
+} {
+  assign out = a;
+}
+"#,
+    );
+    assert!(!checked.has_errors());
+    let res = elaborate(&prog, &checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_top_module_params" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+}
+
+// =============================================================================
+// 11. Custom clock, chained parameterized getters, compile-time `if`,
+//     shorthand struct literal, pure-expr `LogicCall`/`match`, `assign {}` block,
+//     tuple partial writes, and 4-state bitstrings
+// =============================================================================
+
+#[test]
+fn advanced_features_custom_clock_getters_compile_time_if_and_bitstrings() {
+    let design = elaborate_ok(
+        r#"
+struct Word(w: Nat) {
+  lo: Int(w),
+  hi: Int(w),
+  get sum: Int(w) => lo + hi,
+  get sum_plus_one: Int(w) => sum + (1).toInt(w),
+}
+
+module CondAdd(t: Timing, w: Nat, add_one: Bool) {
+  input x(t): Int(w),
+  output y(t): Int(w),
+} {
+  assign y = if add_one { x + (1).toInt(w) } else { x };
+}
+
+@top
+module Advanced(t: Timing) {
+  input clk(*): Clock,
+  input a(t): Int(8),
+  input b(t): Int(8),
+  input opt(t): Option(Int(8)),
+  output out_getter(t): Int(8),
+  output out_cond_t(t): Int(8),
+  output out_cond_f(t): Int(8),
+  output out_pure_match(t): Int(8),
+  output out_pure_fn(t): Int(8),
+  output out_tup(t): Tuple(Int(8), Int(8)),
+  output out_clk(t + 1): Int(8),
+  output out_bits(t): Bits(4),
+} {
+  let inc = #(input v(t): Int(8)) -> output r(t): Int(8) => v + 1#8;
+
+  mod c1 = CondAdd(t, 8, true);
+  mod c2 = CondAdd(t, 8, false);
+
+  assign {
+    logic lo(t): Int(8) = a;
+    logic hi(t): Int(8) = b;
+    logic w(t): Word(8) = .{ lo, hi };
+    out_getter = w.sum_plus_one;
+    c1.x = a;
+    c2.x = b;
+    out_cond_t = c1.y;
+    out_cond_f = c2.y;
+    out_pure_match = match opt {
+      Valid(v) => v,
+      Invalid => 0#8,
+    };
+    out_pure_fn = inc#(a);
+    out_tup.0 = a;
+    out_tup.1 = b;
+    out_bits = "01xz";
+  }
+
+  seq clk {
+    out_clk = a + b;
+  }
+}
+"#,
+    );
+
+    verify_design(&design).expect("verify_design failed");
+    let sv = emit_sv(&design, &SvOptions::default());
+    assert!(sv.contains("always_ff @(posedge clk)"), "SV:\n{sv}");
+    assert!(sv.contains("4'b01xz"), "SV:\n{sv}");
+    assert!(sv.contains("module CondAdd_8_true"), "SV:\n{sv}");
+    assert!(sv.contains("module CondAdd_8_false"), "SV:\n{sv}");
+
+    // FIRRTL with default options rejects 4-state `"01xz"`, and succeeds with `allow_x_as_zero: true`.
+    assert!(emit_firrtl(&design, &FirrtlOptions::default()).is_err());
+    let firrtl = emit_firrtl(
+        &design,
+        &FirrtlOptions {
+            allow_x_as_zero: true,
+            prune_unused_clocks: false,
+        },
+    )
+    .expect("FIRRTL with allow_x_as_zero should succeed");
+    assert!(firrtl.starts_with("FIRRTL version 3.3.0"));
+}
+
