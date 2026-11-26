@@ -8,7 +8,7 @@ use neo_z3::{IntExpr, Validity};
 
 use crate::assign::AssignTracker;
 use crate::checker::Checker;
-use crate::module::LogicMode;
+use crate::module::{CombReadState, LogicMode};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
@@ -16,6 +16,8 @@ use crate::types::{
     LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind,
     format_logic_ty, is_assignable_to, join_logic_ty,
 };
+
+pub(crate) const MAX_EXPR_DEPTH: usize = 256;
 
 #[derive(Debug, Default)]
 pub(crate) struct CaseCheckState {
@@ -38,7 +40,26 @@ impl Checker<'_> {
         scope: &Scope,
         expected_ty: Option<&LogicTy>,
     ) -> MetaVal {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.emit_error(
+                "max_expression_depth_exceeded",
+                expr.span(),
+                format!(
+                    "Expression nesting depth exceeded maximum limit of {MAX_EXPR_DEPTH}."
+                ),
+            );
+            return MetaVal::Invalid;
+        }
+        self.expr_depth += 1;
         let val = self.eval_expr_inner(expr, scope, expected_ty);
+        self.expr_depth -= 1;
+        if !self.in_assign_lhs
+            && !self.in_projection_base
+            && let MetaVal::LogicVal(ref lv) = val
+            && let Some(ref path) = lv.assign_path
+        {
+            self.record_comb_read(path);
+        }
         self.record_dot_target(expr.span(), &val);
         val
     }
@@ -54,110 +75,21 @@ impl Checker<'_> {
 
             Expr::Paren { expr, .. } => self.eval_expr(expr, scope, expected_ty),
 
-            Expr::Ident(ident) => {
-                let Some(binding) = scope.lookup(&ident.name) else {
-                    self.emit_error(
-                        "unknown_identifier",
-                        ident.span,
-                        format!("Could not find identifier `{}`.", ident.name),
-                    );
-                    return MetaVal::Invalid;
-                };
-                if let Some(def_span) = binding.def_span {
-                    self.record_ref(ident.span, def_span);
-                }
-                let mut val = binding.val.clone();
-                // Resolve 0-param interfaces lazily on lookup so forward references work cleanly.
-                if let MetaVal::DeclRef(decl_id) = val
-                    && self.decls.get(decl_id).kind == DeclKind::Interface
-                    && self.get_interface_decl(decl_id).params.params.is_empty()
-                {
-                    let resolved = self.instantiate_interface_ref(decl_id, &[], ident.span);
-                    if let MetaVal::InterfaceRef(ref iref) = resolved {
-                        self.record_interface_ref_hover(ident.span, iref);
-                    }
-                    return resolved;
-                }
-                if !self.in_assign_lhs
-                    && let MetaVal::LogicVal(ref mut lv) = val
-                {
-                    self.check_seq_read_clock(lv, ident.span);
-                }
-                self.record_meta_val_hover(ident.span, &ident.name, &val);
-                val
-            }
+            Expr::Ident(ident) => self.eval_ident(ident, scope),
 
             Expr::Number { value, width, span } => {
                 self.eval_number(*value, width.as_deref(), *span, scope, expected_ty)
             }
 
-            Expr::BitString { value, span } => {
-                if !value.chars().all(|c| matches!(c, '0' | '1')) {
-                    self.emit_error(
-                        "invalid_bit_string",
-                        *span,
-                        format!(
-                            "Bit string `\"{value}\"` may only contain characters `0` and `1` (strict 2-state logic)."
-                        ),
-                    );
-                    return MetaVal::Invalid;
-                }
-                let const_val = if value.is_empty() {
-                    Some(0u128)
-                } else if value.len() <= 128 {
-                    u128::from_str_radix(value, 2).ok()
-                } else {
-                    None
-                };
-                let mut info = LogicValInfo::rvalue(
-                    LogicTy::Bits(self.ctx.int_val(value.len() as i64)),
-                    TimingVal::Constant,
-                );
-                info.const_val = const_val;
-                MetaVal::LogicVal(info)
-            }
+            Expr::BitString { value, span } => self.eval_bit_string(value, *span),
 
             Expr::Tuple { elements, span } => {
-                let expected_elems = match expected_ty {
-                    Some(LogicTy::Tuple(v)) if v.len() == elements.len() => Some(v.as_slice()),
-                    _ => None,
-                };
-                let mut elem_tys = Vec::with_capacity(elements.len());
-                let mut timing = TimingVal::Constant;
-                let mut ok = true;
-                for (i, el) in elements.iter().enumerate() {
-                    let hint = expected_elems.map(|v| &v[i]);
-                    match self.eval_expr(el, scope, hint) {
-                        MetaVal::LogicVal(v) => {
-                            timing = self.join_timings(&timing, &v.timing, *span);
-                            elem_tys.push(v.ty);
-                        }
-                        MetaVal::Invalid => ok = false,
-                        other => {
-                            self.emit_error(
-                                "type_mismatch",
-                                el.span(),
-                                format!(
-                                    "Tuple elements must be logic values, got `{}`.",
-                                    other.kind_name()
-                                ),
-                            );
-                            ok = false;
-                        }
-                    }
-                }
-                if !ok {
-                    return MetaVal::Invalid;
-                }
-                MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Tuple(elem_tys), timing))
+                self.eval_tuple(elements, *span, scope, expected_ty)
             }
 
-            Expr::Lambda { params, body, span } => MetaVal::Lambda(LambdaInfo {
-                params: params.clone(),
-                body: (**body).clone(),
-                captured_scope: scope.clone(),
-                def_span: *span,
-            }),
+            Expr::Lambda { params, body, span } => {
+                self.eval_lambda(params, body, *span, scope)
+            }
 
             Expr::LogicFn {
                 assigns,
@@ -184,12 +116,7 @@ impl Checker<'_> {
             }
 
             Expr::Call { callee, args, span } => {
-                // Forward `expected_ty` when calling a leading-dot variant constructor like `.B(42#32)`.
-                let callee_hint = matches!(callee.as_ref(), Expr::FieldAccess { base: None, .. })
-                    .then_some(expected_ty)
-                    .flatten();
-                let callee_val = self.eval_expr(callee, scope, callee_hint);
-                self.eval_call(callee_val, args, *span, scope)
+                self.eval_call_expr(callee, args, *span, scope, expected_ty)
             }
 
             Expr::LogicCall { callee, args, span } => {
@@ -198,7 +125,7 @@ impl Checker<'_> {
 
             Expr::Unary { op, operand, span } => self.eval_unary(*op, operand, *span, scope),
 
-            Expr::Binary { op, lhs, rhs, span } => self.eval_binary(*op, lhs, rhs, *span, scope),
+            Expr::Binary { .. } => self.eval_binary_chain(expr, scope),
 
             Expr::Ternary {
                 cond,
@@ -244,6 +171,142 @@ impl Checker<'_> {
                 MetaVal::Invalid
             }
         }
+    }
+
+    #[inline(never)]
+    fn eval_ident(&mut self, ident: &neo_syntax::Ident, scope: &Scope) -> MetaVal {
+        let Some(binding) = scope.lookup(&ident.name) else {
+            self.emit_error(
+                "unknown_identifier",
+                ident.span,
+                format!("Could not find identifier `{}`.", ident.name),
+            );
+            return MetaVal::Invalid;
+        };
+        if let Some(def_span) = binding.def_span {
+            self.record_ref(ident.span, def_span);
+        }
+        let mut val = binding.val.clone();
+        // Resolve 0-param interfaces lazily on lookup so forward references work cleanly.
+        if let MetaVal::DeclRef(decl_id) = val
+            && self.decls.get(decl_id).kind == DeclKind::Interface
+            && self.get_interface_decl(decl_id).params.params.is_empty()
+        {
+            let resolved = self.instantiate_interface_ref(decl_id, &[], ident.span);
+            if let MetaVal::InterfaceRef(ref iref) = resolved {
+                self.record_interface_ref_hover(ident.span, iref);
+            }
+            return resolved;
+        }
+        if !self.in_assign_lhs
+            && let MetaVal::LogicVal(ref mut lv) = val
+        {
+            self.check_seq_read_clock(lv, ident.span);
+        }
+        self.record_meta_val_hover(ident.span, &ident.name, &val);
+        val
+    }
+
+    #[inline(never)]
+    fn eval_bit_string(&mut self, value: &str, span: Span) -> MetaVal {
+        if !value.chars().all(|c| matches!(c, '0' | '1')) {
+            self.emit_error(
+                "invalid_bit_string",
+                span,
+                format!(
+                    "Bit string `\"{value}\"` may only contain characters `0` and `1` (strict 2-state logic)."
+                ),
+            );
+            return MetaVal::Invalid;
+        }
+        let const_val = if value.is_empty() {
+            Some(0u128)
+        } else if value.len() <= 128 {
+            u128::from_str_radix(value, 2).ok()
+        } else {
+            None
+        };
+        let mut info = LogicValInfo::rvalue(
+            LogicTy::Bits(self.ctx.int_val(value.len() as i64)),
+            TimingVal::Constant,
+        );
+        info.const_val = const_val;
+        MetaVal::LogicVal(info)
+    }
+
+    #[inline(never)]
+    fn eval_tuple(
+        &mut self,
+        elements: &[Expr],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let expected_elems = match expected_ty {
+            Some(LogicTy::Tuple(v)) if v.len() == elements.len() => Some(v.as_slice()),
+            _ => None,
+        };
+        let mut elem_tys = Vec::with_capacity(elements.len());
+        let mut timing = TimingVal::Constant;
+        let mut ok = true;
+        for (i, el) in elements.iter().enumerate() {
+            let hint = expected_elems.map(|v| &v[i]);
+            match self.eval_expr(el, scope, hint) {
+                MetaVal::LogicVal(v) => {
+                    timing = self.join_timings(&timing, &v.timing, span);
+                    elem_tys.push(v.ty);
+                }
+                MetaVal::Invalid => ok = false,
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        el.span(),
+                        format!(
+                            "Tuple elements must be logic values, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            return MetaVal::Invalid;
+        }
+        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Tuple(elem_tys), timing))
+    }
+
+    #[inline(never)]
+    fn eval_lambda(
+        &self,
+        params: &[neo_syntax::Ident],
+        body: &Expr,
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        MetaVal::Lambda(LambdaInfo {
+            params: params.to_vec(),
+            body: Box::new(body.clone()),
+            captured_scope: scope.clone(),
+            def_span: span,
+        })
+    }
+
+    #[inline(never)]
+    fn eval_call_expr(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        // Forward `expected_ty` when calling a leading-dot variant constructor like `.B(42#32)`.
+        let callee_hint = matches!(callee, Expr::FieldAccess { base: None, .. })
+            .then_some(expected_ty)
+            .flatten();
+        let callee_val = self.eval_expr(callee, scope, callee_hint);
+        self.eval_call(callee_val, args, span, scope)
     }
 
     fn eval_number(
@@ -315,6 +378,7 @@ impl Checker<'_> {
         MetaVal::LogicVal(LogicValInfo::rvalue_const(LogicTy::Int(w), masked))
     }
 
+    #[inline(never)]
     fn eval_call(
         &mut self,
         callee: MetaVal,
@@ -326,26 +390,7 @@ impl Checker<'_> {
             MetaVal::Invalid => MetaVal::Invalid,
             MetaVal::BuiltinFn(kind) => self.eval_builtin_call(kind, args, span, scope),
             MetaVal::DeclRef(decl_id) => self.instantiate_decl_call(decl_id, args, span, scope),
-            MetaVal::Lambda(lambda) => {
-                if args.len() != lambda.params.len() {
-                    self.emit_error(
-                        "argument_count_mismatch",
-                        span,
-                        format!(
-                            "Lambda expects {} argument(s), but got {}.",
-                            lambda.params.len(),
-                            args.len()
-                        ),
-                    );
-                    return MetaVal::Invalid;
-                }
-                let mut call_scope = lambda.captured_scope.child();
-                for (param, arg_expr) in lambda.params.iter().zip(args.iter()) {
-                    let arg_val = self.eval_expr(arg_expr, scope, None);
-                    call_scope.insert(param.name.clone(), arg_val, Some(param.span));
-                }
-                self.eval_expr(&lambda.body, &call_scope, None)
-            }
+            MetaVal::Lambda(lambda) => self.eval_lambda_call(lambda, args, span, scope),
             MetaVal::LogicVal(mut info) if info.is_zero_payload_variant_ctor => {
                 if !args.is_empty() {
                     self.emit_error(
@@ -370,6 +415,34 @@ impl Checker<'_> {
                 MetaVal::Invalid
             }
         }
+    }
+
+    #[inline(never)]
+    fn eval_lambda_call(
+        &mut self,
+        lambda: LambdaInfo,
+        args: &[Expr],
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if args.len() != lambda.params.len() {
+            self.emit_error(
+                "argument_count_mismatch",
+                span,
+                format!(
+                    "Lambda expects {} argument(s), but got {}.",
+                    lambda.params.len(),
+                    args.len()
+                ),
+            );
+            return MetaVal::Invalid;
+        }
+        let mut call_scope = lambda.captured_scope.child();
+        for (param, arg_expr) in lambda.params.iter().zip(args.iter()) {
+            let arg_val = self.eval_expr(arg_expr, scope, None);
+            call_scope.insert(param.name.clone(), arg_val, Some(param.span));
+        }
+        self.eval_expr(&lambda.body, &call_scope, None)
     }
 
     fn eval_struct_lit(
@@ -537,7 +610,10 @@ impl Checker<'_> {
             return self.resolve_type_variant(exp, ident);
         };
 
+        let prev_proj = self.in_projection_base;
+        self.in_projection_base = true;
         let base_val = self.eval_expr(base_expr, scope, None);
+        self.in_projection_base = prev_proj;
         match base_val {
             MetaVal::Invalid => MetaVal::Invalid,
 
@@ -734,7 +810,17 @@ impl Checker<'_> {
                 MetaVal::LogicVal(info)
             }
 
-            MetaVal::LogicVal(val) => self.eval_logic_val_field_access(val, field, span),
+            MetaVal::LogicVal(val) => {
+                let base_path = val.assign_path.clone();
+                let res = self.eval_logic_val_field_access(val, field, span);
+                if !self.in_assign_lhs
+                    && !matches!(&res, MetaVal::LogicVal(rv) if rv.assign_path.is_some())
+                    && let Some(ref p) = base_path
+                {
+                    self.record_comb_read(p);
+                }
+                res
+            }
 
             other => {
                 self.emit_error(
@@ -1121,7 +1207,12 @@ impl Checker<'_> {
     }
 
     fn eval_index(&mut self, base: &Expr, index: &Expr, span: Span, scope: &Scope) -> MetaVal {
-        let base_val = match self.eval_expr(base, scope, None) {
+        let prev_proj = self.in_projection_base;
+        self.in_projection_base = true;
+        let base_res = self.eval_expr(base, scope, None);
+        self.in_projection_base = prev_proj;
+
+        let base_val = match base_res {
             MetaVal::LogicVal(v) => v,
             MetaVal::Invalid => return MetaVal::Invalid,
             other => {
@@ -1133,7 +1224,10 @@ impl Checker<'_> {
                 return MetaVal::Invalid;
             }
         };
-        let idx = match self.eval_expr(index, scope, None) {
+        self.in_projection_base = false;
+        let idx_res = self.eval_expr(index, scope, None);
+        self.in_projection_base = prev_proj;
+        let idx = match idx_res {
             MetaVal::UInt(n) => n,
             MetaVal::Invalid => return MetaVal::Invalid,
             other => {
@@ -1179,7 +1273,12 @@ impl Checker<'_> {
         span: Span,
         scope: &Scope,
     ) -> MetaVal {
-        let base_val = match self.eval_expr(base, scope, None) {
+        let prev_proj = self.in_projection_base;
+        self.in_projection_base = true;
+        let base_res = self.eval_expr(base, scope, None);
+        self.in_projection_base = prev_proj;
+
+        let base_val = match base_res {
             MetaVal::LogicVal(v) => v,
             MetaVal::Invalid => return MetaVal::Invalid,
             other => {
@@ -1223,7 +1322,10 @@ impl Checker<'_> {
         let mut resolved_ranges: Vec<(IntExpr, IntExpr)> = Vec::with_capacity(ranges.len());
 
         for range in ranges {
-            let msb = match self.eval_expr(&range.msb, scope, None) {
+            self.in_projection_base = false;
+            let start_res = self.eval_expr(&range.msb, scope, None);
+            self.in_projection_base = prev_proj;
+            let start = match start_res {
                 MetaVal::UInt(n) => n,
                 MetaVal::Invalid => return MetaVal::Invalid,
                 other => {
@@ -1238,19 +1340,22 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 }
             };
-            let msb_ok = msb.ge(&zero).and(&msb.lt(&base_w));
-            self.require_valid(&msb_ok, range.msb.span(), "select_out_of_bounds", || {
-                format!("Bit index `{msb}` is out of bounds for width `{base_w}`.")
+            let start_ok = start.ge(&zero).and(&start.lt(&base_w));
+            self.require_valid(&start_ok, range.msb.span(), "select_out_of_bounds", || {
+                format!("Bit index `{start}` is out of bounds for width `{base_w}`.")
             });
 
-            if let Some(ref lsb_expr) = range.lsb {
-                let lsb = match self.eval_expr(lsb_expr, scope, None) {
+            if let Some(ref end_expr) = range.lsb {
+                self.in_projection_base = false;
+                let end_res = self.eval_expr(end_expr, scope, None);
+                self.in_projection_base = prev_proj;
+                let end = match end_res {
                     MetaVal::UInt(n) => n,
                     MetaVal::Invalid => return MetaVal::Invalid,
                     other => {
                         self.emit_error(
                             "type_mismatch",
-                            lsb_expr.span(),
+                            end_expr.span(),
                             format!(
                                 "Bit-select index must be `UInt`, got `{}`.",
                                 other.kind_name()
@@ -1259,22 +1364,21 @@ impl Checker<'_> {
                         return MetaVal::Invalid;
                     }
                 };
-                let lsb_ok = lsb.ge(&zero).and(&lsb.lt(&base_w));
-                self.require_valid(&lsb_ok, lsb_expr.span(), "select_out_of_bounds", || {
-                    format!("Bit index `{lsb}` is out of bounds for width `{base_w}`.")
+                let end_ok = end.ge(&zero).and(&end.lt(&base_w));
+                self.require_valid(&end_ok, end_expr.span(), "select_out_of_bounds", || {
+                    format!("Bit index `{end}` is out of bounds for width `{base_w}`.")
                 });
-                self.require_valid(
-                    &msb.ge(&lsb),
-                    range.span,
-                    "select_out_of_bounds",
-                    || format!("Bit-select range `{msb}:{lsb}` requires MSB >= LSB."),
-                );
-                let slice_w = msb.sub(&lsb).add(&one).simplify();
+                let start_ge_end = start.ge(&end);
+                let slice_w = start_ge_end
+                    .ite_int(&start.sub(&end).add(&one), &end.sub(&start).add(&one))
+                    .simplify();
                 total_w = total_w.add(&slice_w).simplify();
-                resolved_ranges.push((msb, lsb));
+                let hi = start_ge_end.ite_int(&start, &end).simplify();
+                let lo = start_ge_end.ite_int(&end, &start).simplify();
+                resolved_ranges.push((hi, lo));
             } else {
                 total_w = total_w.add(&one).simplify();
-                resolved_ranges.push((msb.clone(), msb));
+                resolved_ranges.push((start.clone(), start));
             }
         }
 
@@ -1354,51 +1458,69 @@ impl Checker<'_> {
         }
     }
 
-    fn eval_binary(
+    fn eval_binary_chain(&mut self, root: &Expr, scope: &Scope) -> MetaVal {
+        // Unroll left-associative `Expr::Binary` chains iteratively so flat expressions
+        // like 1,200-term `a + a + ... + a` or `x | x | ... | x` use O(1) Rust stack depth.
+        let mut steps: Vec<(Operator, &Expr, Span, Span)> = Vec::new();
+        let mut cur = root;
+        while let Expr::Binary { op, lhs, rhs, span } = cur {
+            steps.push((*op, rhs.as_ref(), lhs.span(), *span));
+            cur = lhs.as_ref();
+        }
+
+        let one_bit_hint = LogicTy::Bits(self.ctx.int_val(1));
+        let first_lhs_hint = steps.last().and_then(|(op, _, _, _)| {
+            matches!(op, Operator::And | Operator::Or).then_some(&one_bit_hint)
+        });
+        let mut acc = self.eval_expr(cur, scope, first_lhs_hint);
+
+        let total_steps = steps.len();
+        for (idx, (op, rhs_expr, lhs_span, bin_span)) in steps.into_iter().rev().enumerate() {
+            let rhs_hint_owned: Option<LogicTy> = match &acc {
+                MetaVal::LogicVal(lv)
+                    if matches!(
+                        op,
+                        Operator::Eq
+                            | Operator::Ne
+                            | Operator::BitAnd
+                            | Operator::BitOr
+                            | Operator::BitXor
+                            | Operator::Plus
+                            | Operator::Minus
+                            | Operator::Mul
+                            | Operator::Div
+                            | Operator::Mod
+                            | Operator::Lt
+                            | Operator::Le
+                            | Operator::Gt
+                            | Operator::Ge
+                    ) =>
+                {
+                    Some(lv.ty.clone())
+                }
+                MetaVal::LogicVal(_) if matches!(op, Operator::And | Operator::Or) => {
+                    Some(one_bit_hint.clone())
+                }
+                _ => None,
+            };
+            let rhs = self.eval_expr(rhs_expr, scope, rhs_hint_owned.as_ref());
+            acc = self.apply_binary_op(op, acc, rhs, lhs_span, rhs_expr.span(), bin_span);
+            if idx + 1 < total_steps {
+                self.record_dot_target(bin_span, &acc);
+            }
+        }
+        acc
+    }
+
+    fn apply_binary_op(
         &mut self,
         op: Operator,
-        lhs_expr: &Expr,
-        rhs_expr: &Expr,
+        lhs: MetaVal,
+        rhs: MetaVal,
+        lhs_span: Span,
+        rhs_span: Span,
         span: Span,
-        scope: &Scope,
     ) -> MetaVal {
-        let one_bit_hint = LogicTy::Bits(self.ctx.int_val(1));
-        let lhs_hint = if matches!(op, Operator::And | Operator::Or) {
-            Some(&one_bit_hint)
-        } else {
-            None
-        };
-        let lhs = self.eval_expr(lhs_expr, scope, lhs_hint);
-
-        let rhs_hint_owned: Option<LogicTy> = match &lhs {
-            MetaVal::LogicVal(lv)
-                if matches!(
-                    op,
-                    Operator::Eq
-                        | Operator::Ne
-                        | Operator::BitAnd
-                        | Operator::BitOr
-                        | Operator::BitXor
-                        | Operator::Plus
-                        | Operator::Minus
-                        | Operator::Mul
-                        | Operator::Div
-                        | Operator::Mod
-                        | Operator::Lt
-                        | Operator::Le
-                        | Operator::Gt
-                        | Operator::Ge
-                ) =>
-            {
-                Some(lv.ty.clone())
-            }
-            MetaVal::LogicVal(_) if matches!(op, Operator::And | Operator::Or) => {
-                Some(one_bit_hint.clone())
-            }
-            _ => None,
-        };
-        let rhs = self.eval_expr(rhs_expr, scope, rhs_hint_owned.as_ref());
-
         match (lhs, rhs) {
             (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
 
@@ -1421,7 +1543,7 @@ impl Checker<'_> {
                     let one = self.ctx.int_val(1);
                     if !self.require_valid(
                         &b.ge(&one),
-                        rhs_expr.span(),
+                        rhs_span,
                         "division_by_zero",
                         || format!("Divisor `{b}` cannot be proven >= 1 (non-zero)."),
                     ) {
@@ -1433,7 +1555,7 @@ impl Checker<'_> {
                     let one = self.ctx.int_val(1);
                     if !self.require_valid(
                         &b.ge(&one),
-                        rhs_expr.span(),
+                        rhs_span,
                         "division_by_zero",
                         || format!("Modulus divisor `{b}` cannot be proven >= 1 (non-zero)."),
                     ) {
@@ -1481,7 +1603,7 @@ impl Checker<'_> {
 
             // Hardware LogicVal binary ops
             (MetaVal::LogicVal(a), MetaVal::LogicVal(b)) => {
-                self.eval_logic_binary(op, a, b, lhs_expr.span(), rhs_expr.span(), span)
+                self.eval_logic_binary(op, a, b, lhs_span, rhs_span, span)
             }
 
             (a, b) => {
@@ -2518,6 +2640,7 @@ impl Checker<'_> {
 
         // 4. Validate body using a fresh local assignability tracker so checking the definition
         //    does not mark external signals as assigned before the function is actually called.
+        let min_local_sid = self.next_signal_id;
         let ret_target = resolved_output.as_ref().map(|o| {
             let sid = self.fresh_signal_id();
             LogicValInfo::assignable(
@@ -2529,6 +2652,11 @@ impl Checker<'_> {
 
         let prev_in_logic = self.in_logic_block;
         let prev_seq_clock = self.active_seq_clock.take();
+        let prev_comb_reads = self.active_comb_reads.replace(CombReadState::default());
+        let prev_guards = std::mem::take(&mut self.active_guard_timings);
+        let prev_capture = self
+            .active_logic_fn_capture
+            .replace((min_local_sid, Vec::new()));
         self.in_logic_block = true;
         let mut body_tracker = self.check_logic_block_expr(
             body,
@@ -2539,6 +2667,14 @@ impl Checker<'_> {
         );
         self.in_logic_block = prev_in_logic;
         self.active_seq_clock = prev_seq_clock;
+        self.active_comb_reads = prev_comb_reads;
+        self.active_guard_timings = prev_guards;
+        let external_assign_timings = self
+            .active_logic_fn_capture
+            .take()
+            .map(|(_, recs)| recs)
+            .unwrap_or_default();
+        self.active_logic_fn_capture = prev_capture;
 
         if let Some(ref rt) = ret_target
             && let Some(ref path) = rt.assign_path
@@ -2586,6 +2722,7 @@ impl Checker<'_> {
             inputs: resolved_inputs,
             output: resolved_output,
             external_assigns,
+            external_assign_timings,
             def_span: span,
         })
     }

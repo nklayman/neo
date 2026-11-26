@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use neo_ir::{ClockEdge, IrModule, IrSignal, LValue, SignalId, SignalKind, Stmt};
+use neo_ir::{ClockEdge, IrModule, IrSignal, LValue, SignalId, SignalKind, Stmt, alloc_unique_ident};
 
 /// A single disjoint leaf bit-interval `[lo, hi_excl)` of a split signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +108,7 @@ impl SplitPlan {
                     continue;
                 }
                 let raw_leaf_name = format!("{base_name}__s{lo}_{}", hi_excl - 1);
-                let leaf_name = alloc_unique(&raw_leaf_name, used_names);
+                let leaf_name = alloc_unique_ident(&raw_leaf_name, used_names);
                 let clock = if sig.kind == SignalKind::Reg {
                     reg_bit_clocks
                         .get(&sig.id)
@@ -207,19 +207,5 @@ fn collect_stmt_cuts(
                 collect_stmt_cuts(default, sig_map, cuts, seq_clock, reg_bit_clocks);
             }
         }
-    }
-}
-
-fn alloc_unique(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut i = 1u32;
-    loop {
-        let cand = format!("{base}_{i}");
-        if used.insert(cand.clone()) {
-            return cand;
-        }
-        i += 1;
     }
 }

@@ -412,7 +412,7 @@ pub struct ModuleInstInfo {
 #[derive(Debug, Clone)]
 pub struct LambdaInfo {
     pub params: Vec<Ident>,
-    pub body: Expr,
+    pub body: Box<Expr>,
     pub captured_scope: Scope,
     pub def_span: Span,
 }
@@ -427,12 +427,24 @@ pub struct LogicFnParam {
     pub span: Span,
 }
 
+/// Recorded external assignment inside a `LogicFn` body, deferred to call sites so the
+/// caller's `comb` vs `seq` (+1 cycle & clock domain) semantics are enforced accurately.
+#[derive(Debug, Clone)]
+pub struct ExternalAssignTiming {
+    pub path: AssignPath,
+    pub target_timing: TimingVal,
+    pub target_is_seq_local: bool,
+    pub source_timing: TimingVal,
+    pub span: Span,
+}
+
 /// Checked hardware logic function `#[caps](inputs) [-> output] => body`.
 #[derive(Debug, Clone)]
 pub struct LogicFnInfo {
     pub inputs: Vec<LogicFnParam>,
     pub output: Option<LogicFnParam>,
     pub external_assigns: Vec<AssignPath>,
+    pub external_assign_timings: Vec<ExternalAssignTiming>,
     pub def_span: Span,
 }
 

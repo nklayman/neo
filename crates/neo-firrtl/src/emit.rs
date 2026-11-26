@@ -1,11 +1,11 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 
 use neo_ir::{
     BinaryOp, BitConst, ClockEdge, Expr, HwType, IrAssign, IrCombBlock, IrDesign, IrInstance,
     IrModule, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
-    sanitize_ident,
+    alloc_unique_ident, module_port_names, sanitize_ident,
 };
 
 use crate::split::SplitPlan;
@@ -52,6 +52,19 @@ pub fn emit_firrtl(design: &IrDesign, _opts: &FirrtlOptions) -> Result<String, F
         .iter()
         .map(|m| (m.id, sanitize_ident(&m.name)))
         .collect();
+    let child_port_names: HashMap<ModuleId, HashMap<String, String>> = design
+        .modules
+        .iter()
+        .map(|m| {
+            let pmap: HashMap<String, String> = m
+                .ports
+                .iter()
+                .zip(module_port_names(m))
+                .map(|(p, (_, emitted))| (p.name.clone(), emitted))
+                .collect();
+            (m.id, pmap)
+        })
+        .collect();
     let circuit_name = mod_names
         .get(&top_id)
         .ok_or(FirrtlError::NoTopModule)?
@@ -75,20 +88,30 @@ pub fn emit_firrtl(design: &IrDesign, _opts: &FirrtlOptions) -> Result<String, F
 
     for module in ordered {
         let is_public = module.id == top_id || module.is_top || top_set.contains(&module.id);
-        let mut emitter = ModuleEmitter::new(design, module, &mod_names, is_public);
+        let mut emitter =
+            ModuleEmitter::new(design, module, &mod_names, &child_port_names, is_public);
         emitter.emit(&mut out)?;
     }
 
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CombTargetInfo {
+    width: u32,
+    is_clock: bool,
+    zero_init: bool,
+}
+
 struct ModuleEmitter<'a> {
     design: &'a IrDesign,
     module: &'a IrModule,
     mod_names: &'a HashMap<ModuleId, String>,
+    child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
     is_public: bool,
     sig_map: HashMap<SignalId, &'a IrSignal>,
     sig_names: HashMap<SignalId, String>,
+    inst_names: Vec<String>,
     used_names: HashSet<String>,
     split_plan: SplitPlan,
     node_counter: u32,
@@ -100,6 +123,7 @@ impl<'a> ModuleEmitter<'a> {
         design: &'a IrDesign,
         module: &'a IrModule,
         mod_names: &'a HashMap<ModuleId, String>,
+        child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
         is_public: bool,
     ) -> Self {
         let mut sig_map = HashMap::new();
@@ -109,17 +133,27 @@ impl<'a> ModuleEmitter<'a> {
         for sig in &module.signals {
             sig_map.insert(sig.id, sig);
         }
-        for port in &module.ports {
-            let base = sanitize_ident(&port.name);
-            let unique = alloc_unique(&base, &mut used_names);
-            sig_names.insert(port.signal, unique);
+        // Allocate port names first via the shared deterministic allocator.
+        for (sig_id, unique) in module_port_names(module) {
+            used_names.insert(unique.clone());
+            sig_names.insert(sig_id, unique);
         }
         for sig in &module.signals {
             sig_names.entry(sig.id).or_insert_with(|| {
                 let base = sanitize_ident(&sig.name);
-                alloc_unique(&base, &mut used_names)
+                alloc_unique_ident(&base, &mut used_names)
             });
         }
+        // Allocate instance names from the same namespace before split leaves & generated nodes
+        // so instances can never collide with signals, split leaves, or helper nodes.
+        let inst_names: Vec<String> = module
+            .instances
+            .iter()
+            .map(|inst| {
+                let base = sanitize_ident(&inst.name);
+                alloc_unique_ident(&base, &mut used_names)
+            })
+            .collect();
 
         let split_plan = SplitPlan::analyze(module, &sig_names, &mut used_names);
 
@@ -127,9 +161,11 @@ impl<'a> ModuleEmitter<'a> {
             design,
             module,
             mod_names,
+            child_port_names,
             is_public,
             sig_map,
             sig_names,
+            inst_names,
             used_names,
             split_plan,
             node_counter: 0,
@@ -258,11 +294,11 @@ impl<'a> ModuleEmitter<'a> {
                 }
             }
         }
-        let mut comb_targets = BTreeSet::new();
+        let mut comb_targets = BTreeMap::new();
         for comb in &self.module.comb_blocks {
-            self.collect_comb_targets(&comb.stmts, &mut comb_targets);
+            self.collect_comb_targets(&comb.stmts, false, &mut comb_targets);
         }
-        initialized_sinks.extend(comb_targets);
+        initialized_sinks.extend(comb_targets.into_keys());
 
         // Emit any inverted clock helper nodes needed before register declarations.
         let mut clk_nodes_buf = String::new();
@@ -344,8 +380,8 @@ impl<'a> ModuleEmitter<'a> {
         let mut body_buf = String::new();
 
         // Instances.
-        for inst in &self.module.instances {
-            self.emit_instance(inst, &mut body_buf);
+        for (inst_idx, inst) in self.module.instances.iter().enumerate() {
+            self.emit_instance(inst_idx, inst, &mut body_buf);
         }
 
         // Continuous assigns.
@@ -393,14 +429,19 @@ impl<'a> ModuleEmitter<'a> {
         Ok(())
     }
 
-    fn emit_instance(&self, inst: &IrInstance, out: &mut String) {
+    fn emit_instance(&self, inst_idx: usize, inst: &IrInstance, out: &mut String) {
         let child_mod_name = self
             .mod_names
             .get(&inst.module)
             .map(String::as_str)
             .unwrap_or("unknown_mod");
         let child_mod = self.design.module(inst.module);
-        let inst_name = sanitize_ident(&inst.name);
+        let child_ports = self.child_port_names.get(&inst.module);
+        let inst_name = self
+            .inst_names
+            .get(inst_idx)
+            .map(String::as_str)
+            .unwrap_or("_inst");
         let _ = writeln!(out, "    inst {inst_name} of {child_mod_name}");
 
         for (port_name, parent_sig_id) in &inst.connections {
@@ -416,7 +457,10 @@ impl<'a> ModuleEmitter<'a> {
             let Some(cp) = cm.port_by_name(port_name) else {
                 continue;
             };
-            let child_port_ident = sanitize_ident(port_name);
+            let child_port_ident = child_ports
+                .and_then(|pm| pm.get(port_name))
+                .cloned()
+                .unwrap_or_else(|| sanitize_ident(port_name));
             let parent_ident = self.sig_name(*parent_sig_id);
             let child_is_clock = cm
                 .signal(cp.signal)
@@ -449,10 +493,18 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     fn emit_comb_block(&mut self, block: &IrCombBlock, out: &mut String) -> Result<(), FirrtlError> {
-        let mut written_targets = BTreeSet::new();
-        self.collect_comb_targets(&block.stmts, &mut written_targets);
-        for target in written_targets {
-            let _ = writeln!(out, "    invalidate {target}");
+        let mut written_targets = BTreeMap::new();
+        self.collect_comb_targets(&block.stmts, false, &mut written_targets);
+        for (target, info) in written_targets {
+            if info.zero_init {
+                if info.is_clock {
+                    let _ = writeln!(out, "    connect {target}, asClock(UInt<1>(0))");
+                } else {
+                    let _ = writeln!(out, "    connect {target}, UInt<{}>(0)", info.width);
+                }
+            } else {
+                let _ = writeln!(out, "    invalidate {target}");
+            }
         }
         for stmt in &block.stmts {
             self.emit_stmt(stmt, 2, out)?;
@@ -467,7 +519,12 @@ impl<'a> ModuleEmitter<'a> {
         Ok(())
     }
 
-    fn collect_comb_targets(&self, stmts: &[Stmt], targets: &mut BTreeSet<String>) {
+    fn collect_comb_targets(
+        &self,
+        stmts: &[Stmt],
+        needs_zero_init: bool,
+        targets: &mut BTreeMap<String, CombTargetInfo>,
+    ) {
         for stmt in stmts {
             match stmt {
                 Stmt::Assign { lhs, .. } => {
@@ -485,11 +542,26 @@ impl<'a> ModuleEmitter<'a> {
                         };
                         for leaf in &split.leaves {
                             if leaf.lo >= lo && leaf.hi_excl <= hi_excl {
-                                targets.insert(leaf.name.clone());
+                                targets
+                                    .entry(leaf.name.clone())
+                                    .and_modify(|e| e.zero_init |= needs_zero_init)
+                                    .or_insert(CombTargetInfo {
+                                        width: leaf.width(),
+                                        is_clock: false,
+                                        zero_init: needs_zero_init,
+                                    });
                             }
                         }
                     } else {
-                        targets.insert(self.sig_name(sig_id).to_string());
+                        let name = self.sig_name(sig_id).to_string();
+                        targets
+                            .entry(name)
+                            .and_modify(|e| e.zero_init |= needs_zero_init)
+                            .or_insert(CombTargetInfo {
+                                width: sig.width,
+                                is_clock: matches!(sig.hw_type, HwType::Clock),
+                                zero_init: needs_zero_init,
+                            });
                     }
                 }
                 Stmt::If {
@@ -497,14 +569,18 @@ impl<'a> ModuleEmitter<'a> {
                     else_stmts,
                     ..
                 } => {
-                    self.collect_comb_targets(then_stmts, targets);
-                    self.collect_comb_targets(else_stmts, targets);
+                    let zero = needs_zero_init || else_stmts.is_empty();
+                    self.collect_comb_targets(then_stmts, zero, targets);
+                    self.collect_comb_targets(else_stmts, zero, targets);
                 }
                 Stmt::Case { items, default, .. } => {
+                    // Pre-initialize targets written inside Case with deterministic 0 (matching
+                    // neo-sv) so unmatched / invalid enum or union encodings deterministically
+                    // evaluate to 0 instead of letting firtool treat `invalidate` as don't-care.
                     for item in items {
-                        self.collect_comb_targets(&item.stmts, targets);
+                        self.collect_comb_targets(&item.stmts, true, targets);
                     }
-                    self.collect_comb_targets(default, targets);
+                    self.collect_comb_targets(default, true, targets);
                 }
             }
         }
@@ -988,19 +1064,5 @@ fn bin_to_hex(bits: &str) -> String {
         "0".to_string()
     } else {
         trimmed.to_string()
-    }
-}
-
-fn alloc_unique(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut i = 1u32;
-    loop {
-        let cand = format!("{base}_{i}");
-        if used.insert(cand.clone()) {
-            return cand;
-        }
-        i += 1;
     }
 }

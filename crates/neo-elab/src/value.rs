@@ -7,6 +7,9 @@ use neo_ir::{
 };
 use neo_syntax::{Expr as AstExpr, Ident};
 
+/// Maximum allowed packed bit width for any concrete hardware type or expression (1 Mbit).
+pub(crate) const MAX_HW_WIDTH: u32 = 1 << 20;
+
 /// Concrete hardware type with full elaboration metadata (origin struct/union/enum info for
 /// getters, match, and specialization deduplication).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -43,13 +46,47 @@ pub enum ElabType {
 }
 
 impl ElabType {
+    /// Returns the checked total packed bit width (LSB-first packing), returning `None` if
+    /// width arithmetic overflows `u32` or exceeds [`MAX_HW_WIDTH`].
+    pub fn checked_width(&self) -> Option<u32> {
+        let w = match self {
+            Self::Bits(w) | Self::Int(w) | Self::Enum { width: w, .. } => *w,
+            Self::Clock => 1,
+            Self::Struct { fields, .. } => {
+                let mut acc = 0u32;
+                for (_, t) in fields {
+                    acc = acc.checked_add(t.checked_width()?)?;
+                }
+                acc
+            }
+            Self::Tuple(elems) => {
+                let mut acc = 0u32;
+                for t in elems {
+                    acc = acc.checked_add(t.checked_width()?)?;
+                }
+                acc
+            }
+            Self::Union {
+                tag_width,
+                data_width,
+                ..
+            } => tag_width.checked_add(*data_width)?,
+            Self::Array { element, length } => element.checked_width()?.checked_mul(*length)?,
+        };
+        (w <= MAX_HW_WIDTH).then_some(w)
+    }
+
     /// Returns the total packed bit width (LSB-first packing).
     pub fn width(&self) -> u32 {
         match self {
             Self::Bits(w) | Self::Int(w) | Self::Enum { width: w, .. } => *w,
             Self::Clock => 1,
-            Self::Struct { fields, .. } => fields.iter().map(|(_, t)| t.width()).sum(),
-            Self::Tuple(elems) => elems.iter().map(Self::width).sum(),
+            Self::Struct { fields, .. } => fields
+                .iter()
+                .fold(0u32, |acc, (_, t)| acc.saturating_add(t.width())),
+            Self::Tuple(elems) => elems
+                .iter()
+                .fold(0u32, |acc, t| acc.saturating_add(t.width())),
             Self::Union {
                 tag_width,
                 data_width,
@@ -521,19 +558,25 @@ pub enum Val {
     LogicType(ElabType),
     HwExpr(HwExpr),
     DeclRef(FileId, usize),
-    Builtin(Builtin),
-    Lambda(LambdaVal),
+    Builtin(Box<Builtin>),
+    Lambda(Box<LambdaVal>),
     ModuleSpec(ModuleId),
-    ModuleInst(ModuleInstVal),
-    InterfaceRef(InterfaceRefVal),
-    InterfaceInst(InterfaceInstVal),
-    LogicFn(LogicFnVal),
+    ModuleInst(Box<ModuleInstVal>),
+    InterfaceRef(Box<InterfaceRefVal>),
+    InterfaceInst(Box<InterfaceInstVal>),
+    LogicFn(Box<LogicFnVal>),
     StructGetter {
         receiver: Box<HwExpr>,
         getter_name: String,
     },
     Void,
     Invalid,
+}
+
+impl Val {
+    pub fn builtin(b: Builtin) -> Self {
+        Self::Builtin(Box::new(b))
+    }
 }
 
 /// Layered lexical scope for concrete evaluation.

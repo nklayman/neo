@@ -123,6 +123,29 @@ impl AssignTracker {
             })
         })
     }
+
+    /// Z3-aware coverage check: returns `true` iff some recorded path in `self` provably
+    /// covers all of `target` (including symbolic array indices and bit-select ranges).
+    pub fn covers_path(&self, target: &AssignPath, solver: &Z3Solver) -> bool {
+        self.assigned.iter().any(|w| {
+            if w.root != target.root || w.steps.len() > target.steps.len() {
+                return false;
+            }
+            w.steps.iter().zip(target.steps.iter()).all(|(ws, ts)| match (ws, ts) {
+                (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
+                (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
+                (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                    solver.check_validity(&i1.eq(i2)) == Validity::Valid
+                }
+                (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => r2.iter().all(|(m2, l2)| {
+                    r1.iter().any(|(m1, l1)| {
+                        solver.check_validity(&m1.ge(m2).and(&l1.le(l2))) == Validity::Valid
+                    })
+                }),
+                _ => false,
+            })
+        })
+    }
 }
 
 /// Checks whether two assignment paths are provably disjoint.

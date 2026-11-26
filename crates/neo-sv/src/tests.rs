@@ -284,12 +284,14 @@ fn sv_hoisting_signed_ops_extends_select_and_blocks() {
     assert!(sv.contains("logic [7:0] _t0;"), "{sv}");
     assert!(sv.contains("assign _t0 = (a + b);"), "{sv}");
     assert!(sv.contains("assign slice_add = _t0[3:0];"), "{sv}");
-    assert!(sv.contains("($signed(a) >>> sel)"), "{sv}");
+    assert!(sv.contains("logic [7:0] _t1;"), "{sv}");
+    assert!(sv.contains("assign _t1 = ($signed(a) >>> sel);"), "{sv}");
+    assert!(sv.contains("assign ashr_out = _t1;"), "{sv}");
     assert!(sv.contains("($signed(a) < $signed(b))"), "{sv}");
     assert!(sv.contains("{{4{a[7]}}, a}"), "{sv}");
     assert!(sv.contains("{4{sel[0]}}"), "{sv}");
     assert!(sv.contains("unique case (sel)"), "{sv}");
-    assert!(sv.contains("default: _sel1 = 8'd0;"), "{sv}");
+    assert!(sv.contains("default: _sel2 = 8'd0;"), "{sv}");
     assert!(sv.contains("always_ff @(posedge __defaultClock) begin"), "{sv}");
     assert!(sv.contains("r <= (r + 8'b00000001);"), "{sv}");
 
@@ -580,4 +582,300 @@ fn sv_unions_arrays_ternary_repeat_and_comb_hoist() {
     let stub = emit_rohd_stubs(&design);
     assert!(stub.contains("Union Opt8 [tag[0], data[8:1]]"), "{stub}");
     assert!(stub.contains("Array(Bits(4), 3)"), "{stub}");
+}
+
+#[test]
+fn sv_nested_ashr_always_hoisted_and_select_default_zero_honored() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "AshrNested".into(),
+        source_name: "AshrNested".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "x", PortDir::Input, false),
+            port(1, "y", PortDir::Input, false),
+            port(2, "s", PortDir::Input, false),
+            port(3, "out_add", PortDir::Output, false),
+            port(4, "out_comb", PortDir::Output, false),
+            port(5, "out_sel_last", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "x", SignalKind::PortInput, HwType::Int { width: 8 }),
+            sig(1, "y", SignalKind::PortInput, HwType::Int { width: 8 }),
+            sig(2, "s", SignalKind::PortInput, HwType::Bits { width: 3 }),
+            sig(3, "out_add", SignalKind::PortOutput, HwType::Int { width: 8 }),
+            sig(4, "out_comb", SignalKind::PortOutput, HwType::Int { width: 8 }),
+            sig(5, "out_sel_last", SignalKind::PortOutput, HwType::Int { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![
+            // (x >>> s) + y MUST hoist ($signed(x) >>> s) into its own wire so `+ y` does not
+            // make `>>>` unsigned!
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(3) },
+                rhs: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(Expr::Binary {
+                        op: BinaryOp::AShr,
+                        lhs: Box::new(Expr::Signal { id: SignalId(0), width: 8 }),
+                        rhs: Box::new(Expr::Signal { id: SignalId(2), width: 3 }),
+                        width: 8,
+                    }),
+                    rhs: Box::new(Expr::Signal { id: SignalId(1), width: 8 }),
+                    width: 8,
+                },
+            },
+            // Select with default_zero = false MUST use last element in `default:`.
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(5) },
+                rhs: Expr::Select {
+                    index: Box::new(Expr::Slice {
+                        operand: Box::new(Expr::Signal { id: SignalId(2), width: 3 }),
+                        hi: 1,
+                        lo: 0,
+                    }),
+                    elements: vec![
+                        Expr::Signal { id: SignalId(0), width: 8 },
+                        Expr::Signal { id: SignalId(1), width: 8 },
+                        Expr::Const(BitConst::from_u64(77, 8)),
+                    ],
+                    default_zero: false,
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: SignalId(4) },
+                rhs: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(Expr::Binary {
+                        op: BinaryOp::AShr,
+                        lhs: Box::new(Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(Expr::Signal { id: SignalId(0), width: 8 }),
+                            rhs: Box::new(Expr::Signal { id: SignalId(1), width: 8 }),
+                            width: 8,
+                        }),
+                        rhs: Box::new(Expr::Signal { id: SignalId(2), width: 3 }),
+                        width: 8,
+                    }),
+                    rhs: Box::new(Expr::Signal { id: SignalId(1), width: 8 }),
+                    width: 8,
+                },
+            }],
+        }],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let sv = emit_sv(&design, &SvOptions::default());
+    // Continuous assign: `$signed(x) >>> s` is hoisted to `_t0`, then `out_add = (_t0 + y)`.
+    assert!(sv.contains("assign _t0 = ($signed(x) >>> s);"), "{sv}");
+    assert!(sv.contains("assign out_add = (_t0 + y);"), "{sv}");
+    assert!(!sv.contains("(($signed(x) >>> s) + y)"), "{sv}");
+    // Comb block: complex LHS `(x + y)` is hoisted first, then `$signed(_t2) >>> s` is isolated.
+    assert!(sv.contains("_t2 = (x + y);"), "{sv}");
+    assert!(sv.contains("_t3 = ($signed(_t2) >>> s);"), "{sv}");
+    assert!(sv.contains("out_comb = (_t3 + y);"), "{sv}");
+    // Select with default_zero=false defaults to last element (77 = 8'b01001101), not 8'd0.
+    assert!(sv.contains("default: _sel1 = 8'b01001101;"), "{sv}");
+}
+
+#[test]
+fn sv_instance_temp_collision_and_child_port_uniquification() {
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "Child".into(),
+        source_name: "Child".into(),
+        is_top: false,
+        ports: vec![
+            port(0, "reg", PortDir::Input, false),
+            port(1, "reg_", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "reg", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(1, "reg_", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Signal { id: SignalId(0), width: 8 },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let top = IrModule {
+        id: ModuleId(0),
+        name: "TopCollide".into(),
+        source_name: "TopCollide".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "a", PortDir::Input, false),
+            port(1, "b", PortDir::Input, false),
+            port(2, "y", PortDir::Output, false),
+            port(3, "z", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "a", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(1, "b", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "y", SignalKind::PortOutput, HwType::Bits { width: 4 }),
+            sig(3, "z", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        // Instance named `_t0` MUST NOT collide with hoisted temporary wire!
+        instances: vec![IrInstance {
+            name: "_t0".into(),
+            module: ModuleId(1),
+            connections: vec![
+                ("reg".into(), SignalId(0)),
+                ("reg_".into(), SignalId(3)),
+            ],
+        }],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(2) },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(Expr::Signal { id: SignalId(0), width: 8 }),
+                    rhs: Box::new(Expr::Signal { id: SignalId(1), width: 8 }),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child, top],
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let sv = emit_sv(&design, &SvOptions::default());
+    // Hoisted wire skipped `_t0` (taken by the instance) and picked `_t1`.
+    assert!(sv.contains("Child _t0 ("), "{sv}");
+    assert!(sv.contains("logic [7:0] _t1;"), "{sv}");
+    assert!(!sv.contains("logic [7:0] _t0;"), "{sv}");
+    // Child port names `reg` -> `reg_` and `reg_` -> `reg__1` match in both module decl & instance.
+    assert!(sv.contains("input logic [7:0] reg_,"), "{sv}");
+    assert!(sv.contains("output logic [7:0] reg__1"), "{sv}");
+    assert!(sv.contains(".reg_(a),"), "{sv}");
+    assert!(sv.contains(".reg__1(z)"), "{sv}");
+}
+
+#[test]
+fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
+    let pkt_ty = HwType::Struct {
+        name: "Packet".into(),
+        fields: vec![
+            StructField {
+                name: "in".into(),
+                ty: HwType::Bits { width: 4 },
+            },
+            StructField {
+                name: "extends".into(),
+                ty: HwType::Bits { width: 4 },
+            },
+        ],
+    };
+    let top1 = IrModule {
+        id: ModuleId(0),
+        name: "TopOne".into(),
+        source_name: "TopOne".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "__defaultClock", PortDir::Input, true),
+            port(1, "reg", PortDir::Input, false),
+            port(2, "reg_", PortDir::Input, false),
+            port(3, "default_clock", PortDir::Input, false),
+            port(4, "extends", PortDir::Input, false),
+            port(5, "name", PortDir::Input, false),
+            port(6, "pkt", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "__defaultClock", SignalKind::PortInput, HwType::Clock),
+            sig(1, "reg", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "reg_", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(3, "default_clock", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(4, "extends", SignalKind::PortInput, HwType::Bits { width: 4 }),
+            sig(5, "name", SignalKind::PortInput, HwType::Bits { width: 4 }),
+            sig(6, "pkt", SignalKind::PortOutput, pkt_ty.clone()),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(6) },
+            rhs: Expr::Signal { id: SignalId(1), width: 8 },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let top2 = IrModule {
+        id: ModuleId(1),
+        name: "TopTwo".into(),
+        source_name: "TopTwo".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "pkt_in", PortDir::Input, false),
+            port(1, "pkt_out", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "pkt_in", SignalKind::PortInput, pkt_ty.clone()),
+            sig(1, "pkt_out", SignalKind::PortOutput, pkt_ty),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Signal { id: SignalId(0), width: 8 },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0), ModuleId(1)],
+        modules: vec![top1, top2],
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let sv = emit_sv(&design, &SvOptions::default());
+    let stub = emit_rohd_stubs(&design);
+
+    // Port name parity between SV and ROHD stub: `reg_` and `reg__1` both present in SV and ROHD.
+    assert!(sv.contains("input logic [7:0] reg_,"), "{sv}");
+    assert!(sv.contains("input logic [7:0] reg__1,"), "{sv}");
+    assert!(stub.contains("addInput('reg_',"), "{stub}");
+    assert!(stub.contains("addInput('reg__1',"), "{stub}");
+
+    // Dart keyword & `defaultClock`/`name` deduplication.
+    assert!(stub.contains("required Logic defaultClock,"), "{stub}");
+    assert!(stub.contains("required Logic defaultClock_1,"), "{stub}");
+    assert!(stub.contains("required Logic extendsPort,"), "{stub}");
+    assert!(stub.contains("required Logic namePort,"), "{stub}");
+    assert!(stub.contains("required Logic inPort,"), "{stub}");
+
+    // Helper class for `Packet` emitted EXACTLY ONCE across the two `@top` modules.
+    assert_eq!(
+        stub.matches("static Logic packPacket").count(),
+        1,
+        "Expected deduplicated packPacket helper:\n{stub}"
+    );
+    assert_eq!(
+        stub.matches("class PacketHelper").count(),
+        1,
+        "Expected deduplicated PacketHelper class:\n{stub}"
+    );
 }

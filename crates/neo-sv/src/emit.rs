@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 
 use neo_ir::{
     BinaryOp, BitConst, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrModule, IrSeqBlock,
-    IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp, sanitize_ident,
+    IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp, alloc_unique_ident,
+    module_port_names, sanitize_ident,
 };
 
 /// Configuration options for SystemVerilog code generation.
@@ -13,13 +14,14 @@ pub struct SvOptions {}
 /// Emits synthesizable IEEE 1800-2012/2017 SystemVerilog for all modules in `design`.
 pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
     let mod_names = build_module_name_map(design);
+    let child_port_names = build_child_port_name_map(design);
 
     let mut out = String::new();
     for (idx, module) in design.modules.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        let mut emitter = ModuleEmitter::new(module, &mod_names);
+        let mut emitter = ModuleEmitter::new(module, &mod_names, &child_port_names);
         emitter.emit(&mut out);
     }
     out
@@ -33,11 +35,25 @@ fn build_module_name_map(design: &IrDesign) -> HashMap<ModuleId, String> {
     map
 }
 
+fn build_child_port_name_map(design: &IrDesign) -> HashMap<ModuleId, HashMap<String, String>> {
+    let mut all = HashMap::new();
+    for m in &design.modules {
+        let mut pmap = HashMap::new();
+        for (port, (_, emitted)) in m.ports.iter().zip(module_port_names(m)) {
+            pmap.insert(port.name.clone(), emitted);
+        }
+        all.insert(m.id, pmap);
+    }
+    all
+}
+
 struct ModuleEmitter<'a> {
     module: &'a IrModule,
     mod_names: &'a HashMap<ModuleId, String>,
+    child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
     sig_map: HashMap<SignalId, &'a IrSignal>,
     sig_names: HashMap<SignalId, String>,
+    inst_names: Vec<String>,
     used_names: HashSet<String>,
     temp_counter: u32,
     hoisted_decls: Vec<(String, u32)>,
@@ -46,7 +62,11 @@ struct ModuleEmitter<'a> {
 }
 
 impl<'a> ModuleEmitter<'a> {
-    fn new(module: &'a IrModule, mod_names: &'a HashMap<ModuleId, String>) -> Self {
+    fn new(
+        module: &'a IrModule,
+        mod_names: &'a HashMap<ModuleId, String>,
+        child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
+    ) -> Self {
         let mut sig_map = HashMap::new();
         let mut sig_names = HashMap::new();
         let mut used_names = HashSet::new();
@@ -55,24 +75,36 @@ impl<'a> ModuleEmitter<'a> {
             sig_map.insert(sig.id, sig);
         }
 
-        // Assign port names first so ports retain clean names.
-        for port in &module.ports {
-            let base = sanitize_ident(&port.name);
-            let unique = alloc_unique_name(&base, &mut used_names);
-            sig_names.insert(port.signal, unique);
+        // Assign port names first using the shared deterministic allocator so SV, FIRRTL,
+        // and ROHD stubs agree 1:1 on every port identifier.
+        for (sig_id, unique) in module_port_names(module) {
+            used_names.insert(unique.clone());
+            sig_names.insert(sig_id, unique);
         }
         for sig in &module.signals {
             sig_names.entry(sig.id).or_insert_with(|| {
                 let base = sanitize_ident(&sig.name);
-                alloc_unique_name(&base, &mut used_names)
+                alloc_unique_ident(&base, &mut used_names)
             });
         }
+        // Allocate instance names from the same namespace so instances never collide with
+        // signals or hoisted temporaries (_tN / _selN).
+        let inst_names: Vec<String> = module
+            .instances
+            .iter()
+            .map(|inst| {
+                let base = sanitize_ident(&inst.name);
+                alloc_unique_ident(&base, &mut used_names)
+            })
+            .collect();
 
         Self {
             module,
             mod_names,
+            child_port_names,
             sig_map,
             sig_names,
+            inst_names,
             used_names,
             temp_counter: 0,
             hoisted_decls: Vec::new(),
@@ -129,8 +161,8 @@ impl<'a> ModuleEmitter<'a> {
         }
 
         let mut body_insts = String::new();
-        for inst in &self.module.instances {
-            self.emit_instance(inst, &mut body_insts);
+        for (inst_idx, inst) in self.module.instances.iter().enumerate() {
+            self.emit_instance(inst_idx, inst, &mut body_insts);
         }
 
         // Module header & ports.
@@ -434,13 +466,18 @@ impl<'a> ModuleEmitter<'a> {
         }
     }
 
-    fn emit_instance(&self, inst: &neo_ir::IrInstance, out: &mut String) {
+    fn emit_instance(&self, inst_idx: usize, inst: &neo_ir::IrInstance, out: &mut String) {
         let child_mod_name = self
             .mod_names
             .get(&inst.module)
             .map(String::as_str)
             .unwrap_or("unknown_mod");
-        let inst_name = sanitize_ident(&inst.name);
+        let inst_name = self
+            .inst_names
+            .get(inst_idx)
+            .map(String::as_str)
+            .unwrap_or("_inst");
+        let child_ports = self.child_port_names.get(&inst.module);
 
         let mut active_conns = Vec::new();
         for (port_name, parent_sig_id) in &inst.connections {
@@ -448,7 +485,10 @@ impl<'a> ModuleEmitter<'a> {
             if parent_w == 0 {
                 continue;
             }
-            let child_port_ident = sanitize_ident(port_name);
+            let child_port_ident = child_ports
+                .and_then(|pm| pm.get(port_name))
+                .cloned()
+                .unwrap_or_else(|| sanitize_ident(port_name));
             let parent_ident = self.sig_name(*parent_sig_id);
             active_conns.push((child_port_ident, parent_ident.to_string()));
         }
@@ -544,8 +584,8 @@ impl<'a> ModuleEmitter<'a> {
         if let Expr::Select {
             index,
             elements,
+            default_zero,
             width,
-            ..
         } = expr
         {
             let idx_str = self.lower_expr(index, false, true, sink);
@@ -554,16 +594,23 @@ impl<'a> ModuleEmitter<'a> {
                 .iter()
                 .map(|e| self.lower_expr(e, false, false, sink))
                 .collect();
+            let (case_arms, default_val) = if *default_zero {
+                (&elems[..], sv_zero_literal(*width))
+            } else if let Some((last, init)) = elems.split_last() {
+                (init, last.clone())
+            } else {
+                (&elems[..], sv_zero_literal(*width))
+            };
             let tname = self.fresh_temp("_sel", *width);
             match sink {
                 HoistTarget::Module => {
                     let mut buf = String::new();
                     let _ = writeln!(buf, "  always_comb begin");
                     let _ = writeln!(buf, "    unique case ({idx_str})");
-                    for (i, e) in elems.iter().enumerate() {
+                    for (i, e) in case_arms.iter().enumerate() {
                         let _ = writeln!(buf, "      {idx_w}'d{i}: {tname} = {e};");
                     }
-                    let _ = writeln!(buf, "      default: {tname} = {};", sv_zero_literal(*width));
+                    let _ = writeln!(buf, "      default: {tname} = {default_val};");
                     let _ = writeln!(buf, "    endcase");
                     let _ = writeln!(buf, "  end");
                     self.hoisted_selects.push(buf);
@@ -574,10 +621,10 @@ impl<'a> ModuleEmitter<'a> {
                 } => {
                     init_temps.push((tname.clone(), *width));
                     prep_stmts.push(format!("unique case ({idx_str})"));
-                    for (i, e) in elems.iter().enumerate() {
+                    for (i, e) in case_arms.iter().enumerate() {
                         prep_stmts.push(format!("  {idx_w}'d{i}: {tname} = {e};"));
                     }
-                    prep_stmts.push(format!("  default: {tname} = {};", sv_zero_literal(*width)));
+                    prep_stmts.push(format!("  default: {tname} = {default_val};"));
                     prep_stmts.push("endcase".to_string());
                 }
             }
@@ -626,9 +673,13 @@ impl<'a> ModuleEmitter<'a> {
                         self.lower_expr(lhs, need_ident, sensitive_ctx, sink)
                     }
                     BinaryOp::AShr => {
-                        let l = self.lower_expr(lhs, false, true, sink);
+                        // Always hoist AShr into its own typed temporary assignment with a plain
+                        // W-bit LHS identifier so IEEE 1800 context-determined unsignedness from
+                        // enclosing expressions (e.g. `(x >>> s) + y`) can never silently turn
+                        // `>>>` into a logical right shift.
+                        let l = self.lower_expr(lhs, true, true, sink);
                         let r = self.lower_expr(rhs, false, true, sink);
-                        format!("($signed({l}) >>> {r})")
+                        return self.hoist_wire(w, format!("($signed({l}) >>> {r})"), sink);
                     }
                     BinaryOp::SLt | BinaryOp::SLte | BinaryOp::SGt | BinaryOp::SGte => {
                         let l = self.lower_expr(lhs, false, true, sink);
@@ -900,19 +951,5 @@ fn bin_to_hex(bits: &str) -> String {
         "0".to_string()
     } else {
         trimmed.to_string()
-    }
-}
-
-fn alloc_unique_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut idx = 1u32;
-    loop {
-        let candidate = format!("{base}_{idx}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        idx += 1;
     }
 }

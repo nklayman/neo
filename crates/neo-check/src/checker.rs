@@ -9,11 +9,12 @@ use neo_workspace::LoadedProgram;
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
 use crate::assign::AssignTracker;
-use crate::module::ModuleSink;
+use crate::module::{CombReadState, ModuleSink};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
-    DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg, TypeWidthResolver,
+    DeclEntry, DeclId, DeclKind, DeclStore, ExternalAssignTiming, LogicTy, MetaVal, TypeArg,
+    TypeWidthResolver,
 };
 
 /// Configuration options for symbolic checking.
@@ -165,6 +166,14 @@ pub(crate) struct Checker<'a> {
     pub(crate) active_seq_clock: Option<ClockDomain>,
     pub(crate) in_assign_lhs: bool,
     pub(crate) in_logic_block: bool,
+    pub(crate) in_projection_base: bool,
+    pub(crate) expr_depth: usize,
+    pub(crate) active_comb_reads: Option<CombReadState>,
+    pub(crate) active_guard_timings: Vec<(TimingVal, Span)>,
+    pub(crate) active_logic_fn_capture: Option<(u32, Vec<ExternalAssignTiming>)>,
+    pub(crate) visiting_decls: Vec<DeclId>,
+    pub(crate) current_module: Option<DeclId>,
+    pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
 }
 
 impl<'a> Checker<'a> {
@@ -198,6 +207,14 @@ impl<'a> Checker<'a> {
             active_seq_clock: None,
             in_assign_lhs: false,
             in_logic_block: false,
+            in_projection_base: false,
+            expr_depth: 0,
+            active_comb_reads: None,
+            active_guard_timings: Vec::new(),
+            active_logic_fn_capture: None,
+            visiting_decls: Vec::new(),
+            current_module: None,
+            module_inst_edges: HashMap::new(),
         }
     }
 

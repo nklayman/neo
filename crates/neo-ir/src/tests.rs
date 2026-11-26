@@ -394,6 +394,486 @@ fn sanitize_ident_cases() {
     assert_eq!(sanitize_ident("wire"), "wire_");
     assert_eq!(sanitize_ident("circuit"), "circuit_");
     assert_eq!(sanitize_ident("UInt"), "UInt_");
+
+    // Full IEEE 1800-2017 SystemVerilog + FIRRTL keyword coverage
+    for kw in [
+        "class",
+        "event",
+        "fork",
+        "join",
+        "join_any",
+        "join_none",
+        "logic",
+        "struct",
+        "unique",
+        "unique0",
+        "chandle",
+        "covergroup",
+        "property",
+        "sequence",
+        "implements",
+        "matches",
+        "std",
+        "randomize",
+        "option",
+        "type_option",
+        "sync_accept_on",
+        "s_eventually",
+        "until_with",
+        "interconnect",
+        "nettype",
+        "regreset",
+        "dshl",
+        "asSInt",
+        "validif",
+        "mux",
+        "add",
+        "mport",
+    ] {
+        assert_eq!(
+            sanitize_ident(kw),
+            format!("{kw}_"),
+            "keyword `{kw}` must be suffixed"
+        );
+    }
+}
+
+#[test]
+fn module_port_names_uniquifies_sanitized_collisions() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "PortCollide".into(),
+        source_name: "PortCollide".into(),
+        is_top: true,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "reg".into(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "reg_".into(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(2),
+                name: "class".into(),
+                dir: PortDir::Output,
+                is_default_clock: false,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![],
+        instances: vec![],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    assert_eq!(
+        module_port_names(&m),
+        vec![
+            (SignalId(0), "reg_".to_string()),
+            (SignalId(1), "reg__1".to_string()),
+            (SignalId(2), "class_".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn verifier_rejects_module_instantiation_cycles() {
+    // Direct self-instantiation: SelfRec -> SelfRec
+    let self_rec = IrModule {
+        id: ModuleId(0),
+        name: "SelfRec".into(),
+        source_name: "SelfRec".into(),
+        is_top: true,
+        ports: vec![],
+        interfaces: vec![],
+        signals: vec![],
+        instances: vec![IrInstance {
+            name: "u_self".into(),
+            module: ModuleId(0),
+            connections: vec![],
+        }],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let design_self = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![self_rec],
+    };
+    let errs = verify_design(&design_self).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("module instantiation cycle")),
+        "{errs:?}"
+    );
+
+    // Mutual recursion: A -> B -> A
+    let mod_a = IrModule {
+        id: ModuleId(0),
+        name: "ModA".into(),
+        source_name: "ModA".into(),
+        is_top: true,
+        ports: vec![],
+        interfaces: vec![],
+        signals: vec![],
+        instances: vec![IrInstance {
+            name: "u_b".into(),
+            module: ModuleId(1),
+            connections: vec![],
+        }],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let mod_b = IrModule {
+        id: ModuleId(1),
+        name: "ModB".into(),
+        source_name: "ModB".into(),
+        is_top: false,
+        ports: vec![],
+        interfaces: vec![],
+        signals: vec![],
+        instances: vec![IrInstance {
+            name: "u_a".into(),
+            module: ModuleId(0),
+            connections: vec![],
+        }],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let design_mutual = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![mod_a, mod_b],
+    };
+    let errs = verify_design(&design_mutual).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("module instantiation cycle")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
+    // 1. Direct self-loop: assign o = o + x;
+    let mut m_self = make_simple_module(0, "SelfLoop");
+    m_self.assigns = vec![IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(3),
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            }),
+            width: 8,
+        },
+    }];
+    let errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m_self],
+    })
+    .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("combinational loop")),
+        "{errs:?}"
+    );
+
+    // 2. Mutual loop: w_a = w_b + x; w_b = w_a;
+    let mut m_mut = make_simple_module(0, "MutualLoop");
+    m_mut.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "w_a".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    m_mut.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "w_b".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    m_mut.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(10),
+        },
+        rhs: Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(11),
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            }),
+            width: 8,
+        },
+    });
+    m_mut.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(11),
+        },
+        rhs: Expr::Signal {
+            id: SignalId(10),
+            width: 8,
+        },
+    });
+    let errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m_mut],
+    })
+    .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("combinational loop")),
+        "{errs:?}"
+    );
+
+    // 3. Cross-instance combinational feedthrough loop: Top feeds CombBuf output back to input.
+    let buf_mod = IrModule {
+        id: ModuleId(1),
+        name: "CombBuf".into(),
+        source_name: "CombBuf".into(),
+        is_top: false,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "i".into(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "o".into(),
+                dir: PortDir::Output,
+                is_default_clock: false,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: SignalId(0),
+                name: "i".into(),
+                kind: SignalKind::PortInput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(1),
+                name: "o".into(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Signal {
+                id: SignalId(0),
+                width: 8,
+            },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let mut top_inst_loop = make_simple_module(0, "InstLoop");
+    top_inst_loop.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "loop_w".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    top_inst_loop.instances.push(IrInstance {
+        name: "u_buf".into(),
+        module: ModuleId(1),
+        connections: vec![("i".into(), SignalId(10)), ("o".into(), SignalId(10))],
+    });
+    let errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![buf_mod, top_inst_loop],
+    })
+    .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("combinational loop")),
+        "{errs:?}"
+    );
+
+    // 4. Non-cyclic slice shift: arr[1] = arr[0]; arr[0] = a; MUST BE ACCEPTED!
+    let mut m_slice_ok = make_simple_module(0, "NonCyclicSlice");
+    m_slice_ok.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "arr".into(),
+        kind: SignalKind::Wire,
+        width: 16,
+        hw_type: HwType::Array {
+            element: Box::new(HwType::Bits { width: 8 }),
+            length: 2,
+        },
+    });
+    m_slice_ok.assigns.push(IrAssign {
+        lhs: LValue::Slice {
+            signal: SignalId(10),
+            lo: 0,
+            width: 8,
+        },
+        rhs: Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        },
+    });
+    m_slice_ok.assigns.push(IrAssign {
+        lhs: LValue::Slice {
+            signal: SignalId(10),
+            lo: 8,
+            width: 8,
+        },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Signal {
+                id: SignalId(10),
+                width: 16,
+            }),
+            hi: 7,
+            lo: 0,
+        },
+    });
+    assert_eq!(
+        verify_design(&IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            top_modules: vec![ModuleId(0)],
+            modules: vec![m_slice_ok],
+        }),
+        Ok(())
+    );
+}
+
+#[test]
+fn verifier_checks_select_index_width_bounds() {
+    let mut m = make_simple_module(0, "BadSelectIndex");
+    m.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "idx_wide".into(),
+        kind: SignalKind::PortInput,
+        width: 33,
+        hw_type: HwType::Bits { width: 33 },
+    });
+    m.ports.push(IrPort {
+        signal: SignalId(10),
+        name: "idx_wide".into(),
+        dir: PortDir::Input,
+        is_default_clock: false,
+    });
+    m.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "idx_narrow".into(),
+        kind: SignalKind::PortInput,
+        width: 1,
+        hw_type: HwType::Bits { width: 1 },
+    });
+    m.ports.push(IrPort {
+        signal: SignalId(11),
+        name: "idx_narrow".into(),
+        dir: PortDir::Input,
+        is_default_clock: false,
+    });
+    m.signals.push(IrSignal {
+        id: SignalId(12),
+        name: "w1".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    m.signals.push(IrSignal {
+        id: SignalId(13),
+        name: "w2".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    // Index width 33 > 32
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(12),
+        },
+        rhs: Expr::Select {
+            index: Box::new(Expr::Signal {
+                id: SignalId(10),
+                width: 33,
+            }),
+            elements: vec![
+                Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                },
+                Expr::Signal {
+                    id: SignalId(2),
+                    width: 8,
+                },
+            ],
+            default_zero: true,
+            width: 8,
+        },
+    });
+    // 1-bit index cannot address 3 elements
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(13),
+        },
+        rhs: Expr::Select {
+            index: Box::new(Expr::Signal {
+                id: SignalId(11),
+                width: 1,
+            }),
+            elements: vec![
+                Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                },
+                Expr::Signal {
+                    id: SignalId(2),
+                    width: 8,
+                },
+                Expr::Const(BitConst::zero(8)),
+            ],
+            default_zero: true,
+            width: 8,
+        },
+    });
+
+    let errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+    })
+    .unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("exceeds maximum supported width 32")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("cannot address all 3 elements")),
+        "{errs:?}"
+    );
 }
 
 #[test]

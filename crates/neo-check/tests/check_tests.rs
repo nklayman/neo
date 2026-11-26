@@ -1942,5 +1942,583 @@ module Top(w: Pos) {
     assert!(pa_labels.contains(&"castTo"), "{pa_labels:?}");
 }
 
+// =============================================================================
+// 17. Soundness & Stack-Safety Fixes
+// =============================================================================
+
+#[test]
+fn reversed_bit_select_passes_and_out_of_bounds_fails() {
+    // Reversed bit-select `x{0:3}` on `Int(8)` -> `Int(4)` and on `Bits(8)` -> `Bits(4)`,
+    // plus reversed LHS bit-selects and symbolic bounds.
+    let ok = check_single(
+        r#"
+module RevSelectOk(t: Timing, w: Pos) where w: w >= 8 {
+  input xi(t): Int(8),
+  input xb(t): Bits(8),
+  input xs(t): Int(w),
+  output oi(t): Int(4),
+  output ob(t): Bits(4),
+  output o1(t): Bits(1),
+  output olhs(t): Bits(8),
+} {
+  assign oi = xi{0:3} + 1#4;
+  assign ob = xb{0:3};
+  assign o1 = xi{3:3};
+  assign olhs{0:3} = xb{3:0};
+  assign olhs{4:7} = xb{7:4};
+  logic sym_rev(t): Int(4) = xs{0:3};
+}
+"#,
+    );
+    assert!(
+        error_codes(&ok).is_empty(),
+        "Expected reversed bit-select to pass, got: {:?}",
+        ok.diagnostics
+    );
+
+    // Out-of-bounds reversed select `xi{0:8}` on 8-bit still fails `select_out_of_bounds`
+    let oob = check_single(
+        r#"
+module RevSelectOob(t: Timing) {
+  input xi(t): Int(8),
+  output oi(t): Int(9),
+} {
+  assign oi = xi{0:8};
+}
+"#,
+    );
+    assert!(
+        error_codes(&oob).contains(&"select_out_of_bounds"),
+        "Expected select_out_of_bounds for xi{{0:8}}, got: {:?}",
+        oob.diagnostics
+    );
+}
+
+#[test]
+fn comb_read_before_write_rejected_and_write_before_read_accepted() {
+    // 1. Direct read-before-write in a single `comb` block -> `comb_read_before_write`
+    let rbw = check_single(
+        r#"
+module CombRbw(t: Timing) {
+  input a(t): Int(8),
+  output y(t): Int(8),
+} {
+  logic x(t): Int(8);
+  comb {
+    y = x + 1#8;
+    x = a;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&rbw).contains(&"comb_read_before_write"),
+        "Expected comb_read_before_write, got: {:?}",
+        rbw.diagnostics
+    );
+
+    // 2. Read in a branch followed by write after `if` -> `comb_read_before_write`
+    let rbw_branch = check_single(
+        r#"
+module CombRbwBranch(t: Timing) {
+  input c(t),
+  input a(t): Int(8),
+  input b(t): Int(8),
+  output y(t): Int(8),
+} {
+  logic x(t): Int(8);
+  comb {
+    if c {
+      y = x;
+    } else {
+      y = a;
+    }
+    x = b;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&rbw_branch).contains(&"comb_read_before_write"),
+        "Expected comb_read_before_write across branch, got: {:?}",
+        rbw_branch.diagnostics
+    );
+
+    // 3. Write-before-read, branch-local write-before-read, and disjoint struct fields pass!
+    let wbr_ok = check_single(
+        r#"
+struct Pair {
+  a: Int(8),
+  b: Int(8),
+}
+module CombWbrOk(t: Timing) {
+  input c(t),
+  input a(t): Int(8),
+  input b(t): Int(8),
+  output y1(t): Int(8),
+  output y2(t): Int(8),
+  output y3(t): Int(8),
+  output p(t): Pair,
+} {
+  logic tmp1(t): Int(8);
+  logic tmp2(t): Int(8);
+  comb {
+    tmp1 = a;
+    y1 = tmp1 + 1#8;
+
+    if c {
+      tmp2 = a;
+      y2 = tmp2;
+    } else {
+      tmp2 = b;
+      y2 = tmp2;
+    };
+
+    p.a = a;
+    y3 = p.a;
+    p.b = b;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&wbr_ok).is_empty(),
+        "Expected write-before-read in comb to pass, got: {:?}",
+        wbr_ok.diagnostics
+    );
+}
+
+#[test]
+fn statement_form_if_case_match_guard_timing_checked() {
+    // 1. Statement-form `if` in `comb` with `sel(t + 3)` controlling `out(t)` -> `timing_mismatch`
+    let comb_if = check_single(
+        r#"
+module CombIfGuard(t: Timing) {
+  input sel(t + 3),
+  input a(t): Int(8),
+  input b(t): Int(8),
+  output out(t): Int(8),
+} {
+  comb {
+    if sel {
+      out = a;
+    } else {
+      out = b;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_if).contains(&"timing_mismatch"),
+        "Expected timing_mismatch for comb if guard, got: {:?}",
+        comb_if.diagnostics
+    );
+
+    // 2. Statement-form `if` in `seq` with `sel(t + 1)` controlling `out(t + 1)` -> `timing_mismatch`
+    //    (because in `seq`, `sel(t + 1)` advances to `t + 2`, which mismatches `out(t + 1)`!)
+    let seq_if = check_single(
+        r#"
+module SeqIfGuard(t: Timing) {
+  input sel(t + 1),
+  input a(t): Int(8),
+  output out(t + 1): Int(8),
+} {
+  seq {
+    if sel {
+      out = a;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&seq_if).contains(&"timing_mismatch"),
+        "Expected timing_mismatch for seq if guard, got: {:?}",
+        seq_if.diagnostics
+    );
+
+    // 3. Statement-form `case` in `comb` with late scrutinee -> `timing_mismatch`
+    let comb_case = check_single(
+        r#"
+module CombCaseGuard(t: Timing) {
+  input sel(t + 2): Bits(1),
+  input a(t): Int(8),
+  input b(t): Int(8),
+  output out(t): Int(8),
+} {
+  comb {
+    case sel {
+      0#1 => out = a,
+      1#1 => out = b,
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_case).contains(&"timing_mismatch"),
+        "Expected timing_mismatch for comb case scrutinee, got: {:?}",
+        comb_case.diagnostics
+    );
+
+    // 4. Statement-form `match` in `comb` with late scrutinee -> `timing_mismatch`
+    let comb_match = check_single(
+        r#"
+module CombMatchGuard(t: Timing) {
+  input opt(t + 2): Option(Int(8)),
+  input a(t): Int(8),
+  output out(t): Int(8),
+} {
+  comb {
+    match opt {
+      Valid(_) => out = a,
+      Invalid => out = 0#8,
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_match).contains(&"timing_mismatch"),
+        "Expected timing_mismatch for comb match scrutinee, got: {:?}",
+        comb_match.diagnostics
+    );
+
+    // 5. Clock domain mismatch on `if` condition in `comb` -> `clock_domain_mismatch`
+    let comb_cdc = check_single(
+        r#"
+module CombIfCdc() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input sel(Dynamic(clk_a)): Bits(1),
+  input a(Dynamic(clk_b)): Int(8),
+  input b(Dynamic(clk_b)): Int(8),
+  output out(Dynamic(clk_b)): Int(8),
+} {
+  comb {
+    if sel {
+      out = a;
+    } else {
+      out = b;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_cdc).contains(&"clock_domain_mismatch"),
+        "Expected clock_domain_mismatch for comb if guard, got: {:?}",
+        comb_cdc.diagnostics
+    );
+}
+
+#[test]
+fn logic_fn_external_assign_in_seq_applies_plus_one_cycle_and_clock_check() {
+    // 1. Calling `#[out]` LogicFn in `seq` with `out(t)` and `inp(t)` -> `timing_mismatch`
+    let bad = check_single(
+        r#"
+module SeqLogicFnBad(t: Timing) {
+  input inp(t): Int(8),
+  output out(t): Int(8),
+} {
+  let fn = #[out](input a(t): Int(8)) => {
+    out = a;
+  };
+  seq {
+    fn#(inp);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad).contains(&"timing_mismatch"),
+        "Expected timing_mismatch for #[out] LogicFn in seq with out(t), got: {:?}",
+        bad.diagnostics
+    );
+
+    // 2. Calling `#[out]` LogicFn in `seq` with `out(t + 1)` and `inp(t)` -> passes!
+    let ok = check_single(
+        r#"
+module SeqLogicFnOk(t: Timing) {
+  input inp(t): Int(8),
+  output out(t + 1): Int(8),
+} {
+  let fn = #[out](input a(t): Int(8)) => {
+    out = a;
+  };
+  seq {
+    fn#(inp);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&ok).is_empty(),
+        "Expected #[out] LogicFn in seq with out(t + 1) to pass, got: {:?}",
+        ok.diagnostics
+    );
+
+    // 3. Calling `#[out]` LogicFn in `seq clk_b` when `out` is in `clk_a` -> `seq_block_clock_mismatch`
+    let bad_clk = check_single(
+        r#"
+module SeqLogicFnBadClk() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input inp(Dynamic(clk_b)): Int(8),
+  output out(Dynamic(clk_a)): Int(8),
+} {
+  let fn = #[out](input a(Dynamic(clk_b)): Int(8)) => {
+    out = a;
+  };
+  seq clk_b {
+    fn#(inp);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_clk).contains(&"seq_block_clock_mismatch"),
+        "Expected seq_block_clock_mismatch, got: {:?}",
+        bad_clk.diagnostics
+    );
+}
+
+#[test]
+fn recursive_types_and_modules_emit_clean_errors_without_stack_overflow() {
+    // 1. Direct recursive struct
+    let direct_struct = check_single(
+        r#"
+struct Node {
+  val: Int(8),
+  next: Node,
+}
+"#,
+    );
+    assert!(
+        error_codes(&direct_struct).contains(&"recursive_type"),
+        "Expected recursive_type for direct struct, got: {:?}",
+        direct_struct.diagnostics
+    );
+
+    // 2. Mutual recursive structs
+    let mutual_struct = check_single(
+        r#"
+struct A { b: B }
+struct B { a: A }
+"#,
+    );
+    assert!(
+        error_codes(&mutual_struct).contains(&"recursive_type"),
+        "Expected recursive_type for mutual structs, got: {:?}",
+        mutual_struct.diagnostics
+    );
+
+    // 3. Recursive union and recursive interface
+    let rec_union_intf = check_single(
+        r#"
+union Tree {
+  Leaf(Int(8)),
+  Branch(Tree),
+}
+
+interface LoopA {
+  input x: LoopB,
+}
+interface LoopB {
+  input y: LoopA,
+}
+"#,
+    );
+    let rec_type_count = error_codes(&rec_union_intf)
+        .iter()
+        .filter(|&&c| c == "recursive_type")
+        .count();
+    assert!(
+        rec_type_count >= 2,
+        "Expected recursive_type for both union and interface, got: {:?}",
+        rec_union_intf.diagnostics
+    );
+
+    // 4. Direct recursive module (`Top -> Top`)
+    let direct_mod = check_single(
+        r#"
+@top
+module Top() {} {
+  mod sub = Top();
+}
+"#,
+    );
+    assert!(
+        error_codes(&direct_mod).contains(&"recursive_module"),
+        "Expected recursive_module for Top -> Top, got: {:?}",
+        direct_mod.diagnostics
+    );
+
+    // 5. Parameterized recursive module (`G(w) -> G(w + 1)`)
+    let param_mod = check_single(
+        r#"
+module G(w: Pos) {
+  output out: Bits(w),
+} {
+  mod sub = G(w + 1);
+  assign out = 0#w;
+}
+"#,
+    );
+    assert!(
+        error_codes(&param_mod).contains(&"recursive_module"),
+        "Expected recursive_module for G(w) -> G(w + 1), got: {:?}",
+        param_mod.diagnostics
+    );
+
+    // 6. Mutual recursive modules (`A -> B -> A`)
+    let mutual_mod = check_single(
+        r#"
+module A() {} {
+  mod b = B();
+}
+module B() {} {
+  mod a = A();
+}
+"#,
+    );
+    assert!(
+        error_codes(&mutual_mod).contains(&"recursive_module"),
+        "Expected recursive_module for A -> B -> A, got: {:?}",
+        mutual_mod.diagnostics
+    );
+}
+
+#[test]
+fn contradictory_where_clause_emits_unsatisfiable_where_clause() {
+    let checked = check_single(
+        r#"
+module Impossible(w: Pos)
+  where w: [w > 10, w < 5] {
+  input a: Bits(w),
+  output b: Bits(16),
+} {
+  assign b = a{15:0};
+}
+"#,
+    );
+    assert!(
+        error_codes(&checked).contains(&"unsatisfiable_where_clause"),
+        "Expected unsatisfiable_where_clause, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn empty_enum_and_duplicate_enum_value_emit_errors_with_related_location() {
+    let empty = check_single("enum E {}");
+    assert!(
+        error_codes(&empty).contains(&"empty_enum"),
+        "Expected empty_enum, got: {:?}",
+        empty.diagnostics
+    );
+
+    let dup = check_single("enum Dup { A = 0, B = 0, C = 1 }");
+    let dup_diag = dup
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "duplicate_enum_value")
+        .unwrap_or_else(|| {
+            panic!(
+                "Expected duplicate_enum_value, got: {:?}",
+                dup.diagnostics
+            )
+        });
+    assert!(
+        !dup_diag.related.is_empty(),
+        "Expected RelatedLocation pointing to first variant, got: {dup_diag:?}"
+    );
+}
+
+#[test]
+fn reserved_default_clock_identifier_rejected() {
+    let checked = check_single(
+        r#"
+interface Bus {
+  input req: Bits(1),
+}
+module BadClock() {
+  input __defaultClock: Clock,
+} {
+  logic a: Bits(1) = 0;
+}
+module BadLogic() {
+  output out: Bits(1),
+} {
+  logic __defaultClock: Bits(1) = 0;
+  assign out = __defaultClock;
+}
+module BadIntf() {
+  provides __defaultClock: Bus,
+} {}
+"#,
+    );
+    let count = error_codes(&checked)
+        .iter()
+        .filter(|&&c| c == "reserved_identifier")
+        .count();
+    assert_eq!(
+        count, 3,
+        "Expected 3 reserved_identifier errors, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn flat_1200_term_binary_expr_succeeds_and_deep_nesting_hits_depth_guard() {
+    // 1. 1,200-term flat `x | x | ... | x` and `a + a + ... + a` check cleanly with 0 errors!
+    let mut or_terms = String::from("x");
+    let mut add_terms = String::from("a");
+    for _ in 1..1200 {
+        or_terms.push_str(" | x");
+        add_terms.push_str(" + a");
+    }
+    let src = format!(
+        r#"
+module WideBinary(t: Timing) {{
+  input x(t): Bits(8),
+  input a(t): Int(8),
+  output out_or(t): Bits(8),
+  output out_add(t): Int(8),
+}} {{
+  assign out_or = {or_terms};
+  assign out_add = {add_terms};
+}}
+"#
+    );
+    let checked = check_single(&src);
+    assert!(
+        error_codes(&checked).is_empty(),
+        "Expected 1,200-term flat binary expressions to check cleanly, got: {:?}",
+        checked.diagnostics
+    );
+
+    // 2. Self-applying lambda (`omega(omega)`) hits `eval_expr` `MAX_EXPR_DEPTH` cleanly
+    //    without stack overflow!
+    let deep = check_single(
+        r#"
+module DeepLambda() {
+  output out: Bits(1),
+} {
+  let omega = (f) => f(f);
+  let boom = omega(omega);
+  assign out = 0;
+}
+"#,
+    );
+    assert!(
+        error_codes(&deep).contains(&"max_expression_depth_exceeded"),
+        "Expected max_expression_depth_exceeded, got: {:?}",
+        deep.diagnostics
+    );
+}
+
+
 
 

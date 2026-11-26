@@ -36,6 +36,11 @@ pub fn elaborate(program: &LoadedProgram, checked: &CheckedProgram) -> ElabResul
     elab.run()
 }
 
+pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>);
+
+pub(crate) const MAX_ELAB_DEPTH: usize = 128;
+pub(crate) const MAX_EVAL_DEPTH: usize = 256;
+
 pub(crate) struct ElaboratedIfaceMeta {
     pub(crate) name: String,
     pub(crate) is_consumer: bool,
@@ -53,11 +58,14 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) program: &'a LoadedProgram,
     pub(crate) file_scopes: HashMap<FileId, Scope>,
     pub(crate) diagnostics: Vec<Diagnostic>,
-    pub(crate) spec_cache: HashMap<(FileId, usize, Vec<ConcreteArg>), ModuleId>,
+    pub(crate) spec_cache: HashMap<SpecKey, ModuleId>,
+    pub(crate) active_modules: Vec<SpecKey>,
+    pub(crate) eval_depth: usize,
     pub(crate) module_meta: HashMap<ModuleId, ElaboratedModMeta>,
     pub(crate) modules: Vec<IrModule>,
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
+    pub(crate) reserved_top_names: HashMap<(FileId, usize), String>,
     pub(crate) next_module_id: u32,
 }
 
@@ -68,10 +76,13 @@ impl<'a> Elaborator<'a> {
             file_scopes: HashMap::new(),
             diagnostics: Vec::new(),
             spec_cache: HashMap::new(),
+            active_modules: Vec::new(),
+            eval_depth: 0,
             module_meta: HashMap::new(),
             modules: Vec::new(),
             top_modules: Vec::new(),
             used_module_names: HashSet::new(),
+            reserved_top_names: HashMap::new(),
             next_module_id: 0,
         }
     }
@@ -111,17 +122,17 @@ impl<'a> Elaborator<'a> {
 
     fn make_global_scope() -> Scope {
         let mut scope = Scope::new();
-        scope.insert("Bits", Val::Builtin(Builtin::Bits));
-        scope.insert("Int", Val::Builtin(Builtin::Int));
-        scope.insert("Array", Val::Builtin(Builtin::Array));
+        scope.insert("Bits", Val::builtin(Builtin::Bits));
+        scope.insert("Int", Val::builtin(Builtin::Int));
+        scope.insert("Array", Val::builtin(Builtin::Array));
         scope.insert("Clock", Val::LogicType(ElabType::Clock));
-        scope.insert("Option", Val::Builtin(Builtin::Option));
-        scope.insert("Decoupled", Val::Builtin(Builtin::Decoupled));
-        scope.insert("Tuple", Val::Builtin(Builtin::Tuple));
-        scope.insert("clog2", Val::Builtin(Builtin::Clog2));
-        scope.insert("Timing", Val::Builtin(Builtin::Timing));
-        scope.insert("Dynamic", Val::Builtin(Builtin::Dynamic));
-        scope.insert("Reg", Val::Builtin(Builtin::Reg));
+        scope.insert("Option", Val::builtin(Builtin::Option));
+        scope.insert("Decoupled", Val::builtin(Builtin::Decoupled));
+        scope.insert("Tuple", Val::builtin(Builtin::Tuple));
+        scope.insert("clog2", Val::builtin(Builtin::Clog2));
+        scope.insert("Timing", Val::builtin(Builtin::Timing));
+        scope.insert("Dynamic", Val::builtin(Builtin::Dynamic));
+        scope.insert("Reg", Val::builtin(Builtin::Reg));
         scope.insert("true", Val::Bool(true));
         scope.insert("false", Val::Bool(false));
         scope
@@ -204,6 +215,18 @@ impl<'a> Elaborator<'a> {
                 design: None,
                 diagnostics: self.diagnostics,
             };
+        }
+
+        // Pre-reserve all local `@top` module names (both exact and sanitized) so specialized
+        // children like `Adder(8)` -> `Adder_8` can never steal a `@top` module's exact name.
+        for &idx in &top_indices {
+            if let TopLevelItem::Module(m) = self.get_item(entry_file, idx) {
+                let raw_name = m.name.name.clone();
+                let sanitized = sanitize_ident(&raw_name);
+                let assigned = self.alloc_module_name(&raw_name, true);
+                self.used_module_names.insert(sanitized);
+                self.reserved_top_names.insert((entry_file, idx), assigned);
+            }
         }
 
         for idx in top_indices {

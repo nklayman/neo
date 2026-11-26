@@ -18,7 +18,7 @@ use crate::value::{
     AssignTarget, Builtin, CallArg, ConcreteArg, ElabType, HwExpr, InterfaceFieldVal,
     InterfaceInstVal, ModuleInstVal, ModulePortInfo, Scope, Val,
 };
-use crate::{ElaboratedIfaceMeta, ElaboratedModMeta, Elaborator};
+use crate::{ElaboratedIfaceMeta, ElaboratedModMeta, Elaborator, MAX_ELAB_DEPTH, MAX_EVAL_DEPTH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogicMode {
@@ -35,9 +35,22 @@ impl<'a> Elaborator<'a> {
         args: &[CallArg],
         is_top: bool,
         span: Span,
-    ) -> ModuleId {
+    ) -> Option<ModuleId> {
         let non_timing_args: Vec<ConcreteArg> = args.iter().filter_map(CallArg::to_concrete).collect();
         let cache_key = (file_id, item_idx, non_timing_args.clone());
+
+        if self.active_modules.contains(&cache_key) {
+            let name = match self.get_item(file_id, item_idx) {
+                TopLevelItem::Module(d) => d.name.name.as_str(),
+                _ => "<module>",
+            };
+            self.emit_error(
+                "elab_recursive_module",
+                span,
+                format!("Recursive module instantiation cycle detected involving `{name}`."),
+            );
+            return None;
+        }
 
         if let Some(&existing_id) = self.spec_cache.get(&cache_key) {
             if is_top && !self.top_modules.contains(&existing_id) {
@@ -46,16 +59,35 @@ impl<'a> Elaborator<'a> {
                     m.is_top = true;
                 }
             }
-            return existing_id;
+            return Some(existing_id);
+        }
+
+        if self.active_modules.len() >= MAX_ELAB_DEPTH {
+            let name = match self.get_item(file_id, item_idx) {
+                TopLevelItem::Module(d) => d.name.name.as_str(),
+                _ => "<module>",
+            };
+            self.emit_error(
+                "elab_max_depth",
+                span,
+                format!(
+                    "Maximum module elaboration depth ({MAX_ELAB_DEPTH}) exceeded while elaborating `{name}`."
+                ),
+            );
+            return None;
         }
 
         let TopLevelItem::Module(decl) = self.get_item(file_id, item_idx) else {
             self.emit_error("elab_not_a_module", span, "Expected a module declaration.");
-            return ModuleId(0);
+            return None;
         };
 
         let source_name = decl.name.name.clone();
-        let mangled_name = if is_top {
+        let mangled_name = if non_timing_args.is_empty()
+            && let Some(reserved) = self.reserved_top_names.remove(&(file_id, item_idx))
+        {
+            reserved
+        } else if is_top {
             self.alloc_module_name(&source_name, true)
         } else if non_timing_args.is_empty() {
             self.alloc_module_name(&source_name, false)
@@ -66,25 +98,54 @@ impl<'a> Elaborator<'a> {
         };
 
         let mod_id = self.alloc_module_id();
-        self.spec_cache.insert(cache_key, mod_id);
+        self.spec_cache.insert(cache_key.clone(), mod_id);
         if is_top {
             self.top_modules.push(mod_id);
         }
 
-        let mut builder = ModuleBuilder::new(mod_id, mangled_name, source_name, is_top);
+        self.active_modules.push(cache_key);
+        let saved_eval_depth = self.eval_depth;
+        self.eval_depth = 0;
+
+        let mut builder = Box::new(ModuleBuilder::new(mod_id, mangled_name, source_name, is_top));
         let mut mod_scope = self.file_scopes[&file_id].child();
-        mod_scope.insert("connect", Val::Builtin(Builtin::Connect));
+        mod_scope.insert("connect", Val::builtin(Builtin::Connect));
 
         for (param, arg) in decl.params.params.iter().zip(args.iter()) {
             self.validate_param_arg(&param.name.name, &param.ty.name, arg, span);
             mod_scope.insert(param.name.name.clone(), arg.to_val());
         }
 
+        // 1. Elaborate module IO (scalar ports & flattened interfaces) in a separate stack frame.
+        let mod_meta = self.elaborate_module_io(&decl.io, &mut mod_scope, &mut builder);
+
+        // Record metadata early so sibling lookups see port signatures.
+        self.module_meta.insert(mod_id, mod_meta);
+
+        // 2. Elaborate module body statements.
+        for stmt in &decl.body.stmts {
+            self.lower_module_stmt(stmt, &mut mod_scope, &mut builder);
+        }
+
+        self.eval_depth = saved_eval_depth;
+        self.active_modules.pop();
+
+        let ir_mod = builder.finalize();
+        self.modules.push(ir_mod);
+        Some(mod_id)
+    }
+
+    #[inline(never)]
+    fn elaborate_module_io(
+        &mut self,
+        ios: &[ModuleIo],
+        mod_scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) -> ElaboratedModMeta {
         let mut meta_ports: Vec<(String, bool, ElabType)> = Vec::new();
         let mut meta_ifaces: Vec<ElaboratedIfaceMeta> = Vec::new();
 
-        // 1. Elaborate module IO (scalar ports & flattened interfaces).
-        for io in &decl.io {
+        for io in ios {
             match io {
                 ModuleIo::Port {
                     is_output,
@@ -93,7 +154,7 @@ impl<'a> Elaborator<'a> {
                     ..
                 } => {
                     let Some(lty) =
-                        self.eval_logic_type_opt(ty.as_ref(), &mod_scope, Some(&mut builder))
+                        self.eval_logic_type_opt(ty.as_ref(), mod_scope, Some(builder))
                     else {
                         continue;
                     };
@@ -121,10 +182,17 @@ impl<'a> Elaborator<'a> {
                     ty,
                     ..
                 } => {
-                    let Val::InterfaceRef(iref) =
-                        self.eval_expr(ty, &mod_scope, None, Some(&mut builder))
-                    else {
-                        continue;
+                    let iref = match self.eval_expr(ty, mod_scope, None, Some(builder)) {
+                        Val::InterfaceRef(iref) => iref,
+                        Val::Invalid => continue,
+                        _ => {
+                            self.emit_error(
+                                "elab_type_error",
+                                ty.span(),
+                                "Expected a concrete interface type during elaboration.",
+                            );
+                            continue;
+                        }
                     };
                     let mut inst_fields = Vec::with_capacity(iref.fields.len());
                     let mut ir_fields = Vec::with_capacity(iref.fields.len());
@@ -161,12 +229,12 @@ impl<'a> Elaborator<'a> {
                     });
                     mod_scope.insert(
                         name.name.clone(),
-                        Val::InterfaceInst(InterfaceInstVal {
+                        Val::InterfaceInst(Box::new(InterfaceInstVal {
                             name: name.name.clone(),
                             is_consumer: *is_consumer,
                             is_submodule: false,
                             fields: inst_fields,
-                        }),
+                        })),
                     );
                     meta_ifaces.push(ElaboratedIfaceMeta {
                         name: name.name.clone(),
@@ -177,23 +245,10 @@ impl<'a> Elaborator<'a> {
             }
         }
 
-        // Record metadata early so even recursive/sibling lookups see port signatures.
-        self.module_meta.insert(
-            mod_id,
-            ElaboratedModMeta {
-                ports: meta_ports,
-                interfaces: meta_ifaces,
-            },
-        );
-
-        // 2. Elaborate module body statements.
-        for stmt in &decl.body.stmts {
-            self.lower_module_stmt(stmt, &mut mod_scope, &mut builder);
+        ElaboratedModMeta {
+            ports: meta_ports,
+            interfaces: meta_ifaces,
         }
-
-        let ir_mod = builder.finalize();
-        self.modules.push(ir_mod);
-        mod_id
     }
 
     fn lower_module_stmt(
@@ -233,7 +288,16 @@ impl<'a> Elaborator<'a> {
 
             AstStmt::Comb { body, .. } => {
                 let mut stmts = Vec::new();
-                self.lower_logic_stmt_expr(body, scope, LogicMode::Comb, None, 0, builder, &mut stmts);
+                self.lower_logic_stmt_expr(
+                    body,
+                    scope,
+                    LogicMode::Comb,
+                    None,
+                    0,
+                    builder,
+                    &mut stmts,
+                    None,
+                );
                 builder.push_comb_block(None, stmts);
             }
 
@@ -256,9 +320,20 @@ impl<'a> Elaborator<'a> {
                     },
                 };
                 let _ = span;
-                let mut stmts = Vec::new();
-                self.lower_logic_stmt_expr(body, scope, LogicMode::Seq, None, 0, builder, &mut stmts);
-                builder.push_seq_block(None, clk_sig, ClockEdge::Posedge, stmts);
+                let mut seq_stmts = Vec::new();
+                let mut comb_stmts = Vec::new();
+                self.lower_logic_stmt_expr(
+                    body,
+                    scope,
+                    LogicMode::Seq,
+                    None,
+                    0,
+                    builder,
+                    &mut seq_stmts,
+                    Some(&mut comb_stmts),
+                );
+                builder.push_comb_block(None, comb_stmts);
+                builder.push_seq_block(None, clk_sig, ClockEdge::Posedge, seq_stmts);
             }
 
             AstStmt::ModInst { name, expr, .. } => {
@@ -266,7 +341,7 @@ impl<'a> Elaborator<'a> {
                     self.eval_expr(expr, scope, None, Some(builder))
                 {
                     let inst_val = self.instantiate_child_module(&name.name, child_id, builder);
-                    scope.insert(name.name.clone(), Val::ModuleInst(inst_val));
+                    scope.insert(name.name.clone(), Val::ModuleInst(Box::new(inst_val)));
                 }
             }
 
@@ -413,6 +488,10 @@ impl<'a> Elaborator<'a> {
 
     /// Lowers an expression inside a `comb` or `seq` block (either in statement position when
     /// `ret` is `None`, or assigning its value into `ret` when `ret` is `Some`).
+    ///
+    /// When lowering inside `seq`, `seq_comb` collects parallel combinational statements for
+    /// writes targeting `seq`-local combinational wires, preserving enclosing `if`/`case`/`match`
+    /// conditions instead of flattening them to unconditional module-level assigns.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_logic_stmt_expr(
         &mut self,
@@ -423,13 +502,55 @@ impl<'a> Elaborator<'a> {
         branch_depth: usize,
         builder: &mut ModuleBuilder,
         out_stmts: &mut Vec<Stmt>,
+        seq_comb: Option<&mut Vec<Stmt>>,
+    ) {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            self.emit_error(
+                "elab_max_depth",
+                expr.span(),
+                format!("Maximum elaboration statement depth ({MAX_EVAL_DEPTH}) exceeded."),
+            );
+            return;
+        }
+        self.eval_depth += 1;
+        self.lower_logic_stmt_expr_inner(
+            expr,
+            scope,
+            mode,
+            ret,
+            branch_depth,
+            builder,
+            out_stmts,
+            seq_comb,
+        );
+        self.eval_depth -= 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_logic_stmt_expr_inner(
+        &mut self,
+        expr: &AstExpr,
+        scope: &Scope,
+        mode: LogicMode,
+        ret: Option<(&AssignTarget, &ElabType)>,
+        branch_depth: usize,
+        builder: &mut ModuleBuilder,
+        out_stmts: &mut Vec<Stmt>,
+        mut seq_comb: Option<&mut Vec<Stmt>>,
     ) {
         match expr {
             AstExpr::Error(_) => {}
 
-            AstExpr::Paren { expr, .. } => {
-                self.lower_logic_stmt_expr(expr, scope, mode, ret, branch_depth, builder, out_stmts)
-            }
+            AstExpr::Paren { expr, .. } => self.lower_logic_stmt_expr(
+                expr,
+                scope,
+                mode,
+                ret,
+                branch_depth,
+                builder,
+                out_stmts,
+                seq_comb,
+            ),
 
             AstExpr::Assign { lhs, rhs, .. } => {
                 let Some(lhs_hw) = self.eval_hw(lhs, scope, None, Some(builder)) else {
@@ -438,26 +559,22 @@ impl<'a> Elaborator<'a> {
                 let Some(target) = lhs_hw.lvalue else {
                     return;
                 };
-                // Q9: if we are in `seq` and writing a `seq`-local wire, route combinational!
+                // Q9: if we are in `seq` and writing a `seq`-local wire, route into the parallel
+                // combinational statement stream so enclosing `if`/`case`/`match` guards are kept!
                 if mode == LogicMode::Seq
                     && target.signal_ids().iter().all(|id| builder.is_seq_local(*id))
                 {
-                    let mut comb_stmts = Vec::new();
-                    self.lower_logic_stmt_expr(
-                        rhs,
-                        scope,
-                        LogicMode::Comb,
-                        Some((&target, &lhs_hw.ty)),
-                        0,
-                        builder,
-                        &mut comb_stmts,
-                    );
-                    if comb_stmts.len() == 1
-                        && let Stmt::Assign { lhs, rhs } = &comb_stmts[0]
-                    {
-                        builder.push_assign(lhs.clone(), rhs.clone());
-                    } else {
-                        builder.push_comb_block(None, comb_stmts);
+                    if let Some(comb_out) = seq_comb {
+                        self.lower_logic_stmt_expr(
+                            rhs,
+                            scope,
+                            LogicMode::Comb,
+                            Some((&target, &lhs_hw.ty)),
+                            0,
+                            builder,
+                            comb_out,
+                            None,
+                        );
                     }
                     return;
                 }
@@ -469,6 +586,7 @@ impl<'a> Elaborator<'a> {
                     branch_depth,
                     builder,
                     out_stmts,
+                    seq_comb,
                 );
             }
 
@@ -505,9 +623,24 @@ impl<'a> Elaborator<'a> {
                             child.insert(name.name.clone(), Val::HwExpr(sig_hw));
 
                             if let Some(init_expr) = init {
-                                if mode == LogicMode::Seq || branch_depth > 0 {
-                                    // Emit unconditionally as a combinational wire (Q9 for seq,
-                                    // latch-free for nested comb branches).
+                                if mode == LogicMode::Seq {
+                                    // Emit into the parallel combinational block so later
+                                    // conditional writes to `sig_id` share a single driver.
+                                    if let Some(comb_out) = seq_comb.as_deref_mut() {
+                                        self.lower_logic_stmt_expr(
+                                            init_expr,
+                                            &child,
+                                            LogicMode::Comb,
+                                            Some((&target, &lty)),
+                                            0,
+                                            builder,
+                                            comb_out,
+                                            None,
+                                        );
+                                    }
+                                } else if branch_depth > 0 {
+                                    // Emit unconditionally as a combinational wire (latch-free for
+                                    // nested comb branches).
                                     let mut init_stmts = Vec::new();
                                     self.lower_logic_stmt_expr(
                                         init_expr,
@@ -517,6 +650,7 @@ impl<'a> Elaborator<'a> {
                                         0,
                                         builder,
                                         &mut init_stmts,
+                                        None,
                                     );
                                     if init_stmts.len() == 1
                                         && let Stmt::Assign { lhs, rhs } = &init_stmts[0]
@@ -535,6 +669,7 @@ impl<'a> Elaborator<'a> {
                                         branch_depth,
                                         builder,
                                         out_stmts,
+                                        None,
                                     );
                                 }
                             }
@@ -548,6 +683,7 @@ impl<'a> Elaborator<'a> {
                                 branch_depth,
                                 builder,
                                 out_stmts,
+                                seq_comb.as_deref_mut(),
                             );
                         }
                         _ => {}
@@ -562,6 +698,7 @@ impl<'a> Elaborator<'a> {
                         branch_depth,
                         builder,
                         out_stmts,
+                        seq_comb,
                     );
                 }
             }
@@ -584,6 +721,7 @@ impl<'a> Elaborator<'a> {
                             branch_depth,
                             builder,
                             out_stmts,
+                            seq_comb,
                         );
                     }
                     Val::Bool(false) => {
@@ -596,11 +734,14 @@ impl<'a> Elaborator<'a> {
                                 branch_depth,
                                 builder,
                                 out_stmts,
+                                seq_comb,
                             );
                         }
                     }
                     Val::HwExpr(cond_hw) => {
+                        let track_comb = seq_comb.is_some();
                         let mut then_stmts = Vec::new();
+                        let mut then_comb = Vec::new();
                         self.lower_logic_stmt_expr(
                             then_branch,
                             scope,
@@ -609,8 +750,10 @@ impl<'a> Elaborator<'a> {
                             branch_depth + 1,
                             builder,
                             &mut then_stmts,
+                            track_comb.then_some(&mut then_comb),
                         );
                         let mut else_stmts = Vec::new();
+                        let mut else_comb = Vec::new();
                         if let Some(eb) = else_branch {
                             self.lower_logic_stmt_expr(
                                 eb,
@@ -620,13 +763,23 @@ impl<'a> Elaborator<'a> {
                                 branch_depth + 1,
                                 builder,
                                 &mut else_stmts,
+                                track_comb.then_some(&mut else_comb),
                             );
                         }
                         if !then_stmts.is_empty() || !else_stmts.is_empty() {
                             out_stmts.push(Stmt::If {
-                                cond: cond_hw.expr,
+                                cond: cond_hw.expr.clone(),
                                 then_stmts,
                                 else_stmts,
+                            });
+                        }
+                        if let Some(comb_out) = seq_comb
+                            && (!then_comb.is_empty() || !else_comb.is_empty())
+                        {
+                            comb_out.push(Stmt::If {
+                                cond: cond_hw.expr,
+                                then_stmts: then_comb,
+                                else_stmts: else_comb,
                             });
                         }
                     }
@@ -654,13 +807,17 @@ impl<'a> Elaborator<'a> {
                             branch_depth,
                             builder,
                             out_stmts,
+                            seq_comb,
                         );
                     }
                     return;
                 }
 
+                let track_comb = seq_comb.is_some();
                 let mut items = Vec::new();
                 let mut default = Vec::new();
+                let mut comb_items = Vec::new();
+                let mut comb_default = Vec::new();
                 for arm in arms {
                     match &arm.pattern {
                         CasePattern::Wildcard(_) => {
@@ -672,6 +829,7 @@ impl<'a> Elaborator<'a> {
                                 branch_depth + 1,
                                 builder,
                                 &mut default,
+                                track_comb.then_some(&mut comb_default),
                             );
                         }
                         CasePattern::Expr(pat_expr) => {
@@ -689,6 +847,7 @@ impl<'a> Elaborator<'a> {
                                 continue;
                             };
                             let mut arm_stmts = Vec::new();
+                            let mut arm_comb_stmts = Vec::new();
                             self.lower_logic_stmt_expr(
                                 &arm.body,
                                 scope,
@@ -697,21 +856,41 @@ impl<'a> Elaborator<'a> {
                                 branch_depth + 1,
                                 builder,
                                 &mut arm_stmts,
+                                track_comb.then_some(&mut arm_comb_stmts),
                             );
                             items.push(CaseItem {
-                                patterns: vec![pat_bits],
+                                patterns: vec![pat_bits.clone()],
                                 stmts: arm_stmts,
                             });
+                            if track_comb {
+                                comb_items.push(CaseItem {
+                                    patterns: vec![pat_bits],
+                                    stmts: arm_comb_stmts,
+                                });
+                            }
                         }
                     }
                 }
-                if !items.is_empty() || !default.is_empty() {
+                let has_main = !default.is_empty() || items.iter().any(|it| !it.stmts.is_empty());
+                if has_main {
                     out_stmts.push(Stmt::Case {
-                        scrutinee: scr_hw.expr,
+                        scrutinee: scr_hw.expr.clone(),
                         unique: false,
                         items,
                         default,
                     });
+                }
+                if let Some(comb_out) = seq_comb {
+                    let has_comb = !comb_default.is_empty()
+                        || comb_items.iter().any(|it| !it.stmts.is_empty());
+                    if has_comb {
+                        comb_out.push(Stmt::Case {
+                            scrutinee: scr_hw.expr,
+                            unique: false,
+                            items: comb_items,
+                            default: comb_default,
+                        });
+                    }
                 }
             }
 
@@ -756,14 +935,18 @@ impl<'a> Elaborator<'a> {
                             branch_depth,
                             builder,
                             out_stmts,
+                            seq_comb,
                         );
                     }
                     return;
                 }
 
+                let track_comb = seq_comb.is_some();
                 let tag_expr = make_slice(scr_hw.expr.clone(), tag_width - 1, 0);
                 let mut items = Vec::new();
                 let mut default = Vec::new();
+                let mut comb_items = Vec::new();
+                let mut comb_default = Vec::new();
                 for arm in arms {
                     match &arm.pattern {
                         MatchPattern::Wildcard(_) => {
@@ -775,6 +958,7 @@ impl<'a> Elaborator<'a> {
                                 branch_depth + 1,
                                 builder,
                                 &mut default,
+                                track_comb.then_some(&mut comb_default),
                             );
                         }
                         MatchPattern::Variant { name, .. } => {
@@ -786,6 +970,7 @@ impl<'a> Elaborator<'a> {
                             let arm_scope =
                                 self.bind_match_arm_scope(&arm.pattern, &scr_hw, scope);
                             let mut arm_stmts = Vec::new();
+                            let mut arm_comb_stmts = Vec::new();
                             self.lower_logic_stmt_expr(
                                 &arm.body,
                                 &arm_scope,
@@ -794,21 +979,42 @@ impl<'a> Elaborator<'a> {
                                 branch_depth + 1,
                                 builder,
                                 &mut arm_stmts,
+                                track_comb.then_some(&mut arm_comb_stmts),
                             );
+                            let tag_pat = BitConst::from_u64(*tag, tag_width);
                             items.push(CaseItem {
-                                patterns: vec![BitConst::from_u64(*tag, tag_width)],
+                                patterns: vec![tag_pat.clone()],
                                 stmts: arm_stmts,
                             });
+                            if track_comb {
+                                comb_items.push(CaseItem {
+                                    patterns: vec![tag_pat],
+                                    stmts: arm_comb_stmts,
+                                });
+                            }
                         }
                     }
                 }
-                if !items.is_empty() || !default.is_empty() {
+                let has_main = !default.is_empty() || items.iter().any(|it| !it.stmts.is_empty());
+                if has_main {
                     out_stmts.push(Stmt::Case {
-                        scrutinee: tag_expr,
+                        scrutinee: tag_expr.clone(),
                         unique: false,
                         items,
                         default,
                     });
+                }
+                if let Some(comb_out) = seq_comb {
+                    let has_comb = !comb_default.is_empty()
+                        || comb_items.iter().any(|it| !it.stmts.is_empty());
+                    if has_comb {
+                        comb_out.push(Stmt::Case {
+                            scrutinee: tag_expr,
+                            unique: false,
+                            items: comb_items,
+                            default: comb_default,
+                        });
+                    }
                 }
             }
 
@@ -835,6 +1041,7 @@ impl<'a> Elaborator<'a> {
                     branch_depth,
                     builder,
                     out_stmts,
+                    seq_comb,
                 );
             }
 

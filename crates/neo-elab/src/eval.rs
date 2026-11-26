@@ -7,14 +7,14 @@ use neo_syntax::{
     MatchPattern, ModuleIo, Operator, Stmt as AstStmt, StructDecl, TopLevelItem, UnionDecl,
 };
 
-use crate::Elaborator;
 use crate::builder::ModuleBuilder;
 use crate::lower::LogicMode;
 use crate::value::{
     AssignTarget, BoolMethod, Builtin, CallArg, ConcreteArg, ElabType, HwExpr, HwMethod,
-    InterfaceInstVal, InterfaceRefField, InterfaceRefVal, LambdaVal, LogicFnVal, Scope, UIntMethod,
-    Val,
+    InterfaceInstVal, InterfaceRefField, InterfaceRefVal, LambdaVal, LogicFnVal, MAX_HW_WIDTH,
+    Scope, UIntMethod, Val,
 };
+use crate::{Elaborator, MAX_EVAL_DEPTH};
 
 /// Concatenates MSB-first `parts`, filtering out 0-width expressions and collapsing 1-part concats.
 pub(crate) fn make_concat(parts: Vec<Expr>) -> Expr {
@@ -397,7 +397,83 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    pub(crate) fn check_hw_width(
+        &mut self,
+        value: i128,
+        span: Span,
+        context: &str,
+    ) -> Option<u32> {
+        match u32::try_from(value) {
+            Ok(w) if w <= MAX_HW_WIDTH => Some(w),
+            _ => {
+                self.emit_error(
+                    "elab_width_overflow",
+                    span,
+                    format!(
+                        "{context} width `{value}` is invalid or exceeds maximum hardware width ({MAX_HW_WIDTH} bits)."
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn check_hw_width_u32(
+        &mut self,
+        width: Option<u32>,
+        span: Span,
+        context: &str,
+    ) -> Option<u32> {
+        match width {
+            Some(w) if w <= MAX_HW_WIDTH => Some(w),
+            _ => {
+                self.emit_error(
+                    "elab_width_overflow",
+                    span,
+                    format!(
+                        "{context} exceeds maximum hardware width ({MAX_HW_WIDTH} bits)."
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn check_type_width(&mut self, ty: &ElabType, span: Span, context: &str) -> bool {
+        if ty.checked_width().is_some() {
+            true
+        } else {
+            self.emit_error(
+                "elab_width_overflow",
+                span,
+                format!("{context} exceeds maximum hardware width ({MAX_HW_WIDTH} bits)."),
+            );
+            false
+        }
+    }
+
     pub(crate) fn eval_expr(
+        &mut self,
+        expr: &AstExpr,
+        scope: &Scope,
+        expected_ty: Option<&ElabType>,
+        builder: Option<&mut ModuleBuilder>,
+    ) -> Val {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            self.emit_error(
+                "elab_max_depth",
+                expr.span(),
+                format!("Maximum elaboration expression depth ({MAX_EVAL_DEPTH}) exceeded."),
+            );
+            return Val::Invalid;
+        }
+        self.eval_depth += 1;
+        let result = self.eval_expr_inner(expr, scope, expected_ty, builder);
+        self.eval_depth -= 1;
+        result
+    }
+
+    fn eval_expr_inner(
         &mut self,
         expr: &AstExpr,
         scope: &Scope,
@@ -442,32 +518,15 @@ impl<'a> Elaborator<'a> {
                 }
             },
 
-            AstExpr::Tuple { elements, .. } => {
-                let expected_elems = match expected_ty {
-                    Some(ElabType::Tuple(v)) if v.len() == elements.len() => Some(v.as_slice()),
-                    _ => None,
-                };
-                let mut elem_exprs = Vec::with_capacity(elements.len());
-                let mut elem_tys = Vec::with_capacity(elements.len());
-                for (i, el) in elements.iter().enumerate() {
-                    let hint = expected_elems.map(|v| &v[i]);
-                    let Some(hw) = self.eval_hw(el, scope, hint, builder.as_deref_mut()) else {
-                        return Val::Invalid;
-                    };
-                    elem_exprs.push(hw.expr);
-                    elem_tys.push(hw.ty);
-                }
-                // LSB-first packing: index 0 at LSB -> reverse for MSB-first Concat.
-                elem_exprs.reverse();
-                let packed = make_concat(elem_exprs);
-                Val::HwExpr(HwExpr::rvalue(packed, ElabType::Tuple(elem_tys)))
+            AstExpr::Tuple { elements, span } => {
+                self.eval_tuple(elements, *span, scope, expected_ty, builder)
             }
 
-            AstExpr::Lambda { params, body, .. } => Val::Lambda(LambdaVal {
+            AstExpr::Lambda { params, body, .. } => Val::Lambda(Box::new(LambdaVal {
                 params: params.clone(),
                 body: (**body).clone(),
                 captured_scope: scope.clone(),
-            }),
+            })),
 
             AstExpr::LogicFn {
                 inputs,
@@ -582,6 +641,39 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    #[inline(never)]
+    fn eval_tuple(
+        &mut self,
+        elements: &[AstExpr],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&ElabType>,
+        mut builder: Option<&mut ModuleBuilder>,
+    ) -> Val {
+        let expected_elems = match expected_ty {
+            Some(ElabType::Tuple(v)) if v.len() == elements.len() => Some(v.as_slice()),
+            _ => None,
+        };
+        let mut elem_exprs = Vec::with_capacity(elements.len());
+        let mut elem_tys = Vec::with_capacity(elements.len());
+        for (i, el) in elements.iter().enumerate() {
+            let hint = expected_elems.map(|v| &v[i]);
+            let Some(hw) = self.eval_hw(el, scope, hint, builder.as_deref_mut()) else {
+                return Val::Invalid;
+            };
+            elem_exprs.push(hw.expr);
+            elem_tys.push(hw.ty);
+        }
+        let tup_ty = ElabType::Tuple(elem_tys);
+        if !self.check_type_width(&tup_ty, span, "Tuple") {
+            return Val::Invalid;
+        }
+        // LSB-first packing: index 0 at LSB -> reverse for MSB-first Concat.
+        elem_exprs.reverse();
+        let packed = make_concat(elem_exprs);
+        Val::HwExpr(HwExpr::rvalue(packed, tup_ty))
+    }
+
     fn resolve_decl_ref_on_lookup(&mut self, file_id: FileId, item_idx: usize, span: Span) -> Val {
         match self.get_item(file_id, item_idx) {
             TopLevelItem::Enum(decl) => Val::LogicType(compute_enum_type(file_id, item_idx, decl)),
@@ -599,7 +691,7 @@ impl<'a> Elaborator<'a> {
             }
             TopLevelItem::Interface(decl) if decl.params.params.is_empty() => {
                 match self.instantiate_interface_ref(file_id, item_idx, &[], span) {
-                    Some(iref) => Val::InterfaceRef(iref),
+                    Some(iref) => Val::InterfaceRef(Box::new(iref)),
                     None => Val::Invalid,
                 }
             }
@@ -629,18 +721,21 @@ impl<'a> Elaborator<'a> {
                     ty,
                 ));
             }
-            return Val::UInt(value as i128);
+            let Ok(v_i128) = i128::try_from(value) else {
+                self.emit_error(
+                    "elab_arithmetic_overflow",
+                    span,
+                    format!("Compile-time integer literal `{value}` exceeds maximum representable value."),
+                );
+                return Val::Invalid;
+            };
+            return Val::UInt(v_i128);
         };
 
         let Some(w_uint) = self.eval_uint(w_expr, scope, builder) else {
             return Val::Invalid;
         };
-        let Ok(w) = u32::try_from(w_uint) else {
-            self.emit_error(
-                "elab_invalid_width",
-                span,
-                format!("Constant width `{w_uint}` is invalid."),
-            );
+        let Some(w) = self.check_hw_width(w_uint, span, "Constant") else {
             return Val::Invalid;
         };
         Val::HwExpr(HwExpr::rvalue(
@@ -677,12 +772,12 @@ impl<'a> Elaborator<'a> {
             }
             Some(ModuleIo::Interface { .. }) => None,
         };
-        Val::LogicFn(LogicFnVal {
+        Val::LogicFn(Box::new(LogicFnVal {
             inputs: resolved_inputs,
             output: resolved_output,
             body: body.clone(),
             captured_scope: scope.clone(),
-        })
+        }))
     }
 
     fn eval_struct_lit(
@@ -803,11 +898,11 @@ impl<'a> Elaborator<'a> {
                     return Val::Invalid;
                 };
                 match ident.name.as_str() {
-                    "toBits" => Val::Builtin(Builtin::UIntMethod {
+                    "toBits" => Val::builtin(Builtin::UIntMethod {
                         value: n,
                         method: UIntMethod::ToBits,
                     }),
-                    "toInt" => Val::Builtin(Builtin::UIntMethod {
+                    "toInt" => Val::builtin(Builtin::UIntMethod {
                         value: n,
                         method: UIntMethod::ToInt,
                     }),
@@ -820,7 +915,7 @@ impl<'a> Elaborator<'a> {
                     return Val::Invalid;
                 };
                 match ident.name.as_str() {
-                    "toBits" => Val::Builtin(Builtin::BoolMethod {
+                    "toBits" => Val::builtin(Builtin::BoolMethod {
                         value: b,
                         method: BoolMethod::ToBits,
                     }),
@@ -850,7 +945,7 @@ impl<'a> Elaborator<'a> {
                     return Val::HwExpr(hw);
                 }
                 if let Some(intf) = inst.interfaces.get(&ident.name) {
-                    return Val::InterfaceInst(intf.clone());
+                    return Val::InterfaceInst(Box::new(intf.clone()));
                 }
                 self.emit_error(
                     "elab_unknown_field",
@@ -930,7 +1025,7 @@ impl<'a> Elaborator<'a> {
                     return Val::Invalid;
                 };
                 match payload_opt {
-                    Some(pty) => Val::Builtin(Builtin::UnionVariantCtor {
+                    Some(pty) => Val::builtin(Builtin::UnionVariantCtor {
                         union_ty: ty.clone(),
                         tag: *tag,
                         payload_ty: pty.clone(),
@@ -991,7 +1086,7 @@ impl<'a> Elaborator<'a> {
         };
 
         if ident.name == "castTo" {
-            return Val::Builtin(Builtin::HwMethod {
+            return Val::builtin(Builtin::HwMethod {
                 receiver: Box::new(hw),
                 method: HwMethod::CastTo,
             });
@@ -999,61 +1094,61 @@ impl<'a> Elaborator<'a> {
 
         match &hw.ty {
             ElabType::Bits(_) => match ident.name.as_str() {
-                "repeat" => Val::Builtin(Builtin::HwMethod {
+                "repeat" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Repeat,
                 }),
-                "zextend" => Val::Builtin(Builtin::HwMethod {
+                "zextend" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::ZExtend,
                 }),
-                "asInt" => Val::Builtin(Builtin::HwMethod {
+                "asInt" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::AsInt,
                 }),
                 _ => Val::Invalid,
             },
             ElabType::Int(_) => match ident.name.as_str() {
-                "repeat" => Val::Builtin(Builtin::HwMethod {
+                "repeat" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Repeat,
                 }),
-                "zextend" => Val::Builtin(Builtin::HwMethod {
+                "zextend" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::ZExtend,
                 }),
-                "sextend" => Val::Builtin(Builtin::HwMethod {
+                "sextend" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::SExtend,
                 }),
-                "asInt" => Val::Builtin(Builtin::HwMethod {
+                "asInt" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::AsInt,
                 }),
-                "slt" => Val::Builtin(Builtin::HwMethod {
+                "slt" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Slt,
                 }),
-                "slte" => Val::Builtin(Builtin::HwMethod {
+                "slte" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Slte,
                 }),
-                "sgt" => Val::Builtin(Builtin::HwMethod {
+                "sgt" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Sgt,
                 }),
-                "sgte" => Val::Builtin(Builtin::HwMethod {
+                "sgte" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Sgte,
                 }),
                 _ => Val::Invalid,
             },
             ElabType::Array { .. } => match ident.name.as_str() {
-                "select" => Val::Builtin(Builtin::HwMethod {
+                "select" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Select,
                 }),
-                "map" => Val::Builtin(Builtin::HwMethod {
+                "map" => Val::builtin(Builtin::HwMethod {
                     receiver: Box::new(hw),
                     method: HwMethod::Map,
                 }),
@@ -1272,7 +1367,14 @@ impl<'a> Elaborator<'a> {
 
                 if msb >= lsb {
                     let sw = msb - lsb + 1;
-                    total_w += sw;
+                    let Some(next_w) = self.check_hw_width_u32(
+                        total_w.checked_add(sw),
+                        span,
+                        "Bit-select",
+                    ) else {
+                        return Val::Invalid;
+                    };
+                    total_w = next_w;
                     parts.push(make_slice(base_hw.expr.clone(), msb, lsb));
                     if lvalue_ok {
                         if let Some(AssignTarget::Single(lv)) = base_hw
@@ -1287,8 +1389,16 @@ impl<'a> Elaborator<'a> {
                     }
                 } else {
                     // Reversed bit range `x{a:b}` where a < b: emit single-bit slices a, a+1, ..., b MSB-first!
+                    let sw = lsb - msb + 1;
+                    let Some(next_w) = self.check_hw_width_u32(
+                        total_w.checked_add(sw),
+                        span,
+                        "Bit-select",
+                    ) else {
+                        return Val::Invalid;
+                    };
+                    total_w = next_w;
                     for bit in msb..=lsb {
-                        total_w += 1;
                         parts.push(make_slice(base_hw.expr.clone(), bit, bit));
                         if lvalue_ok {
                             if let Some(AssignTarget::Single(lv)) = base_hw
@@ -1304,7 +1414,14 @@ impl<'a> Elaborator<'a> {
                     }
                 }
             } else {
-                total_w += 1;
+                let Some(next_w) = self.check_hw_width_u32(
+                    total_w.checked_add(1),
+                    span,
+                    "Bit-select",
+                ) else {
+                    return Val::Invalid;
+                };
+                total_w = next_w;
                 parts.push(make_slice(base_hw.expr.clone(), msb, msb));
                 if lvalue_ok {
                     if let Some(AssignTarget::Single(lv)) = base_hw
@@ -1359,7 +1476,7 @@ impl<'a> Elaborator<'a> {
     ) -> Val {
         match callee {
             Val::Invalid => Val::Invalid,
-            Val::Builtin(b) => self.eval_builtin_call(b, args, span, scope, builder),
+            Val::Builtin(b) => self.eval_builtin_call(*b, args, span, scope, builder),
             Val::DeclRef(file_id, item_idx) => {
                 self.eval_decl_call(file_id, item_idx, args, span, scope, builder)
             }
@@ -1429,13 +1546,15 @@ impl<'a> Elaborator<'a> {
             }
             TopLevelItem::Interface(_) => {
                 match self.instantiate_interface_ref(file_id, item_idx, &eval_args, span) {
-                    Some(iref) => Val::InterfaceRef(iref),
+                    Some(iref) => Val::InterfaceRef(Box::new(iref)),
                     None => Val::Invalid,
                 }
             }
             TopLevelItem::Module(_) => {
-                let mod_id = self.elaborate_module(file_id, item_idx, &eval_args, false, span);
-                Val::ModuleSpec(mod_id)
+                match self.elaborate_module(file_id, item_idx, &eval_args, false, span) {
+                    Some(mod_id) => Val::ModuleSpec(mod_id),
+                    None => Val::Invalid,
+                }
             }
             TopLevelItem::Enum(_) => Val::Invalid,
         }
@@ -1488,13 +1607,17 @@ impl<'a> Elaborator<'a> {
             let fty = self.eval_logic_type_opt(f.ty.as_ref(), &scope, None)?;
             fields.push((f.name.name.clone(), fty));
         }
-        Some(ElabType::Struct {
+        let struct_ty = ElabType::Struct {
             file_id,
             item_idx,
             name: decl.name.name.clone(),
             args: concrete_args,
             fields,
-        })
+        };
+        if !self.check_type_width(&struct_ty, span, &format!("Struct `{}`", decl.name.name)) {
+            return None;
+        }
+        Some(struct_ty)
     }
 
     pub(crate) fn instantiate_union_type(
@@ -1531,13 +1654,17 @@ impl<'a> Elaborator<'a> {
             };
             variants.push((v.name.name.clone(), idx as u64, payload));
         }
-        Some(ElabType::Union {
+        let union_ty = ElabType::Union {
             file_id: Some((file_id, item_idx)),
             name: decl.name.name.clone(),
             tag_width,
             data_width,
             variants,
-        })
+        };
+        if !self.check_type_width(&union_ty, span, &format!("Union `{}`", decl.name.name)) {
+            return None;
+        }
+        Some(union_ty)
     }
 
     pub(crate) fn instantiate_interface_ref(
@@ -1580,21 +1707,25 @@ impl<'a> Elaborator<'a> {
     ) -> Val {
         match builtin {
             Builtin::Bits => {
-                let Some(w) = args
+                let Some(n) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|n| u32::try_from(n).ok())
                 else {
+                    return Val::Invalid;
+                };
+                let Some(w) = self.check_hw_width(n, span, "Bits") else {
                     return Val::Invalid;
                 };
                 Val::LogicType(ElabType::Bits(w))
             }
             Builtin::Int => {
-                let Some(w) = args
+                let Some(n) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|n| u32::try_from(n).ok())
                 else {
+                    return Val::Invalid;
+                };
+                let Some(w) = self.check_hw_width(n, span, "Int") else {
                     return Val::Invalid;
                 };
                 Val::LogicType(ElabType::Int(w))
@@ -1607,16 +1738,20 @@ impl<'a> Elaborator<'a> {
                 else {
                     return Val::Invalid;
                 };
-                let Some(len) = self
-                    .eval_uint(&args[1], scope, builder)
-                    .and_then(|n| u32::try_from(n).ok())
-                else {
+                let Some(len_val) = self.eval_uint(&args[1], scope, builder) else {
                     return Val::Invalid;
                 };
-                Val::LogicType(ElabType::Array {
+                let Some(len) = self.check_hw_width(len_val, span, "Array length") else {
+                    return Val::Invalid;
+                };
+                let arr_ty = ElabType::Array {
                     element: Box::new(elem),
                     length: len,
-                })
+                };
+                if !self.check_type_width(&arr_ty, span, "Array") {
+                    return Val::Invalid;
+                }
+                Val::LogicType(arr_ty)
             }
             Builtin::Option => {
                 let Some(inner) = args
@@ -1625,7 +1760,11 @@ impl<'a> Elaborator<'a> {
                 else {
                     return Val::Invalid;
                 };
-                Val::LogicType(ElabType::option(inner))
+                let opt_ty = ElabType::option(inner);
+                if !self.check_type_width(&opt_ty, span, "Option") {
+                    return Val::Invalid;
+                }
+                Val::LogicType(opt_ty)
             }
             Builtin::Decoupled => {
                 let Some(inner) = args
@@ -1634,7 +1773,11 @@ impl<'a> Elaborator<'a> {
                 else {
                     return Val::Invalid;
                 };
-                Val::InterfaceRef(InterfaceRefVal {
+                let req_ty = ElabType::option(inner);
+                if !self.check_type_width(&req_ty, span, "Decoupled") {
+                    return Val::Invalid;
+                }
+                Val::InterfaceRef(Box::new(InterfaceRefVal {
                     iface_type: "Decoupled".to_string(),
                     fields: vec![
                         InterfaceRefField {
@@ -1645,10 +1788,10 @@ impl<'a> Elaborator<'a> {
                         InterfaceRefField {
                             name: "req".to_string(),
                             is_output: true,
-                            ty: ElabType::option(inner),
+                            ty: req_ty,
                         },
                     ],
-                })
+                }))
             }
             Builtin::Tuple => {
                 let mut elems = Vec::with_capacity(args.len());
@@ -1658,14 +1801,25 @@ impl<'a> Elaborator<'a> {
                     };
                     elems.push(ty);
                 }
-                Val::LogicType(ElabType::Tuple(elems))
+                let tup_ty = ElabType::Tuple(elems);
+                if !self.check_type_width(&tup_ty, span, "Tuple") {
+                    return Val::Invalid;
+                }
+                Val::LogicType(tup_ty)
             }
             Builtin::Clog2 => {
-                let Some(n) = args
+                let Some(n_i128) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|n| u128::try_from(n).ok())
                 else {
+                    return Val::Invalid;
+                };
+                let Ok(n) = u128::try_from(n_i128) else {
+                    self.emit_error(
+                        "elab_arithmetic_overflow",
+                        span,
+                        format!("`clog2` argument `{n_i128}` must be non-negative."),
+                    );
                     return Val::Invalid;
                 };
                 Val::UInt(clog2_u128(n) as i128)
@@ -1739,11 +1893,13 @@ impl<'a> Elaborator<'a> {
                 Val::HwExpr(HwExpr::rvalue(packed, union_ty))
             }
             Builtin::UIntMethod { value, method } => {
-                let Some(w) = args
+                let Some(n) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|n| u32::try_from(n).ok())
                 else {
+                    return Val::Invalid;
+                };
+                let Some(w) = self.check_hw_width(n, span, "Integer conversion") else {
                     return Val::Invalid;
                 };
                 let raw = value as u128;
@@ -1821,15 +1977,21 @@ impl<'a> Elaborator<'a> {
                 Val::HwExpr(HwExpr::rvalue(receiver.expr, target_ty))
             }
             HwMethod::Repeat => {
-                let Some(n) = args
+                let Some(v) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|v| u32::try_from(v).ok())
                 else {
                     return Val::Invalid;
                 };
+                let Some(n) = self.check_hw_width(v, span, "Repeat count") else {
+                    return Val::Invalid;
+                };
                 let ow = receiver.ty.width();
-                let res_w = ow.saturating_mul(n);
+                let Some(res_w) =
+                    self.check_hw_width_u32(ow.checked_mul(n), span, "Repeat result")
+                else {
+                    return Val::Invalid;
+                };
                 let res_ty = match receiver.ty {
                     ElabType::Int(_) => ElabType::Int(res_w),
                     _ => ElabType::Bits(res_w),
@@ -1848,11 +2010,13 @@ impl<'a> Elaborator<'a> {
                 Val::HwExpr(HwExpr::rvalue(expr, res_ty))
             }
             HwMethod::ZExtend => {
-                let Some(w2) = args
+                let Some(v) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|v| u32::try_from(v).ok())
                 else {
+                    return Val::Invalid;
+                };
+                let Some(w2) = self.check_hw_width(v, span, "Zero-extend") else {
                     return Val::Invalid;
                 };
                 let ow = receiver.ty.width();
@@ -1873,11 +2037,13 @@ impl<'a> Elaborator<'a> {
                 Val::HwExpr(HwExpr::rvalue(expr, res_ty))
             }
             HwMethod::SExtend => {
-                let Some(w2) = args
+                let Some(v) = args
                     .first()
                     .and_then(|a| self.eval_uint(a, scope, builder))
-                    .and_then(|v| u32::try_from(v).ok())
                 else {
+                    return Val::Invalid;
+                };
+                let Some(w2) = self.check_hw_width(v, span, "Sign-extend") else {
                     return Val::Invalid;
                 };
                 let ow = receiver.ty.width();
@@ -2020,6 +2186,7 @@ impl<'a> Elaborator<'a> {
                         0,
                         b,
                         &mut all_stmts,
+                        None,
                     );
                 }
 
@@ -2100,56 +2267,128 @@ impl<'a> Elaborator<'a> {
         scope: &Scope,
         mut builder: Option<&mut ModuleBuilder>,
     ) -> Val {
+        // Iteratively unroll flat left-associative binary chains (e.g. `a + a + ... + a`)
+        // so long chains don't exhaust `MAX_EVAL_DEPTH` or overflow the Rust call stack.
+        let mut chain: Vec<(Operator, &AstExpr, Span)> = vec![(op, rhs_expr, span)];
+        let mut cur_lhs = lhs_expr;
+        let mut first_op = op;
+        while let AstExpr::Binary {
+            op: inner_op,
+            lhs: inner_lhs,
+            rhs: inner_rhs,
+            span: inner_span,
+        } = cur_lhs
+        {
+            first_op = *inner_op;
+            chain.push((*inner_op, inner_rhs, *inner_span));
+            cur_lhs = inner_lhs;
+        }
+
         let one_bit = ElabType::Bits(1);
-        let lhs_hint = if matches!(op, Operator::And | Operator::Or) {
+        let lhs_hint = if matches!(first_op, Operator::And | Operator::Or) {
             Some(&one_bit)
         } else {
             None
         };
-        let lhs = self.eval_expr(lhs_expr, scope, lhs_hint, builder.as_deref_mut());
+        let mut acc = self.eval_expr(cur_lhs, scope, lhs_hint, builder.as_deref_mut());
 
-        let rhs_hint_owned: Option<ElabType> = match &lhs {
-            Val::HwExpr(hw)
-                if matches!(
-                    op,
-                    Operator::Eq
-                        | Operator::Ne
-                        | Operator::BitAnd
-                        | Operator::BitOr
-                        | Operator::BitXor
-                        | Operator::Plus
-                        | Operator::Minus
-                        | Operator::Mul
-                        | Operator::Div
-                        | Operator::Mod
-                        | Operator::Lt
-                        | Operator::Le
-                        | Operator::Gt
-                        | Operator::Ge
-                ) =>
-            {
-                Some(hw.ty.clone())
+        for (step_op, step_rhs_expr, step_span) in chain.into_iter().rev() {
+            if matches!(acc, Val::Invalid) {
+                return Val::Invalid;
             }
-            Val::HwExpr(_) if matches!(op, Operator::And | Operator::Or) => {
-                Some(ElabType::Bits(1))
-            }
-            _ => None,
-        };
-        let rhs = self.eval_expr(rhs_expr, scope, rhs_hint_owned.as_ref(), builder);
+            let rhs_hint_owned: Option<ElabType> = match &acc {
+                Val::HwExpr(hw)
+                    if matches!(
+                        step_op,
+                        Operator::Eq
+                            | Operator::Ne
+                            | Operator::BitAnd
+                            | Operator::BitOr
+                            | Operator::BitXor
+                            | Operator::Plus
+                            | Operator::Minus
+                            | Operator::Mul
+                            | Operator::Div
+                            | Operator::Mod
+                            | Operator::Lt
+                            | Operator::Le
+                            | Operator::Gt
+                            | Operator::Ge
+                    ) =>
+                {
+                    Some(hw.ty.clone())
+                }
+                Val::HwExpr(_) if matches!(step_op, Operator::And | Operator::Or) => {
+                    Some(ElabType::Bits(1))
+                }
+                _ => None,
+            };
+            let rhs = self.eval_expr(
+                step_rhs_expr,
+                scope,
+                rhs_hint_owned.as_ref(),
+                builder.as_deref_mut(),
+            );
+            acc = self.apply_binary(step_op, acc, rhs, step_span);
+        }
 
+        acc
+    }
+
+    fn apply_binary(&mut self, op: Operator, lhs: Val, rhs: Val, span: Span) -> Val {
         match (lhs, rhs) {
             (Val::Invalid, _) | (_, Val::Invalid) => Val::Invalid,
 
             (Val::UInt(a), Val::UInt(b)) => match op {
-                Operator::Plus => Val::UInt(a.wrapping_add(b)),
-                Operator::Minus => Val::UInt(a.wrapping_sub(b)),
-                Operator::Mul => Val::UInt(a.wrapping_mul(b)),
+                Operator::Plus => match a.checked_add(b) {
+                    Some(res) if res >= 0 => Val::UInt(res),
+                    _ => {
+                        self.emit_error(
+                            "elab_arithmetic_overflow",
+                            span,
+                            format!("Compile-time integer addition overflow: `{a} + {b}`."),
+                        );
+                        Val::Invalid
+                    }
+                },
+                Operator::Minus => match a.checked_sub(b) {
+                    Some(res) if res >= 0 => Val::UInt(res),
+                    _ => {
+                        self.emit_error(
+                            "elab_arithmetic_overflow",
+                            span,
+                            format!("Compile-time integer subtraction overflow/underflow: `{a} - {b}`."),
+                        );
+                        Val::Invalid
+                    }
+                },
+                Operator::Mul => match a.checked_mul(b) {
+                    Some(res) if res >= 0 => Val::UInt(res),
+                    _ => {
+                        self.emit_error(
+                            "elab_arithmetic_overflow",
+                            span,
+                            format!("Compile-time integer multiplication overflow: `{a} * {b}`."),
+                        );
+                        Val::Invalid
+                    }
+                },
                 Operator::Div => {
                     if b == 0 {
                         self.emit_error("elab_div_zero", span, "Compile-time division by zero.");
                         Val::Invalid
                     } else {
-                        Val::UInt(a / b)
+                        match a.checked_div(b) {
+                            Some(res) if res >= 0 => Val::UInt(res),
+                            _ => {
+                                self.emit_error(
+                                    "elab_arithmetic_overflow",
+                                    span,
+                                    format!("Compile-time integer division overflow: `{a} / {b}`."),
+                                );
+                                Val::Invalid
+                            }
+                        }
                     }
                 }
                 Operator::Mod => {
@@ -2157,7 +2396,17 @@ impl<'a> Elaborator<'a> {
                         self.emit_error("elab_div_zero", span, "Compile-time modulo by zero.");
                         Val::Invalid
                     } else {
-                        Val::UInt(a % b)
+                        match a.checked_rem(b) {
+                            Some(res) if res >= 0 => Val::UInt(res),
+                            _ => {
+                                self.emit_error(
+                                    "elab_arithmetic_overflow",
+                                    span,
+                                    format!("Compile-time integer modulo overflow: `{a} % {b}`."),
+                                );
+                                Val::Invalid
+                            }
+                        }
                     }
                 }
                 Operator::Lt => Val::Bool(a < b),
@@ -2196,7 +2445,13 @@ impl<'a> Elaborator<'a> {
     fn eval_hw_binary(&mut self, op: Operator, a: HwExpr, b: HwExpr, span: Span) -> Val {
         if op == Operator::Cat {
             let both_int = matches!((&a.ty, &b.ty), (ElabType::Int(_), ElabType::Int(_)));
-            let total_w = a.ty.width().saturating_add(b.ty.width());
+            let Some(total_w) = self.check_hw_width_u32(
+                a.ty.width().checked_add(b.ty.width()),
+                span,
+                "Concatenation",
+            ) else {
+                return Val::Invalid;
+            };
             let res_ty = if both_int {
                 ElabType::Int(total_w)
             } else {
@@ -2487,6 +2742,7 @@ impl<'a> Elaborator<'a> {
             0,
             b,
             &mut stmts,
+            None,
         );
         if stmts.len() == 1
             && let Stmt::Assign { lhs, rhs } = &stmts[0]
@@ -2556,6 +2812,7 @@ impl<'a> Elaborator<'a> {
             0,
             b,
             &mut stmts,
+            None,
         );
         b.push_comb_block(None, stmts);
         Val::HwExpr(HwExpr::rvalue(
@@ -2621,6 +2878,7 @@ impl<'a> Elaborator<'a> {
             0,
             b,
             &mut stmts,
+            None,
         );
         b.push_comb_block(None, stmts);
         Val::HwExpr(HwExpr::rvalue(

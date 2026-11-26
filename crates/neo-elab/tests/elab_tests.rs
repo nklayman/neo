@@ -545,7 +545,8 @@ module MixedFeatures(t: Timing) {
 
 #[test]
 fn reversed_bit_select_lowers_to_single_bit_concat() {
-    let src = r#"
+    let design = elaborate_ok(
+        r#"
 @top
 module RevBits(t: Timing) {
   input x(t): Bits(4),
@@ -553,27 +554,8 @@ module RevBits(t: Timing) {
 } {
   assign y = x{0:3};
 }
-"#;
-    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
-    let mut ws = Workspace::new();
-    let prog = ws
-        .load_program(
-            Path::new("/proj/src/main.neo"),
-            Path::new("/proj/src"),
-            &provider,
-        )
-        .unwrap();
-    // Pass a clean CheckedProgram so we directly verify neo-elab's reversed bit-range lowering.
-    let clean_checked = CheckedProgram {
-        diagnostics: Vec::new(),
-        file_symbols: HashMap::new(),
-        references: Vec::new(),
-        hovers: Vec::new(),
-        dot_targets: Vec::new(),
-    };
-    let res = elaborate(&prog, &clean_checked);
-    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
-    let design = res.design.expect("expected design");
+"#,
+    );
 
     let top = &design.modules[0];
     assert_eq!(top.assigns.len(), 1);
@@ -893,5 +875,342 @@ module BadBits(t: Timing) {
         "{:?}",
         res.diagnostics
     );
+}
+
+// =============================================================================
+// 13. Reserved `@top` module names, checked overflow, comb loops, recursion,
+//     long binary chains, and conditional writes to `seq`-local `logic`
+// =============================================================================
+
+#[test]
+fn top_module_name_reserved_against_specialized_child() {
+    let design = elaborate_ok(
+        r#"
+module Adder(t: Timing, w: Pos) {
+  input a(t): Int(w),
+  input b(t): Int(w),
+  output s(t): Int(w),
+} {
+  assign s = a + b;
+}
+
+@top
+module FirstTop(t: Timing) {
+  input x(t): Int(8),
+  input y(t): Int(8),
+  output out(t): Int(8),
+} {
+  mod u = Adder(t, 8);
+  assign u.a = x;
+  assign u.b = y;
+  assign out = u.s;
+}
+
+@top
+module Adder_8(t: Timing) {
+  input x(t): Int(8),
+  output out(t): Int(8),
+} {
+  assign out = x + 1#8;
+}
+"#,
+    );
+
+    // `@top module Adder_8` must retain its exact name `"Adder_8"`, while specialized child
+    // `Adder(8)` must be disambiguated to `"Adder_8_1"`.
+    let top_names: Vec<&str> = design
+        .top_modules
+        .iter()
+        .map(|&id| design.module(id).unwrap().name.as_str())
+        .collect();
+    assert!(top_names.contains(&"FirstTop"), "{top_names:?}");
+    assert!(top_names.contains(&"Adder_8"), "{top_names:?}");
+
+    let child_mod = design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "Adder")
+        .expect("specialized Adder child must exist");
+    assert_eq!(child_mod.name, "Adder_8_1");
+    assert!(!child_mod.is_top);
+
+    let exact_top = design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "Adder_8")
+        .expect("@top Adder_8 must exist");
+    assert_eq!(exact_top.name, "Adder_8");
+    assert!(exact_top.is_top);
+
+    assert_full_pipeline(&design);
+}
+
+#[test]
+fn compile_time_arithmetic_and_width_overflow_diagnostics() {
+    // 2^126 + 2^126 overflows i128::MAX -> clean `elab_arithmetic_overflow`.
+    let (_ws, prog, checked) = load_and_check_single(
+        r#"
+@top
+module OverflowAdd(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  let half = 85070591730234615865843651857942052864;
+  let bad = half + half;
+  assign y = x;
+}
+"#,
+    );
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let res = elaborate(&prog, &checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "elab_arithmetic_overflow" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+
+    // Hardware width > MAX_HW_WIDTH (1,048,576 bits) -> clean `elab_width_overflow`.
+    let (_ws, prog, checked) = load_and_check_single(
+        r#"
+@top
+module HugeWidth(t: Timing) {
+  input x(t): Bits(2000000),
+  output y(t): Bits(2000000),
+} {
+  assign y = x;
+}
+"#,
+    );
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let res = elaborate(&prog, &checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "elab_width_overflow" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn combinational_loop_caught_by_verify_design() {
+    let (_ws, prog, checked) = load_and_check_single(
+        r#"
+@top
+module CombLoop(t: Timing) {
+  input x(t): Int(8),
+  output o(t): Int(8),
+} {
+  assign o = o + x;
+}
+"#,
+    );
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let res = elaborate(&prog, &checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "ir_verification_error" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn recursive_module_detected_cleanly() {
+    let rec_src = r#"
+@top
+module Rec(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  mod sub = Rec(t);
+  assign sub.x = x;
+  assign y = sub.y;
+}
+"#;
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", rec_src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .unwrap();
+    let clean_checked = CheckedProgram {
+        diagnostics: Vec::new(),
+        file_symbols: HashMap::new(),
+        references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
+    };
+    let res = elaborate(&prog, &clean_checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "elab_recursive_module" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn max_elab_depth_detected_cleanly() {
+    let inf_src = r#"
+module Inf(t: Timing, n: Pos) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  mod sub = Inf(t, n + 1);
+  assign sub.x = x;
+  assign y = sub.y;
+}
+
+@top
+module Top(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  mod u = Inf(t, 1);
+  assign u.x = x;
+  assign y = u.y;
+}
+"#;
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", inf_src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .unwrap();
+    let clean_checked = CheckedProgram {
+        diagnostics: Vec::new(),
+        file_symbols: HashMap::new(),
+        references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
+    };
+    let res = elaborate(&prog, &clean_checked);
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "elab_max_depth" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn long_flat_binary_chain_elaborates_cleanly() {
+    // 1. 1,000-term compile-time `UInt` chain (1 + 1 + ... + 1 = 1000), far exceeding
+    //    MAX_EVAL_DEPTH (256), proves iterative unrolling of flat left-associative binary chains.
+    let mut ct_chain = String::from("1");
+    for _ in 1..1000 {
+        ct_chain.push_str(" + 1");
+    }
+    // 2. 400-term hardware `Int(8)` chain (x + x + ... + x), also exceeding MAX_EVAL_DEPTH (256).
+    let mut hw_chain = String::from("x");
+    for _ in 1..400 {
+        hw_chain.push_str(" + x");
+    }
+    let long_src = format!(
+        r#"
+@top
+module LongSum(t: Timing) {{
+  input x(t): Int(8),
+  output y(t): Int(8),
+  output c(t): Int(16),
+}} {{
+  let total = {ct_chain};
+  assign y = {hw_chain};
+  assign c = total.toInt(16);
+}}
+"#
+    );
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", &long_src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .unwrap();
+    let clean_checked = CheckedProgram {
+        diagnostics: Vec::new(),
+        file_symbols: HashMap::new(),
+        references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
+    };
+    let res = elaborate(&prog, &clean_checked);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    let design = res.design.expect("expected design");
+    assert_eq!(design.modules.len(), 1);
+    let top = &design.modules[0];
+    // Verify `total` evaluated accurately to 1000.
+    let c_assign = &top.assigns[1];
+    assert_eq!(c_assign.rhs, Expr::Const(neo_ir::BitConst::from_u64(1000, 16)));
+}
+
+#[test]
+fn seq_local_conditional_writes_preserve_enclosing_branches() {
+    let design = elaborate_ok(
+        r#"
+@top
+module SeqLocalBranch(t: Timing) {
+  input c(t),
+  input a(t): Int(8),
+  input b(t): Int(8),
+  output o1(t + 1): Int(8),
+  output o2(t + 1): Int(8),
+} {
+  seq {
+    logic tmp1(t): Int(8);
+    if c {
+      tmp1 = a + 1#8;
+    } else {
+      tmp1 = b + 2#8;
+    };
+    o1 = tmp1;
+
+    logic tmp2(t): Int(8);
+    if c {
+      tmp2 = a;
+    };
+    o2 = tmp2;
+  }
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    let tmp1 = top.signals.iter().find(|s| s.name == "tmp1").unwrap();
+    let tmp2 = top.signals.iter().find(|s| s.name == "tmp2").unwrap();
+    assert_eq!(tmp1.kind, SignalKind::Wire);
+    assert_eq!(tmp2.kind, SignalKind::Wire);
+    assert_eq!(top.comb_blocks.len(), 1);
+    assert!(
+        top.comb_blocks[0]
+            .stmts
+            .iter()
+            .filter(|s| matches!(s, Stmt::If { .. }))
+            .count()
+            == 2,
+        "Expected two Stmt::If guards preserved in comb_block: {:?}",
+        top.comb_blocks[0].stmts
+    );
+    assert_eq!(top.seq_blocks.len(), 1);
+    assert_full_pipeline(&design);
 }
 

@@ -511,3 +511,116 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
     assert!(fir.contains("when or(eq(sel, UInt<2>(0)), eq(sel, UInt<2>(1))) :"), "{fir}");
     assert!(fir.contains("connect r_neg, pad(sel, 8)"), "{fir}");
 }
+
+#[test]
+fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "Buf".into(),
+        source_name: "Buf".into(),
+        is_top: false,
+        ports: vec![
+            port(0, "reg", PortDir::Input, false),
+            port(1, "reg_", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "reg", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(1, "reg_", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Signal { id: SignalId(0), width: 8 },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let top = IrModule {
+        id: ModuleId(0),
+        name: "CaseZeroTop".into(),
+        source_name: "CaseZeroTop".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "tag", PortDir::Input, false),
+            port(1, "x", PortDir::Input, false),
+            port(2, "case_out", PortDir::Output, false),
+            port(3, "inst_out", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "tag", SignalKind::PortInput, HwType::Bits { width: 2 }),
+            sig(1, "x", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "case_out", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(3, "inst_out", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        // Instance named `_case_0` MUST NOT collide with generated case scrutinee node!
+        instances: vec![IrInstance {
+            name: "_case_0".into(),
+            module: ModuleId(1),
+            connections: vec![
+                ("reg".into(), SignalId(1)),
+                ("reg_".into(), SignalId(3)),
+            ],
+        }],
+        assigns: vec![],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::Case {
+                // Complex scrutinee forces a `_case_N` node allocation.
+                scrutinee: Expr::Binary {
+                    op: BinaryOp::BitXor,
+                    lhs: Box::new(Expr::Signal { id: SignalId(0), width: 2 }),
+                    rhs: Box::new(Expr::Const(BitConst::from_u64(0, 2))),
+                    width: 2,
+                },
+                unique: true,
+                items: vec![
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(0, 2)],
+                        stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(2) },
+                            rhs: Expr::Const(BitConst::from_u64(11, 8)),
+                        }],
+                    },
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(1, 2)],
+                        stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(2) },
+                            rhs: Expr::Const(BitConst::from_u64(22, 8)),
+                        }],
+                    },
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(2, 2)],
+                        stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(2) },
+                            rhs: Expr::Const(BitConst::from_u64(33, 8)),
+                        }],
+                    },
+                ],
+                // Unmatched tag == 3 MUST deterministically default to 0, not `invalidate`.
+                default: vec![],
+            }],
+        }],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child, top],
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
+    // Deterministic 0 pre-init instead of `invalidate case_out`.
+    assert!(fir.contains("connect case_out, UInt<8>(0)"), "{fir}");
+    assert!(!fir.contains("invalidate case_out"), "{fir}");
+    // Instance `_case_0` and generated node `_case_1` do not collide.
+    assert!(fir.contains("inst _case_0 of Buf"), "{fir}");
+    assert!(fir.contains("node _case_1 = xor(tag, UInt<2>(0))"), "{fir}");
+    // Child port names `reg_` and `reg__1` match in module & instance connects.
+    assert!(fir.contains("input reg_ : UInt<8>"), "{fir}");
+    assert!(fir.contains("output reg__1 : UInt<8>"), "{fir}");
+    assert!(fir.contains("connect _case_0.reg_, x"), "{fir}");
+    assert!(fir.contains("connect inst_out, _case_0.reg__1"), "{fir}");
+}

@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use neo_check::{CheckedProgram, check_program};
+use neo_check::check_program;
 use neo_diag::DiagnosticFormatter;
 use neo_elab::elaborate;
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
@@ -64,41 +63,6 @@ fn compile_neo(source: &str) -> (IrDesign, String, String) {
         );
     }
     let res = elaborate(&prog, &checked);
-    if !res.diagnostics.is_empty() || res.design.is_none() {
-        let fmt = DiagnosticFormatter::new(false);
-        panic!(
-            "Elaboration failed:\n{}",
-            fmt.format_all(&res.diagnostics, ws.source_db())
-        );
-    }
-    let design = res.design.unwrap();
-    verify_design(&design).expect("verify_design failed");
-    let sv = emit_sv(&design, &SvOptions::default());
-    let firrtl = emit_firrtl(&design, &FirrtlOptions::default())
-        .unwrap_or_else(|e| panic!("emit_firrtl failed: {e}"));
-    (design, sv, firrtl)
-}
-
-/// Compiles a single-file Neo source directly through `elaborate` (skipping `neo-check`),
-/// used for features like reversed bit-select `x{0:3}` that `neo-elab` supports directly.
-fn compile_neo_elab_only(source: &str) -> (IrDesign, String, String) {
-    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", source);
-    let mut ws = Workspace::new();
-    let prog = ws
-        .load_program(
-            Path::new("/proj/src/main.neo"),
-            Path::new("/proj/src"),
-            &provider,
-        )
-        .expect("load_program failed");
-    let clean_checked = CheckedProgram {
-        diagnostics: Vec::new(),
-        file_symbols: HashMap::new(),
-        references: Vec::new(),
-        hovers: Vec::new(),
-        dot_targets: Vec::new(),
-    };
-    let res = elaborate(&prog, &clean_checked);
     if !res.diagnostics.is_empty() || res.design.is_none() {
         let fmt = DiagnosticFormatter::new(false);
         panic!(
@@ -185,7 +149,7 @@ fn firtool_to_sv(firrtl: &str) -> String {
         .arg("--format=fir")
         .arg("--verilog")
         .arg("--disable-all-randomization")
-        .arg("--lowering-options=disallowLocalVariables")
+        .arg("--lowering-options=disallowLocalVariables,disallowPackedArrays")
         .arg(&fir_path)
         .output()
         .expect("failed to execute firtool");
@@ -255,28 +219,40 @@ fn run_iverilog_tb(dut_sv: &str, tb_sv: &str) -> String {
     stdout
 }
 
+fn normalize_vvp_output(stdout: &str) -> String {
+    stdout
+        .lines()
+        .filter(|line| !line.contains("$finish called"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn diff_sim(neo_src: &str, top_module: &str, tb_sv: &str) {
     let (_design, neo_sv_code, firrtl_code) = compile_neo(neo_src);
     verilator_lint(&neo_sv_code, top_module, false);
-    run_iverilog_tb(&neo_sv_code, tb_sv);
+    let sv_out = normalize_vvp_output(&run_iverilog_tb(&neo_sv_code, tb_sv));
     let circt_sv = firtool_to_sv(&firrtl_code);
-    run_iverilog_tb(&circt_sv, tb_sv);
-}
-
-fn diff_sim_elab_only(neo_src: &str, top_module: &str, tb_sv: &str) {
-    let (_design, neo_sv_code, firrtl_code) = compile_neo_elab_only(neo_src);
-    verilator_lint(&neo_sv_code, top_module, false);
-    run_iverilog_tb(&neo_sv_code, tb_sv);
-    let circt_sv = firtool_to_sv(&firrtl_code);
-    run_iverilog_tb(&circt_sv, tb_sv);
+    let circt_out = normalize_vvp_output(&run_iverilog_tb(&circt_sv, tb_sv));
+    assert_eq!(
+        sv_out, circt_out,
+        "2-way differential simulation output mismatch for `{top_module}`!\n\
+         === neo-sv SV ===\n{neo_sv_code}\n\
+         === firtool SV ===\n{circt_sv}"
+    );
 }
 
 fn diff_sim_file(file_path: &Path, top_module: &str, tb_sv: &str) {
     let (_design, neo_sv_code, firrtl_code) = compile_neo_file(file_path);
     verilator_lint(&neo_sv_code, top_module, false);
-    run_iverilog_tb(&neo_sv_code, tb_sv);
+    let sv_out = normalize_vvp_output(&run_iverilog_tb(&neo_sv_code, tb_sv));
     let circt_sv = firtool_to_sv(&firrtl_code);
-    run_iverilog_tb(&circt_sv, tb_sv);
+    let circt_out = normalize_vvp_output(&run_iverilog_tb(&circt_sv, tb_sv));
+    assert_eq!(
+        sv_out, circt_out,
+        "2-way differential simulation output mismatch for `{top_module}`!\n\
+         === neo-sv SV ===\n{neo_sv_code}\n\
+         === firtool SV ===\n{circt_sv}"
+    );
 }
 
 fn examples_simple_dir() -> PathBuf {
@@ -803,25 +779,25 @@ module RevBits(t: Timing) {
 module tb;
   logic [3:0] x;
   logic [3:0] y;
+  integer i;
 
   RevBits dut (.x(x), .y(y));
 
   initial begin
-    x = 4'b1011; #1;
-    if (y !== 4'b1101) $display("FAIL: rev(1011)=%b", y);
-
-    x = 4'b1000; #1;
-    if (y !== 4'b0001) $display("FAIL: rev(1000)=%b", y);
-
-    x = 4'b0110; #1;
-    if (y !== 4'b0110) $display("FAIL: rev(0110)=%b", y);
+    for (i = 0; i < 16; i = i + 1) begin
+      x = i[3:0];
+      #1;
+      if (y !== {x[0], x[1], x[2], x[3]})
+        $display("FAIL: rev(%b)=%b", x, y);
+      $display("V %0d %b", i, y);
+    end
 
     $display("PASS");
     $finish;
   end
 endmodule
 "#;
-    diff_sim_elab_only(rev_src, "RevBits", rev_tb);
+    diff_sim(rev_src, "RevBits", rev_tb);
 }
 
 // =============================================================================
@@ -1025,4 +1001,380 @@ module tb;
 endmodule
 "#;
     diff_sim_file(&base.join("interface/interface.neo"), "Top", iface_tb);
+}
+
+// =============================================================================
+// 10. Randomized 2-Way Differential Simulation: Nested Arithmetic Right Shifts
+// =============================================================================
+
+#[test]
+fn sim_randomized_nested_ashr() {
+    let src = r#"
+@top
+module NestedAshr(t: Timing) {
+  input x(t): Int(8),
+  input s(t): Int(4),
+  input y(t): Int(8),
+  output o_add(t): Int(8),
+  output o_and(t): Int(8),
+  output o_xor(t): Int(8),
+  output o_sub(t): Int(8),
+} {
+  assign o_add = (x >>> s) + y;
+  assign o_and = (x >>> s) & y;
+  assign o_xor = (x >>> s) ^ y;
+  assign o_sub = (x >>> s) - y;
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic [7:0] x, y;
+  logic [3:0] s;
+  logic [7:0] o_add, o_and, o_xor, o_sub;
+  logic [31:0] rng;
+  logic signed [7:0] sx;
+  logic [7:0] shifted, exp_add, exp_and, exp_xor, exp_sub;
+  integer i;
+
+  NestedAshr dut (
+    .x(x), .s(s), .y(y),
+    .o_add(o_add), .o_and(o_and), .o_xor(o_xor), .o_sub(o_sub)
+  );
+
+  initial begin
+    rng = 32'h12345678;
+    for (i = 0; i < 64; i = i + 1) begin
+      rng = rng ^ (rng << 13);
+      rng = rng ^ (rng >> 17);
+      rng = rng ^ (rng << 5);
+
+      if (i == 0) begin
+        x = 8'h80; s = 4'd1; y = 8'h05;
+      end else if (i == 1) begin
+        x = 8'h80; s = 4'd8; y = 8'h01;
+      end else if (i == 2) begin
+        x = 8'hFF; s = 4'd15; y = 8'h7F;
+      end else if (i == 3) begin
+        x = 8'h7F; s = 4'd3; y = 8'hAA;
+      end else begin
+        x = rng[7:0];
+        s = rng[11:8];
+        y = rng[19:12];
+      end
+
+      #1;
+      sx = x;
+      shifted = sx >>> s;
+      exp_add = shifted + y;
+      exp_and = shifted & y;
+      exp_xor = shifted ^ y;
+      exp_sub = shifted - y;
+
+      if (o_add !== exp_add) $display("FAIL i=%0d add: x=%h s=%0d y=%h got=%h exp=%h", i, x, s, y, o_add, exp_add);
+      if (o_and !== exp_and) $display("FAIL i=%0d and: x=%h s=%0d y=%h got=%h exp=%h", i, x, s, y, o_and, exp_and);
+      if (o_xor !== exp_xor) $display("FAIL i=%0d xor: x=%h s=%0d y=%h got=%h exp=%h", i, x, s, y, o_xor, exp_xor);
+      if (o_sub !== exp_sub) $display("FAIL i=%0d sub: x=%h s=%0d y=%h got=%h exp=%h", i, x, s, y, o_sub, exp_sub);
+      $display("R %0d %h %h %h %h", i, o_add, o_and, o_xor, o_sub);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "NestedAshr", tb);
+}
+
+// =============================================================================
+// 11. Randomized 2-Way Differential Simulation: Conditional `seq`-local writes
+// =============================================================================
+
+#[test]
+fn sim_randomized_seq_local_conditional_writes() {
+    let src = r#"
+@top
+module SeqLocalCond(t: Timing) {
+  input c(t),
+  input sel(t): Bits(2),
+  input a(t): Int(8),
+  input b(t): Int(8),
+  output o_ifelse(t + 1): Int(8),
+  output o_single(t + 1): Int(8),
+  output o_init(t + 1): Int(8),
+  output o_case(t + 1): Int(8),
+} {
+  seq {
+    logic tmp(t): Int(8);
+    if c {
+      tmp = a + 1#8;
+    } else {
+      tmp = b + 2#8;
+    };
+    o_ifelse = tmp;
+
+    logic tmp2(t): Int(8);
+    if c {
+      tmp2 = a;
+    };
+    o_single = tmp2;
+
+    logic tmp3(t): Int(8) = a + b;
+    o_init = tmp3;
+
+    logic tmp4(t): Int(8);
+    case sel {
+      "00" => { tmp4 = a; },
+      "01" => { tmp4 = b; },
+      "10" => { tmp4 = a + b; },
+      _ => { tmp4 = a ^ b; },
+    };
+    o_case = tmp4;
+  }
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic       __defaultClock;
+  logic       c;
+  logic [1:0] sel;
+  logic [7:0] a, b;
+  logic [7:0] o_ifelse, o_single, o_init, o_case;
+  logic [31:0] rng;
+  logic [7:0] exp_ifelse, exp_single, exp_init, exp_case;
+  integer i;
+
+  SeqLocalCond dut (
+    .__defaultClock(__defaultClock),
+    .c(c), .sel(sel), .a(a), .b(b),
+    .o_ifelse(o_ifelse),
+    .o_single(o_single),
+    .o_init(o_init),
+    .o_case(o_case)
+  );
+
+  task tick;
+    begin
+      #5; __defaultClock = 1'b1;
+      #5; __defaultClock = 1'b0;
+      #1;
+    end
+  endtask
+
+  initial begin
+    __defaultClock = 1'b0;
+    rng = 32'hCAFEBABE;
+
+    for (i = 0; i < 40; i = i + 1) begin
+      rng = rng ^ (rng << 13);
+      rng = rng ^ (rng >> 17);
+      rng = rng ^ (rng << 5);
+
+      c   = rng[0];
+      sel = rng[2:1];
+      a   = rng[15:8];
+      b   = rng[23:16];
+
+      exp_ifelse = c ? (a + 8'd1) : (b + 8'd2);
+      exp_single = c ? a : 8'd0;
+      exp_init   = a + b;
+      case (sel)
+        2'b00: exp_case = a;
+        2'b01: exp_case = b;
+        2'b10: exp_case = a + b;
+        default: exp_case = a ^ b;
+      endcase
+
+      tick();
+      if (o_ifelse !== exp_ifelse) $display("FAIL i=%0d ifelse got=%h exp=%h", i, o_ifelse, exp_ifelse);
+      if (o_single !== exp_single) $display("FAIL i=%0d single got=%h exp=%h", i, o_single, exp_single);
+      if (o_init   !== exp_init)   $display("FAIL i=%0d init   got=%h exp=%h", i, o_init, exp_init);
+      if (o_case   !== exp_case)   $display("FAIL i=%0d case   got=%h exp=%h", i, o_case, exp_case);
+      $display("C %0d %h %h %h %h", i, o_ifelse, o_single, o_init, o_case);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "SeqLocalCond", tb);
+}
+
+// =============================================================================
+// 12. 2-Way Differential Simulation: Invalid/unmatched enum & 3-variant union
+// =============================================================================
+
+#[test]
+fn sim_invalid_unmatched_enum_and_union_encodings() {
+    let src = r#"
+enum TriEnum {
+  E0 = 0,
+  E1 = 1,
+  E2 = 2,
+}
+
+union TriUnion {
+  U0(Int(8)),
+  U1(Int(8)),
+  U2,
+}
+
+@top
+module InvalidEncodings(t: Timing) {
+  input e(t): TriEnum,
+  input u(t): TriUnion,
+  output o_enum(t): Int(8),
+  output o_union(t): Int(8),
+} {
+  comb {
+    o_enum = case e {
+      TriEnum.E0 => 8#8,
+      TriEnum.E1 => 16#8,
+      TriEnum.E2 => 24#8,
+    };
+    o_union = match u {
+      U0(v) => v + 1#8,
+      U1(v) => v + 2#8,
+      U2 => 99#8,
+    };
+  }
+}
+"#;
+
+    // TriEnum is 2 bits; TriUnion is {data[7:0], tag[1:0]} = 10 bits total.
+    let tb = r#"
+module tb;
+  logic [1:0] e;
+  logic [9:0] u;
+  logic [7:0] o_enum;
+  logic [7:0] o_union;
+  logic [31:0] rng;
+  logic [7:0] payload;
+  logic [1:0] tag;
+  logic [7:0] exp_enum, exp_union;
+  integer i;
+
+  InvalidEncodings dut (
+    .e(e), .u(u),
+    .o_enum(o_enum), .o_union(o_union)
+  );
+
+  initial begin
+    rng = 32'h87654321;
+
+    // Explicitly check invalid tag=3 and invalid enum=3 across 64 randomized payloads.
+    for (i = 0; i < 64; i = i + 1) begin
+      rng = rng ^ (rng << 13);
+      rng = rng ^ (rng >> 17);
+      rng = rng ^ (rng << 5);
+
+      payload = rng[7:0];
+      e   = (i < 16) ? 2'd3 : rng[9:8];
+      tag = (i < 16) ? 2'd3 : rng[11:10];
+      u   = {payload, tag};
+      #1;
+
+      case (e)
+        2'd0: exp_enum = 8'd8;
+        2'd1: exp_enum = 8'd16;
+        2'd2: exp_enum = 8'd24;
+        default: exp_enum = 8'd0;
+      endcase
+      case (tag)
+        2'd0: exp_union = payload + 8'd1;
+        2'd1: exp_union = payload + 8'd2;
+        2'd2: exp_union = 8'd99;
+        default: exp_union = 8'd0;
+      endcase
+
+      if (o_enum  !== exp_enum)  $display("FAIL i=%0d e=%0d got=%h exp=%h", i, e, o_enum, exp_enum);
+      if (o_union !== exp_union) $display("FAIL i=%0d tag=%0d payload=%h got=%h exp=%h", i, tag, payload, o_union, exp_union);
+      $display("U %0d %h %h", i, o_enum, o_union);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "InvalidEncodings", tb);
+}
+
+// =============================================================================
+// 13. 2-Way Differential Simulation: SV-keyword ports & `_t0` instance name
+// =============================================================================
+
+#[test]
+fn sim_sv_keyword_ports_and_t0_instance() {
+    let src = r#"
+module SubMod(t: Timing) {
+  input class(t): Int(8),
+  input event(t): Int(8),
+  output fork(t): Int(8),
+} {
+  assign fork = class + event;
+}
+
+@top
+module KeywordPorts(t: Timing) {
+  input class(t): Int(8),
+  input event(t): Int(8),
+  output fork(t): Int(8),
+} {
+  mod _t0 = SubMod(t);
+  assign _t0.class = class;
+  assign _t0.event = event;
+  assign fork = (_t0.fork >>> 1#4) + class;
+}
+"#;
+
+    // `class`, `event`, `fork` sanitize deterministically to `class_`, `event_`, `fork_`
+    // in both neo-sv and neo-firrtl.
+    let tb = r#"
+module tb;
+  logic [7:0] class_in, event_in, fork_out;
+  logic [31:0] rng;
+  logic signed [7:0] s_sub;
+  logic [7:0] sub_fork, shifted, exp_fork;
+  integer i;
+
+  KeywordPorts dut (
+    .class_(class_in),
+    .event_(event_in),
+    .fork_(fork_out)
+  );
+
+  initial begin
+    rng = 32'hA5A55A5A;
+    for (i = 0; i < 64; i = i + 1) begin
+      rng = rng ^ (rng << 13);
+      rng = rng ^ (rng >> 17);
+      rng = rng ^ (rng << 5);
+
+      class_in = rng[7:0];
+      event_in = rng[15:8];
+      #1;
+
+      sub_fork = class_in + event_in;
+      s_sub    = sub_fork;
+      shifted  = s_sub >>> 1;
+      exp_fork = shifted + class_in;
+
+      if (fork_out !== exp_fork)
+        $display("FAIL i=%0d class=%h event=%h got=%h exp=%h", i, class_in, event_in, fork_out, exp_fork);
+      $display("K %0d %h", i, fork_out);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "KeywordPorts", tb);
 }
