@@ -975,3 +975,76 @@ fn invalid_unary_plus_minus_emits_single_error_and_bitnot_is_not_mis_parsed_as_u
     );
     assert!(matches!(rhs.as_ref(), Expr::Ident(id) if id.name == "a"));
 }
+
+#[test]
+fn sized_literal_postfix_attaches_to_literal_not_width() {
+    let src = r#"
+module M(w: Pos) {
+  output a: Bits(16),
+  output b: Bits(8),
+  output c: Bits(4),
+  output d: Bits(w),
+  output e: Bits(16),
+} {
+  assign a = 0#8.zextend(16);
+  assign b = 1#4.repeat(2);
+  assign c = 0#8{3:0};
+  assign d = 0#w.castTo(Bits(w));
+  assign e = 0#(w + 1).zextend(16);
+}
+"#;
+    let parsed = parse_file(FileId(1), src);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let TopLevelItem::Module(m) = &parsed.ast.items[0] else {
+        panic!("expected module M");
+    };
+    let get_rhs = |idx: usize| -> &Expr {
+        let Stmt::Assign {
+            body: AssignBody::Expr(Expr::Assign { rhs, .. }),
+            ..
+        } = &m.body.stmts[idx]
+        else {
+            panic!("expected assign stmt #{idx}");
+        };
+        rhs
+    };
+
+    // 0#8.zextend(16) => Call { callee: FieldAccess { base: Some(Number { value: 0, width: Some(Number(8)) }), field: zextend }, ... }
+    match get_rhs(0) {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::FieldAccess { base: Some(base), field, .. } => {
+                assert!(matches!(field, FieldName::Named(id) if id.name == "zextend"));
+                assert!(matches!(base.as_ref(), Expr::Number { value: 0, width: Some(_), .. }));
+            }
+            other => panic!("expected FieldAccess callee, got {other:?}"),
+        },
+        other => panic!("expected Call, got {other:?}"),
+    }
+
+    // 0#8{3:0} => BitSelect { base: Number { value: 0, width: Some(Number(8)) }, ... }
+    assert!(matches!(
+        get_rhs(2),
+        Expr::BitSelect { base, .. }
+            if matches!(base.as_ref(), Expr::Number { value: 0, width: Some(_), .. })
+    ));
+
+    // 0#w.castTo(Bits(w))
+    assert!(matches!(
+        get_rhs(3),
+        Expr::Call { callee, .. }
+            if matches!(callee.as_ref(), Expr::FieldAccess { base: Some(b), field: FieldName::Named(id), .. }
+                if id.name == "castTo" && matches!(b.as_ref(), Expr::Number { value: 0, width: Some(_), .. }))
+    ));
+
+    // 0#(w + 1).zextend(16)
+    assert!(matches!(
+        get_rhs(4),
+        Expr::Call { callee, .. }
+            if matches!(callee.as_ref(), Expr::FieldAccess { base: Some(b), field: FieldName::Named(id), .. }
+                if id.name == "zextend" && matches!(b.as_ref(), Expr::Number { value: 0, width: Some(_), .. }))
+    ));
+}

@@ -1495,7 +1495,7 @@ impl Parser {
             let start_span = self.prev_span();
             Expr::Block(self.parse_block(start_span))
         } else {
-            self.parse_primary_atom(stop_at_brace)
+            self.parse_primary_atom()
         };
 
         // Postfix operations: `[i]`, `.field`, `.{ ... }`, `(args)`, `#(args)`, `{msb:lsb, ...}`
@@ -1694,7 +1694,7 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn parse_primary_atom(&mut self, stop_at_brace: bool) -> Expr {
+    fn parse_primary_atom(&mut self) -> Expr {
         let tok = self.advance();
         match tok.kind {
             TokenKind::Ident(name) => Expr::Ident(Ident::new(name, tok.span)),
@@ -1704,7 +1704,7 @@ impl Parser {
                         self.handle_depth_exceeded()
                     } else {
                         self.depth += 1;
-                        let inner = self.parse_inner_expression(stop_at_brace);
+                        let inner = self.parse_sized_literal_width();
                         self.depth -= 1;
                         inner
                     };
@@ -1729,6 +1729,36 @@ impl Parser {
             TokenKind::Invalid(_) => Expr::Error(tok.span),
             _ => {
                 self.unexpected_token(&tok, "expression");
+                Expr::Error(tok.span)
+            }
+        }
+    }
+
+    /// Parses the width expression following `#` in a sized literal such as
+    /// `0#8`, `1#w`, or `0#(w + 1)`. Only consumes a single atom or
+    /// parenthesized expression so trailing postfix operations like
+    /// `0#8.zextend(16)` or `0#8{3:0}` attach to the literal itself.
+    fn parse_sized_literal_width(&mut self) -> Expr {
+        if self.take_if_symbol(Symbol::LParen) {
+            let start_span = self.prev_span();
+            let inner = self.parse_expression();
+            self.require_symbol(Symbol::RParen);
+            return Expr::Paren {
+                expr: Box::new(inner),
+                span: self.span_from(start_span),
+            };
+        }
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Number(value) => Expr::Number {
+                value,
+                width: None,
+                span: tok.span,
+            },
+            TokenKind::Ident(name) => Expr::Ident(Ident::new(name, tok.span)),
+            TokenKind::Invalid(_) => Expr::Error(tok.span),
+            _ => {
+                self.unexpected_token(&tok, "width expression");
                 Expr::Error(tok.span)
             }
         }

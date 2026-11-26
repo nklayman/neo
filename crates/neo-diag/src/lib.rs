@@ -231,7 +231,7 @@ impl SourceFile {
             .get(line + 1)
             .copied()
             .unwrap_or(self.text.len());
-        let slice = &self.text[line_start..line_end];
+        let slice = self.text[line_start..line_end].trim_end_matches(['\r', '\n']);
         let mut units = 0usize;
         for (byte_idx, ch) in slice.char_indices() {
             if units >= utf16_col {
@@ -239,7 +239,7 @@ impl SourceFile {
             }
             units += ch.len_utf16();
         }
-        line_end
+        line_start + slice.len()
     }
 
     /// Returns the line text without trailing `\r` or `\n`.
@@ -503,5 +503,28 @@ mod tests {
         let off_d = mix.text.find('d').unwrap();
         assert_eq!(mix.line_col(off_d).line, 4);
         assert_eq!(mix.line_col(off_d).col, 0);
+    }
+
+    #[test]
+    fn offset_from_utf16_clamps_to_line_content_before_eol() {
+        let mut db = SourceDb::new();
+        let f = db.add_file("eol.neo", None, "abc\r\ndef\nghi\rjkl");
+        let sf = db.get(f).unwrap();
+
+        // Past EOL on CRLF line 0 ("abc\r\n") must stop at byte 3 (before '\r'), not byte 5 ('d').
+        assert_eq!(sf.offset_from_utf16(0, 3), 3);
+        assert_eq!(sf.offset_from_utf16(0, 99), 3);
+        assert_eq!(sf.line_col(sf.offset_from_utf16(0, 99)).line, 0);
+
+        // Past EOL on LF line 1 ("def\n") must stop at byte 8 (before '\n'), not byte 9 ('g').
+        assert_eq!(sf.offset_from_utf16(1, 99), 8);
+        assert_eq!(sf.line_col(sf.offset_from_utf16(1, 99)).line, 1);
+
+        // Past EOL on CR line 2 ("ghi\r") must stop at byte 12 (before '\r'), not byte 13 ('j').
+        assert_eq!(sf.offset_from_utf16(2, 99), 12);
+        assert_eq!(sf.line_col(sf.offset_from_utf16(2, 99)).line, 2);
+
+        // Final line without newline clamps to text.len().
+        assert_eq!(sf.offset_from_utf16(3, 99), sf.text.len());
     }
 }
