@@ -1,0 +1,893 @@
+use std::collections::HashMap;
+
+use neo_diag::{Diagnostic, Span};
+use neo_syntax::Expr;
+use neo_z3::{IntExpr, Validity};
+
+use crate::assign::AssignOutcome;
+use crate::checker::Checker;
+use crate::scope::Scope;
+use crate::timing::{TimingJoin, TimingVal};
+use crate::types::{
+    AssignPath, BoolMethodKind, BuiltinKind, InterfaceFieldInfo, InterfaceKind, InterfaceRefInfo,
+    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind, format_logic_ty,
+    interface_kind_eq, is_assignable_to,
+};
+
+impl Checker<'_> {
+    /// Constructs the default global scope containing all built-in functions, types, and constants.
+    pub(crate) fn make_global_scope(&self) -> Scope {
+        let mut scope = Scope::new();
+        scope.insert("Bits", MetaVal::BuiltinFn(BuiltinKind::Bits), None);
+        scope.insert("Int", MetaVal::BuiltinFn(BuiltinKind::Int), None);
+        scope.insert("Array", MetaVal::BuiltinFn(BuiltinKind::Array), None);
+        scope.insert("Clock", MetaVal::LogicType(LogicTy::Clock), None);
+        scope.insert("Option", MetaVal::BuiltinFn(BuiltinKind::Option), None);
+        scope.insert("Decoupled", MetaVal::BuiltinFn(BuiltinKind::Decoupled), None);
+        scope.insert("Tuple", MetaVal::BuiltinFn(BuiltinKind::Tuple), None);
+        scope.insert("clog2", MetaVal::BuiltinFn(BuiltinKind::Clog2), None);
+        scope.insert("Timing", MetaVal::BuiltinFn(BuiltinKind::Timing), None);
+        scope.insert("Reg", MetaVal::BuiltinFn(BuiltinKind::Reg), None);
+        scope.insert("true", MetaVal::Bool(self.ctx.bool_val(true)), None);
+        scope.insert("false", MetaVal::Bool(self.ctx.bool_val(false)), None);
+        scope
+    }
+
+    pub(crate) fn eval_builtin_call(
+        &mut self,
+        kind: BuiltinKind,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        match kind {
+            BuiltinKind::Bits => self.builtin_bits_or_int(false, args, call_span, scope),
+            BuiltinKind::Int => self.builtin_bits_or_int(true, args, call_span, scope),
+            BuiltinKind::Array => self.builtin_array(args, call_span, scope),
+            BuiltinKind::Option => self.builtin_option(args, call_span, scope),
+            BuiltinKind::Decoupled => self.builtin_decoupled(args, call_span, scope),
+            BuiltinKind::Tuple => self.builtin_tuple(args, scope),
+            BuiltinKind::Clog2 => self.builtin_clog2(args, call_span, scope),
+            BuiltinKind::Timing => self.builtin_timing(args, call_span),
+            BuiltinKind::Reg => self.builtin_reg(args, call_span, scope),
+            BuiltinKind::Connect => self.builtin_connect(args, call_span, scope),
+            BuiltinKind::UnionVariantCtor {
+                union_ty,
+                variant_name,
+                payload_ty,
+            } => self.builtin_union_ctor(union_ty, &variant_name, payload_ty, args, call_span, scope),
+            BuiltinKind::UIntMethod { value, method } => {
+                self.builtin_uint_method(value, method, args, call_span, scope)
+            }
+            BuiltinKind::BoolMethod { value, method } => {
+                self.builtin_bool_method(value, method, args, call_span)
+            }
+            BuiltinKind::LogicValMethod { receiver, method } => {
+                self.builtin_logic_method(*receiver, method, args, call_span, scope)
+            }
+        }
+    }
+
+    fn check_arg_count(&mut self, expected: usize, actual: usize, span: Span) -> bool {
+        if expected != actual {
+            self.emit_error(
+                "argument_count_mismatch",
+                span,
+                format!("Expected {expected} argument(s), but got {actual}."),
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn expect_uint_arg(&mut self, expr: &Expr, scope: &Scope) -> Option<IntExpr> {
+        match self.eval_expr(expr, scope, None) {
+            MetaVal::UInt(n) => Some(n),
+            MetaVal::Invalid => None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    expr.span(),
+                    format!("Expected `UInt`, but got `{}`.", other.kind_name()),
+                );
+                None
+            }
+        }
+    }
+
+    fn expect_logic_type_arg(&mut self, expr: &Expr, scope: &Scope) -> Option<LogicTy> {
+        match self.eval_expr(expr, scope, None) {
+            MetaVal::LogicType(ty) => Some(ty),
+            MetaVal::Invalid => None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    expr.span(),
+                    format!("Expected `LogicType`, but got `{}`.", other.kind_name()),
+                );
+                None
+            }
+        }
+    }
+
+    fn expect_logic_val_arg(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        hint: Option<&LogicTy>,
+    ) -> Option<LogicValInfo> {
+        match self.eval_expr(expr, scope, hint) {
+            MetaVal::LogicVal(val) => Some(val),
+            MetaVal::Invalid => None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    expr.span(),
+                    format!("Expected a logic value, but got `{}`.", other.kind_name()),
+                );
+                None
+            }
+        }
+    }
+
+    fn builtin_bits_or_int(
+        &mut self,
+        is_int: bool,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(w) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let zero = self.ctx.int_val(0);
+        if !self.require_valid(&w.ge(&zero), args[0].span(), "argument_invariant_error", || {
+            format!("Bit width `{w}` must be non-negative (>= 0).")
+        }) {
+            return MetaVal::Invalid;
+        }
+        if is_int {
+            MetaVal::LogicType(LogicTy::Int(w))
+        } else {
+            MetaVal::LogicType(LogicTy::Bits(w))
+        }
+    }
+
+    fn builtin_array(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if !self.check_arg_count(2, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let elem = self.expect_logic_type_arg(&args[0], scope);
+        let len = self.expect_uint_arg(&args[1], scope);
+        let (Some(elem), Some(len)) = (elem, len) else {
+            return MetaVal::Invalid;
+        };
+        let zero = self.ctx.int_val(0);
+        if !self.require_valid(
+            &len.ge(&zero),
+            args[1].span(),
+            "argument_invariant_error",
+            || format!("Array length `{len}` must be non-negative (>= 0)."),
+        ) {
+            return MetaVal::Invalid;
+        }
+        MetaVal::LogicType(LogicTy::Array {
+            elem: Box::new(elem),
+            len,
+        })
+    }
+
+    fn builtin_option(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(inner) = self.expect_logic_type_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        MetaVal::LogicType(LogicTy::Option(Box::new(inner)))
+    }
+
+    fn builtin_decoupled(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(inner) = self.expect_logic_type_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let mut fields = HashMap::new();
+        fields.insert(
+            "ready".to_string(),
+            InterfaceFieldInfo {
+                name: "ready".to_string(),
+                is_output: false,
+                ty: LogicTy::Bits(self.ctx.int_val(1)),
+                timing: TimingVal::Dynamic,
+                span: call_span,
+            },
+        );
+        fields.insert(
+            "req".to_string(),
+            InterfaceFieldInfo {
+                name: "req".to_string(),
+                is_output: true,
+                ty: LogicTy::Option(Box::new(inner.clone())),
+                timing: TimingVal::Dynamic,
+                span: call_span,
+            },
+        );
+        MetaVal::InterfaceRef(InterfaceRefInfo {
+            kind: InterfaceKind::Decoupled(Box::new(inner.clone())),
+            args: vec![TypeArg::LogicType(inner)],
+            fields,
+            field_order: vec!["ready".to_string(), "req".to_string()],
+        })
+    }
+
+    fn builtin_tuple(&mut self, args: &[Expr], scope: &Scope) -> MetaVal {
+        let mut elems = Vec::with_capacity(args.len());
+        let mut ok = true;
+        for arg in args {
+            match self.expect_logic_type_arg(arg, scope) {
+                Some(ty) => elems.push(ty),
+                None => ok = false,
+            }
+        }
+        if !ok {
+            return MetaVal::Invalid;
+        }
+        MetaVal::LogicType(LogicTy::Tuple(elems))
+    }
+
+    fn builtin_clog2(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(n) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let one = self.ctx.int_val(1);
+        if !self.require_valid(
+            &n.ge(&one),
+            args[0].span(),
+            "invalid_argument",
+            || format!("`clog2` requires an argument >= 1, got `{n}`."),
+        ) {
+            return MetaVal::Invalid;
+        }
+        MetaVal::UInt(self.clog2_with_axioms(&n))
+    }
+
+    fn builtin_timing(&mut self, args: &[Expr], call_span: Span) -> MetaVal {
+        if !self.check_arg_count(0, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let trigger = self.fresh_trigger();
+        MetaVal::Timing(TimingVal::SingleCycle {
+            trigger,
+            offset: self.ctx.int_val(0),
+        })
+    }
+
+    fn builtin_reg(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(val) = self.expect_logic_val_arg(&args[0], scope, None) else {
+            return MetaVal::Invalid;
+        };
+        let one = self.ctx.int_val(1);
+        MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, val.timing.add_cycles(&one)))
+    }
+
+    fn builtin_connect(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if self.in_logic_block {
+            self.emit_error(
+                "nested_logic_block",
+                call_span,
+                "`connect(...)` must be called at the top level of a module, not inside a `comb`/`seq` block.",
+            );
+        }
+        if !self.check_arg_count(2, args.len(), call_span) {
+            return MetaVal::Void;
+        }
+        let a = self.eval_expr(&args[0], scope, None);
+        let b = self.eval_expr(&args[1], scope, None);
+
+        let a_intf = match a {
+            MetaVal::InterfaceInst(info) => info,
+            MetaVal::Invalid => return MetaVal::Void,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    args[0].span(),
+                    format!(
+                        "Expected an interface instance in `connect`, but got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Void;
+            }
+        };
+        let b_intf = match b {
+            MetaVal::InterfaceInst(info) => info,
+            MetaVal::Invalid => return MetaVal::Void,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    args[1].span(),
+                    format!(
+                        "Expected an interface instance in `connect`, but got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Void;
+            }
+        };
+
+        match interface_kind_eq(
+            &a_intf.kind,
+            &a_intf.args,
+            &b_intf.kind,
+            &b_intf.args,
+            &self.solver,
+        ) {
+            Validity::Valid => {}
+            Validity::Invalid => {
+                self.emit_error(
+                    "connect_type_mismatch",
+                    call_span,
+                    "Cannot connect interfaces of different types or parameter arguments.",
+                );
+                return MetaVal::Void;
+            }
+            Validity::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    call_span,
+                    "Z3 solver could not prove the connected interfaces have equal parameters.",
+                );
+                return MetaVal::Void;
+            }
+        }
+
+        if a_intf.effective_is_consumer() == b_intf.effective_is_consumer() {
+            self.emit_error(
+                "connect_same_direction",
+                call_span,
+                format!(
+                    "Cannot connect `{}` and `{}`: both have the same effective interface direction.",
+                    a_intf.inst_name, b_intf.inst_name
+                ),
+            );
+            return MetaVal::Void;
+        }
+
+        // Mark all assignable fields on both sides as driven in the active module's assign tracker.
+        let mut paths = Vec::new();
+        for intf in [&a_intf, &b_intf] {
+            for field_name in &intf.field_order {
+                let field = &intf.fields[field_name];
+                if intf.field_is_assignable(field) {
+                    paths.push(AssignPath::interface_field(
+                        intf.inst_id,
+                        intf.inst_name.clone(),
+                        field.name.clone(),
+                    ));
+                }
+            }
+        }
+
+        if let Some(mut tracker) = self.active_module_assigns.take() {
+            for path in paths {
+                match tracker.record(path.clone(), &self.solver) {
+                    AssignOutcome::Ok => {}
+                    AssignOutcome::Conflict => {
+                        self.emit_error(
+                            "multi_assignment",
+                            call_span,
+                            format!(
+                                "Interface signal `{}` may have already been assigned.",
+                                path.display_name()
+                            ),
+                        );
+                    }
+                    AssignOutcome::SolverUnknown => {
+                        self.emit_error(
+                            "solver_unknown",
+                            call_span,
+                            format!(
+                                "Z3 solver could not prove `{}` is disjoint from prior assignments.",
+                                path.display_name()
+                            ),
+                        );
+                    }
+                }
+            }
+            self.active_module_assigns = Some(tracker);
+        }
+
+        MetaVal::Void
+    }
+
+    fn builtin_union_ctor(
+        &mut self,
+        union_ty: LogicTy,
+        variant_name: &str,
+        payload_ty: LogicTy,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(val) = self.expect_logic_val_arg(&args[0], scope, Some(&payload_ty)) else {
+            return MetaVal::Invalid;
+        };
+        match is_assignable_to(&val.ty, &payload_ty, &self.solver) {
+            Validity::Valid => {}
+            Validity::Invalid => {
+                let exp_str = format_logic_ty(&payload_ty, &self.decls);
+                let act_str = format_logic_ty(&val.ty, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    args[0].span(),
+                    format!(
+                        "Variant `{variant_name}` expects payload type `{exp_str}`, but got `{act_str}`."
+                    ),
+                );
+            }
+            Validity::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    args[0].span(),
+                    format!("Z3 solver could not verify payload type for variant `{variant_name}`."),
+                );
+            }
+        }
+        MetaVal::LogicVal(LogicValInfo::rvalue(union_ty, val.timing))
+    }
+
+    fn builtin_uint_method(
+        &mut self,
+        value: IntExpr,
+        method: UIntMethodKind,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(w) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let zero = self.ctx.int_val(0);
+        if !self.require_valid(&w.ge(&zero), args[0].span(), "argument_invariant_error", || {
+            format!("Bit width `{w}` must be non-negative (>= 0).")
+        }) {
+            return MetaVal::Invalid;
+        }
+        if let Some(v) = value.as_i64()
+            && v > 0
+        {
+            let req = (64 - (v as u64).leading_zeros()) as i64;
+            self.warn_if_truncated(v as u128, req, &w, call_span);
+        }
+        let ty = match method {
+            UIntMethodKind::ToBits => LogicTy::Bits(w),
+            UIntMethodKind::ToInt => LogicTy::Int(w),
+        };
+        MetaVal::LogicVal(LogicValInfo::rvalue(ty, TimingVal::Constant))
+    }
+
+    fn builtin_bool_method(
+        &mut self,
+        _value: neo_z3::BoolExpr,
+        method: BoolMethodKind,
+        args: &[Expr],
+        call_span: Span,
+    ) -> MetaVal {
+        match method {
+            BoolMethodKind::ToBits => {
+                if !self.check_arg_count(0, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                MetaVal::LogicVal(LogicValInfo::rvalue(
+                    LogicTy::Bits(self.ctx.int_val(1)),
+                    TimingVal::Constant,
+                ))
+            }
+        }
+    }
+
+    fn builtin_logic_method(
+        &mut self,
+        receiver: LogicValInfo,
+        method: ValueMethodKind,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        match method {
+            ValueMethodKind::CastTo => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let Some(target_ty) = self.expect_logic_type_arg(&args[0], scope) else {
+                    return MetaVal::Invalid;
+                };
+                if matches!(receiver.ty, LogicTy::Invalid) || matches!(target_ty, LogicTy::Invalid)
+                {
+                    return MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing));
+                }
+                let src_w = self.compute_bit_width(&receiver.ty);
+                let dst_w = self.compute_bit_width(&target_ty);
+                if let (Some(sw), Some(dw)) = (src_w, dst_w) {
+                    let src_name = format_logic_ty(&receiver.ty, &self.decls);
+                    let dst_name = format_logic_ty(&target_ty, &self.decls);
+                    self.require_valid(&sw.eq(&dw), call_span, "type_mismatch", || {
+                        format!(
+                            "Cannot `castTo`: width of `{src_name}` ({sw}) does not match width of `{dst_name}` ({dw})."
+                        )
+                    });
+                }
+                MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing))
+            }
+            ValueMethodKind::Repeat => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let Some(n) = self.expect_uint_arg(&args[0], scope) else {
+                    return MetaVal::Invalid;
+                };
+                let (w, is_int) = match &receiver.ty {
+                    LogicTy::Bits(w) => (w.clone(), false),
+                    LogicTy::Int(w) => (w.clone(), true),
+                    LogicTy::Invalid => return MetaVal::Invalid,
+                    _ => unreachable!("repeat only bound on Bits/Int"),
+                };
+                let one = self.ctx.int_val(1);
+                if !self.require_valid(
+                    &w.ge(&one),
+                    call_span,
+                    "argument_invariant_error",
+                    || format!("`repeat` requires receiver width `{w}` >= 1."),
+                ) {
+                    return MetaVal::Invalid;
+                }
+                if !self.require_valid(
+                    &n.ge(&one),
+                    args[0].span(),
+                    "argument_invariant_error",
+                    || format!("`repeat` count `{n}` must be at least 1."),
+                ) {
+                    return MetaVal::Invalid;
+                }
+                let res_w = w.mul(&n).simplify();
+                let ty = if is_int {
+                    LogicTy::Int(res_w)
+                } else {
+                    LogicTy::Bits(res_w)
+                };
+                MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
+            }
+            ValueMethodKind::ZExtend => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let Some(w2) = self.expect_uint_arg(&args[0], scope) else {
+                    return MetaVal::Invalid;
+                };
+                let (w, is_int) = match &receiver.ty {
+                    LogicTy::Bits(w) => (w.clone(), false),
+                    LogicTy::Int(w) => (w.clone(), true),
+                    LogicTy::Invalid => return MetaVal::Invalid,
+                    _ => unreachable!("zextend only bound on Bits/Int"),
+                };
+                self.require_valid(
+                    &w2.ge(&w),
+                    args[0].span(),
+                    "argument_invariant_error",
+                    || format!("`zextend` target width `{w2}` must be >= source width `{w}`."),
+                );
+                let ty = if is_int {
+                    LogicTy::Int(w2)
+                } else {
+                    LogicTy::Bits(w2)
+                };
+                MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
+            }
+            ValueMethodKind::SExtend => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let Some(w2) = self.expect_uint_arg(&args[0], scope) else {
+                    return MetaVal::Invalid;
+                };
+                let w = match &receiver.ty {
+                    LogicTy::Int(w) => w.clone(),
+                    LogicTy::Invalid => return MetaVal::Invalid,
+                    _ => unreachable!("sextend only bound on Int"),
+                };
+                let one = self.ctx.int_val(1);
+                self.require_valid(
+                    &w.ge(&one),
+                    call_span,
+                    "argument_invariant_error",
+                    || format!("`sextend` requires source width `{w}` >= 1."),
+                );
+                self.require_valid(
+                    &w2.ge(&w),
+                    args[0].span(),
+                    "argument_invariant_error",
+                    || format!("`sextend` target width `{w2}` must be >= source width `{w}`."),
+                );
+                MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w2), receiver.timing))
+            }
+            ValueMethodKind::AsInt => {
+                if !self.check_arg_count(0, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let ty = match &receiver.ty {
+                    LogicTy::Bits(w) | LogicTy::Int(w) => LogicTy::Int(w.clone()),
+                    LogicTy::Invalid => LogicTy::Invalid,
+                    _ => unreachable!("asInt only bound on Bits/Int"),
+                };
+                MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
+            }
+            ValueMethodKind::Slt
+            | ValueMethodKind::Slte
+            | ValueMethodKind::Sgt
+            | ValueMethodKind::Sgte => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let w = match &receiver.ty {
+                    LogicTy::Int(w) => w.clone(),
+                    LogicTy::Invalid => return MetaVal::Invalid,
+                    _ => unreachable!("signed comparisons only bound on Int"),
+                };
+                let Some(other) = self.expect_logic_val_arg(&args[0], scope, Some(&receiver.ty))
+                else {
+                    return MetaVal::Invalid;
+                };
+                let one = self.ctx.int_val(1);
+                self.require_valid(
+                    &w.ge(&one),
+                    call_span,
+                    "argument_invariant_error",
+                    || format!("Signed comparison requires width `{w}` >= 1."),
+                );
+                match &other.ty {
+                    LogicTy::Int(w2) => {
+                        self.require_valid(&w.eq(w2), args[0].span(), "type_mismatch", || {
+                            format!(
+                                "Signed comparison requires equal widths, got `Int({w})` and `Int({w2})`."
+                            )
+                        });
+                    }
+                    LogicTy::Invalid => {}
+                    _ => {
+                        let got = format_logic_ty(&other.ty, &self.decls);
+                        self.emit_error(
+                            "type_mismatch",
+                            args[0].span(),
+                            format!("Signed comparison expects `Int({w})`, but got `{got}`."),
+                        );
+                    }
+                }
+                let timing = self.join_timings(&receiver.timing, &other.timing, call_span);
+                MetaVal::LogicVal(LogicValInfo::rvalue(
+                    LogicTy::Bits(self.ctx.int_val(1)),
+                    timing,
+                ))
+            }
+            ValueMethodKind::Select => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let (elem_ty, len) = match receiver.ty {
+                    LogicTy::Array { elem, len } => (*elem, len),
+                    LogicTy::Invalid => return MetaVal::Invalid,
+                    _ => unreachable!("select only bound on Array"),
+                };
+                let one = self.ctx.int_val(1);
+                if !self.require_valid(
+                    &len.ge(&one),
+                    call_span,
+                    "argument_invariant_error",
+                    || format!("`select` requires non-empty array (length `{len}` >= 1)."),
+                ) {
+                    return MetaVal::Invalid;
+                }
+                let expected_idx_w = self.clog2_with_axioms(&len);
+                let hint = LogicTy::Bits(expected_idx_w.clone());
+                let Some(idx_val) = self.expect_logic_val_arg(&args[0], scope, Some(&hint)) else {
+                    return MetaVal::Invalid;
+                };
+                match &idx_val.ty {
+                    LogicTy::Bits(w) | LogicTy::Int(w) => {
+                        self.require_valid(
+                            &w.eq(&expected_idx_w),
+                            args[0].span(),
+                            "type_mismatch",
+                            || {
+                                format!(
+                                    "`select` index must have width `clog2({len})` ({expected_idx_w}), got `{w}`."
+                                )
+                            },
+                        );
+                    }
+                    LogicTy::Invalid => {}
+                    other => {
+                        let got = format_logic_ty(other, &self.decls);
+                        self.emit_error(
+                            "type_mismatch",
+                            args[0].span(),
+                            format!(
+                                "`select` index must be `Bits({expected_idx_w})` or `Int({expected_idx_w})`, got `{got}`."
+                            ),
+                        );
+                    }
+                }
+                let timing = self.join_timings(&receiver.timing, &idx_val.timing, call_span);
+                MetaVal::LogicVal(LogicValInfo::rvalue(elem_ty, timing))
+            }
+            ValueMethodKind::Map => {
+                if !self.check_arg_count(1, args.len(), call_span) {
+                    return MetaVal::Invalid;
+                }
+                let (elem_ty, len) = match receiver.ty {
+                    LogicTy::Array { elem, len } => (*elem, len),
+                    LogicTy::Invalid => return MetaVal::Invalid,
+                    _ => unreachable!("map only bound on Array"),
+                };
+                let fn_val = match self.eval_expr(&args[0], scope, None) {
+                    MetaVal::LogicFn(info) => info,
+                    MetaVal::Invalid => return MetaVal::Invalid,
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            args[0].span(),
+                            format!(
+                                "`Array.map` expects a logic function, but got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        return MetaVal::Invalid;
+                    }
+                };
+                if !fn_val.external_assigns.is_empty() {
+                    self.emit_error(
+                        "invalid_map_function",
+                        args[0].span(),
+                        "Function passed to `Array.map` cannot perform external assignments.",
+                    );
+                }
+                if fn_val.inputs.len() != 1 {
+                    self.emit_error(
+                        "argument_count_mismatch",
+                        args[0].span(),
+                        format!(
+                            "Function passed to `Array.map` must take exactly 1 input, got {}.",
+                            fn_val.inputs.len()
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                }
+                let Some(out_param) = fn_val.output else {
+                    self.emit_error(
+                        "missing_return",
+                        args[0].span(),
+                        "Function passed to `Array.map` must declare an output.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                let in_param = &fn_val.inputs[0];
+                match is_assignable_to(&elem_ty, &in_param.ty, &self.solver) {
+                    Validity::Valid => {}
+                    Validity::Invalid => {
+                        let e_str = format_logic_ty(&elem_ty, &self.decls);
+                        let p_str = format_logic_ty(&in_param.ty, &self.decls);
+                        self.emit_error(
+                            "type_mismatch",
+                            in_param.span,
+                            format!(
+                                "`Array.map` function input expects `{p_str}`, incompatible with element type `{e_str}`."
+                            ),
+                        );
+                    }
+                    Validity::Unknown => {
+                        self.emit_error(
+                            "solver_unknown",
+                            in_param.span,
+                            "Z3 solver could not verify `Array.map` input element type.",
+                        );
+                    }
+                }
+                match in_param.timing.can_assign_from(&receiver.timing, &self.solver) {
+                    Validity::Valid => {}
+                    Validity::Invalid => {
+                        self.emit_error(
+                            "timing_mismatch",
+                            in_param.span,
+                            format!(
+                                "`Array.map` function input timing `{}` cannot accept array timing `{}`.",
+                                in_param.timing, receiver.timing
+                            ),
+                        );
+                    }
+                    Validity::Unknown => {
+                        self.emit_error(
+                            "solver_unknown",
+                            in_param.span,
+                            "Z3 solver could not verify `Array.map` input timing.",
+                        );
+                    }
+                }
+                MetaVal::LogicVal(LogicValInfo::rvalue(
+                    LogicTy::Array {
+                        elem: Box::new(out_param.ty),
+                        len,
+                    },
+                    out_param.timing,
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn join_timings(&mut self, a: &TimingVal, b: &TimingVal, span: Span) -> TimingVal {
+        match TimingVal::join(a, b, &self.solver) {
+            TimingJoin::Joined(t) => t,
+            TimingJoin::Mismatch => {
+                self.emit_error(
+                    "timing_mismatch",
+                    span,
+                    format!("Incompatible timings `{a}` and `{b}`."),
+                );
+                TimingVal::Invalid
+            }
+            TimingJoin::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    span,
+                    format!("Z3 solver could not prove timings `{a}` and `{b}` compatible."),
+                );
+                TimingVal::Invalid
+            }
+        }
+    }
+
+    pub(crate) fn warn_if_truncated(&mut self, value: u128, req_bits: i64, w: &IntExpr, span: Span) {
+        if req_bits == 0 {
+            return;
+        }
+        if let Some(concrete_w) = w.as_i64() {
+            if concrete_w < req_bits {
+                self.diagnostics.push(Diagnostic::warning(
+                    "truncated_constant",
+                    span,
+                    format!(
+                        "Constant `{value}` requires {req_bits} bit(s) and will be truncated to width {concrete_w}."
+                    ),
+                ));
+            }
+        } else {
+            let req = self.ctx.int_val(req_bits);
+            if self.solver.check_validity(&w.ge(&req)) != Validity::Valid {
+                self.diagnostics.push(Diagnostic::warning(
+                    "possible_truncated_constant",
+                    span,
+                    format!(
+                        "Constant `{value}` requires {req_bits} bit(s) and may be truncated to symbolic width `{w}`."
+                    ),
+                ));
+            }
+        }
+    }
+}

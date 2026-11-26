@@ -1,0 +1,1255 @@
+use std::path::{Path, PathBuf};
+
+use neo_check::{CheckOptions, CheckedProgram, check_program, check_program_with_options};
+use neo_diag::{DiagnosticFormatter, Severity};
+use neo_workspace::{MemorySourceProvider, PhysicalSourceProvider, Workspace};
+
+fn check_single(src: &str) -> CheckedProgram {
+    check_single_with_opts(src, &CheckOptions::default())
+}
+
+fn check_single_with_opts(src: &str, opts: &CheckOptions) -> CheckedProgram {
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program failed");
+    check_program_with_options(&prog, opts)
+}
+
+fn check_multi(files: &[(&str, &str)], entry: &str) -> CheckedProgram {
+    let mut provider = MemorySourceProvider::new();
+    for (path, text) in files {
+        provider = provider.with_file(path, *text);
+    }
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(Path::new(entry), Path::new("/proj/src"), &provider)
+        .expect("load_program failed");
+    check_program(&prog)
+}
+
+fn error_codes(checked: &CheckedProgram) -> Vec<&'static str> {
+    checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.code)
+        .collect()
+}
+
+fn warning_codes(checked: &CheckedProgram) -> Vec<&'static str> {
+    checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .map(|d| d.code)
+        .collect()
+}
+
+// =============================================================================
+// 1. All 17 `.neo` files in `/workspaces/neo-rust/examples/simple/`
+// =============================================================================
+
+#[test]
+fn all_17_simple_examples_check_with_zero_errors() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let examples_dir = manifest_dir
+        .ancestors()
+        .nth(2)
+        .expect("repo root")
+        .join("examples/simple");
+
+    let mut neo_files = Vec::new();
+    collect_neo_files(&examples_dir, &mut neo_files);
+    neo_files.sort();
+    assert_eq!(
+        neo_files.len(),
+        17,
+        "Expected 17 .neo files in {}, found {}: {:?}",
+        examples_dir.display(),
+        neo_files.len(),
+        neo_files
+    );
+
+    let provider = PhysicalSourceProvider;
+    for file_path in &neo_files {
+        let mut ws = Workspace::new();
+        let (_cfg, prog) = ws
+            .load_project(file_path, &provider, None)
+            .unwrap_or_else(|e| panic!("Failed to load {}: {e}", file_path.display()));
+        let checked = check_program(&prog);
+        let errors: Vec<_> = checked
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        if !errors.is_empty() {
+            let fmt = DiagnosticFormatter::new(false);
+            let rendered = fmt.format_all(
+                &errors.into_iter().cloned().collect::<Vec<_>>(),
+                ws.source_db(),
+            );
+            panic!(
+                "Example {} failed with error diagnostics:\n{rendered}",
+                file_path.display()
+            );
+        }
+    }
+}
+
+fn collect_neo_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read_dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_neo_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("neo") {
+            out.push(path);
+        }
+    }
+}
+
+// =============================================================================
+// 2. Z3 `where` invariants pass / fail & solver scope cleanup
+// =============================================================================
+
+#[test]
+fn where_invariant_pass_and_fail() {
+    let ok = check_single(
+        r#"
+module AddWidths(a: Pos, b: Pos, total: Pos)
+  where total: total == a + b {
+  input x: Bits(a),
+  input y: Bits(b),
+  output z: Bits(total),
+} {
+  assign z = x ## y;
+}
+
+@top
+module Top() {} {
+  mod ok = AddWidths(4, 8, 12);
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    let fail = check_single(
+        r#"
+module AddWidths(a: Pos, b: Pos, total: Pos)
+  where total: total == a + b {
+  input x: Bits(a),
+  input y: Bits(b),
+  output z: Bits(total),
+} {
+  assign z = x ## y;
+}
+
+@top
+module Top() {} {
+  mod bad = AddWidths(4, 8, 10);
+}
+"#,
+    );
+    assert!(
+        error_codes(&fail).contains(&"argument_invariant_error"),
+        "{:?}",
+        fail.diagnostics
+    );
+}
+
+#[test]
+fn where_assumptions_do_not_leak_between_declarations() {
+    let checked = check_single(
+        r#"
+module First(n: Pos) where n: n >= 16 {
+  input a: Bits(n),
+  output b: Bits(16),
+} {
+  assign b = a{15:0};
+}
+
+module Second(n: Pos) {
+  input a: Bits(n),
+  output b: Bits(16),
+} {
+  assign b = a{15:0};
+}
+"#,
+    );
+    assert!(
+        error_codes(&checked).contains(&"select_out_of_bounds"),
+        "Assumptions from First leaked into Second: {:?}",
+        checked.diagnostics
+    );
+}
+
+// =============================================================================
+// 3. Array bounds & `.select` pass / fail
+// =============================================================================
+
+#[test]
+fn array_bounds_pass_and_fail() {
+    let ok = check_single(
+        r#"
+module ArrOk(len: Pos) where len: len >= 4 {
+  input x: Int(8),
+  output y: Int(8),
+} {
+  logic a: Array(Int(8), len);
+  assign a[0] = x;
+  assign a[3] = x;
+  assign y = a[len - 1];
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    let fail = check_single(
+        r#"
+module ArrFail(len: UInt) {
+  output y: Int(8),
+} {
+  logic a: Array(Int(8), 4);
+  assign y = a[4];
+}
+"#,
+    );
+    assert!(
+        error_codes(&fail).contains(&"index_out_of_bounds"),
+        "{:?}",
+        fail.diagnostics
+    );
+
+    // Array.select with len == 1 requires 0-bit index, len == 8 requires 3-bit index
+    let select_ok = check_single(
+        r#"
+module Sel(t: Timing) {
+  input arr1(t): Array(Bits(8), 1),
+  input idx0(t): Bits(0),
+  input arr8(t): Array(Bits(8), 8),
+  input idx3(t): Bits(3),
+  output o1(t): Bits(8),
+  output o8(t): Bits(8),
+} {
+  assign o1 = arr1.select(idx0);
+  assign o8 = arr8.select(idx3);
+}
+"#,
+    );
+    assert!(
+        error_codes(&select_ok).is_empty(),
+        "{:?}",
+        select_ok.diagnostics
+    );
+
+    let select_bad = check_single(
+        r#"
+module SelBad(t: Timing) {
+  input arr8(t): Array(Bits(8), 8),
+  input idx4(t): Bits(4),
+  output o8(t): Bits(8),
+} {
+  assign o8 = arr8.select(idx4);
+}
+"#,
+    );
+    assert!(
+        error_codes(&select_bad).contains(&"type_mismatch"),
+        "{:?}",
+        select_bad.diagnostics
+    );
+}
+
+// =============================================================================
+// 4. `seq` +1 cycle timing, clocks, and `comb` vs `seq` missing `else`
+// =============================================================================
+
+#[test]
+fn seq_timing_plus_one_pass_and_fail_and_clock_validation() {
+    let ok = check_single(
+        r#"
+module SeqOk(t: Timing) {
+  input clk(*): Clock,
+  input en(t),
+  input d(t): Int(16),
+  output q(t + 1): Int(16),
+} {
+  seq clk {
+    logic tmp(t): Int(16) = d + 1#16;
+    if en {
+      q = tmp;
+    }
+  }
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    // Assigning `t` signal into `t` output inside `seq` fails (seq produces `t + 1`)
+    let bad_timing = check_single(
+        r#"
+module SeqBadTiming(t: Timing) {
+  input d(t): Int(16),
+  output q(t): Int(16),
+} {
+  seq {
+    q = d;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_timing).contains(&"timing_mismatch"),
+        "{:?}",
+        bad_timing.diagnostics
+    );
+
+    // Non-Clock passed to `seq` fails
+    let bad_clk = check_single(
+        r#"
+module SeqBadClk(t: Timing) {
+  input not_clk(t): Bits(1),
+  input d(t): Int(8),
+  output q(t + 1): Int(8),
+} {
+  seq not_clk {
+    q = d;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_clk).contains(&"invalid_clock"),
+        "{:?}",
+        bad_clk.diagnostics
+    );
+
+    // Dynamic into SingleCycle is forbidden (Q6)
+    let dyn_into_sc = check_single(
+        r#"
+module DynFail(t: Timing) {
+  input d(*): Int(8),
+  output o(t): Int(8),
+} {
+  assign o = d;
+}
+"#,
+    );
+    assert!(
+        error_codes(&dyn_into_sc).contains(&"timing_mismatch"),
+        "{:?}",
+        dyn_into_sc.diagnostics
+    );
+}
+
+#[test]
+fn comb_missing_else_errors_while_seq_missing_else_succeeds() {
+    let comb_missing = check_single(
+        r#"
+module CombLatch(t: Timing) {
+  input sel(t),
+  input a(t): Int(8),
+  output out(t): Int(8),
+} {
+  comb {
+    if sel {
+      out = a;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_missing).contains(&"inconsistent_conditional_assignments"),
+        "{:?}",
+        comb_missing.diagnostics
+    );
+
+    let seq_hold = check_single(
+        r#"
+module SeqHold(t: Timing) {
+  input sel(t),
+  input a(t): Int(8),
+  output out(t + 1): Int(8),
+} {
+  seq {
+    if sel {
+      out = a;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&seq_hold).is_empty(),
+        "{:?}",
+        seq_hold.diagnostics
+    );
+}
+
+// =============================================================================
+// 5. `match` exhaustiveness, unknown variant, duplicate arm, payload checks
+// =============================================================================
+
+#[test]
+fn match_exhaustiveness_and_variant_errors() {
+    let non_exhaustive = check_single(
+        r#"
+union U {
+  A,
+  B(Int(8)),
+  C(Bits(4)),
+}
+module M(t: Timing) {
+  input x(t): U,
+  output out(t): Int(8),
+} {
+  comb {
+    out = match x {
+      A => 0#8,
+      B(v) => v,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&non_exhaustive).contains(&"non_exhaustive_match"),
+        "{:?}",
+        non_exhaustive.diagnostics
+    );
+
+    let wildcard_ok = check_single(
+        r#"
+union U {
+  A,
+  B(Int(8)),
+  C(Bits(4)),
+}
+module M(t: Timing) {
+  input x(t): U,
+  output out(t): Int(8),
+} {
+  comb {
+    out = match x {
+      B(v) => v,
+      _ => 0#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&wildcard_ok).is_empty(),
+        "{:?}",
+        wildcard_ok.diagnostics
+    );
+
+    let unknown_var = check_single(
+        r#"
+union U {
+  A,
+  B(Int(8)),
+}
+module M(t: Timing) {
+  input x(t): U,
+  output out(t): Int(8),
+} {
+  comb {
+    out = match x {
+      A => 0#8,
+      B(v) => v,
+      Z => 1#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&unknown_var).contains(&"unknown_variant"),
+        "{:?}",
+        unknown_var.diagnostics
+    );
+
+    let empty_u = check_single("union Empty {}");
+    assert!(
+        error_codes(&empty_u).contains(&"empty_union"),
+        "{:?}",
+        empty_u.diagnostics
+    );
+}
+
+// =============================================================================
+// 6. Option, Decoupled, Tuple, Ternary, Clock, castTo, sextend, slt, width, etc.
+// =============================================================================
+
+#[test]
+fn builtins_option_decoupled_tuple_ternary_methods_and_width() {
+    let checked = check_single(
+        r#"
+struct Pair {
+  lo: Bits(4),
+  hi: Bits(4),
+}
+
+module Builtins(t: Timing) {
+  input clk(*): Clock,
+  input sel(t),
+  input x(t): Int(8),
+  input y(t): Int(8),
+  input opt(t): Option(Int(8)),
+  provides bus: Decoupled(Int(8)),
+  output out_ext(t): Int(16),
+  output out_zext(t): Int(16),
+  output out_cmp(t),
+  output out_tern(t): Int(8),
+  output out_cast(t): Pair,
+  output out_tup(t): Tuple(Int(8), Bits(1)),
+  output out_opt(t): Int(8),
+  output out_bits(t): Bits(Pair.width),
+} {
+  let w = Option(Int(8)).width;
+  logic opt_bits: Bits(w) = Option(Int(8)).Valid(5#8).castTo(Bits(w));
+  logic inv_opt: Option(Int(8)) = Option(Int(8)).Invalid;
+  logic inv_opt2: Option(Int(8)) = .Invalid();
+  logic from_nat: Bits(8) = (10).toBits(8);
+  logic from_bool: Bits(1) = true.toBits();
+  logic bs: Bits(4) = "0101";
+  logic rep: Bits(8) = bs.repeat(2);
+  let dup = (n) => n + n;
+  logic doubled: Bits(dup(4)) = rep;
+
+  assign {
+    out_ext = x.sextend(16);
+    out_zext = x.zextend(16);
+    out_cmp = x.slt(y) && (x.slte(y) || x.sgt(y)) && x.sgte(y);
+    out_tern = sel ? x : y;
+    out_cast = x.castTo(Pair);
+    out_tup = (x, sel);
+    out_bits = x.castTo(Bits(Pair.width));
+    bus.req = opt;
+  }
+
+  comb {
+    out_opt = match opt {
+      Valid(v) => v,
+      Invalid => 0#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&checked).is_empty(),
+        "Unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    // `castTo` with mismatched bit width must error
+    let bad_cast = check_single(
+        r#"
+module BadCast(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Bits(16),
+} {
+  assign y = x.castTo(Bits(16));
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_cast).contains(&"type_mismatch"),
+        "{:?}",
+        bad_cast.diagnostics
+    );
+
+    // Logical `&&` requires width-1 operands on BOTH sides
+    let bad_and = check_single(
+        r#"
+module BadAnd(t: Timing) {
+  input a(t): Bits(1),
+  input b(t): Bits(4),
+  output out(t),
+} {
+  assign out = a && b;
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_and).contains(&"type_mismatch"),
+        "{:?}",
+        bad_and.diagnostics
+    );
+
+    // Truncated constant is a WARNING, not an error!
+    let trunc = check_single(
+        r#"
+module Trunc() {
+  output out: Int(4),
+} {
+  assign out = 255#4;
+}
+"#,
+    );
+    assert!(error_codes(&trunc).is_empty(), "{:?}", trunc.diagnostics);
+    assert!(
+        warning_codes(&trunc).contains(&"truncated_constant"),
+        "{:?}",
+        trunc.diagnostics
+    );
+}
+
+// =============================================================================
+// 7. `connect` passthrough vs same-direction error
+// =============================================================================
+
+#[test]
+fn connect_passthrough_ok_and_same_direction_error() {
+    let ok = check_single(
+        r#"
+interface Bus(t: Timing) {
+  input req(t): Bits(8),
+  output resp(t): Bits(8),
+}
+
+module Leaf(t: Timing) {
+  provides b: Bus(t),
+} {
+  assign b.resp = b.req;
+}
+
+module Wrapper(t: Timing) {
+  provides b: Bus(t),
+} {
+  mod leaf = Leaf(t);
+  connect(leaf.b, b);
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    // Two providers connected together -> `connect_same_direction`
+    let bad_same_dir = check_single(
+        r#"
+interface Bus(t: Timing) {
+  input req(t): Bits(8),
+  output resp(t): Bits(8),
+}
+
+module Leaf(t: Timing) {
+  provides b: Bus(t),
+} {
+  assign b.resp = b.req;
+}
+
+module Top(t: Timing) {} {
+  mod l1 = Leaf(t);
+  mod l2 = Leaf(t);
+  connect(l1.b, l2.b);
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_same_dir).contains(&"connect_same_direction"),
+        "{:?}",
+        bad_same_dir.diagnostics
+    );
+
+    // Self-connection `connect(a, a)` -> `connect_same_direction`
+    let bad_self = check_single(
+        r#"
+interface Bus(t: Timing) {
+  input req(t): Bits(8),
+  output resp(t): Bits(8),
+}
+module M(t: Timing) {
+  provides a: Bus(t),
+} {
+  connect(a, a);
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_self).contains(&"connect_same_direction"),
+        "{:?}",
+        bad_self.diagnostics
+    );
+}
+
+// =============================================================================
+// 8. Imports: `private_import`, `unknown_import`, no cascading `unknown_identifier`
+// =============================================================================
+
+#[test]
+fn private_and_unknown_imports_report_clean_diagnostics_without_cascades() {
+    let checked = check_multi(
+        &[
+            (
+                "/proj/src/lib.neo",
+                "pub enum PubE { A = 0 }\nenum PrivE { X = 0 }\n",
+            ),
+            (
+                "/proj/src/main.neo",
+                r#"
+import lib::PrivE;
+import lib::Missing;
+
+module Top() {
+  input a: PrivE,
+  input b: Missing,
+} {}
+"#,
+            ),
+        ],
+        "/proj/src/main.neo",
+    );
+    let codes = error_codes(&checked);
+    assert!(codes.contains(&"private_import"), "{:?}", checked.diagnostics);
+    assert!(codes.contains(&"unknown_import"), "{:?}", checked.diagnostics);
+    assert!(
+        !codes.contains(&"unknown_identifier"),
+        "Failed imports should bind Invalid placeholders to suppress unknown_identifier: {:?}",
+        checked.diagnostics
+    );
+}
+
+// =============================================================================
+// 9. Multi-assignment, unassignable target, undriven_output warning, recursive getter
+// =============================================================================
+
+#[test]
+fn multi_assignment_and_undriven_output_warning() {
+    let multi = check_single(
+        r#"
+struct S {
+  a: Int(8),
+  b: Int(8),
+}
+module M(t: Timing) {
+  input x(t): Int(8),
+  output s(t): S,
+  output arr(t): Array(Int(8), 4),
+} {
+  assign s.a = x;
+  assign s.a = x;
+  assign arr[1] = x;
+  assign arr[1] = x;
+}
+"#,
+    );
+    let multi_count = error_codes(&multi)
+        .iter()
+        .filter(|&&c| c == "multi_assignment")
+        .count();
+    assert_eq!(multi_count, 2, "{:?}", multi.diagnostics);
+
+    // Undriven output emits a WARNING (not error) per Q13
+    let undriven = check_single(
+        r#"
+module Undriven(t: Timing) {
+  output out(t): Int(8),
+} {}
+"#,
+    );
+    assert!(error_codes(&undriven).is_empty(), "{:?}", undriven.diagnostics);
+    assert!(
+        warning_codes(&undriven).contains(&"undriven_output"),
+        "{:?}",
+        undriven.diagnostics
+    );
+
+    // Recursive getter cycle detection
+    let rec = check_single(
+        r#"
+struct Bad {
+  a: Int(8),
+  get x: Int(8) => this.y,
+  get y: Int(8) => this.x,
+}
+"#,
+    );
+    assert!(
+        error_codes(&rec).contains(&"recursive_getter"),
+        "{:?}",
+        rec.diagnostics
+    );
+}
+
+// =============================================================================
+// 10. Z3 `solver_unknown` handling (fail closed on resource limit)
+// =============================================================================
+
+#[test]
+fn solver_unknown_emits_error_on_tiny_rlimit() {
+    // Non-linear Fermat-style invariant with rlimit=1 triggers Z3 Unknown.
+    let src = r#"
+module Hard(a: Pos, b: Pos, c: Pos)
+  where c: a * a * a + b * b * b != c * c * c {
+  output out: Bits(1),
+} {
+  assign out = 0;
+}
+
+module Caller(x: Pos, y: Pos, z: Pos) {} {
+  mod h = Hard(x, y, z);
+}
+"#;
+    let opts = CheckOptions {
+        z3_timeout_ms: 2000,
+        z3_rlimit: Some(1),
+    };
+    let checked = check_single_with_opts(src, &opts);
+    assert!(
+        error_codes(&checked).contains(&"solver_unknown"),
+        "Expected solver_unknown with rlimit=1, got {:?}",
+        checked.diagnostics
+    );
+}
+
+// =============================================================================
+// 11. Symbol table & reference links (LSP documentSymbol / definition)
+// =============================================================================
+
+#[test]
+fn symbol_table_and_references_are_populated() {
+    let checked = check_single(
+        r#"
+pub struct Vec2 {
+  x: Int(16),
+  y: Int(16),
+}
+
+@top
+module Top(t: Timing) {
+  input v(t): Vec2,
+  output out(t): Int(16),
+} {
+  assign out = v.x + v.y;
+}
+"#,
+    );
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    assert_eq!(checked.file_symbols.len(), 1);
+    let table = checked.file_symbols.values().next().unwrap();
+    assert!(table.declarations.contains_key("Vec2"));
+    assert!(table.exports.contains_key("Vec2"));
+    assert!(table.declarations.contains_key("Top"));
+    assert!(!table.exports.contains_key("Top"));
+    // Should have references for `Vec2`, `t`, `out`, `v`, `x`, `y`, etc.
+    assert!(
+        checked.references.len() >= 5,
+        "Expected symbol references to be recorded, got {:?}",
+        checked.references
+    );
+}
+
+// =============================================================================
+// 12. Symbolic bit widths, unassignable targets, nested blocks, struct literals
+// =============================================================================
+
+#[test]
+fn bit_widths_and_edge_case_diagnostics() {
+    // Verify symbolic & concrete `.width` across all composite types (Q12 included)
+    let widths = check_single(
+        r#"
+enum SingleZero { Z = 0 }
+enum ThreeVals { A = 0, B = 1, C = 2 }
+union SingleVariant { Only(Bits(5)) }
+union TagOnly { X, Y, Z }
+union Mixed(w: UInt) { A, B(Bits(w)), C(Int(8)) }
+struct Rec { a: Bits(3), b: Int(5) }
+
+module WidthCheck(w: Pos) where w: w == 12 {
+  output e1: Bits(SingleZero.width),
+  output e2: Bits(ThreeVals.width),
+  output u1: Bits(SingleVariant.width),
+  output u2: Bits(TagOnly.width),
+  output u3: Bits(Mixed(w).width),
+  output opt: Bits(Option(Rec).width),
+  output tup: Bits(Tuple(Bits(3), Int(5)).width),
+  output arr: Bits(Array(Rec, 2).width),
+  output clk: Bits(Clock.width),
+} {
+  assign {
+    e1 = 0#1;
+    e2 = 0#2;
+    u1 = 0#5;
+    u2 = 0#2;
+    u3 = 0#14;
+    opt = 0#9;
+    tup = 0#8;
+    arr = 0#16;
+    clk = 0#1;
+  }
+}
+"#,
+    );
+    assert!(error_codes(&widths).is_empty(), "{:?}", widths.diagnostics);
+
+    // Unassignable target (input port) and nested logic block
+    let bad = check_single(
+        r#"
+module Bad(t: Timing) {
+  input inp(t): Int(8),
+  output out(t): Int(8),
+} {
+  assign inp = 0#8;
+  comb {
+    comb {
+      out = inp;
+    }
+  }
+}
+"#,
+    );
+    let codes = error_codes(&bad);
+    assert!(codes.contains(&"unassignable_target"), "{:?}", bad.diagnostics);
+    assert!(codes.contains(&"nested_logic_block"), "{:?}", bad.diagnostics);
+
+    // Leading-dot struct literal + missing/unknown fields
+    let slit_ok = check_single(
+        r#"
+struct S { a: Int(8), b: Bits(1) }
+module M(t: Timing) {
+  input a(t): Int(8),
+  output out(t): S,
+} {
+  assign out = .{ a, b: 1 };
+}
+"#,
+    );
+    assert!(error_codes(&slit_ok).is_empty(), "{:?}", slit_ok.diagnostics);
+
+    let slit_bad = check_single(
+        r#"
+struct S { a: Int(8), b: Bits(1) }
+module M(t: Timing) {
+  output out(t): S,
+} {
+  assign out = S.{ a: 1#8, nope: 0 };
+}
+"#,
+    );
+    let scodes = error_codes(&slit_bad);
+    assert!(scodes.contains(&"unknown_field"), "{:?}", slit_bad.diagnostics);
+    assert!(
+        scodes.contains(&"missing_struct_fields"),
+        "{:?}",
+        slit_bad.diagnostics
+    );
+}
+
+// =============================================================================
+// 13. Q1 (`UInt` >= 0, `Pos` >= 1, checked arithmetic, consumer bounds) & Q3 (2-state)
+// =============================================================================
+
+#[test]
+fn uint_allows_zero_pos_rejects_zero_and_nat_is_unknown_parameter_type() {
+    // `UInt` allows 0, zero-based array indexing with `where x: x < n`, `0#0`, `Bits(0)`, `Array(T, 0)`
+    let ok = check_single(
+        r#"
+module ZeroOk(i: UInt) where i: i == 0 {
+  output empty: Bits(i),
+  output arr0: Array(Int(8), i),
+} {
+  assign empty = 0#0;
+  assign arr0 = arr0;
+}
+
+module Indexed(n: UInt, x: UInt) where x: x < n {
+  input arr: Array(Int(8), n),
+  output out: Int(8),
+} {
+  assign out = arr[x];
+}
+
+module PosTarget(p: Pos) {
+  output out: Bits(p),
+} {
+  assign out = 0#p;
+}
+
+@top
+module Top() {} {
+  mod z = ZeroOk(0);
+  mod idx0 = Indexed(4, 0);
+  mod p1 = PosTarget(1);
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    // `Pos` rejects 0 at call sites
+    let pos_zero = check_single(
+        r#"
+module PosTarget(p: Pos) {
+  output out: Bits(p),
+} {
+  assign out = 0#p;
+}
+
+@top
+module Top() {} {
+  mod bad = PosTarget(0);
+}
+"#,
+    );
+    assert!(
+        error_codes(&pos_zero).contains(&"argument_invariant_error"),
+        "{:?}",
+        pos_zero.diagnostics
+    );
+
+    // Passing unconstrained `UInt` to `Pos` is rejected
+    let uint_to_pos = check_single(
+        r#"
+module PosTarget(p: Pos) {
+  output out: Bits(p),
+} {
+  assign out = 0#p;
+}
+
+module Caller(u: UInt) {} {
+  mod bad = PosTarget(u);
+}
+"#,
+    );
+    assert!(
+        error_codes(&uint_to_pos).contains(&"argument_invariant_error"),
+        "{:?}",
+        uint_to_pos.diagnostics
+    );
+
+    // `Nat` is no longer a valid parameter type
+    let nat_rejected = check_single(
+        r#"
+module Legacy(w: Nat) {
+  output out: Bits(w),
+} {
+  assign out = 0#w;
+}
+"#,
+    );
+    assert!(
+        error_codes(&nat_rejected).contains(&"unknown_parameter_type"),
+        "{:?}",
+        nat_rejected.diagnostics
+    );
+}
+
+#[test]
+fn uint_checked_subtraction_underflow_and_div_mod_by_zero() {
+    // Unconstrained `UInt` subtraction `n - 1` fails with `uint_underflow`
+    let underflow = check_single(
+        r#"
+module Foo(n: UInt) {
+  output dummy: Bits(1),
+} {
+  logic a: Array(Int(8), n);
+  assign a[n - 1] = 0#8;
+  assign dummy = 0;
+}
+"#,
+    );
+    assert!(
+        error_codes(&underflow).contains(&"uint_underflow"),
+        "{:?}",
+        underflow.diagnostics
+    );
+
+    // `n: Pos` (and `n: UInt` with `where n: n >= 1`) allows `n - 1`
+    let pos_sub_ok = check_single(
+        r#"
+module FooPos(n: Pos) {
+  output dummy: Bits(1),
+} {
+  logic a: Array(Int(8), n);
+  assign a[n - 1] = 0#8;
+  assign dummy = 0;
+}
+
+module FooWhere(n: UInt) where n: n >= 1 {
+  output dummy: Bits(1),
+} {
+  logic a: Array(Int(8), n);
+  assign a[n - 1] = 0#8;
+  assign dummy = 0;
+}
+"#,
+    );
+    assert!(
+        error_codes(&pos_sub_ok).is_empty(),
+        "{:?}",
+        pos_sub_ok.diagnostics
+    );
+
+    // Division and modulo by unconstrained `UInt` fail with `division_by_zero`
+    let div_zero = check_single(
+        r#"
+module DivBad(a: UInt, b: UInt) {
+  output x: Bits(a / b),
+  output y: Bits(a % b),
+} {
+  assign x = 0#(a / b);
+  assign y = 0#(a % b);
+}
+"#,
+    );
+    let div_zero_count = error_codes(&div_zero)
+        .iter()
+        .filter(|&&c| c == "division_by_zero")
+        .count();
+    assert!(div_zero_count >= 2, "{:?}", div_zero.diagnostics);
+
+    // Division and modulo by `Pos` succeed
+    let div_pos_ok = check_single(
+        r#"
+module DivOk(a: UInt, b: Pos) {
+  output x: Bits(a / b),
+  output y: Bits(a % b),
+} {
+  assign x = 0#(a / b);
+  assign y = 0#(a % b);
+}
+"#,
+    );
+    assert!(
+        error_codes(&div_pos_ok).is_empty(),
+        "{:?}",
+        div_pos_ok.diagnostics
+    );
+}
+
+#[test]
+fn clog2_repeat_and_array_select_consumer_bounds() {
+    // `clog2(0)` and `clog2(unconstrained UInt)` are rejected; `clog2(Pos)` succeeds
+    let clog2_zero = check_single(
+        r#"
+module ClogZero() {
+  output x: Bits(clog2(0)),
+} {
+  assign x = 0#0;
+}
+"#,
+    );
+    assert!(
+        error_codes(&clog2_zero).contains(&"invalid_argument"),
+        "{:?}",
+        clog2_zero.diagnostics
+    );
+
+    let clog2_uint = check_single(
+        r#"
+module ClogUInt(n: UInt) {
+  output x: Bits(clog2(n)),
+} {
+  assign x = 0#0;
+}
+"#,
+    );
+    assert!(
+        error_codes(&clog2_uint).contains(&"invalid_argument"),
+        "{:?}",
+        clog2_uint.diagnostics
+    );
+
+    let clog2_pos_ok = check_single(
+        r#"
+module ClogPos(n: Pos) {
+  output x: Bits(clog2(n)),
+} {
+  assign x = 0#(clog2(n));
+}
+"#,
+    );
+    assert!(
+        error_codes(&clog2_pos_ok).is_empty(),
+        "{:?}",
+        clog2_pos_ok.diagnostics
+    );
+
+    // `.repeat(n)` requires `n >= 1` and receiver width `>= 1`
+    let repeat_zero_width = check_single(
+        r#"
+module RepZeroWidth() {
+  input x: Bits(0),
+  output y: Bits(0),
+} {
+  assign y = x.repeat(2);
+}
+"#,
+    );
+    assert!(
+        error_codes(&repeat_zero_width).contains(&"argument_invariant_error"),
+        "{:?}",
+        repeat_zero_width.diagnostics
+    );
+
+    let repeat_zero_count = check_single(
+        r#"
+module RepZeroCount() {
+  input x: Bits(4),
+  output y: Bits(0),
+} {
+  assign y = x.repeat(0);
+}
+"#,
+    );
+    assert!(
+        error_codes(&repeat_zero_count).contains(&"argument_invariant_error"),
+        "{:?}",
+        repeat_zero_count.diagnostics
+    );
+
+    // `Array.select` requires `n >= 1`, even though `Array(T, 0)` is a valid type
+    let select_empty = check_single(
+        r#"
+module SelEmpty() {
+  input arr: Array(Bits(8), 0),
+  input idx: Bits(0),
+  output out: Bits(8),
+} {
+  assign out = arr.select(idx);
+}
+"#,
+    );
+    assert!(
+        error_codes(&select_empty).contains(&"argument_invariant_error"),
+        "{:?}",
+        select_empty.diagnostics
+    );
+}
+
+#[test]
+fn strict_two_state_bit_strings_reject_x_and_z() {
+    let ok = check_single(
+        r#"
+module TwoState() {
+  output a: Bits(4),
+  output b: Bits(0),
+} {
+  assign a = "0101";
+  assign b = "";
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    for bad_lit in ["\"01xz\"", "\"1x0\"", "\"0z1\"", "\"012\""] {
+        let src = format!(
+            "module BadBS() {{ output a: Bits(4), }} {{ assign a = {bad_lit}; }}"
+        );
+        let checked = check_single(&src);
+        assert!(
+            error_codes(&checked).contains(&"invalid_bit_string"),
+            "Expected invalid_bit_string for {bad_lit}, got {:?}",
+            checked.diagnostics
+        );
+    }
+}
+

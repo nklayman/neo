@@ -1,2 +1,6 @@
+/target
 examples/**/*.sv
+examples/**/*.fir
 .vscode/svlangserver
+vscode-extension/node_modules/
+vscode-extension/out/

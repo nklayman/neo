@@ -1,25 +1,21 @@
 {
-  "name": "Dart CLI + Antigravity",
+  "name": "Neo (Rust + Z3)",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
   "features": {
-    "ghcr.io/devcontainers-extra/features/dart:1": {
+    "ghcr.io/devcontainers/features/rust:1": {
       "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "lts"
     }
   },
   "customizations": {
     "vscode": {
       "extensions": [
-        "Dart-Code.dart-code",
+        "rust-lang.rust-analyzer",
         "Google.google-antigravity"
-      ],
-      "settings": {
-        "dart.checkForSdkUpdates": false,
-        "dart.getDartSdkCommand": {
-          "executable": "asdf",
-          "args": ["where", "dart"]
-        }
-      }
+      ]
     }
   },
-  "postCreateCommand": "dart --version && find . -name 'pubspec.yaml' -not -path '*/.*' -execdir dart pub get \\;"
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y libz3-dev libclang-dev && cargo test --workspace"
 }

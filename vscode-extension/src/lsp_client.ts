@@ -4,128 +4,364 @@
  * ------------------------------------------------------------------------------------------ */
 import * as path from 'path';
 import {
-	workspace as Workspace, window as Window, ExtensionContext, TextDocument, LogOutputChannel, WorkspaceFolder, Uri
+	commands as Commands,
+	ExtensionContext,
+	LogOutputChannel,
+	TextDocument,
+	Uri,
+	window as Window,
+	workspace as Workspace,
+	WorkspaceFolder,
 } from 'vscode';
 
 import {
-	LanguageClient, LanguageClientOptions, ServerOptions, TransportKind
+	LanguageClient,
+	LanguageClientOptions,
+	ServerOptions,
+	TransportKind,
 } from 'vscode-languageclient/node';
 
-let defaultClient: LanguageClient;
-const clients: Map<string, LanguageClient> = new Map();
+import {
+	buildFolderDocumentSelector,
+	buildSingleFileDocumentSelector,
+	findOutermostFolder,
+	normalizeFolderUri,
+	resolveToolingSettings,
+	ToolingSettings,
+} from './workspace_folders';
 
-let _sortedWorkspaceFolders: string[] | undefined;
-function sortedWorkspaceFolders(): string[] {
-	if (_sortedWorkspaceFolders === void 0) {
-		_sortedWorkspaceFolders = Workspace.workspaceFolders ? Workspace.workspaceFolders.map(folder => {
-			let result = folder.uri.toString();
-			if (result.charAt(result.length - 1) !== '/') {
-				result = result + '/';
-			}
-			return result;
-		}).sort(
-			(a, b) => {
-				return a.length - b.length;
-			}
-		) : [];
-	}
-	return _sortedWorkspaceFolders;
-}
-Workspace.onDidChangeWorkspaceFolders(() => _sortedWorkspaceFolders = undefined);
-
-function getOuterMostWorkspaceFolder(folder: WorkspaceFolder): WorkspaceFolder {
-	const sorted = sortedWorkspaceFolders();
-	for (const element of sorted) {
-		let uri = folder.uri.toString();
-		if (uri.charAt(uri.length - 1) !== '/') {
-			uri = uri + '/';
-		}
-		if (uri.startsWith(element)) {
-			return Workspace.getWorkspaceFolder(Uri.parse(element))!;
-		}
-	}
-	return folder;
+interface ManagedClient {
+	readonly client: LanguageClient;
+	readonly settingsSignature: string;
 }
 
-export function activate(context: ExtensionContext) {
-	const command = Workspace.getConfiguration().get('neoTooling.binaryPath') as string;
-	const neoDir = context.asAbsolutePath(
-		path.join('../', 'cli')
-	);
-	const outputChannel: LogOutputChannel = Window.createOutputChannel('neo-lsp', { log: true });
-	const serverOptions: ServerOptions = {
-		run: { command, args: ["--lsp"], transport: TransportKind.stdio },
-		debug: { command: "dart", args: ["run", "neo_cli", "--lsp"], options: {cwd: neoDir}, transport: TransportKind.stdio }
-	};
+let untitledClient: ManagedClient | undefined;
+const folderClients = new Map<string, ManagedClient>();
+const looseFileClients = new Map<string, ManagedClient>();
 
-	function didOpenTextDocument(document: TextDocument): void {
-		// We are only interested in language mode text
-		if (document.languageId !== 'neo' || (document.uri.scheme !== 'file' && document.uri.scheme !== 'untitled')) {
-			return;
-		}
-
-		const uri = document.uri;
-		let folder = Workspace.getWorkspaceFolder(uri);
-
-		// Untitled files go to a default client.
-		// If we don't have a folder, we also use the default client.
-		if (uri.scheme === 'untitled' || !folder) {
-			if (!defaultClient) {
-				const clientOptions: LanguageClientOptions = {
-					documentSelector: [
-						{ scheme: 'untitled', language: 'neo' },
-						// If there wasn't a folder, it should handle all files.
-						...(folder ? [] : [{ scheme: 'file', language: 'neo' }])
-					],
-					diagnosticCollectionName: 'neo-lsp',
-					outputChannel: outputChannel
-				};
-				Window.showInformationMessage("neo LSP started")
-				defaultClient = new LanguageClient('neoTooling', 'neo LSP', serverOptions, clientOptions);
-				defaultClient.start();
-			}
-			return;
-		}
-
-		// If we have nested workspace folders we only start a server on the outer most workspace folder.
-		folder = getOuterMostWorkspaceFolder(folder);
-
-		if (!clients.has(folder.uri.toString())) {
-			const clientOptions: LanguageClientOptions = {
-				documentSelector: [
-					{ scheme: 'file', language: 'neo', pattern: `${folder.uri.fsPath}/**/*` }
-				],
-				diagnosticCollectionName: 'neo-lsp',
-				workspaceFolder: folder,
-				outputChannel: outputChannel
-			};
-			Window.showInformationMessage("neo LSP started")
-			const client = new LanguageClient('neoTooling', 'neo LSP', serverOptions, clientOptions);
-			client.start();
-			clients.set(folder.uri.toString(), client);
-		}
-	}
-
-	Workspace.onDidOpenTextDocument(didOpenTextDocument);
-	Workspace.textDocuments.forEach(didOpenTextDocument);
-	Workspace.onDidChangeWorkspaceFolders((event) => {
-		for (const folder  of event.removed) {
-			const client = clients.get(folder.uri.toString());
-			if (client) {
-				clients.delete(folder.uri.toString());
-				client.stop();
-			}
-		}
+function settingsSignature(settings: ToolingSettings): string {
+	return JSON.stringify({
+		binaryPath: settings.binaryPath,
+		options: settings.options,
 	});
+}
+
+function readSettings(scope?: Uri): ToolingSettings {
+	const config = Workspace.getConfiguration('neoTooling', scope);
+	return resolveToolingSettings({
+		enable: config.get('enable'),
+		binaryPath: config.get('binaryPath'),
+		options: config.get('options'),
+	});
+}
+
+function getOutermostWorkspaceFolder(folder: WorkspaceFolder): WorkspaceFolder {
+	const allFolders = Workspace.workspaceFolders ?? [];
+	const wrapped = allFolders.map((f) => ({ uri: f.uri.toString(), folder: f }));
+	const target = { uri: folder.uri.toString(), folder };
+	return findOutermostFolder(target, wrapped).folder;
+}
+
+function isNeoDocument(document: TextDocument): boolean {
+	return (
+		document.languageId === 'neo' &&
+		(document.uri.scheme === 'file' || document.uri.scheme === 'untitled')
+	);
+}
+
+export function activate(context: ExtensionContext): void {
+	const repoDir = context.asAbsolutePath('..');
+	const outputChannel: LogOutputChannel = Window.createOutputChannel('neo-lsp', { log: true });
+	context.subscriptions.push(outputChannel);
+
+	function createServerOptions(binaryPath: string): ServerOptions {
+		return {
+			run: { command: binaryPath, args: ['lsp'], transport: TransportKind.stdio },
+			debug: {
+				command: 'cargo',
+				args: ['run', '--quiet', '--bin', 'neo', '--', 'lsp'],
+				options: { cwd: repoDir },
+				transport: TransportKind.stdio,
+			},
+		};
+	}
+
+	async function stopManagedClient(managed: ManagedClient, label: string): Promise<void> {
+		try {
+			await managed.client.stop();
+		} catch (err) {
+			outputChannel.error(`Failed to stop neo LSP (${label}): ${String(err)}`);
+		}
+	}
+
+	function startManagedClient(
+		label: string,
+		settings: ToolingSettings,
+		clientOptions: LanguageClientOptions,
+		onStartupFailure: () => void,
+	): ManagedClient {
+		const serverOptions = createServerOptions(settings.binaryPath);
+		const client = new LanguageClient('neoTooling', `neo LSP (${label})`, serverOptions, {
+			...clientOptions,
+			initializationOptions: settings.options,
+			diagnosticCollectionName: 'neo-lsp',
+			outputChannel,
+		});
+
+		const managed: ManagedClient = {
+			client,
+			settingsSignature: settingsSignature(settings),
+		};
+
+		outputChannel.info(`Starting neo LSP for ${label}`);
+		void client.start().catch((err: unknown) => {
+			onStartupFailure();
+			const message = String(err);
+			outputChannel.error(`Failed to start neo LSP (${label}): ${message}`);
+			if (message.includes('ENOENT')) {
+				void Window.showErrorMessage(
+					`Could not start neo LSP using "${settings.binaryPath}". Check "neoTooling.binaryPath" in Settings.`,
+					'Open Settings',
+				).then((choice) => {
+					if (choice === 'Open Settings') {
+						void Commands.executeCommand('workbench.action.openSettings', 'neoTooling.binaryPath');
+					}
+				});
+			}
+		});
+
+		return managed;
+	}
+
+	function ensureUntitledClient(): void {
+		const settings = readSettings();
+		if (!settings.enable) {
+			if (untitledClient) {
+				const existing = untitledClient;
+				untitledClient = undefined;
+				void stopManagedClient(existing, 'untitled');
+			}
+			return;
+		}
+
+		const sig = settingsSignature(settings);
+		if (untitledClient && untitledClient.settingsSignature === sig) {
+			return;
+		}
+		if (untitledClient) {
+			const existing = untitledClient;
+			untitledClient = undefined;
+			void stopManagedClient(existing, 'untitled');
+		}
+
+		const clientOptions: LanguageClientOptions = {
+			documentSelector: [{ scheme: 'untitled', language: 'neo' }],
+			middleware: {
+				handleDiagnostics: (uri, diagnostics, next) => {
+					if (uri.scheme !== 'untitled') {
+						return;
+					}
+					next(uri, diagnostics);
+				},
+			},
+		};
+
+		untitledClient = startManagedClient('untitled', settings, clientOptions, () => {
+			if (untitledClient?.settingsSignature === sig) {
+				untitledClient = undefined;
+			}
+		});
+	}
+
+	function ensureFolderClient(folder: WorkspaceFolder): void {
+		const outermost = getOutermostWorkspaceFolder(folder);
+		const key = normalizeFolderUri(outermost.uri.toString());
+		const settings = readSettings(outermost.uri);
+
+		if (!settings.enable) {
+			const existing = folderClients.get(key);
+			if (existing) {
+				folderClients.delete(key);
+				void stopManagedClient(existing, outermost.name);
+			}
+			return;
+		}
+
+		const sig = settingsSignature(settings);
+		const existing = folderClients.get(key);
+		if (existing && existing.settingsSignature === sig) {
+			return;
+		}
+		if (existing) {
+			folderClients.delete(key);
+			void stopManagedClient(existing, outermost.name);
+		}
+
+		const clientOptions: LanguageClientOptions = {
+			documentSelector: [buildFolderDocumentSelector(outermost.uri.toString())],
+			workspaceFolder: outermost,
+		};
+
+		const managed = startManagedClient(outermost.name, settings, clientOptions, () => {
+			if (folderClients.get(key) === managed) {
+				folderClients.delete(key);
+			}
+		});
+		folderClients.set(key, managed);
+	}
+
+	function ensureLooseFileClient(document: TextDocument): void {
+		const key = document.uri.toString();
+		const settings = readSettings(document.uri);
+
+		if (!settings.enable) {
+			const existing = looseFileClients.get(key);
+			if (existing) {
+				looseFileClients.delete(key);
+				void stopManagedClient(existing, key);
+			}
+			return;
+		}
+
+		const sig = settingsSignature(settings);
+		const existing = looseFileClients.get(key);
+		if (existing && existing.settingsSignature === sig) {
+			return;
+		}
+		if (existing) {
+			looseFileClients.delete(key);
+			void stopManagedClient(existing, key);
+		}
+
+		const clientOptions: LanguageClientOptions = {
+			documentSelector: [buildSingleFileDocumentSelector(key)],
+		};
+
+		const managed = startManagedClient(path.basename(document.uri.fsPath), settings, clientOptions, () => {
+			if (looseFileClients.get(key) === managed) {
+				looseFileClients.delete(key);
+			}
+		});
+		looseFileClients.set(key, managed);
+	}
+
+	function handleOpenDocument(document: TextDocument): void {
+		if (!isNeoDocument(document)) {
+			return;
+		}
+		if (document.uri.scheme === 'untitled') {
+			ensureUntitledClient();
+			return;
+		}
+		const folder = Workspace.getWorkspaceFolder(document.uri);
+		if (folder) {
+			const looseKey = document.uri.toString();
+			const loose = looseFileClients.get(looseKey);
+			if (loose) {
+				looseFileClients.delete(looseKey);
+				void stopManagedClient(loose, looseKey);
+			}
+			ensureFolderClient(folder);
+		} else {
+			ensureLooseFileClient(document);
+		}
+	}
+
+	function reconcileAllClients(): void {
+		const neededFolderKeys = new Map<string, WorkspaceFolder>();
+		const neededLooseDocs = new Map<string, TextDocument>();
+		let needsUntitled = false;
+
+		for (const doc of Workspace.textDocuments) {
+			if (!isNeoDocument(doc)) {
+				continue;
+			}
+			if (doc.uri.scheme === 'untitled') {
+				needsUntitled = true;
+				continue;
+			}
+			const folder = Workspace.getWorkspaceFolder(doc.uri);
+			if (folder) {
+				const outermost = getOutermostWorkspaceFolder(folder);
+				neededFolderKeys.set(normalizeFolderUri(outermost.uri.toString()), outermost);
+			} else {
+				neededLooseDocs.set(doc.uri.toString(), doc);
+			}
+		}
+
+		// Stop obsolete folder clients (removed or absorbed by a new outer folder).
+		for (const [key, managed] of [...folderClients.entries()]) {
+			if (!neededFolderKeys.has(key)) {
+				folderClients.delete(key);
+				void stopManagedClient(managed, key);
+			}
+		}
+
+		// Stop obsolete loose-file clients (closed or absorbed into a workspace folder).
+		for (const [key, managed] of [...looseFileClients.entries()]) {
+			if (!neededLooseDocs.has(key)) {
+				looseFileClients.delete(key);
+				void stopManagedClient(managed, key);
+			}
+		}
+
+		// Start or restart needed clients with current configuration.
+		if (needsUntitled) {
+			ensureUntitledClient();
+		} else if (untitledClient) {
+			const existing = untitledClient;
+			untitledClient = undefined;
+			void stopManagedClient(existing, 'untitled');
+		}
+
+		for (const folder of neededFolderKeys.values()) {
+			ensureFolderClient(folder);
+		}
+		for (const doc of neededLooseDocs.values()) {
+			ensureLooseFileClient(doc);
+		}
+	}
+
+	context.subscriptions.push(
+		Workspace.onDidOpenTextDocument(handleOpenDocument),
+		Workspace.onDidCloseTextDocument((document) => {
+			if (!isNeoDocument(document)) {
+				return;
+			}
+			const key = document.uri.toString();
+			const loose = looseFileClients.get(key);
+			if (loose) {
+				looseFileClients.delete(key);
+				void stopManagedClient(loose, key);
+			}
+		}),
+		Workspace.onDidChangeWorkspaceFolders(() => {
+			reconcileAllClients();
+		}),
+		Workspace.onDidChangeConfiguration((event) => {
+			if (event.affectsConfiguration('neoTooling')) {
+				reconcileAllClients();
+			}
+		}),
+	);
+
+	Workspace.textDocuments.forEach(handleOpenDocument);
 }
 
 export function deactivate(): Thenable<void> {
 	const promises: Thenable<void>[] = [];
-	if (defaultClient) {
-		promises.push(defaultClient.stop());
+	if (untitledClient) {
+		const existing = untitledClient;
+		untitledClient = undefined;
+		promises.push(existing.client.stop());
 	}
-	for (const client of clients.values()) {
-		promises.push(client.stop());
+	for (const managed of folderClients.values()) {
+		promises.push(managed.client.stop());
 	}
+	folderClients.clear();
+	for (const managed of looseFileClients.values()) {
+		promises.push(managed.client.stop());
+	}
+	looseFileClients.clear();
 	return Promise.all(promises).then(() => undefined);
 }

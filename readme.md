@@ -1,86 +1,40 @@
-# neo - Frontend Language for [ROHD](https://intel.github.io/rohd-website/)
+# neo
 
-neo is a hardware design language that genererates ROHD modules, which can be simulated efficiently or elaborated to human-readable SystemVerilog.
+`neo` is a statically-checked hardware description language with symbolic Z3 parameter, bit-width, and pipeline-timing verification. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), or **ROHD** `ExternalSystemVerilogModule` interop stubs, and ships an integrated **LSP server**.
 
-It currently supports:
-- defining modules with inputs and outputs
-- defining module-level logics
-- standard operators, ternaries, concatenation, bit-selects
-- combinational and sequential blocks with if and case expressions
-- a type system that validates the width of all assignments and operations
-- a VSCode extention that displays errors inside your editor (using LSP)
-- logic arrays
+## Prerequisites
+- Rust toolchain (`cargo` / `rustc`)
+- Z3 development library and `libclang` (`sudo apt-get install libz3-dev libclang-dev` on Ubuntu/Debian)
 
-It will soon support:
-- parameterization through a flexible embedded scripting language
-- logic structs
-- functions, both static and tied to types
-- advanced types such as tagged unions, with pattern matching (inspired by Rust)
-
-## Example:
-
-```neo
-enum Action {
-    Add = 0,
-    Sub = 1,
-    Concat = 2,
-    Repeat = 3,
-}
-
-@top
-module MyModule {
-    input clk: clock;
-    input rst; // Default type is bits{1}
-    input action: Action;
-    input operands: [int{64}; 2];
-    output result: int{64};
-
-    logic outFromSubModule: bits{64};
-
-    mod subModule = MyOtherModule();
-
-    assign subModule.clk = clk;
-    assign subModule.in = 0#64;
-    assign outFromSubModule = subModule.out;
-
-
-    // Sequential logic, combinational is done with the "comb" keyword
-    on clk {
-        if rst {
-            result = 0#64; // Constant format is [value]#[width]
-        } else {
-            // case and if can "return" values, reducing duplicate assignments and making code more readable
-            result = case action {
-                Action.Add => operands[0] + operands[1],
-                Action.Sub => operands[0] - operands[1],
-                Action.Concat => operands[0]{63:32} ## operands[1]{31:0}, // ## is concat, {} are used for bit selects
-                Action.Repeat => operands[0]{0}#*64, // #*[count] is used for repeating a value [count] times
-            };
-
-            // That is equivalent to:
-            case action {
-                Action.Add => {
-                    result = operands[0] + operands[1];
-                },
-                Action.Sub => {
-                    result = operands[0] - operands[1];
-                },
-                Action.Concat => {
-                    result = operands[0]{63:32} ## operands[1]{31:0};
-                },
-                Action.Repeat => {
-                    result = operands[0]{31}#*32 ## operands[0]{31:0};
-                },
-            };
-        }
-    }
-}
-
-module MyOtherModule {
-    input clk: clock;
-    input in: bits{64};
-    output out: bits{64} = in;
-}
+## Building & Testing
+```bash
+cargo test --workspace
+cargo build --release --bin neo
 ```
 
-To run neo on a file, cd into the `cli` directory and run `dart run neo_cli <files>`. You can also run `dart pub global activate --source path .` which will make the `neo` binary available on your path. Note that this command needs to be rerun each time you make a change to the source code.
+## Usage
+```bash
+# Type-, width-, and timing-check a file or neo.toml project
+cargo run --bin neo -- check examples/simple/imports/src/main.neo
+
+# Build SystemVerilog (default), FIRRTL 3.3.0, Concrete HW-IR JSON, or ROHD Dart stubs
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --format firrtl
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --format ir
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --format rohd-stub
+
+# Start the Language Server (stdio JSON-RPC 2.0)
+cargo run --bin neo -- lsp
+```
+
+## Workspace Crates
+- `neo-diag`: Unified diagnostics, spans, and CLI rendering
+- `neo-syntax`: UTF-8 lexer, partial-order precedence parser, and AST
+- `neo-z3`: Safe RAII wrapper over `z3-sys`
+- `neo-workspace`: `SourceProvider`, `neo.toml` manifests, module-path resolution, and incremental dependency graph
+- `neo-check`: Unified symbolic type, width, timing, clock, assignability, and exhaustiveness checker
+- `neo-ir`: Versioned post-monomorphization Concrete Hardware IR + verifier
+- `neo-elab`: Compile-time evaluator and monomorphizer lowering to `neo-ir`
+- `neo-sv`: IEEE 1800-2012/2017 SystemVerilog emitter + ROHD `ExternalSystemVerilogModule` stub generator
+- `neo-firrtl`: FIRRTL 3.3.0 emitter with partial-LValue bit splitting
+- `neo-cli`: Unified `neo` CLI and LSP server

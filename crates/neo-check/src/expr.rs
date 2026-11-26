@@ -1,0 +1,2366 @@
+use std::collections::HashSet;
+
+use neo_diag::Span;
+use neo_syntax::{
+    BlockExpr, CasePattern, Expr, FieldName, MatchPattern, ModuleIo, Operator, Stmt,
+};
+use neo_z3::{IntExpr, Validity};
+
+use crate::assign::AssignTracker;
+use crate::checker::Checker;
+use crate::module::LogicMode;
+use crate::scope::Scope;
+use crate::timing::TimingVal;
+use crate::types::{
+    AssignPath, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo, LogicFnInfo,
+    LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind, format_logic_ty,
+    is_assignable_to, join_logic_ty,
+};
+
+pub(crate) struct MatchVariantInfo {
+    pub name: String,
+    pub payload: Option<LogicTy>,
+    pub def_span: Option<Span>,
+}
+
+impl Checker<'_> {
+    /// Evaluates an expression in value/compile-time position with an optional expected logic type.
+    pub(crate) fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        match expr {
+            Expr::Error(_) => MetaVal::Invalid,
+
+            Expr::Paren { expr, .. } => self.eval_expr(expr, scope, expected_ty),
+
+            Expr::Ident(ident) => {
+                let Some(binding) = scope.lookup(&ident.name) else {
+                    self.emit_error(
+                        "unknown_identifier",
+                        ident.span,
+                        format!("Could not find identifier `{}`.", ident.name),
+                    );
+                    return MetaVal::Invalid;
+                };
+                if let Some(def_span) = binding.def_span {
+                    self.record_ref(ident.span, def_span);
+                }
+                let val = binding.val.clone();
+                // Resolve 0-param interfaces lazily on lookup so forward references work cleanly.
+                if let MetaVal::DeclRef(decl_id) = val
+                    && self.decls.get(decl_id).kind == DeclKind::Interface
+                    && self.get_interface_decl(decl_id).params.params.is_empty()
+                {
+                    return self.instantiate_interface_ref(decl_id, &[], ident.span);
+                }
+                val
+            }
+
+            Expr::Number { value, width, span } => {
+                self.eval_number(*value, width.as_deref(), *span, scope, expected_ty)
+            }
+
+            Expr::BitString { value, span } => {
+                if !value.chars().all(|c| matches!(c, '0' | '1')) {
+                    self.emit_error(
+                        "invalid_bit_string",
+                        *span,
+                        format!(
+                            "Bit string `\"{value}\"` may only contain characters `0` and `1` (strict 2-state logic)."
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                }
+                MetaVal::LogicVal(LogicValInfo::rvalue(
+                    LogicTy::Bits(self.ctx.int_val(value.len() as i64)),
+                    TimingVal::Constant,
+                ))
+            }
+
+            Expr::Tuple { elements, span } => {
+                let expected_elems = match expected_ty {
+                    Some(LogicTy::Tuple(v)) if v.len() == elements.len() => Some(v.as_slice()),
+                    _ => None,
+                };
+                let mut elem_tys = Vec::with_capacity(elements.len());
+                let mut timing = TimingVal::Constant;
+                let mut ok = true;
+                for (i, el) in elements.iter().enumerate() {
+                    let hint = expected_elems.map(|v| &v[i]);
+                    match self.eval_expr(el, scope, hint) {
+                        MetaVal::LogicVal(v) => {
+                            timing = self.join_timings(&timing, &v.timing, *span);
+                            elem_tys.push(v.ty);
+                        }
+                        MetaVal::Invalid => ok = false,
+                        other => {
+                            self.emit_error(
+                                "type_mismatch",
+                                el.span(),
+                                format!(
+                                    "Tuple elements must be logic values, got `{}`.",
+                                    other.kind_name()
+                                ),
+                            );
+                            ok = false;
+                        }
+                    }
+                }
+                if !ok {
+                    return MetaVal::Invalid;
+                }
+                MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Tuple(elem_tys), timing))
+            }
+
+            Expr::Lambda { params, body, span } => MetaVal::Lambda(LambdaInfo {
+                params: params.clone(),
+                body: (**body).clone(),
+                captured_scope: scope.clone(),
+                def_span: *span,
+            }),
+
+            Expr::LogicFn {
+                assigns,
+                inputs,
+                output,
+                body,
+                span,
+            } => self.eval_logic_fn(assigns, inputs, output.as_deref(), body, *span, scope),
+
+            Expr::StructLit {
+                target,
+                fields,
+                span,
+            } => self.eval_struct_lit(target.as_deref(), fields, *span, scope, expected_ty),
+
+            Expr::FieldAccess { base, field, span } => {
+                self.eval_field_access(base.as_deref(), field, *span, scope, expected_ty)
+            }
+
+            Expr::Index { base, index, span } => self.eval_index(base, index, *span, scope),
+
+            Expr::BitSelect { base, ranges, span } => {
+                self.eval_bit_select(base, ranges, *span, scope)
+            }
+
+            Expr::Call { callee, args, span } => {
+                // Forward `expected_ty` when calling a leading-dot variant constructor like `.B(42#32)`.
+                let callee_hint = matches!(callee.as_ref(), Expr::FieldAccess { base: None, .. })
+                    .then_some(expected_ty)
+                    .flatten();
+                let callee_val = self.eval_expr(callee, scope, callee_hint);
+                self.eval_call(callee_val, args, *span, scope)
+            }
+
+            Expr::LogicCall { callee, args, span } => {
+                self.eval_logic_call_expr(callee, args, *span, scope)
+            }
+
+            Expr::Unary { op, operand, span } => self.eval_unary(*op, operand, *span, scope),
+
+            Expr::Binary { op, lhs, rhs, span } => self.eval_binary(*op, lhs, rhs, *span, scope),
+
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => self.eval_ternary(cond, then_expr, else_expr, *span, scope, expected_ty),
+
+            Expr::Block(block) => self.eval_block_expr(block, scope, expected_ty),
+
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => self.eval_if_expr(
+                cond,
+                then_branch,
+                else_branch.as_deref(),
+                *span,
+                scope,
+                expected_ty,
+            ),
+
+            Expr::Case {
+                scrutinee,
+                arms,
+                span,
+            } => self.eval_case_expr(scrutinee, arms, *span, scope, expected_ty),
+
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => self.eval_match_expr(scrutinee, arms, *span, scope, expected_ty),
+
+            Expr::Assign { span, .. } => {
+                self.emit_error(
+                    "unexpected_assignment",
+                    *span,
+                    "Assignment expression is only allowed inside `assign`, `comb`, or `seq`.",
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_number(
+        &mut self,
+        value: u128,
+        width: Option<&Expr>,
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let Some(w_expr) = width else {
+            // Q4: Bare `0`/`1` under expected logic type hint infers `Bits(1)` (or `Int(1)`).
+            if (value == 0 || value == 1)
+                && let Some(exp) = expected_ty
+                && !matches!(exp, LogicTy::Invalid)
+            {
+                let one = self.ctx.int_val(1);
+                let ty = match exp {
+                    LogicTy::Int(w)
+                        if self.solver.check_validity(&w.eq(&one)) == Validity::Valid =>
+                    {
+                        LogicTy::Int(one)
+                    }
+                    _ => LogicTy::Bits(one),
+                };
+                return MetaVal::LogicVal(LogicValInfo::rvalue(ty, TimingVal::Constant));
+            }
+            return MetaVal::UInt(self.ctx.int_val_u128(value));
+        };
+
+        let w = match self.eval_expr(w_expr, scope, None) {
+            MetaVal::UInt(w) => w,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    w_expr.span(),
+                    format!(
+                        "Constant width must be `UInt`, but got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+
+        let zero = self.ctx.int_val(0);
+        if !self.require_valid(
+            &w.ge(&zero),
+            w_expr.span(),
+            "argument_invariant_error",
+            || format!("Constant width `{w}` must be non-negative (>= 0)."),
+        ) {
+            return MetaVal::Invalid;
+        }
+
+        let req_bits = if value == 0 {
+            0
+        } else {
+            (128 - value.leading_zeros()) as i64
+        };
+        self.warn_if_truncated(value, req_bits, &w, span);
+
+        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w), TimingVal::Constant))
+    }
+
+    fn eval_call(
+        &mut self,
+        callee: MetaVal,
+        args: &[Expr],
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        match callee {
+            MetaVal::Invalid => MetaVal::Invalid,
+            MetaVal::BuiltinFn(kind) => self.eval_builtin_call(kind, args, span, scope),
+            MetaVal::DeclRef(decl_id) => self.instantiate_decl_call(decl_id, args, span, scope),
+            MetaVal::Lambda(lambda) => {
+                if args.len() != lambda.params.len() {
+                    self.emit_error(
+                        "argument_count_mismatch",
+                        span,
+                        format!(
+                            "Lambda expects {} argument(s), but got {}.",
+                            lambda.params.len(),
+                            args.len()
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                }
+                let mut call_scope = lambda.captured_scope.child();
+                for (param, arg_expr) in lambda.params.iter().zip(args.iter()) {
+                    let arg_val = self.eval_expr(arg_expr, scope, None);
+                    call_scope.insert(param.name.clone(), arg_val, Some(param.span));
+                }
+                self.eval_expr(&lambda.body, &call_scope, None)
+            }
+            MetaVal::LogicVal(mut info) if info.is_zero_payload_variant_ctor => {
+                if !args.is_empty() {
+                    self.emit_error(
+                        "argument_count_mismatch",
+                        span,
+                        format!(
+                            "Payload-less union variant expects 0 arguments, but got {}.",
+                            args.len()
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                }
+                info.is_zero_payload_variant_ctor = false;
+                MetaVal::LogicVal(info)
+            }
+            other => {
+                self.emit_error(
+                    "not_callable",
+                    span,
+                    format!("Value of kind `{}` is not callable.", other.kind_name()),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_struct_lit(
+        &mut self,
+        target: Option<&Expr>,
+        fields: &[neo_syntax::StructLitField],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let struct_ty = if let Some(target_expr) = target {
+            match self.eval_expr(target_expr, scope, None) {
+                MetaVal::LogicType(ty @ LogicTy::Struct { .. }) => ty,
+                MetaVal::Invalid => return MetaVal::Invalid,
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        target_expr.span(),
+                        format!(
+                            "Struct literal target must be a `struct` type, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                }
+            }
+        } else {
+            match expected_ty {
+                Some(ty @ LogicTy::Struct { .. }) => ty.clone(),
+                Some(LogicTy::Invalid) => return MetaVal::Invalid,
+                _ => {
+                    self.emit_error(
+                        "cannot_infer",
+                        span,
+                        "Cannot infer struct type for `.{ ... }` literal; specify the struct type explicitly.",
+                    );
+                    return MetaVal::Invalid;
+                }
+            }
+        };
+
+        let LogicTy::Struct { decl, ref args } = struct_ty else {
+            unreachable!();
+        };
+        let Some(decl_fields) = self.instantiate_struct_fields(decl, args) else {
+            return MetaVal::Invalid;
+        };
+
+        let mut seen = HashSet::new();
+        let mut timing = TimingVal::Constant;
+
+        for lit_field in fields {
+            let fname = &lit_field.name.name;
+            if !seen.insert(fname.clone()) {
+                self.emit_error(
+                    "duplicate_field",
+                    lit_field.name.span,
+                    format!("Duplicate field `{fname}` in struct literal."),
+                );
+                continue;
+            }
+            let Some((_, expected_field_ty, def_span)) =
+                decl_fields.iter().find(|(n, _, _)| n == fname)
+            else {
+                let sname = &self.decls.get(decl).name;
+                self.emit_error(
+                    "unknown_field",
+                    lit_field.name.span,
+                    format!("Struct `{sname}` has no field named `{fname}`."),
+                );
+                continue;
+            };
+            self.record_ref(lit_field.name.span, *def_span);
+
+            let val = if let Some(ref val_expr) = lit_field.value {
+                self.eval_expr(val_expr, scope, Some(expected_field_ty))
+            } else {
+                // Shorthand `.{ a, b }` looks up identifier `a` in scope.
+                self.eval_expr(&Expr::Ident(lit_field.name.clone()), scope, Some(expected_field_ty))
+            };
+
+            match val {
+                MetaVal::LogicVal(v) => {
+                    let v_span = lit_field
+                        .value
+                        .as_ref()
+                        .map_or(lit_field.name.span, Expr::span);
+                    self.check_logic_assignable(&v.ty, expected_field_ty, v_span);
+                    timing = self.join_timings(&timing, &v.timing, span);
+                }
+                MetaVal::Invalid => {}
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        lit_field.span,
+                        format!(
+                            "Field `{fname}` expects a logic value, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                }
+            }
+        }
+
+        let missing: Vec<&str> = decl_fields
+            .iter()
+            .filter(|(n, _, _)| !seen.contains(n))
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        if !missing.is_empty() {
+            let sname = &self.decls.get(decl).name;
+            self.emit_error(
+                "missing_struct_fields",
+                span,
+                format!(
+                    "Missing field(s) in `{sname}` literal: {}.",
+                    missing.join(", ")
+                ),
+            );
+        }
+
+        MetaVal::LogicVal(LogicValInfo::rvalue(struct_ty, timing))
+    }
+
+    fn eval_field_access(
+        &mut self,
+        base: Option<&Expr>,
+        field: &FieldName,
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        // Leading-dot shorthand: `.Variant`
+        let Some(base_expr) = base else {
+            let FieldName::Named(ident) = field else {
+                self.emit_error(
+                    "cannot_infer",
+                    span,
+                    "Leading-dot access requires a variant identifier.",
+                );
+                return MetaVal::Invalid;
+            };
+            let Some(exp) = expected_ty else {
+                self.emit_error(
+                    "cannot_infer",
+                    span,
+                    format!(
+                        "Cannot infer type for `.{}`; provide the type name explicitly.",
+                        ident.name
+                    ),
+                );
+                return MetaVal::Invalid;
+            };
+            return self.resolve_type_variant(exp, ident);
+        };
+
+        let base_val = self.eval_expr(base_expr, scope, None);
+        match base_val {
+            MetaVal::Invalid => MetaVal::Invalid,
+
+            MetaVal::LogicType(ty) => {
+                let FieldName::Named(ident) = field else {
+                    self.emit_error(
+                        "unknown_field",
+                        field.span(),
+                        "Numeric field access is not valid on a `LogicType`.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                if ident.name == "width" {
+                    return match self.compute_bit_width(&ty) {
+                        Some(w) => MetaVal::UInt(w),
+                        None => MetaVal::Invalid,
+                    };
+                }
+                self.resolve_type_variant(&ty, ident)
+            }
+
+            MetaVal::UInt(n) => {
+                let FieldName::Named(ident) = field else {
+                    self.emit_error(
+                        "unknown_field",
+                        field.span(),
+                        "Numeric field access is not valid on `UInt`.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                match ident.name.as_str() {
+                    "toBits" => MetaVal::BuiltinFn(BuiltinKind::UIntMethod {
+                        value: n,
+                        method: UIntMethodKind::ToBits,
+                    }),
+                    "toInt" => MetaVal::BuiltinFn(BuiltinKind::UIntMethod {
+                        value: n,
+                        method: UIntMethodKind::ToInt,
+                    }),
+                    other => {
+                        self.emit_error(
+                            "unknown_field",
+                            ident.span,
+                            format!("`UInt` has no method or property named `{other}`."),
+                        );
+                        MetaVal::Invalid
+                    }
+                }
+            }
+
+            MetaVal::Bool(b) => {
+                let FieldName::Named(ident) = field else {
+                    self.emit_error(
+                        "unknown_field",
+                        field.span(),
+                        "Numeric field access is not valid on `Bool`.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                match ident.name.as_str() {
+                    "toBits" => MetaVal::BuiltinFn(BuiltinKind::BoolMethod {
+                        value: b,
+                        method: BoolMethodKind::ToBits,
+                    }),
+                    other => {
+                        self.emit_error(
+                            "unknown_field",
+                            ident.span,
+                            format!("`Bool` has no method or property named `{other}`."),
+                        );
+                        MetaVal::Invalid
+                    }
+                }
+            }
+
+            MetaVal::ModuleInst(inst) => {
+                let FieldName::Named(ident) = field else {
+                    self.emit_error(
+                        "unknown_field",
+                        field.span(),
+                        "Module instances do not support numeric field access.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                if let Some(port) = inst.ports.get(&ident.name) {
+                    self.record_ref(ident.span, port.def_span);
+                    // On a submodule instance, inputs are assignable and outputs are read-only.
+                    let info = if !port.is_output {
+                        LogicValInfo::assignable(
+                            port.ty.clone(),
+                            port.timing.clone(),
+                            AssignPath::submodule_port(
+                                inst.inst_id,
+                                inst.inst_name.clone(),
+                                port.name.clone(),
+                            ),
+                        )
+                    } else {
+                        LogicValInfo::rvalue(port.ty.clone(), port.timing.clone())
+                    };
+                    return MetaVal::LogicVal(info);
+                }
+                if let Some(intf) = inst.interfaces.get(&ident.name) {
+                    self.record_ref(ident.span, intf.def_span);
+                    return MetaVal::InterfaceInst(intf.clone());
+                }
+                let mname = &self.decls.get(inst.decl).name;
+                self.emit_error(
+                    "unknown_field",
+                    ident.span,
+                    format!("Module `{mname}` has no port or interface named `{}`.", ident.name),
+                );
+                MetaVal::Invalid
+            }
+
+            MetaVal::InterfaceInst(intf) => {
+                let FieldName::Named(ident) = field else {
+                    self.emit_error(
+                        "unknown_field",
+                        field.span(),
+                        "Interfaces do not support numeric field access.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                let Some(finfo) = intf.fields.get(&ident.name) else {
+                    self.emit_error(
+                        "unknown_field",
+                        ident.span,
+                        format!(
+                            "Interface `{}` has no field named `{}`.",
+                            intf.inst_name, ident.name
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                };
+                self.record_ref(ident.span, finfo.span);
+                let info = if intf.field_is_assignable(finfo) {
+                    LogicValInfo::assignable(
+                        finfo.ty.clone(),
+                        finfo.timing.clone(),
+                        AssignPath::interface_field(
+                            intf.inst_id,
+                            intf.inst_name.clone(),
+                            finfo.name.clone(),
+                        ),
+                    )
+                } else {
+                    LogicValInfo::rvalue(finfo.ty.clone(), finfo.timing.clone())
+                };
+                MetaVal::LogicVal(info)
+            }
+
+            MetaVal::LogicVal(val) => self.eval_logic_val_field_access(val, field, span),
+
+            other => {
+                self.emit_error(
+                    "unknown_field",
+                    field.span(),
+                    format!("Cannot access field on value of kind `{}`.", other.kind_name()),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn resolve_type_variant(&mut self, ty: &LogicTy, ident: &neo_syntax::Ident) -> MetaVal {
+        match ty {
+            LogicTy::Invalid => MetaVal::Invalid,
+            LogicTy::Enum(decl_id) => {
+                let enum_decl = self.get_enum_decl(*decl_id);
+                if let Some(v) = enum_decl.variants.iter().find(|v| v.name.name == ident.name) {
+                    self.record_ref(ident.span, v.name.span);
+                    MetaVal::LogicVal(LogicValInfo::rvalue(
+                        LogicTy::Enum(*decl_id),
+                        TimingVal::Constant,
+                    ))
+                } else {
+                    self.emit_error(
+                        "unknown_variant",
+                        ident.span,
+                        format!(
+                            "Enum `{}` has no variant named `{}`.",
+                            enum_decl.name.name, ident.name
+                        ),
+                    );
+                    MetaVal::Invalid
+                }
+            }
+            LogicTy::Union { decl, args } => {
+                let Some(variants) = self.instantiate_union_variants(*decl, args) else {
+                    return MetaVal::Invalid;
+                };
+                let Some((_, payload, def_span)) =
+                    variants.into_iter().find(|(n, _, _)| n == &ident.name)
+                else {
+                    let uname = &self.decls.get(*decl).name;
+                    self.emit_error(
+                        "unknown_variant",
+                        ident.span,
+                        format!("Union `{uname}` has no variant named `{}`.", ident.name),
+                    );
+                    return MetaVal::Invalid;
+                };
+                self.record_ref(ident.span, def_span);
+                match payload {
+                    Some(payload_ty) => MetaVal::BuiltinFn(BuiltinKind::UnionVariantCtor {
+                        union_ty: ty.clone(),
+                        variant_name: ident.name.clone(),
+                        payload_ty,
+                    }),
+                    None => MetaVal::LogicVal(LogicValInfo::zero_payload_variant(ty.clone())),
+                }
+            }
+            LogicTy::Option(inner) => match ident.name.as_str() {
+                "Valid" => MetaVal::BuiltinFn(BuiltinKind::UnionVariantCtor {
+                    union_ty: ty.clone(),
+                    variant_name: "Valid".to_string(),
+                    payload_ty: (**inner).clone(),
+                }),
+                "Invalid" => MetaVal::LogicVal(LogicValInfo::zero_payload_variant(ty.clone())),
+                other => {
+                    self.emit_error(
+                        "unknown_variant",
+                        ident.span,
+                        format!("`Option` has no variant named `{other}` (expected `Valid` or `Invalid`)."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+            other => {
+                let tname = format_logic_ty(other, &self.decls);
+                self.emit_error(
+                    "unknown_field",
+                    ident.span,
+                    format!("Type `{tname}` has no property or variant named `{}`.", ident.name),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_logic_val_field_access(
+        &mut self,
+        val: LogicValInfo,
+        field: &FieldName,
+        _span: Span,
+    ) -> MetaVal {
+        // Tuple index access: `.0`, `.1`, ...
+        if let FieldName::Index(idx, idx_span) = field {
+            return match val.ty {
+                LogicTy::Tuple(elems) => {
+                    let Some(elem_ty) = elems.get(*idx as usize) else {
+                        self.emit_error(
+                            "index_out_of_bounds",
+                            *idx_span,
+                            format!(
+                                "Tuple index `.{idx}` is out of bounds for tuple of length {}.",
+                                elems.len()
+                            ),
+                        );
+                        return MetaVal::Invalid;
+                    };
+                    let mut info = LogicValInfo::rvalue(elem_ty.clone(), val.timing);
+                    info.assign_path = val.assign_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
+                    info.is_seq_local = val.is_seq_local;
+                    MetaVal::LogicVal(info)
+                }
+                LogicTy::Invalid => MetaVal::Invalid,
+                other => {
+                    let tname = format_logic_ty(&other, &self.decls);
+                    self.emit_error(
+                        "unknown_field",
+                        *idx_span,
+                        format!("Numeric tuple index `.{idx}` is not valid on `{tname}`."),
+                    );
+                    MetaVal::Invalid
+                }
+            };
+        }
+
+        let FieldName::Named(ident) = field else {
+            unreachable!();
+        };
+
+        // Universal method on any LogicVal: `.castTo(T)`
+        if ident.name == "castTo" {
+            return MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                receiver: Box::new(val),
+                method: ValueMethodKind::CastTo,
+            });
+        }
+
+        match &val.ty {
+            LogicTy::Invalid => MetaVal::Invalid,
+
+            LogicTy::Bits(_) => match ident.name.as_str() {
+                "repeat" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Repeat,
+                }),
+                "zextend" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::ZExtend,
+                }),
+                "asInt" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::AsInt,
+                }),
+                other => {
+                    let tname = format_logic_ty(&val.ty, &self.decls);
+                    self.emit_error(
+                        "unknown_field",
+                        ident.span,
+                        format!("Type `{tname}` has no method named `{other}`."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+
+            LogicTy::Int(_) => match ident.name.as_str() {
+                "repeat" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Repeat,
+                }),
+                "zextend" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::ZExtend,
+                }),
+                "sextend" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::SExtend,
+                }),
+                "asInt" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::AsInt,
+                }),
+                "slt" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Slt,
+                }),
+                "slte" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Slte,
+                }),
+                "sgt" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Sgt,
+                }),
+                "sgte" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Sgte,
+                }),
+                other => {
+                    let tname = format_logic_ty(&val.ty, &self.decls);
+                    self.emit_error(
+                        "unknown_field",
+                        ident.span,
+                        format!("Type `{tname}` has no method named `{other}`."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+
+            LogicTy::Array { .. } => match ident.name.as_str() {
+                "select" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Select,
+                }),
+                "map" => MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                    receiver: Box::new(val),
+                    method: ValueMethodKind::Map,
+                }),
+                other => {
+                    let tname = format_logic_ty(&val.ty, &self.decls);
+                    self.emit_error(
+                        "unknown_field",
+                        ident.span,
+                        format!("Type `{tname}` has no method named `{other}`."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+
+            LogicTy::Struct { decl, args } => {
+                let decl = *decl;
+                let args = args.clone();
+                if let Some(fields) = self.instantiate_struct_fields(decl, &args)
+                    && let Some((_, fty, def_span)) =
+                        fields.into_iter().find(|(n, _, _)| n == &ident.name)
+                {
+                    self.record_ref(ident.span, def_span);
+                    let mut info = LogicValInfo::rvalue(fty, val.timing);
+                    info.assign_path = val
+                        .assign_path
+                        .map(|p| p.push(AssignStep::Field(ident.name.clone())));
+                    info.is_seq_local = val.is_seq_local;
+                    return MetaVal::LogicVal(info);
+                }
+
+                // Check struct getters (read-only: `assign_path = None`).
+                if let Some((gty, def_span)) =
+                    self.instantiate_struct_getter(decl, &args, &ident.name)
+                {
+                    self.record_ref(ident.span, def_span);
+                    if self.active_getters.contains(&(decl, ident.name.clone())) {
+                        self.emit_error(
+                            "recursive_getter",
+                            ident.span,
+                            format!(
+                                "Recursive getter access detected for `{}.{}`.",
+                                self.decls.get(decl).name,
+                                ident.name
+                            ),
+                        );
+                        return MetaVal::Invalid;
+                    }
+                    return MetaVal::LogicVal(LogicValInfo::rvalue(gty, val.timing));
+                }
+
+                let sname = &self.decls.get(decl).name;
+                self.emit_error(
+                    "unknown_field",
+                    ident.span,
+                    format!("Struct `{sname}` has no field or getter named `{}`.", ident.name),
+                );
+                MetaVal::Invalid
+            }
+
+            other => {
+                let tname = format_logic_ty(other, &self.decls);
+                self.emit_error(
+                    "unknown_field",
+                    ident.span,
+                    format!("Type `{tname}` has no field or method named `{}`.", ident.name),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_index(&mut self, base: &Expr, index: &Expr, span: Span, scope: &Scope) -> MetaVal {
+        let base_val = match self.eval_expr(base, scope, None) {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    base.span(),
+                    format!("Cannot index into value of kind `{}`.", other.kind_name()),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        let idx = match self.eval_expr(index, scope, None) {
+            MetaVal::UInt(n) => n,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    index.span(),
+                    format!("Array index must be `UInt`, got `{}`.", other.kind_name()),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        match base_val.ty {
+            LogicTy::Array { elem, len } => {
+                let zero = self.ctx.int_val(0);
+                let in_bounds = idx.ge(&zero).and(&idx.lt(&len));
+                self.require_valid(&in_bounds, span, "index_out_of_bounds", || {
+                    format!("Array index `{idx}` is out of bounds for length `{len}`.")
+                });
+                let mut info = LogicValInfo::rvalue(*elem, base_val.timing);
+                info.assign_path = base_val
+                    .assign_path
+                    .map(|p| p.push(AssignStep::ArrayIndex(idx)));
+                info.is_seq_local = base_val.is_seq_local;
+                MetaVal::LogicVal(info)
+            }
+            LogicTy::Invalid => MetaVal::Invalid,
+            other => {
+                let tname = format_logic_ty(&other, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    base.span(),
+                    format!("Cannot index into non-array type `{tname}`."),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_bit_select(
+        &mut self,
+        base: &Expr,
+        ranges: &[neo_syntax::BitRange],
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        let base_val = match self.eval_expr(base, scope, None) {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    base.span(),
+                    format!(
+                        "Bit-select requires a `Bits` or `Int` value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        let (base_w, base_is_int) = match &base_val.ty {
+            LogicTy::Bits(w) => (w.clone(), false),
+            LogicTy::Int(w) => (w.clone(), true),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            other => {
+                let tname = format_logic_ty(other, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    base.span(),
+                    format!("Bit-select requires `Bits` or `Int`, got `{tname}`."),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        if ranges.is_empty() {
+            self.emit_error(
+                "select_no_selections",
+                span,
+                "Bit-select expression must have at least one bit range.",
+            );
+            return MetaVal::Invalid;
+        }
+
+        let zero = self.ctx.int_val(0);
+        let one = self.ctx.int_val(1);
+        let mut total_w = self.ctx.int_val(0);
+        let mut resolved_ranges: Vec<(IntExpr, IntExpr)> = Vec::with_capacity(ranges.len());
+
+        for range in ranges {
+            let msb = match self.eval_expr(&range.msb, scope, None) {
+                MetaVal::UInt(n) => n,
+                MetaVal::Invalid => return MetaVal::Invalid,
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        range.msb.span(),
+                        format!(
+                            "Bit-select index must be `UInt`, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                    return MetaVal::Invalid;
+                }
+            };
+            let msb_ok = msb.ge(&zero).and(&msb.lt(&base_w));
+            self.require_valid(&msb_ok, range.msb.span(), "select_out_of_bounds", || {
+                format!("Bit index `{msb}` is out of bounds for width `{base_w}`.")
+            });
+
+            if let Some(ref lsb_expr) = range.lsb {
+                let lsb = match self.eval_expr(lsb_expr, scope, None) {
+                    MetaVal::UInt(n) => n,
+                    MetaVal::Invalid => return MetaVal::Invalid,
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            lsb_expr.span(),
+                            format!(
+                                "Bit-select index must be `UInt`, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        return MetaVal::Invalid;
+                    }
+                };
+                let lsb_ok = lsb.ge(&zero).and(&lsb.lt(&base_w));
+                self.require_valid(&lsb_ok, lsb_expr.span(), "select_out_of_bounds", || {
+                    format!("Bit index `{lsb}` is out of bounds for width `{base_w}`.")
+                });
+                self.require_valid(
+                    &msb.ge(&lsb),
+                    range.span,
+                    "select_out_of_bounds",
+                    || format!("Bit-select range `{msb}:{lsb}` requires MSB >= LSB."),
+                );
+                let slice_w = msb.sub(&lsb).add(&one).simplify();
+                total_w = total_w.add(&slice_w).simplify();
+                resolved_ranges.push((msb, lsb));
+            } else {
+                total_w = total_w.add(&one).simplify();
+                resolved_ranges.push((msb.clone(), msb));
+            }
+        }
+
+        // Result is `Int(res_w)` iff `x` is `Int` and `res_w > 1`, else `Bits(res_w)`.
+        let res_ty = if base_is_int && self.solver.check_validity(&total_w.gt(&one)) == Validity::Valid
+        {
+            LogicTy::Int(total_w)
+        } else {
+            LogicTy::Bits(total_w)
+        };
+
+        let mut info = LogicValInfo::rvalue(res_ty, base_val.timing);
+        info.assign_path = base_val
+            .assign_path
+            .map(|p| p.push(AssignStep::BitSelect(resolved_ranges)));
+        info.is_seq_local = base_val.is_seq_local;
+        MetaVal::LogicVal(info)
+    }
+
+    fn eval_unary(&mut self, op: Operator, operand: &Expr, span: Span, scope: &Scope) -> MetaVal {
+        let val = self.eval_expr(operand, scope, None);
+        match val {
+            MetaVal::Invalid => MetaVal::Invalid,
+            MetaVal::Bool(b) => {
+                if op == Operator::Not {
+                    MetaVal::Bool(b.not().simplify())
+                } else {
+                    self.emit_error(
+                        "unsupported_operator",
+                        span,
+                        format!("Unary operator `{op}` is not supported for `Bool`."),
+                    );
+                    MetaVal::Invalid
+                }
+            }
+            MetaVal::LogicVal(lv) => match &lv.ty {
+                LogicTy::Bits(_) | LogicTy::Int(_) => match op {
+                    Operator::BitNot => MetaVal::LogicVal(LogicValInfo::rvalue(lv.ty, lv.timing)),
+                    Operator::Not | Operator::BitAnd | Operator::BitOr | Operator::BitXor => {
+                        MetaVal::LogicVal(LogicValInfo::rvalue(
+                            LogicTy::Bits(self.ctx.int_val(1)),
+                            lv.timing,
+                        ))
+                    }
+                    _ => {
+                        let tname = format_logic_ty(&lv.ty, &self.decls);
+                        self.emit_error(
+                            "unsupported_operator",
+                            span,
+                            format!("Unary operator `{op}` is not supported for `{tname}`."),
+                        );
+                        MetaVal::Invalid
+                    }
+                },
+                LogicTy::Invalid => MetaVal::Invalid,
+                other => {
+                    let tname = format_logic_ty(other, &self.decls);
+                    self.emit_error(
+                        "unsupported_operator",
+                        span,
+                        format!("Unary operator `{op}` is not supported for `{tname}`."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+            other => {
+                self.emit_error(
+                    "unsupported_operator",
+                    span,
+                    format!(
+                        "Unary operator `{op}` is not supported for `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        op: Operator,
+        lhs_expr: &Expr,
+        rhs_expr: &Expr,
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        let one_bit_hint = LogicTy::Bits(self.ctx.int_val(1));
+        let lhs_hint = if matches!(op, Operator::And | Operator::Or) {
+            Some(&one_bit_hint)
+        } else {
+            None
+        };
+        let lhs = self.eval_expr(lhs_expr, scope, lhs_hint);
+
+        let rhs_hint_owned: Option<LogicTy> = match &lhs {
+            MetaVal::LogicVal(lv)
+                if matches!(
+                    op,
+                    Operator::Eq
+                        | Operator::Ne
+                        | Operator::BitAnd
+                        | Operator::BitOr
+                        | Operator::BitXor
+                        | Operator::Plus
+                        | Operator::Minus
+                        | Operator::Mul
+                        | Operator::Div
+                        | Operator::Mod
+                        | Operator::Lt
+                        | Operator::Le
+                        | Operator::Gt
+                        | Operator::Ge
+                ) =>
+            {
+                Some(lv.ty.clone())
+            }
+            MetaVal::LogicVal(_) if matches!(op, Operator::And | Operator::Or) => {
+                Some(one_bit_hint.clone())
+            }
+            _ => None,
+        };
+        let rhs = self.eval_expr(rhs_expr, scope, rhs_hint_owned.as_ref());
+
+        match (lhs, rhs) {
+            (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+
+            // UInt binary ops (Q1: checked subtraction/div/mod; Q10: comparisons return Bool)
+            (MetaVal::UInt(a), MetaVal::UInt(b)) => match op {
+                Operator::Plus => MetaVal::UInt(a.add(&b).simplify()),
+                Operator::Minus => {
+                    if !self.require_valid(
+                        &a.ge(&b),
+                        span,
+                        "uint_underflow",
+                        || format!("`UInt` subtraction `{a} - {b}` may underflow below 0."),
+                    ) {
+                        return MetaVal::Invalid;
+                    }
+                    MetaVal::UInt(a.sub(&b).simplify())
+                }
+                Operator::Mul => MetaVal::UInt(a.mul(&b).simplify()),
+                Operator::Div => {
+                    let one = self.ctx.int_val(1);
+                    if !self.require_valid(
+                        &b.ge(&one),
+                        rhs_expr.span(),
+                        "division_by_zero",
+                        || format!("Divisor `{b}` cannot be proven >= 1 (non-zero)."),
+                    ) {
+                        return MetaVal::Invalid;
+                    }
+                    MetaVal::UInt(a.div(&b).simplify())
+                }
+                Operator::Mod => {
+                    let one = self.ctx.int_val(1);
+                    if !self.require_valid(
+                        &b.ge(&one),
+                        rhs_expr.span(),
+                        "division_by_zero",
+                        || format!("Modulus divisor `{b}` cannot be proven >= 1 (non-zero)."),
+                    ) {
+                        return MetaVal::Invalid;
+                    }
+                    MetaVal::UInt(a.modulo(&b).simplify())
+                }
+                Operator::Lt => MetaVal::Bool(a.lt(&b).simplify()),
+                Operator::Le => MetaVal::Bool(a.le(&b).simplify()),
+                Operator::Gt => MetaVal::Bool(a.gt(&b).simplify()),
+                Operator::Ge => MetaVal::Bool(a.ge(&b).simplify()),
+                Operator::Eq => MetaVal::Bool(a.eq(&b).simplify()),
+                Operator::Ne => MetaVal::Bool(a.neq(&b).simplify()),
+                _ => {
+                    self.emit_error(
+                        "unsupported_operator",
+                        span,
+                        format!("Operator `{op}` is not supported between `UInt` and `UInt`."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+
+            // Bool binary ops
+            (MetaVal::Bool(a), MetaVal::Bool(b)) => match op {
+                Operator::And => MetaVal::Bool(a.and(&b).simplify()),
+                Operator::Or => MetaVal::Bool(a.or(&b).simplify()),
+                Operator::BitXor => MetaVal::Bool(a.xor(&b).simplify()),
+                Operator::Eq => MetaVal::Bool(a.eq(&b).simplify()),
+                Operator::Ne => MetaVal::Bool(a.neq(&b).simplify()),
+                _ => {
+                    self.emit_error(
+                        "unsupported_operator",
+                        span,
+                        format!("Operator `{op}` is not supported between `Bool` and `Bool`."),
+                    );
+                    MetaVal::Invalid
+                }
+            },
+
+            // Timing + UInt
+            (MetaVal::Timing(t), MetaVal::UInt(n)) if op == Operator::Plus => {
+                MetaVal::Timing(t.add_cycles(&n))
+            }
+
+            // Hardware LogicVal binary ops
+            (MetaVal::LogicVal(a), MetaVal::LogicVal(b)) => {
+                self.eval_logic_binary(op, a, b, lhs_expr.span(), rhs_expr.span(), span)
+            }
+
+            (a, b) => {
+                self.emit_error(
+                    "unsupported_operator",
+                    span,
+                    format!(
+                        "Operator `{op}` is not supported between `{}` and `{}`.",
+                        a.kind_name(),
+                        b.kind_name()
+                    ),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_logic_binary(
+        &mut self,
+        op: Operator,
+        a: LogicValInfo,
+        b: LogicValInfo,
+        lhs_span: Span,
+        rhs_span: Span,
+        span: Span,
+    ) -> MetaVal {
+        if matches!(a.ty, LogicTy::Invalid) || matches!(b.ty, LogicTy::Invalid) {
+            return MetaVal::Invalid;
+        }
+        let timing = self.join_timings(&a.timing, &b.timing, span);
+
+        match (&a.ty, &b.ty) {
+            (LogicTy::Enum(d1), LogicTy::Enum(d2)) if matches!(op, Operator::Eq | Operator::Ne) => {
+                if d1 != d2 {
+                    let n1 = &self.decls.get(*d1).name;
+                    let n2 = &self.decls.get(*d2).name;
+                    self.emit_error(
+                        "type_mismatch",
+                        span,
+                        format!("Cannot compare values of different enums `{n1}` and `{n2}`."),
+                    );
+                    return MetaVal::Invalid;
+                }
+                MetaVal::LogicVal(LogicValInfo::rvalue(
+                    LogicTy::Bits(self.ctx.int_val(1)),
+                    timing,
+                ))
+            }
+
+            (
+                LogicTy::Bits(w1) | LogicTy::Int(w1),
+                LogicTy::Bits(w2) | LogicTy::Int(w2),
+            ) => {
+                let both_int = matches!((&a.ty, &b.ty), (LogicTy::Int(_), LogicTy::Int(_)));
+                match op {
+                    Operator::BitAnd | Operator::BitOr | Operator::BitXor => {
+                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                            format!(
+                                "Bitwise `{op}` requires matching widths, got `{w1}` and `{w2}`."
+                            )
+                        });
+                        let res_ty = if both_int {
+                            LogicTy::Int(w1.clone())
+                        } else {
+                            LogicTy::Bits(w1.clone())
+                        };
+                        MetaVal::LogicVal(LogicValInfo::rvalue(res_ty, timing))
+                    }
+
+                    Operator::And | Operator::Or => {
+                        let one = self.ctx.int_val(1);
+                        self.require_valid(&w1.eq(&one), lhs_span, "type_mismatch", || {
+                            format!(
+                                "Logical `{op}` requires 1-bit operands, got width `{w1}` on LHS."
+                            )
+                        });
+                        self.require_valid(&w2.eq(&one), rhs_span, "type_mismatch", || {
+                            format!(
+                                "Logical `{op}` requires 1-bit operands, got width `{w2}` on RHS."
+                            )
+                        });
+                        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Bits(one), timing))
+                    }
+
+                    Operator::Eq | Operator::Ne => {
+                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                            format!(
+                                "Equality `{op}` requires matching widths, got `{w1}` and `{w2}`."
+                            )
+                        });
+                        MetaVal::LogicVal(LogicValInfo::rvalue(
+                            LogicTy::Bits(self.ctx.int_val(1)),
+                            timing,
+                        ))
+                    }
+
+                    Operator::Shl | Operator::Shr | Operator::Sar => {
+                        let res_ty = if both_int {
+                            LogicTy::Int(w1.clone())
+                        } else {
+                            LogicTy::Bits(w1.clone())
+                        };
+                        MetaVal::LogicVal(LogicValInfo::rvalue(res_ty, timing))
+                    }
+
+                    Operator::Cat => {
+                        let total_w = w1.add(w2).simplify();
+                        let res_ty = if both_int {
+                            LogicTy::Int(total_w)
+                        } else {
+                            LogicTy::Bits(total_w)
+                        };
+                        MetaVal::LogicVal(LogicValInfo::rvalue(res_ty, timing))
+                    }
+
+                    Operator::Plus
+                    | Operator::Minus
+                    | Operator::Mul
+                    | Operator::Div
+                    | Operator::Mod => {
+                        if !both_int {
+                            let t1 = format_logic_ty(&a.ty, &self.decls);
+                            let t2 = format_logic_ty(&b.ty, &self.decls);
+                            self.emit_error(
+                                "unsupported_operator",
+                                span,
+                                format!(
+                                    "Arithmetic `{op}` requires both operands to be `Int`, got `{t1}` and `{t2}`."
+                                ),
+                            );
+                            return MetaVal::Invalid;
+                        }
+                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                            format!(
+                                "Arithmetic `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
+                            )
+                        });
+                        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w1.clone()), timing))
+                    }
+
+                    Operator::Lt | Operator::Le | Operator::Gt | Operator::Ge => {
+                        if !both_int {
+                            let t1 = format_logic_ty(&a.ty, &self.decls);
+                            let t2 = format_logic_ty(&b.ty, &self.decls);
+                            self.emit_error(
+                                "unsupported_operator",
+                                span,
+                                format!(
+                                    "Comparison `{op}` requires both operands to be `Int`, got `{t1}` and `{t2}`."
+                                ),
+                            );
+                            return MetaVal::Invalid;
+                        }
+                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                            format!(
+                                "Comparison `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
+                            )
+                        });
+                        MetaVal::LogicVal(LogicValInfo::rvalue(
+                            LogicTy::Bits(self.ctx.int_val(1)),
+                            timing,
+                        ))
+                    }
+
+                    _ => {
+                        let t1 = format_logic_ty(&a.ty, &self.decls);
+                        let t2 = format_logic_ty(&b.ty, &self.decls);
+                        self.emit_error(
+                            "unsupported_operator",
+                            span,
+                            format!("Operator `{op}` is not supported between `{t1}` and `{t2}`."),
+                        );
+                        MetaVal::Invalid
+                    }
+                }
+            }
+
+            (t1, t2) => {
+                let s1 = format_logic_ty(t1, &self.decls);
+                let s2 = format_logic_ty(t2, &self.decls);
+                self.emit_error(
+                    "unsupported_operator",
+                    span,
+                    format!("Operator `{op}` is not supported between `{s1}` and `{s2}`."),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_ternary(
+        &mut self,
+        cond_expr: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let one = self.ctx.int_val(1);
+        let one_bit = LogicTy::Bits(one.clone());
+        let cond_val = match self.eval_expr(cond_expr, scope, Some(&one_bit)) {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    cond_expr.span(),
+                    format!(
+                        "Ternary condition must be a 1-bit logic value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        self.require_one_bit_condition(&cond_val.ty, cond_expr.span());
+
+        let then_val = self.eval_expr(then_expr, scope, expected_ty);
+        let else_val = self.eval_expr(else_expr, scope, expected_ty);
+
+        match (then_val, else_val) {
+            (MetaVal::LogicVal(tv), MetaVal::LogicVal(ev)) => {
+                let ty = self.join_branch_types(&tv.ty, &ev.ty, span);
+                let t1 = self.join_timings(&cond_val.timing, &tv.timing, span);
+                let timing = self.join_timings(&t1, &ev.timing, span);
+                MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+            }
+            (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+            (t, e) => {
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!(
+                        "Ternary branches must be logic values, got `{}` and `{}`.",
+                        t.kind_name(),
+                        e.kind_name()
+                    ),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_block_expr(
+        &mut self,
+        block: &BlockExpr,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let mut child = scope.child();
+        let mut local_assigns = AssignTracker::new();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let { name, expr, .. } => {
+                    let v = self.eval_expr(expr, &child, None);
+                    child.insert(name.name.clone(), v, Some(name.span));
+                }
+                Stmt::LogicDecl {
+                    name,
+                    timing,
+                    ty,
+                    init,
+                    span,
+                } => {
+                    self.check_logic_decl_stmt(
+                        name,
+                        timing,
+                        ty.as_ref(),
+                        init.as_ref(),
+                        *span,
+                        &mut child,
+                        &mut local_assigns,
+                        false,
+                    );
+                }
+                Stmt::Comb { span, .. } | Stmt::Seq { span, .. } | Stmt::Assign { span, .. } => {
+                    self.emit_error(
+                        "nested_logic_block",
+                        *span,
+                        "Logic blocks cannot be nested inside expressions.",
+                    );
+                }
+                Stmt::ModInst { span, .. } => {
+                    self.emit_error(
+                        "invalid_statement",
+                        *span,
+                        "Module instantiation is only valid at module top level.",
+                    );
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    self.eval_expr(expr, &child, None);
+                }
+            }
+        }
+        if let Some(ref tail) = block.tail {
+            self.eval_expr(tail, &child, expected_ty)
+        } else {
+            MetaVal::Void
+        }
+    }
+
+    fn eval_if_expr(
+        &mut self,
+        cond_expr: &Expr,
+        then_expr: &Expr,
+        else_expr: Option<&Expr>,
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let one_bit = LogicTy::Bits(self.ctx.int_val(1));
+        let cond = self.eval_expr(cond_expr, scope, Some(&one_bit));
+
+        // Compile-time Bool conditional
+        if let MetaVal::Bool(b) = cond {
+            if let Some(true) = b.as_bool() {
+                return self.eval_expr(then_expr, scope, expected_ty);
+            }
+            if let Some(false) = b.as_bool() {
+                return match else_expr {
+                    Some(e) => self.eval_expr(e, scope, expected_ty),
+                    None => MetaVal::Void,
+                };
+            }
+            let tv = self.with_solver_scope(|this| {
+                this.solver.assert(&b);
+                this.eval_expr(then_expr, scope, expected_ty)
+            });
+            let Some(else_e) = else_expr else {
+                return MetaVal::Void;
+            };
+            let ev = self.with_solver_scope(|this| {
+                this.solver.assert(&b.not());
+                this.eval_expr(else_e, scope, expected_ty)
+            });
+            return match (tv, ev) {
+                (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
+                    let ty = self.join_branch_types(&t.ty, &e.ty, span);
+                    let timing = self.join_timings(&t.timing, &e.timing, span);
+                    MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+                }
+                (MetaVal::UInt(t), MetaVal::UInt(e)) => MetaVal::UInt(b.ite_int(&t, &e).simplify()),
+                (MetaVal::Bool(t), MetaVal::Bool(e)) => MetaVal::Bool(b.ite_bool(&t, &e).simplify()),
+                (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+                (a, c) => {
+                    self.emit_error(
+                        "type_mismatch",
+                        span,
+                        format!(
+                            "Incompatible `if` branch kinds `{}` and `{}`.",
+                            a.kind_name(),
+                            c.kind_name()
+                        ),
+                    );
+                    MetaVal::Invalid
+                }
+            };
+        }
+
+        let cond_val = match cond {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    cond_expr.span(),
+                    format!(
+                        "`if` condition must be a 1-bit logic value or `Bool`, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        self.require_one_bit_condition(&cond_val.ty, cond_expr.span());
+
+        let Some(else_e) = else_expr else {
+            self.emit_error(
+                "inconsistent_conditional_assignments",
+                span,
+                "`if` used as a value expression must have an `else` branch.",
+            );
+            return MetaVal::Invalid;
+        };
+
+        let tv = self.eval_expr(then_expr, scope, expected_ty);
+        let ev = self.eval_expr(else_e, scope, expected_ty);
+        match (tv, ev) {
+            (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
+                let ty = self.join_branch_types(&t.ty, &e.ty, span);
+                let t1 = self.join_timings(&cond_val.timing, &t.timing, span);
+                let timing = self.join_timings(&t1, &e.timing, span);
+                MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+            }
+            (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+            (a, c) => {
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!(
+                        "`if` branches must evaluate to logic values, got `{}` and `{}`.",
+                        a.kind_name(),
+                        c.kind_name()
+                    ),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_case_expr(
+        &mut self,
+        scrutinee_expr: &Expr,
+        arms: &[neo_syntax::CaseArm],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let scrutinee = match self.eval_expr(scrutinee_expr, scope, None) {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    scrutinee_expr.span(),
+                    format!(
+                        "`case` scrutinee must be a logic value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+
+        let mut has_wildcard = false;
+        let mut acc_ty: Option<LogicTy> = None;
+        let mut acc_timing = scrutinee.timing.clone();
+
+        for arm in arms {
+            match &arm.pattern {
+                CasePattern::Wildcard(ws) => {
+                    if has_wildcard {
+                        self.emit_error(
+                            "multiple_default_cases",
+                            *ws,
+                            "Only one wildcard `_` arm is allowed in a `case` expression.",
+                        );
+                    }
+                    has_wildcard = true;
+                }
+                CasePattern::Expr(pat_expr) => {
+                    match self.eval_expr(pat_expr, scope, Some(&scrutinee.ty)) {
+                        MetaVal::LogicVal(pv) => {
+                            self.check_logic_assignable(&pv.ty, &scrutinee.ty, pat_expr.span());
+                        }
+                        MetaVal::Invalid => {}
+                        other => {
+                            self.emit_error(
+                                "type_mismatch",
+                                pat_expr.span(),
+                                format!(
+                                    "`case` pattern must be a logic value, got `{}`.",
+                                    other.kind_name()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            match self.eval_expr(&arm.body, scope, expected_ty) {
+                MetaVal::LogicVal(bv) => {
+                    acc_timing = self.join_timings(&acc_timing, &bv.timing, arm.body.span());
+                    acc_ty = Some(match acc_ty {
+                        None => bv.ty,
+                        Some(prev) => self.join_branch_types(&prev, &bv.ty, arm.body.span()),
+                    });
+                }
+                MetaVal::Invalid => {
+                    acc_ty = Some(LogicTy::Invalid);
+                }
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        arm.body.span(),
+                        format!(
+                            "`case` arm must evaluate to a logic value, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                }
+            }
+        }
+
+        match acc_ty {
+            Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing)),
+            None => {
+                self.emit_error("empty_case", span, "`case` expression must have at least one arm.");
+                MetaVal::Invalid
+            }
+        }
+    }
+
+    fn eval_match_expr(
+        &mut self,
+        scrutinee_expr: &Expr,
+        arms: &[neo_syntax::MatchArm],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let scrutinee = match self.eval_expr(scrutinee_expr, scope, None) {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    scrutinee_expr.span(),
+                    format!(
+                        "`match` scrutinee must be a union or `Option` logic value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+
+        let Some(variants) = self.get_matchable_variants(&scrutinee.ty, scrutinee_expr.span())
+        else {
+            return MetaVal::Invalid;
+        };
+
+        let mut covered = HashSet::new();
+        let mut has_wildcard = false;
+        let mut acc_ty: Option<LogicTy> = None;
+        let mut acc_timing = scrutinee.timing.clone();
+
+        for arm in arms {
+            let arm_scope = self.bind_match_pattern(
+                &arm.pattern,
+                &variants,
+                &scrutinee,
+                scope,
+                &mut covered,
+                &mut has_wildcard,
+            );
+            match self.eval_expr(&arm.body, &arm_scope, expected_ty) {
+                MetaVal::LogicVal(bv) => {
+                    acc_timing = self.join_timings(&acc_timing, &bv.timing, arm.body.span());
+                    acc_ty = Some(match acc_ty {
+                        None => bv.ty,
+                        Some(prev) => self.join_branch_types(&prev, &bv.ty, arm.body.span()),
+                    });
+                }
+                MetaVal::Invalid => {
+                    acc_ty = Some(LogicTy::Invalid);
+                }
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        arm.body.span(),
+                        format!(
+                            "`match` arm must evaluate to a logic value, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                }
+            }
+        }
+
+        self.check_match_exhaustiveness(&variants, &covered, has_wildcard, span);
+
+        match acc_ty {
+            Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing)),
+            None => MetaVal::Invalid,
+        }
+    }
+
+    pub(crate) fn get_matchable_variants(
+        &mut self,
+        ty: &LogicTy,
+        span: Span,
+    ) -> Option<Vec<MatchVariantInfo>> {
+        match ty {
+            LogicTy::Union { decl, args } => {
+                let vs = self.instantiate_union_variants(*decl, args)?;
+                Some(
+                    vs.into_iter()
+                        .map(|(name, payload, s)| MatchVariantInfo {
+                            name,
+                            payload,
+                            def_span: Some(s),
+                        })
+                        .collect(),
+                )
+            }
+            LogicTy::Option(inner) => Some(vec![
+                MatchVariantInfo {
+                    name: "Invalid".to_string(),
+                    payload: None,
+                    def_span: None,
+                },
+                MatchVariantInfo {
+                    name: "Valid".to_string(),
+                    payload: Some((**inner).clone()),
+                    def_span: None,
+                },
+            ]),
+            LogicTy::Invalid => None,
+            other => {
+                let tname = format_logic_ty(other, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!("`match` requires a `union` or `Option` type, got `{tname}`."),
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn bind_match_pattern(
+        &mut self,
+        pattern: &MatchPattern,
+        variants: &[MatchVariantInfo],
+        scrutinee: &LogicValInfo,
+        scope: &Scope,
+        covered: &mut HashSet<String>,
+        has_wildcard: &mut bool,
+    ) -> Scope {
+        match pattern {
+            MatchPattern::Wildcard(ws) => {
+                if *has_wildcard {
+                    self.emit_error(
+                        "multiple_default_cases",
+                        *ws,
+                        "Only one wildcard `_` arm is allowed in a `match` expression.",
+                    );
+                }
+                *has_wildcard = true;
+                scope.child()
+            }
+            MatchPattern::Variant { name, binding, .. } => {
+                let mut arm_scope = scope.child();
+                let found = variants.iter().find(|v| v.name == name.name);
+                let Some(variant) = found else {
+                    let tname = format_logic_ty(&scrutinee.ty, &self.decls);
+                    self.emit_error(
+                        "unknown_variant",
+                        name.span,
+                        format!("Variant `{}` does not exist on `{tname}`.", name.name),
+                    );
+                    if let Some(b) = binding {
+                        arm_scope.insert(b.name.clone(), MetaVal::Invalid, Some(b.span));
+                    }
+                    return arm_scope;
+                };
+                if let Some(ds) = variant.def_span {
+                    self.record_ref(name.span, ds);
+                }
+                if !covered.insert(name.name.clone()) {
+                    self.emit_error(
+                        "duplicate_match_arm",
+                        name.span,
+                        format!("Duplicate `match` arm for variant `{}`.", name.name),
+                    );
+                }
+                if let Some(b) = binding {
+                    match &variant.payload {
+                        Some(pty) => {
+                            arm_scope.insert(
+                                b.name.clone(),
+                                MetaVal::LogicVal(LogicValInfo::rvalue(
+                                    pty.clone(),
+                                    scrutinee.timing.clone(),
+                                )),
+                                Some(b.span),
+                            );
+                        }
+                        None => {
+                            self.emit_error(
+                                "union_variant_no_data",
+                                b.span,
+                                format!(
+                                    "Variant `{}` does not carry a payload.",
+                                    name.name
+                                ),
+                            );
+                            arm_scope.insert(b.name.clone(), MetaVal::Invalid, Some(b.span));
+                        }
+                    }
+                }
+                arm_scope
+            }
+        }
+    }
+
+    pub(crate) fn check_match_exhaustiveness(
+        &mut self,
+        variants: &[MatchVariantInfo],
+        covered: &HashSet<String>,
+        has_wildcard: bool,
+        span: Span,
+    ) {
+        if has_wildcard {
+            return;
+        }
+        let missing: Vec<&str> = variants
+            .iter()
+            .filter(|v| !covered.contains(&v.name))
+            .map(|v| v.name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            self.emit_error(
+                "non_exhaustive_match",
+                span,
+                format!(
+                    "Non-exhaustive `match`: missing variant(s) {}.",
+                    missing.join(", ")
+                ),
+            );
+        }
+    }
+
+    fn eval_logic_fn(
+        &mut self,
+        assigns: &[Expr],
+        inputs: &[ModuleIo],
+        output: Option<&ModuleIo>,
+        body: &Expr,
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        // 1. Validate external capture targets (`#[out, ...]`).
+        let mut external_assigns: Vec<AssignPath> = Vec::new();
+        for cap_expr in assigns {
+            match self.eval_expr(cap_expr, scope, None) {
+                MetaVal::LogicVal(lv) => {
+                    if let Some(path) = lv.assign_path {
+                        external_assigns.push(path);
+                    } else {
+                        self.emit_error(
+                            "unassignable_target",
+                            cap_expr.span(),
+                            "Captured target in logic function `#[...]` is not assignable.",
+                        );
+                    }
+                }
+                MetaVal::Invalid => {}
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        cap_expr.span(),
+                        format!(
+                            "Logic function capture must be a logic value, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 2. Resolve input parameters and bind in body scope.
+        let mut fn_scope = scope.child();
+        let mut resolved_inputs = Vec::with_capacity(inputs.len());
+        let mut seen_params = HashSet::new();
+        for io in inputs {
+            match io {
+                ModuleIo::Port {
+                    is_output,
+                    name,
+                    timing,
+                    ty,
+                    span: io_span,
+                } => {
+                    if !seen_params.insert(name.name.clone()) {
+                        self.emit_error(
+                            "duplicate_declaration",
+                            name.span,
+                            format!("Duplicate parameter `{}` in logic function.", name.name),
+                        );
+                        continue;
+                    }
+                    let t = self.resolve_timing_expr(timing, scope);
+                    let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
+                    fn_scope.insert(
+                        name.name.clone(),
+                        MetaVal::LogicVal(LogicValInfo::rvalue(lty.clone(), t.clone())),
+                        Some(name.span),
+                    );
+                    resolved_inputs.push(LogicFnParam {
+                        name: name.name.clone(),
+                        is_output: *is_output,
+                        ty: lty,
+                        timing: t,
+                        span: *io_span,
+                    });
+                }
+                ModuleIo::Interface { span: io_span, .. } => {
+                    self.emit_error(
+                        "invalid_logic_fn_io",
+                        *io_span,
+                        "Interfaces are not supported as logic function parameters.",
+                    );
+                }
+            }
+        }
+
+        // 3. Resolve optional output return signature.
+        let resolved_output = match output {
+            None => None,
+            Some(ModuleIo::Port {
+                is_output,
+                name,
+                timing,
+                ty,
+                span: io_span,
+            }) => {
+                let t = self.resolve_timing_expr(timing, scope);
+                let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
+                Some(LogicFnParam {
+                    name: name.name.clone(),
+                    is_output: *is_output,
+                    ty: lty,
+                    timing: t,
+                    span: *io_span,
+                })
+            }
+            Some(ModuleIo::Interface { span: io_span, .. }) => {
+                self.emit_error(
+                    "invalid_logic_fn_io",
+                    *io_span,
+                    "Interfaces are not supported as logic function outputs.",
+                );
+                None
+            }
+        };
+
+        // 4. Validate body using a fresh local assignability tracker so checking the definition
+        //    does not mark external signals as assigned before the function is actually called.
+        let ret_target = resolved_output.as_ref().map(|o| {
+            let sid = self.fresh_signal_id();
+            LogicValInfo::assignable(
+                o.ty.clone(),
+                o.timing.clone(),
+                AssignPath::signal(sid, o.name.clone()),
+            )
+        });
+
+        let prev_in_logic = self.in_logic_block;
+        self.in_logic_block = true;
+        let mut body_tracker = self.check_logic_block_expr(
+            body,
+            &fn_scope,
+            LogicMode::Comb,
+            ret_target.as_ref(),
+            &AssignTracker::new(),
+        );
+        self.in_logic_block = prev_in_logic;
+
+        if let Some(ref rt) = ret_target
+            && let Some(ref path) = rt.assign_path
+            && let crate::types::AssignRoot::Signal { id, .. } = path.root
+        {
+            body_tracker.remove_signal_root(id);
+        }
+
+        // Verify every external assignment inside `body` was listed in `#[...]`.
+        for assigned_path in body_tracker.assigned_paths() {
+            let allowed = external_assigns.iter().any(|cap| {
+                crate::assign::paths_disjoint(cap, assigned_path, &self.solver) != Validity::Valid
+            });
+            if !allowed {
+                self.emit_error(
+                    "unassignable_target",
+                    body.span(),
+                    format!(
+                        "Logic function assigns to `{}` without listing it in `#[...]` captures.",
+                        assigned_path.display_name()
+                    ),
+                );
+            }
+        }
+
+        MetaVal::LogicFn(LogicFnInfo {
+            inputs: resolved_inputs,
+            output: resolved_output,
+            external_assigns,
+            def_span: span,
+        })
+    }
+
+    pub(crate) fn eval_logic_call_expr(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        let Some(info) = self.validate_logic_call_args(callee, args, span, scope) else {
+            return MetaVal::Invalid;
+        };
+        if !info.external_assigns.is_empty() {
+            self.emit_error(
+                "invalid_logic_call",
+                span,
+                "Logic function with external assignments must be called inside a `comb` or `seq` block.",
+            );
+        }
+        match info.output {
+            Some(out) => MetaVal::LogicVal(LogicValInfo::rvalue(out.ty, out.timing)),
+            None => MetaVal::Void,
+        }
+    }
+
+    pub(crate) fn validate_logic_call_args(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+        scope: &Scope,
+    ) -> Option<LogicFnInfo> {
+        let info = match self.eval_expr(callee, scope, None) {
+            MetaVal::LogicFn(info) => info,
+            MetaVal::Invalid => return None,
+            other => {
+                self.emit_error(
+                    "not_callable",
+                    callee.span(),
+                    format!(
+                        "Logic call `#(...)` requires a logic function, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return None;
+            }
+        };
+
+        if args.len() != info.inputs.len() {
+            self.emit_error(
+                "argument_count_mismatch",
+                span,
+                format!(
+                    "Logic function expects {} argument(s), but got {}.",
+                    info.inputs.len(),
+                    args.len()
+                ),
+            );
+            return Some(info);
+        }
+
+        for (arg_expr, param) in args.iter().zip(info.inputs.iter()) {
+            match self.eval_expr(arg_expr, scope, Some(&param.ty)) {
+                MetaVal::LogicVal(v) => {
+                    self.check_logic_assignable(&v.ty, &param.ty, arg_expr.span());
+                    self.check_timing_assignable(&param.timing, &v.timing, arg_expr.span());
+                }
+                MetaVal::Invalid => {}
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        arg_expr.span(),
+                        format!(
+                            "Logic function argument `{}` expects a logic value, got `{}`.",
+                            param.name,
+                            other.kind_name()
+                        ),
+                    );
+                }
+            }
+        }
+
+        Some(info)
+    }
+
+    pub(crate) fn require_one_bit_condition(&mut self, ty: &LogicTy, span: Span) {
+        match ty {
+            LogicTy::Bits(w) | LogicTy::Int(w) => {
+                let one = self.ctx.int_val(1);
+                self.require_valid(&w.eq(&one), span, "type_mismatch", || {
+                    format!("Condition must be 1 bit wide, got width `{w}`.")
+                });
+            }
+            LogicTy::Invalid => {}
+            other => {
+                let tname = format_logic_ty(other, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!("Condition must be `Bits(1)` or `Int(1)`, got `{tname}`."),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn check_logic_assignable(&mut self, src: &LogicTy, dst: &LogicTy, span: Span) {
+        match is_assignable_to(src, dst, &self.solver) {
+            Validity::Valid => {}
+            Validity::Invalid => {
+                let dst_s = format_logic_ty(dst, &self.decls);
+                let src_s = format_logic_ty(src, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!("Expected logic type `{dst_s}`, but got `{src_s}`."),
+                );
+            }
+            Validity::Unknown => {
+                let dst_s = format_logic_ty(dst, &self.decls);
+                let src_s = format_logic_ty(src, &self.decls);
+                self.emit_error(
+                    "solver_unknown",
+                    span,
+                    format!("Z3 solver could not prove `{src_s}` is assignable to `{dst_s}`."),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn check_timing_assignable(
+        &mut self,
+        target: &TimingVal,
+        source: &TimingVal,
+        span: Span,
+    ) {
+        match target.can_assign_from(source, &self.solver) {
+            Validity::Valid => {}
+            Validity::Invalid => {
+                self.emit_error(
+                    "timing_mismatch",
+                    span,
+                    format!("Expected timing `{target}`, but got `{source}`."),
+                );
+            }
+            Validity::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    span,
+                    format!("Z3 solver could not prove timing `{source}` matches `{target}`."),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn join_branch_types(
+        &mut self,
+        a: &LogicTy,
+        b: &LogicTy,
+        span: Span,
+    ) -> LogicTy {
+        match join_logic_ty(a, b, &self.solver) {
+            Ok(ty) => ty,
+            Err(Validity::Invalid) => {
+                let sa = format_logic_ty(a, &self.decls);
+                let sb = format_logic_ty(b, &self.decls);
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!("Incompatible branch types `{sa}` and `{sb}`."),
+                );
+                LogicTy::Invalid
+            }
+            Err(Validity::Unknown) => {
+                let sa = format_logic_ty(a, &self.decls);
+                let sb = format_logic_ty(b, &self.decls);
+                self.emit_error(
+                    "solver_unknown",
+                    span,
+                    format!("Z3 solver could not prove branch types `{sa}` and `{sb}` compatible."),
+                );
+                LogicTy::Invalid
+            }
+            Err(Validity::Valid) => unreachable!(),
+        }
+    }
+}

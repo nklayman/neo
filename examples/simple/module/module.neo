@@ -10,7 +10,7 @@ module TopMod(t: Timing) {
   assign out = adder.out;
 }
 
-module Adder(t: Timing, width: Nat) {
+module Adder(t: Timing, width: Pos) {
   input a(t): Int(width),
   input b(t): Int(width),
   output out(t+1): Int(width),
