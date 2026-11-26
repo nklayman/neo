@@ -1,38 +1,217 @@
-use std::collections::{HashMap, HashSet};
+use std::any::Any;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use neo_check::{
     CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo, SymbolKind, check_program,
 };
 use neo_diag::{Diagnostic, FileId, SourceFile, Span};
 use neo_workspace::{
-    MANIFEST_FILE_NAME, OverlaySourceProvider, PhysicalSourceProvider, SourceProvider, Workspace,
-    normalize_lexical_path,
+    LoadedProgram, MANIFEST_FILE_NAME, OverlaySourceProvider, PhysicalSourceProvider,
+    SourceProvider, Workspace, normalize_lexical_path,
 };
 use serde_json::{Value, json};
 
 const SERVER_NAME: &str = "neo";
 const SERVER_VERSION: &str = "0.1.0";
 
-/// Runs the synchronous JSON-RPC 2.0 Neo LSP server over `reader` and `writer`.
-pub fn run_lsp_io<R: BufRead, W: Write>(mut reader: R, writer: W) -> io::Result<()> {
+/// Maximum permitted LSP JSON-RPC payload size (64 MiB).
+pub const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+enum IncomingMessage {
+    Message(Value),
+    ParseError(String),
+    IoError(io::Error),
+}
+
+/// Runs the JSON-RPC 2.0 Neo LSP server over `reader` and `writer`.
+pub fn run_lsp_io<R: BufRead + Send, W: Write>(reader: R, writer: W) -> io::Result<()> {
+    run_lsp_io_with_exit_code(reader, writer).map(|_| ())
+}
+
+/// Runs the JSON-RPC 2.0 Neo LSP server over `reader` and `writer`, returning the LSP exit code
+/// (`0` if `shutdown` preceded `exit`, `1` otherwise).
+pub fn run_lsp_io_with_exit_code<R: BufRead + Send, W: Write>(
+    mut reader: R,
+    writer: W,
+) -> io::Result<i32> {
     let mut server = LspServer::new(writer);
-    while !server.should_exit {
-        let Some(body) = read_lsp_message(&mut reader)? else {
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<IncomingMessage>();
+
+        scope.spawn(move || {
+            loop {
+                match read_lsp_message(&mut reader) {
+                    Ok(Some(body)) => match serde_json::from_slice::<Value>(&body) {
+                        Ok(msg) => {
+                            let is_exit =
+                                msg.get("method").and_then(Value::as_str) == Some("exit");
+                            if tx.send(IncomingMessage::Message(msg)).is_err() || is_exit {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if tx.send(IncomingMessage::ParseError(err.to_string())).is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = tx.send(IncomingMessage::IoError(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut queue: VecDeque<IncomingMessage> = VecDeque::new();
+
+        while !server.should_exit {
+            if queue.is_empty() {
+                match rx.recv() {
+                    Ok(first) => queue.push_back(first),
+                    Err(_) => break,
+                }
+            }
+            // Non-blockingly drain any additional messages already queued by the reader thread.
+            while let Ok(next) = rx.try_recv() {
+                queue.push_back(next);
+            }
+
+            let Some(item) = queue.pop_front() else {
+                continue;
+            };
+
+            match item {
+                IncomingMessage::IoError(err) => return Err(err),
+                IncomingMessage::ParseError(err) => {
+                    server.send_error(Value::Null, -32700, format!("parse error: {err}"))?;
+                }
+                IncomingMessage::Message(msg) => {
+                    if let Some(req_id) = msg.get("id")
+                        && msg.get("method").is_some()
+                        && consume_pending_cancel(&mut queue, req_id)
+                    {
+                        server.send_error(req_id.clone(), -32800, "request cancelled")?;
+                        continue;
+                    }
+
+                    if is_superseded_did_change(&msg, &queue) {
+                        continue;
+                    }
+
+                    let req_id_for_err = if msg.get("method").is_some() {
+                        msg.get("id").cloned()
+                    } else {
+                        None
+                    };
+                    let method_for_log = msg
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<response>")
+                        .to_string();
+
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| server.handle_message(msg)))
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => return Err(err),
+                        Err(payload) => {
+                            let panic_msg = extract_panic_message(payload);
+                            eprintln!(
+                                "neo lsp: internal panic while handling `{method_for_log}`: {panic_msg}"
+                            );
+                            if let Some(req_id) = req_id_for_err {
+                                server.send_error(
+                                    req_id,
+                                    -32603,
+                                    format!("internal error: {panic_msg}"),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let exit_code = if server.shutdown_requested { 0 } else { 1 };
+        Ok(exit_code)
+    })
+}
+
+fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown internal panic".to_string()
+    }
+}
+
+fn consume_pending_cancel(queue: &mut VecDeque<IncomingMessage>, req_id: &Value) -> bool {
+    let cancel_idx = queue.iter().position(|item| {
+        if let IncomingMessage::Message(later) = item {
+            later.get("method").and_then(Value::as_str) == Some("$/cancelRequest")
+                && later.pointer("/params/id") == Some(req_id)
+        } else {
+            false
+        }
+    });
+    if let Some(idx) = cancel_idx {
+        queue.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+fn is_superseded_did_change(msg: &Value, queue: &VecDeque<IncomingMessage>) -> bool {
+    if msg.get("method").and_then(Value::as_str) != Some("textDocument/didChange") {
+        return false;
+    }
+    let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+        return false;
+    };
+
+    for item in queue {
+        let IncomingMessage::Message(later) = item else {
             break;
         };
-        let msg: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(err) => {
-                server.send_error(Value::Null, -32700, format!("parse error: {err}"))?;
-                continue;
+        let later_method = later.get("method").and_then(Value::as_str);
+        if later_method == Some("textDocument/didChange") {
+            if later
+                .pointer("/params/textDocument/uri")
+                .and_then(Value::as_str)
+                == Some(uri)
+            {
+                return true;
             }
-        };
-        server.handle_message(msg)?;
+            continue;
+        }
+        // Do not coalesce across requests or lifecycle/document-boundary notifications.
+        if (later.get("id").is_some() && later_method.is_some())
+            || matches!(
+                later_method,
+                Some(
+                    "textDocument/didClose"
+                        | "textDocument/didOpen"
+                        | "textDocument/didSave"
+                        | "shutdown"
+                        | "exit"
+                )
+            )
+        {
+            break;
+        }
     }
-    Ok(())
+
+    false
 }
 
 /// Reads a single `Content-Length`-framed JSON-RPC payload. Returns `Ok(None)` on clean EOF.
@@ -45,6 +224,12 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
         line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
+            if saw_header {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading LSP headers",
+                ));
+            }
             return Ok(None);
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -71,6 +256,14 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Content-Length {len} exceeds maximum allowed size ({MAX_LSP_MESSAGE_BYTES} bytes)"
+            ),
+        ));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     Ok(Some(body))
@@ -82,42 +275,88 @@ fn write_lsp_message<W: Write>(writer: &mut W, payload: &Value) -> io::Result<()
     writer.flush()
 }
 
-/// Converts a `file://` URI into a local [`PathBuf`], percent-decoding UTF-8/Unix bytes.
+/// Converts a `file://` URI into a local [`PathBuf`], safely percent-decoding UTF-8 bytes
+/// and handling POSIX, Windows drive (`file:///C:/...`), and UNC (`file://server/share/...`) forms.
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") {
-        &uri[7..]
-    } else {
+    let bytes = uri.as_bytes();
+    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"file://") {
         return None;
-    };
+    }
+    let rest = &bytes[7..];
 
     // Strip optional query/fragment per RFC 8089.
-    let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+    let path_end = rest
+        .iter()
+        .position(|&b| b == b'?' || b == b'#')
+        .unwrap_or(rest.len());
+    let path_bytes = &rest[..path_end];
+    if path_bytes.is_empty() {
+        return None;
+    }
 
-    // Handle `file://localhost/path` -> `/path`.
-    let path_part = if let Some(after_host) = path_part.strip_prefix("localhost/") {
-        // Keep the leading slash.
-        &path_part[path_part.len() - after_host.len() - 1..]
+    // Handle `file:///path`, `file://localhost/path`, and UNC `file://server/share/path`.
+    let (is_unc, raw_path_bytes) = if path_bytes.starts_with(b"/") {
+        (false, path_bytes)
+    } else if path_bytes.len() >= 10
+        && path_bytes[..9].eq_ignore_ascii_case(b"localhost")
+        && path_bytes[9] == b'/'
+    {
+        (false, &path_bytes[9..])
     } else {
-        path_part
+        (true, path_bytes)
     };
 
-    let decoded = percent_decode(path_part);
+    let decoded_bytes = percent_decode_bytes(raw_path_bytes);
+    let mut decoded = String::from_utf8(decoded_bytes).ok()?;
 
-    #[cfg(unix)]
-    {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-        Some(PathBuf::from(OsString::from_vec(decoded)))
+    if is_unc {
+        decoded.insert_str(0, "//");
+        return Some(PathBuf::from(decoded));
     }
-    #[cfg(not(unix))]
-    {
-        let s = String::from_utf8(decoded).ok()?;
-        Some(PathBuf::from(s))
+
+    // Strip leading `/` before a Windows drive letter (`/C:/foo` or `/c:/foo` -> `C:/foo`).
+    if has_leading_slash_windows_drive(decoded.as_bytes()) {
+        decoded.remove(0);
     }
+
+    Some(PathBuf::from(decoded))
+}
+
+fn has_leading_slash_windows_drive(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+}
+
+fn is_windows_drive_path(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
 /// Converts a filesystem [`Path`] into a percent-encoded `file://` URI.
 pub fn path_to_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized_raw = raw.replace('\\', "/");
+
+    if is_windows_drive_path(normalized_raw.as_bytes()) {
+        let bytes = normalized_raw.as_bytes();
+        let mut out = String::from("file:///");
+        out.push(bytes[0] as char);
+        out.push(':');
+        append_percent_encoded_path(&mut out, &bytes[2..]);
+        return out;
+    }
+
+    if let Some(unc_rest) = normalized_raw.strip_prefix("//") {
+        let mut out = String::from("file://");
+        append_percent_encoded_path(&mut out, unc_rest.as_bytes());
+        return out;
+    }
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -126,20 +365,26 @@ pub fn path_to_uri(path: &Path) -> String {
         normalize_lexical_path(path)
     };
 
-    #[cfg(unix)]
-    let bytes: &[u8] = {
-        use std::os::unix::ffi::OsStrExt;
-        abs.as_os_str().as_bytes()
-    };
-    #[cfg(not(unix))]
-    let owned = abs.to_string_lossy().into_owned();
-    #[cfg(not(unix))]
-    let bytes: &[u8] = owned.as_bytes();
+    let abs_str = abs.to_string_lossy().replace('\\', "/");
+    let bytes = abs_str.as_bytes();
+
+    if is_windows_drive_path(bytes) {
+        let mut out = String::from("file:///");
+        out.push(bytes[0] as char);
+        out.push(':');
+        append_percent_encoded_path(&mut out, &bytes[2..]);
+        return out;
+    }
 
     let mut out = String::from("file://");
     if !bytes.starts_with(b"/") {
         out.push('/');
     }
+    append_percent_encoded_path(&mut out, bytes);
+    out
+}
+
+fn append_percent_encoded_path(out: &mut String, bytes: &[u8]) {
     for &b in bytes {
         if is_uri_path_unreserved(b) {
             out.push(b as char);
@@ -149,7 +394,6 @@ pub fn path_to_uri(path: &Path) -> String {
             out.push(hex_upper(b & 0x0f));
         }
     }
-    out
 }
 
 fn is_uri_path_unreserved(b: u8) -> bool {
@@ -173,8 +417,7 @@ fn from_hex(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
+fn percent_decode_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -208,9 +451,13 @@ struct LspServer<W: Write> {
     provider: OverlaySourceProvider<PhysicalSourceProvider>,
     workspace: Workspace,
     open_docs: HashMap<PathBuf, String>,
+    overlay_texts: HashMap<PathBuf, String>,
+    published_dep_uris: HashMap<PathBuf, HashSet<PathBuf>>,
     cached_checks: HashMap<PathBuf, CachedFileCheck>,
     last_good_dots: HashMap<PathBuf, LastGoodDotCache>,
     supports_related_info: bool,
+    supports_dynamic_file_watchers: bool,
+    initialized: bool,
     shutdown_requested: bool,
     should_exit: bool,
 }
@@ -222,18 +469,39 @@ impl<W: Write> LspServer<W> {
             provider: OverlaySourceProvider::new(PhysicalSourceProvider::new()),
             workspace: Workspace::new(),
             open_docs: HashMap::new(),
+            overlay_texts: HashMap::new(),
+            published_dep_uris: HashMap::new(),
             cached_checks: HashMap::new(),
             last_good_dots: HashMap::new(),
             supports_related_info: false,
+            supports_dynamic_file_watchers: false,
+            initialized: false,
             shutdown_requested: false,
             should_exit: false,
         }
     }
 
     fn canonical_key(&self, path: &Path) -> PathBuf {
-        self.provider
-            .canonicalize(path)
-            .unwrap_or_else(|| normalize_lexical_path(path))
+        if let Some(canon) = self.provider.canonicalize(path) {
+            return canon;
+        }
+        let norm = normalize_lexical_path(path);
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = norm.as_path();
+        while let Some(parent) = cursor.parent() {
+            let Some(name) = cursor.file_name() else {
+                break;
+            };
+            suffix.push(name.to_os_string());
+            if let Some(mut canon_parent) = self.provider.canonicalize(parent) {
+                for seg in suffix.into_iter().rev() {
+                    canon_parent.push(seg);
+                }
+                return canon_parent;
+            }
+            cursor = parent;
+        }
+        norm
     }
 
     fn uri_for_path(&self, path: &Path) -> String {
@@ -245,6 +513,16 @@ impl<W: Write> LspServer<W> {
             return uri.clone();
         }
         path_to_uri(path)
+    }
+
+    fn send_request(&mut self, id: Value, method: &str, params: Value) -> io::Result<()> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        write_lsp_message(&mut self.writer, &msg)
     }
 
     fn send_response(&mut self, id: Value, result: Value) -> io::Result<()> {
@@ -278,6 +556,7 @@ impl<W: Write> LspServer<W> {
     }
 
     fn handle_message(&mut self, msg: Value) -> io::Result<()> {
+        // Gracefully ignore incoming JSON-RPC responses (e.g., reply to `client/registerCapability`).
         let method = match msg.get("method").and_then(Value::as_str) {
             Some(m) => m.to_string(),
             None => return Ok(()),
@@ -290,6 +569,13 @@ impl<W: Write> LspServer<W> {
             return Ok(());
         }
 
+        if !self.initialized && method != "initialize" {
+            if let Some(req_id) = id {
+                self.send_error(req_id, -32002, "server not initialized")?;
+            }
+            return Ok(());
+        }
+
         if self.shutdown_requested {
             if let Some(req_id) = id {
                 self.send_error(req_id, -32600, "server is shutting down")?;
@@ -299,8 +585,13 @@ impl<W: Write> LspServer<W> {
 
         match method.as_str() {
             "initialize" => {
+                self.initialized = true;
                 self.supports_related_info = params
                     .pointer("/capabilities/textDocument/publishDiagnostics/relatedInformation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.supports_dynamic_file_watchers = params
+                    .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if let Some(req_id) = id {
@@ -325,7 +616,27 @@ impl<W: Write> LspServer<W> {
                     )?;
                 }
             }
-            "initialized" => {}
+            "initialized" => {
+                if self.supports_dynamic_file_watchers {
+                    self.send_request(
+                        json!("neo-register-watchers"),
+                        "client/registerCapability",
+                        json!({
+                            "registrations": [{
+                                "id": "neo-file-watchers",
+                                "method": "workspace/didChangeWatchedFiles",
+                                "registerOptions": {
+                                    "watchers": [
+                                        { "globPattern": "**/*.neo" },
+                                        { "globPattern": "**/neo.toml" }
+                                    ]
+                                }
+                            }]
+                        }),
+                    )?;
+                }
+            }
+            "$/cancelRequest" => {}
             "shutdown" => {
                 self.shutdown_requested = true;
                 if let Some(req_id) = id {
@@ -406,9 +717,10 @@ impl<W: Write> LspServer<W> {
             return Ok(());
         };
 
-        self.provider.set_overlay(&path, text);
+        self.provider.set_overlay(&path, text.clone());
         let key = self.canonical_key(&path);
         self.open_docs.insert(key.clone(), uri);
+        self.overlay_texts.insert(key.clone(), text);
 
         let targets = self.collect_affected_open_docs(&key, true);
         self.workspace.invalidate(&key);
@@ -438,9 +750,19 @@ impl<W: Write> LspServer<W> {
             return Ok(());
         };
 
-        self.provider.set_overlay(&path, text);
+        let key = self.canonical_key(&path);
+        if self
+            .overlay_texts
+            .get(&key)
+            .is_some_and(|existing| existing == &text)
+        {
+            return Ok(());
+        }
+
+        self.provider.set_overlay(&path, text.clone());
         let key = self.canonical_key(&path);
         self.open_docs.entry(key.clone()).or_insert(uri);
+        self.overlay_texts.insert(key.clone(), text);
 
         self.reload_and_recheck_file(&key)
     }
@@ -462,12 +784,14 @@ impl<W: Write> LspServer<W> {
 
         self.provider.remove_overlay(&path);
         self.open_docs.remove(&key);
+        self.overlay_texts.remove(&key);
         self.cached_checks.remove(&key);
         self.last_good_dots.remove(&key);
         self.workspace.invalidate(&key);
 
-        // Clear diagnostics for the closed document.
+        // Clear diagnostics for the closed document and any closed deps it published.
         self.publish_diagnostics_raw(&uri, Vec::new())?;
+        self.update_published_dep_uris(&key, HashSet::new())?;
 
         // Re-check any remaining open dependents now that the overlay was removed.
         let targets: Vec<PathBuf> = affected
@@ -493,6 +817,7 @@ impl<W: Write> LspServer<W> {
             let key = self.canonical_key(&path);
             if self.open_docs.contains_key(&key) {
                 self.provider.set_overlay(&path, text);
+                self.overlay_texts.insert(key, text.to_string());
             }
         }
 
@@ -506,8 +831,9 @@ impl<W: Write> LspServer<W> {
         };
 
         let mut manifest_changed = false;
-        let mut changed_keys: Vec<PathBuf> = Vec::new();
-        let mut seen_changed: HashSet<PathBuf> = HashSet::new();
+        // Track each changed key along with `(is_created_or_deleted, is_deleted)`.
+        let mut changed_order: Vec<PathBuf> = Vec::new();
+        let mut changed_flags: HashMap<PathBuf, (bool, bool)> = HashMap::new();
 
         for change in changes {
             let Some(uri) = change.get("uri").and_then(Value::as_str) else {
@@ -516,13 +842,20 @@ impl<W: Write> LspServer<W> {
             let Some(path) = uri_to_path(uri) else {
                 continue;
             };
+            let change_type = change.get("type").and_then(Value::as_u64).unwrap_or(2);
+            let is_create_or_delete = matches!(change_type, 1 | 3);
+            let is_delete = change_type == 3;
+
             if path.file_name() == Some(OsStr::new(MANIFEST_FILE_NAME)) {
                 manifest_changed = true;
             } else {
                 let key = self.canonical_key(&path);
-                if seen_changed.insert(key.clone()) {
-                    changed_keys.push(key);
-                }
+                let entry = changed_flags.entry(key.clone()).or_insert_with(|| {
+                    changed_order.push(key);
+                    (false, false)
+                });
+                entry.0 |= is_create_or_delete;
+                entry.1 = is_delete;
             }
         }
 
@@ -534,20 +867,30 @@ impl<W: Write> LspServer<W> {
         let mut dep_seen: HashSet<PathBuf> = HashSet::new();
         let mut already_checked: HashSet<PathBuf> = HashSet::new();
 
-        for key in changed_keys {
+        for key in changed_order {
+            let (force_recheck_deps, is_deleted) =
+                changed_flags.get(&key).copied().unwrap_or((false, false));
             let old_iface_hash = self.workspace.cached_interface_hash(&key);
+            let had_published_dep_diags = self
+                .published_dep_uris
+                .values()
+                .any(|deps| deps.contains(&key));
             let dependents = self.collect_reverse_dependent_open_docs(&key);
             self.workspace.invalidate(&key);
 
             if self.open_docs.contains_key(&key) {
                 self.check_and_publish(&key)?;
                 already_checked.insert(key.clone());
-            } else {
+            } else if !is_deleted {
                 let _ = self.workspace.load_project(&key, &self.provider, None);
             }
 
             let new_iface_hash = self.workspace.cached_interface_hash(&key);
-            if old_iface_hash.is_some() && old_iface_hash == new_iface_hash {
+            if !force_recheck_deps
+                && !had_published_dep_diags
+                && old_iface_hash.is_some()
+                && old_iface_hash == new_iface_hash
+            {
                 continue;
             }
 
@@ -674,13 +1017,135 @@ impl<W: Write> LspServer<W> {
         Some(key)
     }
 
+    fn file_id_to_canonical_path(&self, file_id: FileId, program: &LoadedProgram) -> Option<PathBuf> {
+        if let Some(unit) = program.files.get(&file_id) {
+            return Some(self.canonical_key(&unit.path));
+        }
+        self.workspace
+            .source_db()
+            .get(file_id)
+            .and_then(|f| f.path.as_deref())
+            .map(|p| self.canonical_key(p))
+    }
+
     fn check_and_publish(&mut self, path: &Path) -> io::Result<()> {
         let uri = self.uri_for_path(path);
         match self.workspace.load_project(path, &self.provider, None) {
             Ok((_config, program)) => {
                 let entry_file = program.entry_file;
                 let checked = check_program(&program);
-                let lsp_diags = self.convert_diagnostics(&checked.diagnostics, entry_file);
+
+                // Group all diagnostics by FileId.
+                let mut diags_by_file: HashMap<FileId, Vec<&Diagnostic>> = HashMap::new();
+                for diag in &checked.diagnostics {
+                    diags_by_file.entry(diag.span.file).or_default().push(diag);
+                }
+
+                // 1. Direct diagnostics on the open entry file.
+                let mut entry_diags: Vec<Value> = diags_by_file
+                    .get(&entry_file)
+                    .map(|list| self.convert_diagnostics_slice(list, entry_file))
+                    .unwrap_or_default();
+                let mut entry_has_errors = diags_by_file
+                    .get(&entry_file)
+                    .is_some_and(|list| list.iter().any(|d| d.severity.is_error()));
+
+                // 2. Project `circular_import` diagnostics whose primary span is in another file
+                //    onto `entry_file` whenever `related` contains a span in `entry_file`.
+                for diag in &checked.diagnostics {
+                    if diag.code == "circular_import" && diag.span.file != entry_file {
+                        for rel in &diag.related {
+                            if rel.span.file == entry_file {
+                                let mut projected = Diagnostic::error(
+                                    "circular_import",
+                                    rel.span,
+                                    diag.message.clone(),
+                                )
+                                .with_related(diag.span, "cycle closes here");
+                                for other_rel in &diag.related {
+                                    if other_rel.span != rel.span {
+                                        projected = projected.with_related(
+                                            other_rel.span,
+                                            other_rel.message.clone(),
+                                        );
+                                    }
+                                }
+                                if let Some(val) =
+                                    self.convert_single_diagnostic(&projected, entry_file)
+                                {
+                                    entry_diags.push(val);
+                                    entry_has_errors = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Collect diagnostics for closed imported files.
+                let mut new_dep_paths: HashSet<PathBuf> = HashSet::new();
+                let mut closed_dep_publishes: Vec<(String, Vec<Value>)> = Vec::new();
+                let mut closed_error_deps: Vec<(FileId, Vec<&Diagnostic>)> = Vec::new();
+
+                let mut other_file_ids: Vec<FileId> = diags_by_file
+                    .keys()
+                    .copied()
+                    .filter(|&fid| fid != entry_file)
+                    .collect();
+                other_file_ids.sort();
+
+                for dep_fid in other_file_ids {
+                    let Some(dep_path) = self.file_id_to_canonical_path(dep_fid, &program) else {
+                        continue;
+                    };
+                    if dep_path == path || self.open_docs.contains_key(&dep_path) {
+                        continue;
+                    }
+                    let Some(dep_list) = diags_by_file.get(&dep_fid) else {
+                        continue;
+                    };
+                    let dep_lsp_diags = self.convert_diagnostics_slice(dep_list, dep_fid);
+                    if dep_lsp_diags.is_empty() {
+                        continue;
+                    }
+                    let dep_errors: Vec<&Diagnostic> = dep_list
+                        .iter()
+                        .copied()
+                        .filter(|d| d.severity.is_error())
+                        .collect();
+                    if !dep_errors.is_empty() {
+                        closed_error_deps.push((dep_fid, dep_errors));
+                    }
+                    let dep_uri = self.uri_for_path(&dep_path);
+                    new_dep_paths.insert(dep_path);
+                    closed_dep_publishes.push((dep_uri, dep_lsp_diags));
+                }
+
+                // 4. If `entry_file` itself has 0 direct errors, emit a summary diagnostic on its
+                //    `import` statement for each closed imported file that has errors.
+                if !entry_has_errors && !closed_error_deps.is_empty() {
+                    let db = self.workspace.source_db();
+                    for (dep_fid, dep_errors) in closed_error_deps {
+                        let import_span = find_import_span_for_dep(&program, entry_file, dep_fid)
+                            .unwrap_or_else(|| Span::point(entry_file, 0));
+                        let dep_name = db
+                            .get(dep_fid)
+                            .map(|f| f.name.as_str())
+                            .unwrap_or("imported module");
+                        let first_msg = &dep_errors[0].message;
+                        let mut summary = Diagnostic::error(
+                            "imported_module_error",
+                            import_span,
+                            format!("imported module has errors (`{dep_name}`): {first_msg}"),
+                        );
+                        for err in &dep_errors {
+                            summary = summary.with_related(err.span, err.message.clone());
+                        }
+                        if let Some(val) = self.convert_single_diagnostic(&summary, entry_file) {
+                            entry_diags.push(val);
+                        }
+                    }
+                }
+
                 self.record_last_good_dots(path, entry_file, &checked);
                 self.cached_checks.insert(
                     path.to_path_buf(),
@@ -689,7 +1154,17 @@ impl<W: Write> LspServer<W> {
                         checked,
                     },
                 );
-                self.publish_diagnostics_raw(&uri, lsp_diags)
+
+                // Publish diagnostics for the entry file.
+                self.publish_diagnostics_raw(&uri, entry_diags)?;
+
+                // Publish diagnostics for any closed imported files that have errors/warnings.
+                for (dep_uri, dep_diags) in closed_dep_publishes {
+                    self.publish_diagnostics_raw(&dep_uri, dep_diags)?;
+                }
+
+                // Clear stale diagnostics on previously published closed deps.
+                self.update_published_dep_uris(path, new_dep_paths)
             }
             Err(err) => {
                 self.cached_checks.remove(path);
@@ -703,9 +1178,43 @@ impl<W: Write> LspServer<W> {
                     "source": "neo",
                     "message": err.to_string(),
                 });
-                self.publish_diagnostics_raw(&uri, vec![diag])
+                self.publish_diagnostics_raw(&uri, vec![diag])?;
+                self.update_published_dep_uris(path, HashSet::new())
             }
         }
+    }
+
+    fn update_published_dep_uris(
+        &mut self,
+        entry_path: &Path,
+        new_deps: HashSet<PathBuf>,
+    ) -> io::Result<()> {
+        let prev_deps = if new_deps.is_empty() {
+            self.published_dep_uris.remove(entry_path).unwrap_or_default()
+        } else {
+            self.published_dep_uris
+                .insert(entry_path.to_path_buf(), new_deps.clone())
+                .unwrap_or_default()
+        };
+
+        let mut to_clear: Vec<PathBuf> = prev_deps
+            .into_iter()
+            .filter(|old_dep| {
+                !new_deps.contains(old_dep)
+                    && !self.open_docs.contains_key(old_dep)
+                    && !self
+                        .published_dep_uris
+                        .values()
+                        .any(|set| set.contains(old_dep))
+            })
+            .collect();
+        to_clear.sort();
+
+        for dep_path in to_clear {
+            let dep_uri = self.uri_for_path(&dep_path);
+            self.publish_diagnostics_raw(&dep_uri, Vec::new())?;
+        }
+        Ok(())
     }
 
     fn publish_diagnostics_raw(&mut self, uri: &str, diagnostics: Vec<Value>) -> io::Result<()> {
@@ -718,50 +1227,53 @@ impl<W: Write> LspServer<W> {
         )
     }
 
-    fn convert_diagnostics(&self, diagnostics: &[Diagnostic], target_file: FileId) -> Vec<Value> {
-        let db = self.workspace.source_db();
-        let Some(file) = db.get(target_file) else {
-            return Vec::new();
-        };
-
-        let mut out = Vec::new();
+    fn convert_diagnostics_slice(&self, diagnostics: &[&Diagnostic], target_file: FileId) -> Vec<Value> {
+        let mut out = Vec::with_capacity(diagnostics.len());
         for diag in diagnostics {
             if diag.span.file != target_file {
                 continue;
             }
-            let mut obj = serde_json::Map::new();
-            obj.insert("range".to_string(), span_to_lsp_range(file, diag.span));
-            obj.insert("severity".to_string(), json!(diag.severity.lsp_code()));
-            obj.insert("code".to_string(), json!(diag.code));
-            obj.insert("source".to_string(), json!("neo"));
-            obj.insert("message".to_string(), json!(diag.message));
-
-            if self.supports_related_info && !diag.related.is_empty() {
-                let mut related = Vec::new();
-                for rel in &diag.related {
-                    if let Some(rel_file) = db.get(rel.span.file) {
-                        let rel_uri = rel_file
-                            .path
-                            .as_deref()
-                            .map(|p| self.uri_for_path(p))
-                            .unwrap_or_else(|| path_to_uri(Path::new(&rel_file.name)));
-                        related.push(json!({
-                            "location": {
-                                "uri": rel_uri,
-                                "range": span_to_lsp_range(rel_file, rel.span),
-                            },
-                            "message": rel.message,
-                        }));
-                    }
-                }
-                if !related.is_empty() {
-                    obj.insert("relatedInformation".to_string(), Value::Array(related));
-                }
+            if let Some(val) = self.convert_single_diagnostic(diag, target_file) {
+                out.push(val);
             }
-
-            out.push(Value::Object(obj));
         }
         out
+    }
+
+    fn convert_single_diagnostic(&self, diag: &Diagnostic, target_file: FileId) -> Option<Value> {
+        let db = self.workspace.source_db();
+        let file = db.get(target_file)?;
+        let mut obj = serde_json::Map::new();
+        obj.insert("range".to_string(), span_to_lsp_range(file, diag.span));
+        obj.insert("severity".to_string(), json!(diag.severity.lsp_code()));
+        obj.insert("code".to_string(), json!(diag.code));
+        obj.insert("source".to_string(), json!("neo"));
+        obj.insert("message".to_string(), json!(diag.message));
+
+        if self.supports_related_info && !diag.related.is_empty() {
+            let mut related = Vec::new();
+            for rel in &diag.related {
+                if let Some(rel_file) = db.get(rel.span.file) {
+                    let rel_uri = rel_file
+                        .path
+                        .as_deref()
+                        .map(|p| self.uri_for_path(p))
+                        .unwrap_or_else(|| path_to_uri(Path::new(&rel_file.name)));
+                    related.push(json!({
+                        "location": {
+                            "uri": rel_uri,
+                            "range": span_to_lsp_range(rel_file, rel.span),
+                        },
+                        "message": rel.message,
+                    }));
+                }
+            }
+            if !related.is_empty() {
+                obj.insert("relatedInformation".to_string(), Value::Array(related));
+            }
+        }
+
+        Some(Value::Object(obj))
     }
 
     fn handle_document_symbol(&mut self, params: &Value) -> Value {
@@ -1053,10 +1565,12 @@ impl<W: Write> LspServer<W> {
         let offset = file.offset_from_utf16(line, character).min(file.text.len());
         let prefix = &file.text[..offset];
 
-        // Skip any partial identifier after a `.` trigger.
+        // Skip any partial identifier after a `.` trigger (UTF-8 char-boundary safe).
         let partial_start = prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |idx| idx + 1);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
         let before_partial = &prefix[..partial_start];
         let trimmed_before = before_partial.trim_end_matches([' ', '\t']);
 
@@ -1189,8 +1703,10 @@ impl<W: Write> LspServer<W> {
         //    match the receiver identifier right before `.` against checked declarations/uses.
         let recv_prefix = &text[..receiver_end];
         let ident_start = recv_prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |idx| idx + 1);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
         let recv_ident = &recv_prefix[ident_start..receiver_end];
 
         if !recv_ident.is_empty() {
@@ -1225,6 +1741,48 @@ impl<W: Write> LspServer<W> {
 
         None
     }
+}
+
+fn find_import_span_for_dep(
+    program: &LoadedProgram,
+    entry_file: FileId,
+    target_fid: FileId,
+) -> Option<Span> {
+    let entry_unit = program.files.get(&entry_file)?;
+    for (import_idx, import_decl) in entry_unit.ast.imports.iter().enumerate() {
+        if let Some(Ok(direct_target)) = program.resolved_imports.get(&(entry_file, import_idx))
+            && is_file_reachable(program, *direct_target, target_fid)
+        {
+            return Some(import_decl.span);
+        }
+    }
+    entry_unit.ast.imports.first().map(|imp| imp.span)
+}
+
+fn is_file_reachable(program: &LoadedProgram, start: FileId, target: FileId) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    while let Some(curr) = queue.pop_front() {
+        let Some(unit) = program.files.get(&curr) else {
+            continue;
+        };
+        for import_idx in 0..unit.ast.imports.len() {
+            if let Some(Ok(next)) = program.resolved_imports.get(&(curr, import_idx)) {
+                if *next == target {
+                    return true;
+                }
+                if visited.insert(*next) {
+                    queue.push_back(*next);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn find_dot_members_by_ident(

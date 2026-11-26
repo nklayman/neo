@@ -62,7 +62,7 @@
 		"module-identifier": {
 			"patterns": [
 				{
-					"match": "(?<![a-zA-Z0-9_$])([_$]*[A-Z][a-zA-Z0-9_$]*)\\b",
+					"match": "(?<![a-zA-Z0-9_])(_*[A-Z][a-zA-Z0-9_]*)\\b",
 					"name": "support.class.neo"
 				}
 			]
@@ -70,7 +70,7 @@
 		"strings": {
 			"name": "string.quoted.double.neo",
 			"begin": "\"",
-			"end": "\"",
+			"end": "\"|$",
 			"patterns": [
 				{
 					"name": "constant.character.escape.neo",

@@ -1,12 +1,12 @@
 # neo Tooling
 
-VS Code language support for [neo](https://github.com/nklayman/neo), a frontend hardware design language for ROHD.
+VS Code language support for [neo](https://github.com/nklayman/neo), a statically-checked hardware description language.
 
 ## Features
 
 - Syntax highlighting for `.neo` files
 - Language configuration (comments, brackets, auto-closing pairs)
-- Diagnostics and language server integration via `neo --lsp`
+- Live diagnostics, hover, go-to-definition, references, document symbols, and completion via `neo lsp`
 
 ## Requirements
 

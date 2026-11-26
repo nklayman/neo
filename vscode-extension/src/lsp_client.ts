@@ -5,8 +5,10 @@
 import * as path from 'path';
 import {
 	commands as Commands,
+	Disposable,
 	ExtensionContext,
 	LogOutputChannel,
+	RelativePattern,
 	TextDocument,
 	Uri,
 	window as Window,
@@ -33,6 +35,17 @@ import {
 interface ManagedClient {
 	readonly client: LanguageClient;
 	readonly settingsSignature: string;
+	readonly disposables: Disposable[];
+}
+
+function disposeAll(disposables: Disposable[]): void {
+	for (const d of disposables) {
+		try {
+			d.dispose();
+		} catch {
+			// Ignore disposal errors during teardown.
+		}
+	}
 }
 
 let untitledClient: ManagedClient | undefined;
@@ -87,6 +100,7 @@ export function activate(context: ExtensionContext): void {
 	}
 
 	async function stopManagedClient(managed: ManagedClient, label: string): Promise<void> {
+		disposeAll(managed.disposables);
 		try {
 			await managed.client.stop();
 		} catch (err) {
@@ -99,6 +113,7 @@ export function activate(context: ExtensionContext): void {
 		settings: ToolingSettings,
 		clientOptions: LanguageClientOptions,
 		onStartupFailure: () => void,
+		disposables: Disposable[] = [],
 	): ManagedClient {
 		const serverOptions = createServerOptions(settings.binaryPath);
 		const client = new LanguageClient('neoTooling', `neo LSP (${label})`, serverOptions, {
@@ -111,10 +126,12 @@ export function activate(context: ExtensionContext): void {
 		const managed: ManagedClient = {
 			client,
 			settingsSignature: settingsSignature(settings),
+			disposables,
 		};
 
 		outputChannel.info(`Starting neo LSP for ${label}`);
 		void client.start().catch((err: unknown) => {
+			disposeAll(disposables);
 			onStartupFailure();
 			const message = String(err);
 			outputChannel.error(`Failed to start neo LSP (${label}): ${message}`);
@@ -197,16 +214,27 @@ export function activate(context: ExtensionContext): void {
 			void stopManagedClient(existing, outermost.name);
 		}
 
+		const neoWatcher = Workspace.createFileSystemWatcher(new RelativePattern(outermost, '**/*.neo'));
+		const manifestWatcher = Workspace.createFileSystemWatcher(new RelativePattern(outermost, '**/neo.toml'));
 		const clientOptions: LanguageClientOptions = {
 			documentSelector: [buildFolderDocumentSelector(outermost.uri.toString())],
 			workspaceFolder: outermost,
+			synchronize: {
+				fileEvents: [neoWatcher, manifestWatcher],
+			},
 		};
 
-		const managed = startManagedClient(outermost.name, settings, clientOptions, () => {
-			if (folderClients.get(key) === managed) {
-				folderClients.delete(key);
-			}
-		});
+		const managed = startManagedClient(
+			outermost.name,
+			settings,
+			clientOptions,
+			() => {
+				if (folderClients.get(key) === managed) {
+					folderClients.delete(key);
+				}
+			},
+			[neoWatcher, manifestWatcher],
+		);
 		folderClients.set(key, managed);
 	}
 
@@ -353,13 +381,16 @@ export function deactivate(): Thenable<void> {
 	if (untitledClient) {
 		const existing = untitledClient;
 		untitledClient = undefined;
+		disposeAll(existing.disposables);
 		promises.push(existing.client.stop());
 	}
 	for (const managed of folderClients.values()) {
+		disposeAll(managed.disposables);
 		promises.push(managed.client.stop());
 	}
 	folderClients.clear();
 	for (const managed of looseFileClients.values()) {
+		disposeAll(managed.disposables);
 		promises.push(managed.client.stop());
 	}
 	looseFileClients.clear();

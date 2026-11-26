@@ -2,8 +2,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use neo_cli::lsp::{path_to_uri, uri_to_path};
-use neo_cli::{run_cli, run_lsp_io};
+use neo_cli::lsp::{MAX_LSP_MESSAGE_BYTES, path_to_uri, uri_to_path};
+use neo_cli::{run_cli, run_lsp_io, run_lsp_io_with_exit_code};
 use neo_ir::IrDesign;
 use serde_json::{Value, json};
 
@@ -407,6 +407,14 @@ fn lsp_end_to_end_session_diagnostics_symbols_definition_and_lifecycle() {
         }
     })));
 
+    // Sync barrier so v2 is checked before v3 (not coalesced as a single rapid burst).
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": types_uri } }
+    })));
+
     // 5. didChange types.neo back to valid -> clears main.neo diagnostics!
     input.extend(encode_lsp_message(&json!({
         "jsonrpc": "2.0",
@@ -774,6 +782,13 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
             "contentChanges": [{ "text": adder_v2_body_only }]
         }
     })));
+    // Sync barrier so body-only edit is evaluated distinctly from signature edit.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": adder_uri } }
+    })));
 
     // 7. Signature edit in adder.neo -> MUST republish diagnostics for main.neo (type_mismatch)!
     input.extend(encode_lsp_message(&json!({
@@ -783,6 +798,13 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
             "textDocument": { "uri": adder_uri, "version": 3 },
             "contentChanges": [{ "text": adder_v3_sig_change }]
         }
+    })));
+    // Sync barrier so signature edit is evaluated distinctly from restore edit.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": adder_uri } }
     })));
 
     // Restore adder.neo to valid v1 for dot-completion checks
@@ -999,5 +1021,865 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
             alu_labels.contains(&expected),
             "expected `{expected}` in `alu.` completions, got: {alu_labels:?}"
         );
+    }
+}
+
+#[test]
+fn lsp_non_ascii_uri_roundtrip_and_did_open_never_panic() {
+    let p = Path::new("/tmp/café_🚀.neo");
+    let encoded_uri = path_to_uri(p);
+    assert_eq!(encoded_uri, "file:///tmp/caf%C3%A9_%F0%9F%9A%80.neo");
+    assert_eq!(uri_to_path(&encoded_uri), Some(p.to_path_buf()));
+
+    // Raw unencoded UTF-8 URI and malformed non-ASCII URIs must NEVER panic.
+    assert_eq!(uri_to_path("file:///tmp/café_🚀.neo"), Some(p.to_path_buf()));
+    assert_eq!(uri_to_path("🚀://invalid"), None);
+    assert_eq!(uri_to_path("file:/é"), None);
+    assert_eq!(uri_to_path("file://"), None);
+
+    // End-to-end `didOpen` with an actual non-ASCII filename on disk.
+    let tmp = TempDir::new("non_ascii_uri");
+    let src = "@top\nmodule Cafe {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
+    let file_path = tmp.write_file("café_🚀.neo", src).canonicalize().unwrap();
+    let raw_utf8_uri = format!("file://{}", file_path.display());
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": raw_utf8_uri,
+                "languageId": "neo",
+                "version": 1,
+                "text": src
+            }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    let exit_code = run_lsp_io_with_exit_code(Cursor::new(input), &mut output).expect("run LSP");
+    assert_eq!(exit_code, 0);
+    let responses = decode_lsp_messages(&output);
+    let diag_msg = responses
+        .iter()
+        .find(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(raw_utf8_uri))
+        })
+        .expect("publishDiagnostics for non-ASCII URI");
+    assert_eq!(diag_msg.pointer("/params/diagnostics"), Some(&json!([])));
+}
+
+#[test]
+fn lsp_windows_and_unc_uri_conversion() {
+    assert_eq!(
+        uri_to_path("file:///C:/proj/main.neo"),
+        Some(PathBuf::from("C:/proj/main.neo"))
+    );
+    assert_eq!(
+        uri_to_path("file:///c%3A/proj/main.neo"),
+        Some(PathBuf::from("c:/proj/main.neo"))
+    );
+    assert_eq!(
+        uri_to_path("file://localhost/C:/proj/main.neo"),
+        Some(PathBuf::from("C:/proj/main.neo"))
+    );
+    assert_eq!(
+        uri_to_path("file://server/share/foo.neo"),
+        Some(PathBuf::from("//server/share/foo.neo"))
+    );
+
+    // `path_to_uri` normalizes `\` to `/` and emits `file:///<drive>:/...` without `%5C`.
+    assert_eq!(
+        path_to_uri(Path::new(r"C:\proj\main.neo")),
+        "file:///C:/proj/main.neo"
+    );
+    assert_eq!(
+        path_to_uri(Path::new("C:/proj/my file.neo")),
+        "file:///C:/proj/my%20file.neo"
+    );
+    assert_eq!(
+        path_to_uri(Path::new(r"\\server\share\foo.neo")),
+        "file://server/share/foo.neo"
+    );
+    assert_eq!(
+        path_to_uri(Path::new("//server/share/foo.neo")),
+        "file://server/share/foo.neo"
+    );
+}
+
+#[test]
+fn lsp_lifecycle_enforces_initialize_exit_codes_and_message_size_limit() {
+    // 1. Request before `initialize` returns -32002; notification is ignored; `exit` without `shutdown` returns 1.
+    let mut input_no_shutdown = Vec::new();
+    input_no_shutdown.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/ignored.neo",
+                "languageId": "neo",
+                "version": 1,
+                "text": ""
+            }
+        }
+    })));
+    input_no_shutdown.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/ignored.neo" },
+            "position": { "line": 0, "character": 0 }
+        }
+    })));
+    input_no_shutdown.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut out1 = Vec::new();
+    let code1 = run_lsp_io_with_exit_code(Cursor::new(input_no_shutdown), &mut out1)
+        .expect("run LSP without shutdown");
+    assert_eq!(code1, 1, "exit without shutdown must return exit code 1");
+    let msgs1 = decode_lsp_messages(&out1);
+    assert_eq!(msgs1.len(), 1, "only the pre-init error should be sent: {msgs1:#?}");
+    assert_eq!(msgs1[0].get("id"), Some(&json!(10)));
+    assert_eq!(msgs1[0].pointer("/error/code"), Some(&json!(-32002)));
+
+    // 2. Clean `initialize` + `shutdown` + `exit` returns exit code 0.
+    let mut input_clean = Vec::new();
+    input_clean.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    input_clean.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "shutdown",
+        "params": null
+    })));
+    input_clean.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+    let mut out2 = Vec::new();
+    let code2 =
+        run_lsp_io_with_exit_code(Cursor::new(input_clean), &mut out2).expect("run clean LSP");
+    assert_eq!(code2, 0, "exit after shutdown must return exit code 0");
+
+    // 3. Oversized Content-Length (> MAX_LSP_MESSAGE_BYTES) fails cleanly with InvalidData instead of OOMing.
+    let oversized = format!("Content-Length: {}\r\n\r\n{{}}", MAX_LSP_MESSAGE_BYTES + 1);
+    let mut out3 = Vec::new();
+    let err = run_lsp_io_with_exit_code(Cursor::new(oversized.into_bytes()), &mut out3)
+        .expect_err("oversized message should return io::Error");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn lsp_registers_dynamic_file_watchers_and_ignores_client_response() {
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "capabilities": {
+                "workspace": {
+                    "didChangeWatchedFiles": {
+                        "dynamicRegistration": true
+                    }
+                }
+            }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    // Client responds to our `client/registerCapability` request; server must ignore it cleanly.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": "neo-register-watchers",
+        "result": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    let code = run_lsp_io_with_exit_code(Cursor::new(input), &mut output).expect("run LSP");
+    assert_eq!(code, 0);
+    let msgs = decode_lsp_messages(&output);
+
+    let reg_req = msgs
+        .iter()
+        .find(|m| m.get("method") == Some(&json!("client/registerCapability")))
+        .expect("expected client/registerCapability server-to-client request");
+    assert_eq!(reg_req.get("id"), Some(&json!("neo-register-watchers")));
+    assert_eq!(
+        reg_req.pointer("/params/registrations/0/id"),
+        Some(&json!("neo-file-watchers"))
+    );
+    assert_eq!(
+        reg_req.pointer("/params/registrations/0/method"),
+        Some(&json!("workspace/didChangeWatchedFiles"))
+    );
+    assert_eq!(
+        reg_req.pointer("/params/registrations/0/registerOptions/watchers"),
+        Some(&json!([
+            { "globPattern": "**/*.neo" },
+            { "globPattern": "**/neo.toml" }
+        ]))
+    );
+
+    // Ensure no error response was emitted for the client's reply.
+    assert!(
+        !msgs.iter().any(|m| m.get("error").is_some()),
+        "unexpected JSON-RPC error in responses: {msgs:#?}"
+    );
+}
+
+#[test]
+fn lsp_surfaces_closed_imported_file_errors_and_clears_when_fixed() {
+    let tmp = TempDir::new("lsp_closed_dep_err");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n");
+
+    // Closed dependency has a width-mismatch error inside its module body.
+    let helper_broken = concat!(
+        "pub module Helper {\n",
+        "  input a: Int(8),\n",
+        "  output b: Int(16),\n",
+        "} {\n",
+        "  assign b = a;\n",
+        "}\n",
+    );
+    let helper_fixed = concat!(
+        "pub module Helper {\n",
+        "  input a: Int(8),\n",
+        "  output b: Int(16),\n",
+        "} {\n",
+        "  assign b = a.zextend(16);\n",
+        "}\n",
+    );
+    let main_src = concat!(
+        "import helper::Helper;\n",
+        "\n",
+        "@top\n",
+        "module Top {\n",
+        "  input x: Int(8),\n",
+        "  output y: Int(16),\n",
+        "} {\n",
+        "  mod h = Helper();\n",
+        "  assign h.a = x;\n",
+        "  assign y = h.b;\n",
+        "}\n",
+    );
+
+    let helper_path = tmp
+        .write_file("src/helper.neo", helper_broken)
+        .canonicalize()
+        .unwrap();
+    let main_path = tmp
+        .write_file("src/main.neo", main_src)
+        .canonicalize()
+        .unwrap();
+    let helper_uri = path_to_uri(&helper_path);
+    let main_uri = path_to_uri(&main_path);
+
+    // Use a two-phase pipe/session: first open main.neo while helper.neo is broken on disk,
+    // then fix helper.neo on disk and send workspace/didChangeWatchedFiles!
+    let (client_rx, mut server_tx) = std::io::pipe().expect("create pipe");
+    let mut output = Vec::new();
+
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let reader = std::io::BufReader::new(client_rx);
+            run_lsp_io_with_exit_code(reader, &mut output)
+        });
+
+        use std::io::Write;
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "publishDiagnostics": { "relatedInformation": true }
+                        }
+                    }
+                }
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {}
+            })))
+            .unwrap();
+        // Open ONLY main.neo (helper.neo remains CLOSED!).
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "neo",
+                        "version": 1,
+                        "text": main_src
+                    }
+                }
+            })))
+            .unwrap();
+        server_tx.flush().unwrap();
+
+        // Give server a moment to finish checking main.neo before mutating helper.neo on disk.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Now fix helper.neo on disk and notify server via didChangeWatchedFiles (type 2 = Changed).
+        std::fs::write(&helper_path, helper_fixed).unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWatchedFiles",
+                "params": {
+                    "changes": [{ "uri": helper_uri, "type": 2 }]
+                }
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "shutdown",
+                "params": null
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "exit",
+                "params": null
+            })))
+            .unwrap();
+        server_tx.flush().unwrap();
+        drop(server_tx);
+
+        let code = handle.join().unwrap().expect("run LSP");
+        assert_eq!(code, 0);
+    });
+
+    let msgs = decode_lsp_messages(&output);
+
+    let main_diags: Vec<&Vec<Value>> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(main_uri))
+        })
+        .map(|m| m.pointer("/params/diagnostics").unwrap().as_array().unwrap())
+        .collect();
+    let helper_diags: Vec<&Vec<Value>> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(helper_uri))
+        })
+        .map(|m| m.pointer("/params/diagnostics").unwrap().as_array().unwrap())
+        .collect();
+
+    assert!(
+        main_diags.len() >= 2,
+        "expected error then clear on main.neo, got: {main_diags:#?}"
+    );
+    // Initial check: main.neo gets summary diagnostic pointing to helper.neo!
+    assert!(
+        main_diags[0].iter().any(|d| {
+            d.get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("imported module has errors"))
+        }),
+        "expected `imported module has errors` summary on main.neo, got: {:#?}",
+        main_diags[0]
+    );
+    assert!(
+        main_diags[0][0]
+            .pointer("/relatedInformation/0/location/uri")
+            == Some(&json!(helper_uri)),
+        "expected relatedInformation pointing to helper.neo: {:#?}",
+        main_diags[0]
+    );
+    // After fixing helper.neo: main.neo diagnostics clear.
+    assert!(
+        main_diags.last().unwrap().is_empty(),
+        "expected main.neo diagnostics to clear after fix: {main_diags:#?}"
+    );
+
+    // Closed helper.neo ALSO received its exact diagnostics and then cleared!
+    assert_eq!(
+        helper_diags.len(),
+        2,
+        "expected publish then clear on closed helper.neo, got: {helper_diags:#?}"
+    );
+    assert!(
+        !helper_diags[0].is_empty(),
+        "expected error diagnostics published for closed helper.neo"
+    );
+    assert!(
+        helper_diags[1].is_empty(),
+        "expected stale diagnostics on closed helper.neo to clear after fix"
+    );
+}
+
+#[test]
+fn lsp_surfaces_two_file_circular_import_on_open_file_and_clears_when_fixed() {
+    let tmp = TempDir::new("lsp_circular_import");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/a.neo\"\n");
+
+    let a_src = "import b::B;\npub enum A { A = 0 }\n";
+    let b_cyclic = "import a::A;\npub enum B { B = 0 }\n";
+    let a_fixed = "pub enum A { A = 0 }\n";
+
+    let a_path = tmp.write_file("src/a.neo", a_src).canonicalize().unwrap();
+    let b_path = tmp.write_file("src/b.neo", b_cyclic).canonicalize().unwrap();
+    let a_uri = path_to_uri(&a_path);
+    let b_uri = path_to_uri(&b_path);
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "capabilities": {
+                "textDocument": {
+                    "publishDiagnostics": { "relatedInformation": true }
+                }
+            }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    // Open only a.neo (b.neo stays closed).
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": a_uri,
+                "languageId": "neo",
+                "version": 1,
+                "text": a_src
+            }
+        }
+    })));
+    // Barrier before fixing a.neo.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": a_uri } }
+    })));
+    // Break the cycle in a.neo.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": a_uri, "version": 2 },
+            "contentChanges": [{ "text": a_fixed }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    let code = run_lsp_io_with_exit_code(Cursor::new(input), &mut output).expect("run LSP");
+    assert_eq!(code, 0);
+    let msgs = decode_lsp_messages(&output);
+
+    let a_diags: Vec<&Vec<Value>> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(a_uri))
+        })
+        .map(|m| m.pointer("/params/diagnostics").unwrap().as_array().unwrap())
+        .collect();
+    let b_diags: Vec<&Vec<Value>> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(b_uri))
+        })
+        .map(|m| m.pointer("/params/diagnostics").unwrap().as_array().unwrap())
+        .collect();
+
+    assert_eq!(a_diags.len(), 2, "expected error then clear on a.neo: {a_diags:#?}");
+    assert!(
+        a_diags[0]
+            .iter()
+            .any(|d| d.get("code") == Some(&json!("circular_import"))),
+        "expected circular_import anchored on open a.neo, got: {:#?}",
+        a_diags[0]
+    );
+    assert!(a_diags[1].is_empty(), "expected a.neo diagnostics to clear");
+
+    assert_eq!(b_diags.len(), 2, "expected error then clear on closed b.neo: {b_diags:#?}");
+    assert!(
+        b_diags[0]
+            .iter()
+            .any(|d| d.get("code") == Some(&json!("circular_import"))),
+        "expected circular_import published on closed b.neo, got: {:#?}",
+        b_diags[0]
+    );
+    assert!(b_diags[1].is_empty(), "expected b.neo stale diagnostics to clear");
+}
+
+#[test]
+fn lsp_clears_import_not_found_when_missing_file_is_created() {
+    let tmp = TempDir::new("lsp_create_missing");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n");
+
+    let main_src = concat!(
+        "import missing::Foo;\n",
+        "\n",
+        "@top\n",
+        "module Top {\n",
+        "  input a: Foo,\n",
+        "  output b: Foo,\n",
+        "} {\n",
+        "  assign b = a;\n",
+        "}\n",
+    );
+    let main_path = tmp
+        .write_file("src/main.neo", main_src)
+        .canonicalize()
+        .unwrap();
+    let missing_path = main_path.parent().unwrap().join("missing.neo");
+    let main_uri = path_to_uri(&main_path);
+    let missing_uri = path_to_uri(&missing_path);
+
+    let (client_rx, mut server_tx) = std::io::pipe().expect("create pipe");
+    let mut output = Vec::new();
+
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let reader = std::io::BufReader::new(client_rx);
+            run_lsp_io_with_exit_code(reader, &mut output)
+        });
+
+        use std::io::Write;
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "capabilities": {} }
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {}
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "neo",
+                        "version": 1,
+                        "text": main_src
+                    }
+                }
+            })))
+            .unwrap();
+        server_tx.flush().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Create the previously missing file and send didChangeWatchedFiles (type 1 = Created).
+        std::fs::write(&missing_path, "pub enum Foo { Zero = 0, One = 1 }\n").unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWatchedFiles",
+                "params": {
+                    "changes": [{ "uri": missing_uri, "type": 1 }]
+                }
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "shutdown",
+                "params": null
+            })))
+            .unwrap();
+        server_tx
+            .write_all(&encode_lsp_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "exit",
+                "params": null
+            })))
+            .unwrap();
+        server_tx.flush().unwrap();
+        drop(server_tx);
+
+        let code = handle.join().unwrap().expect("run LSP");
+        assert_eq!(code, 0);
+    });
+
+    let msgs = decode_lsp_messages(&output);
+    let main_diags: Vec<&Vec<Value>> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(main_uri))
+        })
+        .map(|m| m.pointer("/params/diagnostics").unwrap().as_array().unwrap())
+        .collect();
+
+    assert_eq!(main_diags.len(), 2, "expected error then clear on main.neo: {main_diags:#?}");
+    assert!(
+        main_diags[0]
+            .iter()
+            .any(|d| d.get("code") == Some(&json!("import_not_found"))),
+        "expected import_not_found initially, got: {:#?}",
+        main_diags[0]
+    );
+    assert!(
+        main_diags[1].is_empty(),
+        "expected import_not_found to clear after file creation, got: {:#?}",
+        main_diags[1]
+    );
+}
+
+#[test]
+fn lsp_skips_identical_did_change_and_coalesces_burst_and_handles_cancel() {
+    let tmp = TempDir::new("lsp_coalesce");
+    let v1 = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
+    let v2_bad = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(16),\n} {\n  assign b = a;\n}\n";
+    let v3_bad = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(32),\n} {\n  assign b = a;\n}\n";
+    let v4_bad = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(64),\n} {\n  assign b = a;\n}\n";
+    let v5_good = "@top\nmodule Top {\n  input a: Int(16),\n  output b: Int(16),\n} {\n  assign b = a;\n}\n";
+
+    let main_path = tmp.write_file("top.neo", v1).canonicalize().unwrap();
+    let main_uri = path_to_uri(&main_path);
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    // 1. didOpen v1 -> publish #1 (clean)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "neo",
+                "version": 1,
+                "text": v1
+            }
+        }
+    })));
+    // 2. Identical-text didChange -> MUST NOT republish!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": main_uri, "version": 2 },
+            "contentChanges": [{ "text": v1 }]
+        }
+    })));
+    // Barrier before burst so identical-text didChange is evaluated on its own.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": main_uri } }
+    })));
+    // 3. Rapid burst of 4 queued didChanges (v2_bad, v3_bad, v4_bad, v5_good) ->
+    //    coalesces to ONLY v5_good (1 publish, 0 errors)!
+    for (ver, txt) in [(3, v2_bad), (4, v3_bad), (5, v4_bad), (6, v5_good)] {
+        input.extend(encode_lsp_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": main_uri, "version": ver },
+                "contentChanges": [{ "text": txt }]
+            }
+        })));
+    }
+    // 4. Queued request cancelled by `$/cancelRequest` -> replies -32800 RequestCancelled!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 5, "character": 13 }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancelRequest",
+        "params": { "id": 99 }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    let code = run_lsp_io_with_exit_code(Cursor::new(input), &mut output).expect("run LSP");
+    assert_eq!(code, 0);
+    let msgs = decode_lsp_messages(&output);
+
+    let diag_events: Vec<&Vec<Value>> = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(main_uri))
+        })
+        .map(|m| m.pointer("/params/diagnostics").unwrap().as_array().unwrap())
+        .collect();
+
+    // Only 2 publishDiagnostics events total:
+    //   [0]: didOpen (v1) -> clean
+    //   (identical-text v2 skipped!)
+    //   (burst v2_bad, v3_bad, v4_bad coalesced away!)
+    //   [1]: v5_good -> clean
+    assert_eq!(
+        diag_events.len(),
+        2,
+        "expected exactly 2 publishDiagnostics (identical skipped & 4-edit burst coalesced), got: {diag_events:#?}"
+    );
+    assert!(diag_events[0].is_empty());
+    assert!(diag_events[1].is_empty());
+
+    // Cancelled request id=99 returned -32800.
+    let cancel_resp = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(99)))
+        .expect("expected response for cancelled request 99");
+    assert_eq!(cancel_resp.pointer("/error/code"), Some(&json!(-32800)));
+}
+
+#[test]
+fn cli_build_refuses_to_overwrite_input_source_file() {
+    let tmp = TempDir::new("build_no_overwrite");
+    let src = "@top\nmodule Safe {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
+    let src_path = tmp.write_file("safe.neo", src);
+    let src_str = src_path.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "sv",
+        "--out",
+        src_str,
+    ]);
+    assert_eq!(code, 1, "expected exit code 1 when --out targets input .neo file");
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("refusing to overwrite input source file"),
+        "expected clear refusal message, got:\n{stderr}"
+    );
+    // Input source file must remain completely untouched.
+    assert_eq!(std::fs::read_to_string(&src_path).unwrap(), src);
+}
+
+#[test]
+fn cli_lsp_accepts_stdio_flag() {
+    use clap::Parser;
+    use neo_cli::{Cli, Command};
+
+    let parsed_bare = Cli::try_parse_from(["neo", "lsp"]).expect("parse `neo lsp`");
+    match parsed_bare.command {
+        Command::Lsp(args) => assert!(!args.stdio),
+        other => panic!("expected Command::Lsp, got {other:?}"),
+    }
+
+    let parsed_stdio =
+        Cli::try_parse_from(["neo", "lsp", "--stdio"]).expect("parse `neo lsp --stdio`");
+    match parsed_stdio.command {
+        Command::Lsp(args) => assert!(args.stdio),
+        other => panic!("expected Command::Lsp, got {other:?}"),
     }
 }

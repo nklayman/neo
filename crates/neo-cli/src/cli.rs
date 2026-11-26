@@ -1,14 +1,14 @@
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, IsTerminal, Write};
+use std::path::{Component, Path, PathBuf};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use neo_diag::{Diagnostic, DiagnosticFormatter};
+use neo_diag::{Diagnostic, DiagnosticFormatter, SourceDb};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv};
-use neo_workspace::{PhysicalSourceProvider, Workspace};
+use neo_workspace::{PhysicalSourceProvider, Workspace, normalize_lexical_path};
 
 /// Neo hardware description language compiler and LSP server.
 #[derive(Debug, Parser)]
@@ -29,7 +29,7 @@ pub enum Command {
     /// Elaborate and compile a Neo project or file to hardware artifacts.
     Build(BuildArgs),
     /// Start the Neo Language Server Protocol (LSP) server over stdio.
-    Lsp,
+    Lsp(LspArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -57,6 +57,13 @@ impl BuildFormat {
             BuildFormat::RohdStub => "rohd.dart",
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct LspArgs {
+    /// Communicate over stdio (accepted for compatibility with LSP clients such as VS Code).
+    #[arg(long)]
+    pub stdio: bool,
 }
 
 #[derive(Debug, Args)]
@@ -123,10 +130,10 @@ where
     match cli.command {
         Command::Check(check_args) => run_check(&check_args, &mut stderr),
         Command::Build(build_args) => run_build(&build_args, &mut stdout, &mut stderr),
-        Command::Lsp => {
-            let stdin = std::io::stdin();
-            match crate::lsp::run_lsp_io(stdin.lock(), stdout) {
-                Ok(()) => 0,
+        Command::Lsp(_) => {
+            let reader = BufReader::new(std::io::stdin());
+            match crate::lsp::run_lsp_io_with_exit_code(reader, stdout) {
+                Ok(code) => code,
                 Err(err) => {
                     let _ = writeln!(stderr, "error: LSP server failed: {err}");
                     1
@@ -147,6 +154,40 @@ fn should_use_color(choice: ColorChoice) -> bool {
     }
 }
 
+fn format_path_relative_to_cwd(path: &Path, cwd: &Path, canon_cwd: Option<&Path>) -> Option<String> {
+    let rel = canon_cwd
+        .and_then(|c| path.strip_prefix(c).ok())
+        .or_else(|| path.strip_prefix(cwd).ok())?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn source_db_with_cwd_relative_paths(db: &SourceDb) -> SourceDb {
+    let mut display_db = db.clone();
+    let Ok(cwd) = std::env::current_dir() else {
+        return display_db;
+    };
+    let canon_cwd = std::fs::canonicalize(&cwd).ok();
+    for file in db.files() {
+        if let Some(ref file_path) = file.path
+            && let Some(rel) = format_path_relative_to_cwd(file_path, &cwd, canon_cwd.as_deref())
+        {
+            display_db.add_file(rel, Some(file_path.clone()), file.text.clone());
+        }
+    }
+    display_db
+}
+
 fn write_diagnostics<W: Write>(
     stderr: &mut W,
     diags: &[Diagnostic],
@@ -156,7 +197,8 @@ fn write_diagnostics<W: Write>(
     if diags.is_empty() {
         return;
     }
-    let formatted = DiagnosticFormatter::new(use_color).format_all(diags, workspace.source_db());
+    let display_db = source_db_with_cwd_relative_paths(workspace.source_db());
+    let formatted = DiagnosticFormatter::new(use_color).format_all(diags, &display_db);
     let _ = write!(stderr, "{formatted}");
 }
 
@@ -244,6 +286,14 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         }
         Some(out_path) => {
             let dest = resolve_output_path(out_path, &design, args.format);
+            if would_overwrite_input_source(&dest, &program) {
+                let _ = writeln!(
+                    stderr,
+                    "error: refusing to overwrite input source file `{}`",
+                    dest.display()
+                );
+                return 1;
+            }
             if let Some(parent) = dest.parent()
                 && !parent.as_os_str().is_empty()
                 && let Err(err) = std::fs::create_dir_all(parent)
@@ -289,4 +339,28 @@ fn resolve_output_path(out_path: &Path, design: &IrDesign, format: BuildFormat) 
     } else {
         out_path.to_path_buf()
     }
+}
+
+fn would_overwrite_input_source(dest: &Path, program: &neo_workspace::LoadedProgram) -> bool {
+    let dest_canon = std::fs::canonicalize(dest).unwrap_or_else(|_| {
+        if dest.is_absolute() {
+            normalize_lexical_path(dest)
+        } else if let Ok(cwd) = std::env::current_dir() {
+            normalize_lexical_path(&cwd.join(dest))
+        } else {
+            normalize_lexical_path(dest)
+        }
+    });
+
+    let entry_canon = std::fs::canonicalize(&program.entry_path)
+        .unwrap_or_else(|_| normalize_lexical_path(&program.entry_path));
+    if dest_canon == entry_canon {
+        return true;
+    }
+
+    program.file_paths.keys().any(|src_path| {
+        let src_canon = std::fs::canonicalize(src_path)
+            .unwrap_or_else(|_| normalize_lexical_path(src_path));
+        dest_canon == src_canon
+    })
 }
