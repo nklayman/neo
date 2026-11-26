@@ -65,4 +65,27 @@ jobs:
         run: npm run compile
 
       - name: Run unit tests
-        run: node --test test/workspace_folders.test.mjs
+        run: npm test
+
+  docs:
+    name: Documentation Site Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build VitePress docs
+        run: npm run build

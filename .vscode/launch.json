@@ -1,28 +1,16 @@
 {
-    // Use IntelliSense to learn about possible attributes.
-    // Hover to view descriptions of existing attributes.
-    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "cli",
-            "cwd": "cli",
+            "name": "Run Neo VS Code Extension",
+            "type": "extensionHost",
             "request": "launch",
-            "type": "dart",
-            "args": ["testFile.neo"],
-            "program": "bin/neo_cli.dart"
-        },
-        {
-            "name": "parser",
-            "cwd": "parser",
-            "request": "launch",
-            "type": "dart"
-        },
-        {
-            "name": "tert",
-            "cwd": "tert",
-            "request": "launch",
-            "type": "dart"
+            "args": [
+                "--extensionDevelopmentPath=${workspaceFolder}/vscode-extension"
+            ],
+            "outFiles": [
+                "${workspaceFolder}/vscode-extension/out/**/*.js"
+            ]
         }
     ]
 }
