@@ -5,4 +5,6 @@ vsc-extension-quickstart.md
 src/**
 test/**
 tsconfig.json
+tsconfig.tsbuildinfo
 **/*.map
+*.vsix

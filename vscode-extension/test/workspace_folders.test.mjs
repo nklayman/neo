@@ -49,6 +49,28 @@ test('buildSingleFileDocumentSelector scopes to exact file inside parent directo
 	});
 });
 
+test('buildSingleFileDocumentSelector decodes URI spaces and escapes glob metacharacters', () => {
+	const withSpaces = buildSingleFileDocumentSelector('file:///tmp/scratch/my%20file.neo');
+	assert.deepEqual(withSpaces, {
+		scheme: 'file',
+		language: 'neo',
+		pattern: {
+			baseUri: 'file:///tmp/scratch/',
+			pattern: 'my file.neo',
+		},
+	});
+
+	const withGlobChars = buildSingleFileDocumentSelector('file:///tmp/scratch/a%5B1%5D*b%3F%7Bc%7D.neo');
+	assert.deepEqual(withGlobChars, {
+		scheme: 'file',
+		language: 'neo',
+		pattern: {
+			baseUri: 'file:///tmp/scratch/',
+			pattern: 'a\\[1\\]\\*b\\?\\{c\\}.neo',
+		},
+	});
+});
+
 test('resolveToolingSettings applies safe defaults and trims binaryPath', () => {
 	assert.deepEqual(resolveToolingSettings({}), {
 		enable: true,

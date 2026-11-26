@@ -356,6 +356,17 @@ export function activate(context: ExtensionContext): void {
 			if (!isNeoDocument(document)) {
 				return;
 			}
+			if (document.uri.scheme === 'untitled') {
+				const hasOtherUntitled = Workspace.textDocuments.some(
+					(doc) => doc !== document && isNeoDocument(doc) && doc.uri.scheme === 'untitled',
+				);
+				if (!hasOtherUntitled && untitledClient) {
+					const existing = untitledClient;
+					untitledClient = undefined;
+					void stopManagedClient(existing, 'untitled');
+				}
+				return;
+			}
 			const key = document.uri.toString();
 			const loose = looseFileClients.get(key);
 			if (loose) {

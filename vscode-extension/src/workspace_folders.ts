@@ -69,18 +69,26 @@ export function buildFolderDocumentSelector(folderUri: string): LspRelativePatte
 
 /**
  * Builds an LSP RelativePattern document filter scoped to a single loose file
- * outside any workspace folder.
+ * outside any workspace folder. Decodes percent-encoded URI segments and
+ * escapes glob metacharacters so filenames with spaces or `[...]` match reliably.
  */
 export function buildSingleFileDocumentSelector(fileUri: string): LspRelativePatternFilter {
 	const lastSlash = fileUri.lastIndexOf('/');
 	const baseUri = lastSlash >= 0 ? fileUri.slice(0, lastSlash + 1) : fileUri;
-	const fileName = lastSlash >= 0 ? fileUri.slice(lastSlash + 1) : fileUri;
+	const rawName = lastSlash >= 0 ? fileUri.slice(lastSlash + 1) : fileUri;
+	let decodedName = rawName;
+	try {
+		decodedName = decodeURIComponent(rawName);
+	} catch {
+		decodedName = rawName;
+	}
+	const escapedName = decodedName.replace(/[*?[\]{}]/g, '\\$&');
 	return {
 		scheme: 'file',
 		language: 'neo',
 		pattern: {
 			baseUri,
-			pattern: fileName,
+			pattern: escapedName,
 		},
 	};
 }
