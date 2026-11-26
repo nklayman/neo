@@ -1,0 +1,750 @@
+use neo_diag::Span;
+
+use crate::checker::{Checker, CompletionItemInfo, CompletionKind, DotTargetInfo, HoverInfo};
+use crate::timing::{ClockDomain, TimingVal};
+use crate::types::{
+    BoolMethodKind, BuiltinKind, DeclId, DeclKind, InterfaceInstInfo, InterfaceKind,
+    InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal, ModuleInstInfo, UIntMethodKind,
+    ValueMethodKind, format_logic_ty, format_type_arg,
+};
+
+impl Checker<'_> {
+    /// Executes `f` with IDE metadata recording (`hovers`, `dot_targets`, `references`) suppressed.
+    ///
+    /// Used when re-evaluating declaration AST nodes during instantiation at a call site so
+    /// callee spans are not polluted with caller-specific types or duplicate references.
+    pub(crate) fn with_suppressed_ide_info<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.suppress_ide_info;
+        self.suppress_ide_info = true;
+        let result = f(self);
+        self.suppress_ide_info = prev;
+        result
+    }
+
+    pub(crate) fn record_hover(
+        &mut self,
+        span: Span,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        if self.suppress_ide_info || span.is_empty() {
+            return;
+        }
+        self.hovers.push(HoverInfo {
+            span,
+            title: title.into(),
+            detail: detail.into(),
+        });
+    }
+
+    pub(crate) fn record_trigger_name(&mut self, timing: &TimingVal, name: &str) {
+        if let TimingVal::SingleCycle { trigger, .. } = timing {
+            self.trigger_names
+                .entry(*trigger)
+                .or_insert_with(|| name.to_string());
+        }
+    }
+
+    pub(crate) fn format_timing_hover(&self, timing: &TimingVal) -> String {
+        match timing {
+            TimingVal::Constant => "Constant".to_string(),
+            TimingVal::Dynamic { clock } => match clock {
+                ClockDomain::Default => "Dynamic (__defaultClock)".to_string(),
+                ClockDomain::Signal { name, .. } => format!("Dynamic ({name})"),
+                ClockDomain::Any => "Dynamic (*)".to_string(),
+            },
+            TimingVal::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => {
+                let base = self
+                    .trigger_names
+                    .get(trigger)
+                    .cloned()
+                    .unwrap_or_else(|| format!("t#{trigger}"));
+                let cycle = if offset.as_i64() == Some(0) {
+                    base
+                } else {
+                    format!("{base} + {offset}")
+                };
+                match clock {
+                    ClockDomain::Default => format!("{cycle} (__defaultClock)"),
+                    ClockDomain::Signal { name, .. } => format!("{cycle} ({name})"),
+                    ClockDomain::Any => format!("{cycle} (*)"),
+                }
+            }
+            TimingVal::Invalid => "<invalid timing>".to_string(),
+        }
+    }
+
+    pub(crate) fn compute_bit_width_silent(&mut self, ty: &LogicTy) -> Option<neo_z3::IntExpr> {
+        let diag_len = self.diagnostics.len();
+        let w = self.with_suppressed_ide_info(|this| this.compute_bit_width(ty));
+        self.diagnostics.truncate(diag_len);
+        w
+    }
+
+    pub(crate) fn format_logic_val_detail(&mut self, ty: &LogicTy, timing: &TimingVal) -> String {
+        let timing_str = self.format_timing_hover(timing);
+        if let Some(w) = self.compute_bit_width_silent(ty) {
+            format!("timing: {timing_str}, width: {w}")
+        } else {
+            format!("timing: {timing_str}")
+        }
+    }
+
+    pub(crate) fn format_interface_kind(&self, kind: &InterfaceKind, args: &[crate::types::TypeArg]) -> String {
+        match kind {
+            InterfaceKind::Decoupled(inner) => {
+                format!("Decoupled({})", format_logic_ty(inner, &self.decls))
+            }
+            InterfaceKind::User(decl_id) => {
+                let name = &self.decls.get(*decl_id).name;
+                if args.is_empty() {
+                    name.clone()
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| format_type_arg(a, &self.decls))
+                        .collect();
+                    format!("{name}({})", rendered.join(", "))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn format_interface_fields_summary(
+        &self,
+        fields: &std::collections::HashMap<String, crate::types::InterfaceFieldInfo>,
+        field_order: &[String],
+    ) -> String {
+        if field_order.is_empty() {
+            return "fields: (none)".to_string();
+        }
+        let items: Vec<String> = field_order
+            .iter()
+            .filter_map(|fname| fields.get(fname))
+            .map(|f| {
+                let dir = if f.is_output { "output" } else { "input" };
+                format!("{dir} {}: {}", f.name, format_logic_ty(&f.ty, &self.decls))
+            })
+            .collect();
+        format!("fields: {}", items.join(", "))
+    }
+
+    pub(crate) fn format_module_inst_summary(&self, inst: &ModuleInstInfo) -> String {
+        let mut parts = Vec::new();
+        for pname in &inst.port_order {
+            if let Some(p) = inst.ports.get(pname) {
+                let dir = if p.is_output { "output" } else { "input" };
+                parts.push(format!(
+                    "{dir} {}: {}",
+                    p.name,
+                    format_logic_ty(&p.ty, &self.decls)
+                ));
+            }
+        }
+        for iname in &inst.interface_order {
+            if let Some(intf) = inst.interfaces.get(iname) {
+                let dir = if intf.is_consumer {
+                    "consumes"
+                } else {
+                    "provides"
+                };
+                parts.push(format!(
+                    "{dir} {}: {}",
+                    iname,
+                    self.format_interface_kind(&intf.kind, &intf.args)
+                ));
+            }
+        }
+        if parts.is_empty() {
+            "ports: (none)".to_string()
+        } else {
+            format!("ports: {}", parts.join(", "))
+        }
+    }
+
+    pub(crate) fn format_decl_hover(&mut self, decl_id: DeclId) -> (String, String) {
+        let entry = self.decls.get(decl_id).clone();
+        match entry.kind {
+            DeclKind::Enum => {
+                let d = self.get_enum_decl(decl_id);
+                let variants: Vec<String> = d
+                    .variants
+                    .iter()
+                    .map(|v| format!("{} = {}", v.name.name, v.value))
+                    .collect();
+                let w = crate::types::TypeWidthResolver::enum_bit_width(self, decl_id);
+                (
+                    format!("enum {}", d.name.name),
+                    format!("variants: {}, width: {w}", variants.join(", ")),
+                )
+            }
+            DeclKind::Struct => {
+                let d = self.get_struct_decl(decl_id);
+                let title = format_decl_header("struct", &d.name.name, &d.params);
+                let fields: Vec<String> = d.fields.iter().map(|f| f.name.name.clone()).collect();
+                let getters: Vec<String> = d.getters.iter().map(|g| g.name.name.clone()).collect();
+                let detail = match (fields.is_empty(), getters.is_empty()) {
+                    (true, true) => "fields: (none)".to_string(),
+                    (false, true) => format!("fields: {}", fields.join(", ")),
+                    (true, false) => format!("getters: {}", getters.join(", ")),
+                    (false, false) => {
+                        format!("fields: {}; getters: {}", fields.join(", "), getters.join(", "))
+                    }
+                };
+                (title, detail)
+            }
+            DeclKind::Union => {
+                let d = self.get_union_decl(decl_id);
+                let title = format_decl_header("union", &d.name.name, &d.params);
+                let variants: Vec<String> = d.variants.iter().map(|v| v.name.name.clone()).collect();
+                (title, format!("variants: {}", variants.join(", ")))
+            }
+            DeclKind::Interface => {
+                let d = self.get_interface_decl(decl_id);
+                let title = format_decl_header("interface", &d.name.name, &d.params);
+                let fields: Vec<String> = d
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let dir = if f.is_output { "output" } else { "input" };
+                        format!("{dir} {}", f.name.name)
+                    })
+                    .collect();
+                (title, format!("fields: {}", fields.join(", ")))
+            }
+            DeclKind::Module => {
+                let d = self.get_module_decl(decl_id);
+                let title = format_decl_header("module", &d.name.name, &d.params);
+                let ios: Vec<String> = d
+                    .io
+                    .iter()
+                    .map(|io| match io {
+                        neo_syntax::ModuleIo::Port {
+                            is_output, name, ..
+                        } => {
+                            let dir = if *is_output { "output" } else { "input" };
+                            format!("{dir} {}", name.name)
+                        }
+                        neo_syntax::ModuleIo::Interface {
+                            is_consumer, name, ..
+                        } => {
+                            let dir = if *is_consumer {
+                                "consumes"
+                            } else {
+                                "provides"
+                            };
+                            format!("{dir} {}", name.name)
+                        }
+                    })
+                    .collect();
+                let detail = if ios.is_empty() {
+                    "ports: (none)".to_string()
+                } else {
+                    format!("ports: {}", ios.join(", "))
+                };
+                (title, detail)
+            }
+        }
+    }
+
+    pub(crate) fn record_decl_hover(&mut self, span: Span, decl_id: DeclId) {
+        if self.suppress_ide_info || span.is_empty() {
+            return;
+        }
+        let (title, detail) = self.format_decl_hover(decl_id);
+        self.record_hover(span, title, detail);
+    }
+
+    pub(crate) fn record_meta_val_hover(&mut self, span: Span, name: &str, val: &MetaVal) {
+        if self.suppress_ide_info || span.is_empty() {
+            return;
+        }
+        match val {
+            MetaVal::Invalid | MetaVal::Void => {}
+            MetaVal::LogicVal(lv) => {
+                let ty_str = format_logic_ty(&lv.ty, &self.decls);
+                let detail = self.format_logic_val_detail(&lv.ty, &lv.timing);
+                self.record_hover(span, format!("{name}: {ty_str}"), detail);
+            }
+            MetaVal::UInt(n) => {
+                self.record_hover(span, format!("{name}: UInt"), format!("value: {n}"));
+            }
+            MetaVal::Bool(b) => {
+                self.record_hover(span, format!("{name}: Bool"), format!("value: {b}"));
+            }
+            MetaVal::Timing(t) => {
+                let timing_str = self.format_timing_hover(t);
+                self.record_hover(span, format!("{name}: Timing"), format!("timing: {timing_str}"));
+            }
+            MetaVal::LogicType(ty) => match ty {
+                LogicTy::Enum(decl_id) => self.record_decl_hover(span, *decl_id),
+                LogicTy::Struct { decl, args } if args.is_empty() => {
+                    self.record_decl_hover(span, *decl)
+                }
+                LogicTy::Union { decl, args } if args.is_empty() => {
+                    self.record_decl_hover(span, *decl)
+                }
+                _ => {
+                    let ty_str = format_logic_ty(ty, &self.decls);
+                    let detail = if let Some(w) = self.compute_bit_width_silent(ty) {
+                        format!("type: {ty_str}, width: {w}")
+                    } else {
+                        format!("type: {ty_str}")
+                    };
+                    self.record_hover(span, format!("{name}: LogicType"), detail);
+                }
+            },
+            MetaVal::DeclRef(decl_id) => {
+                self.record_decl_hover(span, *decl_id);
+            }
+            MetaVal::ModuleInst(inst) => {
+                let decl_name = self.decls.get(inst.decl).name.clone();
+                let detail = self.format_module_inst_summary(inst);
+                self.record_hover(span, format!("mod {name}: {decl_name}"), detail);
+            }
+            MetaVal::InterfaceInst(intf) => {
+                let dir = if intf.is_consumer {
+                    "consumes"
+                } else {
+                    "provides"
+                };
+                let ty_str = self.format_interface_kind(&intf.kind, &intf.args);
+                let detail = self.format_interface_fields_summary(&intf.fields, &intf.field_order);
+                self.record_hover(span, format!("{dir} {name}: {ty_str}"), detail);
+            }
+            MetaVal::InterfaceRef(iref) => {
+                let ty_str = self.format_interface_kind(&iref.kind, &iref.args);
+                let detail = self.format_interface_fields_summary(&iref.fields, &iref.field_order);
+                self.record_hover(span, format!("interface {ty_str}"), detail);
+            }
+            MetaVal::BuiltinFn(kind) => {
+                let (title, detail) = format_builtin_hover(name, kind);
+                self.record_hover(span, title, detail);
+            }
+            MetaVal::Lambda(_) => {
+                self.record_hover(span, format!("{name}: Lambda"), "compile-time function");
+            }
+            MetaVal::LogicFn(_) => {
+                self.record_hover(
+                    span,
+                    format!("{name}: LogicFunction"),
+                    "hardware logic function",
+                );
+            }
+        }
+    }
+
+    pub(crate) fn record_dot_target(&mut self, expr_span: Span, val: &MetaVal) {
+        if self.suppress_ide_info || expr_span.is_empty() {
+            return;
+        }
+        let members = self.collect_dot_members(val);
+        if !members.is_empty() {
+            self.dot_targets.push(DotTargetInfo { expr_span, members });
+        }
+    }
+
+    pub(crate) fn collect_dot_members(&mut self, val: &MetaVal) -> Vec<CompletionItemInfo> {
+        let diag_len = self.diagnostics.len();
+        let members = self.with_suppressed_ide_info(|this| this.collect_dot_members_inner(val));
+        self.diagnostics.truncate(diag_len);
+        members
+    }
+
+    fn collect_dot_members_inner(&mut self, val: &MetaVal) -> Vec<CompletionItemInfo> {
+        match val {
+            MetaVal::LogicVal(lv) => self.collect_logic_val_dot_members(lv),
+
+            MetaVal::ModuleInst(inst) => {
+                let mut members = Vec::new();
+                for pname in &inst.port_order {
+                    if let Some(port) = inst.ports.get(pname) {
+                        let dir = if port.is_output { "output" } else { "input" };
+                        let ty_str = format_logic_ty(&port.ty, &self.decls);
+                        let timing_str = self.format_timing_hover(&port.timing);
+                        members.push(CompletionItemInfo {
+                            label: port.name.clone(),
+                            kind: CompletionKind::Port,
+                            detail: Some(format!("{dir} {ty_str} ({timing_str})")),
+                        });
+                    }
+                }
+                for iname in &inst.interface_order {
+                    if let Some(intf) = inst.interfaces.get(iname) {
+                        let dir = if intf.is_consumer {
+                            "consumes"
+                        } else {
+                            "provides"
+                        };
+                        let ty_str = self.format_interface_kind(&intf.kind, &intf.args);
+                        members.push(CompletionItemInfo {
+                            label: iname.clone(),
+                            kind: CompletionKind::Interface,
+                            detail: Some(format!("{dir} {ty_str}")),
+                        });
+                    }
+                }
+                members
+            }
+
+            MetaVal::InterfaceInst(intf) => self.collect_interface_dot_members(intf),
+
+            MetaVal::LogicType(ty) => self.collect_logic_type_dot_members(ty),
+
+            MetaVal::UInt(_) => vec![
+                CompletionItemInfo {
+                    label: "toBits".to_string(),
+                    kind: CompletionKind::Function,
+                    detail: Some("toBits(w: UInt) -> Bits(w)".to_string()),
+                },
+                CompletionItemInfo {
+                    label: "toInt".to_string(),
+                    kind: CompletionKind::Function,
+                    detail: Some("toInt(w: UInt) -> Int(w)".to_string()),
+                },
+            ],
+
+            MetaVal::Bool(_) => vec![CompletionItemInfo {
+                label: "toBits".to_string(),
+                kind: CompletionKind::Function,
+                detail: Some("toBits() -> Bits(1)".to_string()),
+            }],
+
+            _ => Vec::new(),
+        }
+    }
+
+    fn collect_interface_dot_members(&self, intf: &InterfaceInstInfo) -> Vec<CompletionItemInfo> {
+        let mut members = Vec::new();
+        for fname in &intf.field_order {
+            if let Some(f) = intf.fields.get(fname) {
+                let dir = if f.is_output { "output" } else { "input" };
+                let ty_str = format_logic_ty(&f.ty, &self.decls);
+                let timing_str = self.format_timing_hover(&f.timing);
+                members.push(CompletionItemInfo {
+                    label: f.name.clone(),
+                    kind: CompletionKind::Field,
+                    detail: Some(format!("{dir} {ty_str} ({timing_str})")),
+                });
+            }
+        }
+        members
+    }
+
+    fn collect_logic_type_dot_members(&mut self, ty: &LogicTy) -> Vec<CompletionItemInfo> {
+        if matches!(ty, LogicTy::Invalid) {
+            return Vec::new();
+        }
+        let mut members = Vec::new();
+        match ty {
+            LogicTy::Enum(decl_id) => {
+                let decl = self.get_enum_decl(*decl_id);
+                for v in &decl.variants {
+                    members.push(CompletionItemInfo {
+                        label: v.name.name.clone(),
+                        kind: CompletionKind::Variant,
+                        detail: Some(format!("{} = {}", decl.name.name, v.value)),
+                    });
+                }
+            }
+            LogicTy::Union { decl, args } => {
+                if let Some(variants) = self.instantiate_union_variants(*decl, args) {
+                    for (vname, payload, _) in variants {
+                        let detail = match payload {
+                            Some(pty) => Some(format_logic_ty(&pty, &self.decls)),
+                            None => Some("unit variant".to_string()),
+                        };
+                        members.push(CompletionItemInfo {
+                            label: vname,
+                            kind: CompletionKind::Variant,
+                            detail,
+                        });
+                    }
+                }
+            }
+            LogicTy::Option(inner) => {
+                let inner_str = format_logic_ty(inner, &self.decls);
+                members.push(CompletionItemInfo {
+                    label: "Valid".to_string(),
+                    kind: CompletionKind::Variant,
+                    detail: Some(format!("Valid({inner_str})")),
+                });
+                members.push(CompletionItemInfo {
+                    label: "Invalid".to_string(),
+                    kind: CompletionKind::Variant,
+                    detail: Some("Option::Invalid".to_string()),
+                });
+            }
+            _ => {}
+        }
+        members.push(CompletionItemInfo {
+            label: "width".to_string(),
+            kind: CompletionKind::Field,
+            detail: Some("UInt (bit width)".to_string()),
+        });
+        members
+    }
+
+    fn collect_logic_val_dot_members(&mut self, lv: &LogicValInfo) -> Vec<CompletionItemInfo> {
+        let mut members = Vec::new();
+        match &lv.ty {
+            LogicTy::Invalid => return members,
+
+            LogicTy::Struct { decl, args } => {
+                let decl_id = *decl;
+                let args = args.clone();
+                if let Some(fields) = self.instantiate_struct_fields(decl_id, &args) {
+                    for (fname, fty, _) in fields {
+                        members.push(CompletionItemInfo {
+                            label: fname,
+                            kind: CompletionKind::Field,
+                            detail: Some(format_logic_ty(&fty, &self.decls)),
+                        });
+                    }
+                }
+                let getter_names: Vec<String> = self
+                    .get_struct_decl(decl_id)
+                    .getters
+                    .iter()
+                    .map(|g| g.name.name.clone())
+                    .collect();
+                for gname in getter_names {
+                    if let Some((gty, _)) = self.instantiate_struct_getter(decl_id, &args, &gname) {
+                        members.push(CompletionItemInfo {
+                            label: gname,
+                            kind: CompletionKind::Field,
+                            detail: Some(format!("get: {}", format_logic_ty(&gty, &self.decls))),
+                        });
+                    }
+                }
+                members.push(cast_to_item());
+            }
+
+            LogicTy::Tuple(elems) => {
+                for (i, ety) in elems.iter().enumerate() {
+                    members.push(CompletionItemInfo {
+                        label: i.to_string(),
+                        kind: CompletionKind::Field,
+                        detail: Some(format_logic_ty(ety, &self.decls)),
+                    });
+                }
+                members.push(cast_to_item());
+            }
+
+            LogicTy::Bits(_) => {
+                members.extend([
+                    CompletionItemInfo {
+                        label: "zextend".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("zextend(w: UInt) -> Bits(w)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "repeat".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("repeat(n: Pos) -> Bits(w * n)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "asInt".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("asInt() -> Int(w)".to_string()),
+                    },
+                    cast_to_item(),
+                ]);
+            }
+
+            LogicTy::Int(_) => {
+                members.extend([
+                    CompletionItemInfo {
+                        label: "zextend".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("zextend(w: UInt) -> Int(w)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "sextend".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("sextend(w: UInt) -> Int(w)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "repeat".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("repeat(n: Pos) -> Int(w * n)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "asInt".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("asInt() -> Int(w)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "slt".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("slt(rhs) -> Bits(1)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "slte".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("slte(rhs) -> Bits(1)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "sgt".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("sgt(rhs) -> Bits(1)".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "sgte".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("sgte(rhs) -> Bits(1)".to_string()),
+                    },
+                    cast_to_item(),
+                ]);
+            }
+
+            LogicTy::Array { .. } => {
+                members.extend([
+                    CompletionItemInfo {
+                        label: "select".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("select(idx) -> elem".to_string()),
+                    },
+                    CompletionItemInfo {
+                        label: "map".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("map(fn) -> Array".to_string()),
+                    },
+                    cast_to_item(),
+                ]);
+            }
+
+            _ => {
+                members.push(cast_to_item());
+            }
+        }
+        members
+    }
+
+    pub(crate) fn record_interface_ref_hover(&mut self, span: Span, iref: &InterfaceRefInfo) {
+        if self.suppress_ide_info || span.is_empty() {
+            return;
+        }
+        let ty_str = self.format_interface_kind(&iref.kind, &iref.args);
+        let detail = self.format_interface_fields_summary(&iref.fields, &iref.field_order);
+        self.record_hover(span, format!("interface {ty_str}"), detail);
+    }
+}
+
+fn cast_to_item() -> CompletionItemInfo {
+    CompletionItemInfo {
+        label: "castTo".to_string(),
+        kind: CompletionKind::Function,
+        detail: Some("castTo(T: LogicType) -> T".to_string()),
+    }
+}
+
+fn format_decl_header(kw: &str, name: &str, params: &neo_syntax::ParamBlock) -> String {
+    if params.params.is_empty() {
+        format!("{kw} {name}")
+    } else {
+        let rendered: Vec<String> = params
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name.name, p.ty.name))
+            .collect();
+        format!("{kw} {name}({})", rendered.join(", "))
+    }
+}
+
+fn format_builtin_hover(name: &str, kind: &BuiltinKind) -> (String, String) {
+    match kind {
+        BuiltinKind::Bits => (
+            "Bits(w: UInt) -> LogicType".to_string(),
+            "built-in unsigned bit-vector type".to_string(),
+        ),
+        BuiltinKind::Int => (
+            "Int(w: UInt) -> LogicType".to_string(),
+            "built-in integer hardware type".to_string(),
+        ),
+        BuiltinKind::Array => (
+            "Array(T: LogicType, n: UInt) -> LogicType".to_string(),
+            "built-in fixed-length hardware array type".to_string(),
+        ),
+        BuiltinKind::Option => (
+            "Option(T: LogicType) -> LogicType".to_string(),
+            "built-in optional hardware type (Valid(T) | Invalid)".to_string(),
+        ),
+        BuiltinKind::Decoupled => (
+            "Decoupled(T: LogicType) -> Interface".to_string(),
+            "built-in ready/valid decoupled handshake interface".to_string(),
+        ),
+        BuiltinKind::Tuple => (
+            "Tuple(T0, ...) -> LogicType".to_string(),
+            "built-in hardware tuple type".to_string(),
+        ),
+        BuiltinKind::Clog2 => (
+            "clog2(n: Pos) -> UInt".to_string(),
+            "ceiling base-2 logarithm".to_string(),
+        ),
+        BuiltinKind::Timing => (
+            "Timing([clk: Clock]) -> Timing".to_string(),
+            "fresh single-cycle timing domain".to_string(),
+        ),
+        BuiltinKind::Dynamic => (
+            "Dynamic(clk: Clock) -> Timing".to_string(),
+            "dynamic timing bound to a specific clock domain".to_string(),
+        ),
+        BuiltinKind::Reg => (
+            "Reg(x) -> LogicVal".to_string(),
+            "1-cycle register delay on __defaultClock".to_string(),
+        ),
+        BuiltinKind::Connect => (
+            "connect(a, b)".to_string(),
+            "connects matching provider and consumer interfaces".to_string(),
+        ),
+        BuiltinKind::LogicValMethod { method, .. } => {
+            let sig = match method {
+                ValueMethodKind::CastTo => "castTo(T: LogicType) -> T",
+                ValueMethodKind::Repeat => "repeat(n: Pos)",
+                ValueMethodKind::ZExtend => "zextend(w: UInt)",
+                ValueMethodKind::SExtend => "sextend(w: UInt)",
+                ValueMethodKind::AsInt => "asInt() -> Int(w)",
+                ValueMethodKind::Slt => "slt(rhs) -> Bits(1)",
+                ValueMethodKind::Slte => "slte(rhs) -> Bits(1)",
+                ValueMethodKind::Sgt => "sgt(rhs) -> Bits(1)",
+                ValueMethodKind::Sgte => "sgte(rhs) -> Bits(1)",
+                ValueMethodKind::Select => "select(idx) -> elem",
+                ValueMethodKind::Map => "map(fn) -> Array",
+            };
+            (sig.to_string(), "built-in hardware method".to_string())
+        }
+        BuiltinKind::UIntMethod { method, .. } => {
+            let sig = match method {
+                UIntMethodKind::ToBits => "toBits(w: UInt) -> Bits(w)",
+                UIntMethodKind::ToInt => "toInt(w: UInt) -> Int(w)",
+            };
+            (sig.to_string(), "built-in UInt method".to_string())
+        }
+        BuiltinKind::BoolMethod { method, .. } => {
+            let sig = match method {
+                BoolMethodKind::ToBits => "toBits() -> Bits(1)",
+            };
+            (sig.to_string(), "built-in Bool method".to_string())
+        }
+        BuiltinKind::UnionVariantCtor { variant_name, .. } => (
+            format!("{variant_name}(payload)"),
+            "union variant constructor".to_string(),
+        ),
+    }
+    .tap_name(name)
+}
+
+trait HoverTupleExt {
+    fn tap_name(self, _name: &str) -> Self;
+}
+
+impl HoverTupleExt for (String, String) {
+    fn tap_name(self, _name: &str) -> Self {
+        self
+    }
+}

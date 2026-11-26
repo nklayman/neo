@@ -3,7 +3,9 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use neo_check::{CheckedProgram, SymbolKind, check_program};
+use neo_check::{
+    CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo, SymbolKind, check_program,
+};
 use neo_diag::{Diagnostic, FileId, SourceFile, Span};
 use neo_workspace::{
     MANIFEST_FILE_NAME, OverlaySourceProvider, PhysicalSourceProvider, SourceProvider, Workspace,
@@ -195,12 +197,19 @@ struct CachedFileCheck {
     checked: CheckedProgram,
 }
 
+struct LastGoodDotCache {
+    file_id: FileId,
+    text: String,
+    dot_targets: Vec<DotTargetInfo>,
+}
+
 struct LspServer<W: Write> {
     writer: W,
     provider: OverlaySourceProvider<PhysicalSourceProvider>,
     workspace: Workspace,
     open_docs: HashMap<PathBuf, String>,
     cached_checks: HashMap<PathBuf, CachedFileCheck>,
+    last_good_dots: HashMap<PathBuf, LastGoodDotCache>,
     supports_related_info: bool,
     shutdown_requested: bool,
     should_exit: bool,
@@ -214,6 +223,7 @@ impl<W: Write> LspServer<W> {
             workspace: Workspace::new(),
             open_docs: HashMap::new(),
             cached_checks: HashMap::new(),
+            last_good_dots: HashMap::new(),
             supports_related_info: false,
             shutdown_requested: false,
             should_exit: false,
@@ -301,6 +311,11 @@ impl<W: Write> LspServer<W> {
                                 "textDocumentSync": 1,
                                 "definitionProvider": true,
                                 "documentSymbolProvider": true,
+                                "hoverProvider": true,
+                                "referencesProvider": true,
+                                "completionProvider": {
+                                    "triggerCharacters": [".", ":"],
+                                },
                             },
                             "serverInfo": {
                                 "name": SERVER_NAME,
@@ -341,6 +356,24 @@ impl<W: Write> LspServer<W> {
             "textDocument/definition" => {
                 if let Some(req_id) = id {
                     let result = self.handle_definition(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_hover(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/references" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_references(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_completion(&params);
                     self.send_response(req_id, result)?;
                 }
             }
@@ -409,9 +442,7 @@ impl<W: Write> LspServer<W> {
         let key = self.canonical_key(&path);
         self.open_docs.entry(key.clone()).or_insert(uri);
 
-        let targets = self.collect_affected_open_docs(&key, true);
-        self.workspace.invalidate(&key);
-        self.recheck_targets(&targets)
+        self.reload_and_recheck_file(&key)
     }
 
     fn handle_did_close(&mut self, params: &Value) -> io::Result<()> {
@@ -432,6 +463,7 @@ impl<W: Write> LspServer<W> {
         self.provider.remove_overlay(&path);
         self.open_docs.remove(&key);
         self.cached_checks.remove(&key);
+        self.last_good_dots.remove(&key);
         self.workspace.invalidate(&key);
 
         // Clear diagnostics for the closed document.
@@ -465,9 +497,7 @@ impl<W: Write> LspServer<W> {
         }
 
         let key = self.canonical_key(&path);
-        let targets = self.collect_affected_open_docs(&key, self.open_docs.contains_key(&key));
-        self.workspace.invalidate(&key);
-        self.recheck_targets(&targets)
+        self.reload_and_recheck_file(&key)
     }
 
     fn handle_did_change_watched_files(&mut self, params: &Value) -> io::Result<()> {
@@ -477,6 +507,7 @@ impl<W: Write> LspServer<W> {
 
         let mut manifest_changed = false;
         let mut changed_keys: Vec<PathBuf> = Vec::new();
+        let mut seen_changed: HashSet<PathBuf> = HashSet::new();
 
         for change in changes {
             let Some(uri) = change.get("uri").and_then(Value::as_str) else {
@@ -488,7 +519,10 @@ impl<W: Write> LspServer<W> {
             if path.file_name() == Some(OsStr::new(MANIFEST_FILE_NAME)) {
                 manifest_changed = true;
             } else {
-                changed_keys.push(self.canonical_key(&path));
+                let key = self.canonical_key(&path);
+                if seen_changed.insert(key.clone()) {
+                    changed_keys.push(key);
+                }
             }
         }
 
@@ -496,19 +530,73 @@ impl<W: Write> LspServer<W> {
             return self.recheck_all_open_docs();
         }
 
-        let mut targets: Vec<PathBuf> = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut dep_targets: Vec<PathBuf> = Vec::new();
+        let mut dep_seen: HashSet<PathBuf> = HashSet::new();
+        let mut already_checked: HashSet<PathBuf> = HashSet::new();
 
         for key in changed_keys {
-            for p in self.collect_affected_open_docs(&key, self.open_docs.contains_key(&key)) {
-                if seen.insert(p.clone()) {
-                    targets.push(p);
+            let old_iface_hash = self.workspace.cached_interface_hash(&key);
+            let dependents = self.collect_reverse_dependent_open_docs(&key);
+            self.workspace.invalidate(&key);
+
+            if self.open_docs.contains_key(&key) {
+                self.check_and_publish(&key)?;
+                already_checked.insert(key.clone());
+            } else {
+                let _ = self.workspace.load_project(&key, &self.provider, None);
+            }
+
+            let new_iface_hash = self.workspace.cached_interface_hash(&key);
+            if old_iface_hash.is_some() && old_iface_hash == new_iface_hash {
+                continue;
+            }
+
+            for dep in dependents {
+                if !already_checked.contains(&dep) && dep_seen.insert(dep.clone()) {
+                    dep_targets.push(dep);
                 }
             }
-            self.workspace.invalidate(&key);
         }
 
-        self.recheck_targets(&targets)
+        dep_targets.retain(|p| !already_checked.contains(p));
+        self.recheck_targets(&dep_targets)
+    }
+
+    /// Invalidates and re-checks `key`, skipping reverse-dependent open documents when
+    /// `key`'s `interface_hash` is unchanged (Tier-2 interface-fingerprinted caching).
+    fn reload_and_recheck_file(&mut self, key: &Path) -> io::Result<()> {
+        let old_iface_hash = self.workspace.cached_interface_hash(key);
+        let dependents = self.collect_reverse_dependent_open_docs(key);
+        self.workspace.invalidate(key);
+
+        if self.open_docs.contains_key(key) {
+            self.check_and_publish(key)?;
+        } else {
+            let _ = self.workspace.load_project(key, &self.provider, None);
+        }
+
+        let new_iface_hash = self.workspace.cached_interface_hash(key);
+        if old_iface_hash.is_some() && old_iface_hash == new_iface_hash {
+            return Ok(());
+        }
+
+        self.recheck_targets(&dependents)
+    }
+
+    fn collect_reverse_dependent_open_docs(&self, key: &Path) -> Vec<PathBuf> {
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+
+        for affected in self.workspace.affected_files(key) {
+            if affected != key
+                && self.open_docs.contains_key(&affected)
+                && seen.insert(affected.clone())
+            {
+                targets.push(affected);
+            }
+        }
+
+        targets
     }
 
     fn collect_affected_open_docs(&self, key: &Path, include_self: bool) -> Vec<PathBuf> {
@@ -544,17 +632,42 @@ impl<W: Write> LspServer<W> {
         Ok(())
     }
 
+    fn record_last_good_dots(&mut self, key: &Path, entry_file: FileId, checked: &CheckedProgram) {
+        if checked.dot_targets.is_empty() {
+            return;
+        }
+        let has_entry_errors = checked
+            .diagnostics
+            .iter()
+            .any(|d| d.severity.is_error() && d.span.file == entry_file);
+        if has_entry_errors && self.last_good_dots.contains_key(key) {
+            return;
+        }
+        if let Some(file) = self.workspace.source_db().get(entry_file) {
+            self.last_good_dots.insert(
+                key.to_path_buf(),
+                LastGoodDotCache {
+                    file_id: entry_file,
+                    text: file.text.clone(),
+                    dot_targets: checked.dot_targets.clone(),
+                },
+            );
+        }
+    }
+
     fn ensure_checked(&mut self, path: &Path) -> Option<PathBuf> {
         let key = self.canonical_key(path);
         if self.cached_checks.contains_key(&key) {
             return Some(key);
         }
         let (_config, program) = self.workspace.load_project(&key, &self.provider, None).ok()?;
+        let entry_file = program.entry_file;
         let checked = check_program(&program);
+        self.record_last_good_dots(&key, entry_file, &checked);
         self.cached_checks.insert(
             key.clone(),
             CachedFileCheck {
-                file_id: program.entry_file,
+                file_id: entry_file,
                 checked,
             },
         );
@@ -568,6 +681,7 @@ impl<W: Write> LspServer<W> {
                 let entry_file = program.entry_file;
                 let checked = check_program(&program);
                 let lsp_diags = self.convert_diagnostics(&checked.diagnostics, entry_file);
+                self.record_last_good_dots(path, entry_file, &checked);
                 self.cached_checks.insert(
                     path.to_path_buf(),
                     CachedFileCheck {
@@ -759,7 +873,490 @@ impl<W: Write> LspServer<W> {
             "range": span_to_lsp_range(def_file, sym_ref.def_span),
         })
     }
+
+    fn handle_hover(&mut self, params: &Value) -> Value {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Value::Null;
+        };
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Null;
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Null;
+        };
+        let db = self.workspace.source_db();
+        let Some(file) = db.get(cached.file_id) else {
+            return Value::Null;
+        };
+
+        let offset = file.offset_from_utf16(line, character);
+        let best = cached
+            .checked
+            .hovers
+            .iter()
+            .filter(|h| {
+                h.span.file == cached.file_id && h.span.start <= offset && offset <= h.span.end
+            })
+            .min_by_key(|h| {
+                let boundary_penalty = usize::from(offset == h.span.end);
+                (boundary_penalty, h.span.len())
+            });
+
+        let Some(hover) = best else {
+            return Value::Null;
+        };
+
+        let markdown = if hover.detail.is_empty() {
+            format!("```neo\n{}\n```", hover.title)
+        } else {
+            format!("```neo\n{}\n```\n\n{}", hover.title, hover.detail)
+        };
+
+        json!({
+            "contents": {
+                "kind": "markdown",
+                "value": markdown,
+            },
+            "range": span_to_lsp_range(file, hover.span),
+        })
+    }
+
+    fn handle_references(&mut self, params: &Value) -> Value {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Value::Array(Vec::new());
+        };
+        let include_declaration = params
+            .pointer("/context/includeDeclaration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Array(Vec::new());
+        };
+        let db = self.workspace.source_db();
+        let Some(file) = db.get(cached.file_id) else {
+            return Value::Array(Vec::new());
+        };
+
+        let offset = file.offset_from_utf16(line, character);
+        let file_id = cached.file_id;
+
+        // 1. Cursor on a usage (`use_span` -> `def_span`).
+        let mut target_def_span = cached
+            .checked
+            .references
+            .iter()
+            .filter(|r| {
+                r.use_span.file == file_id && r.use_span.start <= offset && offset <= r.use_span.end
+            })
+            .min_by_key(|r| (usize::from(offset == r.use_span.end), r.use_span.len()))
+            .map(|r| r.def_span);
+
+        // 2. Cursor on a top-level declaration name in `file_symbols`.
+        if target_def_span.is_none()
+            && let Some(table) = cached.checked.file_symbols.get(&file_id)
+        {
+            target_def_span = table
+                .declarations
+                .values()
+                .filter(|info| {
+                    info.name_span.file == file_id
+                        && info.name_span.start <= offset
+                        && offset <= info.name_span.end
+                })
+                .min_by_key(|info| {
+                    (
+                        usize::from(offset == info.name_span.end),
+                        info.name_span.len(),
+                    )
+                })
+                .map(|info| info.name_span);
+        }
+
+        // 3. Cursor on any declaration referenced anywhere across cached programs (ports, logics, fields, etc.).
+        if target_def_span.is_none() {
+            target_def_span = self
+                .cached_checks
+                .values()
+                .flat_map(|entry| entry.checked.references.iter())
+                .filter(|r| {
+                    r.def_span.file == file_id
+                        && r.def_span.start <= offset
+                        && offset <= r.def_span.end
+                })
+                .min_by_key(|r| (usize::from(offset == r.def_span.end), r.def_span.len()))
+                .map(|r| r.def_span);
+        }
+
+        let Some(def_span) = target_def_span else {
+            return Value::Array(Vec::new());
+        };
+
+        let mut seen: HashSet<(FileId, usize, usize)> = HashSet::new();
+        let mut spans: Vec<Span> = Vec::new();
+
+        for entry in self.cached_checks.values() {
+            for sym_ref in &entry.checked.references {
+                if sym_ref.def_span == def_span
+                    && seen.insert((
+                        sym_ref.use_span.file,
+                        sym_ref.use_span.start,
+                        sym_ref.use_span.end,
+                    ))
+                {
+                    spans.push(sym_ref.use_span);
+                }
+            }
+        }
+
+        if include_declaration && seen.insert((def_span.file, def_span.start, def_span.end)) {
+            spans.push(def_span);
+        }
+
+        spans.sort_by_key(|s| (s.file, s.start, s.end));
+
+        let mut locations = Vec::with_capacity(spans.len());
+        for span in spans {
+            if let Some(target_file) = db.get(span.file) {
+                let target_uri = target_file
+                    .path
+                    .as_deref()
+                    .map(|p| self.uri_for_path(p))
+                    .unwrap_or_else(|| path_to_uri(Path::new(&target_file.name)));
+                locations.push(json!({
+                    "uri": target_uri,
+                    "range": span_to_lsp_range(target_file, span),
+                }));
+            }
+        }
+
+        Value::Array(locations)
+    }
+
+    fn handle_completion(&mut self, params: &Value) -> Value {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Array(Vec::new());
+        };
+        let db = self.workspace.source_db();
+        let Some(file) = db.get(cached.file_id) else {
+            return Value::Array(Vec::new());
+        };
+
+        let offset = file.offset_from_utf16(line, character).min(file.text.len());
+        let prefix = &file.text[..offset];
+
+        // Skip any partial identifier after a `.` trigger.
+        let partial_start = prefix
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |idx| idx + 1);
+        let before_partial = &prefix[..partial_start];
+        let trimmed_before = before_partial.trim_end_matches([' ', '\t']);
+
+        // 1. Dot-member completion (`<expr>.` or `<expr>.partial`).
+        if trimmed_before.ends_with('.') && !trimmed_before.ends_with("..") {
+            let dot_idx = trimmed_before.len() - 1;
+            let receiver_end = trimmed_before[..dot_idx]
+                .trim_end_matches([' ', '\t'])
+                .len();
+
+            if let Some(members) = self.find_dot_completion_members(
+                &key,
+                cached.file_id,
+                &file.text,
+                &cached.checked.dot_targets,
+                receiver_end,
+            ) {
+                return Value::Array(members.iter().map(completion_item_to_json).collect());
+            }
+            return Value::Array(Vec::new());
+        }
+
+        // 2. Scope, built-in, and keyword completions.
+        let mut items: Vec<CompletionItemInfo> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Some(table) = cached.checked.file_symbols.get(&cached.file_id) {
+            for name in &table.order {
+                if let Some(info) = table.declarations.get(name)
+                    && seen.insert(info.name.clone())
+                {
+                    items.push(CompletionItemInfo {
+                        label: info.name.clone(),
+                        kind: symbol_kind_to_completion_kind(info.kind),
+                        detail: None,
+                    });
+                }
+            }
+            let mut import_names: Vec<&String> = table.imports.keys().collect();
+            import_names.sort();
+            for name in import_names {
+                if let Some(info) = table.imports.get(name)
+                    && seen.insert(info.name.clone())
+                {
+                    items.push(CompletionItemInfo {
+                        label: info.name.clone(),
+                        kind: symbol_kind_to_completion_kind(info.kind),
+                        detail: Some("imported".to_string()),
+                    });
+                }
+            }
+        }
+
+        // Include local ports, logic signals, submodules, and bindings from current file hovers.
+        for hover in &cached.checked.hovers {
+            if hover.span.file != cached.file_id {
+                continue;
+            }
+            let Some(ident) = file.text.get(hover.span.start..hover.span.end) else {
+                continue;
+            };
+            if ident.is_empty()
+                || !ident
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let kind = if hover.title.starts_with("input ") || hover.title.starts_with("output ") {
+                CompletionKind::Port
+            } else if hover.title.starts_with("provides ") || hover.title.starts_with("consumes ") {
+                CompletionKind::Interface
+            } else if hover.title.starts_with("mod ") {
+                CompletionKind::Module
+            } else if hover.title.starts_with("logic ") {
+                CompletionKind::Variable
+            } else {
+                continue;
+            };
+            if seen.insert(ident.to_string()) {
+                items.push(CompletionItemInfo {
+                    label: ident.to_string(),
+                    kind,
+                    detail: Some(hover.title.clone()),
+                });
+            }
+        }
+
+        for (label, kind, detail) in BUILTIN_COMPLETIONS {
+            if seen.insert((*label).to_string()) {
+                items.push(CompletionItemInfo {
+                    label: (*label).to_string(),
+                    kind: *kind,
+                    detail: Some((*detail).to_string()),
+                });
+            }
+        }
+
+        for kw in NEO_KEYWORDS {
+            if seen.insert((*kw).to_string()) {
+                items.push(CompletionItemInfo {
+                    label: (*kw).to_string(),
+                    kind: CompletionKind::Keyword,
+                    detail: Some("keyword".to_string()),
+                });
+            }
+        }
+
+        Value::Array(items.iter().map(completion_item_to_json).collect())
+    }
+
+    fn find_dot_completion_members(
+        &self,
+        key: &Path,
+        file_id: FileId,
+        text: &str,
+        current_dots: &[DotTargetInfo],
+        receiver_end: usize,
+    ) -> Option<Vec<CompletionItemInfo>> {
+        // 1. Exact expression span ending right before `.` (tightest span wins).
+        if let Some(dt) = current_dots
+            .iter()
+            .filter(|dt| dt.expr_span.file == file_id && dt.expr_span.end == receiver_end)
+            .min_by_key(|dt| dt.expr_span.len())
+        {
+            return Some(dt.members.clone());
+        }
+
+        // 2. Fallback for mid-keystroke parse errors (e.g., `pair.` -> `Expr::Error`):
+        //    match the receiver identifier right before `.` against checked declarations/uses.
+        let recv_prefix = &text[..receiver_end];
+        let ident_start = recv_prefix
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |idx| idx + 1);
+        let recv_ident = &recv_prefix[ident_start..receiver_end];
+
+        if !recv_ident.is_empty() {
+            if let Some(members) =
+                find_dot_members_by_ident(current_dots, file_id, text, recv_ident, receiver_end)
+            {
+                return Some(members);
+            }
+            if let Some(prev) = self.last_good_dots.get(key)
+                && let Some(members) = find_dot_members_by_ident(
+                    &prev.dot_targets,
+                    prev.file_id,
+                    &prev.text,
+                    recv_ident,
+                    receiver_end,
+                )
+            {
+                return Some(members);
+            }
+        }
+
+        // 3. Final fallback: exact span end in last-good dot targets.
+        if let Some(prev) = self.last_good_dots.get(key)
+            && let Some(dt) = prev
+                .dot_targets
+                .iter()
+                .filter(|dt| dt.expr_span.file == prev.file_id && dt.expr_span.end == receiver_end)
+                .min_by_key(|dt| dt.expr_span.len())
+        {
+            return Some(dt.members.clone());
+        }
+
+        None
+    }
 }
+
+fn find_dot_members_by_ident(
+    dots: &[DotTargetInfo],
+    file_id: FileId,
+    text: &str,
+    recv_ident: &str,
+    receiver_end: usize,
+) -> Option<Vec<CompletionItemInfo>> {
+    // Prefer closest declaration/occurrence at or before `receiver_end`.
+    let before = dots
+        .iter()
+        .filter(|dt| {
+            dt.expr_span.file == file_id
+                && dt.expr_span.end <= receiver_end
+                && text.get(dt.expr_span.start..dt.expr_span.end) == Some(recv_ident)
+        })
+        .max_by_key(|dt| dt.expr_span.end);
+    if let Some(dt) = before {
+        return Some(dt.members.clone());
+    }
+    dots.iter()
+        .find(|dt| {
+            dt.expr_span.file == file_id
+                && text.get(dt.expr_span.start..dt.expr_span.end) == Some(recv_ident)
+        })
+        .map(|dt| dt.members.clone())
+}
+
+fn extract_text_doc_position(params: &Value) -> Option<(PathBuf, usize, usize)> {
+    let uri = params.pointer("/textDocument/uri").and_then(Value::as_str)?;
+    let line = params
+        .pointer("/position/line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())?;
+    let character = params
+        .pointer("/position/character")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())?;
+    let path = uri_to_path(uri)?;
+    Some((path, line, character))
+}
+
+fn completion_item_to_json(item: &CompletionItemInfo) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("label".to_string(), json!(item.label));
+    obj.insert(
+        "kind".to_string(),
+        json!(lsp_completion_item_kind(item.kind)),
+    );
+    if let Some(ref detail) = item.detail {
+        obj.insert("detail".to_string(), json!(detail));
+    }
+    Value::Object(obj)
+}
+
+const fn symbol_kind_to_completion_kind(kind: SymbolKind) -> CompletionKind {
+    match kind {
+        SymbolKind::Module => CompletionKind::Module,
+        SymbolKind::Enum => CompletionKind::Enum,
+        SymbolKind::Interface => CompletionKind::Interface,
+        SymbolKind::Struct => CompletionKind::Struct,
+        SymbolKind::Union => CompletionKind::Union,
+        SymbolKind::ImportAlias => CompletionKind::Variable,
+    }
+}
+
+/// Maps [`CompletionKind`] to LSP 3.17 `CompletionItemKind` integer values.
+const fn lsp_completion_item_kind(kind: CompletionKind) -> u32 {
+    match kind {
+        CompletionKind::Module => 9,     // Module
+        CompletionKind::Struct => 22,    // Struct
+        CompletionKind::Union => 22,     // Struct
+        CompletionKind::Enum => 13,      // Enum
+        CompletionKind::Interface => 8,  // Interface
+        CompletionKind::Field => 5,      // Field
+        CompletionKind::Variant => 20,   // EnumMember
+        CompletionKind::Port => 10,      // Property
+        CompletionKind::Variable => 6,   // Variable
+        CompletionKind::Function => 3,   // Function
+        CompletionKind::Type => 7,       // Class / Type
+        CompletionKind::Keyword => 14,   // Keyword
+    }
+}
+
+const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
+    ("Bits", CompletionKind::Type, "Bits(w: UInt) -> LogicType"),
+    ("Int", CompletionKind::Type, "Int(w: UInt) -> LogicType"),
+    ("UInt", CompletionKind::Type, "compile-time unsigned integer (>= 0)"),
+    ("Pos", CompletionKind::Type, "compile-time positive integer (>= 1)"),
+    ("Bool", CompletionKind::Type, "compile-time boolean"),
+    ("LogicType", CompletionKind::Type, "compile-time hardware type"),
+    ("Array", CompletionKind::Type, "Array(T: LogicType, n: UInt)"),
+    ("Tuple", CompletionKind::Type, "Tuple(T0, ...)"),
+    ("Option", CompletionKind::Type, "Option(T: LogicType)"),
+    ("Decoupled", CompletionKind::Interface, "Decoupled(T: LogicType)"),
+    ("Clock", CompletionKind::Type, "1-bit hardware clock signal"),
+    ("Timing", CompletionKind::Type, "Timing([clk: Clock])"),
+    ("Dynamic", CompletionKind::Function, "Dynamic(clk: Clock) -> Timing"),
+    ("clog2", CompletionKind::Function, "clog2(n: Pos) -> UInt"),
+    ("Reg", CompletionKind::Function, "Reg(x) -> 1-cycle register"),
+    ("connect", CompletionKind::Function, "connect(a, b)"),
+    ("true", CompletionKind::Keyword, "Bool literal"),
+    ("false", CompletionKind::Keyword, "Bool literal"),
+];
+
+const NEO_KEYWORDS: &[&str] = &[
+    "if",
+    "else",
+    "module",
+    "input",
+    "output",
+    "logic",
+    "mod",
+    "assign",
+    "comb",
+    "seq",
+    "case",
+    "as",
+    "enum",
+    "struct",
+    "import",
+    "pub",
+    "interface",
+    "provides",
+    "consumes",
+    "get",
+    "union",
+    "match",
+    "let",
+    "where",
+];
 
 fn span_to_lsp_range(file: &SourceFile, span: Span) -> Value {
     let start = file.line_col(span.start);

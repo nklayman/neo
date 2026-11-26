@@ -95,6 +95,8 @@ fn compile_neo_elab_only(source: &str) -> (IrDesign, String, String) {
         diagnostics: Vec::new(),
         file_symbols: HashMap::new(),
         references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     if !res.diagnostics.is_empty() || res.design.is_none() {

@@ -568,6 +568,8 @@ module RevBits(t: Timing) {
         diagnostics: Vec::new(),
         file_symbols: HashMap::new(),
         references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
@@ -879,6 +881,8 @@ module BadBits(t: Timing) {
         diagnostics: Vec::new(),
         file_symbols: HashMap::new(),
         references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
     };
     let res = elaborate(&prog, &clean_checked);
     assert!(res.design.is_none());

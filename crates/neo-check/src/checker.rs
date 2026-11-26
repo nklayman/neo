@@ -72,14 +72,55 @@ pub struct FileSymbolTable {
     pub file_id: Option<FileId>,
     pub declarations: HashMap<String, SymbolInfo>,
     pub exports: HashMap<String, SymbolInfo>,
+    pub imports: HashMap<String, SymbolInfo>,
     pub order: Vec<String>,
 }
 
-/// Resolved use-to-definition link (powers LSP `textDocument/definition`).
+/// Resolved use-to-definition link (powers LSP `textDocument/definition` & `textDocument/references`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymbolRef {
     pub use_span: Span,
     pub def_span: Span,
+}
+
+/// Hover tooltip metadata recorded during type checking (powers LSP `textDocument/hover`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverInfo {
+    pub span: Span,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Classification of a completion candidate (powers LSP `textDocument/completion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompletionKind {
+    Module,
+    Struct,
+    Union,
+    Enum,
+    Interface,
+    Field,
+    Variant,
+    Port,
+    Variable,
+    Function,
+    Type,
+    Keyword,
+}
+
+/// A single completion candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItemInfo {
+    pub label: String,
+    pub kind: CompletionKind,
+    pub detail: Option<String>,
+}
+
+/// Member completions available after `<expr>.` for a checked receiver expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DotTargetInfo {
+    pub expr_span: Span,
+    pub members: Vec<CompletionItemInfo>,
 }
 
 /// Complete output of symbolically checking a [`LoadedProgram`].
@@ -88,6 +129,8 @@ pub struct CheckedProgram {
     pub diagnostics: Vec<Diagnostic>,
     pub file_symbols: HashMap<FileId, FileSymbolTable>,
     pub references: Vec<SymbolRef>,
+    pub hovers: Vec<HoverInfo>,
+    pub dot_targets: Vec<DotTargetInfo>,
 }
 
 impl CheckedProgram {
@@ -106,6 +149,10 @@ pub(crate) struct Checker<'a> {
     pub(crate) file_scopes: HashMap<FileId, Scope>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) references: Vec<SymbolRef>,
+    pub(crate) hovers: Vec<HoverInfo>,
+    pub(crate) dot_targets: Vec<DotTargetInfo>,
+    pub(crate) trigger_names: HashMap<u32, String>,
+    pub(crate) suppress_ide_info: bool,
     pub(crate) next_trigger: u32,
     pub(crate) next_generic: u32,
     pub(crate) next_signal_id: u32,
@@ -135,6 +182,10 @@ impl<'a> Checker<'a> {
             file_scopes: HashMap::new(),
             diagnostics,
             references: Vec::new(),
+            hovers: Vec::new(),
+            dot_targets: Vec::new(),
+            trigger_names: HashMap::new(),
+            suppress_ide_info: false,
             next_trigger: 0,
             next_generic: 0,
             next_signal_id: 0,
@@ -158,6 +209,8 @@ impl<'a> Checker<'a> {
             diagnostics: self.diagnostics,
             file_symbols: self.file_symbols,
             references: self.references,
+            hovers: self.hovers,
+            dot_targets: self.dot_targets,
         }
     }
 
@@ -210,6 +263,9 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn record_ref(&mut self, use_span: Span, def_span: Span) {
+        if self.suppress_ide_info {
+            return;
+        }
         self.references.push(SymbolRef { use_span, def_span });
     }
 
@@ -309,6 +365,7 @@ impl<'a> Checker<'a> {
             file_id: Some(file_id),
             declarations: HashMap::new(),
             exports: HashMap::new(),
+            imports: HashMap::new(),
             order: Vec::new(),
         };
 
@@ -347,9 +404,30 @@ impl<'a> Checker<'a> {
 
                         if let Some(exported) = target_table.exports.get(sym_name) {
                             self.record_ref(item.symbol.span, exported.name_span);
+                            if let Some(ref alias) = item.alias {
+                                self.record_ref(alias.span, exported.name_span);
+                            }
+                            self.record_decl_hover(item.symbol.span, exported.decl_id);
+                            if let Some(ref alias) = item.alias {
+                                self.record_decl_hover(alias.span, exported.decl_id);
+                            }
                             local_spans.insert(local.name.clone(), local.span);
                             let meta = self.decl_to_scope_val(exported.decl_id);
+                            self.record_dot_target(local.span, &meta);
                             scope.insert(local.name.clone(), meta, Some(exported.name_span));
+
+                            let orig_kind = SymbolKind::from(self.decls.get(exported.decl_id).kind);
+                            table.imports.insert(
+                                local.name.clone(),
+                                SymbolInfo {
+                                    name: local.name.clone(),
+                                    kind: orig_kind,
+                                    is_public: import_decl.is_public,
+                                    span: item.span,
+                                    name_span: exported.name_span,
+                                    decl_id: exported.decl_id,
+                                },
+                            );
 
                             if import_decl.is_public {
                                 let reexport_info = SymbolInfo {

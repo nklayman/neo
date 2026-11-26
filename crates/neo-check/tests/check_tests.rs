@@ -1817,4 +1817,130 @@ module Parent(t: Timing) {
     );
 }
 
+#[test]
+fn hovers_include_type_timing_and_clock_domain_and_dot_targets_list_members() {
+    let src = r#"
+struct Pair {
+  a: Int(8),
+  b: Int(8),
+  get sum: Int(8) => a + b,
+}
+
+module Sub(t: Timing) {
+  input pair(t): Pair,
+  input op(t): Bits(2),
+  output out(t): Int(8),
+} {
+  assign out = pair.sum;
+}
+
+@top
+module Top(w: Pos) {
+  input clk_a: Clock,
+  input x(Dynamic(clk_a)): Int(8),
+  input p: Pair,
+  output y(Dynamic(clk_a)): Int(8),
+} {
+  let t_a = Timing(clk_a);
+  logic reg_x(Dynamic(clk_a)): Int(8);
+  mod alu = Sub(Dynamic(clk_a));
+
+  seq clk_a {
+    reg_x = x;
+  }
+
+  assign alu.pair = p;
+  assign alu.op = 0#2;
+  assign y = reg_x + alu.out;
+  logic ext: Int(16) = p.a.zextend(16);
+}
+"#;
+
+    let checked = check_single(src);
+    assert!(
+        error_codes(&checked).is_empty(),
+        "Unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    // 1. Verify hover on `x` includes resolved type `Int(8)` AND custom clock domain `clk_a`.
+    let x_use_offset = src.find("reg_x = x;").unwrap() + "reg_x = ".len();
+    let x_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= x_use_offset && x_use_offset < h.span.end)
+        .expect("hover on `x`");
+    assert!(
+        x_hover.title.contains("Int(8)"),
+        "expected Int(8) in hover title, got: {x_hover:?}"
+    );
+    assert!(
+        x_hover.detail.contains("Dynamic (clk_a)") && x_hover.detail.contains("width: 8"),
+        "expected Dynamic (clk_a) and width: 8 in hover detail, got: {x_hover:?}"
+    );
+
+    // 2. Verify hover on `Pos` param `w`.
+    let w_decl_offset = src.find("module Top(w: Pos)").unwrap() + "module Top(".len();
+    let w_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= w_decl_offset && w_decl_offset < h.span.end)
+        .expect("hover on `w`");
+    assert!(
+        w_hover.title.contains("w: Pos"),
+        "expected `w: Pos`, got: {w_hover:?}"
+    );
+
+    // 3. Verify hover on `t_a` includes `clk_a`.
+    let ta_decl_offset = src.find("let t_a =").unwrap() + "let ".len();
+    let ta_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= ta_decl_offset && ta_decl_offset < h.span.end)
+        .expect("hover on `t_a`");
+    assert!(
+        ta_hover.detail.contains("clk_a"),
+        "expected clk_a in t_a hover, got: {ta_hover:?}"
+    );
+
+    // 4. Verify `dot_targets` for struct `pair` lists fields `a`, `b`, getter `sum`, and `castTo`.
+    let pair_use_pos = src.find("pair.sum").unwrap();
+    let pair_dot = checked
+        .dot_targets
+        .iter()
+        .find(|d| d.expr_span.start == pair_use_pos && d.expr_span.end == pair_use_pos + 4)
+        .expect("dot_target for `pair`");
+    let pair_labels: Vec<&str> = pair_dot.members.iter().map(|m| m.label.as_str()).collect();
+    assert!(pair_labels.contains(&"a"), "{pair_labels:?}");
+    assert!(pair_labels.contains(&"b"), "{pair_labels:?}");
+    assert!(pair_labels.contains(&"sum"), "{pair_labels:?}");
+    assert!(pair_labels.contains(&"castTo"), "{pair_labels:?}");
+
+    // 5. Verify `dot_targets` for submodule `alu` lists ports `pair`, `op`, `out`.
+    let alu_use_pos = src.find("alu.out").unwrap();
+    let alu_dot = checked
+        .dot_targets
+        .iter()
+        .find(|d| d.expr_span.start == alu_use_pos && d.expr_span.end == alu_use_pos + 3)
+        .expect("dot_target for `alu`");
+    let alu_labels: Vec<&str> = alu_dot.members.iter().map(|m| m.label.as_str()).collect();
+    assert!(alu_labels.contains(&"pair"), "{alu_labels:?}");
+    assert!(alu_labels.contains(&"op"), "{alu_labels:?}");
+    assert!(alu_labels.contains(&"out"), "{alu_labels:?}");
+
+    // 6. Verify `dot_targets` for `Int(8)` (`p.a`) lists built-in methods `zextend`, `sextend`, `slt`, `castTo`.
+    let pa_pos = src.find("p.a.zextend").unwrap();
+    let pa_dot = checked
+        .dot_targets
+        .iter()
+        .find(|d| d.expr_span.start == pa_pos && d.expr_span.end == pa_pos + 3)
+        .expect("dot_target for `p.a`");
+    let pa_labels: Vec<&str> = pa_dot.members.iter().map(|m| m.label.as_str()).collect();
+    assert!(pa_labels.contains(&"zextend"), "{pa_labels:?}");
+    assert!(pa_labels.contains(&"sextend"), "{pa_labels:?}");
+    assert!(pa_labels.contains(&"slt"), "{pa_labels:?}");
+    assert!(pa_labels.contains(&"castTo"), "{pa_labels:?}");
+}
+
+
 

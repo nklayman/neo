@@ -15,7 +15,7 @@ use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, InterfaceFieldInfo,
     InterfaceInstInfo, InterfaceKind, InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal,
-    ModuleInstInfo, PortInfo, TypeArg,
+    ModuleInstInfo, PortInfo, TypeArg, format_logic_ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +47,19 @@ impl Checker<'_> {
     // Top-level declaration validation
     // =========================================================================
 
-    pub(crate) fn check_enum(&mut self, _decl_id: DeclId) {
+    pub(crate) fn check_enum(&mut self, decl_id: DeclId) {
         // Parser already checks duplicate variants; enum width is >= 1 (Q12).
+        let decl = self.get_enum_decl(decl_id);
+        self.record_decl_hover(decl.name.span, decl_id);
+        let enum_ty = MetaVal::LogicType(LogicTy::Enum(decl_id));
+        self.record_dot_target(decl.name.span, &enum_ty);
+        for v in &decl.variants {
+            self.record_hover(
+                v.name.span,
+                format!("{}.{}: {}", decl.name.name, v.name.name, decl.name.name),
+                format!("enum variant = {}", v.value),
+            );
+        }
     }
 
     pub(crate) fn check_struct(&mut self, decl_id: DeclId, file_scope: &Scope) {
@@ -59,9 +70,61 @@ impl Checker<'_> {
 
             // Validate field types
             let mut field_entries: Vec<(String, LogicTy, Span)> = Vec::new();
+            let mut field_summaries: Vec<String> = Vec::new();
             for field in &decl.fields {
                 let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
+                let fty_str = format_logic_ty(&fty, &this.decls);
+                let width_suffix = this
+                    .compute_bit_width_silent(&fty)
+                    .map(|w| format!(", width: {w}"))
+                    .unwrap_or_default();
+                this.record_hover(
+                    field.name.span,
+                    format!("{}: {fty_str}", field.name.name),
+                    format!("field of struct {}{width_suffix}", decl.name.name),
+                );
+                field_summaries.push(format!("{}: {fty_str}", field.name.name));
                 field_entries.push((field.name.name.clone(), fty, field.name.span));
+            }
+
+            let mut getter_summaries: Vec<String> = Vec::new();
+            let mut getter_ret_tys: Vec<(String, LogicTy, Span)> = Vec::new();
+            for getter in &decl.getters {
+                let gty = this.resolve_logic_type_opt(getter.ty.as_ref(), &param_scope);
+                let gty_str = format_logic_ty(&gty, &this.decls);
+                let width_suffix = this
+                    .compute_bit_width_silent(&gty)
+                    .map(|w| format!(", width: {w}"))
+                    .unwrap_or_default();
+                this.record_hover(
+                    getter.name.span,
+                    format!("get {}: {gty_str}", getter.name.name),
+                    format!("getter on struct {}{width_suffix}", decl.name.name),
+                );
+                getter_summaries.push(format!("{}: {gty_str}", getter.name.name));
+                getter_ret_tys.push((getter.name.name.clone(), gty, getter.name.span));
+            }
+
+            let (struct_title, _) = this.format_decl_hover(decl_id);
+            let struct_detail = match (field_summaries.is_empty(), getter_summaries.is_empty()) {
+                (true, true) => "fields: (none)".to_string(),
+                (false, true) => format!("fields: {}", field_summaries.join(", ")),
+                (true, false) => format!("getters: {}", getter_summaries.join(", ")),
+                (false, false) => format!(
+                    "fields: {}; getters: {}",
+                    field_summaries.join(", "),
+                    getter_summaries.join(", ")
+                ),
+            };
+            this.record_hover(decl.name.span, struct_title, struct_detail);
+            if decl.params.params.is_empty() {
+                this.record_dot_target(
+                    decl.name.span,
+                    &MetaVal::LogicType(LogicTy::Struct {
+                        decl: decl_id,
+                        args: Vec::new(),
+                    }),
+                );
             }
 
             if decl.getters.is_empty() {
@@ -90,15 +153,12 @@ impl Checker<'_> {
                 );
             }
 
-            let mut getter_ret_tys: Vec<(String, LogicTy, Span)> = Vec::new();
-            for getter in &decl.getters {
-                let gty = this.resolve_logic_type_opt(getter.ty.as_ref(), &param_scope);
+            for (gname, gty, gspan) in &getter_ret_tys {
                 getter_scope.insert(
-                    getter.name.name.clone(),
+                    gname.clone(),
                     MetaVal::LogicVal(LogicValInfo::rvalue(gty.clone(), TimingVal::Constant)),
-                    Some(getter.name.span),
+                    Some(*gspan),
                 );
-                getter_ret_tys.push((getter.name.name.clone(), gty, getter.name.span));
             }
 
             for (getter, (_, ret_ty, _)) in decl.getters.iter().zip(getter_ret_tys.iter()) {
@@ -205,10 +265,40 @@ impl Checker<'_> {
         }
         self.with_solver_scope(|this| {
             let (param_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            let mut variant_summaries = Vec::new();
             for variant in &decl.variants {
                 if let Some(ref payload) = variant.payload {
-                    this.resolve_logic_type(payload, &param_scope);
+                    let pty = this.resolve_logic_type(payload, &param_scope);
+                    let pty_str = format_logic_ty(&pty, &this.decls);
+                    this.record_hover(
+                        variant.name.span,
+                        format!("{}.{}({pty_str})", decl.name.name, variant.name.name),
+                        format!("variant of union {}", decl.name.name),
+                    );
+                    variant_summaries.push(format!("{}({pty_str})", variant.name.name));
+                } else {
+                    this.record_hover(
+                        variant.name.span,
+                        format!("{}.{}", decl.name.name, variant.name.name),
+                        format!("unit variant of union {}", decl.name.name),
+                    );
+                    variant_summaries.push(variant.name.name.clone());
                 }
+            }
+            let (title, _) = this.format_decl_hover(decl_id);
+            this.record_hover(
+                decl.name.span,
+                title,
+                format!("variants: {}", variant_summaries.join(", ")),
+            );
+            if decl.params.params.is_empty() {
+                this.record_dot_target(
+                    decl.name.span,
+                    &MetaVal::LogicType(LogicTy::Union {
+                        decl: decl_id,
+                        args: Vec::new(),
+                    }),
+                );
             }
         });
     }
@@ -217,10 +307,27 @@ impl Checker<'_> {
         let decl = self.get_interface_decl(decl_id);
         self.with_solver_scope(|this| {
             let (param_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            let mut field_summaries = Vec::new();
             for field in &decl.fields {
-                this.resolve_timing_expr(&field.timing, &param_scope);
-                this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
+                let timing = this.resolve_timing_expr(&field.timing, &param_scope);
+                let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
+                let dir = if field.is_output { "output" } else { "input" };
+                let fty_str = format_logic_ty(&fty, &this.decls);
+                let detail = this.format_logic_val_detail(&fty, &timing);
+                this.record_hover(
+                    field.name.span,
+                    format!("{dir} {}: {fty_str}", field.name.name),
+                    detail,
+                );
+                field_summaries.push(format!("{dir} {}: {fty_str}", field.name.name));
             }
+            let (title, _) = this.format_decl_hover(decl_id);
+            let detail = if field_summaries.is_empty() {
+                "fields: (none)".to_string()
+            } else {
+                format!("fields: {}", field_summaries.join(", "))
+            };
+            this.record_hover(decl.name.span, title, detail);
         });
     }
 
@@ -234,6 +341,7 @@ impl Checker<'_> {
             // undriven-sink warnings (Q13).
             let prev_sinks = std::mem::take(&mut this.active_module_sinks);
             let mut seen_io: HashMap<String, Span> = HashMap::new();
+            let mut io_summaries: Vec<String> = Vec::new();
 
             for io in &decl.io {
                 let io_ident = io.name();
@@ -263,6 +371,15 @@ impl Checker<'_> {
                     } => {
                         let t = this.resolve_timing_expr(timing, &mod_scope);
                         let lty = this.resolve_logic_type_opt(ty.as_ref(), &mod_scope);
+                        let dir = if *is_output { "output" } else { "input" };
+                        let ty_str = format_logic_ty(&lty, &this.decls);
+                        let detail = this.format_logic_val_detail(&lty, &t);
+                        this.record_hover(
+                            name.span,
+                            format!("{dir} {}: {ty_str}", name.name),
+                            detail,
+                        );
+                        io_summaries.push(format!("{dir} {}: {ty_str}", name.name));
                         let mut val = if *is_output {
                             let sid = this.fresh_signal_id();
                             let path = AssignPath::signal(sid, name.name.clone());
@@ -280,9 +397,11 @@ impl Checker<'_> {
                         if lty == LogicTy::Clock {
                             val.clock_id = Some(this.fresh_clock_id(name.name.clone()));
                         }
+                        let meta_val = MetaVal::LogicVal(val);
+                        this.record_dot_target(name.span, &meta_val);
                         mod_scope.insert(
                             name.name.clone(),
-                            MetaVal::LogicVal(val),
+                            meta_val,
                             Some(name.span),
                         );
                     }
@@ -332,6 +451,16 @@ impl Checker<'_> {
                             field_order: intf_ref.field_order,
                             def_span: name.span,
                         };
+                        let dir = if *is_consumer { "consumes" } else { "provides" };
+                        let intf_ty_str = this.format_interface_kind(&inst.kind, &inst.args);
+                        let intf_detail =
+                            this.format_interface_fields_summary(&inst.fields, &inst.field_order);
+                        this.record_hover(
+                            name.span,
+                            format!("{dir} {}: {intf_ty_str}", name.name),
+                            intf_detail,
+                        );
+                        io_summaries.push(format!("{dir} {}: {intf_ty_str}", name.name));
                         for fname in &inst.field_order {
                             let finfo = &inst.fields[fname];
                             if inst.field_is_assignable(finfo) {
@@ -348,14 +477,24 @@ impl Checker<'_> {
                                 });
                             }
                         }
+                        let meta_intf = MetaVal::InterfaceInst(inst);
+                        this.record_dot_target(name.span, &meta_intf);
                         mod_scope.insert(
                             name.name.clone(),
-                            MetaVal::InterfaceInst(inst),
+                            meta_intf,
                             Some(name.span),
                         );
                     }
                 }
             }
+
+            let (mod_title, _) = this.format_decl_hover(decl_id);
+            let mod_detail = if io_summaries.is_empty() {
+                "ports: (none)".to_string()
+            } else {
+                format!("ports: {}", io_summaries.join(", "))
+            };
+            this.record_hover(decl.name.span, mod_title, mod_detail);
 
             let prev_assigns = this.active_module_assigns.replace(AssignTracker::new());
 
@@ -459,10 +598,10 @@ impl Checker<'_> {
     ) -> (Scope, Vec<TypeArg>) {
         let mut scope = parent_scope.child();
         let mut args = Vec::with_capacity(param_block.params.len());
-        let mut param_names = HashSet::new();
+        let mut param_names: HashMap<String, Span> = HashMap::new();
 
         for param in &param_block.params {
-            if !param_names.insert(param.name.name.clone()) {
+            if param_names.contains_key(&param.name.name) {
                 self.emit_error(
                     "duplicate_declaration",
                     param.name.span,
@@ -471,28 +610,35 @@ impl Checker<'_> {
                 args.push(TypeArg::Invalid);
                 continue;
             }
+            param_names.insert(param.name.name.clone(), param.name.span);
             match param.ty.name.as_str() {
                 // Q1: `UInt` is assumed >= 0; `Pos` is assumed >= 1.
                 "UInt" => {
                     let sym = self.ctx.fresh_int(&param.name.name);
                     let zero = self.ctx.int_val(0);
                     self.solver.assert(&sym.ge(&zero));
-                    scope.insert(
-                        param.name.name.clone(),
-                        MetaVal::UInt(sym.clone()),
-                        Some(param.name.span),
+                    let meta = MetaVal::UInt(sym.clone());
+                    self.record_hover(
+                        param.name.span,
+                        format!("{}: UInt", param.name.name),
+                        "non-negative compile-time integer (>= 0)",
                     );
+                    self.record_dot_target(param.name.span, &meta);
+                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
                     args.push(TypeArg::UInt(sym));
                 }
                 "Pos" => {
                     let sym = self.ctx.fresh_int(&param.name.name);
                     let one = self.ctx.int_val(1);
                     self.solver.assert(&sym.ge(&one));
-                    scope.insert(
-                        param.name.name.clone(),
-                        MetaVal::UInt(sym.clone()),
-                        Some(param.name.span),
+                    let meta = MetaVal::UInt(sym.clone());
+                    self.record_hover(
+                        param.name.span,
+                        format!("{}: Pos", param.name.name),
+                        "positive compile-time integer (>= 1)",
                     );
+                    self.record_dot_target(param.name.span, &meta);
+                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
                     args.push(TypeArg::UInt(sym));
                 }
                 "LogicType" => {
@@ -501,20 +647,30 @@ impl Checker<'_> {
                     let zero = self.ctx.int_val(0);
                     self.solver.assert(&w.ge(&zero));
                     let ty = LogicTy::Generic(gid);
-                    scope.insert(
-                        param.name.name.clone(),
-                        MetaVal::LogicType(ty.clone()),
-                        Some(param.name.span),
+                    let meta = MetaVal::LogicType(ty.clone());
+                    self.record_hover(
+                        param.name.span,
+                        format!("{}: LogicType", param.name.name),
+                        "compile-time hardware type parameter",
                     );
+                    self.record_dot_target(param.name.span, &meta);
+                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
                     args.push(TypeArg::LogicType(ty));
                 }
                 "Timing" => {
                     let trigger = self.fresh_trigger();
+                    self.trigger_names.insert(trigger, param.name.name.clone());
                     let tv = TimingVal::SingleCycle {
                         trigger,
                         offset: self.ctx.int_val(0),
                         clock: ClockDomain::Any,
                     };
+                    let timing_str = self.format_timing_hover(&tv);
+                    self.record_hover(
+                        param.name.span,
+                        format!("{}: Timing", param.name.name),
+                        format!("symbolic timing parameter ({timing_str})"),
+                    );
                     scope.insert(
                         param.name.name.clone(),
                         MetaVal::Timing(tv.clone()),
@@ -524,11 +680,14 @@ impl Checker<'_> {
                 }
                 "Bool" => {
                     let b = self.ctx.fresh_bool(&param.name.name);
-                    scope.insert(
-                        param.name.name.clone(),
-                        MetaVal::Bool(b.clone()),
-                        Some(param.name.span),
+                    let meta = MetaVal::Bool(b.clone());
+                    self.record_hover(
+                        param.name.span,
+                        format!("{}: Bool", param.name.name),
+                        "compile-time boolean parameter",
                     );
+                    self.record_dot_target(param.name.span, &meta);
+                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
                     args.push(TypeArg::Bool(b));
                 }
                 unknown => {
@@ -549,7 +708,13 @@ impl Checker<'_> {
 
         // Evaluate and assume `where` invariants inside the current solver scope.
         for inv in &param_block.invariants {
-            if !param_names.contains(&inv.target.name) {
+            if let Some(&param_span) = param_names.get(&inv.target.name) {
+                self.record_ref(inv.target.span, param_span);
+                if let Some(binding) = scope.lookup(&inv.target.name) {
+                    let val = binding.val.clone();
+                    self.record_meta_val_hover(inv.target.span, &inv.target.name, &val);
+                }
+            } else {
                 self.emit_error(
                     "unknown_identifier",
                     inv.target.span,
@@ -787,7 +952,9 @@ impl Checker<'_> {
         if args_valid {
             for inv in &params.invariants {
                 for cond_expr in &inv.conditions {
-                    if let MetaVal::Bool(b) = self.eval_expr(cond_expr, &subst_scope, None) {
+                    if let MetaVal::Bool(b) =
+                        self.with_suppressed_ide_info(|this| this.eval_expr(cond_expr, &subst_scope, None))
+                    {
                         match self.solver.check_validity(&b) {
                             Validity::Valid => {}
                             Validity::Invalid => {
@@ -863,12 +1030,14 @@ impl Checker<'_> {
     ) -> Option<Vec<(String, LogicTy, Span)>> {
         let decl = self.get_struct_decl(decl_id);
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
-        let mut out = Vec::with_capacity(decl.fields.len());
-        for field in &decl.fields {
-            let ty = self.resolve_logic_type_opt(field.ty.as_ref(), &scope);
-            out.push((field.name.name.clone(), ty, field.name.span));
-        }
-        Some(out)
+        self.with_suppressed_ide_info(|this| {
+            let mut out = Vec::with_capacity(decl.fields.len());
+            for field in &decl.fields {
+                let ty = this.resolve_logic_type_opt(field.ty.as_ref(), &scope);
+                out.push((field.name.name.clone(), ty, field.name.span));
+            }
+            Some(out)
+        })
     }
 
     pub(crate) fn instantiate_struct_getter(
@@ -880,8 +1049,10 @@ impl Checker<'_> {
         let decl = self.get_struct_decl(decl_id);
         let getter = decl.getters.iter().find(|g| g.name.name == getter_name)?;
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
-        let ty = self.resolve_logic_type_opt(getter.ty.as_ref(), &scope);
-        Some((ty, getter.name.span))
+        self.with_suppressed_ide_info(|this| {
+            let ty = this.resolve_logic_type_opt(getter.ty.as_ref(), &scope);
+            Some((ty, getter.name.span))
+        })
     }
 
     pub(crate) fn instantiate_union_variants(
@@ -891,15 +1062,17 @@ impl Checker<'_> {
     ) -> Option<Vec<(String, Option<LogicTy>, Span)>> {
         let decl = self.get_union_decl(decl_id);
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
-        let mut out = Vec::with_capacity(decl.variants.len());
-        for variant in &decl.variants {
-            let payload = variant
-                .payload
-                .as_ref()
-                .map(|e| self.resolve_logic_type(e, &scope));
-            out.push((variant.name.name.clone(), payload, variant.name.span));
-        }
-        Some(out)
+        self.with_suppressed_ide_info(|this| {
+            let mut out = Vec::with_capacity(decl.variants.len());
+            for variant in &decl.variants {
+                let payload = variant
+                    .payload
+                    .as_ref()
+                    .map(|e| this.resolve_logic_type(e, &scope));
+                out.push((variant.name.name.clone(), payload, variant.name.span));
+            }
+            Some(out)
+        })
     }
 
     pub(crate) fn instantiate_interface_ref(
@@ -912,28 +1085,30 @@ impl Checker<'_> {
         let Some(scope) = self.build_subst_scope(decl_id, &decl.params, args) else {
             return MetaVal::Invalid;
         };
-        let mut fields = HashMap::new();
-        let mut field_order = Vec::with_capacity(decl.fields.len());
-        for field in &decl.fields {
-            let timing = self.resolve_timing_expr(&field.timing, &scope);
-            let ty = self.resolve_logic_type_opt(field.ty.as_ref(), &scope);
-            field_order.push(field.name.name.clone());
-            fields.insert(
-                field.name.name.clone(),
-                InterfaceFieldInfo {
-                    name: field.name.name.clone(),
-                    is_output: field.is_output,
-                    ty,
-                    timing,
-                    span: field.name.span,
-                },
-            );
-        }
-        MetaVal::InterfaceRef(InterfaceRefInfo {
-            kind: InterfaceKind::User(decl_id),
-            args: args.to_vec(),
-            fields,
-            field_order,
+        self.with_suppressed_ide_info(|this| {
+            let mut fields = HashMap::new();
+            let mut field_order = Vec::with_capacity(decl.fields.len());
+            for field in &decl.fields {
+                let timing = this.resolve_timing_expr(&field.timing, &scope);
+                let ty = this.resolve_logic_type_opt(field.ty.as_ref(), &scope);
+                field_order.push(field.name.name.clone());
+                fields.insert(
+                    field.name.name.clone(),
+                    InterfaceFieldInfo {
+                        name: field.name.name.clone(),
+                        is_output: field.is_output,
+                        ty,
+                        timing,
+                        span: field.name.span,
+                    },
+                );
+            }
+            MetaVal::InterfaceRef(InterfaceRefInfo {
+                kind: InterfaceKind::User(decl_id),
+                args: args.to_vec(),
+                fields,
+                field_order,
+            })
         })
     }
 
@@ -945,79 +1120,81 @@ impl Checker<'_> {
         call_span: Span,
     ) -> MetaVal {
         let decl = self.get_module_decl(decl_id);
-        let mod_inst_id = self.fresh_inst_id();
-        let mut ports = HashMap::new();
-        let mut port_order = Vec::new();
-        let mut interfaces = HashMap::new();
-        let mut interface_order = Vec::new();
+        self.with_suppressed_ide_info(|this| {
+            let mod_inst_id = this.fresh_inst_id();
+            let mut ports = HashMap::new();
+            let mut port_order = Vec::new();
+            let mut interfaces = HashMap::new();
+            let mut interface_order = Vec::new();
 
-        for io in &decl.io {
-            match io {
-                ModuleIo::Port {
-                    is_output,
-                    name,
-                    timing,
-                    ty,
-                    ..
-                } => {
-                    let t = self.resolve_timing_expr(timing, subst_scope);
-                    let lty = self.resolve_logic_type_opt(ty.as_ref(), subst_scope);
-                    let clock_id = if lty == LogicTy::Clock {
-                        Some(self.fresh_clock_id(name.name.clone()))
-                    } else {
-                        None
-                    };
-                    port_order.push(name.name.clone());
-                    ports.insert(
-                        name.name.clone(),
-                        PortInfo {
-                            name: name.name.clone(),
-                            is_output: *is_output,
-                            ty: lty,
-                            timing: t,
-                            clock_id,
-                            def_span: name.span,
-                        },
-                    );
-                }
-                ModuleIo::Interface {
-                    is_consumer,
-                    name,
-                    ty,
-                    ..
-                } => {
-                    if let MetaVal::InterfaceRef(iref) = self.eval_expr(ty, subst_scope, None) {
-                        let intf_inst_id = self.fresh_inst_id();
-                        interface_order.push(name.name.clone());
-                        interfaces.insert(
+            for io in &decl.io {
+                match io {
+                    ModuleIo::Port {
+                        is_output,
+                        name,
+                        timing,
+                        ty,
+                        ..
+                    } => {
+                        let t = this.resolve_timing_expr(timing, subst_scope);
+                        let lty = this.resolve_logic_type_opt(ty.as_ref(), subst_scope);
+                        let clock_id = if lty == LogicTy::Clock {
+                            Some(this.fresh_clock_id(name.name.clone()))
+                        } else {
+                            None
+                        };
+                        port_order.push(name.name.clone());
+                        ports.insert(
                             name.name.clone(),
-                            InterfaceInstInfo {
-                                kind: iref.kind,
-                                args: iref.args,
-                                inst_id: intf_inst_id,
-                                inst_name: name.name.clone(),
-                                is_consumer: *is_consumer,
-                                from_submodule: true,
-                                fields: iref.fields,
-                                field_order: iref.field_order,
+                            PortInfo {
+                                name: name.name.clone(),
+                                is_output: *is_output,
+                                ty: lty,
+                                timing: t,
+                                clock_id,
                                 def_span: name.span,
                             },
                         );
                     }
+                    ModuleIo::Interface {
+                        is_consumer,
+                        name,
+                        ty,
+                        ..
+                    } => {
+                        if let MetaVal::InterfaceRef(iref) = this.eval_expr(ty, subst_scope, None) {
+                            let intf_inst_id = this.fresh_inst_id();
+                            interface_order.push(name.name.clone());
+                            interfaces.insert(
+                                name.name.clone(),
+                                InterfaceInstInfo {
+                                    kind: iref.kind,
+                                    args: iref.args,
+                                    inst_id: intf_inst_id,
+                                    inst_name: name.name.clone(),
+                                    is_consumer: *is_consumer,
+                                    from_submodule: true,
+                                    fields: iref.fields,
+                                    field_order: iref.field_order,
+                                    def_span: name.span,
+                                },
+                            );
+                        }
+                    }
                 }
             }
-        }
 
-        MetaVal::ModuleInst(ModuleInstInfo {
-            decl: decl_id,
-            args: args.to_vec(),
-            inst_id: mod_inst_id,
-            inst_name: decl.name.name.clone(),
-            ports,
-            port_order,
-            interfaces,
-            interface_order,
-            def_span: call_span,
+            MetaVal::ModuleInst(ModuleInstInfo {
+                decl: decl_id,
+                args: args.to_vec(),
+                inst_id: mod_inst_id,
+                inst_name: decl.name.name.clone(),
+                ports,
+                port_order,
+                interfaces,
+                interface_order,
+                def_span: call_span,
+            })
         })
     }
 
@@ -1164,7 +1341,10 @@ impl Checker<'_> {
                                 }
                             }
                         }
-                        scope.insert(name.name.clone(), MetaVal::ModuleInst(inst), Some(name.span));
+                        let meta_mod = MetaVal::ModuleInst(inst);
+                        self.record_meta_val_hover(name.span, &name.name, &meta_mod);
+                        self.record_dot_target(name.span, &meta_mod);
+                        scope.insert(name.name.clone(), meta_mod, Some(name.span));
                     }
                     MetaVal::Invalid => {
                         scope.insert(name.name.clone(), MetaVal::Invalid, Some(name.span));
@@ -1196,6 +1376,11 @@ impl Checker<'_> {
                     self.diagnostics.push(diag);
                 }
                 let val = self.eval_expr(expr, scope, None);
+                if let MetaVal::Timing(ref tv) = val {
+                    self.record_trigger_name(tv, &name.name);
+                }
+                self.record_meta_val_hover(name.span, &name.name, &val);
+                self.record_dot_target(name.span, &val);
                 scope.insert(name.name.clone(), val, Some(name.span));
             }
 
@@ -1225,7 +1410,9 @@ impl Checker<'_> {
         if let Some(ds) = binding.def_span {
             self.record_ref(clk.span, ds);
         }
-        match &binding.val {
+        let val = binding.val.clone();
+        self.record_meta_val_hover(clk.span, &clk.name, &val);
+        match &val {
             MetaVal::LogicVal(lv) if lv.ty == LogicTy::Clock => {
                 if let Some(cid) = lv.clock_id {
                     Some(self.clock_domain_for_id(cid))
@@ -1282,7 +1469,12 @@ impl Checker<'_> {
         if lty == LogicTy::Clock {
             val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
         }
-        scope.insert(name.name.clone(), MetaVal::LogicVal(val_info.clone()), Some(name.span));
+        let ty_str = format_logic_ty(&lty, &self.decls);
+        let detail = self.format_logic_val_detail(&lty, &t);
+        self.record_hover(name.span, format!("logic {}: {ty_str}", name.name), detail);
+        let meta_val = MetaVal::LogicVal(val_info.clone());
+        self.record_dot_target(name.span, &meta_val);
+        scope.insert(name.name.clone(), meta_val, Some(name.span));
 
         if let Some(init_expr) = init {
             if is_seq_local
@@ -1420,6 +1612,11 @@ impl Checker<'_> {
                 }
                 Stmt::Let { name, expr, .. } => {
                     let v = self.eval_expr(expr, &child, None);
+                    if let MetaVal::Timing(ref tv) = v {
+                        self.record_trigger_name(tv, &name.name);
+                    }
+                    self.record_meta_val_hover(name.span, &name.name, &v);
+                    self.record_dot_target(name.span, &v);
                     child.insert(name.name.clone(), v, Some(name.span));
                 }
                 Stmt::LogicDecl {
@@ -1629,6 +1826,11 @@ impl Checker<'_> {
                         }
                         Stmt::Let { name, expr, .. } => {
                             let v = self.eval_expr(expr, &child, None);
+                            if let MetaVal::Timing(ref tv) = v {
+                                self.record_trigger_name(tv, &name.name);
+                            }
+                            self.record_meta_val_hover(name.span, &name.name, &v);
+                            self.record_dot_target(name.span, &v);
                             child.insert(name.name.clone(), v, Some(name.span));
                         }
                         Stmt::LogicDecl {

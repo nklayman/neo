@@ -603,3 +603,401 @@ fn lsp_end_to_end_session_diagnostics_symbols_definition_and_lifecycle() {
         .expect("shutdown response");
     assert_eq!(shutdown_resp.get("result"), Some(&Value::Null));
 }
+
+#[test]
+fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
+    let tmp = TempDir::new("lsp_ux_cache");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n");
+
+    let types_src = concat!(
+        "pub struct Pair {\n",
+        "  a: Int(8),\n",
+        "  b: Int(8),\n",
+        "  get sum: Int(8) => a + b,\n",
+        "}\n",
+    );
+    let adder_v1 = concat!(
+        "import types::Pair;\n",
+        "\n",
+        "pub module Adder {\n",
+        "  input pair: Pair,\n",
+        "  input op: Bits(1),\n",
+        "  output out: Int(8),\n",
+        "} {\n",
+        "  assign out = pair.sum;\n",
+        "}\n",
+    );
+    // Body-only edit inside Adder: interface_hash is IDENTICAL!
+    let adder_v2_body_only = concat!(
+        "import types::Pair;\n",
+        "\n",
+        "pub module Adder {\n",
+        "  input pair: Pair,\n",
+        "  input op: Bits(1),\n",
+        "  output out: Int(8),\n",
+        "} {\n",
+        "  // Changed implementation body only\n",
+        "  logic tmp: Int(8) = pair.a + pair.b;\n",
+        "  assign out = tmp;\n",
+        "}\n",
+    );
+    // Signature edit inside Adder: port `out` width changes to Int(16) -> breaks main.neo!
+    let adder_v3_sig_change = concat!(
+        "import types::Pair;\n",
+        "\n",
+        "pub module Adder {\n",
+        "  input pair: Pair,\n",
+        "  input op: Bits(1),\n",
+        "  output out: Int(16),\n",
+        "} {\n",
+        "  assign out = pair.sum.zextend(16);\n",
+        "}\n",
+    );
+    let main_src = concat!(
+        "import types::Pair;\n",
+        "import adder::Adder;\n",
+        "\n",
+        "@top\n",
+        "module Top {\n",
+        "  input clk_a: Clock,\n",
+        "  input pair: Pair,\n",
+        "  input dyn_in(Dynamic(clk_a)): Int(8),\n",
+        "  output res: Int(8),\n",
+        "  output dyn_out(Dynamic(clk_a)): Int(8),\n",
+        "} {\n",
+        "  mod alu = Adder();\n",
+        "  assign alu.pair = pair;\n",
+        "  assign alu.op = 0;\n",
+        "  assign res = alu.out;\n",
+        "  assign dyn_out = dyn_in;\n",
+        "}\n",
+    );
+    // Mid-keystroke edit with trailing `.` on `pair.` and `alu.`
+    let main_dot_pair = main_src.replace("assign res = alu.out;", "assign res = pair.;");
+    let main_dot_alu = main_src.replace("assign res = alu.out;", "assign res = alu.;");
+
+    let types_path = tmp.write_file("src/types.neo", types_src).canonicalize().unwrap();
+    let adder_path = tmp.write_file("src/adder.neo", adder_v1).canonicalize().unwrap();
+    let main_path = tmp.write_file("src/main.neo", main_src).canonicalize().unwrap();
+
+    let types_uri = path_to_uri(&types_path);
+    let adder_uri = path_to_uri(&adder_path);
+    let main_uri = path_to_uri(&main_path);
+
+    let mut input = Vec::new();
+
+    // 1. initialize + initialized
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+
+    // 2. Open types.neo, adder.neo, and main.neo
+    for (uri, text) in [
+        (&types_uri, types_src),
+        (&adder_uri, adder_v1),
+        (&main_uri, main_src),
+    ] {
+        input.extend(encode_lsp_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "neo",
+                    "version": 1,
+                    "text": text
+                }
+            }
+        })));
+    }
+
+    // 3. Hover on `dyn_in` in `assign dyn_out = dyn_in;` (line 15, char 20)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 15, "character": 20 }
+        }
+    })));
+
+    // 4. Cross-file references from `Pair` declaration in types.neo (line 0, char 12)
+    //    (a) includeDeclaration = false
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": types_uri },
+            "position": { "line": 0, "character": 12 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    //    (b) includeDeclaration = true
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": types_uri },
+            "position": { "line": 0, "character": 12 },
+            "context": { "includeDeclaration": true }
+        }
+    })));
+
+    // 5. Scope/builtin completion in main.neo (line 14, char 2 -> before `assign`)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 14, "character": 2 }
+        }
+    })));
+
+    // 6. Body-only edit in adder.neo -> MUST NOT republish diagnostics for main.neo!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": adder_uri, "version": 2 },
+            "contentChanges": [{ "text": adder_v2_body_only }]
+        }
+    })));
+
+    // 7. Signature edit in adder.neo -> MUST republish diagnostics for main.neo (type_mismatch)!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": adder_uri, "version": 3 },
+            "contentChanges": [{ "text": adder_v3_sig_change }]
+        }
+    })));
+
+    // Restore adder.neo to valid v1 for dot-completion checks
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": adder_uri, "version": 4 },
+            "contentChanges": [{ "text": adder_v1 }]
+        }
+    })));
+
+    // 8. Dot-member completion after `pair.` (mid-keystroke trailing `.`!)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": main_uri, "version": 2 },
+            "contentChanges": [{ "text": main_dot_pair }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 14, "character": 20 }
+        }
+    })));
+
+    // 9. Dot-member completion after `alu.` (mid-keystroke trailing `.`!)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": main_uri, "version": 3 },
+            "contentChanges": [{ "text": main_dot_alu }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 14, "character": 19 }
+        }
+    })));
+
+    // 10. shutdown + exit
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    run_lsp_io(Cursor::new(input), &mut output).expect("run LSP session");
+    let responses = decode_lsp_messages(&output);
+
+    // Check initialize capabilities advertise hover, references, completion
+    let init_resp = responses.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    assert_eq!(init_resp.pointer("/result/capabilities/hoverProvider"), Some(&json!(true)));
+    assert_eq!(init_resp.pointer("/result/capabilities/referencesProvider"), Some(&json!(true)));
+    assert_eq!(
+        init_resp.pointer("/result/capabilities/completionProvider/triggerCharacters"),
+        Some(&json!([".", ":"]))
+    );
+
+    // 1. Verify hover response (id: 2)
+    let hover_resp = responses.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    let hover_val = hover_resp
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .expect("hover markdown string");
+    assert_eq!(
+        hover_resp.pointer("/result/contents/kind"),
+        Some(&json!("markdown"))
+    );
+    assert!(hover_val.contains("Int(8)"), "hover missing type: {hover_val}");
+    assert!(
+        hover_val.contains("Dynamic (clk_a)"),
+        "hover missing timing & clock domain: {hover_val}"
+    );
+    assert!(hover_val.contains("width: 8"), "hover missing width: {hover_val}");
+
+    // 2. Verify cross-file references (id: 3 without decl, id: 4 with decl)
+    let refs_no_decl = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("references array (no decl)");
+    assert!(
+        refs_no_decl.iter().any(|loc| loc.get("uri") == Some(&json!(main_uri))),
+        "expected cross-file reference in main.neo: {refs_no_decl:#?}"
+    );
+    assert!(
+        refs_no_decl.iter().any(|loc| loc.get("uri") == Some(&json!(adder_uri))),
+        "expected cross-file reference in adder.neo: {refs_no_decl:#?}"
+    );
+    assert!(
+        !refs_no_decl.iter().any(|loc| loc.get("uri") == Some(&json!(types_uri))),
+        "did not expect declaration in types.neo when includeDeclaration=false: {refs_no_decl:#?}"
+    );
+
+    let refs_with_decl = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(4)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("references array (with decl)");
+    assert_eq!(refs_with_decl.len(), refs_no_decl.len() + 1);
+    assert!(
+        refs_with_decl.iter().any(|loc| loc.get("uri") == Some(&json!(types_uri))),
+        "expected declaration in types.neo when includeDeclaration=true: {refs_with_decl:#?}"
+    );
+
+    // 3. Verify scope/builtin/keyword completion (id: 5)
+    let scope_comp = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(5)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("scope completion array");
+    let scope_labels: Vec<&str> = scope_comp
+        .iter()
+        .filter_map(|item| item.get("label").and_then(Value::as_str))
+        .collect();
+    for expected in ["Top", "Pair", "Adder", "Int", "Bits", "Pos", "Dynamic", "assign", "module"] {
+        assert!(
+            scope_labels.contains(&expected),
+            "expected `{expected}` in scope completions, got: {scope_labels:?}"
+        );
+    }
+
+    // 4. Verify interface-fingerprinted caching on main.neo diagnostics!
+    // Chronological main.neo publishDiagnostics BEFORE step 8 (`didChange` on main.neo itself):
+    //   [0]: didOpen main.neo -> 0 diagnostics
+    //   (step 6: body-only edit to adder.neo -> SKIPPED! NO publishDiagnostics for main.neo!)
+    //   [1]: step 7 signature edit to adder.neo -> type_mismatch error in main.neo!
+    //   [2]: restore adder.neo to v1 -> 0 diagnostics!
+    //   [3]: step 8 didChange main.neo (pair.)
+    //   [4]: step 9 didChange main.neo (alu.)
+    let main_diag_events: Vec<&Vec<Value>> = responses
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(main_uri))
+        })
+        .map(|m| {
+            m.pointer("/params/diagnostics")
+                .and_then(Value::as_array)
+                .expect("diagnostics array")
+        })
+        .collect();
+    assert_eq!(
+        main_diag_events.len(),
+        5,
+        "expected exactly 5 publishDiagnostics for main.neo (body-only edit to adder.neo skipped!), got: {main_diag_events:#?}"
+    );
+    assert!(main_diag_events[0].is_empty(), "initial open should be clean");
+    assert!(
+        main_diag_events[1]
+            .iter()
+            .any(|d| d.get("code") == Some(&json!("type_mismatch"))),
+        "signature change in adder.neo should trigger type_mismatch in main.neo: {:#?}",
+        main_diag_events[1]
+    );
+    assert!(
+        main_diag_events[2].is_empty(),
+        "restoring adder.neo should clear main.neo diagnostics: {:#?}",
+        main_diag_events[2]
+    );
+
+    // 5. Verify dot-member completions for `pair.` (id: 6) -> `a`, `b`, `sum`
+    let pair_comp = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(6)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("pair dot completion array");
+    let pair_labels: Vec<&str> = pair_comp
+        .iter()
+        .filter_map(|item| item.get("label").and_then(Value::as_str))
+        .collect();
+    for expected in ["a", "b", "sum", "castTo"] {
+        assert!(
+            pair_labels.contains(&expected),
+            "expected `{expected}` in `pair.` completions, got: {pair_labels:?}"
+        );
+    }
+
+    // 6. Verify dot-member completions for `alu.` (id: 7) -> `pair`, `op`, `out`
+    let alu_comp = responses
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(7)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("alu dot completion array");
+    let alu_labels: Vec<&str> = alu_comp
+        .iter()
+        .filter_map(|item| item.get("label").and_then(Value::as_str))
+        .collect();
+    for expected in ["pair", "op", "out"] {
+        assert!(
+            alu_labels.contains(&expected),
+            "expected `{expected}` in `alu.` completions, got: {alu_labels:?}"
+        );
+    }
+}

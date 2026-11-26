@@ -4,6 +4,7 @@ pub mod assign;
 mod builtins;
 mod checker;
 mod expr;
+mod ide;
 mod module;
 pub mod scope;
 pub mod timing;
@@ -12,7 +13,8 @@ pub mod types;
 use neo_workspace::LoadedProgram;
 
 pub use checker::{
-    CheckOptions, CheckedProgram, FileSymbolTable, SymbolInfo, SymbolKind, SymbolRef,
+    CheckOptions, CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo,
+    FileSymbolTable, HoverInfo, SymbolInfo, SymbolKind, SymbolRef,
 };
 pub use timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 pub use types::{

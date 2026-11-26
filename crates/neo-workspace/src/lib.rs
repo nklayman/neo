@@ -10,7 +10,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use neo_diag::{Diagnostic, FileId, SourceDb, Span};
-use neo_syntax::{SourceFileAst, parse_file};
+use neo_syntax::{
+    AssignBody, BitRange, BlockExpr, CaseArm, CasePattern, Expr, FieldName, MatchArm, MatchPattern,
+    ModuleIo, ParamBlock, SourceFileAst, Stmt, StructLitField, TimingExpr, TopLevelItem,
+    parse_file,
+};
 
 pub use manifest::{
     MANIFEST_FILE_NAME, ManifestError, ProjectConfig, ProjectManifest, discover_project,
@@ -27,6 +31,7 @@ pub struct ParsedUnit {
     pub file_id: FileId,
     pub path: PathBuf,
     pub content_hash: u64,
+    pub interface_hash: u64,
     pub ast: SourceFileAst,
     pub parse_diagnostics: Vec<Diagnostic>,
 }
@@ -134,6 +139,12 @@ impl Workspace {
     pub fn cached_unit(&self, path: &Path) -> Option<Arc<ParsedUnit>> {
         let key = self.resolve_known_path(path);
         self.parsed_cache.get(&key).cloned()
+    }
+
+    /// Returns the cached interface fingerprint for `path`, if currently cached.
+    pub fn cached_interface_hash(&self, path: &Path) -> Option<u64> {
+        let key = self.resolve_known_path(path);
+        self.parsed_cache.get(&key).map(|unit| unit.interface_hash)
     }
 
     /// Returns the direct dependencies (imported files) of `path`.
@@ -405,10 +416,12 @@ impl Workspace {
             self.source_db
                 .add_file(display_name, Some(canon_path.to_path_buf()), text.clone());
         let parsed = parse_file(file_id, &text);
+        let interface_hash = compute_interface_hash(&parsed.ast);
         let unit = Arc::new(ParsedUnit {
             file_id,
             path: canon_path.to_path_buf(),
             content_hash,
+            interface_hash,
             ast: parsed.ast,
             parse_diagnostics: parsed.diagnostics,
         });
@@ -463,6 +476,420 @@ fn hash_content(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Computes a deterministic fingerprint of a file's exported/header interface,
+/// ignoring spans, whitespace, comments, and every `ModuleDecl.body`.
+pub fn compute_interface_hash(ast: &SourceFileAst) -> u64 {
+    let mut h = DefaultHasher::new();
+
+    // Hash imports (public re-exports and any imports that may affect header types).
+    ast.imports.len().hash(&mut h);
+    for imp in &ast.imports {
+        imp.is_public.hash(&mut h);
+        imp.module_path.len().hash(&mut h);
+        for seg in &imp.module_path {
+            seg.name.hash(&mut h);
+        }
+        imp.items.len().hash(&mut h);
+        for item in &imp.items {
+            item.symbol.name.hash(&mut h);
+            item.alias.as_ref().map(|a| a.name.as_str()).hash(&mut h);
+        }
+    }
+
+    // Hash all top-level items in order, explicitly excluding `ModuleDecl.body`.
+    ast.items.len().hash(&mut h);
+    for item in &ast.items {
+        match item {
+            TopLevelItem::Enum(d) => {
+                0u8.hash(&mut h);
+                d.is_public.hash(&mut h);
+                d.name.name.hash(&mut h);
+                d.variants.len().hash(&mut h);
+                for v in &d.variants {
+                    v.name.name.hash(&mut h);
+                    v.value.hash(&mut h);
+                }
+            }
+            TopLevelItem::Struct(d) => {
+                1u8.hash(&mut h);
+                d.is_public.hash(&mut h);
+                d.name.name.hash(&mut h);
+                hash_param_block(&d.params, &mut h);
+                d.fields.len().hash(&mut h);
+                for f in &d.fields {
+                    f.name.name.hash(&mut h);
+                    hash_expr_opt(f.ty.as_ref(), &mut h);
+                }
+                d.getters.len().hash(&mut h);
+                for g in &d.getters {
+                    g.name.name.hash(&mut h);
+                    hash_expr_opt(g.ty.as_ref(), &mut h);
+                    hash_expr(&g.body, &mut h);
+                }
+            }
+            TopLevelItem::Union(d) => {
+                2u8.hash(&mut h);
+                d.is_public.hash(&mut h);
+                d.name.name.hash(&mut h);
+                hash_param_block(&d.params, &mut h);
+                d.variants.len().hash(&mut h);
+                for v in &d.variants {
+                    v.name.name.hash(&mut h);
+                    hash_expr_opt(v.payload.as_ref(), &mut h);
+                }
+            }
+            TopLevelItem::Interface(d) => {
+                3u8.hash(&mut h);
+                d.is_public.hash(&mut h);
+                d.name.name.hash(&mut h);
+                hash_param_block(&d.params, &mut h);
+                d.fields.len().hash(&mut h);
+                for f in &d.fields {
+                    f.is_output.hash(&mut h);
+                    f.name.name.hash(&mut h);
+                    hash_timing_expr(&f.timing, &mut h);
+                    hash_expr_opt(f.ty.as_ref(), &mut h);
+                }
+            }
+            TopLevelItem::Module(d) => {
+                4u8.hash(&mut h);
+                d.is_public.hash(&mut h);
+                d.is_top.hash(&mut h);
+                d.name.name.hash(&mut h);
+                hash_param_block(&d.params, &mut h);
+                d.io.len().hash(&mut h);
+                for io in &d.io {
+                    hash_module_io(io, &mut h);
+                }
+                // `d.body` is intentionally excluded!
+            }
+        }
+    }
+
+    h.finish()
+}
+
+fn hash_param_block(pb: &ParamBlock, h: &mut impl Hasher) {
+    pb.params.len().hash(h);
+    for p in &pb.params {
+        p.name.name.hash(h);
+        p.ty.name.hash(h);
+    }
+    pb.invariants.len().hash(h);
+    for inv in &pb.invariants {
+        inv.target.name.hash(h);
+        inv.conditions.len().hash(h);
+        for cond in &inv.conditions {
+            hash_expr(cond, h);
+        }
+    }
+}
+
+fn hash_timing_expr(timing: &TimingExpr, h: &mut impl Hasher) {
+    match timing {
+        TimingExpr::Constant(_) => 0u8.hash(h),
+        TimingExpr::Dynamic(_) => 1u8.hash(h),
+        TimingExpr::SingleCycle { expr, .. } => {
+            2u8.hash(h);
+            hash_expr(expr, h);
+        }
+    }
+}
+
+fn hash_module_io(io: &ModuleIo, h: &mut impl Hasher) {
+    match io {
+        ModuleIo::Port {
+            is_output,
+            name,
+            timing,
+            ty,
+            ..
+        } => {
+            0u8.hash(h);
+            is_output.hash(h);
+            name.name.hash(h);
+            hash_timing_expr(timing, h);
+            hash_expr_opt(ty.as_ref(), h);
+        }
+        ModuleIo::Interface {
+            is_consumer,
+            name,
+            ty,
+            ..
+        } => {
+            1u8.hash(h);
+            is_consumer.hash(h);
+            name.name.hash(h);
+            hash_expr(ty, h);
+        }
+    }
+}
+
+fn hash_expr_opt(expr: Option<&Expr>, h: &mut impl Hasher) {
+    match expr {
+        None => 0u8.hash(h),
+        Some(e) => {
+            1u8.hash(h);
+            hash_expr(e, h);
+        }
+    }
+}
+
+fn hash_block(block: &BlockExpr, h: &mut impl Hasher) {
+    block.stmts.len().hash(h);
+    for stmt in &block.stmts {
+        hash_stmt(stmt, h);
+    }
+    hash_expr_opt(block.tail.as_deref(), h);
+}
+
+fn hash_stmt(stmt: &Stmt, h: &mut impl Hasher) {
+    match stmt {
+        Stmt::LogicDecl {
+            name,
+            timing,
+            ty,
+            init,
+            ..
+        } => {
+            0u8.hash(h);
+            name.name.hash(h);
+            hash_timing_expr(timing, h);
+            hash_expr_opt(ty.as_ref(), h);
+            hash_expr_opt(init.as_ref(), h);
+        }
+        Stmt::Assign { body, .. } => {
+            1u8.hash(h);
+            match body {
+                AssignBody::Expr(e) => {
+                    0u8.hash(h);
+                    hash_expr(e, h);
+                }
+                AssignBody::Block(b) => {
+                    1u8.hash(h);
+                    hash_block(b, h);
+                }
+            }
+        }
+        Stmt::Comb { body, .. } => {
+            2u8.hash(h);
+            hash_expr(body, h);
+        }
+        Stmt::Seq { clock, body, .. } => {
+            3u8.hash(h);
+            clock.as_ref().map(|c| c.name.as_str()).hash(h);
+            hash_expr(body, h);
+        }
+        Stmt::ModInst { name, expr, .. } => {
+            4u8.hash(h);
+            name.name.hash(h);
+            hash_expr(expr, h);
+        }
+        Stmt::Let { name, expr, .. } => {
+            5u8.hash(h);
+            name.name.hash(h);
+            hash_expr(expr, h);
+        }
+        Stmt::ExprStmt { expr, .. } => {
+            6u8.hash(h);
+            hash_expr(expr, h);
+        }
+    }
+}
+
+fn hash_expr(expr: &Expr, h: &mut impl Hasher) {
+    match expr {
+        Expr::Ident(id) => {
+            0u8.hash(h);
+            id.name.hash(h);
+        }
+        Expr::Number { value, width, .. } => {
+            1u8.hash(h);
+            value.hash(h);
+            hash_expr_opt(width.as_deref(), h);
+        }
+        Expr::BitString { value, .. } => {
+            2u8.hash(h);
+            value.hash(h);
+        }
+        Expr::Tuple { elements, .. } => {
+            3u8.hash(h);
+            elements.len().hash(h);
+            for e in elements {
+                hash_expr(e, h);
+            }
+        }
+        Expr::Paren { expr, .. } => {
+            4u8.hash(h);
+            hash_expr(expr, h);
+        }
+        Expr::Lambda { params, body, .. } => {
+            5u8.hash(h);
+            params.len().hash(h);
+            for p in params {
+                p.name.hash(h);
+            }
+            hash_expr(body, h);
+        }
+        Expr::LogicFn {
+            assigns,
+            inputs,
+            output,
+            body,
+            ..
+        } => {
+            6u8.hash(h);
+            assigns.len().hash(h);
+            for a in assigns {
+                hash_expr(a, h);
+            }
+            inputs.len().hash(h);
+            for io in inputs {
+                hash_module_io(io, h);
+            }
+            match output {
+                None => 0u8.hash(h),
+                Some(io) => {
+                    1u8.hash(h);
+                    hash_module_io(io, h);
+                }
+            }
+            hash_expr(body, h);
+        }
+        Expr::Block(b) => {
+            7u8.hash(h);
+            hash_block(b, h);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            8u8.hash(h);
+            hash_expr(cond, h);
+            hash_expr(then_branch, h);
+            hash_expr_opt(else_branch.as_deref(), h);
+        }
+        Expr::Case {
+            scrutinee, arms, ..
+        } => {
+            9u8.hash(h);
+            hash_expr(scrutinee, h);
+            arms.len().hash(h);
+            for CaseArm { pattern, body, .. } in arms {
+                match pattern {
+                    CasePattern::Wildcard(_) => 0u8.hash(h),
+                    CasePattern::Expr(e) => {
+                        1u8.hash(h);
+                        hash_expr(e, h);
+                    }
+                }
+                hash_expr(body, h);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            10u8.hash(h);
+            hash_expr(scrutinee, h);
+            arms.len().hash(h);
+            for MatchArm { pattern, body, .. } in arms {
+                match pattern {
+                    MatchPattern::Wildcard(_) => 0u8.hash(h),
+                    MatchPattern::Variant { name, binding, .. } => {
+                        1u8.hash(h);
+                        name.name.hash(h);
+                        binding.as_ref().map(|b| b.name.as_str()).hash(h);
+                    }
+                }
+                hash_expr(body, h);
+            }
+        }
+        Expr::StructLit { target, fields, .. } => {
+            11u8.hash(h);
+            hash_expr_opt(target.as_deref(), h);
+            fields.len().hash(h);
+            for StructLitField { name, value, .. } in fields {
+                name.name.hash(h);
+                hash_expr_opt(value.as_ref(), h);
+            }
+        }
+        Expr::FieldAccess { base, field, .. } => {
+            12u8.hash(h);
+            hash_expr_opt(base.as_deref(), h);
+            match field {
+                FieldName::Named(id) => {
+                    0u8.hash(h);
+                    id.name.hash(h);
+                }
+                FieldName::Index(idx, _) => {
+                    1u8.hash(h);
+                    idx.hash(h);
+                }
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            13u8.hash(h);
+            hash_expr(base, h);
+            hash_expr(index, h);
+        }
+        Expr::Call { callee, args, .. } => {
+            14u8.hash(h);
+            hash_expr(callee, h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
+        }
+        Expr::LogicCall { callee, args, .. } => {
+            15u8.hash(h);
+            hash_expr(callee, h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
+        }
+        Expr::BitSelect { base, ranges, .. } => {
+            16u8.hash(h);
+            hash_expr(base, h);
+            ranges.len().hash(h);
+            for BitRange { msb, lsb, .. } in ranges {
+                hash_expr(msb, h);
+                hash_expr_opt(lsb.as_ref(), h);
+            }
+        }
+        Expr::Unary { op, operand, .. } => {
+            17u8.hash(h);
+            op.hash(h);
+            hash_expr(operand, h);
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            18u8.hash(h);
+            op.hash(h);
+            hash_expr(lhs, h);
+            hash_expr(rhs, h);
+        }
+        Expr::Assign { lhs, rhs, .. } => {
+            19u8.hash(h);
+            hash_expr(lhs, h);
+            hash_expr(rhs, h);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            20u8.hash(h);
+            hash_expr(cond, h);
+            hash_expr(then_expr, h);
+            hash_expr(else_expr, h);
+        }
+        Expr::Error(_) => 21u8.hash(h),
+    }
 }
 
 /// Formats `path` relative to `root_dir` using forward slashes, falling back to `path.display()`.
@@ -996,5 +1423,100 @@ mod tests {
         assert!(pos(adder_id) < pos(main_id));
         assert_eq!(prog.entry_file, main_id);
         assert!(ws.source_db().get(main_id).is_some());
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Interface-fingerprinted caching (`interface_hash`)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn interface_hash_ignores_module_body_edits_and_detects_surface_changes() {
+        let base_src = concat!(
+            "pub enum Op { Add = 0, Sub = 1 }\n",
+            "pub struct Pair(w: Pos) {\n",
+            "  a: Int(w),\n",
+            "  b: Int(w),\n",
+            "}\n",
+            "pub union Msg { Empty, Data(Int(8)) }\n",
+            "pub interface Bus(t: Timing) {\n",
+            "  output data(t): Int(8),\n",
+            "}\n",
+            "pub module Adder(w: Pos) {\n",
+            "  input a: Int(w),\n",
+            "  input b: Int(w),\n",
+            "  output out: Int(w),\n",
+            "} {\n",
+            "  assign out = a + b;\n",
+            "}\n",
+        );
+
+        // Editing only the module body (even adding lines, comments, and local logic)
+        // must keep `interface_hash` identical while changing `content_hash`.
+        let body_edited_src = concat!(
+            "pub enum Op { Add = 0, Sub = 1 }\n",
+            "pub struct Pair(w: Pos) {\n",
+            "  a: Int(w),\n",
+            "  b: Int(w),\n",
+            "}\n",
+            "pub union Msg { Empty, Data(Int(8)) }\n",
+            "pub interface Bus(t: Timing) {\n",
+            "  output data(t): Int(8),\n",
+            "}\n",
+            "pub module Adder(w: Pos) {\n",
+            "  input a: Int(w),\n",
+            "  input b: Int(w),\n",
+            "  output out: Int(w),\n",
+            "} {\n",
+            "  // Multi-line body change!\n",
+            "  logic tmp: Int(w) = a - b;\n",
+            "  assign out = tmp + b;\n",
+            "}\n",
+        );
+
+        let load_hashes = |src: &str| -> (u64, u64) {
+            let provider = MemorySourceProvider::new().with_file("/proj/src/mod.neo", src);
+            let mut ws = Workspace::new();
+            let prog = ws
+                .load_program(
+                    Path::new("/proj/src/mod.neo"),
+                    Path::new("/proj/src"),
+                    &provider,
+                )
+                .unwrap();
+            let unit = &prog.files[&prog.entry_file];
+            assert_eq!(
+                ws.cached_interface_hash(Path::new("/proj/src/mod.neo")),
+                Some(unit.interface_hash)
+            );
+            (unit.content_hash, unit.interface_hash)
+        };
+
+        let (base_content, base_iface) = load_hashes(base_src);
+        let (body_content, body_iface) = load_hashes(body_edited_src);
+        assert_ne!(base_content, body_content);
+        assert_eq!(
+            base_iface, body_iface,
+            "module body edit must not change interface_hash"
+        );
+
+        // Changing a module port, param, `pub`, struct, enum, union, or interface MUST change interface_hash.
+        let mutated_cases = [
+            ("port name", base_src.replace("output out: Int(w),", "output sum: Int(w),")),
+            ("port type", base_src.replace("output out: Int(w),", "output out: Bits(w),")),
+            ("module param", base_src.replace("module Adder(w: Pos)", "module Adder(w: UInt)")),
+            ("module pub", base_src.replace("pub module Adder", "module Adder")),
+            ("struct field", base_src.replace("b: Int(w),", "c: Int(w),")),
+            ("enum variant", base_src.replace("Sub = 1", "Sub = 2")),
+            ("union variant", base_src.replace("Data(Int(8))", "Data(Int(16))")),
+            ("interface field", base_src.replace("output data(t): Int(8),", "input data(t): Int(8),")),
+        ];
+
+        for (label, mutated) in mutated_cases {
+            let (_c, iface) = load_hashes(&mutated);
+            assert_ne!(
+                base_iface, iface,
+                "mutating {label} must change interface_hash"
+            );
+        }
     }
 }
