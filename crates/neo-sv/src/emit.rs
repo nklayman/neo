@@ -27,6 +27,27 @@ pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
     out
 }
 
+/// Emits one SystemVerilog source unit per module in `design`, returning `(module_name, sv_code)` pairs.
+pub fn emit_sv_split(design: &IrDesign, _opts: &SvOptions) -> Vec<(String, String)> {
+    let mod_names = build_module_name_map(design);
+    let child_port_names = build_child_port_name_map(design);
+
+    design
+        .modules
+        .iter()
+        .map(|module| {
+            let name = mod_names
+                .get(&module.id)
+                .cloned()
+                .unwrap_or_else(|| sanitize_ident(&module.name));
+            let mut out = String::new();
+            let mut emitter = ModuleEmitter::new(module, &mod_names, &child_port_names);
+            emitter.emit(&mut out);
+            (name, out)
+        })
+        .collect()
+}
+
 fn build_module_name_map(design: &IrDesign) -> HashMap<ModuleId, String> {
     neo_ir::design_module_names(design)
 }

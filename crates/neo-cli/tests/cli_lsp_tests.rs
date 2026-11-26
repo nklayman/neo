@@ -2821,3 +2821,174 @@ fn lsp_watched_closed_dep_body_error_surfaces_with_unchanged_interface() {
         "expected closed dependency body error to be published for {alu_uri}, got: {msgs:#?}"
     );
 }
+
+#[test]
+fn cli_init_scaffolds_working_project_and_respects_force() {
+    let dir = TempDir::new("cli_init_test");
+    let proj_dir = dir.path().join("my_chip");
+    let proj_str = proj_dir.to_str().unwrap();
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli(["neo", "init", proj_str], &mut stdout, &mut stderr);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert!(proj_dir.join("neo.toml").is_file());
+    assert!(proj_dir.join("src/main.neo").is_file());
+
+    // Running `neo check` and `neo build` on the scaffolded project passes with zero warnings.
+    let mut c_out = Vec::new();
+    let mut c_err = Vec::new();
+    let check_code = run_cli(
+        ["neo", "check", proj_str, "--deny-warnings"],
+        &mut c_out,
+        &mut c_err,
+    );
+    assert_eq!(check_code, 0, "stderr: {}", String::from_utf8_lossy(&c_err));
+
+    let mut b_out = Vec::new();
+    let mut b_err = Vec::new();
+    let build_code = run_cli(["neo", "build", proj_str], &mut b_out, &mut b_err);
+    assert_eq!(build_code, 0, "stderr: {}", String::from_utf8_lossy(&b_err));
+    assert!(String::from_utf8_lossy(&b_out).contains("module Top"));
+
+    // Second `neo init` without `--force` fails; with `--force` succeeds.
+    let mut err2 = Vec::new();
+    assert_eq!(run_cli(["neo", "init", proj_str], &mut Vec::new(), &mut err2), 1);
+    assert!(String::from_utf8_lossy(&err2).contains("already exists"));
+
+    let mut err3 = Vec::new();
+    assert_eq!(
+        run_cli(["neo", "init", proj_str, "--force"], &mut Vec::new(), &mut err3),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err3)
+    );
+}
+
+#[test]
+fn cli_check_json_diagnostics_deny_warnings_and_z3_limits() {
+    let dir = TempDir::new("cli_check_flags");
+    let warn_src = dir.path().join("warn.neo");
+    std::fs::write(
+        &warn_src,
+        r#"
+@top
+module WarnMod(t: Timing) {
+  input a(t): Bits(4),
+  output b(t): Bits(4),
+  output unused_out(t): Bits(4),
+} {
+  assign b = a;
+}
+"#,
+    )
+    .unwrap();
+    let warn_str = warn_src.to_str().unwrap();
+
+    // Without --deny-warnings: exit 0, emits JSON diagnostic line on stderr.
+    let mut stderr = Vec::new();
+    let code = run_cli(
+        ["neo", "check", warn_str, "--message-format", "json"],
+        &mut Vec::new(),
+        &mut stderr,
+    );
+    assert_eq!(code, 0);
+    let err_str = String::from_utf8_lossy(&stderr);
+    let parsed: Value = serde_json::from_str(err_str.trim()).expect("valid JSON diagnostic");
+    assert_eq!(parsed.get("severity"), Some(&json!("warning")));
+    assert_eq!(parsed.get("code"), Some(&json!("undriven_output")));
+    assert!(parsed.get("line").and_then(Value::as_u64).is_some());
+
+    // With --deny-warnings: exit 1.
+    let mut stderr_deny = Vec::new();
+    let code_deny = run_cli(
+        [
+            "neo",
+            "check",
+            warn_str,
+            "--deny-warnings",
+            "--z3-timeout",
+            "1500",
+        ],
+        &mut Vec::new(),
+        &mut stderr_deny,
+    );
+    assert_eq!(code_deny, 1);
+}
+
+#[test]
+fn cli_build_top_override_and_split_files() {
+    let dir = TempDir::new("cli_top_split");
+    let src_path = dir.path().join("multi.neo");
+    std::fs::write(
+        &src_path,
+        r#"
+module Leaf(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  assign y = x + 1#8;
+}
+
+module AltTop(t: Timing) {
+  input a(t): Int(8),
+  output b(t): Int(8),
+} {
+  mod u = Leaf(t);
+  assign u.x = a;
+  assign b = u.y;
+}
+"#,
+    )
+    .unwrap();
+    let src_str = src_path.to_str().unwrap();
+    let split_dir = dir.path().join("split_out");
+    let split_str = split_dir.to_str().unwrap();
+
+    // Without --top, fails (`no_top_module`).
+    let mut err_no_top = Vec::new();
+    assert_eq!(
+        run_cli(["neo", "build", src_str], &mut Vec::new(), &mut err_no_top),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err_no_top).contains("no_top_module"));
+
+    // With `--top AltTop --split-files --out <dir>`, creates both `Leaf.sv` and `AltTop.sv`.
+    let mut b_out = Vec::new();
+    let mut b_err = Vec::new();
+    let code = run_cli(
+        [
+            "neo",
+            "build",
+            src_str,
+            "--top",
+            "AltTop",
+            "--format",
+            "sv",
+            "--split-files",
+            "--out",
+            split_str,
+        ],
+        &mut b_out,
+        &mut b_err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&b_err));
+    let leaf_sv = std::fs::read_to_string(split_dir.join("Leaf.sv")).expect("Leaf.sv");
+    let top_sv = std::fs::read_to_string(split_dir.join("AltTop.sv")).expect("AltTop.sv");
+    assert!(leaf_sv.contains("module Leaf"));
+    assert!(!leaf_sv.contains("module AltTop"));
+    assert!(top_sv.contains("module AltTop"));
+    assert!(!top_sv.contains("module Leaf ("));
+
+    // `--split-files` without `--out` is rejected cleanly.
+    let mut err_no_out = Vec::new();
+    assert_eq!(
+        run_cli(
+            ["neo", "build", src_str, "--top", "AltTop", "--split-files"],
+            &mut Vec::new(),
+            &mut err_no_out
+        ),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err_no_out).contains("--out"));
+}

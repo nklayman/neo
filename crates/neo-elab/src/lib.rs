@@ -25,6 +25,16 @@ pub struct ElabResult {
 /// Elaborates all `@top` modules in `program.entry_file` and their transitive specializations
 /// into a verified [`IrDesign`].
 pub fn elaborate(program: &LoadedProgram, checked: &CheckedProgram) -> ElabResult {
+    elaborate_with_top(program, checked, None)
+}
+
+/// Elaborates either the specified `top_override` module (if `Some`) or all `@top` modules
+/// in `program.entry_file` and their transitive specializations into a verified [`IrDesign`].
+pub fn elaborate_with_top(
+    program: &LoadedProgram,
+    checked: &CheckedProgram,
+    top_override: Option<&str>,
+) -> ElabResult {
     if checked.has_errors() {
         return ElabResult {
             design: None,
@@ -33,7 +43,7 @@ pub fn elaborate(program: &LoadedProgram, checked: &CheckedProgram) -> ElabResul
     }
 
     let elab = Elaborator::new(program);
-    elab.run()
+    elab.run(top_override)
 }
 
 pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>);
@@ -180,7 +190,7 @@ impl<'a> Elaborator<'a> {
         }
     }
 
-    fn run(mut self) -> ElabResult {
+    fn run(mut self, top_override: Option<&str>) -> ElabResult {
         self.build_file_scopes();
 
         let entry_file = self.program.entry_file;
@@ -197,24 +207,45 @@ impl<'a> Elaborator<'a> {
         };
 
         let mut top_indices: Vec<usize> = Vec::new();
-        for (idx, item) in entry_unit.ast.items.iter().enumerate() {
-            if let TopLevelItem::Module(m) = item
-                && m.is_top
-            {
-                top_indices.push(idx);
+        if let Some(target_name) = top_override {
+            for (idx, item) in entry_unit.ast.items.iter().enumerate() {
+                if let TopLevelItem::Module(m) = item
+                    && m.name.name == target_name
+                {
+                    top_indices.push(idx);
+                }
             }
-        }
+            if top_indices.is_empty() {
+                self.emit_error(
+                    "unknown_top_module",
+                    Span::point(entry_file, 0),
+                    format!("No module named `{target_name}` found in the entry file."),
+                );
+                return ElabResult {
+                    design: None,
+                    diagnostics: self.diagnostics,
+                };
+            }
+        } else {
+            for (idx, item) in entry_unit.ast.items.iter().enumerate() {
+                if let TopLevelItem::Module(m) = item
+                    && m.is_top
+                {
+                    top_indices.push(idx);
+                }
+            }
 
-        if top_indices.is_empty() {
-            self.emit_error(
-                "no_top_module",
-                Span::point(entry_file, 0),
-                "No `@top` module found in the entry file.",
-            );
-            return ElabResult {
-                design: None,
-                diagnostics: self.diagnostics,
-            };
+            if top_indices.is_empty() {
+                self.emit_error(
+                    "no_top_module",
+                    Span::point(entry_file, 0),
+                    "No `@top` module found in the entry file.",
+                );
+                return ElabResult {
+                    design: None,
+                    diagnostics: self.diagnostics,
+                };
+            }
         }
 
         // Pre-reserve all local `@top` module names (both exact and sanitized) so specialized

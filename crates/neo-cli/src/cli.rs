@@ -4,11 +4,14 @@ use std::path::{Component, Path, PathBuf};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use neo_diag::{Diagnostic, DiagnosticFormatter, SourceDb};
+use neo_diag::{Diagnostic, DiagnosticFormatter, Severity, SourceDb};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
-use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv};
-use neo_workspace::{PhysicalSourceProvider, Workspace, normalize_lexical_path};
+use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
+use neo_workspace::{
+    MANIFEST_FILE_NAME, PhysicalSourceProvider, Workspace, normalize_lexical_path,
+};
+use serde_json::json;
 
 /// Neo hardware description language compiler and LSP server.
 #[derive(Debug, Parser)]
@@ -28,6 +31,8 @@ pub enum Command {
     Check(CheckArgs),
     /// Elaborate and compile a Neo project or file to hardware artifacts.
     Build(BuildArgs),
+    /// Initialize a new Neo project with `neo.toml` and `src/main.neo`.
+    Init(InitArgs),
     /// Start the Neo Language Server Protocol (LSP) server over stdio.
     Lsp(LspArgs),
 }
@@ -37,6 +42,12 @@ pub enum ColorChoice {
     Auto,
     Always,
     Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MessageFormat {
+    Human,
+    Json,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -67,6 +78,17 @@ pub struct LspArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Directory in which to create the new Neo project (defaults to current directory).
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Overwrite existing `neo.toml` and `src/main.neo` files if present.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct CheckArgs {
     /// Path to a Neo project directory, `neo.toml`, or `.neo` source file.
     #[arg(default_value = ".")]
@@ -79,6 +101,22 @@ pub struct CheckArgs {
     /// Control ANSI color output for diagnostics.
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
+
+    /// Diagnostic output format (`human` or `json` newline-delimited JSON).
+    #[arg(long, value_enum, default_value_t = MessageFormat::Human)]
+    pub message_format: MessageFormat,
+
+    /// Fail with a non-zero exit code if any warning diagnostics are emitted.
+    #[arg(long)]
+    pub deny_warnings: bool,
+
+    /// Per-query Z3 solver timeout in milliseconds.
+    #[arg(long, value_name = "MS", default_value_t = 2000)]
+    pub z3_timeout: u32,
+
+    /// Optional Z3 solver resource limit per query.
+    #[arg(long, value_name = "N")]
+    pub z3_rlimit: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -95,13 +133,37 @@ pub struct BuildArgs {
     #[arg(long, value_enum, default_value_t = BuildFormat::Sv)]
     pub format: BuildFormat,
 
-    /// Output file or existing directory (defaults to stdout).
+    /// Output file or directory (defaults to stdout; trailing `/` creates a directory).
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
+
+    /// Elaborate a specific module in the entry file as the top module (overrides `@top`).
+    #[arg(long, value_name = "MODULE")]
+    pub top: Option<String>,
+
+    /// Emit one `.sv` file per module into `--out <DIR>` (requires `--format sv` and `--out`).
+    #[arg(long)]
+    pub split_files: bool,
 
     /// Control ANSI color output for diagnostics.
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
+
+    /// Diagnostic output format (`human` or `json` newline-delimited JSON).
+    #[arg(long, value_enum, default_value_t = MessageFormat::Human)]
+    pub message_format: MessageFormat,
+
+    /// Fail with a non-zero exit code if any warning diagnostics are emitted.
+    #[arg(long)]
+    pub deny_warnings: bool,
+
+    /// Per-query Z3 solver timeout in milliseconds.
+    #[arg(long, value_name = "MS", default_value_t = 2000)]
+    pub z3_timeout: u32,
+
+    /// Optional Z3 solver resource limit per query.
+    #[arg(long, value_name = "N")]
+    pub z3_rlimit: Option<u32>,
 }
 
 /// Executes the `neo` CLI with the given arguments and output writers, returning a process exit code.
@@ -130,6 +192,7 @@ where
     match cli.command {
         Command::Check(check_args) => run_check(&check_args, &mut stderr),
         Command::Build(build_args) => run_build(&build_args, &mut stdout, &mut stderr),
+        Command::Init(init_args) => run_init(&init_args, &mut stdout, &mut stderr),
         Command::Lsp(_) => {
             let reader = BufReader::new(std::io::stdin());
             match crate::lsp::run_lsp_io_with_exit_code(reader, stdout) {
@@ -193,13 +256,139 @@ fn write_diagnostics<W: Write>(
     diags: &[Diagnostic],
     workspace: &Workspace,
     use_color: bool,
+    format: MessageFormat,
 ) {
     if diags.is_empty() {
         return;
     }
     let display_db = source_db_with_cwd_relative_paths(workspace.source_db());
-    let formatted = DiagnosticFormatter::new(use_color).format_all(diags, &display_db);
-    let _ = write!(stderr, "{formatted}");
+    match format {
+        MessageFormat::Human => {
+            let formatted = DiagnosticFormatter::new(use_color).format_all(diags, &display_db);
+            let _ = write!(stderr, "{formatted}");
+        }
+        MessageFormat::Json => {
+            for diag in diags {
+                let (file_name, start_line, start_col, end_line, end_col) =
+                    if let Some(sf) = display_db.get(diag.span.file) {
+                        let s = sf.line_col(diag.span.start);
+                        let e = sf.line_col(diag.span.end.max(diag.span.start));
+                        (sf.name.as_str(), s.line + 1, s.col + 1, e.line + 1, e.col + 1)
+                    } else {
+                        ("<unknown>", 1, 1, 1, 1)
+                    };
+                let related: Vec<serde_json::Value> = diag
+                    .related
+                    .iter()
+                    .map(|rel| {
+                        let (rf, rl, rc) = if let Some(sf) = display_db.get(rel.span.file) {
+                            let s = sf.line_col(rel.span.start);
+                            (sf.name.as_str(), s.line + 1, s.col + 1)
+                        } else {
+                            ("<unknown>", 1, 1)
+                        };
+                        json!({
+                            "file": rf,
+                            "line": rl,
+                            "col": rc,
+                            "message": rel.message,
+                        })
+                    })
+                    .collect();
+                let record = json!({
+                    "severity": diag.severity.label(),
+                    "code": diag.code,
+                    "message": diag.message,
+                    "file": file_name,
+                    "line": start_line,
+                    "col": start_col,
+                    "end_line": end_line,
+                    "end_col": end_col,
+                    "related": related,
+                });
+                let _ = writeln!(stderr, "{record}");
+            }
+        }
+    }
+}
+
+fn has_blocking_diagnostics(diags: &[Diagnostic], deny_warnings: bool) -> bool {
+    diags.iter().any(|d| {
+        d.severity == Severity::Error || (deny_warnings && d.severity == Severity::Warning)
+    })
+}
+
+fn run_init<W1: Write, W2: Write>(args: &InitArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
+    let project_dir = &args.path;
+    let manifest_path = project_dir.join(MANIFEST_FILE_NAME);
+    let src_dir = project_dir.join("src");
+    let main_path = src_dir.join("main.neo");
+
+    if !args.force {
+        if manifest_path.exists() {
+            let _ = writeln!(
+                stderr,
+                "error: `{}` already exists (pass `--force` to overwrite)",
+                manifest_path.display()
+            );
+            return 1;
+        }
+        if main_path.exists() {
+            let _ = writeln!(
+                stderr,
+                "error: `{}` already exists (pass `--force` to overwrite)",
+                main_path.display()
+            );
+            return 1;
+        }
+    }
+
+    if let Err(err) = std::fs::create_dir_all(&src_dir) {
+        let _ = writeln!(
+            stderr,
+            "error: failed to create directory `{}`: {err}",
+            src_dir.display()
+        );
+        return 1;
+    }
+
+    let manifest_content = "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n";
+    let main_content = concat!(
+        "@top\n",
+        "module Top(t: Timing) {\n",
+        "  input a(t): Int(8),\n",
+        "  input b(t): Int(8),\n",
+        "  output sum(t): Int(8),\n",
+        "} {\n",
+        "  assign sum = a + b;\n",
+        "}\n",
+    );
+
+    if let Err(err) = std::fs::write(&manifest_path, manifest_content) {
+        let _ = writeln!(
+            stderr,
+            "error: failed to write `{}`: {err}",
+            manifest_path.display()
+        );
+        return 1;
+    }
+    if let Err(err) = std::fs::write(&main_path, main_content) {
+        let _ = writeln!(
+            stderr,
+            "error: failed to write `{}`: {err}",
+            main_path.display()
+        );
+        return 1;
+    }
+
+    let _ = writeln!(
+        stdout,
+        "Initialized Neo project in `{}` ({}, {})",
+        project_dir.display(),
+        manifest_path.display(),
+        main_path.display()
+    );
+    0
 }
 
 fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
@@ -219,16 +408,44 @@ fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
     let checked = neo_check::check_program_with_options(
         &program,
         &neo_check::CheckOptions {
+            z3_timeout_ms: args.z3_timeout,
+            z3_rlimit: args.z3_rlimit,
             collect_ide_info: false,
-            ..neo_check::CheckOptions::default()
         },
     );
-    write_diagnostics(stderr, &checked.diagnostics, &workspace, use_color);
+    write_diagnostics(
+        stderr,
+        &checked.diagnostics,
+        &workspace,
+        use_color,
+        args.message_format,
+    );
 
-    if checked.has_errors() { 1 } else { 0 }
+    if has_blocking_diagnostics(&checked.diagnostics, args.deny_warnings) {
+        1
+    } else {
+        0
+    }
 }
 
 fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
+    if args.split_files {
+        if args.format != BuildFormat::Sv {
+            let _ = writeln!(
+                stderr,
+                "error: `--split-files` is only supported with `--format sv`"
+            );
+            return 1;
+        }
+        if args.out.is_none() {
+            let _ = writeln!(
+                stderr,
+                "error: `--split-files` requires `--out <DIR>`"
+            );
+            return 1;
+        }
+    }
+
     let use_color = should_use_color(args.color);
     let provider = PhysicalSourceProvider::new();
     let mut workspace = Workspace::new();
@@ -245,22 +462,76 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
     let checked = neo_check::check_program_with_options(
         &program,
         &neo_check::CheckOptions {
+            z3_timeout_ms: args.z3_timeout,
+            z3_rlimit: args.z3_rlimit,
             collect_ide_info: false,
-            ..neo_check::CheckOptions::default()
         },
     );
-    write_diagnostics(stderr, &checked.diagnostics, &workspace, use_color);
-    if checked.has_errors() {
+    write_diagnostics(
+        stderr,
+        &checked.diagnostics,
+        &workspace,
+        use_color,
+        args.message_format,
+    );
+    if has_blocking_diagnostics(&checked.diagnostics, args.deny_warnings) {
         return 1;
     }
 
-    let elab = neo_elab::elaborate(&program, &checked);
-    write_diagnostics(stderr, &elab.diagnostics, &workspace, use_color);
+    let elab = neo_elab::elaborate_with_top(&program, &checked, args.top.as_deref());
+    write_diagnostics(
+        stderr,
+        &elab.diagnostics,
+        &workspace,
+        use_color,
+        args.message_format,
+    );
     let Some(design) = elab.design else {
         return 1;
     };
-    if Diagnostic::has_errors(&elab.diagnostics) {
+    if has_blocking_diagnostics(&elab.diagnostics, args.deny_warnings) {
         return 1;
+    }
+
+    if args.split_files {
+        let out_dir = args.out.as_ref().expect("checked above");
+        if out_dir.is_file() {
+            let _ = writeln!(
+                stderr,
+                "error: `--split-files` output path `{}` is an existing file, expected a directory",
+                out_dir.display()
+            );
+            return 1;
+        }
+        if let Err(err) = std::fs::create_dir_all(out_dir) {
+            let _ = writeln!(
+                stderr,
+                "error: failed to create output directory `{}`: {err}",
+                out_dir.display()
+            );
+            return 1;
+        }
+        let units = emit_sv_split(&design, &SvOptions::default());
+        for (mod_name, sv_code) in units {
+            let dest = out_dir.join(format!("{mod_name}.sv"));
+            if would_overwrite_input_source(&dest, &program) {
+                let _ = writeln!(
+                    stderr,
+                    "error: refusing to overwrite input source file `{}`",
+                    dest.display()
+                );
+                return 1;
+            }
+            if let Err(err) = std::fs::write(&dest, sv_code.as_bytes()) {
+                let _ = writeln!(
+                    stderr,
+                    "error: failed to write output file `{}`: {err}",
+                    dest.display()
+                );
+                return 1;
+            }
+        }
+        return 0;
     }
 
     let artifact = match args.format {
