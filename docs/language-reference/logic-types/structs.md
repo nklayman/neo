@@ -66,4 +66,4 @@ module PassPair (
 endmodule
 ```
 
-In FIRRTL (`--format firrtl`), partial field assignments (e.g., `assign out.a = ...; assign out.b = ...;`) are automatically combined via `neo-firrtl`'s partial-LValue bit splitter. In ROHD stubs (`--format rohd-stub`), `neo-sv` also emits Dart helper methods for LSB-first packing/unpacking of struct ports.
+In FIRRTL (`--format firrtl`), partial field assignments (e.g., `assign out.a = ...; assign out.b = ...;`) are automatically combined via `neo-firrtl`'s partial-LValue bit splitter. In ROHD stubs (`--format rohd-stub`), `neo-sv` also emits Dart helper classes for LSB-first packing of struct ports.

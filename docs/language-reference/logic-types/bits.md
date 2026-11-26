@@ -20,13 +20,13 @@
 
 | Operator | Operands | Result Type | Semantics |
 | --- | --- | --- | --- |
-| `&`, `\|`, `^` | Equal-width `Bits(w)` / `Int(w)` | `Bits(w)` | Bitwise AND, OR, XOR |
+| `&`, `\|`, `^` | Equal-width `Bits(w)` / `Int(w)` | `Int(w)` if both operands are `Int(w)`, else `Bits(w)` | Bitwise AND, OR, XOR |
 | `==`, `!=` | Equal-width `Bits(w)` / `Int(w)` | `Bits(1)` | Bitwise equality / inequality |
 | `&&`, `\|\|` | `Bits(1)` / `Int(1)` | `Bits(1)` | 1-bit logical AND / OR |
-| `<<` | `Bits(w)` << `Bits(s)` / `Int(s)` | `Bits(w)` | Logical left shift |
-| `>>` | `Bits(w)` >> `Bits(s)` / `Int(s)` | `Bits(w)` | Logical right shift (zero-fill) |
-| `>>>` | `Bits(w)` >>> `Bits(s)` / `Int(s)` | `Bits(w)` | Arithmetic right shift (sign-extend MSB) |
-| `##` | `Bits(w1)` ## `Bits(w2)` | `Bits(w1 + w2)` | MSB-first concatenation (`lhs` in upper bits, `rhs` in lower bits) |
+| `<<` | `Bits(w)` / `Int(w)` << `Bits(s)` / `Int(s)` | `Int(w)` if both operands are `Int`, else `Bits(w)` | Logical left shift |
+| `>>` | `Bits(w)` / `Int(w)` >> `Bits(s)` / `Int(s)` | `Int(w)` if both operands are `Int`, else `Bits(w)` | Logical right shift (zero-fill) |
+| `>>>` | `Bits(w)` / `Int(w)` >>> `Bits(s)` / `Int(s)` | `Int(w)` if both operands are `Int`, else `Bits(w)` | Arithmetic right shift (sign-extend MSB) |
+| `##` | `Bits(w1)` / `Int(w1)` ## `Bits(w2)` / `Int(w2)` | `Int(w1 + w2)` if both operands are `Int`, else `Bits(w1 + w2)` | MSB-first concatenation (`lhs` in upper bits, `rhs` in lower bits) |
 
 All binary operators join their operand timings via LUB in the timing lattice.
 

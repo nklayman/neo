@@ -24,7 +24,7 @@ Note on bit selection: selecting more than 1 bit from an `Int` produces `Int(res
 
 ## Methods
 
-`Int(w)` supports all `Bits(w)` methods (`.asInt()`, `.zextend(w2)`, `.repeat(n)`, `.castTo(T)`) plus:
+`Int(w)` supports all `Bits(w)` methods (`.asInt()`, `.zextend(w2)` -> `Int(w2)`, `.repeat(n)` -> `Int(w * n)`, `.castTo(T)`) plus:
 
 - `x.sextend(w2: UInt)` -> `Int(w2)`: Sign-extends `x` to width `w2` (Z3 verifies `w >= 1` and `w2 >= w`).
 - `x.slt(other: Int(w))` -> `Bits(1)`: Signed less-than comparison (`$signed(x) < $signed(other)`). Requires `w >= 1`.

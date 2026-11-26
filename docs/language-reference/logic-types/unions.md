@@ -82,6 +82,6 @@ module UnionMux(t: Timing) {
 
 In `neo-ir` and SystemVerilog:
 
-- `in` has width `2 + 32 = 34` bits: `in[1:0]` is the tag (`A = 0`, `B = 1`, `C = 2`) and `in[33:2]` is the data region (`B`'s payload is `in[33:2]`, `C`'s 1-bit payload is `in[2:2]`).
+- `in` has width `2 + 32 = 34` bits: `in[1:0]` is the tag (`A = 0`, `B = 1`, `C = 2`) and `in[33:2]` is the data region (`B`'s payload is `in[33:2]`, `C`'s 1-bit payload is `in[2]`).
 - `match` lowers to a `case (in[1:0])` block inside `always_comb`.
 - Because `UnionMux` has no sequential logic, no `__defaultClock` port is emitted.

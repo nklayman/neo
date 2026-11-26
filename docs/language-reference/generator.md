@@ -4,7 +4,7 @@ When `neo check` reports zero errors, `neo build` runs the monomorphizing elabor
 
 ## Monomorphizing Elaboration (`neo-elab`)
 
-1. **Entry Points**: The elaborator finds all `@top` modules in the entry file. A `@top` module may have either zero parameters or a single `Timing` parameter (such as `@top module Top(t: Timing)`).
+1. **Entry Points**: The elaborator finds all `@top` modules in the entry file (or the single module specified via `--top <MODULE>`). A `@top` module may take zero or more `Timing` parameters (such as `@top module Top(t: Timing)` or `@top module Dual(t_a: Timing, t_b: Timing)`).
 2. **Specialization & Caching**: Every module instantiation `mod u = Sub(arg0, arg1, ...)` evaluates its compile-time arguments concretely and caches the resulting IR module keyed by `(file_id, item_idx, concrete_args)`. Identical specializations share a single generated module definition; distinct parameter sets receive deterministic mangled names.
 3. **Type Flattening (LSB-First)**: Composite types (`Struct`, `Tuple`, `Array`, `Union`, `Option`) are lowered to concrete packed bit vectors with well-defined bit slices:
    - `Struct`, `Tuple`, `Array`: **LSB-first** (`field_0` / `.0` / `[0]` at bit `0`).
@@ -43,4 +43,12 @@ For teams using [Intel's ROHD](https://intel.github.io/rohd-website/) for simula
 
 - Adds matching `addInput` / `addOutput` bindings with exact bit widths and Dart output getters.
 - Includes doc comments documenting the exact LSB-first bit layout of every port.
-- Generates helper methods for packing and unpacking `Struct`-typed ports in Dart.
+- Generates helper classes (`<Struct>Helper.pack<Struct>(...)`) for LSB-first packing of `Struct`-typed ports in Dart.
+
+## CLI Build Options
+
+- `--top <MODULE>`: Elaborate a specific module in the entry file as the top module (overriding `@top`).
+- `--split-files`: With `--format sv --out <DIR>`, emit one `<Module>.sv` file per elaborated module.
+- `--message-format json`: Emit newline-delimited JSON diagnostics for CI and tooling integration.
+- `--deny-warnings`: Fail with a non-zero exit code if any warnings are emitted.
+- `--z3-timeout <MS>` / `--z3-rlimit <N>`: Tune per-query Z3 solver limits.

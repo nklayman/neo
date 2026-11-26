@@ -14,14 +14,22 @@ cargo build --release --bin neo
 
 ## Usage
 ```bash
+# Scaffold a new Neo project (neo.toml + src/main.neo)
+cargo run --bin neo -- init my-project
+
 # Type-, width-, and timing-check a file or neo.toml project
 cargo run --bin neo -- check examples/simple/imports/src/main.neo
+cargo run --bin neo -- check examples/advanced/alu_pipeline/alu_pipeline.neo --deny-warnings --message-format json
 
 # Build SystemVerilog (default), FIRRTL 3.3.0, Concrete HW-IR JSON, or ROHD Dart stubs
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv --split-files --out build/
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format firrtl
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format ir
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format rohd-stub
+
+# Override @top selection or tune Z3 solver limits
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --top Top --z3-timeout 5000
 
 # Start the Language Server (stdio JSON-RPC 2.0)
 cargo run --bin neo -- lsp

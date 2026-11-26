@@ -47,10 +47,15 @@ comb {
 }
 ```
 
-Neo enforces two strict safety rules in `comb` blocks:
+Neo enforces three strict safety rules in `comb` blocks:
 
 1. **Single assignment**: Every signal (or disjoint struct field / tuple element / bit slice / array index) may be assigned at most once across the module. Double-driving any signal is a compile-time error (`multi_assignment`).
 2. **Consistent branch assignments (latch prevention)**: Every branch of an `if`, `case`, or `match` inside `comb` must assign the exact same set of signals, and every `if` inside `comb` must have an `else` branch. Missing assignments in a branch are rejected (`inconsistent_conditional_assignments`), guaranteeing latch-free combinational hardware.
+3. **Write-before-read ordering**: Within a `comb` block, reading a signal and then assigning to it later in the same block is rejected (`comb_read_before_write`).
+
+### Partial-Order Operator Precedence
+
+Neo intentionally uses a **partial-order precedence** parser to avoid subtle hardware operator bugs. Standard hierarchies (`*`/`/`/`%` over `+`/`-`, arithmetic/bitwise/shift over comparisons `<`/`==`, and comparisons over `&&`/`||`) bind automatically, while ambiguous combinations—such as mixing `&`, `|`, and `^` with each other or with `+`/`-`, or mixing `&&` with `||`—require explicit parentheses (`ambiguous_operator_precedence`).
 
 ## Sequential Blocks (`seq` and `seq clk`)
 
@@ -78,7 +83,7 @@ Key `seq` semantics:
 
 - **+1 cycle advancement**: Assigning a value of timing `t` to a non-local register target inside `seq` advances the timing by `+1` cycle, matching a target of timing `t + 1`.
 - **Optional `else` for hold**: Unlike `comb`, an `if` inside `seq` may omit `else` (or assign different subsets of registers across branches); unassigned registers naturally retain their state.
-- **`seq`-local combinational temporaries**: A `logic` variable declared *inside* a `seq` block behaves as a combinational temporary (no `+1` cycle delay), making intermediate calculations easy to express without introducing extra pipeline registers:
+- **`seq`-local combinational temporaries**: A `logic` variable declared *inside* a `seq` block behaves as a combinational temporary (no `+1` cycle delay), making intermediate calculations easy to express without introducing extra pipeline registers. If an uninitialized `seq`-local is written conditionally (e.g., in an `if` without `else`), it deterministically defaults to `0` when the branch is not taken (matching both SystemVerilog and FIRRTL backends):
 
 ```neo
 seq {

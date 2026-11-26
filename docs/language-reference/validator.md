@@ -9,7 +9,7 @@ If a module passes `neo check` with zero errors, **every** valid instantiation o
 ### 1. Parameter Invariants & Checked Arithmetic
 
 - `UInt` parameters are assumed `>= 0`; `Pos` parameters are assumed `>= 1` and checked at every call site (`argument_invariant_error`).
-- `where` clauses on `module`, `struct`, `union`, and `interface` declarations are assumed inside the body and proved at every instantiation site (`argument_invariant_error`, with related span pointing to the invariant).
+- `where` clauses on `module`, `struct`, `union`, and `interface` declarations are assumed inside the body (rejecting contradictory clauses via `unsatisfiable_where_clause`) and proved at every instantiation site (`argument_invariant_error`, with related span pointing to the invariant).
 - `UInt` subtraction checks `a >= b` (`uint_underflow`); `/` and `%` check `b >= 1` (`division_by_zero`).
 - `clog2(n)` requires `n >= 1` (`invalid_argument`) and asserts Z3 ground axioms (`n <= 2^clog2(n)`, monotonicity, exact small values) so downstream width proofs succeed automatically.
 
@@ -20,7 +20,7 @@ If a module passes `neo check` with zero errors, **every** valid instantiation o
 - Sized constants (`v#w`, `n.toBits(w)`, `n.toInt(w)`) reject values that exceed (or cannot be proved to fit in) `w` bits (`truncated_constant` / `possible_truncated_constant`).
 - Hardware `Int(w)` division `/` and modulo `%` reject constant zero divisors (`division_by_zero`).
 - `.castTo(T)` verifies equal total bit width via Z3.
-- Struct getters reject direct and mutual recursion cycles (`recursive_getter`).
+- Struct getters reject direct and mutual recursion cycles (`recursive_getter`), recursive type/module definitions are rejected (`recursive_type`, `recursive_module`), enum declarations validate non-emptiness (`empty_enum`), unique discriminants (`duplicate_enum_value`), and 64-bit bounds (`enum_value_out_of_range`), and user declarations cannot shadow `__defaultClock` (`reserved_identifier`).
 
 ### 3. Array & Bit-Select Bounds
 
@@ -31,9 +31,9 @@ If a module passes `neo check` with zero errors, **every** valid instantiation o
 ### 4. Single Assignment & Latch Prevention
 
 - Each hardware location (whole signal, struct field, tuple element, array element, or bit slice) may be assigned at most once (`multi_assignment`), with Z3 verifying disjointness of symbolic array indices and bit ranges.
-- Inside `comb` blocks, every branch of an `if`, `case`, or `match` must assign the exact same set of targets, and `if` must have an `else` (`inconsistent_conditional_assignments`).
-- Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value), while `seq`-local `logic` signals act as combinational temporaries.
-- Nested logic blocks (`assign`/`comb`/`seq` inside one another) are rejected (`nested_logic_block`).
+- Inside `comb` blocks, every branch of an `if`, `case`, or `match` must assign the exact same set of targets, `if` must have an `else` (`inconsistent_conditional_assignments`), and reading a signal before writing it in the same block is rejected (`comb_read_before_write`).
+- Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value), while `seq`-local `logic` signals act as combinational temporaries (defaulting to `0` when written conditionally).
+- Nested logic blocks (`assign`/`comb`/`seq` inside one another) are rejected (`nested_logic_block`), and unused `#[...]` logic-function captures emit `unused_logic_fn_assign`.
 
 ### 5. Timing & Clock-Domain Crossing (CDC)
 
