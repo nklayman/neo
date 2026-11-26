@@ -9,8 +9,9 @@ use neo_workspace::LoadedProgram;
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
 use crate::assign::AssignTracker;
+use crate::module::ModuleSink;
 use crate::scope::Scope;
-use crate::timing::TimingVal;
+use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg, TypeWidthResolver,
 };
@@ -109,8 +110,13 @@ pub(crate) struct Checker<'a> {
     pub(crate) next_generic: u32,
     pub(crate) next_signal_id: u32,
     pub(crate) next_inst_id: u32,
+    pub(crate) next_clock_id: u32,
+    pub(crate) clock_names: HashMap<u32, String>,
     pub(crate) active_getters: HashSet<(DeclId, String)>,
     pub(crate) active_module_assigns: Option<AssignTracker>,
+    pub(crate) active_module_sinks: Vec<ModuleSink>,
+    pub(crate) active_seq_clock: Option<ClockDomain>,
+    pub(crate) in_assign_lhs: bool,
     pub(crate) in_logic_block: bool,
 }
 
@@ -133,8 +139,13 @@ impl<'a> Checker<'a> {
             next_generic: 0,
             next_signal_id: 0,
             next_inst_id: 0,
+            next_clock_id: 0,
+            clock_names: HashMap::new(),
             active_getters: HashSet::new(),
             active_module_assigns: None,
+            active_module_sinks: Vec::new(),
+            active_seq_clock: None,
+            in_assign_lhs: false,
             in_logic_block: false,
         }
     }
@@ -172,6 +183,22 @@ impl<'a> Checker<'a> {
         let id = self.next_inst_id;
         self.next_inst_id += 1;
         id
+    }
+
+    pub(crate) fn fresh_clock_id(&mut self, name: impl Into<String>) -> u32 {
+        let id = self.next_clock_id;
+        self.next_clock_id += 1;
+        self.clock_names.insert(id, name.into());
+        id
+    }
+
+    pub(crate) fn clock_domain_for_id(&self, id: u32) -> ClockDomain {
+        let name = self
+            .clock_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("clk#{id}"));
+        ClockDomain::Signal { id, name }
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
@@ -488,7 +515,9 @@ impl<'a> Checker<'a> {
     pub(crate) fn resolve_timing_expr(&mut self, expr: &neo_syntax::TimingExpr, scope: &Scope) -> TimingVal {
         match expr {
             neo_syntax::TimingExpr::Constant(_) => TimingVal::Constant,
-            neo_syntax::TimingExpr::Dynamic(_) => TimingVal::Dynamic,
+            neo_syntax::TimingExpr::Dynamic(_) => TimingVal::Dynamic {
+                clock: ClockDomain::Any,
+            },
             neo_syntax::TimingExpr::SingleCycle { expr, span } => {
                 match self.eval_expr(expr, scope, None) {
                     MetaVal::Timing(t) => t,

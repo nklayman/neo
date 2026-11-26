@@ -120,6 +120,7 @@ impl<'a> Elaborator<'a> {
         scope.insert("Tuple", Val::Builtin(Builtin::Tuple));
         scope.insert("clog2", Val::Builtin(Builtin::Clog2));
         scope.insert("Timing", Val::Builtin(Builtin::Timing));
+        scope.insert("Dynamic", Val::Builtin(Builtin::Dynamic));
         scope.insert("Reg", Val::Builtin(Builtin::Reg));
         scope.insert("true", Val::Bool(true));
         scope.insert("false", Val::Bool(false));

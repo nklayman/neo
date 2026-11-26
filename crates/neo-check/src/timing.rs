@@ -2,15 +2,70 @@ use std::fmt;
 
 use neo_z3::{IntExpr, Validity, Z3Solver};
 
+/// Clock domain associated with a signal's timing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ClockDomain {
+    /// The module's implicit `__defaultClock`.
+    Default,
+    /// A specific `Clock`-typed port or wire in the current module.
+    Signal { id: u32, name: String },
+    /// Unclocked or domain-polymorphic timing (`(*)` dynamic signals or symbolic `t: Timing` params).
+    Any,
+}
+
+impl ClockDomain {
+    /// Returns `true` if two clock domains are compatible (`Any` matches any domain; otherwise identical).
+    pub fn compatible(a: &Self, b: &Self) -> bool {
+        match (a, b) {
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::Default, Self::Default) => true,
+            (Self::Signal { id: id1, .. }, Self::Signal { id: id2, .. }) => id1 == id2,
+            _ => false,
+        }
+    }
+
+    /// Merges two compatible clock domains, preferring a concrete domain over `Any`.
+    /// Returns `None` if the domains are incompatible.
+    pub fn merge(a: &Self, b: &Self) -> Option<Self> {
+        match (a, b) {
+            (Self::Any, other) | (other, Self::Any) => Some(other.clone()),
+            (Self::Default, Self::Default) => Some(Self::Default),
+            (Self::Signal { id: id1, name }, Self::Signal { id: id2, .. }) if id1 == id2 => {
+                Some(Self::Signal {
+                    id: *id1,
+                    name: name.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ClockDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => write!(f, "__defaultClock"),
+            Self::Signal { name, .. } => write!(f, "{name}"),
+            Self::Any => write!(f, "*"),
+        }
+    }
+}
+
 /// Symbolic cycle-accurate timing value in Neo's timing lattice.
 ///
-/// Lattice order: `Constant <= SingleCycle(trigger, offset) <= Dynamic`.
+/// Lattice order: `Constant <= SingleCycle(trigger, offset, clock) <= Dynamic(clock)`.
 /// `Invalid` is an error-recovery poison value compatible with all timings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimingVal {
     Constant,
-    Dynamic,
-    SingleCycle { trigger: u32, offset: IntExpr },
+    Dynamic {
+        clock: ClockDomain,
+    },
+    SingleCycle {
+        trigger: u32,
+        offset: IntExpr,
+        clock: ClockDomain,
+    },
     Invalid,
 }
 
@@ -18,28 +73,78 @@ pub enum TimingVal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimingJoin {
     Joined(TimingVal),
+    ClockMismatch { lhs: ClockDomain, rhs: ClockDomain },
     Mismatch,
     Unknown,
 }
 
+/// Result of checking whether a target timing can be assigned from a source timing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimingAssign {
+    Ok,
+    ClockMismatch {
+        target: ClockDomain,
+        source: ClockDomain,
+    },
+    TimingMismatch,
+    Unknown,
+}
+
 impl TimingVal {
+    /// Returns the clock domain of this timing, or `None` for `Constant`/`Invalid`.
+    pub fn clock_domain(&self) -> Option<&ClockDomain> {
+        match self {
+            Self::Constant | Self::Invalid => None,
+            Self::Dynamic { clock } | Self::SingleCycle { clock, .. } => Some(clock),
+        }
+    }
+
+    /// Returns a copy of this timing with its clock domain replaced (no-op for `Constant`/`Invalid`).
+    pub fn with_clock(&self, clock: ClockDomain) -> Self {
+        match self {
+            Self::Constant => Self::Constant,
+            Self::Invalid => Self::Invalid,
+            Self::Dynamic { .. } => Self::Dynamic { clock },
+            Self::SingleCycle {
+                trigger, offset, ..
+            } => Self::SingleCycle {
+                trigger: *trigger,
+                offset: offset.clone(),
+                clock,
+            },
+        }
+    }
+
+    /// Formats this timing along with its clock domain for diagnostics and hover display.
+    pub fn display_with_clock(&self) -> String {
+        self.to_string()
+    }
+
     /// Checks symbolic equality between two timings.
     pub fn eq_with_solver(&self, other: &Self, solver: &Z3Solver) -> Validity {
         match (self, other) {
             (Self::Invalid, _) | (_, Self::Invalid) => Validity::Valid,
             (Self::Constant, Self::Constant) => Validity::Valid,
-            (Self::Dynamic, Self::Dynamic) => Validity::Valid,
+            (Self::Dynamic { clock: c1 }, Self::Dynamic { clock: c2 }) => {
+                if ClockDomain::compatible(c1, c2) {
+                    Validity::Valid
+                } else {
+                    Validity::Invalid
+                }
+            }
             (
                 Self::SingleCycle {
                     trigger: t1,
                     offset: o1,
+                    clock: c1,
                 },
                 Self::SingleCycle {
                     trigger: t2,
                     offset: o2,
+                    clock: c2,
                 },
             ) => {
-                if t1 == t2 {
+                if t1 == t2 && ClockDomain::compatible(c1, c2) {
                     solver.check_validity(&o1.eq(o2))
                 } else {
                     Validity::Invalid
@@ -53,83 +158,135 @@ impl TimingVal {
     ///
     /// Rules:
     /// - `Invalid` accepts and is accepted by anything (suppresses cascades).
-    /// - `Dynamic` accepts any timing.
-    /// - `Constant` accepts only `Constant`.
-    /// - `SingleCycle(t1, o1)` accepts `Constant`, or `SingleCycle(t2, o2)` when `t1 == t2`
-    ///   and Z3 proves `o1 == o2`. `SingleCycle <- Dynamic` is forbidden.
-    pub fn can_assign_from(&self, source: &Self, solver: &Z3Solver) -> Validity {
+    /// - `Constant` is accepted by any timing in any clock domain.
+    /// - `Constant` target accepts only `Constant`.
+    /// - Non-constant signals must have compatible clock domains (else [`TimingAssign::ClockMismatch`]).
+    /// - `Dynamic` accepts any timing in a compatible clock domain.
+    /// - `SingleCycle(t1, o1, c1)` accepts `Constant`, or `SingleCycle(t2, o2, c2)` when `t1 == t2`,
+    ///   `c1` and `c2` are compatible, and Z3 proves `o1 == o2`. `SingleCycle <- Dynamic` is forbidden.
+    pub fn can_assign_from(&self, source: &Self, solver: &Z3Solver) -> TimingAssign {
         match (self, source) {
-            (Self::Invalid, _) | (_, Self::Invalid) => Validity::Valid,
-            (Self::Dynamic, _) => Validity::Valid,
-            (Self::Constant, Self::Constant) => Validity::Valid,
-            (Self::Constant, _) => Validity::Invalid,
-            (Self::SingleCycle { .. }, Self::Constant) => Validity::Valid,
-            (
-                Self::SingleCycle {
-                    trigger: t1,
-                    offset: o1,
-                },
-                Self::SingleCycle {
-                    trigger: t2,
-                    offset: o2,
-                },
-            ) => {
-                if t1 == t2 {
-                    solver.check_validity(&o1.eq(o2))
-                } else {
-                    Validity::Invalid
+            (Self::Invalid, _) | (_, Self::Invalid) => TimingAssign::Ok,
+            (Self::Constant, Self::Constant) => TimingAssign::Ok,
+            (Self::Constant, _) => TimingAssign::TimingMismatch,
+            (_, Self::Constant) => TimingAssign::Ok,
+            (target, src) => {
+                if let (Some(tc), Some(sc)) = (target.clock_domain(), src.clock_domain())
+                    && !ClockDomain::compatible(tc, sc)
+                {
+                    return TimingAssign::ClockMismatch {
+                        target: tc.clone(),
+                        source: sc.clone(),
+                    };
+                }
+                match (target, src) {
+                    (Self::Dynamic { .. }, _) => TimingAssign::Ok,
+                    (
+                        Self::SingleCycle {
+                            trigger: t1,
+                            offset: o1,
+                            ..
+                        },
+                        Self::SingleCycle {
+                            trigger: t2,
+                            offset: o2,
+                            ..
+                        },
+                    ) => {
+                        if t1 == t2 {
+                            match solver.check_validity(&o1.eq(o2)) {
+                                Validity::Valid => TimingAssign::Ok,
+                                Validity::Invalid => TimingAssign::TimingMismatch,
+                                Validity::Unknown => TimingAssign::Unknown,
+                            }
+                        } else {
+                            TimingAssign::TimingMismatch
+                        }
+                    }
+                    (Self::SingleCycle { .. }, Self::Dynamic { .. }) => {
+                        TimingAssign::TimingMismatch
+                    }
+                    _ => unreachable!(),
                 }
             }
-            (Self::SingleCycle { .. }, Self::Dynamic) => Validity::Invalid,
         }
     }
 
     /// Computes the least upper bound (LUB) of two timings in the lattice.
     ///
-    /// - `Constant` is bottom (`Constant <= SingleCycle <= Dynamic`).
-    /// - `Dynamic` is top.
-    /// - Two `SingleCycle` timings join iff they share the same trigger and Z3 proves
-    ///   their offsets equal.
+    /// - `Constant` is bottom (`Constant <= SingleCycle <= Dynamic`) and crosses all clock domains.
+    /// - Non-constant timings from incompatible clock domains return [`TimingJoin::ClockMismatch`].
+    /// - `Dynamic` is top within a compatible clock domain.
+    /// - Two `SingleCycle` timings join iff they share compatible clocks, the same trigger,
+    ///   and Z3 proves their offsets equal.
     pub fn join(a: &Self, b: &Self, solver: &Z3Solver) -> TimingJoin {
         match (a, b) {
             (Self::Invalid, _) | (_, Self::Invalid) => TimingJoin::Joined(Self::Invalid),
             (Self::Constant, other) | (other, Self::Constant) => TimingJoin::Joined(other.clone()),
-            (Self::Dynamic, _) | (_, Self::Dynamic) => TimingJoin::Joined(Self::Dynamic),
-            (
-                Self::SingleCycle {
-                    trigger: t1,
-                    offset: o1,
-                },
-                Self::SingleCycle {
-                    trigger: t2,
-                    offset: o2,
-                },
-            ) => {
-                if t1 != t2 {
-                    return TimingJoin::Mismatch;
-                }
-                match solver.check_validity(&o1.eq(o2)) {
-                    Validity::Valid => TimingJoin::Joined(Self::SingleCycle {
-                        trigger: *t1,
-                        offset: o1.clone(),
-                    }),
-                    Validity::Invalid => TimingJoin::Mismatch,
-                    Validity::Unknown => TimingJoin::Unknown,
+            _ => {
+                let (Some(ca), Some(cb)) = (a.clock_domain(), b.clock_domain()) else {
+                    unreachable!()
+                };
+                let Some(merged_clock) = ClockDomain::merge(ca, cb) else {
+                    return TimingJoin::ClockMismatch {
+                        lhs: ca.clone(),
+                        rhs: cb.clone(),
+                    };
+                };
+                match (a, b) {
+                    (Self::Dynamic { .. }, _) | (_, Self::Dynamic { .. }) => {
+                        TimingJoin::Joined(Self::Dynamic {
+                            clock: merged_clock,
+                        })
+                    }
+                    (
+                        Self::SingleCycle {
+                            trigger: t1,
+                            offset: o1,
+                            ..
+                        },
+                        Self::SingleCycle {
+                            trigger: t2,
+                            offset: o2,
+                            ..
+                        },
+                    ) => {
+                        if t1 != t2 {
+                            return TimingJoin::Mismatch;
+                        }
+                        match solver.check_validity(&o1.eq(o2)) {
+                            Validity::Valid => TimingJoin::Joined(Self::SingleCycle {
+                                trigger: *t1,
+                                offset: o1.clone(),
+                                clock: merged_clock,
+                            }),
+                            Validity::Invalid => TimingJoin::Mismatch,
+                            Validity::Unknown => TimingJoin::Unknown,
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
     }
 
     /// Advances timing by `n` cycles (`Constant -> Constant`, `Dynamic -> Dynamic`,
-    /// `SingleCycle(t, o) -> SingleCycle(t, o + n)`).
+    /// `SingleCycle(t, o, c) -> SingleCycle(t, o + n, c)`).
     pub fn add_cycles(&self, n: &IntExpr) -> Self {
         match self {
             Self::Constant => Self::Constant,
-            Self::Dynamic => Self::Dynamic,
+            Self::Dynamic { clock } => Self::Dynamic {
+                clock: clock.clone(),
+            },
             Self::Invalid => Self::Invalid,
-            Self::SingleCycle { trigger, offset } => Self::SingleCycle {
+            Self::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => Self::SingleCycle {
                 trigger: *trigger,
                 offset: offset.add(n).simplify(),
+                clock: clock.clone(),
             },
         }
     }
@@ -139,12 +296,23 @@ impl fmt::Display for TimingVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Constant => write!(f, "const"),
-            Self::Dynamic => write!(f, "(*)"),
-            Self::SingleCycle { trigger, offset } => {
+            Self::Dynamic { clock } => match clock {
+                ClockDomain::Any => write!(f, "(*)"),
+                _ => write!(f, "Dynamic({clock})"),
+            },
+            Self::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => {
                 if let Some(0) = offset.as_i64() {
-                    write!(f, "t#{trigger}")
+                    write!(f, "t#{trigger}")?;
                 } else {
-                    write!(f, "t#{trigger} + {offset}")
+                    write!(f, "t#{trigger} + {offset}")?;
+                }
+                match clock {
+                    ClockDomain::Any => Ok(()),
+                    _ => write!(f, " @{clock}"),
                 }
             }
             Self::Invalid => write!(f, "<invalid timing>"),

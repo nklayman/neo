@@ -1253,3 +1253,568 @@ module TwoState() {
     }
 }
 
+// =============================================================================
+// 14. Track 9: Clock-Domain Crossing (CDC) Verification
+// =============================================================================
+
+#[test]
+fn cdc_same_domain_and_constants_pass() {
+    let ok = check_single(
+        r#"
+module Pipe(t: Timing) {
+  input d(t): Int(8),
+  output q(t): Int(8),
+} {
+  assign q = d + 1#8;
+}
+
+@top
+module CdcOk() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input in_a(Dynamic(clk_a)): Int(8),
+  input in_b(Dynamic(clk_b)): Int(8),
+  output out_a(Dynamic(clk_a)): Int(8),
+  output out_b(Dynamic(clk_b)): Int(8),
+  output out_def(*): Int(8),
+} {
+  let ta = Timing(clk_a);
+  let td = Timing();
+
+  logic a0(ta): Int(8) = 5#8;
+  logic a1(ta + 1): Int(8);
+  logic d0(td): Int(8) = 7#8;
+  logic d1(td + 1): Int(8);
+
+  mod p = Pipe(ta);
+  assign p.d = a0;
+
+  seq clk_a {
+    a1 = p.q + 1#8;
+    out_a = in_a + 2#8;
+  }
+
+  seq clk_b {
+    out_b = in_b + 3#8;
+  }
+
+  seq {
+    d1 = d0;
+  }
+
+  assign out_def = Reg(d0) + Reg(9#8) + d1;
+}
+"#,
+    );
+    assert!(
+        error_codes(&ok).is_empty(),
+        "Expected zero errors for valid multi-clock design, got {:?}",
+        ok.diagnostics
+    );
+}
+
+#[test]
+fn cdc_cross_domain_reads_combines_writes_and_reg_emit_errors() {
+    // 1. Combining signals from clk_a and clk_b -> `clock_domain_mismatch`
+    let combine_bad = check_single(
+        r#"
+module CombineBad() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input x(Dynamic(clk_a)): Int(8),
+  input y(Dynamic(clk_b)): Int(8),
+  output z(*): Int(8),
+} {
+  assign z = x + y;
+}
+"#,
+    );
+    assert!(
+        error_codes(&combine_bad).contains(&"clock_domain_mismatch"),
+        "{:?}",
+        combine_bad.diagnostics
+    );
+
+    // 2. Assigning clk_a signal to clk_b output -> `clock_domain_mismatch`
+    let assign_bad = check_single(
+        r#"
+module AssignBad() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input x(Dynamic(clk_a)): Int(8),
+  output y(Dynamic(clk_b)): Int(8),
+} {
+  assign y = x;
+}
+"#,
+    );
+    assert!(
+        error_codes(&assign_bad).contains(&"clock_domain_mismatch"),
+        "{:?}",
+        assign_bad.diagnostics
+    );
+
+    // 3. Reading clk_a signal inside `seq clk_b` -> `clock_domain_mismatch`
+    let seq_read_bad = check_single(
+        r#"
+module SeqReadBad() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input x(Dynamic(clk_a)): Int(8),
+  output y(Dynamic(clk_b)): Int(8),
+} {
+  seq clk_b {
+    y = x;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&seq_read_bad).contains(&"clock_domain_mismatch"),
+        "{:?}",
+        seq_read_bad.diagnostics
+    );
+    assert!(
+        !error_codes(&seq_read_bad).contains(&"seq_block_clock_mismatch"),
+        "{:?}",
+        seq_read_bad.diagnostics
+    );
+
+    // 4. Writing clk_a target inside `seq clk_b` -> `seq_block_clock_mismatch`
+    let seq_write_bad = check_single(
+        r#"
+module SeqWriteBad() {
+  input clk_a(*): Clock,
+  input clk_b(*): Clock,
+  input x(Dynamic(clk_b)): Int(8),
+  output y(Dynamic(clk_a)): Int(8),
+} {
+  seq clk_b {
+    y = x;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&seq_write_bad).contains(&"seq_block_clock_mismatch"),
+        "{:?}",
+        seq_write_bad.diagnostics
+    );
+
+    // 5. Default `seq` vs custom clock (read & write)
+    let default_vs_custom = check_single(
+        r#"
+module DefaultVsCustom() {
+  input clk_a(*): Clock,
+  input x(Dynamic(clk_a)): Int(8),
+  output y(Dynamic(clk_a)): Int(8),
+} {
+  let td = Timing();
+  logic d(td): Int(8) = 1#8;
+  logic dq(td + 1): Int(8);
+  seq {
+    y = 0#8;
+    dq = x;
+  }
+}
+"#,
+    );
+    let codes = error_codes(&default_vs_custom);
+    assert!(
+        codes.contains(&"seq_block_clock_mismatch"),
+        "{:?}",
+        default_vs_custom.diagnostics
+    );
+    assert!(
+        codes.contains(&"clock_domain_mismatch"),
+        "{:?}",
+        default_vs_custom.diagnostics
+    );
+
+    // 6. `Reg(clk_a_sig)` -> `clock_domain_mismatch`
+    let reg_bad = check_single(
+        r#"
+module RegBad() {
+  input clk_a(*): Clock,
+  input x(Dynamic(clk_a)): Int(8),
+  output y(*): Int(8),
+} {
+  assign y = Reg(x);
+}
+"#,
+    );
+    assert!(
+        error_codes(&reg_bad).contains(&"clock_domain_mismatch"),
+        "{:?}",
+        reg_bad.diagnostics
+    );
+}
+
+#[test]
+fn clock_domain_and_timing_display() {
+    use neo_check::{ClockDomain, TimingVal};
+
+    assert_eq!(ClockDomain::Default.to_string(), "__defaultClock");
+    assert_eq!(ClockDomain::Any.to_string(), "*");
+    assert_eq!(
+        ClockDomain::Signal {
+            id: 1,
+            name: "clk_a".to_string()
+        }
+        .to_string(),
+        "clk_a"
+    );
+
+    let dyn_any = TimingVal::Dynamic {
+        clock: ClockDomain::Any,
+    };
+    assert_eq!(dyn_any.display_with_clock(), "(*)");
+    let dyn_a = TimingVal::Dynamic {
+        clock: ClockDomain::Signal {
+            id: 1,
+            name: "clk_a".to_string(),
+        },
+    };
+    assert_eq!(dyn_a.display_with_clock(), "Dynamic(clk_a)");
+}
+
+// =============================================================================
+// 15. Track 9: Full `case` Exhaustiveness & Arm Diagnostics
+// =============================================================================
+
+#[test]
+fn case_exhaustiveness_enums_narrow_wide_and_arm_warnings() {
+    // 1. Exhaustive enum passes with zero errors and zero warnings
+    let enum_ok = check_single(
+        r#"
+enum Color { R = 0, G = 1, B = 2 }
+module EnumOk(t: Timing) {
+  input c(t): Color,
+  output out(t): Int(8),
+} {
+  comb {
+    out = case c {
+      Color.R => 1#8,
+      Color.G => 2#8,
+      .B => 3#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(error_codes(&enum_ok).is_empty(), "{:?}", enum_ok.diagnostics);
+    assert!(
+        warning_codes(&enum_ok).is_empty(),
+        "{:?}",
+        enum_ok.diagnostics
+    );
+
+    // 2. Missing enum variant fails `non_exhaustive_case`
+    let enum_missing = check_single(
+        r#"
+enum Color { R = 0, G = 1, B = 2 }
+module EnumMissing(t: Timing) {
+  input c(t): Color,
+  output out(t): Int(8),
+} {
+  comb {
+    case c {
+      Color.R => out = 1#8,
+      Color.G => out = 2#8,
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&enum_missing).contains(&"non_exhaustive_case"),
+        "{:?}",
+        enum_missing.diagnostics
+    );
+
+    // 3. Exhaustive 2-bit Bits(2) (0#2..3#2) passes cleanly
+    let bits2_ok = check_single(
+        r#"
+module Bits2Ok(t: Timing) {
+  input x(t): Bits(2),
+  output out(t): Int(8),
+} {
+  comb {
+    out = case x {
+      0#2 => 10#8,
+      1#2 => 20#8,
+      "10" => 30#8,
+      3#2 => 40#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(error_codes(&bits2_ok).is_empty(), "{:?}", bits2_ok.diagnostics);
+    assert!(
+        warning_codes(&bits2_ok).is_empty(),
+        "{:?}",
+        bits2_ok.diagnostics
+    );
+
+    // 4. Missing 2-bit value fails `non_exhaustive_case`
+    let bits2_missing = check_single(
+        r#"
+module Bits2Missing(t: Timing) {
+  input x(t): Bits(2),
+  output out(t): Int(8),
+} {
+  comb {
+    out = case x {
+      0#2 => 10#8,
+      1#2 => 20#8,
+      2#2 => 30#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bits2_missing).contains(&"non_exhaustive_case"),
+        "{:?}",
+        bits2_missing.diagnostics
+    );
+
+    // 5. Duplicate arm (`duplicate_case_arm`) + unreachable `_` (`unreachable_wildcard`)
+    let dup_and_unreachable = check_single(
+        r#"
+enum Flag { Off = 0, On = 1 }
+module DupAndUnreach(t: Timing) {
+  input f(t): Flag,
+  output out(t): Int(8),
+} {
+  comb {
+    out = case f {
+      Flag.Off => 0#8,
+      Flag.Off => 1#8,
+      Flag.On => 2#8,
+      _ => 3#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&dup_and_unreachable).is_empty(),
+        "{:?}",
+        dup_and_unreachable.diagnostics
+    );
+    let warns = warning_codes(&dup_and_unreachable);
+    assert!(
+        warns.contains(&"duplicate_case_arm"),
+        "{:?}",
+        dup_and_unreachable.diagnostics
+    );
+    assert!(
+        warns.contains(&"unreachable_wildcard"),
+        "{:?}",
+        dup_and_unreachable.diagnostics
+    );
+
+    // 6. Non-trailing `_` emits `non_trailing_wildcard` warning
+    let non_trailing = check_single(
+        r#"
+module NonTrailing(t: Timing) {
+  input x(t): Int(8),
+  output out(t): Int(8),
+} {
+  comb {
+    out = case x {
+      _ => 0#8,
+      1#8 => 1#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&non_trailing).is_empty(),
+        "{:?}",
+        non_trailing.diagnostics
+    );
+    assert!(
+        warning_codes(&non_trailing).contains(&"non_trailing_wildcard"),
+        "{:?}",
+        non_trailing.diagnostics
+    );
+
+    // 7. Wide Int(8) / Int(32) without `_` fails `non_exhaustive_case`, passes with `_`
+    let wide_fail = check_single(
+        r#"
+module WideFail(t: Timing) {
+  input a(t): Int(8),
+  input b(t): Int(32),
+  output oa(t): Int(8),
+  output ob(t): Int(8),
+} {
+  comb {
+    oa = case a {
+      0#8 => 1#8,
+      1#8 => 2#8,
+    };
+    ob = case b {
+      0#32 => 1#8,
+    };
+  }
+}
+"#,
+    );
+    let non_ex_count = error_codes(&wide_fail)
+        .iter()
+        .filter(|&&c| c == "non_exhaustive_case")
+        .count();
+    assert_eq!(non_ex_count, 2, "{:?}", wide_fail.diagnostics);
+
+    let wide_ok = check_single(
+        r#"
+module WideOk(t: Timing) {
+  input a(t): Int(8),
+  input b(t): Int(32),
+  output oa(t): Int(8),
+  output ob(t): Int(8),
+} {
+  comb {
+    oa = case a {
+      0#8 => 1#8,
+      _ => 2#8,
+    };
+    ob = case b {
+      0#32 => 1#8,
+      _ => 0#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(error_codes(&wide_ok).is_empty(), "{:?}", wide_ok.diagnostics);
+    assert!(warning_codes(&wide_ok).is_empty(), "{:?}", wide_ok.diagnostics);
+}
+
+// =============================================================================
+// 16. Track 9: Complete Undriven-Sink Warnings
+// =============================================================================
+
+#[test]
+fn undriven_sinks_warnings_fire_when_undriven_and_clear_when_driven() {
+    // 1. All 4 new warning codes fire on undriven sinks (with 0 errors!)
+    let undriven = check_single(
+        r#"
+interface Bus(t: Timing) {
+  input req(t): Int(8),
+  output resp(t): Int(8),
+}
+
+module Child(t: Timing) {
+  input x(t): Int(8),
+  provides b: Bus(t),
+  output y(t): Int(8),
+} {
+  assign y = x;
+  assign b.resp = b.req;
+}
+
+module Parent(t: Timing) {
+  provides p: Bus(t),
+  consumes c: Bus(t),
+  output a(t): Int(8),
+  output b(t): Int(8),
+} {
+  mod sub = Child(t);
+  logic dangling(t): Int(8);
+
+  let fn = #[a, b](input v(t): Int(8)) => {
+    a = v;
+  };
+  comb {
+    fn#(1#8);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&undriven).is_empty(),
+        "Undriven sinks must be warnings, not errors: {:?}",
+        undriven.diagnostics
+    );
+    let warns = warning_codes(&undriven);
+    assert!(
+        warns.contains(&"undriven_interface_field"),
+        "Expected undriven_interface_field: {:?}",
+        undriven.diagnostics
+    );
+    assert!(
+        warns.contains(&"undriven_submodule_input"),
+        "Expected undriven_submodule_input: {:?}",
+        undriven.diagnostics
+    );
+    assert!(
+        warns.contains(&"undriven_logic"),
+        "Expected undriven_logic: {:?}",
+        undriven.diagnostics
+    );
+    assert!(
+        warns.contains(&"unused_logic_fn_assign"),
+        "Expected unused_logic_fn_assign: {:?}",
+        undriven.diagnostics
+    );
+
+    // 2. When every sink is driven or connected, ZERO warnings are emitted!
+    let clean = check_single(
+        r#"
+interface Bus(t: Timing) {
+  input req(t): Int(8),
+  output resp(t): Int(8),
+}
+
+module Child(t: Timing) {
+  input x(t): Int(8),
+  provides b: Bus(t),
+  output y(t): Int(8),
+} {
+  assign y = x;
+  assign b.resp = b.req;
+}
+
+module Parent(t: Timing) {
+  input inp(t): Int(8),
+  provides p: Bus(t),
+  consumes c: Bus(t),
+  output a(t): Int(8),
+  output b(t): Int(8),
+} {
+  mod sub = Child(t);
+  logic tmp(t): Int(8);
+
+  assign sub.x = inp;
+  connect(sub.b, p);
+  assign c.req = sub.y;
+  assign tmp = c.resp;
+
+  let fn = #[a, b](input v(t): Int(8)) => {
+    a = v;
+    b = v + 1#8;
+  };
+  comb {
+    fn#(tmp);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&clean).is_empty(),
+        "Unexpected errors: {:?}",
+        clean.diagnostics
+    );
+    assert!(
+        warning_codes(&clean).is_empty(),
+        "Expected zero warnings when all sinks are driven/connected, got {:?}",
+        clean.diagnostics
+    );
+}
+
+

@@ -423,6 +423,7 @@ pub enum Builtin {
     Tuple,
     Clog2,
     Timing,
+    Dynamic,
     Reg,
     Connect,
     UnionVariantCtor {

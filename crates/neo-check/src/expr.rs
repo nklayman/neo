@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use neo_diag::Span;
+use neo_diag::{Diagnostic, Span};
 use neo_syntax::{
     BlockExpr, CasePattern, Expr, FieldName, MatchPattern, ModuleIo, Operator, Stmt,
 };
@@ -10,12 +10,19 @@ use crate::assign::AssignTracker;
 use crate::checker::Checker;
 use crate::module::LogicMode;
 use crate::scope::Scope;
-use crate::timing::TimingVal;
+use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
-    AssignPath, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo, LogicFnInfo,
-    LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind, format_logic_ty,
-    is_assignable_to, join_logic_ty,
+    AssignPath, AssignRoot, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo,
+    LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind,
+    format_logic_ty, is_assignable_to, join_logic_ty,
 };
+
+#[derive(Debug, Default)]
+pub(crate) struct CaseCheckState {
+    pub has_wildcard: bool,
+    pub wildcard_span: Option<Span>,
+    pub seen_consts: HashMap<u128, Span>,
+}
 
 pub(crate) struct MatchVariantInfo {
     pub name: String,
@@ -48,13 +55,18 @@ impl Checker<'_> {
                 if let Some(def_span) = binding.def_span {
                     self.record_ref(ident.span, def_span);
                 }
-                let val = binding.val.clone();
+                let mut val = binding.val.clone();
                 // Resolve 0-param interfaces lazily on lookup so forward references work cleanly.
                 if let MetaVal::DeclRef(decl_id) = val
                     && self.decls.get(decl_id).kind == DeclKind::Interface
                     && self.get_interface_decl(decl_id).params.params.is_empty()
                 {
                     return self.instantiate_interface_ref(decl_id, &[], ident.span);
+                }
+                if !self.in_assign_lhs
+                    && let MetaVal::LogicVal(ref mut lv) = val
+                {
+                    self.check_seq_read_clock(lv, ident.span);
                 }
                 val
             }
@@ -74,10 +86,19 @@ impl Checker<'_> {
                     );
                     return MetaVal::Invalid;
                 }
-                MetaVal::LogicVal(LogicValInfo::rvalue(
+                let const_val = if value.is_empty() {
+                    Some(0u128)
+                } else if value.len() <= 128 {
+                    u128::from_str_radix(value, 2).ok()
+                } else {
+                    None
+                };
+                let mut info = LogicValInfo::rvalue(
                     LogicTy::Bits(self.ctx.int_val(value.len() as i64)),
                     TimingVal::Constant,
-                ))
+                );
+                info.const_val = const_val;
+                MetaVal::LogicVal(info)
             }
 
             Expr::Tuple { elements, span } => {
@@ -232,7 +253,7 @@ impl Checker<'_> {
                     }
                     _ => LogicTy::Bits(one),
                 };
-                return MetaVal::LogicVal(LogicValInfo::rvalue(ty, TimingVal::Constant));
+                return MetaVal::LogicVal(LogicValInfo::rvalue_const(ty, value));
             }
             return MetaVal::UInt(self.ctx.int_val_u128(value));
         };
@@ -270,7 +291,12 @@ impl Checker<'_> {
         };
         self.warn_if_truncated(value, req_bits, &w, span);
 
-        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w), TimingVal::Constant))
+        let masked = match w.as_i64() {
+            Some(0) => 0,
+            Some(cw) if cw > 0 && cw < 128 => value & ((1u128 << cw) - 1),
+            _ => value,
+        };
+        MetaVal::LogicVal(LogicValInfo::rvalue_const(LogicTy::Int(w), masked))
     }
 
     fn eval_call(
@@ -572,7 +598,7 @@ impl Checker<'_> {
                 if let Some(port) = inst.ports.get(&ident.name) {
                     self.record_ref(ident.span, port.def_span);
                     // On a submodule instance, inputs are assignable and outputs are read-only.
-                    let info = if !port.is_output {
+                    let mut info = if !port.is_output {
                         LogicValInfo::assignable(
                             port.ty.clone(),
                             port.timing.clone(),
@@ -585,6 +611,10 @@ impl Checker<'_> {
                     } else {
                         LogicValInfo::rvalue(port.ty.clone(), port.timing.clone())
                     };
+                    info.clock_id = port.clock_id;
+                    if !self.in_assign_lhs {
+                        self.check_seq_read_clock(&mut info, ident.span);
+                    }
                     return MetaVal::LogicVal(info);
                 }
                 if let Some(intf) = inst.interfaces.get(&ident.name) {
@@ -621,7 +651,7 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 };
                 self.record_ref(ident.span, finfo.span);
-                let info = if intf.field_is_assignable(finfo) {
+                let mut info = if intf.field_is_assignable(finfo) {
                     LogicValInfo::assignable(
                         finfo.ty.clone(),
                         finfo.timing.clone(),
@@ -634,6 +664,9 @@ impl Checker<'_> {
                 } else {
                     LogicValInfo::rvalue(finfo.ty.clone(), finfo.timing.clone())
                 };
+                if !self.in_assign_lhs {
+                    self.check_seq_read_clock(&mut info, ident.span);
+                }
                 MetaVal::LogicVal(info)
             }
 
@@ -657,10 +690,7 @@ impl Checker<'_> {
                 let enum_decl = self.get_enum_decl(*decl_id);
                 if let Some(v) = enum_decl.variants.iter().find(|v| v.name.name == ident.name) {
                     self.record_ref(ident.span, v.name.span);
-                    MetaVal::LogicVal(LogicValInfo::rvalue(
-                        LogicTy::Enum(*decl_id),
-                        TimingVal::Constant,
-                    ))
+                    MetaVal::LogicVal(LogicValInfo::rvalue_const(LogicTy::Enum(*decl_id), v.value))
                 } else {
                     self.emit_error(
                         "unknown_variant",
@@ -1539,6 +1569,7 @@ impl Checker<'_> {
     ) -> MetaVal {
         let mut child = scope.child();
         let mut local_assigns = AssignTracker::new();
+        let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let { name, expr, .. } => {
@@ -1552,7 +1583,7 @@ impl Checker<'_> {
                     init,
                     span,
                 } => {
-                    self.check_logic_decl_stmt(
+                    if let Some((sid, lty)) = self.check_logic_decl_stmt(
                         name,
                         timing,
                         ty.as_ref(),
@@ -1561,7 +1592,10 @@ impl Checker<'_> {
                         &mut child,
                         &mut local_assigns,
                         false,
-                    );
+                    ) && init.is_none()
+                    {
+                        uninit_locals.push((name.name.clone(), lty, sid, name.span));
+                    }
                 }
                 Stmt::Comb { span, .. } | Stmt::Seq { span, .. } | Stmt::Assign { span, .. } => {
                     self.emit_error(
@@ -1580,6 +1614,26 @@ impl Checker<'_> {
                 Stmt::ExprStmt { expr, .. } => {
                     self.eval_expr(expr, &child, None);
                 }
+            }
+        }
+        for (lname, lty, sid, lspan) in uninit_locals {
+            let root = AssignRoot::Signal {
+                id: sid,
+                name: lname.clone(),
+            };
+            if !self.is_output_driven(
+                &lty,
+                &AssignPath {
+                    root,
+                    steps: Vec::new(),
+                },
+                &local_assigns,
+            ) {
+                self.emit_warning(
+                    "undriven_logic",
+                    lspan,
+                    format!("Logic signal `{lname}` is declared without an initializer and never assigned."),
+                );
             }
         }
         if let Some(ref tail) = block.tail {
@@ -1722,41 +1776,19 @@ impl Checker<'_> {
             }
         };
 
-        let mut has_wildcard = false;
+        let mut case_state = CaseCheckState::default();
         let mut acc_ty: Option<LogicTy> = None;
         let mut acc_timing = scrutinee.timing.clone();
 
-        for arm in arms {
-            match &arm.pattern {
-                CasePattern::Wildcard(ws) => {
-                    if has_wildcard {
-                        self.emit_error(
-                            "multiple_default_cases",
-                            *ws,
-                            "Only one wildcard `_` arm is allowed in a `case` expression.",
-                        );
-                    }
-                    has_wildcard = true;
-                }
-                CasePattern::Expr(pat_expr) => {
-                    match self.eval_expr(pat_expr, scope, Some(&scrutinee.ty)) {
-                        MetaVal::LogicVal(pv) => {
-                            self.check_logic_assignable(&pv.ty, &scrutinee.ty, pat_expr.span());
-                        }
-                        MetaVal::Invalid => {}
-                        other => {
-                            self.emit_error(
-                                "type_mismatch",
-                                pat_expr.span(),
-                                format!(
-                                    "`case` pattern must be a logic value, got `{}`.",
-                                    other.kind_name()
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
+        for (arm_idx, arm) in arms.iter().enumerate() {
+            self.check_case_arm_pattern(
+                arm_idx,
+                arms.len(),
+                &arm.pattern,
+                Some(&scrutinee.ty),
+                scope,
+                &mut case_state,
+            );
 
             match self.eval_expr(&arm.body, scope, expected_ty) {
                 MetaVal::LogicVal(bv) => {
@@ -1782,11 +1814,182 @@ impl Checker<'_> {
             }
         }
 
+        if !arms.is_empty() {
+            self.check_case_exhaustiveness(&scrutinee.ty, &case_state, span);
+        }
+
         match acc_ty {
             Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing)),
             None => {
                 self.emit_error("empty_case", span, "`case` expression must have at least one arm.");
                 MetaVal::Invalid
+            }
+        }
+    }
+
+    pub(crate) fn check_case_arm_pattern(
+        &mut self,
+        arm_idx: usize,
+        total_arms: usize,
+        pattern: &CasePattern,
+        scrutinee_ty: Option<&LogicTy>,
+        scope: &Scope,
+        state: &mut CaseCheckState,
+    ) {
+        match pattern {
+            CasePattern::Wildcard(ws) => {
+                if state.has_wildcard {
+                    self.emit_error(
+                        "multiple_default_cases",
+                        *ws,
+                        "Only one wildcard `_` arm is allowed in a `case`.",
+                    );
+                } else {
+                    state.has_wildcard = true;
+                    state.wildcard_span = Some(*ws);
+                    if arm_idx + 1 < total_arms {
+                        self.emit_warning(
+                            "non_trailing_wildcard",
+                            *ws,
+                            "Wildcard `_` arm should be the last arm in a `case`.",
+                        );
+                    }
+                }
+            }
+            CasePattern::Expr(pat_expr) => match self.eval_expr(pat_expr, scope, scrutinee_ty) {
+                MetaVal::LogicVal(pv) => {
+                    if let Some(sty) = scrutinee_ty {
+                        self.check_logic_assignable(&pv.ty, sty, pat_expr.span());
+                    }
+                    if let Some(cval) = pv.const_val {
+                        if let Some(&prev_span) = state.seen_consts.get(&cval) {
+                            let val_desc = match scrutinee_ty {
+                                Some(LogicTy::Enum(decl_id)) => self
+                                    .get_enum_decl(*decl_id)
+                                    .variants
+                                    .iter()
+                                    .find(|v| v.value == cval)
+                                    .map(|v| v.name.name.clone())
+                                    .unwrap_or_else(|| cval.to_string()),
+                                _ => cval.to_string(),
+                            };
+                            self.diagnostics.push(
+                                Diagnostic::warning(
+                                    "duplicate_case_arm",
+                                    pat_expr.span(),
+                                    format!("Duplicate `case` arm for value `{val_desc}`."),
+                                )
+                                .with_related(prev_span, "first matched here"),
+                            );
+                        } else {
+                            state.seen_consts.insert(cval, pat_expr.span());
+                        }
+                    }
+                }
+                MetaVal::Invalid => {}
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        pat_expr.span(),
+                        format!(
+                            "`case` pattern must be a logic value, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
+                }
+            },
+        }
+    }
+
+    pub(crate) fn check_case_exhaustiveness(
+        &mut self,
+        scrutinee_ty: &LogicTy,
+        state: &CaseCheckState,
+        case_span: Span,
+    ) {
+        match scrutinee_ty {
+            LogicTy::Invalid => {}
+            LogicTy::Enum(decl_id) => {
+                let enum_decl = self.get_enum_decl(*decl_id);
+                let missing: Vec<&str> = enum_decl
+                    .variants
+                    .iter()
+                    .filter(|v| !state.seen_consts.contains_key(&v.value))
+                    .map(|v| v.name.name.as_str())
+                    .collect();
+                if missing.is_empty() {
+                    if let Some(ws) = state.wildcard_span {
+                        self.emit_warning(
+                            "unreachable_wildcard",
+                            ws,
+                            format!(
+                                "Unreachable wildcard `_` arm: all variants of enum `{}` are already covered.",
+                                enum_decl.name.name
+                            ),
+                        );
+                    }
+                } else if !state.has_wildcard {
+                    self.emit_error(
+                        "non_exhaustive_case",
+                        case_span,
+                        format!(
+                            "Non-exhaustive `case` on enum `{}`: missing variant(s) {}.",
+                            enum_decl.name.name,
+                            missing.join(", ")
+                        ),
+                    );
+                }
+            }
+            LogicTy::Bits(w) | LogicTy::Int(w) => {
+                if let Some(cw) = w.as_i64()
+                    && (0..=8).contains(&cw)
+                {
+                    let total = 1u128 << cw;
+                    let missing_count = (0..total)
+                        .filter(|v| !state.seen_consts.contains_key(v))
+                        .count();
+                    let tname = format_logic_ty(scrutinee_ty, &self.decls);
+                    if missing_count == 0 {
+                        if let Some(ws) = state.wildcard_span {
+                            self.emit_warning(
+                                "unreachable_wildcard",
+                                ws,
+                                format!(
+                                    "Unreachable wildcard `_` arm: all {total} possible value(s) of `{tname}` are already covered."
+                                ),
+                            );
+                        }
+                    } else if !state.has_wildcard {
+                        self.emit_error(
+                            "non_exhaustive_case",
+                            case_span,
+                            format!(
+                                "Non-exhaustive `case` on `{tname}`: {missing_count} of {total} possible value(s) are not covered (add missing arms or a `_` wildcard)."
+                            ),
+                        );
+                    }
+                } else if !state.has_wildcard {
+                    let tname = format_logic_ty(scrutinee_ty, &self.decls);
+                    self.emit_error(
+                        "non_exhaustive_case",
+                        case_span,
+                        format!(
+                            "Non-exhaustive `case` on `{tname}`: a wildcard `_` arm is required."
+                        ),
+                    );
+                }
+            }
+            other => {
+                if !state.has_wildcard {
+                    let tname = format_logic_ty(other, &self.decls);
+                    self.emit_error(
+                        "non_exhaustive_case",
+                        case_span,
+                        format!(
+                            "Non-exhaustive `case` on `{tname}`: a wildcard `_` arm is required."
+                        ),
+                    );
+                }
             }
         }
     }
@@ -2023,11 +2226,15 @@ impl Checker<'_> {
     ) -> MetaVal {
         // 1. Validate external capture targets (`#[out, ...]`).
         let mut external_assigns: Vec<AssignPath> = Vec::new();
+        let mut external_assign_spans: Vec<Span> = Vec::new();
+        let prev_in_lhs = self.in_assign_lhs;
+        self.in_assign_lhs = true;
         for cap_expr in assigns {
             match self.eval_expr(cap_expr, scope, None) {
                 MetaVal::LogicVal(lv) => {
                     if let Some(path) = lv.assign_path {
                         external_assigns.push(path);
+                        external_assign_spans.push(cap_expr.span());
                     } else {
                         self.emit_error(
                             "unassignable_target",
@@ -2049,6 +2256,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.in_assign_lhs = prev_in_lhs;
 
         // 2. Resolve input parameters and bind in body scope.
         let mut fn_scope = scope.child();
@@ -2073,9 +2281,13 @@ impl Checker<'_> {
                     }
                     let t = self.resolve_timing_expr(timing, scope);
                     let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
+                    let mut val_info = LogicValInfo::rvalue(lty.clone(), t.clone());
+                    if lty == LogicTy::Clock {
+                        val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
+                    }
                     fn_scope.insert(
                         name.name.clone(),
-                        MetaVal::LogicVal(LogicValInfo::rvalue(lty.clone(), t.clone())),
+                        MetaVal::LogicVal(val_info),
                         Some(name.span),
                     );
                     resolved_inputs.push(LogicFnParam {
@@ -2138,6 +2350,7 @@ impl Checker<'_> {
         });
 
         let prev_in_logic = self.in_logic_block;
+        let prev_seq_clock = self.active_seq_clock.take();
         self.in_logic_block = true;
         let mut body_tracker = self.check_logic_block_expr(
             body,
@@ -2147,6 +2360,7 @@ impl Checker<'_> {
             &AssignTracker::new(),
         );
         self.in_logic_block = prev_in_logic;
+        self.active_seq_clock = prev_seq_clock;
 
         if let Some(ref rt) = ret_target
             && let Some(ref path) = rt.assign_path
@@ -2167,6 +2381,24 @@ impl Checker<'_> {
                     format!(
                         "Logic function assigns to `{}` without listing it in `#[...]` captures.",
                         assigned_path.display_name()
+                    ),
+                );
+            }
+        }
+
+        // Warn for any capture listed in `#[...]` that is never assigned in the body.
+        for (cap_path, cap_span) in external_assigns.iter().zip(external_assign_spans.iter()) {
+            let used = body_tracker.assigned_paths().iter().any(|assigned_path| {
+                crate::assign::paths_disjoint(cap_path, assigned_path, &self.solver)
+                    != Validity::Valid
+            });
+            if !used {
+                self.emit_warning(
+                    "unused_logic_fn_assign",
+                    *cap_span,
+                    format!(
+                        "Captured target `{}` in logic function `#[...]` is never assigned in the function body.",
+                        cap_path.display_name()
                     ),
                 );
             }
@@ -2307,6 +2539,31 @@ impl Checker<'_> {
         }
     }
 
+    pub(crate) fn check_seq_read_clock(&mut self, lv: &mut LogicValInfo, span: Span) {
+        if lv.ty == LogicTy::Clock {
+            return;
+        }
+        let Some(ref seq_clk) = self.active_seq_clock else {
+            return;
+        };
+        if let Some(sig_clk) = lv.timing.clock_domain()
+            && !ClockDomain::compatible(seq_clk, sig_clk)
+        {
+            let seq_clk_str = seq_clk.to_string();
+            let sig_clk_str = sig_clk.to_string();
+            self.emit_error(
+                "clock_domain_mismatch",
+                span,
+                format!(
+                    "Cannot read signal in clock domain `{sig_clk_str}` inside `seq` block clocked by `{seq_clk_str}`."
+                ),
+            );
+            // Relax clock domain on the recovered value to prevent cascading duplicate CDC errors
+            // while still preserving cycle-offset checks.
+            lv.timing = lv.timing.with_clock(ClockDomain::Any);
+        }
+    }
+
     pub(crate) fn check_timing_assignable(
         &mut self,
         target: &TimingVal,
@@ -2314,15 +2571,27 @@ impl Checker<'_> {
         span: Span,
     ) {
         match target.can_assign_from(source, &self.solver) {
-            Validity::Valid => {}
-            Validity::Invalid => {
+            TimingAssign::Ok => {}
+            TimingAssign::ClockMismatch {
+                target: target_clk,
+                source: source_clk,
+            } => {
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    span,
+                    format!(
+                        "Clock domain mismatch: target expects clock domain `{target_clk}`, but source is in clock domain `{source_clk}`."
+                    ),
+                );
+            }
+            TimingAssign::TimingMismatch => {
                 self.emit_error(
                     "timing_mismatch",
                     span,
                     format!("Expected timing `{target}`, but got `{source}`."),
                 );
             }
-            Validity::Unknown => {
+            TimingAssign::Unknown => {
                 self.emit_error(
                     "solver_unknown",
                     span,

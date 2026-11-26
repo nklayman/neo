@@ -207,6 +207,10 @@ pub struct LogicValInfo {
     pub is_seq_local: bool,
     /// True when produced by accessing a payload-less union/option variant so `U.A()` is also accepted.
     pub is_zero_payload_variant_ctor: bool,
+    /// Unique identifier for `Clock`-typed ports and wires (used for clock-domain verification).
+    pub clock_id: Option<u32>,
+    /// Known compile-time bit-pattern value (for enum variants, sized constants, bit-strings, etc.).
+    pub const_val: Option<u128>,
 }
 
 impl LogicValInfo {
@@ -217,6 +221,20 @@ impl LogicValInfo {
             assign_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
+            clock_id: None,
+            const_val: None,
+        }
+    }
+
+    pub fn rvalue_const(ty: LogicTy, const_val: u128) -> Self {
+        Self {
+            ty,
+            timing: TimingVal::Constant,
+            assign_path: None,
+            is_seq_local: false,
+            is_zero_payload_variant_ctor: false,
+            clock_id: None,
+            const_val: Some(const_val),
         }
     }
 
@@ -227,6 +245,8 @@ impl LogicValInfo {
             assign_path: Some(path),
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
+            clock_id: None,
+            const_val: None,
         }
     }
 
@@ -237,6 +257,8 @@ impl LogicValInfo {
             assign_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: true,
+            clock_id: None,
+            const_val: None,
         }
     }
 }
@@ -281,6 +303,7 @@ pub enum BuiltinKind {
     Tuple,
     Clog2,
     Timing,
+    Dynamic,
     Reg,
     Connect,
     LogicValMethod {
@@ -367,6 +390,7 @@ pub struct PortInfo {
     pub is_output: bool,
     pub ty: LogicTy,
     pub timing: TimingVal,
+    pub clock_id: Option<u32>,
     pub def_span: Span,
 }
 
@@ -378,7 +402,9 @@ pub struct ModuleInstInfo {
     pub inst_id: u32,
     pub inst_name: String,
     pub ports: HashMap<String, PortInfo>,
+    pub port_order: Vec<String>,
     pub interfaces: HashMap<String, InterfaceInstInfo>,
+    pub interface_order: Vec<String>,
     pub def_span: Span,
 }
 

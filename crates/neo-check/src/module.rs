@@ -9,8 +9,9 @@ use neo_z3::Validity;
 
 use crate::assign::{AssignOutcome, AssignTracker};
 use crate::checker::Checker;
+use crate::expr::CaseCheckState;
 use crate::scope::Scope;
-use crate::timing::TimingVal;
+use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, InterfaceFieldInfo,
     InterfaceInstInfo, InterfaceKind, InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal,
@@ -21,6 +22,24 @@ use crate::types::{
 pub(crate) enum LogicMode {
     Comb,
     Seq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkKind {
+    Output,
+    InterfaceField,
+    SubmoduleInput,
+    SubmoduleInterfaceField,
+    Logic,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleSink {
+    pub display_name: String,
+    pub ty: LogicTy,
+    pub root: AssignRoot,
+    pub span: Span,
+    pub kind: SinkKind,
 }
 
 impl Checker<'_> {
@@ -211,8 +230,9 @@ impl Checker<'_> {
             let (mut mod_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
             mod_scope.insert("connect", MetaVal::BuiltinFn(BuiltinKind::Connect), None);
 
-            // Track outputs and assignable interface fields for undriven-output warnings (Q13).
-            let mut outputs_to_check: Vec<(String, LogicTy, AssignRoot, Span)> = Vec::new();
+            // Track outputs, interface fields, submodule inputs, and internal logic sinks for
+            // undriven-sink warnings (Q13).
+            let prev_sinks = std::mem::take(&mut this.active_module_sinks);
             let mut seen_io: HashMap<String, Span> = HashMap::new();
 
             for io in &decl.io {
@@ -243,19 +263,23 @@ impl Checker<'_> {
                     } => {
                         let t = this.resolve_timing_expr(timing, &mod_scope);
                         let lty = this.resolve_logic_type_opt(ty.as_ref(), &mod_scope);
-                        let val = if *is_output {
+                        let mut val = if *is_output {
                             let sid = this.fresh_signal_id();
                             let path = AssignPath::signal(sid, name.name.clone());
-                            outputs_to_check.push((
-                                name.name.clone(),
-                                lty.clone(),
-                                path.root.clone(),
-                                name.span,
-                            ));
-                            LogicValInfo::assignable(lty, t, path)
+                            this.active_module_sinks.push(ModuleSink {
+                                display_name: name.name.clone(),
+                                ty: lty.clone(),
+                                root: path.root.clone(),
+                                span: name.span,
+                                kind: SinkKind::Output,
+                            });
+                            LogicValInfo::assignable(lty.clone(), t, path)
                         } else {
-                            LogicValInfo::rvalue(lty, t)
+                            LogicValInfo::rvalue(lty.clone(), t)
                         };
+                        if lty == LogicTy::Clock {
+                            val.clock_id = Some(this.fresh_clock_id(name.name.clone()));
+                        }
                         mod_scope.insert(
                             name.name.clone(),
                             MetaVal::LogicVal(val),
@@ -311,16 +335,17 @@ impl Checker<'_> {
                         for fname in &inst.field_order {
                             let finfo = &inst.fields[fname];
                             if inst.field_is_assignable(finfo) {
-                                outputs_to_check.push((
-                                    format!("{}.{}", name.name, finfo.name),
-                                    finfo.ty.clone(),
-                                    AssignRoot::InterfaceField {
+                                this.active_module_sinks.push(ModuleSink {
+                                    display_name: format!("{}.{}", name.name, finfo.name),
+                                    ty: finfo.ty.clone(),
+                                    root: AssignRoot::InterfaceField {
                                         inst_id,
                                         inst_name: name.name.clone(),
                                         field: finfo.name.clone(),
                                     },
-                                    name.span,
-                                ));
+                                    span: name.span,
+                                    kind: SinkKind::InterfaceField,
+                                });
                             }
                         }
                         mod_scope.insert(
@@ -340,22 +365,56 @@ impl Checker<'_> {
 
             let final_assigns = this.active_module_assigns.take().unwrap_or_default();
             this.active_module_assigns = prev_assigns;
+            let final_sinks = std::mem::replace(&mut this.active_module_sinks, prev_sinks);
 
-            // Q13: Warn (not error) for undriven outputs.
-            for (display_name, ty, root, span) in outputs_to_check {
-                if !this.is_output_driven(&ty, &AssignPath { root, steps: Vec::new() }, &final_assigns)
-                {
-                    this.emit_warning(
-                        "undriven_output",
-                        span,
-                        format!("Output `{display_name}` is never assigned."),
-                    );
+            // Q13: Warn (not error) for undriven outputs, interface fields, submodule inputs, and logic signals.
+            for sink in final_sinks {
+                if !this.is_output_driven(
+                    &sink.ty,
+                    &AssignPath {
+                        root: sink.root,
+                        steps: Vec::new(),
+                    },
+                    &final_assigns,
+                ) {
+                    let (code, msg) = match sink.kind {
+                        SinkKind::Output => (
+                            "undriven_output",
+                            format!("Output `{}` is never assigned.", sink.display_name),
+                        ),
+                        SinkKind::InterfaceField => (
+                            "undriven_interface_field",
+                            format!(
+                                "Interface field `{}` is never assigned or connected.",
+                                sink.display_name
+                            ),
+                        ),
+                        SinkKind::SubmoduleInput => (
+                            "undriven_submodule_input",
+                            format!("Submodule input `{}` is never assigned.", sink.display_name),
+                        ),
+                        SinkKind::SubmoduleInterfaceField => (
+                            "undriven_submodule_input",
+                            format!(
+                                "Submodule interface field `{}` is never assigned or connected.",
+                                sink.display_name
+                            ),
+                        ),
+                        SinkKind::Logic => (
+                            "undriven_logic",
+                            format!(
+                                "Logic signal `{}` is declared without an initializer and never assigned.",
+                                sink.display_name
+                            ),
+                        ),
+                    };
+                    this.emit_warning(code, sink.span, msg);
                 }
             }
         });
     }
 
-    fn is_output_driven(
+    pub(crate) fn is_output_driven(
         &mut self,
         ty: &LogicTy,
         prefix: &AssignPath,
@@ -454,6 +513,7 @@ impl Checker<'_> {
                     let tv = TimingVal::SingleCycle {
                         trigger,
                         offset: self.ctx.int_val(0),
+                        clock: ClockDomain::Any,
                     };
                     scope.insert(
                         param.name.name.clone(),
@@ -887,7 +947,9 @@ impl Checker<'_> {
         let decl = self.get_module_decl(decl_id);
         let mod_inst_id = self.fresh_inst_id();
         let mut ports = HashMap::new();
+        let mut port_order = Vec::new();
         let mut interfaces = HashMap::new();
+        let mut interface_order = Vec::new();
 
         for io in &decl.io {
             match io {
@@ -900,6 +962,12 @@ impl Checker<'_> {
                 } => {
                     let t = self.resolve_timing_expr(timing, subst_scope);
                     let lty = self.resolve_logic_type_opt(ty.as_ref(), subst_scope);
+                    let clock_id = if lty == LogicTy::Clock {
+                        Some(self.fresh_clock_id(name.name.clone()))
+                    } else {
+                        None
+                    };
+                    port_order.push(name.name.clone());
                     ports.insert(
                         name.name.clone(),
                         PortInfo {
@@ -907,6 +975,7 @@ impl Checker<'_> {
                             is_output: *is_output,
                             ty: lty,
                             timing: t,
+                            clock_id,
                             def_span: name.span,
                         },
                     );
@@ -919,6 +988,7 @@ impl Checker<'_> {
                 } => {
                     if let MetaVal::InterfaceRef(iref) = self.eval_expr(ty, subst_scope, None) {
                         let intf_inst_id = self.fresh_inst_id();
+                        interface_order.push(name.name.clone());
                         interfaces.insert(
                             name.name.clone(),
                             InterfaceInstInfo {
@@ -944,7 +1014,9 @@ impl Checker<'_> {
             inst_id: mod_inst_id,
             inst_name: decl.name.name.clone(),
             ports,
+            port_order,
             interfaces,
+            interface_order,
             def_span: call_span,
         })
     }
@@ -963,7 +1035,7 @@ impl Checker<'_> {
                 span,
             } => {
                 let mut tracker = self.active_module_assigns.take().unwrap_or_default();
-                self.check_logic_decl_stmt(
+                if let Some((sid, lty)) = self.check_logic_decl_stmt(
                     name,
                     timing,
                     ty.as_ref(),
@@ -972,7 +1044,19 @@ impl Checker<'_> {
                     scope,
                     &mut tracker,
                     false,
-                );
+                ) && init.is_none()
+                {
+                    self.active_module_sinks.push(ModuleSink {
+                        display_name: name.name.clone(),
+                        ty: lty,
+                        root: AssignRoot::Signal {
+                            id: sid,
+                            name: name.name.clone(),
+                        },
+                        span: name.span,
+                        kind: SinkKind::Logic,
+                    });
+                }
                 self.active_module_assigns = Some(tracker);
             }
 
@@ -1004,14 +1088,18 @@ impl Checker<'_> {
             }
 
             Stmt::Seq { clock, body, .. } => {
-                if let Some(clk_ident) = clock {
-                    self.validate_clock_ident(clk_ident, scope);
-                }
+                let seq_clock = match clock {
+                    Some(clk_ident) => self.validate_clock_ident(clk_ident, scope),
+                    None => Some(ClockDomain::Default),
+                };
                 let outer = self.active_module_assigns.take().unwrap_or_default();
                 let prev_in = self.in_logic_block;
+                let prev_seq_clock = self.active_seq_clock.take();
                 self.in_logic_block = true;
+                self.active_seq_clock = seq_clock;
                 let block_assigns =
                     self.check_logic_block_expr(body, scope, LogicMode::Seq, None, &outer);
+                self.active_seq_clock = prev_seq_clock;
                 self.in_logic_block = prev_in;
                 let mut merged = outer;
                 for path in block_assigns.assigned_paths() {
@@ -1037,6 +1125,44 @@ impl Checker<'_> {
                         inst.inst_name = name.name.clone();
                         for intf in inst.interfaces.values_mut() {
                             intf.inst_name = format!("{}.{}", name.name, intf.inst_name);
+                        }
+                        // Track all submodule inputs & assignable interface fields as sinks.
+                        for pname in &inst.port_order {
+                            if let Some(port) = inst.ports.get(pname)
+                                && !port.is_output
+                            {
+                                self.active_module_sinks.push(ModuleSink {
+                                    display_name: format!("{}.{}", name.name, port.name),
+                                    ty: port.ty.clone(),
+                                    root: AssignRoot::SubmodulePort {
+                                        inst_id: inst.inst_id,
+                                        inst_name: name.name.clone(),
+                                        port: port.name.clone(),
+                                    },
+                                    span: name.span,
+                                    kind: SinkKind::SubmoduleInput,
+                                });
+                            }
+                        }
+                        for iname in &inst.interface_order {
+                            if let Some(intf) = inst.interfaces.get(iname) {
+                                for fname in &intf.field_order {
+                                    let finfo = &intf.fields[fname];
+                                    if intf.field_is_assignable(finfo) {
+                                        self.active_module_sinks.push(ModuleSink {
+                                            display_name: format!("{}.{}", intf.inst_name, finfo.name),
+                                            ty: finfo.ty.clone(),
+                                            root: AssignRoot::InterfaceField {
+                                                inst_id: intf.inst_id,
+                                                inst_name: intf.inst_name.clone(),
+                                                field: finfo.name.clone(),
+                                            },
+                                            span: name.span,
+                                            kind: SinkKind::SubmoduleInterfaceField,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         scope.insert(name.name.clone(), MetaVal::ModuleInst(inst), Some(name.span));
                     }
@@ -1087,27 +1213,36 @@ impl Checker<'_> {
         }
     }
 
-    fn validate_clock_ident(&mut self, clk: &Ident, scope: &Scope) {
+    fn validate_clock_ident(&mut self, clk: &Ident, scope: &Scope) -> Option<ClockDomain> {
         let Some(binding) = scope.lookup(&clk.name) else {
             self.emit_error(
                 "unknown_identifier",
                 clk.span,
                 format!("Could not find clock identifier `{}`.", clk.name),
             );
-            return;
+            return None;
         };
         if let Some(ds) = binding.def_span {
             self.record_ref(clk.span, ds);
         }
         match &binding.val {
-            MetaVal::LogicVal(lv) if matches!(lv.ty, LogicTy::Clock | LogicTy::Invalid) => {}
-            MetaVal::Invalid => {}
+            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Clock => {
+                if let Some(cid) = lv.clock_id {
+                    Some(self.clock_domain_for_id(cid))
+                } else {
+                    let cid = self.fresh_clock_id(clk.name.clone());
+                    Some(self.clock_domain_for_id(cid))
+                }
+            }
+            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Invalid => None,
+            MetaVal::Invalid => None,
             _ => {
                 self.emit_error(
                     "invalid_clock",
                     clk.span,
                     format!("`seq` clock `{}` must have type `Clock`.", clk.name),
                 );
+                None
             }
         }
     }
@@ -1123,7 +1258,7 @@ impl Checker<'_> {
         scope: &mut Scope,
         tracker: &mut AssignTracker,
         is_seq_local: bool,
-    ) -> Option<u32> {
+    ) -> Option<(u32, LogicTy)> {
         if let Some(prev) = scope.get_local(&name.name) {
             let mut diag = Diagnostic::error(
                 "duplicate_declaration",
@@ -1144,14 +1279,40 @@ impl Checker<'_> {
 
         let mut val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path.clone());
         val_info.is_seq_local = is_seq_local;
-        scope.insert(name.name.clone(), MetaVal::LogicVal(val_info), Some(name.span));
+        if lty == LogicTy::Clock {
+            val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
+        }
+        scope.insert(name.name.clone(), MetaVal::LogicVal(val_info.clone()), Some(name.span));
 
         if let Some(init_expr) = init {
+            if is_seq_local
+                && let Some(ref seq_clk) = self.active_seq_clock
+                && let Some(target_clk) = t.clock_domain()
+                && !ClockDomain::compatible(seq_clk, target_clk)
+            {
+                let seq_clk_str = seq_clk.to_string();
+                let target_clk_str = target_clk.to_string();
+                self.emit_error(
+                    "seq_block_clock_mismatch",
+                    name.span,
+                    format!(
+                        "Cannot assign to `{}` in clock domain `{target_clk_str}` inside `seq` block clocked by `{seq_clk_str}`.",
+                        name.name
+                    ),
+                );
+            }
             match self.eval_expr(init_expr, scope, Some(&lty)) {
                 MetaVal::LogicVal(rv) => {
                     self.check_logic_assignable(&rv.ty, &lty, init_expr.span());
                     // Note: Q9 — local `logic` inside `seq` is a combinational wire (no +1 delay).
                     self.check_timing_assignable(&t, &rv.timing, init_expr.span());
+                    // Propagate clock identity for aliased clock wires (`logic c2: Clock = clk_a;`).
+                    if lty == LogicTy::Clock
+                        && let Some(rv_cid) = rv.clock_id
+                    {
+                        val_info.clock_id = Some(rv_cid);
+                        scope.insert(name.name.clone(), MetaVal::LogicVal(val_info), Some(name.span));
+                    }
                 }
                 MetaVal::Invalid => {}
                 other => {
@@ -1169,7 +1330,7 @@ impl Checker<'_> {
             self.record_module_assign(path, span, tracker);
         }
 
-        Some(sid)
+        Some((sid, lty))
     }
 
     fn check_single_assign(
@@ -1187,7 +1348,12 @@ impl Checker<'_> {
             return;
         };
 
-        let target = match self.eval_expr(lhs, scope, None) {
+        let prev_in_lhs = self.in_assign_lhs;
+        self.in_assign_lhs = true;
+        let lhs_val = self.eval_expr(lhs, scope, None);
+        self.in_assign_lhs = prev_in_lhs;
+
+        let target = match lhs_val {
             MetaVal::LogicVal(lv) => lv,
             MetaVal::Invalid => {
                 self.eval_expr(rhs, scope, None);
@@ -1246,6 +1412,7 @@ impl Checker<'_> {
     ) {
         let mut child = scope.child();
         let mut local_ids = Vec::new();
+        let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
         for stmt in &block.stmts {
             match stmt {
                 Stmt::ExprStmt { expr, .. } => {
@@ -1262,7 +1429,7 @@ impl Checker<'_> {
                     init,
                     span,
                 } => {
-                    if let Some(sid) = self.check_logic_decl_stmt(
+                    if let Some((sid, lty)) = self.check_logic_decl_stmt(
                         name,
                         timing,
                         ty.as_ref(),
@@ -1273,6 +1440,9 @@ impl Checker<'_> {
                         false,
                     ) {
                         local_ids.push(sid);
+                        if init.is_none() {
+                            uninit_locals.push((name.name.clone(), lty, sid, name.span));
+                        }
                     }
                 }
                 Stmt::Comb { span, .. } | Stmt::Seq { span, .. } | Stmt::Assign { span, .. } => {
@@ -1293,6 +1463,26 @@ impl Checker<'_> {
         }
         if let Some(ref tail) = block.tail {
             self.check_single_assign(tail, &child, tracker);
+        }
+        for (lname, lty, sid, lspan) in uninit_locals {
+            let root = AssignRoot::Signal {
+                id: sid,
+                name: lname.clone(),
+            };
+            if !self.is_output_driven(
+                &lty,
+                &AssignPath {
+                    root,
+                    steps: Vec::new(),
+                },
+                tracker,
+            ) {
+                self.emit_warning(
+                    "undriven_logic",
+                    lspan,
+                    format!("Logic signal `{lname}` is declared without an initializer and never assigned."),
+                );
+            }
         }
         for sid in local_ids {
             tracker.remove_signal_root(sid);
@@ -1356,7 +1546,12 @@ impl Checker<'_> {
                     );
                     return AssignTracker::new();
                 }
-                let target = match self.eval_expr(lhs, scope, None) {
+                let prev_in_lhs = self.in_assign_lhs;
+                self.in_assign_lhs = true;
+                let lhs_val = self.eval_expr(lhs, scope, None);
+                self.in_assign_lhs = prev_in_lhs;
+
+                let mut target = match lhs_val {
                     MetaVal::LogicVal(lv) => lv,
                     MetaVal::Invalid => {
                         self.eval_expr(rhs, scope, None);
@@ -1384,6 +1579,26 @@ impl Checker<'_> {
                     self.eval_expr(rhs, scope, Some(&target.ty));
                     return AssignTracker::new();
                 }
+                if mode == LogicMode::Seq
+                    && let Some(ref seq_clk) = self.active_seq_clock
+                    && let Some(target_clk) = target.timing.clock_domain()
+                    && !ClockDomain::compatible(seq_clk, target_clk)
+                {
+                    let seq_clk_str = seq_clk.to_string();
+                    let target_clk_str = target_clk.to_string();
+                    let target_name = target
+                        .assign_path
+                        .as_ref()
+                        .map_or_else(|| "<target>".to_string(), AssignPath::display_name);
+                    self.emit_error(
+                        "seq_block_clock_mismatch",
+                        lhs.span(),
+                        format!(
+                            "Cannot assign to `{target_name}` in clock domain `{target_clk_str}` inside `seq` block clocked by `{seq_clk_str}`."
+                        ),
+                    );
+                    target.timing = target.timing.with_clock(ClockDomain::Any);
+                }
                 self.check_logic_block_expr(rhs, scope, mode, Some(&target), outer_assigns)
             }
 
@@ -1392,6 +1607,7 @@ impl Checker<'_> {
                 let mut block_tracker = AssignTracker::new();
                 let mut combined_prior = outer_assigns.clone();
                 let mut local_ids = Vec::new();
+                let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
 
                 for stmt in &block.stmts {
                     match stmt {
@@ -1423,7 +1639,7 @@ impl Checker<'_> {
                             span,
                         } => {
                             // Q9: local `logic` inside `seq` is a combinational wire.
-                            if let Some(sid) = self.check_logic_decl_stmt(
+                            if let Some((sid, lty)) = self.check_logic_decl_stmt(
                                 name,
                                 timing,
                                 ty.as_ref(),
@@ -1439,6 +1655,8 @@ impl Checker<'_> {
                                         AssignPath::signal(sid, name.name.clone()),
                                         &self.solver,
                                     );
+                                } else {
+                                    uninit_locals.push((name.name.clone(), lty, sid, name.span));
                                 }
                             }
                         }
@@ -1463,6 +1681,29 @@ impl Checker<'_> {
                         self.check_logic_block_expr(tail, &child, mode, ret, &combined_prior);
                     for path in tail_assigns.assigned_paths() {
                         self.record_module_assign(path.clone(), tail.span(), &mut block_tracker);
+                    }
+                }
+
+                for (lname, lty, sid, lspan) in uninit_locals {
+                    let root = AssignRoot::Signal {
+                        id: sid,
+                        name: lname.clone(),
+                    };
+                    if !self.is_output_driven(
+                        &lty,
+                        &AssignPath {
+                            root,
+                            steps: Vec::new(),
+                        },
+                        &block_tracker,
+                    ) {
+                        self.emit_warning(
+                            "undriven_logic",
+                            lspan,
+                            format!(
+                                "Logic signal `{lname}` is declared without an initializer and never assigned."
+                            ),
+                        );
                     }
                 }
 
@@ -1568,7 +1809,7 @@ impl Checker<'_> {
             Expr::Case {
                 scrutinee,
                 arms,
-                ..
+                span,
             } => {
                 let scrutinee_val = match self.eval_expr(scrutinee, scope, None) {
                     MetaVal::LogicVal(v) => Some(v),
@@ -1586,47 +1827,26 @@ impl Checker<'_> {
                     }
                 };
 
-                let mut has_wildcard = false;
+                let mut case_state = CaseCheckState::default();
                 let mut branch_groups = Vec::with_capacity(arms.len());
 
-                for arm in arms {
-                    match &arm.pattern {
-                        CasePattern::Wildcard(ws) => {
-                            if has_wildcard {
-                                self.emit_error(
-                                    "multiple_default_cases",
-                                    *ws,
-                                    "Only one wildcard `_` arm is allowed in a `case` statement.",
-                                );
-                            }
-                            has_wildcard = true;
-                        }
-                        CasePattern::Expr(pat_expr) => {
-                            let hint = scrutinee_val.as_ref().map(|v| &v.ty);
-                            match self.eval_expr(pat_expr, scope, hint) {
-                                MetaVal::LogicVal(pv) => {
-                                    if let Some(ref sv) = scrutinee_val {
-                                        self.check_logic_assignable(&pv.ty, &sv.ty, pat_expr.span());
-                                    }
-                                }
-                                MetaVal::Invalid => {}
-                                other => {
-                                    self.emit_error(
-                                        "type_mismatch",
-                                        pat_expr.span(),
-                                        format!(
-                                            "`case` pattern must be a logic value, got `{}`.",
-                                            other.kind_name()
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    }
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    self.check_case_arm_pattern(
+                        arm_idx,
+                        arms.len(),
+                        &arm.pattern,
+                        scrutinee_val.as_ref().map(|v| &v.ty),
+                        scope,
+                        &mut case_state,
+                    );
 
                     let arm_assigns =
                         self.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns);
                     branch_groups.push((arm.body.span(), arm_assigns));
+                }
+
+                if let Some(ref sv) = scrutinee_val {
+                    self.check_case_exhaustiveness(&sv.ty, &case_state, *span);
                 }
 
                 self.merge_branch_assignments(mode, branch_groups)

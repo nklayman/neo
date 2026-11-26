@@ -1670,7 +1670,7 @@ impl<'a> Elaborator<'a> {
                 };
                 Val::UInt(clog2_u128(n) as i128)
             }
-            Builtin::Timing => Val::Timing,
+            Builtin::Timing | Builtin::Dynamic => Val::Timing,
             Builtin::Reg => {
                 let Some(v) = args
                     .first()

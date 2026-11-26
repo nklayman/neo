@@ -14,7 +14,7 @@ use neo_workspace::LoadedProgram;
 pub use checker::{
     CheckOptions, CheckedProgram, FileSymbolTable, SymbolInfo, SymbolKind, SymbolRef,
 };
-pub use timing::{TimingJoin, TimingVal};
+pub use timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 pub use types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, InterfaceKind, LogicTy,
     LogicValInfo, MetaVal, TypeArg, bit_width, is_assignable_to, logic_ty_eq,
