@@ -7,14 +7,23 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use neo_check::{
-    CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo, SymbolKind, check_program,
+    CheckOptions, CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo, SymbolKind,
+    check_program_with_options,
 };
 use neo_diag::{Diagnostic, FileId, SourceFile, Span};
+use neo_syntax::SourceFileAst;
 use neo_workspace::{
     LoadedProgram, MANIFEST_FILE_NAME, OverlaySourceProvider, PhysicalSourceProvider,
-    SourceProvider, Workspace, normalize_lexical_path,
+    SourceProvider, Workspace, normalize_lexical_path, resolve_import_path,
 };
 use serde_json::{Value, json};
+
+use crate::lsp_features::{
+    build_document_symbols, build_signature_help, collect_ast_callable_signatures,
+    collect_file_workspace_symbols, detect_import_completion_segments,
+    discover_workspace_neo_files, enclosing_top_level_span, find_call_context,
+    is_type_annotation_context, is_valid_neo_ident, list_module_dir_completions,
+};
 
 const SERVER_NAME: &str = "neo";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -322,6 +331,23 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+/// Maps an LSP document URI (`file://...` or `untitled:...`) to a workspace path.
+/// Virtual `untitled:` URIs map deterministically under `/__neo_untitled__/` so overlays
+/// and checking work seamlessly for unsaved editor buffers.
+fn lsp_uri_to_path(uri: &str) -> Option<PathBuf> {
+    if let Some(p) = uri_to_path(uri) {
+        return Some(p);
+    }
+    let bytes = uri.as_bytes();
+    if bytes.len() >= 9 && bytes[..9].eq_ignore_ascii_case(b"untitled:") {
+        let rest = &uri[9..];
+        let name = rest.trim_start_matches('/');
+        let safe = if name.is_empty() { "Untitled" } else { name };
+        return Some(PathBuf::from(format!("/__neo_untitled__/{safe}")));
+    }
+    None
+}
+
 fn has_leading_slash_windows_drive(bytes: &[u8]) -> bool {
     bytes.len() >= 3
         && bytes[0] == b'/'
@@ -437,6 +463,9 @@ fn percent_decode_bytes(bytes: &[u8]) -> Vec<u8> {
 
 struct CachedFileCheck {
     file_id: FileId,
+    ast: SourceFileAst,
+    decl_sigs: HashMap<String, (String, Vec<String>, String)>,
+    root_dir: PathBuf,
     checked: CheckedProgram,
 }
 
@@ -450,13 +479,17 @@ struct LspServer<W: Write> {
     writer: W,
     provider: OverlaySourceProvider<PhysicalSourceProvider>,
     workspace: Workspace,
+    workspace_roots: Vec<PathBuf>,
     open_docs: HashMap<PathBuf, String>,
     overlay_texts: HashMap<PathBuf, String>,
     published_dep_uris: HashMap<PathBuf, HashSet<PathBuf>>,
     cached_checks: HashMap<PathBuf, CachedFileCheck>,
     last_good_dots: HashMap<PathBuf, LastGoodDotCache>,
+    check_options: CheckOptions,
+    inlay_hints_enabled: bool,
     supports_related_info: bool,
     supports_dynamic_file_watchers: bool,
+    supports_hierarchical_document_symbols: bool,
     initialized: bool,
     shutdown_requested: bool,
     should_exit: bool,
@@ -468,13 +501,17 @@ impl<W: Write> LspServer<W> {
             writer,
             provider: OverlaySourceProvider::new(PhysicalSourceProvider::new()),
             workspace: Workspace::new(),
+            workspace_roots: Vec::new(),
             open_docs: HashMap::new(),
             overlay_texts: HashMap::new(),
             published_dep_uris: HashMap::new(),
             cached_checks: HashMap::new(),
             last_good_dots: HashMap::new(),
+            check_options: CheckOptions::default(),
+            inlay_hints_enabled: true,
             supports_related_info: false,
             supports_dynamic_file_watchers: false,
+            supports_hierarchical_document_symbols: true,
             initialized: false,
             shutdown_requested: false,
             should_exit: false,
@@ -594,6 +631,50 @@ impl<W: Write> LspServer<W> {
                     .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.supports_hierarchical_document_symbols = params
+                    .pointer("/capabilities/textDocument/documentSymbol/hierarchicalDocumentSymbolSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                // Collect workspace roots from `workspaceFolders`, `rootUri`, or `rootPath`.
+                self.workspace_roots.clear();
+                if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+                    for folder in folders {
+                        if let Some(uri) = folder.get("uri").and_then(Value::as_str)
+                            && let Some(p) = uri_to_path(uri)
+                        {
+                            self.workspace_roots.push(p);
+                        }
+                    }
+                }
+                if self.workspace_roots.is_empty() {
+                    if let Some(uri) = params.get("rootUri").and_then(Value::as_str)
+                        && let Some(p) = uri_to_path(uri)
+                    {
+                        self.workspace_roots.push(p);
+                    } else if let Some(rp) = params.get("rootPath").and_then(Value::as_str)
+                        && !rp.is_empty()
+                    {
+                        self.workspace_roots.push(PathBuf::from(rp));
+                    }
+                }
+
+                // Apply optional `initializationOptions` (`z3TimeoutMs`, `z3Rlimit`, `inlayHints`).
+                if let Some(init_opts) = params.get("initializationOptions").and_then(Value::as_object)
+                {
+                    if let Some(ms) = init_opts.get("z3TimeoutMs").and_then(Value::as_u64) {
+                        self.check_options.z3_timeout_ms =
+                            u32::try_from(ms).unwrap_or(u32::MAX).max(50);
+                    }
+                    if let Some(rlimit) = init_opts.get("z3Rlimit").and_then(Value::as_u64) {
+                        self.check_options.z3_rlimit =
+                            Some(u32::try_from(rlimit).unwrap_or(u32::MAX).max(1));
+                    }
+                    if let Some(hints) = init_opts.get("inlayHints").and_then(Value::as_bool) {
+                        self.inlay_hints_enabled = hints;
+                    }
+                }
+
                 if let Some(req_id) = id {
                     self.send_response(
                         req_id,
@@ -602,8 +683,17 @@ impl<W: Write> LspServer<W> {
                                 "textDocumentSync": 1,
                                 "definitionProvider": true,
                                 "documentSymbolProvider": true,
+                                "workspaceSymbolProvider": true,
                                 "hoverProvider": true,
                                 "referencesProvider": true,
+                                "documentHighlightProvider": true,
+                                "renameProvider": {
+                                    "prepareProvider": true,
+                                },
+                                "inlayHintProvider": true,
+                                "signatureHelpProvider": {
+                                    "triggerCharacters": ["(", ","],
+                                },
                                 "completionProvider": {
                                     "triggerCharacters": [".", ":"],
                                 },
@@ -688,6 +778,44 @@ impl<W: Write> LspServer<W> {
                     self.send_response(req_id, result)?;
                 }
             }
+            "textDocument/documentHighlight" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_document_highlight(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/prepareRename" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_prepare_rename(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/rename" => {
+                if let Some(req_id) = id {
+                    match self.handle_rename(&params) {
+                        Ok(result) => self.send_response(req_id, result)?,
+                        Err(msg) => self.send_error(req_id, -32602, msg)?,
+                    }
+                }
+            }
+            "workspace/symbol" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_workspace_symbol(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_inlay_hint(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
+            "textDocument/signatureHelp" => {
+                if let Some(req_id) = id {
+                    let result = self.handle_signature_help(&params);
+                    self.send_response(req_id, result)?;
+                }
+            }
             _ => {
                 if let Some(req_id) = id {
                     self.send_error(req_id, -32601, format!("method not found: {method}"))?;
@@ -713,7 +841,7 @@ impl<W: Write> LspServer<W> {
         else {
             return Ok(());
         };
-        let Some(path) = uri_to_path(&uri) else {
+        let Some(path) = lsp_uri_to_path(&uri) else {
             return Ok(());
         };
 
@@ -746,7 +874,7 @@ impl<W: Write> LspServer<W> {
         else {
             return Ok(());
         };
-        let Some(path) = uri_to_path(&uri) else {
+        let Some(path) = lsp_uri_to_path(&uri) else {
             return Ok(());
         };
 
@@ -775,7 +903,7 @@ impl<W: Write> LspServer<W> {
         else {
             return Ok(());
         };
-        let Some(path) = uri_to_path(&uri) else {
+        let Some(path) = lsp_uri_to_path(&uri) else {
             return Ok(());
         };
 
@@ -805,7 +933,7 @@ impl<W: Write> LspServer<W> {
         let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
             return Ok(());
         };
-        let Some(path) = uri_to_path(uri) else {
+        let Some(path) = lsp_uri_to_path(uri) else {
             return Ok(());
         };
 
@@ -878,7 +1006,8 @@ impl<W: Write> LspServer<W> {
             let dependents = self.collect_reverse_dependent_open_docs(&key);
             self.workspace.invalidate(&key);
 
-            if self.open_docs.contains_key(&key) {
+            let is_open = self.open_docs.contains_key(&key);
+            if is_open {
                 self.check_and_publish(&key)?;
                 already_checked.insert(key.clone());
             } else if !is_deleted {
@@ -886,7 +1015,8 @@ impl<W: Write> LspServer<W> {
             }
 
             let new_iface_hash = self.workspace.cached_interface_hash(&key);
-            if !force_recheck_deps
+            if is_open
+                && !force_recheck_deps
                 && !had_published_dep_diags
                 && old_iface_hash.is_some()
                 && old_iface_hash == new_iface_hash
@@ -1003,17 +1133,12 @@ impl<W: Write> LspServer<W> {
         if self.cached_checks.contains_key(&key) {
             return Some(key);
         }
-        let (_config, program) = self.workspace.load_project(&key, &self.provider, None).ok()?;
+        let (config, program) = self.workspace.load_project(&key, &self.provider, None).ok()?;
         let entry_file = program.entry_file;
-        let checked = check_program(&program);
+        let checked = check_program_with_options(&program, &self.check_options);
         self.record_last_good_dots(&key, entry_file, &checked);
-        self.cached_checks.insert(
-            key.clone(),
-            CachedFileCheck {
-                file_id: entry_file,
-                checked,
-            },
-        );
+        let cached = build_cached_check(&config, &program, checked);
+        self.cached_checks.insert(key.clone(), cached);
         Some(key)
     }
 
@@ -1031,9 +1156,9 @@ impl<W: Write> LspServer<W> {
     fn check_and_publish(&mut self, path: &Path) -> io::Result<()> {
         let uri = self.uri_for_path(path);
         match self.workspace.load_project(path, &self.provider, None) {
-            Ok((_config, program)) => {
+            Ok((config, program)) => {
                 let entry_file = program.entry_file;
-                let checked = check_program(&program);
+                let checked = check_program_with_options(&program, &self.check_options);
 
                 // Group all diagnostics by FileId.
                 let mut diags_by_file: HashMap<FileId, Vec<&Diagnostic>> = HashMap::new();
@@ -1147,13 +1272,8 @@ impl<W: Write> LspServer<W> {
                 }
 
                 self.record_last_good_dots(path, entry_file, &checked);
-                self.cached_checks.insert(
-                    path.to_path_buf(),
-                    CachedFileCheck {
-                        file_id: entry_file,
-                        checked,
-                    },
-                );
+                let cached = build_cached_check(&config, &program, checked);
+                self.cached_checks.insert(path.to_path_buf(), cached);
 
                 // Publish diagnostics for the entry file.
                 self.publish_diagnostics_raw(&uri, entry_diags)?;
@@ -1280,7 +1400,7 @@ impl<W: Write> LspServer<W> {
         let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
             return Value::Array(Vec::new());
         };
-        let Some(path) = uri_to_path(uri) else {
+        let Some(path) = lsp_uri_to_path(uri) else {
             return Value::Array(Vec::new());
         };
         let Some(key) = self.ensure_checked(&path) else {
@@ -1289,30 +1409,16 @@ impl<W: Write> LspServer<W> {
         let Some(cached) = self.cached_checks.get(&key) else {
             return Value::Array(Vec::new());
         };
-        let Some(table) = cached.checked.file_symbols.get(&cached.file_id) else {
-            return Value::Array(Vec::new());
-        };
         let Some(file) = self.workspace.source_db().get(cached.file_id) else {
             return Value::Array(Vec::new());
         };
 
-        let mut symbols = Vec::new();
-        for name in &table.order {
-            let Some(info) = table.declarations.get(name) else {
-                continue;
-            };
-            let full_span = if info.span.file == info.name_span.file {
-                info.span.merge(info.name_span)
-            } else {
-                info.span
-            };
-            symbols.push(json!({
-                "name": info.name,
-                "kind": lsp_symbol_kind(info.kind),
-                "range": span_to_lsp_range(file, full_span),
-                "selectionRange": span_to_lsp_range(file, info.name_span),
-            }));
-        }
+        let symbols = build_document_symbols(
+            file,
+            &cached.ast,
+            uri,
+            self.supports_hierarchical_document_symbols,
+        );
         Value::Array(symbols)
     }
 
@@ -1334,7 +1440,7 @@ impl<W: Write> LspServer<W> {
         else {
             return Value::Null;
         };
-        let Some(path) = uri_to_path(uri) else {
+        let Some(path) = lsp_uri_to_path(uri) else {
             return Value::Null;
         };
         let Some(key) = self.ensure_checked(&path) else {
@@ -1593,7 +1699,71 @@ impl<W: Write> LspServer<W> {
             return Value::Array(Vec::new());
         }
 
-        // 2. Scope, built-in, and keyword completions.
+        // 1b. Import path completion (`import seg0::seg1::` or `import seg0::{ ...`).
+        if let Some(segments) = detect_import_completion_segments(prefix) {
+            let import_items = self.complete_import_segments(&key, &cached.root_dir, &segments);
+            return Value::Array(import_items.iter().map(completion_item_to_json).collect());
+        }
+
+        // 1c. Type-annotation completion after `:`.
+        if is_type_annotation_context(trimmed_before) {
+            let mut type_items: Vec<CompletionItemInfo> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            if let Some(table) = cached.checked.file_symbols.get(&cached.file_id) {
+                for name in &table.order {
+                    if let Some(info) = table.declarations.get(name)
+                        && matches!(
+                            info.kind,
+                            SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Union
+                                | SymbolKind::Interface
+                        )
+                        && seen.insert(info.name.clone())
+                    {
+                        type_items.push(CompletionItemInfo {
+                            label: info.name.clone(),
+                            kind: symbol_kind_to_completion_kind(info.kind),
+                            detail: None,
+                        });
+                    }
+                }
+                let mut import_names: Vec<&String> = table.imports.keys().collect();
+                import_names.sort();
+                for name in import_names {
+                    if let Some(info) = table.imports.get(name)
+                        && matches!(
+                            info.kind,
+                            SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Union
+                                | SymbolKind::Interface
+                        )
+                        && seen.insert(info.name.clone())
+                    {
+                        type_items.push(CompletionItemInfo {
+                            label: info.name.clone(),
+                            kind: symbol_kind_to_completion_kind(info.kind),
+                            detail: Some("imported".to_string()),
+                        });
+                    }
+                }
+            }
+            for (label, kind, detail) in BUILTIN_COMPLETIONS {
+                if matches!(kind, CompletionKind::Type | CompletionKind::Interface)
+                    && seen.insert((*label).to_string())
+                {
+                    type_items.push(CompletionItemInfo {
+                        label: (*label).to_string(),
+                        kind: *kind,
+                        detail: Some((*detail).to_string()),
+                    });
+                }
+            }
+            return Value::Array(type_items.iter().map(completion_item_to_json).collect());
+        }
+
+        // 2. Scoped local, file-level, built-in, and keyword completions.
         let mut items: Vec<CompletionItemInfo> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -1624,9 +1794,18 @@ impl<W: Write> LspServer<W> {
             }
         }
 
-        // Include local ports, logic signals, submodules, and bindings from current file hovers.
+        // Include local ports, interfaces, submodules, logic signals, `let` bindings,
+        // generic parameters, and `match` bindings scoped to the enclosing top-level declaration.
+        let enclosing_span = enclosing_top_level_span(&cached.ast, offset);
         for hover in &cached.checked.hovers {
             if hover.span.file != cached.file_id {
+                continue;
+            }
+            if let Some(enc) = enclosing_span {
+                if hover.span.start < enc.start || hover.span.end > enc.end {
+                    continue;
+                }
+            } else {
                 continue;
             }
             let Some(ident) = file.text.get(hover.span.start..hover.span.end) else {
@@ -1645,7 +1824,9 @@ impl<W: Write> LspServer<W> {
                 CompletionKind::Interface
             } else if hover.title.starts_with("mod ") {
                 CompletionKind::Module
-            } else if hover.title.starts_with("logic ") {
+            } else if hover.title.starts_with("logic ")
+                || (hover.title.starts_with(&format!("{ident}: ")) && hover.span.start <= offset)
+            {
                 CompletionKind::Variable
             } else {
                 continue;
@@ -1680,6 +1861,421 @@ impl<W: Write> LspServer<W> {
         }
 
         Value::Array(items.iter().map(completion_item_to_json).collect())
+    }
+
+    fn complete_import_segments(
+        &self,
+        current_file_path: &Path,
+        root_dir: &Path,
+        segments: &[String],
+    ) -> Vec<CompletionItemInfo> {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Try resolving `segments` as a `.neo` module file and listing its `pub` items.
+        if let Ok(target_path) =
+            resolve_import_path(current_file_path, root_dir, segments, &self.provider)
+        {
+            if let Some(text) = self.provider.read_to_string(&target_path) {
+                let parsed = neo_syntax::parse_file(FileId(0), &text);
+                for item in &parsed.ast.items {
+                    if item.is_public() {
+                        let name = item.name().name.clone();
+                        if seen.insert(name.clone()) {
+                            let kind = match item {
+                                neo_syntax::TopLevelItem::Module(_) => CompletionKind::Module,
+                                neo_syntax::TopLevelItem::Struct(_) => CompletionKind::Struct,
+                                neo_syntax::TopLevelItem::Union(_) => CompletionKind::Union,
+                                neo_syntax::TopLevelItem::Enum(_) => CompletionKind::Enum,
+                                neo_syntax::TopLevelItem::Interface(_) => CompletionKind::Interface,
+                            };
+                            items.push(CompletionItemInfo {
+                                label: name,
+                                kind,
+                                detail: Some("pub".to_string()),
+                            });
+                        }
+                    }
+                }
+                for imp in &parsed.ast.imports {
+                    if imp.is_public {
+                        for it in &imp.items {
+                            let name = it.local_name().name.clone();
+                            if seen.insert(name.clone()) {
+                                items.push(CompletionItemInfo {
+                                    label: name,
+                                    kind: CompletionKind::Variable,
+                                    detail: Some("pub re-export".to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Also list child `.neo` modules / subdirectories under the corresponding directory.
+            if let Some(dir_path) = target_path.with_extension("").to_str().map(PathBuf::from)
+                && dir_path.is_dir()
+            {
+                for item in list_module_dir_completions(&dir_path) {
+                    if seen.insert(item.label.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+        } else if segments.len() == 1 && segments[0] == "self" {
+            if let Some(dir) = current_file_path.parent() {
+                for item in list_module_dir_completions(dir) {
+                    if seen.insert(item.label.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+        } else if segments.iter().all(|s| s == "super") {
+            let mut dir = current_file_path.parent().map(Path::to_path_buf);
+            for _ in segments {
+                dir = dir.and_then(|d| d.parent().map(Path::to_path_buf));
+            }
+            if let Some(d) = dir {
+                for item in list_module_dir_completions(&d) {
+                    if seen.insert(item.label.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+
+        items
+    }
+
+    /// Resolves the definition span and cursor token span for the symbol under `(line, character)`.
+    fn resolve_symbol_at_position(
+        &self,
+        cached: &CachedFileCheck,
+        offset: usize,
+    ) -> Option<(Span, Span)> {
+        let file_id = cached.file_id;
+
+        // 1. Cursor on a usage (`use_span` -> `def_span`).
+        if let Some(sym_ref) = cached
+            .checked
+            .references
+            .iter()
+            .filter(|r| {
+                r.use_span.file == file_id && r.use_span.start <= offset && offset <= r.use_span.end
+            })
+            .min_by_key(|r| (usize::from(offset == r.use_span.end), r.use_span.len()))
+        {
+            return Some((sym_ref.def_span, sym_ref.use_span));
+        }
+
+        // 2. Cursor on a top-level declaration name in `file_symbols`.
+        if let Some(table) = cached.checked.file_symbols.get(&file_id)
+            && let Some(info) = table
+                .declarations
+                .values()
+                .filter(|info| {
+                    info.name_span.file == file_id
+                        && info.name_span.start <= offset
+                        && offset <= info.name_span.end
+                })
+                .min_by_key(|info| {
+                    (
+                        usize::from(offset == info.name_span.end),
+                        info.name_span.len(),
+                    )
+                })
+        {
+            return Some((info.name_span, info.name_span));
+        }
+
+        // 3. Cursor on any declaration referenced anywhere across cached programs.
+        if let Some(sym_ref) = self
+            .cached_checks
+            .values()
+            .flat_map(|entry| entry.checked.references.iter())
+            .filter(|r| {
+                r.def_span.file == file_id && r.def_span.start <= offset && offset <= r.def_span.end
+            })
+            .min_by_key(|r| (usize::from(offset == r.def_span.end), r.def_span.len()))
+        {
+            return Some((sym_ref.def_span, sym_ref.def_span));
+        }
+
+        None
+    }
+
+    fn handle_document_highlight(&mut self, params: &Value) -> Value {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Array(Vec::new());
+        };
+        let db = self.workspace.source_db();
+        let Some(file) = db.get(cached.file_id) else {
+            return Value::Array(Vec::new());
+        };
+        let offset = file.offset_from_utf16(line, character);
+        let Some((def_span, _)) = self.resolve_symbol_at_position(cached, offset) else {
+            return Value::Array(Vec::new());
+        };
+
+        let file_id = cached.file_id;
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        let mut highlights: Vec<(usize, usize, u32)> = Vec::new();
+
+        if def_span.file == file_id && seen.insert((def_span.start, def_span.end)) {
+            highlights.push((def_span.start, def_span.end, 3)); // DocumentHighlightKind.Write
+        }
+        for sym_ref in &cached.checked.references {
+            if sym_ref.def_span == def_span
+                && sym_ref.use_span.file == file_id
+                && seen.insert((sym_ref.use_span.start, sym_ref.use_span.end))
+            {
+                highlights.push((sym_ref.use_span.start, sym_ref.use_span.end, 2)); // Read
+            }
+        }
+        highlights.sort_by_key(|&(s, e, _)| (s, e));
+
+        Value::Array(
+            highlights
+                .into_iter()
+                .map(|(start, end, kind)| {
+                    json!({
+                        "range": span_to_lsp_range(file, Span::new(file_id, start, end)),
+                        "kind": kind,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn handle_prepare_rename(&mut self, params: &Value) -> Value {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Value::Null;
+        };
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Null;
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Null;
+        };
+        let db = self.workspace.source_db();
+        let Some(file) = db.get(cached.file_id) else {
+            return Value::Null;
+        };
+        let offset = file.offset_from_utf16(line, character);
+        let Some((_, cursor_span)) = self.resolve_symbol_at_position(cached, offset) else {
+            return Value::Null;
+        };
+        let Some(placeholder) = file.text.get(cursor_span.start..cursor_span.end) else {
+            return Value::Null;
+        };
+        if !is_valid_neo_ident(placeholder) {
+            return Value::Null;
+        }
+        json!({
+            "range": span_to_lsp_range(file, cursor_span),
+            "placeholder": placeholder,
+        })
+    }
+
+    fn handle_rename(&mut self, params: &Value) -> Result<Value, String> {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Ok(Value::Null);
+        };
+        let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+            return Err("missing `newName` parameter".to_string());
+        };
+        if !is_valid_neo_ident(new_name) {
+            return Err(format!("`{new_name}` is not a valid Neo identifier"));
+        }
+        let Some(key) = self.ensure_checked(&path) else {
+            return Ok(Value::Null);
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Ok(Value::Null);
+        };
+        let db = self.workspace.source_db();
+        let Some(file) = db.get(cached.file_id) else {
+            return Ok(Value::Null);
+        };
+        let offset = file.offset_from_utf16(line, character);
+        let Some((def_span, _)) = self.resolve_symbol_at_position(cached, offset) else {
+            return Ok(Value::Null);
+        };
+
+        let mut seen: HashSet<(FileId, usize, usize)> = HashSet::new();
+        let mut by_file: HashMap<FileId, Vec<Span>> = HashMap::new();
+
+        if seen.insert((def_span.file, def_span.start, def_span.end)) {
+            by_file.entry(def_span.file).or_default().push(def_span);
+        }
+        for entry in self.cached_checks.values() {
+            for sym_ref in &entry.checked.references {
+                if sym_ref.def_span == def_span
+                    && seen.insert((
+                        sym_ref.use_span.file,
+                        sym_ref.use_span.start,
+                        sym_ref.use_span.end,
+                    ))
+                {
+                    by_file
+                        .entry(sym_ref.use_span.file)
+                        .or_default()
+                        .push(sym_ref.use_span);
+                }
+            }
+        }
+
+        let mut changes = serde_json::Map::new();
+        let mut fids: Vec<FileId> = by_file.keys().copied().collect();
+        fids.sort();
+        for fid in fids {
+            let Some(target_file) = db.get(fid) else {
+                continue;
+            };
+            let mut spans = by_file.remove(&fid).unwrap_or_default();
+            spans.sort_by_key(|s| (s.start, s.end));
+            let target_uri = target_file
+                .path
+                .as_deref()
+                .map(|p| self.uri_for_path(p))
+                .unwrap_or_else(|| path_to_uri(Path::new(&target_file.name)));
+            let edits: Vec<Value> = spans
+                .into_iter()
+                .map(|sp| {
+                    json!({
+                        "range": span_to_lsp_range(target_file, sp),
+                        "newText": new_name,
+                    })
+                })
+                .collect();
+            changes.insert(target_uri, Value::Array(edits));
+        }
+
+        Ok(json!({ "changes": Value::Object(changes) }))
+    }
+
+    fn handle_workspace_symbol(&mut self, params: &Value) -> Value {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+        let mut results: Vec<Value> = Vec::new();
+
+        // 1. Open documents first (using live overlay text).
+        let mut open_keys: Vec<PathBuf> = self.open_docs.keys().cloned().collect();
+        open_keys.sort();
+        for key in open_keys {
+            visited_paths.insert(key.clone());
+            let uri = self.open_docs.get(&key).map(String::as_str);
+            let text = self.overlay_texts.get(&key).map(String::as_str);
+            collect_file_workspace_symbols(&key, uri, text, &query, &mut results);
+        }
+
+        // 2. Discover remaining `.neo` files under workspace roots.
+        let disk_files = discover_workspace_neo_files(&self.workspace_roots);
+        for p in disk_files {
+            let key = self.canonical_key(&p);
+            if visited_paths.insert(key) {
+                collect_file_workspace_symbols(&p, None, None, &query, &mut results);
+            }
+        }
+
+        Value::Array(results)
+    }
+
+    fn handle_inlay_hint(&mut self, params: &Value) -> Value {
+        if !self.inlay_hints_enabled {
+            return Value::Array(Vec::new());
+        }
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(path) = lsp_uri_to_path(uri) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Array(Vec::new());
+        };
+        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+            return Value::Array(Vec::new());
+        };
+
+        let range_bounds = params.get("range").and_then(|r| {
+            let sl = usize::try_from(r.pointer("/start/line")?.as_u64()?).ok()?;
+            let sc = usize::try_from(r.pointer("/start/character")?.as_u64()?).ok()?;
+            let el = usize::try_from(r.pointer("/end/line")?.as_u64()?).ok()?;
+            let ec = usize::try_from(r.pointer("/end/character")?.as_u64()?).ok()?;
+            Some((file.offset_from_utf16(sl, sc), file.offset_from_utf16(el, ec)))
+        });
+
+        let mut seen_ends: HashSet<usize> = HashSet::new();
+        let mut hints = Vec::new();
+        for hint in &cached.checked.inlay_hints {
+            if hint.span.file != cached.file_id {
+                continue;
+            }
+            if let Some((start_off, end_off)) = range_bounds
+                && (hint.span.end < start_off || hint.span.start > end_off)
+            {
+                continue;
+            }
+            if !seen_ends.insert(hint.span.end) {
+                continue;
+            }
+            let pos = file.line_col(hint.span.end);
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "position".to_string(),
+                json!({
+                    "line": pos.line,
+                    "character": pos.utf16_col,
+                }),
+            );
+            obj.insert("label".to_string(), json!(hint.label));
+            obj.insert("kind".to_string(), json!(1)); // InlayHintKind.Type
+            obj.insert("paddingLeft".to_string(), json!(false));
+            obj.insert("paddingRight".to_string(), json!(false));
+            if let Some(ref tip) = hint.tooltip {
+                obj.insert("tooltip".to_string(), json!(tip));
+            }
+            hints.push(Value::Object(obj));
+        }
+
+        Value::Array(hints)
+    }
+
+    fn handle_signature_help(&mut self, params: &Value) -> Value {
+        let Some((path, line, character)) = extract_text_doc_position(params) else {
+            return Value::Null;
+        };
+        let Some(key) = self.ensure_checked(&path) else {
+            return Value::Null;
+        };
+        let Some(cached) = self.cached_checks.get(&key) else {
+            return Value::Null;
+        };
+        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+            return Value::Null;
+        };
+        let offset = file.offset_from_utf16(line, character).min(file.text.len());
+        let prefix = &file.text[..offset];
+        let Some(ctx) = find_call_context(prefix) else {
+            return Value::Null;
+        };
+        build_signature_help(&ctx, &cached.decl_sigs).unwrap_or(Value::Null)
     }
 
     fn find_dot_completion_members(
@@ -1740,6 +2336,46 @@ impl<W: Write> LspServer<W> {
         }
 
         None
+    }
+}
+
+fn build_cached_check(
+    config: &neo_workspace::ProjectConfig,
+    program: &LoadedProgram,
+    checked: CheckedProgram,
+) -> CachedFileCheck {
+    let entry_file = program.entry_file;
+    let ast = program
+        .files
+        .get(&entry_file)
+        .map(|u| u.ast.clone())
+        .unwrap_or_else(|| SourceFileAst {
+            file: entry_file,
+            imports: Vec::new(),
+            items: Vec::new(),
+        });
+    let mut decl_sigs = HashMap::new();
+    collect_ast_callable_signatures(&ast, &mut decl_sigs);
+    for (import_idx, import_decl) in ast.imports.iter().enumerate() {
+        if let Some(Ok(dep_fid)) = program.resolved_imports.get(&(entry_file, import_idx))
+            && let Some(dep_unit) = program.files.get(dep_fid)
+        {
+            let mut dep_sigs = HashMap::new();
+            collect_ast_callable_signatures(&dep_unit.ast, &mut dep_sigs);
+            for item in &import_decl.items {
+                if let Some(sig) = dep_sigs.get(&item.symbol.name) {
+                    let local_name = item.local_name().name.clone();
+                    decl_sigs.entry(local_name).or_insert_with(|| sig.clone());
+                }
+            }
+        }
+    }
+    CachedFileCheck {
+        file_id: entry_file,
+        ast,
+        decl_sigs,
+        root_dir: config.root_dir.clone(),
+        checked,
     }
 }
 
@@ -1822,7 +2458,7 @@ fn extract_text_doc_position(params: &Value) -> Option<(PathBuf, usize, usize)> 
         .pointer("/position/character")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())?;
-    let path = uri_to_path(uri)?;
+    let path = lsp_uri_to_path(uri)?;
     Some((path, line, character))
 }
 
@@ -1889,7 +2525,7 @@ const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
     ("false", CompletionKind::Keyword, "Bool literal"),
 ];
 
-const NEO_KEYWORDS: &[&str] = &[
+pub(crate) const NEO_KEYWORDS: &[&str] = &[
     "if",
     "else",
     "module",
@@ -1916,7 +2552,7 @@ const NEO_KEYWORDS: &[&str] = &[
     "where",
 ];
 
-fn span_to_lsp_range(file: &SourceFile, span: Span) -> Value {
+pub(crate) fn span_to_lsp_range(file: &SourceFile, span: Span) -> Value {
     let start = file.line_col(span.start);
     let end = file.line_col(span.end.max(span.start));
     json!({
@@ -1929,16 +2565,4 @@ fn span_to_lsp_range(file: &SourceFile, span: Span) -> Value {
             "character": end.utf16_col,
         },
     })
-}
-
-/// Maps Neo symbol kinds to LSP 3.17 `SymbolKind` integer values.
-const fn lsp_symbol_kind(kind: SymbolKind) -> u32 {
-    match kind {
-        SymbolKind::Module => 2,       // SymbolKind.Module
-        SymbolKind::Enum => 10,        // SymbolKind.Enum
-        SymbolKind::Interface => 11,   // SymbolKind.Interface
-        SymbolKind::Struct => 23,      // SymbolKind.Struct
-        SymbolKind::Union => 23,       // SymbolKind.Struct (closest LSP kind for tagged union)
-        SymbolKind::ImportAlias => 13, // SymbolKind.Variable
-    }
 }

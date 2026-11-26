@@ -2047,3 +2047,777 @@ module TrailingDirTop(t: Timing) {
     let contents = std::fs::read_to_string(&expected_file).unwrap();
     assert!(contents.contains("module TrailingDirTop"));
 }
+
+#[test]
+fn lsp_untitled_document_diagnostics_hover_and_inlay_hints() {
+    let untitled_uri = "untitled:Untitled-1";
+    let src = concat!(
+        "module Scratch(t: Timing) {\n",
+        "  input a(t): Int(8),\n",
+        "  input opt(t): Option(Int(8)),\n",
+        "  output y(t): Int(8),\n",
+        "} {\n",
+        "  let doubled = a + a;\n",
+        "  assign y = match opt {\n",
+        "    Valid(v) => v + doubled,\n",
+        "    Invalid => 0#8,\n",
+        "  };\n",
+        "}\n",
+    );
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "capabilities": {},
+            "initializationOptions": { "z3TimeoutMs": 3000, "inlayHints": true }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": untitled_uri,
+                "languageId": "neo",
+                "version": 1,
+                "text": src
+            }
+        }
+    })));
+    // Hover on `doubled` (line 5, col 6)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": untitled_uri },
+            "position": { "line": 5, "character": 6 }
+        }
+    })));
+    // Inlay hints for whole file
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "textDocument/inlayHint",
+        "params": {
+            "textDocument": { "uri": untitled_uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 11, "character": 0 }
+            }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didClose",
+        "params": { "textDocument": { "uri": untitled_uri } }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    run_lsp_io(&input[..], &mut output).expect("lsp session");
+    let messages = decode_lsp_messages(&output);
+
+    // Published diagnostics for `untitled:Untitled-1` must exist and be clean.
+    let diag_msg = messages
+        .iter()
+        .find(|m| {
+            m.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+                && m.pointer("/params/uri").and_then(Value::as_str) == Some(untitled_uri)
+        })
+        .expect("publishDiagnostics for untitled document");
+    assert_eq!(
+        diag_msg
+            .pointer("/params/diagnostics")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0),
+        "expected zero diagnostics on valid untitled buffer, got: {diag_msg}"
+    );
+
+    // Hover on `doubled` reports `Int(8)`.
+    let hover_val = messages
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .and_then(|m| m.pointer("/result/contents/value"))
+        .and_then(Value::as_str)
+        .expect("hover on untitled buffer");
+    assert!(hover_val.contains("doubled: Int(8)"), "{hover_val}");
+
+    // Inlay hints include `: Int(8)` for both `let doubled` (line 5) and `Valid(v)` (line 7).
+    let hints = messages
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("inlayHint array");
+    assert!(
+        hints.iter().any(|h| {
+            h.pointer("/position/line") == Some(&json!(5))
+                && h.get("label") == Some(&json!(": Int(8)"))
+        }),
+        "expected inlay hint for `let doubled`, got: {hints:?}"
+    );
+    assert!(
+        hints.iter().any(|h| {
+            h.pointer("/position/line") == Some(&json!(7))
+                && h.get("label") == Some(&json!(": Int(8)"))
+        }),
+        "expected inlay hint for `match` binding `v`, got: {hints:?}"
+    );
+}
+
+#[test]
+fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_help() {
+    let tmp = TempDir::new("lsp_ide_features");
+    tmp.write_file(
+        "neo.toml",
+        "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n",
+    );
+    let types_src = concat!(
+        "pub struct Pair(w: Pos) {\n",
+        "  lo: Int(w),\n",
+        "  hi: Int(w),\n",
+        "  get sum: Int(w) => lo + hi,\n",
+        "}\n",
+        "\n",
+        "pub enum Op {\n",
+        "  Add = 0,\n",
+        "  Sub = 1,\n",
+        "}\n",
+    );
+    let main_src = concat!(
+        "import types::{ Pair, Op };\n",
+        "\n",
+        "@top\n",
+        "module Top(w: Pos, t: Timing) {\n",
+        "  input p(t): Pair(w),\n",
+        "  input op(t): Op,\n",
+        "  output out(t): Int(w),\n",
+        "} {\n",
+        "  logic acc(t): Int(w) = p.lo + p.hi;\n",
+        "  assign out = (op == Op.Add) ? acc : p.sum;\n",
+        "}\n",
+    );
+    let extra_src = concat!(
+        "pub module ExtraUnopenedModule(t: Timing) {\n",
+        "  input x(t): Bits(4),\n",
+        "  output y(t): Bits(4),\n",
+        "} {\n",
+        "  assign y = x;\n",
+        "}\n",
+    );
+    let sig_src = concat!(
+        "import types::Pair;\n",
+        "module SigTest(w: Pos, t: Timing) {\n",
+        "  input x(t): Int(8),\n",
+        "  output y(t): Int(16),\n",
+        "} {\n",
+        "  logic p(t): Pair(8);\n",
+        "  assign p = .{ lo: x, hi: x };\n",
+        "  assign y = x.zextend(16) + p.sum.zextend(16);\n",
+        "  mod sub = SigTest(8, t);\n",
+        "}\n",
+    );
+
+    let types_path = tmp.write_file("src/types.neo", types_src).canonicalize().unwrap();
+    let main_path = tmp.write_file("src/main.neo", main_src).canonicalize().unwrap();
+    let _extra_path = tmp.write_file("src/extra.neo", extra_src).canonicalize().unwrap();
+    let sig_path = tmp.write_file("src/sig.neo", sig_src).canonicalize().unwrap();
+
+    let root_uri = path_to_uri(tmp.path());
+    let types_uri = path_to_uri(&types_path);
+    let main_uri = path_to_uri(&main_path);
+    let sig_uri = path_to_uri(&sig_path);
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "workspaceFolders": [{ "uri": root_uri, "name": "proj" }],
+            "capabilities": {
+                "textDocument": {
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true }
+                }
+            }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    for (uri, text) in [(&types_uri, types_src), (&main_uri, main_src), (&sig_uri, sig_src)] {
+        input.extend(encode_lsp_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "neo", "version": 1, "text": text }
+            }
+        })));
+    }
+    // id 2: hierarchical documentSymbol on types.neo
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": types_uri } }
+    })));
+    // id 3: hierarchical documentSymbol on main.neo
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": main_uri } }
+    })));
+    // id 4: documentHighlight on `acc` (line 8, col 8 in main.neo)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "textDocument/documentHighlight",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 8, "character": 8 }
+        }
+    })));
+    // id 5: prepareRename on `Pair` in types.neo (line 0, col 12)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "textDocument/prepareRename",
+        "params": {
+            "textDocument": { "uri": types_uri },
+            "position": { "line": 0, "character": 12 }
+        }
+    })));
+    // id 6: rename `Pair` -> `WordPair` across types.neo, main.neo, sig.neo
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": types_uri },
+            "position": { "line": 0, "character": 12 },
+            "newName": "WordPair"
+        }
+    })));
+    // id 7: invalid rename to keyword `module` must fail with error
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": types_uri },
+            "position": { "line": 0, "character": 12 },
+            "newName": "module"
+        }
+    })));
+    // id 8: workspace/symbol query "extra" finds unopened `ExtraUnopenedModule`
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "workspace/symbol",
+        "params": { "query": "extra" }
+    })));
+    // id 9: signatureHelp inside `SigTest(8, t)` at `t` (line 8, col 24)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "textDocument/signatureHelp",
+        "params": {
+            "textDocument": { "uri": sig_uri },
+            "position": { "line": 8, "character": 24 }
+        }
+    })));
+    // id 10: signatureHelp inside `x.zextend(16)` at `16` (line 7, col 24)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "textDocument/signatureHelp",
+        "params": {
+            "textDocument": { "uri": sig_uri },
+            "position": { "line": 7, "character": 24 }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    run_lsp_io(&input[..], &mut output).expect("lsp session");
+    let msgs = decode_lsp_messages(&output);
+
+    // Capabilities advertised
+    let init_resp = msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    assert_eq!(init_resp.pointer("/result/capabilities/documentHighlightProvider"), Some(&json!(true)));
+    assert_eq!(init_resp.pointer("/result/capabilities/workspaceSymbolProvider"), Some(&json!(true)));
+    assert_eq!(init_resp.pointer("/result/capabilities/inlayHintProvider"), Some(&json!(true)));
+    assert_eq!(
+        init_resp.pointer("/result/capabilities/renameProvider/prepareProvider"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        init_resp.pointer("/result/capabilities/signatureHelpProvider/triggerCharacters"),
+        Some(&json!(["(", ","]))
+    );
+
+    // Hierarchical documentSymbol on types.neo: Pair has children lo, hi, sum; Op has Add, Sub.
+    let type_syms = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .unwrap();
+    let pair_sym = type_syms.iter().find(|s| s.get("name") == Some(&json!("Pair"))).unwrap();
+    assert_eq!(pair_sym.get("detail"), Some(&json!("(w: Pos)")));
+    let pair_children: Vec<&str> = pair_sym
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(pair_children, vec!["lo", "hi", "sum"]);
+
+    // Hierarchical documentSymbol on main.neo: Top has `@top (w: Pos, t: Timing)` and children p, op, out, acc.
+    let main_syms = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .unwrap();
+    let top_sym = main_syms.iter().find(|s| s.get("name") == Some(&json!("Top"))).unwrap();
+    assert_eq!(top_sym.get("detail"), Some(&json!("@top (w: Pos, t: Timing)")));
+    let top_children: Vec<&str> = top_sym
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(top_children, vec!["p", "op", "out", "acc"]);
+
+    // documentHighlight on `acc`: 1 Write (def on line 8) + 1 Read (use on line 9).
+    let highlights = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(4)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(highlights.len(), 2, "{highlights:?}");
+    assert_eq!(highlights[0].get("kind"), Some(&json!(3)));
+    assert_eq!(highlights[1].get("kind"), Some(&json!(2)));
+
+    // prepareRename returns placeholder `"Pair"`.
+    let prep = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap();
+    assert_eq!(prep.pointer("/result/placeholder"), Some(&json!("Pair")));
+
+    // rename produces cross-file edits in types.neo, main.neo, and sig.neo.
+    let rename_changes = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(6)))
+        .and_then(|m| m.pointer("/result/changes"))
+        .and_then(Value::as_object)
+        .unwrap();
+    assert!(rename_changes.contains_key(&types_uri), "{rename_changes:?}");
+    assert!(rename_changes.contains_key(&main_uri), "{rename_changes:?}");
+    assert!(rename_changes.contains_key(&sig_uri), "{rename_changes:?}");
+
+    // Invalid rename returns JSON-RPC error.
+    let bad_rename = msgs.iter().find(|m| m.get("id") == Some(&json!(7))).unwrap();
+    assert!(bad_rename.get("error").is_some(), "{bad_rename:?}");
+
+    // workspace/symbol finds unopened `ExtraUnopenedModule`.
+    let ws_syms = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(8)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(
+        ws_syms
+            .iter()
+            .any(|s| s.get("name") == Some(&json!("ExtraUnopenedModule"))),
+        "expected ExtraUnopenedModule in workspace/symbol, got: {ws_syms:?}"
+    );
+
+    // signatureHelp for `SigTest(8, t)` has activeParameter = 1.
+    let sig_mod = msgs.iter().find(|m| m.get("id") == Some(&json!(9))).unwrap();
+    assert_eq!(
+        sig_mod.pointer("/result/signatures/0/label"),
+        Some(&json!("SigTest(w: Pos, t: Timing)"))
+    );
+    assert_eq!(sig_mod.pointer("/result/activeParameter"), Some(&json!(1)));
+
+    // signatureHelp for `.zextend(16)`.
+    let sig_method = msgs.iter().find(|m| m.get("id") == Some(&json!(10))).unwrap();
+    assert_eq!(
+        sig_method.pointer("/result/signatures/0/label"),
+        Some(&json!("zextend(w: UInt)"))
+    );
+    assert_eq!(sig_method.pointer("/result/activeParameter"), Some(&json!(0)));
+}
+
+#[test]
+fn lsp_scoped_completion_type_colon_and_import_double_colon() {
+    let tmp = TempDir::new("lsp_scoped_comp");
+    tmp.write_file(
+        "neo.toml",
+        "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n",
+    );
+    let types_src = concat!(
+        "pub struct PublicPair {\n",
+        "  a: Int(8),\n",
+        "}\n",
+        "struct PrivateHidden {\n",
+        "  b: Int(8),\n",
+        "}\n",
+    );
+    let main_src = concat!(
+        "import types::PublicPair;\n",
+        "\n",
+        "module ModA(t: Timing) {\n",
+        "  input only_in_a(t): Int(8),\n",
+        "  output out_a(t): Int(8),\n",
+        "} {\n",
+        "  assign out_a = only_in_a;\n",
+        "}\n",
+        "\n",
+        "module ModB(w_param: Pos, t: Timing) {\n",
+        "  input in_b(t): Int(w_param),\n",
+        "  output out_b(t): Int(w_param),\n",
+        "} {\n",
+        "  let local_let = in_b + 1#w_param;\n",
+        "  assign out_b = local_let;\n",
+        "}\n",
+    );
+    let _types_path = tmp.write_file("src/types.neo", types_src).canonicalize().unwrap();
+    let main_path = tmp.write_file("src/main.neo", main_src).canonicalize().unwrap();
+    let main_uri = path_to_uri(&main_path);
+
+    // Variant 1: edit line 0 to `import types::`
+    let main_import_trigger = main_src.replace("import types::PublicPair;", "import types::");
+    // Variant 2: edit line 11 to `  output out_b(t): `
+    let main_type_trigger =
+        main_src.replace("output out_b(t): Int(w_param),", "output out_b(t): ");
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": main_uri, "languageId": "neo", "version": 1, "text": main_src }
+        }
+    })));
+    // id 2: completion inside ModB body (line 14, col 17 after `assign out_b = `)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 14, "character": 17 }
+        }
+    })));
+    // Switch to `import types::` and request completion at line 0, col 14
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": main_uri, "version": 2 },
+            "contentChanges": [{ "text": main_import_trigger }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 0, "character": 14 }
+        }
+    })));
+    // Switch to `output out_b(t): ` and request completion at line 11, col 19
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": main_uri, "version": 3 },
+            "contentChanges": [{ "text": main_type_trigger }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 11, "character": 19 }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "shutdown",
+        "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let mut output = Vec::new();
+    run_lsp_io(&input[..], &mut output).expect("lsp session");
+    let msgs = decode_lsp_messages(&output);
+
+    let labels_for = |req_id: i64| -> Vec<String> {
+        msgs.iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .and_then(|m| m.get("result"))
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|it| it.get("label").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+
+    // ModB scope completion includes `in_b`, `local_let`, `w_param`, and does NOT leak `only_in_a`.
+    let mod_b_labels = labels_for(2);
+    assert!(mod_b_labels.contains(&"in_b".to_string()), "{mod_b_labels:?}");
+    assert!(mod_b_labels.contains(&"local_let".to_string()), "{mod_b_labels:?}");
+    assert!(mod_b_labels.contains(&"w_param".to_string()), "{mod_b_labels:?}");
+    assert!(
+        !mod_b_labels.contains(&"only_in_a".to_string()),
+        "ModA port leaked into ModB completion: {mod_b_labels:?}"
+    );
+
+    // `import types::` offers `PublicPair` and hides `PrivateHidden`.
+    let import_labels = labels_for(3);
+    assert!(import_labels.contains(&"PublicPair".to_string()), "{import_labels:?}");
+    assert!(!import_labels.contains(&"PrivateHidden".to_string()), "{import_labels:?}");
+
+    // `output out_b(t): ` offers types (`Bits`, `Int`, `PublicPair`) and excludes keywords (`assign`).
+    let type_labels = labels_for(4);
+    assert!(type_labels.contains(&"Bits".to_string()), "{type_labels:?}");
+    assert!(type_labels.contains(&"Int".to_string()), "{type_labels:?}");
+    assert!(type_labels.contains(&"PublicPair".to_string()), "{type_labels:?}");
+    assert!(!type_labels.contains(&"assign".to_string()), "{type_labels:?}");
+}
+
+#[test]
+fn lsp_watched_closed_dep_body_error_surfaces_with_unchanged_interface() {
+    let tmp = TempDir::new("lsp_closed_dep_body_err");
+    tmp.write_file(
+        "neo.toml",
+        "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n",
+    );
+    let alu_ok = concat!(
+        "pub module Alu(t: Timing) {\n",
+        "  input a(t): Int(8),\n",
+        "  output y(t): Int(8),\n",
+        "} {\n",
+        "  assign y = a;\n",
+        "}\n",
+    );
+    let alu_bad_body = concat!(
+        "pub module Alu(t: Timing) {\n",
+        "  input a(t): Int(8),\n",
+        "  output y(t): Int(8),\n",
+        "} {\n",
+        "  assign y = a.zextend(16);\n",
+        "}\n",
+    );
+    let main_src = concat!(
+        "import alu::Alu;\n",
+        "@top\n",
+        "module Top(t: Timing) {\n",
+        "  input a(t): Int(8),\n",
+        "  output y(t): Int(8),\n",
+        "} {\n",
+        "  mod u = Alu(t);\n",
+        "  assign u.a = a;\n",
+        "  assign y = u.y;\n",
+        "}\n",
+    );
+    let alu_path = tmp.write_file("src/alu.neo", alu_ok).canonicalize().unwrap();
+    let main_path = tmp.write_file("src/main.neo", main_src).canonicalize().unwrap();
+    let alu_uri = path_to_uri(&alu_path);
+    let main_uri = path_to_uri(&main_path);
+
+    // Step 1: open main.neo while alu.neo is clean; wait until the server replies to hover
+    // id=2 (proving didOpen finished and cached alu_ok's interface_hash), then mutate alu.neo
+    // on disk with an identical interface signature and send didChangeWatchedFiles.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+
+    struct SignalingWriter {
+        buf: Vec<u8>,
+        tx: Option<std::sync::mpsc::Sender<()>>,
+    }
+    impl std::io::Write for SignalingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Some(ref tx) = self.tx
+                && decode_lsp_messages(&self.buf)
+                    .iter()
+                    .any(|m| m.get("id") == Some(&json!(2)))
+            {
+                let _ = tx.send(());
+                self.tx = None;
+            }
+            Ok(())
+        }
+    }
+
+    struct MutatingReader {
+        phase1: Vec<u8>,
+        phase2: Vec<u8>,
+        alu_path: PathBuf,
+        alu_bad: String,
+        pos: usize,
+        mutated: bool,
+        ready_rx: std::sync::mpsc::Receiver<()>,
+    }
+    impl std::io::Read for MutatingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.phase1.len() {
+                let n = (self.phase1.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.phase1[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if !self.mutated {
+                let _ = self.ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+                std::fs::write(&self.alu_path, &self.alu_bad)?;
+                self.mutated = true;
+            }
+            let p2_pos = self.pos - self.phase1.len();
+            if p2_pos < self.phase2.len() {
+                let n = (self.phase2.len() - p2_pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.phase2[p2_pos..p2_pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            Ok(0)
+        }
+    }
+
+    let mut phase1 = Vec::new();
+    phase1.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    })));
+    phase1.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    })));
+    phase1.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": main_uri, "languageId": "neo", "version": 1, "text": main_src }
+        }
+    })));
+    phase1.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 3, "character": 8 }
+        }
+    })));
+
+    let mut phase2 = Vec::new();
+    phase2.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWatchedFiles",
+        "params": {
+            "changes": [{ "uri": alu_uri, "type": 2 }]
+        }
+    })));
+    phase2.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "shutdown",
+        "params": null
+    })));
+    phase2.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": null
+    })));
+
+    let reader = MutatingReader {
+        phase1,
+        phase2,
+        alu_path,
+        alu_bad: alu_bad_body.to_string(),
+        pos: 0,
+        mutated: false,
+        ready_rx,
+    };
+    let mut writer = SignalingWriter {
+        buf: Vec::new(),
+        tx: Some(ready_tx),
+    };
+    run_lsp_io(std::io::BufReader::new(reader), &mut writer).expect("lsp session");
+    let msgs = decode_lsp_messages(&writer.buf);
+
+    let alu_error_published = msgs.iter().any(|m| {
+        m.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+            && m.pointer("/params/uri").and_then(Value::as_str) == Some(alu_uri.as_str())
+            && m.pointer("/params/diagnostics")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+    });
+    assert!(
+        alu_error_published,
+        "expected closed dependency body error to be published for {alu_uri}, got: {msgs:#?}"
+    );
+}
