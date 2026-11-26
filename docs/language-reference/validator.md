@@ -17,7 +17,8 @@ If a module passes `neo check` with zero errors, **every** valid instantiation o
 
 - All operators, assignments, function arguments, and struct/union/tuple/array constructors are strictly type-checked using Z3 for symbolic widths (`type_mismatch`).
 - Bit-string literals `"..."` reject any character other than `0` or `1` (`invalid_bit_string`).
-- Sized constants (`v#w`, `n.toBits(w)`, `n.toInt(w)`) emit `truncated_constant` or `possible_truncated_constant` warnings if `v` may exceed `w` bits.
+- Sized constants (`v#w`, `n.toBits(w)`, `n.toInt(w)`) reject values that exceed (or cannot be proved to fit in) `w` bits (`truncated_constant` / `possible_truncated_constant`).
+- Hardware `Int(w)` division `/` and modulo `%` reject constant zero divisors (`division_by_zero`).
 - `.castTo(T)` verifies equal total bit width via Z3.
 - Struct getters reject direct and mutual recursion cycles (`recursive_getter`).
 

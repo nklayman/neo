@@ -2465,6 +2465,17 @@ impl<'a> Elaborator<'a> {
         let both_int = matches!((&a.ty, &b.ty), (ElabType::Int(_), ElabType::Int(_)));
         let lw = a.ty.width();
 
+        if matches!(op, Operator::Div | Operator::Mod)
+            && eval_const_bits(&b.expr).and_then(|c| c.as_u128()) == Some(0)
+        {
+            self.emit_error(
+                "division_by_zero",
+                span,
+                format!("Hardware `{op}` by constant zero is not allowed."),
+            );
+            return Val::Invalid;
+        }
+
         let (ir_op, res_ty) = match op {
             Operator::Plus => (BinaryOp::Add, ElabType::Int(lw)),
             Operator::Minus => (BinaryOp::Sub, ElabType::Int(lw)),

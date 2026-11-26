@@ -27,7 +27,7 @@ logic zero_wide: Int(0) = 0#0;
 logic param_const: Int(width) = 1#width;
 ```
 
-If a constant value requires more bits than `width`, Neo emits a `truncated_constant` (or `possible_truncated_constant` for symbolic widths) warning.
+If a constant value requires more bits than `width` (or cannot be proved to fit in a symbolic `width`), Neo rejects it with a `truncated_constant` or `possible_truncated_constant` error.
 
 ### Bare `0` and `1` Coercion
 

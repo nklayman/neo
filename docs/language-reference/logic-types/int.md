@@ -6,7 +6,7 @@
 
 - `Int(width: UInt)` — requires `width >= 0` (Z3-checked). `Int(0)` is valid.
 - `Int(w).width` — evaluates to `w: UInt`.
-- **Sized constants**: `value#width` (decimal or hexadecimal `0x...#width`, including `0#0`) constructs a `Constant`-timed `Int(width)`. If `value` exceeds `width` bits, Neo emits a `truncated_constant` (or `possible_truncated_constant`) warning and masks to the low `width` bits.
+- **Sized constants**: `value#width` (decimal or hexadecimal `0x...#width`, including `0#0`) constructs a `Constant`-timed `Int(width)`. If `value` exceeds `width` bits (or cannot be proved to fit in a symbolic `width`), Neo rejects it with a `truncated_constant` / `possible_truncated_constant` error.
 - **Bare `0` / `1`**: Coerce to `Int(1)` when `Int(1)` is expected.
 - **From `UInt`**: `n.toInt(w)` constructs an `Int(w)` constant.
 - **From `Bits(w)`**: `b.asInt()` converts `Bits(w)` to `Int(w)`.

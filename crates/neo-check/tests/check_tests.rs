@@ -586,7 +586,7 @@ module BadAnd(t: Timing) {
         bad_and.diagnostics
     );
 
-    // Truncated constant is a WARNING, not an error!
+    // Definite and symbolic truncated constants are BOTH errors.
     let trunc = check_single(
         r#"
 module Trunc() {
@@ -596,11 +596,82 @@ module Trunc() {
 }
 "#,
     );
-    assert!(error_codes(&trunc).is_empty(), "{:?}", trunc.diagnostics);
     assert!(
-        warning_codes(&trunc).contains(&"truncated_constant"),
+        error_codes(&trunc).contains(&"truncated_constant"),
         "{:?}",
         trunc.diagnostics
+    );
+
+    let sym_trunc = check_single(
+        r#"
+module SymTrunc(w: Pos) {
+  output out: Int(w),
+} {
+  assign out = 255#w;
+}
+"#,
+    );
+    assert!(
+        error_codes(&sym_trunc).contains(&"possible_truncated_constant"),
+        "{:?}",
+        sym_trunc.diagnostics
+    );
+
+    let sym_trunc_ok = check_single(
+        r#"
+module SymTruncOk(w: Pos) where w: w >= 8 {
+  output out: Int(w),
+} {
+  assign out = 255#w;
+}
+"#,
+    );
+    assert!(
+        error_codes(&sym_trunc_ok).is_empty(),
+        "{:?}",
+        sym_trunc_ok.diagnostics
+    );
+
+    // Hardware division / modulo by constant zero is rejected; non-zero and runtime divisors pass.
+    let hw_div_zero = check_single(
+        r#"
+module HwDivZero(t: Timing) {
+  input x(t): Int(8),
+  output q(t): Int(8),
+  output r(t): Int(8),
+} {
+  assign q = x / 0#8;
+  assign r = x % 0#8;
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&hw_div_zero)
+            .iter()
+            .filter(|&&c| c == "division_by_zero")
+            .count(),
+        2,
+        "{:?}",
+        hw_div_zero.diagnostics
+    );
+
+    let hw_div_ok = check_single(
+        r#"
+module HwDivOk(t: Timing) {
+  input x(t): Int(8),
+  input y(t): Int(8),
+  output q(t): Int(8),
+  output r(t): Int(8),
+} {
+  assign q = x / 2#8;
+  assign r = x % y;
+}
+"#,
+    );
+    assert!(
+        error_codes(&hw_div_ok).is_empty(),
+        "{:?}",
+        hw_div_ok.diagnostics
     );
 }
 

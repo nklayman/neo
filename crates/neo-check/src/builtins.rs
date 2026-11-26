@@ -975,24 +975,36 @@ impl Checker<'_> {
         }
         if let Some(concrete_w) = w.as_i64() {
             if concrete_w < req_bits {
-                self.diagnostics.push(Diagnostic::warning(
+                self.diagnostics.push(Diagnostic::error(
                     "truncated_constant",
                     span,
                     format!(
-                        "Constant `{value}` requires {req_bits} bit(s) and will be truncated to width {concrete_w}."
+                        "Constant `{value}` requires {req_bits} bit(s) and does not fit in width {concrete_w}."
                     ),
                 ));
             }
         } else {
             let req = self.ctx.int_val(req_bits);
-            if self.solver.check_validity(&w.ge(&req)) != Validity::Valid {
-                self.diagnostics.push(Diagnostic::warning(
-                    "possible_truncated_constant",
-                    span,
-                    format!(
-                        "Constant `{value}` requires {req_bits} bit(s) and may be truncated to symbolic width `{w}`."
-                    ),
-                ));
+            match self.solver.check_validity(&w.ge(&req)) {
+                Validity::Valid => {}
+                Validity::Invalid => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "possible_truncated_constant",
+                        span,
+                        format!(
+                            "Constant `{value}` requires {req_bits} bit(s) and may be truncated to symbolic width `{w}`."
+                        ),
+                    ));
+                }
+                Validity::Unknown => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "solver_unknown",
+                        span,
+                        format!(
+                            "Z3 solver could not prove symbolic width `{w}` is at least {req_bits} bit(s) for constant `{value}`."
+                        ),
+                    ));
+                }
             }
         }
     }

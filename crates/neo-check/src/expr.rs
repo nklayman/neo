@@ -1741,6 +1741,14 @@ impl Checker<'_> {
                                 "Arithmetic `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
                             )
                         });
+                        if matches!(op, Operator::Div | Operator::Mod) && b.const_val == Some(0) {
+                            self.emit_error(
+                                "division_by_zero",
+                                span,
+                                format!("Hardware `{op}` by constant zero is not allowed."),
+                            );
+                            return MetaVal::Invalid;
+                        }
                         MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w1.clone()), timing))
                     }
 
