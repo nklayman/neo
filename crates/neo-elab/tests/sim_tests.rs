@@ -110,12 +110,31 @@ fn compile_neo_file(file_path: &Path) -> (IrDesign, String, String) {
     (design, sv, firrtl)
 }
 
+fn resolve_tool(name: &str, fallbacks: &[&str]) -> PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for fb in fallbacks {
+        let candidate = PathBuf::from(fb);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn verilator_lint(sv: &str, top_module: &str, allow_unused_undriven: bool) {
     let dir = TempDir::new("vlint");
     let sv_path = dir.path().join("dut.sv");
     fs::write(&sv_path, sv).expect("write dut.sv");
 
-    let mut cmd = Command::new("/usr/bin/verilator");
+    let verilator = resolve_tool("verilator", &["/usr/bin/verilator", "/usr/local/bin/verilator"]);
+    let mut cmd = Command::new(&verilator);
     cmd.arg("--lint-only")
         .arg("-Wall")
         .arg("--top-module")
@@ -126,7 +145,9 @@ fn verilator_lint(sv: &str, top_module: &str, allow_unused_undriven: bool) {
     }
     cmd.arg(&sv_path);
 
-    let output = cmd.output().expect("failed to execute verilator");
+    let output = cmd.output().unwrap_or_else(|e| {
+        panic!("failed to execute verilator (`{}`): {e}", verilator.display())
+    });
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -145,14 +166,15 @@ fn firtool_to_sv(firrtl: &str) -> String {
     let fir_path = dir.path().join("dut.fir");
     fs::write(&fir_path, firrtl).expect("write dut.fir");
 
-    let output = Command::new("/usr/local/bin/firtool")
+    let firtool = resolve_tool("firtool", &["/usr/local/bin/firtool", "/usr/bin/firtool"]);
+    let output = Command::new(&firtool)
         .arg("--format=fir")
         .arg("--verilog")
         .arg("--disable-all-randomization")
         .arg("--lowering-options=disallowLocalVariables,disallowPackedArrays")
         .arg(&fir_path)
         .output()
-        .expect("failed to execute firtool");
+        .unwrap_or_else(|e| panic!("failed to execute firtool (`{}`): {e}", firtool.display()));
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -177,14 +199,15 @@ fn run_iverilog_tb(dut_sv: &str, tb_sv: &str) -> String {
     fs::write(&dut_path, dut_sv).expect("write dut.sv");
     fs::write(&tb_path, tb_sv).expect("write tb.sv");
 
-    let compile = Command::new("/usr/bin/iverilog")
+    let iverilog = resolve_tool("iverilog", &["/usr/bin/iverilog", "/usr/local/bin/iverilog"]);
+    let compile = Command::new(&iverilog)
         .arg("-g2012")
         .arg("-o")
         .arg(&vvp_path)
         .arg(&dut_path)
         .arg(&tb_path)
         .output()
-        .expect("failed to execute iverilog");
+        .unwrap_or_else(|e| panic!("failed to execute iverilog (`{}`): {e}", iverilog.display()));
 
     if !compile.status.success() {
         let stdout = String::from_utf8_lossy(&compile.stdout);
@@ -199,10 +222,11 @@ fn run_iverilog_tb(dut_sv: &str, tb_sv: &str) -> String {
         );
     }
 
-    let run = Command::new("/usr/bin/vvp")
+    let vvp = resolve_tool("vvp", &["/usr/bin/vvp", "/usr/local/bin/vvp"]);
+    let run = Command::new(&vvp)
         .arg(&vvp_path)
         .output()
-        .expect("failed to execute vvp");
+        .unwrap_or_else(|e| panic!("failed to execute vvp (`{}`): {e}", vvp.display()));
 
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -1377,4 +1401,273 @@ endmodule
 "#;
 
     diff_sim(src, "KeywordPorts", tb);
+}
+
+#[test]
+fn sim_clock_order_branch_locals_and_wildcard_priority() {
+    let src = r#"
+struct ClkBundle {
+  clk: Clock,
+  tag: Bits(1),
+}
+
+@top
+module HardeningCombo {
+  input clk_in: Clock,
+  input clk_bundle: ClkBundle,
+  input bit_clk: Bits(1),
+  input en(*): Bits(1),
+  input sel(*): Bits(2),
+  input x(*): Int(8),
+  output tag_out(*): Bits(1),
+  output reg_order(*): Int(8),
+  output reg_bundle(*): Int(8),
+  output reg_cast(*): Int(8),
+  output branch_out(*): Int(8),
+  output wild_out(*): Int(8),
+} {
+  assign tag_out = clk_bundle.tag;
+
+  // 1. Register declared BEFORE internal clock wire alias (used to trigger firtool use-before-decl).
+  logic r_ord(*): Int(8);
+  logic c_alias: Clock = clk_in;
+  seq c_alias {
+    r_ord = x;
+  }
+  assign reg_order = r_ord;
+
+  // 2. seq over non-signal Clock slice and castTo(Clock) (used to fail elab or IR verification).
+  let bclk = clk_bundle.clk;
+  seq bclk {
+    reg_bundle = x + 1#8;
+  }
+  let cclk = bit_clk.castTo(Clock);
+  seq cclk {
+    reg_cast = x + 2#8;
+  }
+
+  // 3. Asymmetric branch-local logic wires inside seq (used to infer Verilator LATCH).
+  seq clk_in {
+    if en {
+      logic t1(*): Int(8) = x + 1#8;
+      branch_out = t1;
+    } else {
+      logic t2(*): Int(8) = x + 2#8;
+      branch_out = t2;
+    }
+  }
+
+  // 4. Non-trailing wildcard in case (arms after `_` must stay shadowed).
+  assign wild_out = case sel {
+    1#2 => x + 10#8,
+    _ => x + 20#8,
+    0#2 => x + 99#8,
+  };
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic clk_in, bit_clk, en, tag_out;
+  logic [1:0] clk_bundle, sel;
+  logic [7:0] x;
+  logic [7:0] reg_order, reg_bundle, reg_cast, branch_out, wild_out;
+  integer i;
+  logic [7:0] exp_wild, exp_branch;
+
+  HardeningCombo dut (
+    .clk_in(clk_in),
+    .clk_bundle(clk_bundle),
+    .bit_clk(bit_clk),
+    .en(en),
+    .sel(sel),
+    .x(x),
+    .tag_out(tag_out),
+    .reg_order(reg_order),
+    .reg_bundle(reg_bundle),
+    .reg_cast(reg_cast),
+    .branch_out(branch_out),
+    .wild_out(wild_out)
+  );
+
+  initial begin
+    clk_in = 0;
+    clk_bundle = 2'b00;
+    bit_clk = 0;
+    en = 0;
+    sel = 2'd0;
+    x = 8'd0;
+    #1;
+
+    for (i = 0; i < 16; i = i + 1) begin
+      x = 8'd10 + i[7:0];
+      en = i[0];
+      sel = i[1:0];
+      clk_bundle = {i[0], 1'b0};
+      #1;
+
+      if (tag_out !== i[0])
+        $display("FAIL tag_out i=%0d got=%b", i, tag_out);
+
+      exp_wild = (sel == 2'd1) ? (x + 8'd10) : (x + 8'd20);
+      if (wild_out !== exp_wild)
+        $display("FAIL wild i=%0d sel=%0d got=%0d exp=%0d", i, sel, wild_out, exp_wild);
+
+      // Pulse all clocks.
+      clk_in = 1;
+      clk_bundle = {i[0], 1'b1};
+      bit_clk = 1;
+      #1;
+      clk_in = 0;
+      clk_bundle = {i[0], 1'b0};
+      bit_clk = 0;
+      #1;
+
+      exp_branch = en ? (x + 8'd1) : (x + 8'd2);
+      if (reg_order !== x)
+        $display("FAIL reg_order i=%0d got=%0d exp=%0d", i, reg_order, x);
+      if (reg_bundle !== (x + 8'd1))
+        $display("FAIL reg_bundle i=%0d got=%0d exp=%0d", i, reg_bundle, x + 8'd1);
+      if (reg_cast !== (x + 8'd2))
+        $display("FAIL reg_cast i=%0d got=%0d exp=%0d", i, reg_cast, x + 8'd2);
+      if (branch_out !== exp_branch)
+        $display("FAIL branch_out i=%0d got=%0d exp=%0d", i, branch_out, exp_branch);
+
+      $display("H %0d %b %h %h %h %h %h", i, tag_out, reg_order, reg_bundle, reg_cast, branch_out, wild_out);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "HardeningCombo", tb);
+}
+
+#[test]
+fn sim_firrtl_split_signal_intra_word_dependency() {
+    // Intra-struct partial-slice dependency (`pkt.hi` reads `pkt.lo`).
+    // Previously caused `firtool` to reject the emitted FIRRTL with a false combinational cycle.
+    let src = r#"
+struct Pair {
+  lo: Int(4),
+  hi: Int(4),
+}
+
+@top
+module SplitSliceRead(t: Timing) {
+  input a(t): Int(4),
+  output pkt(t): Pair,
+} {
+  assign pkt.lo = a;
+  assign pkt.hi = pkt.lo + 4#4;
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic [3:0] a;
+  logic [7:0] pkt;
+  integer i;
+
+  SplitSliceRead dut (
+    .a(a),
+    .pkt(pkt)
+  );
+
+  initial begin
+    for (i = 0; i < 16; i = i + 1) begin
+      a = i[3:0];
+      #1;
+      if (pkt[3:0] !== a || pkt[7:4] !== ((a + 4'd4) & 4'hF))
+        $display("FAIL i=%0d a=%h pkt=%h", i, a, pkt);
+      $display("S %0d %h", i, pkt);
+    end
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    let (_design, neo_sv_code, firrtl_code) = compile_neo(src);
+    let circt_sv = firtool_to_sv(&firrtl_code);
+    verilator_lint(&circt_sv, "SplitSliceRead", false);
+    let sv_out = normalize_vvp_output(&run_iverilog_tb(&neo_sv_code, tb));
+    let circt_out = normalize_vvp_output(&run_iverilog_tb(&circt_sv, tb));
+    assert_eq!(sv_out, circt_out);
+}
+
+#[test]
+fn sim_chained_multi_bit_select_lhs_and_multi_timing_top() {
+    let src = r#"
+@top
+module ChainedLhs(t1: Timing, t2: Timing) {
+  input val(t1): Bits(4),
+  input hi(t1): Bits(2),
+  input mid(t2): Bits(2),
+  output out(t1): Bits(8),
+  output rev_out(t1): Bits(8),
+  output passthru(t2): Bits(2),
+} {
+  // Chained bit-select on a multi-range bit-select LHS:
+  // `out{7:4, 1:0}` is 6 bits: virtual [5:2] = out[7:4], virtual [1:0] = out[1:0].
+  // `{5:4}` targets out[7:6]; `{3:0}` targets out[5:4] (val[3:2]) and out[1:0] (val[1:0]).
+  assign out{7:4, 1:0}{5:4} = hi;
+  assign out{7:4, 1:0}{3:0} = val;
+  assign out{3:2} = 2#2;
+
+  // Chained bit-select on a reversed bit-select LHS:
+  // `rev_out{0:7}` maps virtual [7:0] -> rev_out[0], rev_out[1], ..., rev_out[7] (MSB-first).
+  // `{7:4}` targets rev_out[0..3]; `{3:0}` targets rev_out[4..7].
+  assign rev_out{0:7}{7:4} = val;
+  assign rev_out{0:7}{3:0} = ~val;
+
+  assign passthru = mid;
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic [3:0] val, nval;
+  logic [1:0] hi, mid, passthru;
+  logic [7:0] out, rev_out;
+  logic [7:0] exp_out, exp_rev;
+  integer i;
+
+  ChainedLhs dut (
+    .val(val),
+    .hi(hi),
+    .mid(mid),
+    .out(out),
+    .rev_out(rev_out),
+    .passthru(passthru)
+  );
+
+  initial begin
+    for (i = 0; i < 16; i = i + 1) begin
+      val = i[3:0];
+      nval = ~val;
+      hi = i[1:0];
+      mid = i[3:2];
+      #1;
+
+      exp_out = {hi, val[3:2], 2'b10, val[1:0]};
+      exp_rev = {nval[0], nval[1], nval[2], nval[3], val[0], val[1], val[2], val[3]};
+      if (out !== exp_out)
+        $display("FAIL out i=%0d got=%h exp=%h", i, out, exp_out);
+      if (rev_out !== exp_rev)
+        $display("FAIL rev_out i=%0d got=%h exp=%h", i, rev_out, exp_rev);
+      if (passthru !== mid)
+        $display("FAIL passthru i=%0d got=%b exp=%b", i, passthru, mid);
+      $display("C %0d %h %h %b", i, out, rev_out, passthru);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "ChainedLhs", tb);
 }

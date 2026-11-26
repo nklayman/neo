@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use neo_diag::{FileId, Span};
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, InterfaceFieldPort, InterfacePortMeta, LValue, ModuleId,
-    PortDir, SignalId, SignalKind, Stmt,
+    BitConst, CaseItem, ClockEdge, Expr, HwType, InterfaceFieldPort, InterfacePortMeta, LValue,
+    ModuleId, PortDir, SignalId, SignalKind, Stmt,
 };
 use neo_syntax::{
     AssignBody, BlockExpr, CasePattern, Expr as AstExpr, MatchPattern, ModuleIo, Stmt as AstStmt,
@@ -305,10 +305,18 @@ impl<'a> Elaborator<'a> {
                 let clk_sig = match clock {
                     None => builder.ensure_default_clock(),
                     Some(clk_ident) => match scope.lookup(&clk_ident.name) {
-                        Some(Val::HwExpr(HwExpr {
-                            expr: Expr::Signal { id, .. },
-                            ..
-                        })) => *id,
+                        Some(Val::HwExpr(hw)) if hw.ty == ElabType::Clock => match hw.expr {
+                            Expr::Signal { id, .. }
+                                if matches!(builder.signal_hw_type(id), Some(HwType::Clock)) =>
+                            {
+                                id
+                            }
+                            _ => {
+                                let tmp = builder.add_temp_wire("_clk_", HwType::Clock);
+                                builder.push_assign(LValue::Whole { signal: tmp }, hw.expr.clone());
+                                tmp
+                            }
+                        },
                         _ => {
                             self.emit_error(
                                 "elab_invalid_clock",
@@ -432,6 +440,11 @@ impl<'a> Elaborator<'a> {
             return;
         };
         let Some(target) = lhs_hw.lvalue else {
+            self.emit_error(
+                "elab_unassignable_lhs",
+                lhs.span(),
+                "Left-hand side of assignment cannot be lowered to a hardware target.",
+            );
             return;
         };
         let Some(rhs_hw) = self.eval_hw(rhs, scope, Some(&lhs_hw.ty), Some(builder)) else {
@@ -557,6 +570,11 @@ impl<'a> Elaborator<'a> {
                     return;
                 };
                 let Some(target) = lhs_hw.lvalue else {
+                    self.emit_error(
+                        "elab_unassignable_lhs",
+                        lhs.span(),
+                        "Left-hand side of assignment cannot be lowered to a hardware target.",
+                    );
                     return;
                 };
                 // Q9: if we are in `seq` and writing a `seq`-local wire, route into the parallel
@@ -831,6 +849,8 @@ impl<'a> Elaborator<'a> {
                                 &mut default,
                                 track_comb.then_some(&mut comb_default),
                             );
+                            // Arms after a wildcard are shadowed and must not take priority over `default`.
+                            break;
                         }
                         CasePattern::Expr(pat_expr) => {
                             let Some(pat_hw) =
@@ -960,6 +980,8 @@ impl<'a> Elaborator<'a> {
                                 &mut default,
                                 track_comb.then_some(&mut comb_default),
                             );
+                            // Arms after a wildcard are shadowed and must not take priority over `default`.
+                            break;
                         }
                         MatchPattern::Variant { name, .. } => {
                             let Some((_, tag, _)) =

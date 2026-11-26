@@ -374,7 +374,39 @@ impl AssignTarget {
                 lo: base_lo.saturating_add(lo),
                 width,
             })),
-            Self::Multi(_) => None,
+            Self::Multi(lvs) => {
+                if width == 0 {
+                    return None;
+                }
+                let target_lo = lo;
+                let target_hi_excl = lo.saturating_add(width);
+                let mut seg_hi_excl = parent_width;
+                let mut parts = Vec::new();
+                for lv in lvs {
+                    let (signal, base_lo, seg_w) = match lv {
+                        LValue::Slice { signal, lo, width } => (*signal, *lo, *width),
+                        LValue::Whole { .. } => return None,
+                    };
+                    let seg_lo = seg_hi_excl.checked_sub(seg_w)?;
+                    let ov_lo = target_lo.max(seg_lo);
+                    let ov_hi_excl = target_hi_excl.min(seg_hi_excl);
+                    if ov_lo < ov_hi_excl {
+                        let rel_lo = ov_lo - seg_lo;
+                        let rel_w = ov_hi_excl - ov_lo;
+                        parts.push(LValue::Slice {
+                            signal,
+                            lo: base_lo.saturating_add(rel_lo),
+                            width: rel_w,
+                        });
+                    }
+                    seg_hi_excl = seg_lo;
+                }
+                match parts.len() {
+                    0 => None,
+                    1 => Some(Self::Single(parts.into_iter().next().unwrap())),
+                    _ => Some(Self::Multi(parts)),
+                }
+            }
         }
     }
 

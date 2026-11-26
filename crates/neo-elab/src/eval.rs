@@ -158,6 +158,16 @@ pub(crate) fn emit_assign_target_to_builder(
         AssignTarget::Single(lv) => builder.push_assign(lv.clone(), rhs),
         AssignTarget::Multi(lvs) => {
             let total_w = rhs.width();
+            let rhs = if lvs.len() > 1 && !matches!(rhs, Expr::Signal { .. } | Expr::Const(_)) {
+                let tmp = builder.add_temp_wire("_rhs_", neo_ir::HwType::Bits { width: total_w });
+                builder.push_assign(LValue::Whole { signal: tmp }, rhs);
+                Expr::Signal {
+                    id: tmp,
+                    width: total_w,
+                }
+            } else {
+                rhs
+            };
             let mut cursor_hi = total_w;
             for lv in lvs {
                 let slice_w = match lv {
@@ -1377,14 +1387,14 @@ impl<'a> Elaborator<'a> {
                     total_w = next_w;
                     parts.push(make_slice(base_hw.expr.clone(), msb, lsb));
                     if lvalue_ok {
-                        if let Some(AssignTarget::Single(lv)) = base_hw
+                        match base_hw
                             .lvalue
                             .as_ref()
                             .and_then(|t| t.project_slice(lsb, sw, base_w))
                         {
-                            lvalue_parts.push(lv);
-                        } else {
-                            lvalue_ok = false;
+                            Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
+                            Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
+                            None => lvalue_ok = false,
                         }
                     }
                 } else {
@@ -1401,14 +1411,14 @@ impl<'a> Elaborator<'a> {
                     for bit in msb..=lsb {
                         parts.push(make_slice(base_hw.expr.clone(), bit, bit));
                         if lvalue_ok {
-                            if let Some(AssignTarget::Single(lv)) = base_hw
+                            match base_hw
                                 .lvalue
                                 .as_ref()
                                 .and_then(|t| t.project_slice(bit, 1, base_w))
                             {
-                                lvalue_parts.push(lv);
-                            } else {
-                                lvalue_ok = false;
+                                Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
+                                Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
+                                None => lvalue_ok = false,
                             }
                         }
                     }
@@ -1424,14 +1434,14 @@ impl<'a> Elaborator<'a> {
                 total_w = next_w;
                 parts.push(make_slice(base_hw.expr.clone(), msb, msb));
                 if lvalue_ok {
-                    if let Some(AssignTarget::Single(lv)) = base_hw
+                    match base_hw
                         .lvalue
                         .as_ref()
                         .and_then(|t| t.project_slice(msb, 1, base_w))
                     {
-                        lvalue_parts.push(lv);
-                    } else {
-                        lvalue_ok = false;
+                        Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
+                        Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
+                        None => lvalue_ok = false,
                     }
                 }
             }

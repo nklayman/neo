@@ -234,16 +234,15 @@ impl<'a> Elaborator<'a> {
                 continue;
             };
             let params = &m.params.params;
-            if params.is_empty() {
-                self.elaborate_module(entry_file, idx, &[], true, m.span);
-            } else if params.len() == 1 && params[0].ty.name == "Timing" {
-                self.elaborate_module(entry_file, idx, &[CallArg::Timing], true, m.span);
+            if params.iter().all(|p| p.ty.name == "Timing") {
+                let args: Vec<CallArg> = vec![CallArg::Timing; params.len()];
+                self.elaborate_module(entry_file, idx, &args, true, m.span);
             } else {
                 self.emit_error(
                     "invalid_top_module_params",
                     m.params.span,
                     format!(
-                        "`@top` module `{}` may only take zero parameters or a single `Timing` parameter.",
+                        "`@top` module `{}` may only take zero or more `Timing` parameters.",
                         m.name.name
                     ),
                 );

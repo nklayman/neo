@@ -173,6 +173,10 @@ impl ModuleBuilder {
         self.seq_locals.insert(id);
     }
 
+    pub(crate) fn signal_hw_type(&self, id: SignalId) -> Option<&HwType> {
+        self.signals.get(id.0 as usize).map(|s| &s.hw_type)
+    }
+
     pub(crate) fn is_seq_local(&self, id: SignalId) -> bool {
         self.seq_locals.contains(&id)
     }
