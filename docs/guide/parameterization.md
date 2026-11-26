@@ -51,13 +51,15 @@ When parameter constraints go beyond `UInt` (`>= 0`) and `Pos` (`>= 1`), attach 
 
 ```neo
 module SliceHigh(w: Pos, lo: UInt, t: Timing)
-where lo { lo < w } {
+where lo: lo < w {
   input x(t): Bits(w),
   output y(t): Bits(w - lo),
 } {
   assign y = x{w - 1 : lo};
 }
 ```
+
+- Multiple constraints on the same parameter can be grouped with brackets: `where lo: [lo < w, lo % 2 == 0]`.
 
 - Inside the body of `SliceHigh`, Z3 assumes `lo < w`, so `w - lo` cannot underflow and `x{w - 1 : lo}` is proven in bounds.
 - At every call site (e.g., `SliceHigh(16, 8, t)`), Z3 proves the `where` invariant holds and reports `argument_invariant_error` (with a related span pointing to the invariant declaration) if it can be violated.

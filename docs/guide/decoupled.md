@@ -116,12 +116,12 @@ module Arbiter(T: LogicType) {
         out.req = .Valid(x);
         a.ready = out.ready;
         b.ready = 0;
-      }
+      },
       Invalid => {
         out.req = b.req;
         a.ready = 0;
         b.ready = out.ready;
-      }
+      },
     }
   }
 }
