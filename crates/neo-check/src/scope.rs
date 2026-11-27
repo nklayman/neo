@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use neo_diag::Span;
 
@@ -11,65 +12,102 @@ pub struct Binding {
     pub def_span: Option<Span>,
 }
 
-/// Layered lexical scope supporting nested blocks and cheap snapshots for lambdas.
+/// Persistent parent-linked scope frame.
 #[derive(Debug, Clone, Default)]
+struct ScopeFrame {
+    parent: Option<Rc<ScopeFrame>>,
+    bindings: HashMap<String, Binding>,
+}
+
+/// Persistent layered lexical scope supporting O(1) child frames and O(1) closure snapshots.
+#[derive(Debug, Clone)]
 pub struct Scope {
-    frames: Vec<HashMap<String, Binding>>,
+    top: Rc<ScopeFrame>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Scope {
     pub fn new() -> Self {
         Self {
-            frames: vec![HashMap::new()],
+            top: Rc::new(ScopeFrame::default()),
         }
     }
 
     pub fn push_frame(&mut self) {
-        self.frames.push(HashMap::new());
+        let parent = Rc::clone(&self.top);
+        self.top = Rc::new(ScopeFrame {
+            parent: Some(parent),
+            bindings: HashMap::new(),
+        });
     }
 
     pub fn pop_frame(&mut self) {
-        if self.frames.len() > 1 {
-            self.frames.pop();
+        if let Some(parent) = self.top.parent.clone() {
+            self.top = parent;
         }
     }
 
-    /// Creates a child scope with a fresh empty top frame.
+    /// Creates a child scope with a fresh empty top frame in O(1).
     pub fn child(&self) -> Self {
-        let mut cloned = self.clone();
-        cloned.push_frame();
-        cloned
+        Self {
+            top: Rc::new(ScopeFrame {
+                parent: Some(Rc::clone(&self.top)),
+                bindings: HashMap::new(),
+            }),
+        }
     }
 
-    /// Inserts a binding into the innermost frame.
+    /// Inserts a binding into the innermost frame (copy-on-write only on the top frame).
     pub fn insert(&mut self, name: impl Into<String>, val: MetaVal, def_span: Option<Span>) {
-        if let Some(top) = self.frames.last_mut() {
-            top.insert(name.into(), Binding { val, def_span });
-        }
+        Rc::make_mut(&mut self.top)
+            .bindings
+            .insert(name.into(), Binding { val, def_span });
     }
 
     /// Looks up `name` in the innermost frame only (for duplicate-declaration checks).
     pub fn get_local(&self, name: &str) -> Option<&Binding> {
-        self.frames.last().and_then(|f| f.get(name))
+        self.top.bindings.get(name)
     }
 
     /// Looks up `name` from innermost to outermost frame.
     pub fn lookup(&self, name: &str) -> Option<&Binding> {
-        for frame in self.frames.iter().rev() {
-            if let Some(binding) = frame.get(name) {
+        let mut cur = Some(self.top.as_ref());
+        while let Some(frame) = cur {
+            if let Some(binding) = frame.bindings.get(name) {
                 return Some(binding);
             }
+            cur = frame.parent.as_deref();
         }
         None
     }
 
-    /// Returns a mutable reference to an existing binding (innermost match).
+    /// Returns a mutable reference to an existing binding (innermost match),
+    /// using copy-on-write along the path to the containing frame.
     pub fn lookup_mut(&mut self, name: &str) -> Option<&mut Binding> {
-        for frame in self.frames.iter_mut().rev() {
-            if let Some(binding) = frame.get_mut(name) {
-                return Some(binding);
+        let mut depth = 0usize;
+        let mut found = false;
+        let mut cur = Some(self.top.as_ref());
+        while let Some(frame) = cur {
+            if frame.bindings.contains_key(name) {
+                found = true;
+                break;
             }
+            depth += 1;
+            cur = frame.parent.as_deref();
         }
-        None
+        if !found {
+            return None;
+        }
+        let mut frame = Rc::make_mut(&mut self.top);
+        for _ in 0..depth {
+            let parent = frame.parent.as_mut()?;
+            frame = Rc::make_mut(parent);
+        }
+        frame.bindings.get_mut(name)
     }
 }

@@ -194,6 +194,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) current_module: Option<DeclId>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
     pub(crate) seen_clog2_args: Vec<IntExpr>,
+    pub(crate) struct_fields_cache: HashMap<String, Vec<(String, LogicTy, Span)>>,
+    pub(crate) union_variants_cache: HashMap<String, Vec<(String, Option<LogicTy>, Span)>>,
 }
 
 impl<'a> Checker<'a> {
@@ -243,6 +245,8 @@ impl<'a> Checker<'a> {
             current_module: None,
             module_inst_edges: HashMap::new(),
             seen_clog2_args: Vec::new(),
+            struct_fields_cache: HashMap::new(),
+            union_variants_cache: HashMap::new(),
         }
     }
 

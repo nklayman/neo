@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use neo_z3::{IntExpr, Validity, Z3Solver};
 
 use crate::types::{AssignPath, AssignRoot, AssignStep};
@@ -13,10 +15,12 @@ pub enum AssignOutcome {
     SolverUnknown,
 }
 
-/// Tracks hierarchical hardware assignments within a module or logic block.
+/// Tracks hierarchical hardware assignments within a module or logic block,
+/// indexed by [`AssignRoot`] for O(1) root filtering.
 #[derive(Debug, Clone, Default)]
 pub struct AssignTracker {
     assigned: Vec<AssignPath>,
+    by_root: HashMap<AssignRoot, Vec<AssignPath>>,
 }
 
 impl AssignTracker {
@@ -32,10 +36,14 @@ impl AssignTracker {
         self.assigned.is_empty()
     }
 
+    fn paths_for_root(&self, root: &AssignRoot) -> &[AssignPath] {
+        self.by_root.get(root).map_or(&[], Vec::as_slice)
+    }
+
     /// Checks whether `path` overlaps any already-recorded assignment without recording it.
     pub fn check_conflict(&self, path: &AssignPath, solver: &Z3Solver) -> AssignOutcome {
         let mut saw_unknown = false;
-        for existing in &self.assigned {
+        for existing in self.paths_for_root(&path.root) {
             match paths_disjoint(existing, path, solver) {
                 Validity::Valid => {}
                 Validity::Invalid => return AssignOutcome::Conflict,
@@ -54,6 +62,10 @@ impl AssignTracker {
     pub fn record(&mut self, path: AssignPath, solver: &Z3Solver) -> AssignOutcome {
         let outcome = self.check_conflict(&path, solver);
         if outcome == AssignOutcome::Ok {
+            self.by_root
+                .entry(path.root.clone())
+                .or_default()
+                .push(path.clone());
             self.assigned.push(path);
         }
         outcome
@@ -62,6 +74,10 @@ impl AssignTracker {
     /// Inserts `path` without conflict checking (used when merging branch unions).
     pub fn insert_unchecked(&mut self, path: AssignPath, solver: &Z3Solver) {
         if !self.contains_exact(&path, solver) {
+            self.by_root
+                .entry(path.root.clone())
+                .or_default()
+                .push(path.clone());
             self.assigned.push(path);
         }
     }
@@ -71,17 +87,22 @@ impl AssignTracker {
         self.assigned.retain(|p| {
             !matches!(p.root, AssignRoot::Signal { id, .. } if id == signal_id)
         });
+        self.by_root
+            .retain(|root, _| !matches!(root, AssignRoot::Signal { id, .. } if *id == signal_id));
     }
 
     /// Checks whether `self` contains an equivalent assignment path to `target`.
     pub fn contains_exact(&self, target: &AssignPath, solver: &Z3Solver) -> bool {
-        self.assigned
+        self.paths_for_root(&target.root)
             .iter()
             .any(|p| paths_equal(p, target, solver) == Validity::Valid)
     }
 
     /// Checks whether two branch assignment sets assign the exact same set of targets.
     pub fn same_target_set(&self, other: &Self, solver: &Z3Solver) -> bool {
+        if self.by_root.len() != other.by_root.len() {
+            return false;
+        }
         for p in &self.assigned {
             if !other.contains_exact(p, solver) {
                 return false;
@@ -97,13 +118,13 @@ impl AssignTracker {
 
     /// Returns whether any assignment targets `root` directly or via sub-paths.
     pub fn has_any_for_root(&self, root: &AssignRoot) -> bool {
-        self.assigned.iter().any(|p| &p.root == root)
+        self.by_root.get(root).is_some_and(|v| !v.is_empty())
     }
 
     /// Returns whether any assignment targets `prefix` directly or a sub-path under `prefix`.
     pub fn has_any_with_prefix(&self, prefix: &AssignPath) -> bool {
-        self.assigned.iter().any(|p| {
-            if p.root != prefix.root || p.steps.len() < prefix.steps.len() {
+        self.paths_for_root(&prefix.root).iter().any(|p| {
+            if p.steps.len() < prefix.steps.len() {
                 return false;
             }
             prefix
@@ -120,17 +141,14 @@ impl AssignTracker {
 
     /// Returns whether `root` itself (with empty step list) has been directly assigned.
     pub fn has_full_root(&self, root: &AssignRoot) -> bool {
-        self.assigned
+        self.paths_for_root(root)
             .iter()
-            .any(|p| &p.root == root && p.steps.is_empty())
+            .any(|p| p.steps.is_empty())
     }
 
     /// Returns whether `prefix` (or any ancestor of `prefix`) has been assigned.
     pub fn is_path_covered(&self, prefix: &AssignPath) -> bool {
-        self.assigned.iter().any(|p| {
-            if p.root != prefix.root {
-                return false;
-            }
+        self.paths_for_root(&prefix.root).iter().any(|p| {
             if p.steps.len() > prefix.steps.len() {
                 return false;
             }
@@ -145,7 +163,7 @@ impl AssignTracker {
     /// Z3-aware coverage check: returns `true` iff some recorded path in `self` provably
     /// covers all of `target` (including symbolic array indices and bit-select ranges).
     pub fn covers_path(&self, target: &AssignPath, solver: &Z3Solver) -> bool {
-        self.assigned
+        self.paths_for_root(&target.root)
             .iter()
             .any(|w| path_covers(w, target, solver))
     }

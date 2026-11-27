@@ -611,36 +611,53 @@ impl Val {
     }
 }
 
-/// Layered lexical scope for concrete evaluation.
 #[derive(Debug, Clone, Default)]
+struct ScopeFrame {
+    parent: Option<std::rc::Rc<ScopeFrame>>,
+    bindings: HashMap<String, Val>,
+}
+
+/// Persistent layered lexical scope for concrete evaluation (O(1) child & closure capture).
+#[derive(Debug, Clone)]
 pub struct Scope {
-    frames: Vec<HashMap<String, Val>>,
+    top: std::rc::Rc<ScopeFrame>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Scope {
     pub fn new() -> Self {
         Self {
-            frames: vec![HashMap::new()],
+            top: std::rc::Rc::new(ScopeFrame::default()),
         }
     }
 
     pub fn child(&self) -> Self {
-        let mut cloned = self.clone();
-        cloned.frames.push(HashMap::new());
-        cloned
-    }
-
-    pub fn insert(&mut self, name: impl Into<String>, val: Val) {
-        if let Some(top) = self.frames.last_mut() {
-            top.insert(name.into(), val);
+        Self {
+            top: std::rc::Rc::new(ScopeFrame {
+                parent: Some(std::rc::Rc::clone(&self.top)),
+                bindings: HashMap::new(),
+            }),
         }
     }
 
+    pub fn insert(&mut self, name: impl Into<String>, val: Val) {
+        std::rc::Rc::make_mut(&mut self.top)
+            .bindings
+            .insert(name.into(), val);
+    }
+
     pub fn lookup(&self, name: &str) -> Option<&Val> {
-        for frame in self.frames.iter().rev() {
-            if let Some(v) = frame.get(name) {
+        let mut cur = Some(self.top.as_ref());
+        while let Some(frame) = cur {
+            if let Some(v) = frame.bindings.get(name) {
                 return Some(v);
             }
+            cur = frame.parent.as_deref();
         }
         None
     }

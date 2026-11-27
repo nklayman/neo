@@ -1368,7 +1368,12 @@ impl Checker<'_> {
             );
             return None;
         }
+        let cache_key = format!("{}:{args:?}", decl_id.0);
+        if let Some(cached) = self.struct_fields_cache.get(&cache_key) {
+            return Some(cached.clone());
+        }
         let decl = self.get_struct_decl(decl_id);
+        let diag_before = self.diagnostics.len();
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
@@ -1380,6 +1385,11 @@ impl Checker<'_> {
             Some(out)
         });
         self.visiting_decls.pop();
+        if self.diagnostics.len() == diag_before
+            && let Some(ref fields) = res
+        {
+            self.struct_fields_cache.insert(cache_key, fields.clone());
+        }
         res
     }
 
@@ -1413,7 +1423,12 @@ impl Checker<'_> {
             );
             return None;
         }
+        let cache_key = format!("{}:{args:?}", decl_id.0);
+        if let Some(cached) = self.union_variants_cache.get(&cache_key) {
+            return Some(cached.clone());
+        }
         let decl = self.get_union_decl(decl_id);
+        let diag_before = self.diagnostics.len();
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
@@ -1428,6 +1443,11 @@ impl Checker<'_> {
             Some(out)
         });
         self.visiting_decls.pop();
+        if self.diagnostics.len() == diag_before
+            && let Some(ref variants) = res
+        {
+            self.union_variants_cache.insert(cache_key, variants.clone());
+        }
         res
     }
 
