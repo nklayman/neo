@@ -5,6 +5,7 @@ mod builtins;
 mod checker;
 mod context;
 mod expr;
+pub mod hir;
 mod ide;
 mod module;
 pub mod scope;
@@ -17,6 +18,7 @@ pub use checker::{
     CheckOptions, CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo,
     FileSymbolTable, HoverInfo, InlayHintInfo, SymbolInfo, SymbolKind, SymbolRef,
 };
+pub use hir::{CheckedHir, DeclOrigin, HirEnumLayout, HirResolution};
 pub use timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 pub use types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, InterfaceKind, LogicTy,

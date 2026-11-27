@@ -44,7 +44,7 @@ pub fn elaborate_with_top(
         };
     }
 
-    let elab = Elaborator::new(program);
+    let elab = Elaborator::new(program, checked);
     elab.run(top_override)
 }
 
@@ -68,6 +68,7 @@ pub(crate) struct ElaboratedModMeta {
 
 pub(crate) struct Elaborator<'a> {
     pub(crate) program: &'a LoadedProgram,
+    pub(crate) checked: &'a CheckedProgram,
     pub(crate) file_scopes: HashMap<FileId, Scope>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) spec_cache: HashMap<SpecKey, ModuleId>,
@@ -83,9 +84,10 @@ pub(crate) struct Elaborator<'a> {
 }
 
 impl<'a> Elaborator<'a> {
-    fn new(program: &'a LoadedProgram) -> Self {
+    fn new(program: &'a LoadedProgram, checked: &'a CheckedProgram) -> Self {
         Self {
             program,
+            checked,
             file_scopes: HashMap::new(),
             diagnostics: Vec::new(),
             spec_cache: HashMap::new(),
@@ -153,6 +155,25 @@ impl<'a> Elaborator<'a> {
     }
 
     fn build_file_scopes(&mut self) {
+        // Fast path: consume pre-resolved file bindings directly from `CheckedProgram::hir`
+        // so elaboration does not re-walk imports/re-exports from raw ASTs.
+        if self.checked.hir.is_populated() {
+            for &file_id in &self.program.topo_order {
+                let mut scope = Self::make_global_scope();
+                if let Some(bindings) = self.checked.hir.file_bindings.get(&file_id) {
+                    for (local_name, origin) in bindings {
+                        scope.insert(
+                            local_name.clone(),
+                            Val::DeclRef(origin.file_id, origin.item_index),
+                        );
+                    }
+                }
+                self.file_scopes.insert(file_id, scope);
+            }
+            return;
+        }
+
+        // Fallback path when tests pass a synthetic empty `CheckedProgram` bypassing `neo-check`.
         let mut file_exports: HashMap<FileId, HashMap<String, (FileId, usize)>> = HashMap::new();
 
         for &file_id in &self.program.topo_order {
@@ -212,11 +233,17 @@ impl<'a> Elaborator<'a> {
 
         let mut top_indices: Vec<usize> = Vec::new();
         if let Some(target_name) = top_override {
-            for (idx, item) in entry_unit.ast.items.iter().enumerate() {
-                if let TopLevelItem::Module(m) = item
-                    && m.name.name == target_name
-                {
-                    top_indices.push(idx);
+            if self.checked.hir.is_populated() {
+                if let Some(origin) = self.checked.hir.entry_modules.get(target_name) {
+                    top_indices.push(origin.item_index);
+                }
+            } else {
+                for (idx, item) in entry_unit.ast.items.iter().enumerate() {
+                    if let TopLevelItem::Module(m) = item
+                        && m.name.name == target_name
+                    {
+                        top_indices.push(idx);
+                    }
                 }
             }
             if top_indices.is_empty() {
@@ -231,11 +258,15 @@ impl<'a> Elaborator<'a> {
                 };
             }
         } else {
-            for (idx, item) in entry_unit.ast.items.iter().enumerate() {
-                if let TopLevelItem::Module(m) = item
-                    && m.is_top
-                {
-                    top_indices.push(idx);
+            if self.checked.hir.is_populated() {
+                top_indices.extend(self.checked.hir.top_modules.iter().map(|o| o.item_index));
+            } else {
+                for (idx, item) in entry_unit.ast.items.iter().enumerate() {
+                    if let TopLevelItem::Module(m) = item
+                        && m.is_top
+                    {
+                        top_indices.push(idx);
+                    }
                 }
             }
 

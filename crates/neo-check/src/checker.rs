@@ -9,6 +9,7 @@ use neo_workspace::LoadedProgram;
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
 use crate::context::{IdGen, IdeCollector, LogicBlockCtx, ModuleCheckCtx};
+use crate::hir::{CheckedHir, DeclOrigin, HirEnumLayout, HirResolution};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
@@ -144,6 +145,8 @@ pub struct CheckedProgram {
     pub hovers: Vec<HoverInfo>,
     pub dot_targets: Vec<DotTargetInfo>,
     pub inlay_hints: Vec<InlayHintInfo>,
+    /// Typed HIR resolution map populated unconditionally for downstream passes (`neo-elab`).
+    pub hir: CheckedHir,
 }
 
 impl CheckedProgram {
@@ -161,6 +164,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) file_symbols: HashMap<FileId, FileSymbolTable>,
     pub(crate) file_scopes: HashMap<FileId, Scope>,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) hir: CheckedHir,
     pub(crate) ids: IdGen,
     pub(crate) ide: IdeCollector,
     pub(crate) mod_ctx: ModuleCheckCtx,
@@ -189,6 +193,7 @@ impl<'a> Checker<'a> {
             file_symbols: HashMap::new(),
             file_scopes: HashMap::new(),
             diagnostics,
+            hir: CheckedHir::default(),
             ids: IdGen::default(),
             ide: IdeCollector::new(collect_ide_info),
             mod_ctx: ModuleCheckCtx::default(),
@@ -215,6 +220,7 @@ impl<'a> Checker<'a> {
             hovers: self.ide.hovers,
             dot_targets: self.ide.dot_targets,
             inlay_hints: self.ide.inlay_hints,
+            hir: self.hir,
         }
     }
 
@@ -459,6 +465,7 @@ impl<'a> Checker<'a> {
 
         // Track names declared in this file's top-level namespace (imports + items) for duplicate checks.
         let mut local_spans: HashMap<String, Span> = HashMap::new();
+        let mut file_hir_bindings: Vec<(String, DeclOrigin)> = Vec::new();
 
         // 1. Resolve imports.
         for (import_idx, import_decl) in ast.imports.iter().enumerate() {
@@ -503,6 +510,13 @@ impl<'a> Checker<'a> {
                             let meta = self.decl_to_scope_val(exported.decl_id);
                             self.record_dot_target(local.span, &meta);
                             scope.insert(local.name.clone(), meta, Some(exported.name_span));
+                            if let Some(origin) = self.hir.decls.get(&exported.decl_id).cloned() {
+                                self.hir.record_resolution(
+                                    item.symbol.span,
+                                    HirResolution::DeclRef(origin.clone()),
+                                );
+                                file_hir_bindings.push((local.name.clone(), origin));
+                            }
 
                             let orig_kind = SymbolKind::from(self.decls.get(exported.decl_id).kind);
                             table.imports.insert(
@@ -604,6 +618,45 @@ impl<'a> Checker<'a> {
                 name_span: ident.span,
             });
 
+            let is_top = matches!(item, TopLevelItem::Module(m) if m.is_top);
+            let origin = DeclOrigin {
+                decl_id,
+                file_id,
+                item_index: item_idx,
+                kind,
+                name: ident.name.clone(),
+                name_span: ident.span,
+                is_top,
+            };
+            self.hir.decls.insert(decl_id, origin.clone());
+            file_hir_bindings.push((ident.name.clone(), origin.clone()));
+            if file_id == self.program.entry_file && kind == DeclKind::Module {
+                if is_top {
+                    self.hir.top_modules.push(origin.clone());
+                }
+                self.hir.entry_modules.insert(ident.name.clone(), origin);
+            }
+            if let TopLevelItem::Enum(enum_decl) = item {
+                let width = if enum_decl.variants.is_empty() {
+                    0
+                } else {
+                    let max_val = enum_decl.variants.iter().map(|v| v.value).max().unwrap_or(0);
+                    if max_val == 0 {
+                        1
+                    } else {
+                        128 - max_val.leading_zeros()
+                    }
+                };
+                let variants = enum_decl
+                    .variants
+                    .iter()
+                    .map(|v| (v.name.name.clone(), v.value as u64))
+                    .collect();
+                self.hir
+                    .enum_layouts
+                    .insert((file_id, item_idx), HirEnumLayout { width, variants });
+            }
+
             let info = SymbolInfo {
                 name: ident.name.clone(),
                 kind: SymbolKind::from(kind),
@@ -625,6 +678,7 @@ impl<'a> Checker<'a> {
             item_decls.push((item_idx, decl_id));
         }
 
+        self.hir.file_bindings.insert(file_id, file_hir_bindings);
         self.file_symbols.insert(file_id, table);
         self.file_scopes.insert(file_id, scope.clone());
 

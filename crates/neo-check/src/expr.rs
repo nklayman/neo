@@ -197,6 +197,20 @@ impl Checker<'_> {
             self.record_ref(ident.span, def_span);
         }
         let mut val = binding.val.clone();
+        // Record resolved top-level declaration reference in HIR unconditionally.
+        let resolved_decl_id = match &val {
+            MetaVal::DeclRef(id) => Some(*id),
+            MetaVal::LogicType(
+                LogicTy::Enum(id) | LogicTy::Struct { decl: id, .. } | LogicTy::Union { decl: id, .. },
+            ) => Some(*id),
+            _ => None,
+        };
+        if let Some(decl_id) = resolved_decl_id
+            && let Some(origin) = self.hir.decls.get(&decl_id).cloned()
+        {
+            self.hir
+                .record_resolution(ident.span, crate::hir::HirResolution::DeclRef(origin));
+        }
         // Resolve 0-param interfaces lazily on lookup so forward references work cleanly.
         if let MetaVal::DeclRef(decl_id) = val
             && self.decls.get(decl_id).kind == DeclKind::Interface
@@ -865,6 +879,16 @@ impl Checker<'_> {
                 let enum_decl = self.get_enum_decl(*decl_id);
                 if let Some(v) = enum_decl.variants.iter().find(|v| v.name.name == ident.name) {
                     self.record_ref(ident.span, v.name.span);
+                    if let Some(origin) = self.hir.decls.get(decl_id).cloned() {
+                        self.hir.record_resolution(
+                            ident.span,
+                            crate::hir::HirResolution::EnumVariant {
+                                decl: origin,
+                                variant_name: v.name.name.clone(),
+                                value: v.value as u64,
+                            },
+                        );
+                    }
                     self.record_hover(
                         ident.span,
                         format!("{}.{}: {}", enum_decl.name.name, v.name.name, enum_decl.name.name),
@@ -887,8 +911,10 @@ impl Checker<'_> {
                 let Some(variants) = self.instantiate_union_variants(*decl, args) else {
                     return MetaVal::Invalid;
                 };
-                let Some((_, payload, def_span)) =
-                    variants.into_iter().find(|(n, _, _)| n == &ident.name)
+                let Some((tag_idx, (_, payload, def_span))) = variants
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, (n, _, _))| n == &ident.name)
                 else {
                     let uname = &self.decls.get(*decl).name;
                     self.emit_error(
@@ -899,6 +925,17 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 };
                 self.record_ref(ident.span, def_span);
+                if let Some(origin) = self.hir.decls.get(decl).cloned() {
+                    self.hir.record_resolution(
+                        ident.span,
+                        crate::hir::HirResolution::UnionVariant {
+                            decl: origin,
+                            variant_name: ident.name.clone(),
+                            tag: tag_idx as u32,
+                            has_payload: payload.is_some(),
+                        },
+                    );
+                }
                 let union_str = self.format_ty(ty);
                 match payload {
                     Some(payload_ty) => {
@@ -1172,10 +1209,22 @@ impl Checker<'_> {
                 let decl = *decl;
                 let args = args.clone();
                 if let Some(fields) = self.instantiate_struct_fields(decl, &args)
-                    && let Some((_, fty, def_span)) =
-                        fields.into_iter().find(|(n, _, _)| n == &ident.name)
+                    && let Some((field_idx, (_, fty, def_span))) = fields
+                        .into_iter()
+                        .enumerate()
+                        .find(|(_, (n, _, _))| n == &ident.name)
                 {
                     self.record_ref(ident.span, def_span);
+                    if let Some(origin) = self.hir.decls.get(&decl).cloned() {
+                        self.hir.record_resolution(
+                            ident.span,
+                            crate::hir::HirResolution::StructField {
+                                decl: origin,
+                                field_name: ident.name.clone(),
+                                field_index: field_idx,
+                            },
+                        );
+                    }
                     let mut info = LogicValInfo::rvalue(fty, val.timing);
                     info.assign_path = val
                         .assign_path

@@ -3467,3 +3467,80 @@ module AcyclicOk(t: Timing) {
     );
 }
 
+#[test]
+fn checked_hir_populated_unconditionally_with_bindings_layouts_and_resolutions() {
+    let checked = check_single_with_opts(
+        r#"
+enum Mode { Idle = 0, Run = 3 }
+struct Pair { a: Int(4), b: Int(4) }
+union Msg { Empty, Val(Int(8)) }
+
+@top
+module Top(t: Timing) {
+  input p(t): Pair,
+  output m(t): Mode,
+  output u(t): Msg,
+  output y(t): Int(4),
+} {
+  assign m = Mode.Run;
+  assign u = Msg.Val(8#8);
+  assign y = p.b;
+}
+"#,
+        &CheckOptions {
+            collect_ide_info: false,
+            ..CheckOptions::default()
+        },
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    // IDE tables skipped when `collect_ide_info: false`, but HIR must still be populated.
+    assert!(checked.hovers.is_empty());
+    assert!(checked.hir.is_populated());
+    assert_eq!(checked.hir.top_modules.len(), 1);
+    assert_eq!(checked.hir.top_modules[0].name, "Top");
+    assert!(checked.hir.entry_modules.contains_key("Top"));
+    assert_eq!(checked.hir.enum_layouts.len(), 1);
+    let enum_layout = checked.hir.enum_layouts.values().next().unwrap();
+    assert_eq!(enum_layout.width, 2);
+    assert_eq!(
+        enum_layout.variants,
+        vec![("Idle".to_string(), 0), ("Run".to_string(), 3)]
+    );
+
+    let has_enum_variant = checked.hir.resolutions.values().any(|r| {
+        matches!(
+            r,
+            neo_check::HirResolution::EnumVariant {
+                variant_name,
+                value: 3,
+                ..
+            } if variant_name == "Run"
+        )
+    });
+    let has_union_variant = checked.hir.resolutions.values().any(|r| {
+        matches!(
+            r,
+            neo_check::HirResolution::UnionVariant {
+                variant_name,
+                tag: 1,
+                has_payload: true,
+                ..
+            } if variant_name == "Val"
+        )
+    });
+    let has_struct_field = checked.hir.resolutions.values().any(|r| {
+        matches!(
+            r,
+            neo_check::HirResolution::StructField {
+                field_name,
+                field_index: 1,
+                ..
+            } if field_name == "b"
+        )
+    });
+    assert!(has_enum_variant, "missing EnumVariant HIR resolution");
+    assert!(has_union_variant, "missing UnionVariant HIR resolution");
+    assert!(has_struct_field, "missing StructField HIR resolution");
+}
+
+

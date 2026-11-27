@@ -686,7 +686,19 @@ impl<'a> Elaborator<'a> {
 
     fn resolve_decl_ref_on_lookup(&mut self, file_id: FileId, item_idx: usize, span: Span) -> Val {
         match self.get_item(file_id, item_idx) {
-            TopLevelItem::Enum(decl) => Val::LogicType(compute_enum_type(file_id, item_idx, decl)),
+            TopLevelItem::Enum(decl) => {
+                if let Some(layout) = self.checked.hir.enum_layouts.get(&(file_id, item_idx)) {
+                    Val::LogicType(ElabType::Enum {
+                        file_id,
+                        item_idx,
+                        name: decl.name.name.clone(),
+                        width: layout.width,
+                        variants: layout.variants.clone(),
+                    })
+                } else {
+                    Val::LogicType(compute_enum_type(file_id, item_idx, decl))
+                }
+            }
             TopLevelItem::Struct(decl) if decl.params.params.is_empty() => {
                 match self.instantiate_struct_type(file_id, item_idx, &[], span) {
                     Some(ty) => Val::LogicType(ty),
