@@ -258,6 +258,7 @@ fn verifier_allows_comb_only_module_without_clock_port() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -363,6 +364,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
@@ -506,6 +508,7 @@ fn verifier_rejects_module_instantiation_cycles() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![self_rec],
+            module_locs: Default::default(),
     };
     let errs = verify_design(&design_self).unwrap_err();
     assert!(
@@ -553,6 +556,7 @@ fn verifier_rejects_module_instantiation_cycles() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![mod_a, mod_b],
+            module_locs: Default::default(),
     };
     let errs = verify_design(&design_mutual).unwrap_err();
     assert!(
@@ -585,6 +589,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m_self],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -638,6 +643,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m_mut],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -710,6 +716,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![buf_mod, top_inst_loop],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -760,6 +767,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
             schema_version: IR_SCHEMA_VERSION,
             top_modules: vec![ModuleId(0)],
             modules: vec![m_slice_ok],
+                    module_locs: Default::default(),
         }),
         Ok(())
     );
@@ -862,6 +870,7 @@ fn verifier_checks_select_index_width_bounds() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -929,6 +938,7 @@ fn verifier_allows_disjoint_slice_assigns() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -940,6 +950,7 @@ fn verifier_catches_errors() {
         schema_version: 99,
         top_modules: vec![ModuleId(42)],
         modules: vec![],
+            module_locs: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     assert!(errs.iter().any(|e| e.message.contains("schema_version")));
@@ -1070,6 +1081,7 @@ fn verifier_catches_errors() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
 
     let errs = verify_design(&design).unwrap_err();
@@ -1148,6 +1160,7 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
+            module_locs: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
@@ -1214,6 +1227,7 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m_ok],
+            module_locs: Default::default(),
     })
     .expect("Slice(Concat(...)) selecting only non-cyclic part must pass");
 
@@ -1252,6 +1266,7 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m_bad],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1398,6 +1413,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child.clone(), top_ok],
+            module_locs: Default::default(),
     })
     .expect("bit-accurate cross-instance feedthrough must allow disjoint nibble feedback");
 
@@ -1460,6 +1476,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child.clone(), top_loop],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1487,6 +1504,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top_missing],
+            module_locs: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1494,5 +1512,134 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
             .iter()
             .any(|e| e.message.contains("missing connection for input port 'x'")),
         "expected missing input port error, got: {missing_errs:?}"
+    );
+}
+
+#[test]
+fn iterative_verify_handles_deep_2000_node_expr_without_stack_overflow() {
+    let mut m = make_simple_module(0, "DeepExpr");
+    m.assigns.clear();
+    let mut expr = Expr::Signal {
+        id: SignalId(1),
+        width: 8,
+    };
+    for _ in 0..2000 {
+        expr = Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(expr),
+            rhs: Box::new(Expr::Const(BitConst::from_u128(1, 8))),
+            width: 8,
+        };
+    }
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: expr,
+    });
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+}
+
+#[test]
+fn optimize_design_folds_constants_propagates_aliases_and_prunes_dead_wires() {
+    let mut m = make_simple_module(0, "OptTest");
+    m.assigns.clear();
+    // Wire 10: pure alias of input port `a` (SignalId(1))
+    m.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "alias_a".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    // Wire 11: dead internal wire driven by constant
+    m.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "dead_wire".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(10),
+        },
+        rhs: Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(11),
+        },
+        rhs: Expr::Const(BitConst::from_u128(99, 8)),
+    });
+    // Output port `out` (SignalId(3)) = alias_a + (3 + 4) + (true ? 1 : 2)
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(10),
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(Expr::Const(BitConst::from_u128(3, 8))),
+                    rhs: Box::new(Expr::Const(BitConst::from_u128(4, 8))),
+                    width: 8,
+                }),
+                rhs: Box::new(Expr::Mux {
+                    cond: Box::new(Expr::Const(BitConst::from_u128(1, 1))),
+                    then_val: Box::new(Expr::Const(BitConst::from_u128(1, 8))),
+                    else_val: Box::new(Expr::Const(BitConst::from_u128(2, 8))),
+                    width: 8,
+                }),
+                width: 8,
+            }),
+            width: 8,
+        },
+    });
+
+    let mut design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    crate::optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt_m = &design.modules[0];
+    // Both alias_a (10) and dead_wire (11) should be eliminated.
+    assert!(
+        opt_m.signal(SignalId(10)).is_none(),
+        "alias wire should be pruned"
+    );
+    assert!(
+        opt_m.signal(SignalId(11)).is_none(),
+        "dead wire should be pruned"
+    );
+    assert_eq!(opt_m.assigns.len(), 1);
+    assert_eq!(
+        opt_m.assigns[0].rhs,
+        Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Const(BitConst::from_u128(8, 8))),
+            width: 8,
+        }
     );
 }

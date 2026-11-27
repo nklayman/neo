@@ -607,119 +607,118 @@ fn collect_stmt_comb_edges(
     }
 }
 
-fn collect_expr_comb_reads_slice(
-    expr: &Expr,
-    lo: u32,
-    hi: u32,
-    sig_map: &HashMap<SignalId, &IrSignal>,
-    out: &mut Vec<(SignalId, u32, u32)>,
-) {
-    // Peel nested static slices so e.g. `arr[0].field` maps to its exact bit range.
-    let mut cur = expr;
-    let mut eff_lo = lo;
-    let mut eff_hi = hi;
-    while let Expr::Slice {
-        operand: inner,
-        lo: inner_lo,
-        ..
-    } = cur
-    {
-        eff_lo = eff_lo.saturating_add(*inner_lo);
-        eff_hi = eff_hi.saturating_add(*inner_lo);
-        cur = inner.as_ref();
-    }
-    if eff_lo > eff_hi {
-        return;
-    }
-    let eff_hi_excl = eff_hi.saturating_add(1);
-
-    match cur {
-        Expr::Signal { id, .. } => {
-            if let Some(&sig) = sig_map.get(id)
-                && sig.kind != SignalKind::Reg
-            {
-                let hi_excl = eff_hi_excl.min(sig.width);
-                if eff_lo < hi_excl {
-                    out.push((*id, eff_lo, hi_excl));
-                }
-            }
-        }
-        Expr::Concat { parts, width } => {
-            // `Concat` parts are MSB-first; only recurse into parts overlapping `[eff_lo, eff_hi_excl)`.
-            let mut seg_hi_excl = *width;
-            for part in parts {
-                let pw = part.width();
-                let seg_lo = seg_hi_excl.saturating_sub(pw);
-                let ov_lo = eff_lo.max(seg_lo);
-                let ov_hi_excl = eff_hi_excl.min(seg_hi_excl);
-                if ov_lo < ov_hi_excl {
-                    let rel_lo = ov_lo - seg_lo;
-                    let rel_hi = ov_hi_excl - 1 - seg_lo;
-                    if rel_lo == 0 && rel_hi + 1 == pw {
-                        collect_expr_comb_reads(part, sig_map, out);
-                    } else {
-                        collect_expr_comb_reads_slice(part, rel_lo, rel_hi, sig_map, out);
-                    }
-                }
-                seg_hi_excl = seg_lo;
-            }
-        }
-        _ => collect_expr_comb_reads(cur, sig_map, out),
-    }
-}
-
 fn collect_expr_comb_reads(
     expr: &Expr,
     sig_map: &HashMap<SignalId, &IrSignal>,
     out: &mut Vec<(SignalId, u32, u32)>,
 ) {
-    match expr {
-        Expr::Const(_) => {}
-        Expr::Signal { id, width } => {
-            if *width > 0
-                && let Some(&sig) = sig_map.get(id)
-                && sig.kind != SignalKind::Reg
+    // Explicit worklist of `(expr, optional_inclusive_bit_slice)` to avoid deep recursion.
+    let mut stack: Vec<(&Expr, Option<(u32, u32)>)> = vec![(expr, None)];
+    while let Some((cur_expr, slice_opt)) = stack.pop() {
+        if let Some((lo, hi)) = slice_opt {
+            // Peel nested static slices so e.g. `arr[0].field` maps to its exact bit range.
+            let mut cur = cur_expr;
+            let mut eff_lo = lo;
+            let mut eff_hi = hi;
+            while let Expr::Slice {
+                operand: inner,
+                lo: inner_lo,
+                ..
+            } = cur
             {
-                let hi = (*width).min(sig.width);
-                if hi > 0 {
-                    out.push((*id, 0, hi));
+                eff_lo = eff_lo.saturating_add(*inner_lo);
+                eff_hi = eff_hi.saturating_add(*inner_lo);
+                cur = inner.as_ref();
+            }
+            if eff_lo > eff_hi {
+                continue;
+            }
+            let eff_hi_excl = eff_hi.saturating_add(1);
+
+            match cur {
+                Expr::Signal { id, .. } => {
+                    if let Some(&sig) = sig_map.get(id)
+                        && sig.kind != SignalKind::Reg
+                    {
+                        let hi_excl = eff_hi_excl.min(sig.width);
+                        if eff_lo < hi_excl {
+                            out.push((*id, eff_lo, hi_excl));
+                        }
+                    }
+                }
+                Expr::Concat { parts, width } => {
+                    // `Concat` parts are MSB-first; only visit parts overlapping `[eff_lo, eff_hi_excl)`.
+                    let mut seg_hi_excl = *width;
+                    for part in parts {
+                        let pw = part.width();
+                        let seg_lo = seg_hi_excl.saturating_sub(pw);
+                        let ov_lo = eff_lo.max(seg_lo);
+                        let ov_hi_excl = eff_hi_excl.min(seg_hi_excl);
+                        if ov_lo < ov_hi_excl {
+                            let rel_lo = ov_lo - seg_lo;
+                            let rel_hi = ov_hi_excl - 1 - seg_lo;
+                            if rel_lo == 0 && rel_hi + 1 == pw {
+                                stack.push((part, None));
+                            } else {
+                                stack.push((part, Some((rel_lo, rel_hi))));
+                            }
+                        }
+                        seg_hi_excl = seg_lo;
+                    }
+                }
+                _ => stack.push((cur, None)),
+            }
+            continue;
+        }
+
+        match cur_expr {
+            Expr::Const(_) => {}
+            Expr::Signal { id, width } => {
+                if *width > 0
+                    && let Some(&sig) = sig_map.get(id)
+                    && sig.kind != SignalKind::Reg
+                {
+                    let hi = (*width).min(sig.width);
+                    if hi > 0 {
+                        out.push((*id, 0, hi));
+                    }
                 }
             }
-        }
-        Expr::Slice { operand, hi, lo } => {
-            collect_expr_comb_reads_slice(operand, *lo, *hi, sig_map, out);
-        }
-        Expr::Unary { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => {
-            collect_expr_comb_reads(operand, sig_map, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_comb_reads(lhs, sig_map, out);
-            collect_expr_comb_reads(rhs, sig_map, out);
-        }
-        Expr::Concat { parts, .. } => {
-            for p in parts {
-                collect_expr_comb_reads(p, sig_map, out);
+            Expr::Slice { operand, hi, lo } => {
+                stack.push((operand, Some((*lo, *hi))));
             }
-        }
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            collect_expr_comb_reads(cond, sig_map, out);
-            collect_expr_comb_reads(then_val, sig_map, out);
-            collect_expr_comb_reads(else_val, sig_map, out);
-        }
-        Expr::Select {
-            index, elements, ..
-        } => {
-            collect_expr_comb_reads(index, sig_map, out);
-            for elem in elements {
-                collect_expr_comb_reads(elem, sig_map, out);
+            Expr::Unary { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => {
+                stack.push((operand, None));
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push((rhs, None));
+                stack.push((lhs, None));
+            }
+            Expr::Concat { parts, .. } => {
+                for p in parts.iter().rev() {
+                    stack.push((p, None));
+                }
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push((else_val, None));
+                stack.push((then_val, None));
+                stack.push((cond, None));
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                for elem in elements.iter().rev() {
+                    stack.push((elem, None));
+                }
+                stack.push((index, None));
             }
         }
     }
@@ -1240,238 +1239,245 @@ fn verify_bit_const(m: &IrModule, c: &BitConst, errors: &mut Vec<VerifyError>) {
 fn verify_expr(
     m: &IrModule,
     sig_map: &HashMap<SignalId, &IrSignal>,
-    expr: &Expr,
+    root: &Expr,
     errors: &mut Vec<VerifyError>,
 ) {
-    match expr {
-        Expr::Const(c) => verify_bit_const(m, c, errors),
-        Expr::Signal { id, width } => match sig_map.get(id) {
-            None => errors.push(VerifyError::in_module(
-                &m.name,
-                format!("expression references unknown SignalId({})", id.0),
-            )),
-            Some(sig) if sig.width != *width => errors.push(VerifyError::in_module(
-                &m.name,
-                format!(
-                    "expression Signal '{}' has width {} but declaration has width {}",
-                    sig.name, width, sig.width
-                ),
-            )),
-            Some(_) => {}
-        },
-        Expr::Unary { op, operand, width } => {
-            verify_expr(m, sig_map, operand, errors);
-            let expected = match op {
-                UnaryOp::BitNot => operand.width(),
-                UnaryOp::LogNot | UnaryOp::RedAnd | UnaryOp::RedOr | UnaryOp::RedXor => 1,
-            };
-            if *width != expected {
-                errors.push(VerifyError::in_module(
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Const(c) => verify_bit_const(m, c, errors),
+            Expr::Signal { id, width } => match sig_map.get(id) {
+                None => errors.push(VerifyError::in_module(
+                    &m.name,
+                    format!("expression references unknown SignalId({})", id.0),
+                )),
+                Some(sig) if sig.width != *width => errors.push(VerifyError::in_module(
                     &m.name,
                     format!(
-                        "unary {op:?} width mismatch: declared {width}, expected {expected}"
+                        "expression Signal '{}' has width {} but declaration has width {}",
+                        sig.name, width, sig.width
                     ),
-                ));
-            }
-        }
-        Expr::Binary {
-            op,
-            lhs,
-            rhs,
-            width,
-        } => {
-            verify_expr(m, sig_map, lhs, errors);
-            verify_expr(m, sig_map, rhs, errors);
-            let lw = lhs.width();
-            let rw = rhs.width();
-            match op {
-                BinaryOp::BitAnd
-                | BinaryOp::BitOr
-                | BinaryOp::BitXor
-                | BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Rem => {
-                    if lw != rw {
-                        errors.push(VerifyError::in_module(
-                            &m.name,
-                            format!("binary {op:?} operand width mismatch: lhs={lw}, rhs={rw}"),
-                        ));
-                    }
-                    if *width != lw {
-                        errors.push(VerifyError::in_module(
-                            &m.name,
-                            format!(
-                                "binary {op:?} result width mismatch: declared {width}, expected {lw}"
-                            ),
-                        ));
-                    }
-                }
-                BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr => {
-                    if *width != lw {
-                        errors.push(VerifyError::in_module(
-                            &m.name,
-                            format!(
-                                "shift {op:?} result width mismatch: declared {width}, expected lhs width {lw}"
-                            ),
-                        ));
-                    }
-                }
-                BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::ULt
-                | BinaryOp::ULte
-                | BinaryOp::UGt
-                | BinaryOp::UGte
-                | BinaryOp::SLt
-                | BinaryOp::SLte
-                | BinaryOp::SGt
-                | BinaryOp::SGte => {
-                    if lw != rw {
-                        errors.push(VerifyError::in_module(
-                            &m.name,
-                            format!("comparison {op:?} operand width mismatch: lhs={lw}, rhs={rw}"),
-                        ));
-                    }
-                    if *width != 1 {
-                        errors.push(VerifyError::in_module(
-                            &m.name,
-                            format!(
-                                "comparison {op:?} result width must be 1, declared {width}"
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        Expr::Slice { operand, hi, lo } => {
-            verify_expr(m, sig_map, operand, errors);
-            let ow = operand.width();
-            if ow == 0 || lo > hi || *hi >= ow {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "slice [{hi}:{lo}] out of bounds for operand of width {ow}"
-                    ),
-                ));
-            }
-        }
-        Expr::Concat { parts, width } => {
-            let mut sum = 0u32;
-            for p in parts {
-                verify_expr(m, sig_map, p, errors);
-                sum = sum.saturating_add(p.width());
-            }
-            if sum != *width {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!("concat width mismatch: declared {width}, sum of parts is {sum}"),
-                ));
-            }
-        }
-        Expr::Repeat {
-            operand,
-            count,
-            width,
-        } => {
-            verify_expr(m, sig_map, operand, errors);
-            let expected = operand.width().checked_mul(*count);
-            if expected != Some(*width) {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "repeat width mismatch: declared {width}, operand width {} * count {count}",
-                        operand.width()
-                    ),
-                ));
-            }
-        }
-        Expr::ZeroExtend { operand, width } | Expr::SignExtend { operand, width } => {
-            verify_expr(m, sig_map, operand, errors);
-            if *width < operand.width() {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "extend target width {width} is smaller than operand width {}",
-                        operand.width()
-                    ),
-                ));
-            }
-        }
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            width,
-        } => {
-            verify_expr(m, sig_map, cond, errors);
-            verify_expr(m, sig_map, then_val, errors);
-            verify_expr(m, sig_map, else_val, errors);
-            if cond.width() != 1 {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!("mux condition width must be 1, found {}", cond.width()),
-                ));
-            }
-            if then_val.width() != *width || else_val.width() != *width {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "mux branch width mismatch: declared {width}, then={}, else={}",
-                        then_val.width(),
-                        else_val.width()
-                    ),
-                ));
-            }
-        }
-        Expr::Select {
-            index,
-            elements,
-            width,
-            ..
-        } => {
-            verify_expr(m, sig_map, index, errors);
-            if elements.len() < 2 {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!("select must have at least 2 elements, found {}", elements.len()),
-                ));
-            }
-            if index.width() == 0 {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    "select index cannot have width 0",
-                ));
-            } else if index.width() > 32 {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "select index width {} exceeds maximum supported width 32",
-                        index.width()
-                    ),
-                ));
-            } else if (elements.len() as u64) > (1u64 << index.width()) {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "select index width {} (max {} values) cannot address all {} elements",
-                        index.width(),
-                        1u64 << index.width(),
-                        elements.len()
-                    ),
-                ));
-            }
-            for (i, elem) in elements.iter().enumerate() {
-                verify_expr(m, sig_map, elem, errors);
-                if elem.width() != *width {
+                )),
+                Some(_) => {}
+            },
+            Expr::Unary { op, operand, width } => {
+                stack.push(operand);
+                let expected = match op {
+                    UnaryOp::BitNot => operand.width(),
+                    UnaryOp::LogNot | UnaryOp::RedAnd | UnaryOp::RedOr | UnaryOp::RedXor => 1,
+                };
+                if *width != expected {
                     errors.push(VerifyError::in_module(
                         &m.name,
                         format!(
-                            "select element #{i} width {} does not match select width {width}",
-                            elem.width()
+                            "unary {op:?} width mismatch: declared {width}, expected {expected}"
                         ),
                     ));
+                }
+            }
+            Expr::Binary {
+                op,
+                lhs,
+                rhs,
+                width,
+            } => {
+                stack.push(rhs);
+                stack.push(lhs);
+                let lw = lhs.width();
+                let rw = rhs.width();
+                match op {
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem => {
+                        if lw != rw {
+                            errors.push(VerifyError::in_module(
+                                &m.name,
+                                format!("binary {op:?} operand width mismatch: lhs={lw}, rhs={rw}"),
+                            ));
+                        }
+                        if *width != lw {
+                            errors.push(VerifyError::in_module(
+                                &m.name,
+                                format!(
+                                    "binary {op:?} result width mismatch: declared {width}, expected {lw}"
+                                ),
+                            ));
+                        }
+                    }
+                    BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr => {
+                        if *width != lw {
+                            errors.push(VerifyError::in_module(
+                                &m.name,
+                                format!(
+                                    "shift {op:?} result width mismatch: declared {width}, expected lhs width {lw}"
+                                ),
+                            ));
+                        }
+                    }
+                    BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::ULt
+                    | BinaryOp::ULte
+                    | BinaryOp::UGt
+                    | BinaryOp::UGte
+                    | BinaryOp::SLt
+                    | BinaryOp::SLte
+                    | BinaryOp::SGt
+                    | BinaryOp::SGte => {
+                        if lw != rw {
+                            errors.push(VerifyError::in_module(
+                                &m.name,
+                                format!(
+                                    "comparison {op:?} operand width mismatch: lhs={lw}, rhs={rw}"
+                                ),
+                            ));
+                        }
+                        if *width != 1 {
+                            errors.push(VerifyError::in_module(
+                                &m.name,
+                                format!(
+                                    "comparison {op:?} result width must be 1, declared {width}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            Expr::Slice { operand, hi, lo } => {
+                stack.push(operand);
+                let ow = operand.width();
+                if ow == 0 || lo > hi || *hi >= ow {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!("slice [{hi}:{lo}] out of bounds for operand of width {ow}"),
+                    ));
+                }
+            }
+            Expr::Concat { parts, width } => {
+                let mut sum = 0u32;
+                for p in parts.iter().rev() {
+                    stack.push(p);
+                }
+                for p in parts {
+                    sum = sum.saturating_add(p.width());
+                }
+                if sum != *width {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!("concat width mismatch: declared {width}, sum of parts is {sum}"),
+                    ));
+                }
+            }
+            Expr::Repeat {
+                operand,
+                count,
+                width,
+            } => {
+                stack.push(operand);
+                let expected = operand.width().checked_mul(*count);
+                if expected != Some(*width) {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "repeat width mismatch: declared {width}, operand width {} * count {count}",
+                            operand.width()
+                        ),
+                    ));
+                }
+            }
+            Expr::ZeroExtend { operand, width } | Expr::SignExtend { operand, width } => {
+                stack.push(operand);
+                if *width < operand.width() {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "extend target width {width} is smaller than operand width {}",
+                            operand.width()
+                        ),
+                    ));
+                }
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                width,
+            } => {
+                stack.push(else_val);
+                stack.push(then_val);
+                stack.push(cond);
+                if cond.width() != 1 {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!("mux condition width must be 1, found {}", cond.width()),
+                    ));
+                }
+                if then_val.width() != *width || else_val.width() != *width {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "mux branch width mismatch: declared {width}, then={}, else={}",
+                            then_val.width(),
+                            else_val.width()
+                        ),
+                    ));
+                }
+            }
+            Expr::Select {
+                index,
+                elements,
+                width,
+                ..
+            } => {
+                for elem in elements.iter().rev() {
+                    stack.push(elem);
+                }
+                stack.push(index);
+                if elements.len() < 2 {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!("select must have at least 2 elements, found {}", elements.len()),
+                    ));
+                }
+                if index.width() == 0 {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        "select index cannot have width 0",
+                    ));
+                } else if index.width() > 32 {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "select index width {} exceeds maximum supported width 32",
+                            index.width()
+                        ),
+                    ));
+                } else if (elements.len() as u64) > (1u64 << index.width()) {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "select index width {} (max {} values) cannot address all {} elements",
+                            index.width(),
+                            1u64 << index.width(),
+                            elements.len()
+                        ),
+                    ));
+                }
+                for (i, elem) in elements.iter().enumerate() {
+                    if elem.width() != *width {
+                        errors.push(VerifyError::in_module(
+                            &m.name,
+                            format!(
+                                "select element #{i} width {} does not match select width {width}",
+                                elem.width()
+                            ),
+                        ));
+                    }
                 }
             }
         }

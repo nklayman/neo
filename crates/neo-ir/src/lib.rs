@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+pub mod opt;
 pub mod types;
 pub mod verify;
 
+pub use opt::{optimize_design, optimize_module};
 pub use types::*;
 pub use verify::{VerifyError, verify_design};
 

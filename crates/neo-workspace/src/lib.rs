@@ -30,10 +30,25 @@ pub use source::{
 pub struct ParsedUnit {
     pub file_id: FileId,
     pub path: PathBuf,
+    pub display_name: String,
+    pub line_starts: Vec<u32>,
     pub content_hash: u64,
     pub interface_hash: u64,
     pub ast: SourceFileAst,
     pub parse_diagnostics: Vec<Diagnostic>,
+}
+
+impl ParsedUnit {
+    /// Converts a byte offset in this file into a 1-based `(line, col)` pair.
+    pub fn line_col(&self, offset: usize) -> (u32, u32) {
+        let off = offset as u32;
+        let idx = match self.line_starts.binary_search(&off) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.line_starts.get(idx).copied().unwrap_or(0);
+        (idx as u32 + 1, off.saturating_sub(line_start) + 1)
+    }
 }
 
 /// Complete module graph and pre-resolved imports for a loaded Neo program.
@@ -418,14 +433,24 @@ impl Workspace {
         }
 
         let display_name = format_relative_path(canon_path, root_dir);
-        let file_id =
-            self.source_db
-                .add_file(display_name, Some(canon_path.to_path_buf()), text.clone());
+        let mut line_starts = vec![0u32];
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push((i + 1) as u32);
+            }
+        }
+        let file_id = self.source_db.add_file(
+            display_name.clone(),
+            Some(canon_path.to_path_buf()),
+            text.clone(),
+        );
         let parsed = parse_file(file_id, &text);
         let interface_hash = compute_interface_hash(&parsed.ast);
         let unit = Arc::new(ParsedUnit {
             file_id,
             path: canon_path.to_path_buf(),
+            display_name,
+            line_starts,
             content_hash,
             interface_hash,
             ast: parsed.ast,

@@ -1,6 +1,16 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::IR_SCHEMA_VERSION;
+
+/// Source file location for an IR item (1-based line and column).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrLoc {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
 
 /// Unique identifier for a module within an [`IrDesign`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -16,6 +26,8 @@ pub struct IrDesign {
     pub schema_version: u32,
     pub top_modules: Vec<ModuleId>,
     pub modules: Vec<IrModule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_locs: BTreeMap<ModuleId, IrLoc>,
 }
 
 impl IrDesign {
@@ -25,12 +37,16 @@ impl IrDesign {
             schema_version: IR_SCHEMA_VERSION,
             top_modules: Vec::new(),
             modules: Vec::new(),
+            module_locs: BTreeMap::new(),
         }
     }
 
-    /// Looks up a module by its [`ModuleId`].
+    /// Looks up a module by its [`ModuleId`] in O(1) when densely indexed.
     pub fn module(&self, id: ModuleId) -> Option<&IrModule> {
-        self.modules.iter().find(|m| m.id == id)
+        self.modules
+            .get(id.0 as usize)
+            .filter(|m| m.id == id)
+            .or_else(|| self.modules.iter().find(|m| m.id == id))
     }
 
     /// Serializes this design to pretty-printed JSON.
@@ -67,9 +83,12 @@ pub struct IrModule {
 }
 
 impl IrModule {
-    /// Looks up a signal by its [`SignalId`].
+    /// Looks up a signal by its [`SignalId`] in O(1) when densely indexed.
     pub fn signal(&self, id: SignalId) -> Option<&IrSignal> {
-        self.signals.iter().find(|s| s.id == id)
+        self.signals
+            .get(id.0 as usize)
+            .filter(|s| s.id == id)
+            .or_else(|| self.signals.iter().find(|s| s.id == id))
     }
 
     /// Looks up a port by its port name.
