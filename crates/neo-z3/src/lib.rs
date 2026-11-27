@@ -457,6 +457,15 @@ pub struct Z3Solver {
     solver: z3::Solver,
     timeout_ms: u32,
     rlimit: Option<u32>,
+    /// Per-scope validity memoization stack.
+    ///
+    /// Invariants:
+    /// - Frame `i` caches validity results observed while scope depth `i` was active.
+    /// - Adding assertions (`assert`) is monotonic: `Validity::Valid` remains valid under
+    ///   stronger assumptions, whereas `Invalid`/`Unknown` entries in the current top frame
+    ///   are invalidated on `assert`.
+    /// - Ancestor frames are consulted only for `Validity::Valid`.
+    validity_cache: std::cell::RefCell<Vec<std::collections::HashMap<BoolExpr, Validity>>>,
 }
 
 impl Z3Solver {
@@ -465,6 +474,7 @@ impl Z3Solver {
             solver: z3::Solver::new(),
             timeout_ms,
             rlimit,
+            validity_cache: std::cell::RefCell::new(vec![std::collections::HashMap::new()]),
         };
         s.apply_params();
         s
@@ -484,6 +494,9 @@ impl Z3Solver {
     /// Creates a new backtracking scope on the solver stack.
     pub fn push(&self) {
         self.solver.push();
+        self.validity_cache
+            .borrow_mut()
+            .push(std::collections::HashMap::new());
     }
 
     /// Pops one backtracking scope from the solver stack.
@@ -491,6 +504,10 @@ impl Z3Solver {
         self.solver
             .pop(1)
             .expect("Z3Solver::pop called with empty scope stack");
+        let mut cache = self.validity_cache.borrow_mut();
+        if cache.len() > 1 {
+            cache.pop();
+        }
     }
 
     /// Executes `f` inside a pushed solver scope, automatically popping even on panic.
@@ -510,11 +527,17 @@ impl Z3Solver {
     pub fn reset(&self) {
         self.solver.reset();
         self.apply_params();
+        let mut cache = self.validity_cache.borrow_mut();
+        cache.clear();
+        cache.push(std::collections::HashMap::new());
     }
 
     /// Asserts a Boolean constraint into the current solver scope.
     pub fn assert(&self, expr: &BoolExpr) {
         self.solver.assert(&expr.0);
+        if let Some(top) = self.validity_cache.borrow_mut().last_mut() {
+            top.retain(|_, v| *v == Validity::Valid);
+        }
     }
 
     /// Checks satisfiability of all currently asserted constraints.
@@ -528,7 +551,8 @@ impl Z3Solver {
 
     /// Checks whether `expr` is valid under the current solver assertions.
     ///
-    /// Fast-paths constant Boolean expressions (`Some(true) => Valid`, `Some(false) => Invalid`).
+    /// Fast-paths constant Boolean expressions (`Some(true) => Valid`, `Some(false) => Invalid`)
+    /// and consults the per-scope memoization cache before invoking Z3.
     /// Otherwise asserts `!expr` inside a temporary [`Self::with_scope`]:
     /// `Unsat => Valid`, `Sat => Invalid`, `Unknown => Unknown`.
     pub fn check_validity(&self, expr: &BoolExpr) -> Validity {
@@ -537,15 +561,32 @@ impl Z3Solver {
             Some(false) => return Validity::Invalid,
             None => {}
         }
+        {
+            let cache = self.validity_cache.borrow();
+            if let Some(top) = cache.last()
+                && let Some(&cached) = top.get(expr)
+            {
+                return cached;
+            }
+            for frame in cache.iter().rev().skip(1) {
+                if matches!(frame.get(expr), Some(Validity::Valid)) {
+                    return Validity::Valid;
+                }
+            }
+        }
         let negated = expr.not();
-        self.with_scope(|s| {
+        let res = self.with_scope(|s| {
             s.assert(&negated);
             match s.check() {
                 CheckResult::Unsat => Validity::Valid,
                 CheckResult::Sat => Validity::Invalid,
                 CheckResult::Unknown => Validity::Unknown,
             }
-        })
+        });
+        if let Some(top) = self.validity_cache.borrow_mut().last_mut() {
+            top.insert(expr.clone(), res);
+        }
+        res
     }
 
     /// Checks whether `premise => conclusion` is valid under the current solver assertions.
@@ -978,6 +1019,58 @@ mod tests {
                 ),
                 Validity::Valid
             );
+        });
+    }
+
+    #[test]
+    fn solver_validity_memoization_respects_scopes_and_assert_invalidation() {
+        with_default_context(|ctx| {
+            let solver = ctx.solver();
+            let x = ctx.fresh_int("x");
+            let five = ctx.int_val(5);
+            let ten = ctx.int_val(10);
+            let ge5 = x.ge(&five);
+            let ge10 = x.ge(&ten);
+
+            // Initially invalid (cached as Invalid in root frame).
+            assert_eq!(solver.check_validity(&ge5), Validity::Invalid);
+            assert_eq!(solver.check_validity(&ge5), Validity::Invalid);
+
+            // Pushing a scope and asserting `x >= 10` invalidates cached `Invalid` and makes both Valid.
+            solver.with_scope(|s| {
+                assert_eq!(s.check_validity(&ge5), Validity::Invalid);
+                s.assert(&ge10);
+                assert_eq!(s.check_validity(&ge5), Validity::Valid);
+                assert_eq!(s.check_validity(&ge10), Validity::Valid);
+                // Nested child scope inherits `Valid` from parent frame.
+                s.with_scope(|inner| {
+                    assert_eq!(inner.check_validity(&ge5), Validity::Valid);
+                });
+            });
+
+            // After popping the scope, `ge5` must be Invalid again (no cache leak).
+            assert_eq!(solver.check_validity(&ge5), Validity::Invalid);
+
+            // Asserting in root frame invalidates cached Invalid, and `reset` clears cached Valid.
+            solver.assert(&ge10);
+            assert_eq!(solver.check_validity(&ge5), Validity::Valid);
+            solver.reset();
+            assert_eq!(solver.check_validity(&ge5), Validity::Invalid);
+        });
+    }
+
+    #[test]
+    fn dag_memoized_formatting_handles_shared_symbolic_union_widths() {
+        with_default_context(|ctx| {
+            // Build a 16-level shared max-chain DAG: e_k = ite(e_{k-1} >= w_k, e_{k-1}, w_k)
+            let mut acc = ctx.fresh_int("w0");
+            for i in 1..=16 {
+                let wi = ctx.fresh_int(&format!("w{i}"));
+                acc = acc.ge(&wi).ite_int(&acc, &wi);
+            }
+            let formatted = format!("{acc}");
+            assert!(!formatted.is_empty());
+            assert!(!formatted.contains('!'));
         });
     }
 }

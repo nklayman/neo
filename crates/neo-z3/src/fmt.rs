@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use z3::AstKind;
 use z3::ast::{Ast, Dynamic};
 
 const MAX_FMT_DEPTH: usize = 128;
+const MAX_FMT_CHARS: usize = 8192;
 
 /// Precedence levels aligned with Neo's expression grammar so pretty-printed Z3
 /// expressions emit minimal, unambiguous parentheses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Prec {
     Top = 0,
     Ternary = 1,
@@ -94,7 +95,10 @@ fn classify_op(name: &str, arity: usize) -> OpKind {
 /// Formats a Z3 [`Dynamic`] AST node in human-readable Neo expression syntax.
 pub(crate) fn format_dynamic(root: &Dynamic, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let symbols = SymbolTable::collect(root);
-    format_node(root, Prec::Top, &symbols, 0, f)
+    let mut memo: HashMap<(Dynamic, Prec), String> = HashMap::new();
+    let mut out = String::new();
+    format_node(root, Prec::Top, &symbols, &mut memo, 0, &mut out);
+    f.write_str(&out)
 }
 
 /// Splits a trailing Z3 fresh-constant suffix (`!<digits>`) from `raw`.
@@ -125,12 +129,16 @@ impl SymbolTable {
         let mut table = Self {
             by_base: HashMap::new(),
         };
-        table.visit(root, 0);
+        let mut visited: HashSet<Dynamic> = HashSet::new();
+        table.visit(root, 0, &mut visited);
         table
     }
 
-    fn visit(&mut self, node: &Dynamic, depth: usize) {
+    fn visit(&mut self, node: &Dynamic, depth: usize, visited: &mut HashSet<Dynamic>) {
         if depth >= MAX_FMT_DEPTH || node.kind() != AstKind::App {
+            return;
+        }
+        if !visited.insert(node.clone()) {
             return;
         }
         let Ok(decl) = node.safe_decl() else {
@@ -149,7 +157,7 @@ impl SymbolTable {
             return;
         }
         for child in &children {
-            self.visit(child, depth + 1);
+            self.visit(child, depth + 1, visited);
         }
     }
 
@@ -277,54 +285,103 @@ fn extract_negated(node: &Dynamic) -> Option<NegatedTerm> {
     }
 }
 
+type FmtMemo = HashMap<(Dynamic, Prec), String>;
+
 fn format_node(
     node: &Dynamic,
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
+    if f.len() >= MAX_FMT_CHARS {
+        if !f.ends_with("...") {
+            f.push_str("...");
+        }
+        return;
+    }
     if depth >= MAX_FMT_DEPTH {
-        return fmt::Display::fmt(node, f);
+        let _ = write!(f, "{node}");
+        return;
     }
 
+    let is_compound = node.kind() == AstKind::App && node.num_children() > 0;
+    if is_compound {
+        let key = (node.clone(), parent_prec);
+        if let Some(cached) = memo.get(&key) {
+            let remaining = MAX_FMT_CHARS.saturating_sub(f.len());
+            if cached.len() <= remaining {
+                f.push_str(cached);
+            } else {
+                f.push_str("...");
+            }
+            return;
+        }
+        let mut buf = String::new();
+        format_node_uncached(node, parent_prec, symbols, memo, depth, &mut buf);
+        if buf.len() <= MAX_FMT_CHARS {
+            memo.insert(key, buf.clone());
+        }
+        let remaining = MAX_FMT_CHARS.saturating_sub(f.len());
+        if buf.len() <= remaining {
+            f.push_str(&buf);
+        } else {
+            f.push_str("...");
+        }
+        return;
+    }
+
+    format_node_uncached(node, parent_prec, symbols, memo, depth, f);
+}
+
+fn format_node_uncached(
+    node: &Dynamic,
+    parent_prec: Prec,
+    symbols: &SymbolTable,
+    memo: &mut FmtMemo,
+    depth: usize,
+    f: &mut String,
+) {
     if let Some((is_neg, mag)) = numeral_parts(node) {
-        return if is_neg {
+        if is_neg {
             let need_parens = parent_prec > Prec::Unary;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
-            write!(f, "-{mag}")?;
+            let _ = write!(f, "-{mag}");
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         } else {
-            f.write_str(&mag)
-        };
+            f.push_str(&mag);
+        }
+        return;
     }
 
     if node.kind() != AstKind::App {
-        return fmt::Display::fmt(node, f);
+        let _ = write!(f, "{node}");
+        return;
     }
 
     let Ok(decl) = node.safe_decl() else {
-        return fmt::Display::fmt(node, f);
+        let _ = write!(f, "{node}");
+        return;
     };
     let raw_name = decl.name();
     let children = node.children();
     let op = classify_op(&raw_name, children.len());
 
     match op {
-        OpKind::True => f.write_str("true"),
-        OpKind::False => f.write_str("false"),
+        OpKind::True => f.push_str("true"),
+        OpKind::False => f.push_str("false"),
 
         OpKind::Uninterpreted => {
             if children.is_empty() {
-                f.write_str(&symbols.display_const(&raw_name))
+                f.push_str(&symbols.display_const(&raw_name));
             } else {
                 let (fn_name, _) = split_fresh_suffix(&raw_name);
-                format_call(fn_name, &children, symbols, depth, f)
+                format_call(fn_name, &children, symbols, memo, depth, f);
             }
         }
 
@@ -332,110 +389,109 @@ fn format_node(
             let inner = &children[0];
             if let Some((is_neg, mag)) = numeral_parts(inner) {
                 if is_neg {
-                    return f.write_str(&mag);
+                    f.push_str(&mag);
+                    return;
                 }
                 let need_parens = parent_prec > Prec::Unary;
                 if need_parens {
-                    f.write_str("(")?;
+                    f.push('(');
                 }
-                write!(f, "-{mag}")?;
+                let _ = write!(f, "-{mag}");
                 if need_parens {
-                    f.write_str(")")?;
+                    f.push(')');
                 }
-                return Ok(());
+                return;
             }
             let need_parens = parent_prec > Prec::Unary;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
-            f.write_str("-")?;
+            f.push('-');
             let child_prec = if starts_with_minus(inner) {
                 Prec::Atom
             } else {
                 Prec::Unary
             };
-            format_node(inner, child_prec, symbols, depth + 1, f)?;
+            format_node(inner, child_prec, symbols, memo, depth + 1, f);
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         }
 
-        OpKind::Add => format_add(&children, parent_prec, symbols, depth, f),
+        OpKind::Add => format_add(&children, parent_prec, symbols, memo, depth, f),
 
-        OpKind::Sub => format_sub(&children, parent_prec, symbols, depth, f),
+        OpKind::Sub => format_sub(&children, parent_prec, symbols, memo, depth, f),
 
-        OpKind::Mul => format_mul(&children, parent_prec, symbols, depth, f),
+        OpKind::Mul => format_mul(&children, parent_prec, symbols, memo, depth, f),
 
         OpKind::Div if children.len() == 2 => {
-            format_div_or_mod(&children[0], &children[1], " / ", parent_prec, symbols, depth, f)
+            format_div_or_mod(&children[0], &children[1], " / ", parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Mod if children.len() == 2 => {
-            format_div_or_mod(&children[0], &children[1], " % ", parent_prec, symbols, depth, f)
+            format_div_or_mod(&children[0], &children[1], " % ", parent_prec, symbols, memo, depth, f);
         }
 
-        OpKind::Rem if children.len() == 2 => format_call("rem", &children, symbols, depth, f),
+        OpKind::Rem if children.len() == 2 => format_call("rem", &children, symbols, memo, depth, f),
 
-        OpKind::Power if children.len() == 2 => format_call("pow", &children, symbols, depth, f),
+        OpKind::Power if children.len() == 2 => format_call("pow", &children, symbols, memo, depth, f),
 
-        OpKind::Abs if children.len() == 1 => format_call("abs", &children, symbols, depth, f),
+        OpKind::Abs if children.len() == 1 => format_call("abs", &children, symbols, memo, depth, f),
 
         OpKind::Eq if children.len() == 2 => {
-            format_cmp(&children[0], &children[1], " == ", parent_prec, symbols, depth, f)
+            format_cmp(&children[0], &children[1], " == ", parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Distinct if children.len() == 2 => {
-            format_cmp(&children[0], &children[1], " != ", parent_prec, symbols, depth, f)
+            format_cmp(&children[0], &children[1], " != ", parent_prec, symbols, memo, depth, f);
         }
 
-        OpKind::Distinct => format_call("distinct", &children, symbols, depth, f),
+        OpKind::Distinct => format_call("distinct", &children, symbols, memo, depth, f),
 
         OpKind::Lt if children.len() == 2 => {
-            format_cmp(&children[0], &children[1], " < ", parent_prec, symbols, depth, f)
+            format_cmp(&children[0], &children[1], " < ", parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Le if children.len() == 2 => {
-            format_cmp(&children[0], &children[1], " <= ", parent_prec, symbols, depth, f)
+            format_cmp(&children[0], &children[1], " <= ", parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Gt if children.len() == 2 => {
-            format_cmp(&children[0], &children[1], " > ", parent_prec, symbols, depth, f)
+            format_cmp(&children[0], &children[1], " > ", parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Ge if children.len() == 2 => {
-            format_cmp(&children[0], &children[1], " >= ", parent_prec, symbols, depth, f)
+            format_cmp(&children[0], &children[1], " >= ", parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Not if children.len() == 1 => {
-            format_not(&children[0], parent_prec, symbols, depth, f)
+            format_not(&children[0], parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::And if !children.is_empty() => {
             let need_parens = parent_prec > Prec::And;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
             for (i, child) in children.iter().enumerate() {
                 if i > 0 {
-                    f.write_str(" && ")?;
+                    f.push_str(" && ");
                 }
-                format_node(child, Prec::And, symbols, depth + 1, f)?;
+                format_node(child, Prec::And, symbols, memo, depth + 1, f);
             }
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         }
 
         OpKind::Or if !children.is_empty() => {
             let need_parens = parent_prec > Prec::Or;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
             for (i, child) in children.iter().enumerate() {
                 if i > 0 {
-                    f.write_str(" || ")?;
+                    f.push_str(" || ");
                 }
                 // In Neo, mixing `&&` and `||` requires parentheses.
                 let child_prec = if op_kind_of(child) == Some(OpKind::And) {
@@ -443,62 +499,60 @@ fn format_node(
                 } else {
                     Prec::Or
                 };
-                format_node(child, child_prec, symbols, depth + 1, f)?;
+                format_node(child, child_prec, symbols, memo, depth + 1, f);
             }
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         }
 
         OpKind::Xor if !children.is_empty() => {
             let need_parens = parent_prec > Prec::Xor;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
             for (i, child) in children.iter().enumerate() {
                 if i > 0 {
-                    f.write_str(" ^ ")?;
+                    f.push_str(" ^ ");
                 }
-                format_node(child, Prec::Xor, symbols, depth + 1, f)?;
+                format_node(child, Prec::Xor, symbols, memo, depth + 1, f);
             }
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         }
 
         OpKind::Implies if children.len() == 2 => {
             let need_parens = parent_prec > Prec::Implies;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
-            format_node(&children[0], Prec::Or, symbols, depth + 1, f)?;
-            f.write_str(" => ")?;
-            format_node(&children[1], Prec::Implies, symbols, depth + 1, f)?;
+            format_node(&children[0], Prec::Or, symbols, memo, depth + 1, f);
+            f.push_str(" => ");
+            format_node(&children[1], Prec::Implies, symbols, memo, depth + 1, f);
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         }
 
         OpKind::Ite if children.len() == 3 => {
             let need_parens = parent_prec > Prec::Ternary;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
-            format_node(&children[0], Prec::Or, symbols, depth + 1, f)?;
-            f.write_str(" ? ")?;
-            format_node(&children[1], Prec::Top, symbols, depth + 1, f)?;
-            f.write_str(" : ")?;
-            format_node(&children[2], Prec::Ternary, symbols, depth + 1, f)?;
+            format_node(&children[0], Prec::Or, symbols, memo, depth + 1, f);
+            f.push_str(" ? ");
+            format_node(&children[1], Prec::Top, symbols, memo, depth + 1, f);
+            f.push_str(" : ");
+            format_node(&children[2], Prec::Ternary, symbols, memo, depth + 1, f);
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            Ok(())
         }
 
-        _ => fmt::Display::fmt(node, f),
+        _ => {
+            let _ = write!(f, "{node}");
+        }
     }
 }
 
@@ -506,71 +560,75 @@ fn format_call(
     name: &str,
     args: &[Dynamic],
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
-    f.write_str(name)?;
-    f.write_str("(")?;
+    f: &mut String,
+) {
+    f.push_str(name);
+    f.push('(');
     for (i, arg) in args.iter().enumerate() {
         if i > 0 {
-            f.write_str(", ")?;
+            f.push_str(", ");
         }
-        format_node(arg, Prec::Top, symbols, depth + 1, f)?;
+        format_node(arg, Prec::Top, symbols, memo, depth + 1, f);
     }
-    f.write_str(")")
+    f.push(')');
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_cmp(
     lhs: &Dynamic,
     rhs: &Dynamic,
     op: &str,
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     let need_parens = parent_prec > Prec::Cmp;
     if need_parens {
-        f.write_str("(")?;
+        f.push('(');
     }
-    format_node(lhs, Prec::Add, symbols, depth + 1, f)?;
-    f.write_str(op)?;
-    format_node(rhs, Prec::Add, symbols, depth + 1, f)?;
+    format_node(lhs, Prec::Add, symbols, memo, depth + 1, f);
+    f.push_str(op);
+    format_node(rhs, Prec::Add, symbols, memo, depth + 1, f);
     if need_parens {
-        f.write_str(")")?;
+        f.push(')');
     }
-    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_div_or_mod(
     lhs: &Dynamic,
     rhs: &Dynamic,
     op: &str,
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     let need_parens = parent_prec > Prec::Mul;
     if need_parens {
-        f.write_str("(")?;
+        f.push('(');
     }
-    format_node(lhs, Prec::Mul, symbols, depth + 1, f)?;
-    f.write_str(op)?;
-    format_node(rhs, Prec::Unary, symbols, depth + 1, f)?;
+    format_node(lhs, Prec::Mul, symbols, memo, depth + 1, f);
+    f.push_str(op);
+    format_node(rhs, Prec::Unary, symbols, memo, depth + 1, f);
     if need_parens {
-        f.write_str(")")?;
+        f.push(')');
     }
-    Ok(())
 }
 
 fn format_not(
     inner: &Dynamic,
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     if inner.kind() == AstKind::App
         && let Ok(inner_decl) = inner.safe_decl()
     {
@@ -578,62 +636,73 @@ fn format_not(
         let inner_op = classify_op(&inner_decl.name(), inner_children.len());
         match inner_op {
             OpKind::Eq if inner_children.len() == 2 => {
-                return format_cmp(
+                format_cmp(
                     &inner_children[0],
                     &inner_children[1],
                     " != ",
                     parent_prec,
                     symbols,
+                    memo,
                     depth + 1,
                     f,
                 );
+                return;
             }
             OpKind::Le if inner_children.len() == 2 => {
-                return format_cmp(
+                format_cmp(
                     &inner_children[0],
                     &inner_children[1],
                     " > ",
                     parent_prec,
                     symbols,
+                    memo,
                     depth + 1,
                     f,
                 );
+                return;
             }
             OpKind::Lt if inner_children.len() == 2 => {
-                return format_cmp(
+                format_cmp(
                     &inner_children[0],
                     &inner_children[1],
                     " >= ",
                     parent_prec,
                     symbols,
+                    memo,
                     depth + 1,
                     f,
                 );
+                return;
             }
             OpKind::Ge if inner_children.len() == 2 => {
-                return format_cmp(
+                format_cmp(
                     &inner_children[0],
                     &inner_children[1],
                     " < ",
                     parent_prec,
                     symbols,
+                    memo,
                     depth + 1,
                     f,
                 );
+                return;
             }
             OpKind::Gt if inner_children.len() == 2 => {
-                return format_cmp(
+                format_cmp(
                     &inner_children[0],
                     &inner_children[1],
                     " <= ",
                     parent_prec,
                     symbols,
+                    memo,
                     depth + 1,
                     f,
                 );
+                return;
             }
             OpKind::Not if inner_children.len() == 1 => {
-                return format_node(&inner_children[0], parent_prec, symbols, depth + 1, f);
+                format_node(&inner_children[0], parent_prec, symbols, memo, depth + 1, f);
+                return;
             }
             _ => {}
         }
@@ -641,14 +710,13 @@ fn format_not(
 
     let need_parens = parent_prec > Prec::Unary;
     if need_parens {
-        f.write_str("(")?;
+        f.push('(');
     }
-    f.write_str("!")?;
-    format_node(inner, Prec::Unary, symbols, depth + 1, f)?;
+    f.push('!');
+    format_node(inner, Prec::Unary, symbols, memo, depth + 1, f);
     if need_parens {
-        f.write_str(")")?;
+        f.push(')');
     }
-    Ok(())
 }
 
 enum OrderedTerm {
@@ -660,14 +728,17 @@ fn format_add(
     children: &[Dynamic],
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     if children.is_empty() {
-        return f.write_str("0");
+        f.push('0');
+        return;
     }
     if children.len() == 1 {
-        return format_node(&children[0], parent_prec, symbols, depth + 1, f);
+        format_node(&children[0], parent_prec, symbols, memo, depth + 1, f);
+        return;
     }
 
     let mut sym_pos = Vec::new();
@@ -688,13 +759,6 @@ fn format_add(
         }
     }
 
-    // Produce natural algebraic order:
-    // - If symbolic positive terms exist: `sym_pos`, then `sym_neg`, then `num_pos`, then `num_neg`
-    //   (e.g. `(+ 1 w)` -> `w + 1`, `(+ (- 1) w)` -> `w - 1`, `(+ 1 start (* (- 1) end))` -> `start - end + 1`).
-    // - Else if positive numerals exist: `num_pos`, then `sym_neg`, then `num_neg`
-    //   (e.g. `(+ 8 (* (- 1) w))` -> `8 - w`).
-    // - Else all terms are negative: `sym_neg`, then `num_neg`
-    //   (e.g. `(+ (- 1) (* (- 1) x))` -> `-x - 1`).
     let mut ordered = Vec::with_capacity(children.len());
     if !sym_pos.is_empty() {
         ordered.extend(sym_pos.into_iter().map(OrderedTerm::Pos));
@@ -712,42 +776,42 @@ fn format_add(
 
     let need_parens = parent_prec > Prec::Add;
     if need_parens {
-        f.write_str("(")?;
+        f.push('(');
     }
     for (i, term) in ordered.iter().enumerate() {
         match (i, term) {
             (0, OrderedTerm::Pos(expr)) => {
-                format_node(expr, Prec::Add, symbols, depth + 1, f)?;
+                format_node(expr, Prec::Add, symbols, memo, depth + 1, f);
             }
             (_, OrderedTerm::Pos(expr)) => {
-                f.write_str(" + ")?;
-                format_node(expr, Prec::Add, symbols, depth + 1, f)?;
+                f.push_str(" + ");
+                format_node(expr, Prec::Add, symbols, memo, depth + 1, f);
             }
             (0, OrderedTerm::Neg(neg)) => {
-                f.write_str("-")?;
-                format_negated_magnitude(neg, true, symbols, depth + 1, f)?;
+                f.push('-');
+                format_negated_magnitude(neg, true, symbols, memo, depth + 1, f);
             }
             (_, OrderedTerm::Neg(neg)) => {
-                f.write_str(" - ")?;
-                format_negated_magnitude(neg, false, symbols, depth + 1, f)?;
+                f.push_str(" - ");
+                format_negated_magnitude(neg, false, symbols, memo, depth + 1, f);
             }
         }
     }
     if need_parens {
-        f.write_str(")")?;
+        f.push(')');
     }
-    Ok(())
 }
 
 fn format_negated_magnitude(
     neg: &NegatedTerm,
     is_leading: bool,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     match neg {
-        NegatedTerm::PosNumeral(mag) => f.write_str(mag),
+        NegatedTerm::PosNumeral(mag) => f.push_str(mag),
         NegatedTerm::Expr(expr) => {
             let prec = if starts_with_minus(expr) {
                 Prec::Atom
@@ -756,10 +820,10 @@ fn format_negated_magnitude(
             } else {
                 Prec::Mul
             };
-            format_node(expr, prec, symbols, depth, f)
+            format_node(expr, prec, symbols, memo, depth, f);
         }
         NegatedTerm::ScaledProduct { coeff, factors } => {
-            format_mul_factors(coeff.as_deref(), factors, symbols, depth, f)
+            format_mul_factors(coeff.as_deref(), factors, symbols, memo, depth, f);
         }
     }
 }
@@ -768,62 +832,66 @@ fn format_sub(
     children: &[Dynamic],
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     if children.is_empty() {
-        return f.write_str("0");
+        f.push('0');
+        return;
     }
     if children.len() == 1 {
         let need_parens = parent_prec > Prec::Unary;
         if need_parens {
-            f.write_str("(")?;
+            f.push('(');
         }
-        f.write_str("-")?;
+        f.push('-');
         let child_prec = if starts_with_minus(&children[0]) {
             Prec::Atom
         } else {
             Prec::Unary
         };
-        format_node(&children[0], child_prec, symbols, depth + 1, f)?;
+        format_node(&children[0], child_prec, symbols, memo, depth + 1, f);
         if need_parens {
-            f.write_str(")")?;
+            f.push(')');
         }
-        return Ok(());
+        return;
     }
 
     let need_parens = parent_prec > Prec::Add;
     if need_parens {
-        f.write_str("(")?;
+        f.push('(');
     }
-    format_node(&children[0], Prec::Add, symbols, depth + 1, f)?;
+    format_node(&children[0], Prec::Add, symbols, memo, depth + 1, f);
     for rhs in &children[1..] {
-        f.write_str(" - ")?;
+        f.push_str(" - ");
         let rhs_prec = if starts_with_minus(rhs) {
             Prec::Atom
         } else {
             Prec::Mul
         };
-        format_node(rhs, rhs_prec, symbols, depth + 1, f)?;
+        format_node(rhs, rhs_prec, symbols, memo, depth + 1, f);
     }
     if need_parens {
-        f.write_str(")")?;
+        f.push(')');
     }
-    Ok(())
 }
 
 fn format_mul(
     children: &[Dynamic],
     parent_prec: Prec,
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     if children.is_empty() {
-        return f.write_str("1");
+        f.push('1');
+        return;
     }
     if children.len() == 1 {
-        return format_node(&children[0], parent_prec, symbols, depth + 1, f);
+        format_node(&children[0], parent_prec, symbols, memo, depth + 1, f);
+        return;
     }
 
     // `(* (- 1) x)` -> `-x`
@@ -834,58 +902,58 @@ fn format_mul(
         if rest.len() == 1 {
             let need_parens = parent_prec > Prec::Unary;
             if need_parens {
-                f.write_str("(")?;
+                f.push('(');
             }
-            f.write_str("-")?;
+            f.push('-');
             let child_prec = if starts_with_minus(&rest[0]) {
                 Prec::Atom
             } else {
                 Prec::Unary
             };
-            format_node(&rest[0], child_prec, symbols, depth + 1, f)?;
+            format_node(&rest[0], child_prec, symbols, memo, depth + 1, f);
             if need_parens {
-                f.write_str(")")?;
+                f.push(')');
             }
-            return Ok(());
+            return;
         }
         let need_parens = parent_prec > Prec::Mul;
         if need_parens {
-            f.write_str("(")?;
+            f.push('(');
         }
-        f.write_str("-")?;
-        format_mul_factors(None, rest, symbols, depth + 1, f)?;
+        f.push('-');
+        format_mul_factors(None, rest, symbols, memo, depth + 1, f);
         if need_parens {
-            f.write_str(")")?;
+            f.push(')');
         }
-        return Ok(());
+        return;
     }
 
     let need_parens = parent_prec > Prec::Mul;
     if need_parens {
-        f.write_str("(")?;
+        f.push('(');
     }
-    format_mul_factors(None, children, symbols, depth + 1, f)?;
+    format_mul_factors(None, children, symbols, memo, depth + 1, f);
     if need_parens {
-        f.write_str(")")?;
+        f.push(')');
     }
-    Ok(())
 }
 
 fn format_mul_factors(
     coeff: Option<&str>,
     factors: &[Dynamic],
     symbols: &SymbolTable,
+    memo: &mut FmtMemo,
     depth: usize,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
+    f: &mut String,
+) {
     let mut emitted = false;
     if let Some(c) = coeff {
-        f.write_str(c)?;
+        f.push_str(c);
         emitted = true;
     }
     for factor in factors {
         if emitted {
-            f.write_str(" * ")?;
+            f.push_str(" * ");
         }
         // Parenthesize division/modulo inside products because integer `a * (b / c) != (a * b) / c`,
         // and parenthesize trailing negative factors (`a * (-b)`).
@@ -897,8 +965,7 @@ fn format_mul_factors(
         } else {
             Prec::Mul
         };
-        format_node(factor, child_prec, symbols, depth, f)?;
+        format_node(factor, child_prec, symbols, memo, depth, f);
         emitted = true;
     }
-    Ok(())
 }
