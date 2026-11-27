@@ -208,7 +208,7 @@ impl Checker<'_> {
                 is_output: false,
                 ty: LogicTy::Bits(self.ctx.int_val(1)),
                 timing: TimingVal::Dynamic {
-                    clock: ClockDomain::Any,
+                    clock: ClockDomain::Default,
                 },
                 span: call_span,
             },
@@ -220,7 +220,7 @@ impl Checker<'_> {
                 is_output: true,
                 ty: LogicTy::Option(Box::new(inner.clone())),
                 timing: TimingVal::Dynamic {
-                    clock: ClockDomain::Any,
+                    clock: ClockDomain::Default,
                 },
                 span: call_span,
             },
@@ -625,7 +625,16 @@ impl Checker<'_> {
                         )
                     });
                 }
-                MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing))
+                let recv_path = receiver.effective_path().cloned();
+                let mut out = LogicValInfo::rvalue(target_ty, receiver.timing);
+                if out.ty == LogicTy::Clock {
+                    if let Some(cid) = receiver.clock_id {
+                        out.clock_id = Some(cid);
+                    } else if let Some(p) = recv_path {
+                        out.clock_id = Some(self.derived_clock_id_for_path(&p));
+                    }
+                }
+                MetaVal::LogicVal(out)
             }
             ValueMethodKind::Repeat => {
                 if !self.check_arg_count(1, args.len(), call_span) {

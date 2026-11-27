@@ -1970,7 +1970,7 @@ fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
         "expected clean type in raddr hover, got:\n{raddr_val}"
     );
     assert!(
-        raddr_val.contains("timing: t (*), width: clog2(len)"),
+        raddr_val.contains("timing: t (__defaultClock), width: clog2(len)"),
         "expected clean width in raddr hover, got:\n{raddr_val}"
     );
     assert!(
@@ -1989,7 +1989,7 @@ fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
         "expected generic parameter name `T` in rdata hover, got:\n{rdata_val}"
     );
     assert!(
-        rdata_val.contains("timing: t (*), width: T.width"),
+        rdata_val.contains("timing: t (__defaultClock), width: T.width"),
         "expected clean `T.width` in rdata hover, got:\n{rdata_val}"
     );
     assert!(

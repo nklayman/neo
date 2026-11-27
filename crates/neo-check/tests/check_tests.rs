@@ -278,13 +278,18 @@ module SeqOk(t: Timing) {
   input clk(*): Clock,
   input en(t),
   input d(t): Int(16),
+  input d_c(Dynamic(clk)): Int(16),
   output q(t + 1): Int(16),
+  output q_c(Dynamic(clk)): Int(16),
 } {
-  seq clk {
+  seq {
     logic tmp(t): Int(16) = d + 1#16;
     if en {
       q = tmp;
     }
+  }
+  seq clk {
+    q_c = d_c + 1#16;
   }
 }
 "#,
@@ -2619,7 +2624,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= raddr_pos && raddr_pos < h.span.end)
         .expect("hover on `raddr`");
     assert_eq!(raddr_hover.title, "raddr: Bits(clog2(len))");
-    assert_eq!(raddr_hover.detail, "timing: t (*), width: clog2(len)");
+    assert_eq!(raddr_hover.detail, "timing: t (__defaultClock), width: clog2(len)");
 
     let rdata_pos = ok_src.find("assign rdata =").unwrap() + "assign ".len();
     let rdata_hover = checked
@@ -2628,7 +2633,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= rdata_pos && rdata_pos < h.span.end)
         .expect("hover on `rdata`");
     assert_eq!(rdata_hover.title, "rdata: T");
-    assert_eq!(rdata_hover.detail, "timing: t (*), width: T.width");
+    assert_eq!(rdata_hover.detail, "timing: t (__defaultClock), width: T.width");
 
     let mem_pos = ok_src.find("logic mem(").unwrap() + "logic ".len();
     let mem_hover = checked
@@ -2638,7 +2643,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .expect("hover on `mem`");
     assert_eq!(mem_hover.title, "logic mem: Array(T, len)");
     assert!(
-        mem_hover.detail.contains("timing: t (*)")
+        mem_hover.detail.contains("timing: t (__defaultClock)")
             && mem_hover.detail.contains("T.width")
             && mem_hover.detail.contains("len"),
         "expected clean symbolic array width in mem hover, got: {mem_hover:?}"
@@ -2720,7 +2725,8 @@ module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|d| d.code == "timing_mismatch")
         .expect("expected timing_mismatch");
     assert!(
-        timing_err.message.contains("`t + 1`") && timing_err.message.contains("`t`"),
+        timing_err.message.contains("`t + 1 @__defaultClock`")
+            && timing_err.message.contains("`t @__defaultClock`"),
         "expected real trigger names `t + 1` and `t`, got: {}",
         timing_err.message
     );
@@ -2992,8 +2998,8 @@ module SubClk {
 
 module Parent {
   input clk_a: Clock,
-  input d(*): Int(8),
-  output q(*): Int(8),
+  input d(Dynamic(clk_a)): Int(8),
+  output q(Dynamic(clk_a)): Int(8),
 } {
   mod u = SubClk();
   assign u.clk = clk_a;
@@ -3006,6 +3012,38 @@ module Parent {
         checked.diagnostics.is_empty(),
         "expected no diagnostics when instantiating module whose ports reference an earlier Clock port, got: {:?}",
         checked.diagnostics
+    );
+
+    // Connecting a wrong-domain signal after `assign u.clk = clk_a;` must emit `clock_domain_mismatch`.
+    let bad = check_single(
+        r#"
+module SubClk {
+  input clk: Clock,
+  input d(Dynamic(clk)): Int(8),
+  output q(Dynamic(clk)): Int(8),
+} {
+  seq clk {
+    q = d;
+  }
+}
+
+module ParentBad {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input d_b(Dynamic(clk_b)): Int(8),
+  output q(Dynamic(clk_a)): Int(8),
+} {
+  mod u = SubClk();
+  assign u.clk = clk_a;
+  assign u.d = d_b;
+  assign q = u.q;
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad).contains(&"clock_domain_mismatch"),
+        "expected clock_domain_mismatch when driving submodule port with wrong clock domain, got: {:?}",
+        bad.diagnostics
     );
 }
 
@@ -3214,6 +3252,81 @@ struct Grow(n: Pos) {
         error_codes(&bad).contains(&"recursive_type"),
         "expected divergent recursive struct Grow(n) -> Grow(n + 1) to emit recursive_type, got: {:?}",
         bad.diagnostics
+    );
+}
+
+#[test]
+fn dynamic_star_does_not_erase_clock_domains() {
+    let checked = check_single(
+        r#"
+module StarBridgeBad {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input d_a(Dynamic(clk_a)): Int(8),
+  output q_b(Dynamic(clk_b)): Int(8),
+} {
+  logic bridge(*): Int(8);
+  assign bridge = d_a;
+  assign q_b = bridge;
+}
+"#,
+    );
+    let cdc_count = error_codes(&checked)
+        .iter()
+        .filter(|&&c| c == "clock_domain_mismatch")
+        .count();
+    assert_eq!(
+        cdc_count, 2,
+        "expected (*) to bind to __defaultClock and reject both clk_a -> (*) and (*) -> clk_b, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn logic_fn_external_reads_checked_for_cdc_and_comb_rbw() {
+    // 1. LogicFn capturing and reading a clk_b input cannot be invoked inside `seq clk_a`.
+    let cdc_bad = check_single(
+        r#"
+module LogicFnReadCdc {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input d_a(Dynamic(clk_a)): Int(8),
+  input d_b(Dynamic(clk_b)): Int(8),
+  output q_a(Dynamic(clk_a)): Int(8),
+} {
+  let leak = #(input x(Dynamic(clk_b)): Int(8)) -> output y(Dynamic(clk_b)): Int(8) => x + d_b;
+  seq clk_a {
+    q_a = leak#(d_a);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&cdc_bad).contains(&"clock_domain_mismatch"),
+        "expected clock_domain_mismatch for LogicFn external read across clocks, got: {:?}",
+        cdc_bad.diagnostics
+    );
+
+    // 2. LogicFn reading an external wire in `comb` before it is written emits `comb_read_before_write`.
+    let rbw_bad = check_single(
+        r#"
+module LogicFnCombRbw(t: Timing) {
+  input a(t): Int(8),
+  output y(t): Int(8),
+} {
+  logic tmp(t): Int(8);
+  let read_tmp = #() -> output r(t): Int(8) => tmp;
+  comb {
+    y = read_tmp#();
+    tmp = a;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&rbw_bad).contains(&"comb_read_before_write"),
+        "expected comb_read_before_write through LogicFn external read, got: {:?}",
+        rbw_bad.diagnostics
     );
 }
 

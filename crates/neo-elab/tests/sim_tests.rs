@@ -912,10 +912,10 @@ endmodule
     // Part B: Custom-clock seq my_clk (must NOT have __defaultClock port!)
     let src_custom_clk = r#"
 @top
-module SeqCustomClk(t: Timing) {
+module SeqCustomClk {
   input my_clk(*): Clock,
-  input d(t): Int(8),
-  output q(t + 1): Int(8),
+  input d(Dynamic(my_clk)): Int(8),
+  output q(Dynamic(my_clk)): Int(8),
 } {
   seq my_clk {
     q = d + 5#8;
@@ -1416,20 +1416,23 @@ module HardeningCombo {
   input clk_in: Clock,
   input clk_bundle: ClkBundle,
   input bit_clk: Bits(1),
-  input en(*): Bits(1),
+  input en(Dynamic(clk_in)): Bits(1),
   input sel(*): Bits(2),
-  input x(*): Int(8),
+  input x(Dynamic(clk_in)): Int(8),
+  input x_b(Dynamic(clk_bundle.clk)): Int(8),
+  input x_c(Dynamic(bit_clk.castTo(Clock))): Int(8),
+  input x_w(*): Int(8),
   output tag_out(*): Bits(1),
-  output reg_order(*): Int(8),
-  output reg_bundle(*): Int(8),
-  output reg_cast(*): Int(8),
-  output branch_out(*): Int(8),
+  output reg_order(Dynamic(clk_in)): Int(8),
+  output reg_bundle(Dynamic(clk_bundle.clk)): Int(8),
+  output reg_cast(Dynamic(bit_clk.castTo(Clock))): Int(8),
+  output branch_out(Dynamic(clk_in)): Int(8),
   output wild_out(*): Int(8),
 } {
   assign tag_out = clk_bundle.tag;
 
   // 1. Register declared BEFORE internal clock wire alias (used to trigger firtool use-before-decl).
-  logic r_ord(*): Int(8);
+  logic r_ord(Dynamic(clk_in)): Int(8);
   logic c_alias: Clock = clk_in;
   seq c_alias {
     r_ord = x;
@@ -1439,29 +1442,29 @@ module HardeningCombo {
   // 2. seq over non-signal Clock slice and castTo(Clock) (used to fail elab or IR verification).
   let bclk = clk_bundle.clk;
   seq bclk {
-    reg_bundle = x + 1#8;
+    reg_bundle = x_b + 1#8;
   }
   let cclk = bit_clk.castTo(Clock);
   seq cclk {
-    reg_cast = x + 2#8;
+    reg_cast = x_c + 2#8;
   }
 
   // 3. Asymmetric branch-local logic wires inside seq (used to infer Verilator LATCH).
   seq clk_in {
     if en {
-      logic t1(*): Int(8) = x + 1#8;
+      logic t1(Dynamic(clk_in)): Int(8) = x + 1#8;
       branch_out = t1;
     } else {
-      logic t2(*): Int(8) = x + 2#8;
+      logic t2(Dynamic(clk_in)): Int(8) = x + 2#8;
       branch_out = t2;
     }
   }
 
   // 4. Non-trailing wildcard in case (arms after `_` must stay shadowed).
   assign wild_out = case sel {
-    1#2 => x + 10#8,
-    _ => x + 20#8,
-    0#2 => x + 99#8,
+    1#2 => x_w + 10#8,
+    _ => x_w + 20#8,
+    0#2 => x_w + 99#8,
   };
 }
 "#;
@@ -1482,6 +1485,9 @@ module tb;
     .en(en),
     .sel(sel),
     .x(x),
+    .x_b(x),
+    .x_c(x),
+    .x_w(x),
     .tag_out(tag_out),
     .reg_order(reg_order),
     .reg_bundle(reg_bundle),

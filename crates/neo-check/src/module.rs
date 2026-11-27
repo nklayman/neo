@@ -467,7 +467,12 @@ impl Checker<'_> {
                             });
                             LogicValInfo::assignable(lty.clone(), t, path)
                         } else {
-                            LogicValInfo::rvalue(lty.clone(), t)
+                            let sid = this.fresh_signal_id();
+                            LogicValInfo::rvalue_with_path(
+                                lty.clone(),
+                                t,
+                                AssignPath::signal(sid, name.name.clone()),
+                            )
                         };
                         if lty == LogicTy::Clock {
                             val.clock_id = Some(this.fresh_clock_id(name.name.clone()));
@@ -763,7 +768,7 @@ impl Checker<'_> {
                     let tv = TimingVal::SingleCycle {
                         trigger,
                         offset: self.ctx.int_val(0),
-                        clock: ClockDomain::Any,
+                        clock: ClockDomain::Default,
                     };
                     let timing_str = self.format_timing_hover(&tv);
                     self.record_hover(
@@ -1970,14 +1975,62 @@ impl Checker<'_> {
             MetaVal::LogicVal(rv) => {
                 self.check_logic_assignable(&rv.ty, &target.ty, rhs.span());
                 self.check_timing_assignable(&target.timing, &rv.timing, rhs.span());
-                // Propagate clock identity through `assign c2 = clk_a;` just like `logic c2: Clock = clk_a;`.
+                // Propagate clock identity through `assign c2 = clk_a;` and `assign u.clk = clk_a;`.
                 if target.ty == LogicTy::Clock
                     && let Some(rv_cid) = rv.clock_id
-                    && let Expr::Ident(lhs_ident) = lhs.as_ref()
-                    && let Some(binding) = scope.lookup_mut(&lhs_ident.name)
-                    && let MetaVal::LogicVal(ref mut lv) = binding.val
                 {
-                    lv.clock_id = Some(rv_cid);
+                    match lhs.as_ref() {
+                        Expr::Ident(lhs_ident) => {
+                            if let Some(binding) = scope.lookup_mut(&lhs_ident.name)
+                                && let MetaVal::LogicVal(ref mut lv) = binding.val
+                            {
+                                lv.clock_id = Some(rv_cid);
+                            }
+                        }
+                        Expr::FieldAccess {
+                            base,
+                            field: neo_syntax::FieldName::Named(port_ident),
+                            ..
+                        } => {
+                            if let Some(Expr::Ident(inst_ident)) = base.as_deref()
+                                && let Some(old_cid) = target.clock_id
+                                && let Some(binding) = scope.lookup_mut(&inst_ident.name)
+                                && let MetaVal::ModuleInst(ref mut inst) = binding.val
+                            {
+                                let new_name = self
+                                    .clock_names
+                                    .get(&rv_cid)
+                                    .cloned()
+                                    .unwrap_or_else(|| port_ident.name.clone());
+                                let new_dom = ClockDomain::Signal {
+                                    id: rv_cid,
+                                    name: new_name,
+                                };
+                                if let Some(p) = inst.ports.get_mut(&port_ident.name) {
+                                    p.clock_id = Some(rv_cid);
+                                }
+                                for p in inst.ports.values_mut() {
+                                    if matches!(
+                                        p.timing.clock_domain(),
+                                        Some(ClockDomain::Signal { id, .. }) if *id == old_cid
+                                    ) {
+                                        p.timing = p.timing.with_clock(new_dom.clone());
+                                    }
+                                }
+                                for intf in inst.interfaces.values_mut() {
+                                    for f in intf.fields.values_mut() {
+                                        if matches!(
+                                            f.timing.clock_domain(),
+                                            Some(ClockDomain::Signal { id, .. }) if *id == old_cid
+                                        ) {
+                                            f.timing = f.timing.with_clock(new_dom.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             MetaVal::Invalid => {}
@@ -2154,6 +2207,87 @@ impl Checker<'_> {
         }
         for path in block_assigns.assigned_paths() {
             outer.insert_unchecked(path.clone(), &self.solver);
+        }
+    }
+
+    /// Records a hardware value read for `comb` read-before-write tracking and `LogicFn` external
+    /// capture tracking.
+    pub(crate) fn record_hardware_read(&mut self, lv: &LogicValInfo, span: Span) {
+        if let Some(path) = lv.effective_path() {
+            self.record_hardware_read_parts(path, lv.assign_path.is_some(), &lv.timing, span);
+        }
+    }
+
+    pub(crate) fn record_hardware_read_parts(
+        &mut self,
+        path: &AssignPath,
+        is_assignable: bool,
+        timing: &TimingVal,
+        span: Span,
+    ) {
+        if is_assignable {
+            self.record_comb_read(path);
+        }
+        if let Some(ref mut cap) = self.active_logic_fn_capture
+            && is_external_to_logic_fn(path, cap.min_local_sid)
+        {
+            cap.reads.push(crate::types::ExternalReadInfo {
+                path: path.clone(),
+                is_assignable,
+                timing: timing.clone(),
+                span,
+            });
+        }
+    }
+
+    /// Replays external reads captured by a `LogicFn` at a call site:
+    /// - propagates `comb` read-before-write tracking,
+    /// - forwards to any enclosing `LogicFn` capture,
+    /// - enforces `seq` block clock-domain compatibility on captured reads.
+    pub(crate) fn replay_logic_fn_external_reads(
+        &mut self,
+        reads: &[crate::types::ExternalReadInfo],
+        target_timing: Option<&TimingVal>,
+        call_span: Span,
+    ) {
+        for r in reads {
+            if r.is_assignable {
+                self.record_comb_read(&r.path);
+            }
+            if let Some(ref mut cap) = self.active_logic_fn_capture
+                && is_external_to_logic_fn(&r.path, cap.min_local_sid)
+            {
+                cap.reads.push(r.clone());
+            }
+            if let Some(ref seq_clk) = self.active_seq_clock
+                && let Some(read_clk) = r.timing.clock_domain()
+                && !ClockDomain::compatible(seq_clk, read_clk)
+            {
+                let seq_clk_str = seq_clk.to_string();
+                let read_clk_str = read_clk.to_string();
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    call_span,
+                    format!(
+                        "Logic function reads `{}` in clock domain `{read_clk_str}` inside `seq` block clocked by `{seq_clk_str}`.",
+                        r.path.display_name()
+                    ),
+                );
+            } else if let Some(tt) = target_timing
+                && let (Some(tc), Some(rc)) = (tt.clock_domain(), r.timing.clock_domain())
+                && !ClockDomain::compatible(tc, rc)
+            {
+                let tc_str = tc.to_string();
+                let rc_str = rc.to_string();
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    call_span,
+                    format!(
+                        "Logic function reads `{}` in clock domain `{rc_str}`, which is incompatible with target clock domain `{tc_str}`.",
+                        r.path.display_name()
+                    ),
+                );
+            }
         }
     }
 
@@ -2739,6 +2873,12 @@ impl Checker<'_> {
                     return tracker;
                 };
 
+                self.replay_logic_fn_external_reads(
+                    &info.external_reads,
+                    ret.map(|r| &r.timing).or_else(|| info.output.as_ref().map(|o| &o.timing)),
+                    *span,
+                );
+
                 for ext_path in &info.external_assigns {
                     self.check_and_record_comb_write(ext_path, *span);
                     if outer_assigns.check_conflict(ext_path, &self.solver) == AssignOutcome::Conflict
@@ -2759,12 +2899,12 @@ impl Checker<'_> {
                 // logic function, applying `+1` cycle shift when invoked inside `seq`.
                 let guards = self.active_guard_timings.clone();
                 for rec in &info.external_assign_timings {
-                    if let Some((min_sid, ref mut outer_recs)) = self.active_logic_fn_capture
-                        && is_external_to_logic_fn(&rec.path, min_sid)
+                    if let Some(ref mut cap) = self.active_logic_fn_capture
+                        && is_external_to_logic_fn(&rec.path, cap.min_local_sid)
                     {
-                        outer_recs.push(rec.clone());
+                        cap.assigns.push(rec.clone());
                         for (gt, gs) in &guards {
-                            outer_recs.push(ExternalAssignTiming {
+                            cap.assigns.push(ExternalAssignTiming {
                                 path: rec.path.clone(),
                                 target_timing: rec.target_timing.clone(),
                                 target_is_seq_local: rec.target_is_seq_local,
@@ -2835,11 +2975,11 @@ impl Checker<'_> {
                     (Some(out), Some(target)) => {
                         self.check_logic_assignable(&out.ty, &target.ty, *span);
                         if let Some(ref p) = target.assign_path {
-                            let captured_ext = if let Some((min_sid, ref mut outer_recs)) =
+                            let captured_ext = if let Some(ref mut cap) =
                                 self.active_logic_fn_capture
-                                && is_external_to_logic_fn(p, min_sid)
+                                && is_external_to_logic_fn(p, cap.min_local_sid)
                             {
-                                outer_recs.push(ExternalAssignTiming {
+                                cap.assigns.push(ExternalAssignTiming {
                                     path: p.clone(),
                                     target_timing: target.timing.clone(),
                                     target_is_seq_local: target.is_seq_local,
@@ -2847,7 +2987,7 @@ impl Checker<'_> {
                                     span: *span,
                                 });
                                 for (gt, gs) in &guards {
-                                    outer_recs.push(ExternalAssignTiming {
+                                    cap.assigns.push(ExternalAssignTiming {
                                         path: p.clone(),
                                         target_timing: target.timing.clone(),
                                         target_is_seq_local: target.is_seq_local,
@@ -2924,11 +3064,10 @@ impl Checker<'_> {
                     MetaVal::LogicVal(rv) => {
                         self.check_logic_assignable(&rv.ty, &target.ty, expr.span());
                         let captured_ext = if let Some(ref p) = target.assign_path
-                            && let Some((min_sid, ref mut outer_recs)) =
-                                self.active_logic_fn_capture
-                            && is_external_to_logic_fn(p, min_sid)
+                            && let Some(ref mut cap) = self.active_logic_fn_capture
+                            && is_external_to_logic_fn(p, cap.min_local_sid)
                         {
-                            outer_recs.push(ExternalAssignTiming {
+                            cap.assigns.push(ExternalAssignTiming {
                                 path: p.clone(),
                                 target_timing: target.timing.clone(),
                                 target_is_seq_local: target.is_seq_local,
@@ -2936,7 +3075,7 @@ impl Checker<'_> {
                                 span: expr.span(),
                             });
                             for (gt, gs) in &guards {
-                                outer_recs.push(ExternalAssignTiming {
+                                cap.assigns.push(ExternalAssignTiming {
                                     path: p.clone(),
                                     target_timing: target.timing.clone(),
                                     target_is_seq_local: target.is_seq_local,

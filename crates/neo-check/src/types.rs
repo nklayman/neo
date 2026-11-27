@@ -203,6 +203,9 @@ pub struct LogicValInfo {
     pub timing: TimingVal,
     /// Present iff this expression refers to an assignable hardware location.
     pub assign_path: Option<AssignPath>,
+    /// Symbolic identity path for read-only hardware values (inputs, submodule outputs,
+    /// non-assignable interface fields) used for `LogicFn` capture tracking and cycle detection.
+    pub read_path: Option<AssignPath>,
     /// True if this value is a local `logic` declared inside a `seq` block (Q9: combinational wire).
     pub is_seq_local: bool,
     /// True when produced by accessing a payload-less union/option variant so `U.A()` is also accepted.
@@ -219,6 +222,20 @@ impl LogicValInfo {
             ty,
             timing,
             assign_path: None,
+            read_path: None,
+            is_seq_local: false,
+            is_zero_payload_variant_ctor: false,
+            clock_id: None,
+            const_val: None,
+        }
+    }
+
+    pub fn rvalue_with_path(ty: LogicTy, timing: TimingVal, path: AssignPath) -> Self {
+        Self {
+            ty,
+            timing,
+            assign_path: None,
+            read_path: Some(path),
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             clock_id: None,
@@ -231,6 +248,7 @@ impl LogicValInfo {
             ty,
             timing: TimingVal::Constant,
             assign_path: None,
+            read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             clock_id: None,
@@ -243,6 +261,7 @@ impl LogicValInfo {
             ty,
             timing,
             assign_path: Some(path),
+            read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             clock_id: None,
@@ -255,11 +274,17 @@ impl LogicValInfo {
             ty,
             timing: TimingVal::Constant,
             assign_path: None,
+            read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: true,
             clock_id: None,
             const_val: None,
         }
+    }
+
+    /// Returns the symbolic hardware path of this value whether assignable or read-only.
+    pub fn effective_path(&self) -> Option<&AssignPath> {
+        self.assign_path.as_ref().or(self.read_path.as_ref())
     }
 }
 
@@ -438,6 +463,24 @@ pub struct ExternalAssignTiming {
     pub span: Span,
 }
 
+/// Recorded external hardware read inside a `LogicFn` body, replayed at call sites for
+/// CDC clock-domain checks, `comb` read-before-write tracking, and cycle detection.
+#[derive(Debug, Clone)]
+pub struct ExternalReadInfo {
+    pub path: AssignPath,
+    pub is_assignable: bool,
+    pub timing: TimingVal,
+    pub span: Span,
+}
+
+/// Active capture state while checking the body of a `LogicFn`.
+#[derive(Debug, Clone)]
+pub struct LogicFnCaptureState {
+    pub min_local_sid: u32,
+    pub assigns: Vec<ExternalAssignTiming>,
+    pub reads: Vec<ExternalReadInfo>,
+}
+
 /// Checked hardware logic function `#[caps](inputs) [-> output] => body`.
 #[derive(Debug, Clone)]
 pub struct LogicFnInfo {
@@ -445,6 +488,7 @@ pub struct LogicFnInfo {
     pub output: Option<LogicFnParam>,
     pub external_assigns: Vec<AssignPath>,
     pub external_assign_timings: Vec<ExternalAssignTiming>,
+    pub external_reads: Vec<ExternalReadInfo>,
     pub def_span: Span,
 }
 

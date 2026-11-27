@@ -733,6 +733,7 @@ module Advanced(t: Timing) {
   input clk(*): Clock,
   input a(t): Int(8),
   input b(t): Int(8),
+  input c(Dynamic(clk)): Int(8),
   input opt(t): Option(Int(8)),
   output out_getter(t): Int(8),
   output out_cond_t(t): Int(8),
@@ -740,7 +741,7 @@ module Advanced(t: Timing) {
   output out_pure_match(t): Int(8),
   output out_pure_fn(t): Int(8),
   output out_tup(t): Tuple(Int(8), Int(8)),
-  output out_clk(t + 1): Int(8),
+  output out_clk(Dynamic(clk)): Int(8),
   output out_bits(t): Bits(4),
 } {
   let inc = #(input v(t): Int(8)) -> output r(t): Int(8) => v + 1#8;
@@ -768,7 +769,7 @@ module Advanced(t: Timing) {
   }
 
   seq clk {
-    out_clk = a + b;
+    out_clk = c + 1#8;
   }
 }
 "#,

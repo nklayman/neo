@@ -56,9 +56,8 @@ impl Checker<'_> {
         if !self.in_assign_lhs
             && !self.in_projection_base
             && let MetaVal::LogicVal(ref lv) = val
-            && let Some(ref path) = lv.assign_path
         {
-            self.record_comb_read(path);
+            self.record_hardware_read(lv, expr.span());
         }
         self.record_dot_target(expr.span(), &val);
         val
@@ -731,7 +730,15 @@ impl Checker<'_> {
                             ),
                         )
                     } else {
-                        LogicValInfo::rvalue(port.ty.clone(), port.timing.clone())
+                        LogicValInfo::rvalue_with_path(
+                            port.ty.clone(),
+                            port.timing.clone(),
+                            AssignPath::submodule_port(
+                                inst.inst_id,
+                                inst.inst_name.clone(),
+                                port.name.clone(),
+                            ),
+                        )
                     };
                     info.clock_id = port.clock_id;
                     if !self.in_assign_lhs {
@@ -794,7 +801,15 @@ impl Checker<'_> {
                         ),
                     )
                 } else {
-                    LogicValInfo::rvalue(finfo.ty.clone(), finfo.timing.clone())
+                    LogicValInfo::rvalue_with_path(
+                        finfo.ty.clone(),
+                        finfo.timing.clone(),
+                        AssignPath::interface_field(
+                            intf.inst_id,
+                            intf.inst_name.clone(),
+                            finfo.name.clone(),
+                        ),
+                    )
                 };
                 if !self.in_assign_lhs {
                     self.check_seq_read_clock(&mut info, ident.span);
@@ -811,13 +826,15 @@ impl Checker<'_> {
             }
 
             MetaVal::LogicVal(val) => {
-                let base_path = val.assign_path.clone();
+                let base_path = val.effective_path().cloned();
+                let base_is_assignable = val.assign_path.is_some();
+                let base_timing = val.timing.clone();
                 let res = self.eval_logic_val_field_access(val, field, span);
                 if !self.in_assign_lhs
-                    && !matches!(&res, MetaVal::LogicVal(rv) if rv.assign_path.is_some())
+                    && !matches!(&res, MetaVal::LogicVal(rv) if rv.effective_path().is_some())
                     && let Some(ref p) = base_path
                 {
-                    self.record_comb_read(p);
+                    self.record_hardware_read_parts(p, base_is_assignable, &base_timing, span);
                 }
                 res
             }
@@ -966,6 +983,7 @@ impl Checker<'_> {
                     };
                     let mut info = LogicValInfo::rvalue(elem_ty.clone(), val.timing);
                     info.assign_path = val.assign_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
+                    info.read_path = val.read_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
                     info.is_seq_local = val.is_seq_local;
                     let elem_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
@@ -1154,6 +1172,14 @@ impl Checker<'_> {
                     info.assign_path = val
                         .assign_path
                         .map(|p| p.push(AssignStep::Field(ident.name.clone())));
+                    info.read_path = val
+                        .read_path
+                        .map(|p| p.push(AssignStep::Field(ident.name.clone())));
+                    if info.ty == LogicTy::Clock
+                        && let Some(p) = info.effective_path().cloned()
+                    {
+                        info.clock_id = Some(self.derived_clock_id_for_path(&p));
+                    }
                     info.is_seq_local = val.is_seq_local;
                     let fty_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
@@ -1252,6 +1278,9 @@ impl Checker<'_> {
                 let mut info = LogicValInfo::rvalue(*elem, base_val.timing);
                 info.assign_path = base_val
                     .assign_path
+                    .map(|p| p.push(AssignStep::ArrayIndex(idx.clone())));
+                info.read_path = base_val
+                    .read_path
                     .map(|p| p.push(AssignStep::ArrayIndex(idx)));
                 info.is_seq_local = base_val.is_seq_local;
                 MetaVal::LogicVal(info)
@@ -1437,6 +1466,9 @@ impl Checker<'_> {
         let mut info = LogicValInfo::rvalue(res_ty, base_val.timing);
         info.assign_path = base_val
             .assign_path
+            .map(|p| p.push(AssignStep::BitSelect(resolved_ranges.clone())));
+        info.read_path = base_val
+            .read_path
             .map(|p| p.push(AssignStep::BitSelect(resolved_ranges)));
         info.is_seq_local = base_val.is_seq_local;
         MetaVal::LogicVal(info)
@@ -2619,6 +2651,9 @@ impl Checker<'_> {
         self.in_assign_lhs = prev_in_lhs;
 
         // 2. Resolve input parameters and bind in body scope.
+        // Capture `min_local_sid` BEFORE creating parameter IDs so `is_external_to_logic_fn`
+        // distinguishes outer captures from function parameters and body locals.
+        let min_local_sid = self.next_signal_id;
         let mut fn_scope = scope.child();
         let mut resolved_inputs = Vec::with_capacity(inputs.len());
         let mut seen_params = HashSet::new();
@@ -2641,7 +2676,12 @@ impl Checker<'_> {
                     }
                     let t = self.resolve_timing_expr(timing, scope);
                     let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
-                    let mut val_info = LogicValInfo::rvalue(lty.clone(), t.clone());
+                    let param_sid = self.fresh_signal_id();
+                    let mut val_info = LogicValInfo::rvalue_with_path(
+                        lty.clone(),
+                        t.clone(),
+                        AssignPath::signal(param_sid, name.name.clone()),
+                    );
                     if lty == LogicTy::Clock {
                         val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
                     }
@@ -2699,7 +2739,6 @@ impl Checker<'_> {
 
         // 4. Validate body using a fresh local assignability tracker so checking the definition
         //    does not mark external signals as assigned before the function is actually called.
-        let min_local_sid = self.next_signal_id;
         let ret_target = resolved_output.as_ref().map(|o| {
             let sid = self.fresh_signal_id();
             LogicValInfo::assignable(
@@ -2713,9 +2752,13 @@ impl Checker<'_> {
         let prev_seq_clock = self.active_seq_clock.take();
         let prev_comb_reads = self.active_comb_reads.replace(CombReadState::default());
         let prev_guards = std::mem::take(&mut self.active_guard_timings);
-        let prev_capture = self
-            .active_logic_fn_capture
-            .replace((min_local_sid, Vec::new()));
+        let prev_capture = self.active_logic_fn_capture.replace(
+            crate::types::LogicFnCaptureState {
+                min_local_sid,
+                assigns: Vec::new(),
+                reads: Vec::new(),
+            },
+        );
         self.in_logic_block = true;
         let mut body_tracker = self.check_logic_block_expr(
             body,
@@ -2728,10 +2771,10 @@ impl Checker<'_> {
         self.active_seq_clock = prev_seq_clock;
         self.active_comb_reads = prev_comb_reads;
         self.active_guard_timings = prev_guards;
-        let external_assign_timings = self
+        let (external_assign_timings, external_reads) = self
             .active_logic_fn_capture
             .take()
-            .map(|(_, recs)| recs)
+            .map(|cap| (cap.assigns, cap.reads))
             .unwrap_or_default();
         self.active_logic_fn_capture = prev_capture;
 
@@ -2782,6 +2825,7 @@ impl Checker<'_> {
             output: resolved_output,
             external_assigns,
             external_assign_timings,
+            external_reads,
             def_span: span,
         })
     }
@@ -2803,6 +2847,11 @@ impl Checker<'_> {
                 "Logic function with external assignments must be called inside a `comb` or `seq` block.",
             );
         }
+        self.replay_logic_fn_external_reads(
+            &info.external_reads,
+            info.output.as_ref().map(|o| &o.timing),
+            span,
+        );
         match info.output {
             Some(out) => MetaVal::LogicVal(LogicValInfo::rvalue(out.ty, out.timing)),
             None => MetaVal::Void,

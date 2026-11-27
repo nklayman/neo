@@ -13,8 +13,7 @@ use crate::module::{CombReadState, ModuleSink};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
-    DeclEntry, DeclId, DeclKind, DeclStore, ExternalAssignTiming, LogicTy, MetaVal, TypeArg,
-    TypeWidthResolver,
+    DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg, TypeWidthResolver,
 };
 
 /// Configuration options for symbolic checking.
@@ -175,6 +174,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) next_inst_id: u32,
     pub(crate) next_clock_id: u32,
     pub(crate) clock_names: HashMap<u32, String>,
+    pub(crate) derived_clock_ids: HashMap<String, u32>,
     pub(crate) active_getters: HashSet<(DeclId, String)>,
     pub(crate) active_module_assigns: Option<AssignTracker>,
     pub(crate) active_module_sinks: Vec<ModuleSink>,
@@ -185,7 +185,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) expr_depth: usize,
     pub(crate) active_comb_reads: Option<CombReadState>,
     pub(crate) active_guard_timings: Vec<(TimingVal, Span)>,
-    pub(crate) active_logic_fn_capture: Option<(u32, Vec<ExternalAssignTiming>)>,
+    pub(crate) active_logic_fn_capture: Option<crate::types::LogicFnCaptureState>,
     pub(crate) visiting_decls: Vec<(DeclId, Vec<crate::types::TypeArg>)>,
     pub(crate) current_module: Option<DeclId>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
@@ -219,6 +219,7 @@ impl<'a> Checker<'a> {
             next_inst_id: 0,
             next_clock_id: 0,
             clock_names: HashMap::new(),
+            derived_clock_ids: HashMap::new(),
             active_getters: HashSet::new(),
             active_module_assigns: None,
             active_module_sinks: Vec::new(),
@@ -289,6 +290,16 @@ impl<'a> Checker<'a> {
             .cloned()
             .unwrap_or_else(|| format!("clk#{id}"));
         ClockDomain::Signal { id, name }
+    }
+
+    pub(crate) fn derived_clock_id_for_path(&mut self, path: &crate::types::AssignPath) -> u32 {
+        let key = format!("{path:?}");
+        if let Some(&cid) = self.derived_clock_ids.get(&key) {
+            return cid;
+        }
+        let cid = self.fresh_clock_id(path.display_name());
+        self.derived_clock_ids.insert(key, cid);
+        cid
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
@@ -643,7 +654,7 @@ impl<'a> Checker<'a> {
         match expr {
             neo_syntax::TimingExpr::Constant(_) => TimingVal::Constant,
             neo_syntax::TimingExpr::Dynamic(_) => TimingVal::Dynamic {
-                clock: ClockDomain::Any,
+                clock: ClockDomain::Default,
             },
             neo_syntax::TimingExpr::SingleCycle { expr, span } => {
                 match self.eval_expr(expr, scope, None) {
