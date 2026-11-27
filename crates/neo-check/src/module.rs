@@ -114,7 +114,7 @@ impl Checker<'_> {
                 this.bind_symbolic_params(file_scope, &decl.params);
 
             // Validate field types under recursion guard.
-            this.visiting_decls.push(decl_id);
+            this.visiting_decls.push((decl_id, param_args.clone()));
             let mut field_entries: Vec<(String, LogicTy, Span)> = Vec::new();
             let mut field_summaries: Vec<String> = Vec::new();
             for field in &decl.fields {
@@ -312,8 +312,8 @@ impl Checker<'_> {
             return;
         }
         self.with_solver_scope(|this| {
-            let (param_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
-            this.visiting_decls.push(decl_id);
+            let (param_scope, param_args) = this.bind_symbolic_params(file_scope, &decl.params);
+            this.visiting_decls.push((decl_id, param_args));
             let mut variant_summaries = Vec::new();
             for variant in &decl.variants {
                 if let Some(ref payload) = variant.payload {
@@ -357,8 +357,8 @@ impl Checker<'_> {
     pub(crate) fn check_interface(&mut self, decl_id: DeclId, file_scope: &Scope) {
         let decl = self.get_interface_decl(decl_id);
         self.with_solver_scope(|this| {
-            let (param_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
-            this.visiting_decls.push(decl_id);
+            let (param_scope, param_args) = this.bind_symbolic_params(file_scope, &decl.params);
+            this.visiting_decls.push((decl_id, param_args));
             let mut field_summaries = Vec::new();
             for field in &decl.fields {
                 let timing = this.resolve_timing_expr(&field.timing, &param_scope);
@@ -388,8 +388,8 @@ impl Checker<'_> {
         let decl = self.get_module_decl(decl_id);
         self.with_solver_scope(|this| {
             let prev_module = this.current_module.replace(decl_id);
-            this.visiting_decls.push(decl_id);
-            let (mut mod_scope, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            let (mut mod_scope, param_args) = this.bind_symbolic_params(file_scope, &decl.params);
+            this.visiting_decls.push((decl_id, param_args));
             mod_scope.insert("connect", MetaVal::BuiltinFn(BuiltinKind::Connect), None);
 
             // Track outputs, interface fields, submodule inputs, and internal logic sinks for
@@ -1149,20 +1149,95 @@ impl Checker<'_> {
         let start = self
             .visiting_decls
             .iter()
-            .position(|&id| id == target)
+            .position(|(id, _)| *id == target)
             .unwrap_or(0);
         let mut names: Vec<String> = self.visiting_decls[start..]
             .iter()
-            .map(|&id| format!("`{}`", self.decls.get(id).name))
+            .map(|(id, _)| format!("`{}`", self.decls.get(*id).name))
             .collect();
         names.push(format!("`{}`", self.decls.get(target).name));
         names.join(" -> ")
     }
 
+    fn type_args_equivalent(&self, a: &[TypeArg], b: &[TypeArg]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+            (TypeArg::UInt(i1), TypeArg::UInt(i2)) => {
+                i1 == i2 || self.solver.check_validity(&i1.eq(i2)) == Validity::Valid
+            }
+            (TypeArg::Bool(b1), TypeArg::Bool(b2)) => {
+                b1 == b2 || self.solver.check_validity(&b1.eq(b2)) == Validity::Valid
+            }
+            (TypeArg::Timing(t1), TypeArg::Timing(t2)) => {
+                t1.eq_with_solver(t2, &self.solver) == Validity::Valid
+            }
+            (TypeArg::LogicType(l1), TypeArg::LogicType(l2)) => {
+                self.logic_ty_equivalent_strict(l1, l2)
+            }
+            (TypeArg::Invalid, TypeArg::Invalid) => true,
+            _ => false,
+        })
+    }
+
+    fn logic_ty_equivalent_strict(&self, a: &LogicTy, b: &LogicTy) -> bool {
+        match (a, b) {
+            (LogicTy::Bits(w1), LogicTy::Bits(w2)) | (LogicTy::Int(w1), LogicTy::Int(w2)) => {
+                w1 == w2 || self.solver.check_validity(&w1.eq(w2)) == Validity::Valid
+            }
+            (LogicTy::Clock, LogicTy::Clock) => true,
+            (LogicTy::Enum(d1), LogicTy::Enum(d2)) => d1 == d2,
+            (LogicTy::Generic(g1), LogicTy::Generic(g2)) => g1 == g2,
+            (LogicTy::Option(i1), LogicTy::Option(i2)) => self.logic_ty_equivalent_strict(i1, i2),
+            (LogicTy::Tuple(e1), LogicTy::Tuple(e2)) => {
+                e1.len() == e2.len()
+                    && e1
+                        .iter()
+                        .zip(e2.iter())
+                        .all(|(x, y)| self.logic_ty_equivalent_strict(x, y))
+            }
+            (
+                LogicTy::Array { elem: e1, len: l1 },
+                LogicTy::Array { elem: e2, len: l2 },
+            ) => {
+                self.logic_ty_equivalent_strict(e1, e2)
+                    && (l1 == l2 || self.solver.check_validity(&l1.eq(l2)) == Validity::Valid)
+            }
+            (
+                LogicTy::Struct { decl: d1, args: a1 },
+                LogicTy::Struct { decl: d2, args: a2 },
+            )
+            | (
+                LogicTy::Union { decl: d1, args: a1 },
+                LogicTy::Union { decl: d2, args: a2 },
+            ) => d1 == d2 && self.type_args_equivalent(a1, a2),
+            (LogicTy::Invalid, LogicTy::Invalid) => true,
+            _ => false,
+        }
+    }
+
+    fn is_recursive_type_visit(&self, decl_id: DeclId, args: &[TypeArg]) -> bool {
+        const MAX_TYPE_INST_RECURSION_DEPTH: usize = 8;
+        let mut same_decl_count = 0usize;
+        for (id, prev_args) in &self.visiting_decls {
+            if *id == decl_id {
+                if self.type_args_equivalent(prev_args, args) {
+                    return true;
+                }
+                same_decl_count += 1;
+                if same_decl_count >= MAX_TYPE_INST_RECURSION_DEPTH {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn check_type_for_recursion(&mut self, ty: &LogicTy, span: Span) {
         match ty {
             LogicTy::Struct { decl, args } => {
-                if self.visiting_decls.contains(decl) {
+                if self.is_recursive_type_visit(*decl, args) {
                     let cycle = self.format_decl_cycle(*decl);
                     self.emit_error(
                         "recursive_type",
@@ -1172,7 +1247,7 @@ impl Checker<'_> {
                     return;
                 }
                 if let Some(fields) = self.instantiate_struct_fields(*decl, args) {
-                    self.visiting_decls.push(*decl);
+                    self.visiting_decls.push((*decl, args.clone()));
                     for (_, fty, _) in &fields {
                         self.check_type_for_recursion(fty, span);
                     }
@@ -1180,7 +1255,7 @@ impl Checker<'_> {
                 }
             }
             LogicTy::Union { decl, args } => {
-                if self.visiting_decls.contains(decl) {
+                if self.is_recursive_type_visit(*decl, args) {
                     let cycle = self.format_decl_cycle(*decl);
                     self.emit_error(
                         "recursive_type",
@@ -1190,7 +1265,7 @@ impl Checker<'_> {
                     return;
                 }
                 if let Some(variants) = self.instantiate_union_variants(*decl, args) {
-                    self.visiting_decls.push(*decl);
+                    self.visiting_decls.push((*decl, args.clone()));
                     for (_, payload, _) in &variants {
                         if let Some(pty) = payload {
                             self.check_type_for_recursion(pty, span);
@@ -1250,7 +1325,7 @@ impl Checker<'_> {
         decl_id: DeclId,
         args: &[TypeArg],
     ) -> Option<Vec<(String, LogicTy, Span)>> {
-        if self.visiting_decls.contains(&decl_id) {
+        if self.is_recursive_type_visit(decl_id, args) {
             let cycle = self.format_decl_cycle(decl_id);
             let span = self.decls.get(decl_id).name_span;
             self.emit_error(
@@ -1262,7 +1337,7 @@ impl Checker<'_> {
         }
         let decl = self.get_struct_decl(decl_id);
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
-        self.visiting_decls.push(decl_id);
+        self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mut out = Vec::with_capacity(decl.fields.len());
             for field in &decl.fields {
@@ -1295,7 +1370,7 @@ impl Checker<'_> {
         decl_id: DeclId,
         args: &[TypeArg],
     ) -> Option<Vec<(String, Option<LogicTy>, Span)>> {
-        if self.visiting_decls.contains(&decl_id) {
+        if self.is_recursive_type_visit(decl_id, args) {
             let cycle = self.format_decl_cycle(decl_id);
             let span = self.decls.get(decl_id).name_span;
             self.emit_error(
@@ -1307,7 +1382,7 @@ impl Checker<'_> {
         }
         let decl = self.get_union_decl(decl_id);
         let scope = self.build_subst_scope(decl_id, &decl.params, args)?;
-        self.visiting_decls.push(decl_id);
+        self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mut out = Vec::with_capacity(decl.variants.len());
             for variant in &decl.variants {
@@ -1329,7 +1404,7 @@ impl Checker<'_> {
         args: &[TypeArg],
         span: Span,
     ) -> MetaVal {
-        if self.visiting_decls.contains(&decl_id) {
+        if self.is_recursive_type_visit(decl_id, args) {
             let cycle = self.format_decl_cycle(decl_id);
             self.emit_error(
                 "recursive_type",
@@ -1342,7 +1417,7 @@ impl Checker<'_> {
         let Some(scope) = self.build_subst_scope(decl_id, &decl.params, args) else {
             return MetaVal::Invalid;
         };
-        self.visiting_decls.push(decl_id);
+        self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mut fields = HashMap::new();
             let mut field_order = Vec::with_capacity(decl.fields.len());
@@ -1379,7 +1454,7 @@ impl Checker<'_> {
         subst_scope: &Scope,
         call_span: Span,
     ) -> MetaVal {
-        if self.visiting_decls.contains(&decl_id) {
+        if self.visiting_decls.iter().any(|(id, _)| *id == decl_id) {
             let cycle = self.format_decl_cycle(decl_id);
             self.emit_error(
                 "recursive_module",
@@ -1410,7 +1485,7 @@ impl Checker<'_> {
             }
         }
         let decl = self.get_module_decl(decl_id);
-        self.visiting_decls.push(decl_id);
+        self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mod_inst_id = this.fresh_inst_id();
             let mut ports = HashMap::new();

@@ -3163,3 +3163,57 @@ module ClkAssignBad {
     );
 }
 
+#[test]
+fn parametric_non_recursive_type_nesting_passes_while_divergent_recursion_fails() {
+    let ok = check_single(
+        r#"
+struct Pair(T: LogicType) {
+  a: T,
+  b: T,
+}
+
+union Boxed(T: LogicType) {
+  Empty,
+  Val(T),
+}
+
+module NestedGeneric(t: Timing) {
+  input inp(t): Pair(Pair(Bits(8))),
+  input u(t): Boxed(Boxed(Int(8))),
+  output flat(t): Bits(32),
+  output out_a(t): Bits(8),
+  output out_u(t): Int(8),
+} {
+  assign flat = inp.castTo(Bits(32));
+  assign out_a = inp.a.b;
+  assign out_u = match u {
+    Val(inner) => match inner {
+      Val(v) => v,
+      Empty => 0#8,
+    },
+    Empty => 1#8,
+  };
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected nested parametric Pair(Pair(Bits(8))) and Boxed(Boxed(Int(8))) to pass, got: {:?}",
+        ok.diagnostics
+    );
+
+    let bad = check_single(
+        r#"
+struct Grow(n: Pos) {
+  x: Bits(n),
+  next: Grow(n + 1),
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad).contains(&"recursive_type"),
+        "expected divergent recursive struct Grow(n) -> Grow(n + 1) to emit recursive_type, got: {:?}",
+        bad.diagnostics
+    );
+}
+

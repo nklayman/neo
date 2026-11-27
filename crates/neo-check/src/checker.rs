@@ -186,7 +186,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) active_comb_reads: Option<CombReadState>,
     pub(crate) active_guard_timings: Vec<(TimingVal, Span)>,
     pub(crate) active_logic_fn_capture: Option<(u32, Vec<ExternalAssignTiming>)>,
-    pub(crate) visiting_decls: Vec<DeclId>,
+    pub(crate) visiting_decls: Vec<(DeclId, Vec<crate::types::TypeArg>)>,
     pub(crate) current_module: Option<DeclId>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
     pub(crate) seen_clog2_args: Vec<IntExpr>,
