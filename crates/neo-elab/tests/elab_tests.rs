@@ -1218,3 +1218,68 @@ module SeqLocalBranch(t: Timing) {
     assert_full_pipeline(&design);
 }
 
+#[test]
+fn case_and_match_rvalue_are_single_pass_with_joined_types() {
+    let design = elaborate_ok(
+        r#"
+union Maybe8 {
+  None,
+  Some(Int(8)),
+}
+
+union SingleWrap {
+  Only(Int(8)),
+}
+
+@top
+module CaseMatchSinglePass(t: Timing) {
+  input sel(t + 1): Bits(1),
+  input x(t): Int(8),
+  input xb(t + 1): Bits(8),
+  input u(t + 1): Maybe8,
+  input w(t): SingleWrap,
+  output case_reg(t + 1): Int(8),
+  output match_reg(t + 1): Int(8),
+  output joined(t + 1): Bits(8),
+  output unwrapped(t): Int(8),
+} {
+  assign case_reg = case sel {
+    0#1 => Reg(x),
+    _ => Reg(x) + 1#8,
+  };
+
+  // Exactly 1 Reg inside arm 0 of match_reg (not duplicated by a pre-pass).
+  assign match_reg = match u {
+    Some(v) => Reg(x) + v,
+    None => 0#8,
+  };
+
+  // Mixed Int(8) and Bits(8) arms join to Bits(8).
+  assign joined = case sel {
+    0#1 => Reg(x),
+    _ => xb,
+  };
+
+  // Single-variant union (tag_width == 0) evaluates directly without a temp comb_block.
+  assign unwrapped = match w {
+    Only(v) => v + 1#8,
+  };
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    let reg_count = top
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::Reg)
+        .count();
+    // 2 Regs in case_reg + 1 Reg in match_reg + 1 Reg in joined = 4 (would have been 7 with double-eval!)
+    assert_eq!(
+        reg_count, 4,
+        "Expected exactly 4 Regs (single-pass case/match rvalue), got {reg_count}: {:?}",
+        top.signals
+    );
+    assert_full_pipeline(&design);
+}
+

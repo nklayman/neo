@@ -2789,22 +2789,8 @@ impl<'a> Elaborator<'a> {
         span: Span,
         scope: &Scope,
         expected_ty: Option<&ElabType>,
-        mut builder: Option<&mut ModuleBuilder>,
+        builder: Option<&mut ModuleBuilder>,
     ) -> Val {
-        // Determine result type from expected_ty or first arm.
-        let res_ty = if let Some(ety) = expected_ty {
-            ety.clone()
-        } else {
-            let Some(first_arm) = arms.first() else {
-                return Val::Invalid;
-            };
-            let Some(first_hw) =
-                self.eval_hw(&first_arm.body, scope, None, builder.as_deref_mut())
-            else {
-                return Val::Invalid;
-            };
-            first_hw.ty
-        };
         let Some(b) = builder else {
             self.emit_error(
                 "elab_case_outside_module",
@@ -2813,29 +2799,90 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
+        let Some(scr_hw) = self.eval_hw(scrutinee, scope, None, Some(b)) else {
+            return Val::Invalid;
+        };
+
+        // Evaluate every arm in a single pass so side-effecting expressions (`Reg`, logic calls,
+        // nested blocks) are never duplicated, and join arm types across all branches.
+        let mut arm_items: Vec<(BitConst, HwExpr)> = Vec::new();
+        let mut default_hw: Option<HwExpr> = None;
+        let mut acc_ty: Option<ElabType> = None;
+
+        for arm in arms {
+            let hint = expected_ty.or(acc_ty.as_ref());
+            match &arm.pattern {
+                neo_syntax::CasePattern::Wildcard(_) => {
+                    if let Some(hw) = self.eval_hw(&arm.body, scope, hint, Some(b)) {
+                        acc_ty = Some(match acc_ty {
+                            None => hw.ty.clone(),
+                            Some(prev) => prev.join(&hw.ty),
+                        });
+                        default_hw = Some(hw);
+                    }
+                    // Arms after a wildcard are shadowed and must not take priority over `default`.
+                    break;
+                }
+                neo_syntax::CasePattern::Expr(pat_expr) => {
+                    let Some(pat_hw) = self.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(b))
+                    else {
+                        continue;
+                    };
+                    let Some(pat_bits) = eval_const_bits(&pat_hw.expr) else {
+                        self.emit_error(
+                            "elab_non_const_pattern",
+                            pat_expr.span(),
+                            "`case` pattern must evaluate to a compile-time bit constant.",
+                        );
+                        continue;
+                    };
+                    if let Some(hw) = self.eval_hw(&arm.body, scope, hint, Some(b)) {
+                        acc_ty = Some(match acc_ty {
+                            None => hw.ty.clone(),
+                            Some(prev) => prev.join(&hw.ty),
+                        });
+                        arm_items.push((pat_bits, hw));
+                    }
+                }
+            }
+        }
+
+        let Some(res_ty) = expected_ty.cloned().or(acc_ty) else {
+            return Val::Invalid;
+        };
         let w = res_ty.width();
         if w == 0 {
             return Val::HwExpr(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), res_ty));
         }
         let tmp_sig = b.add_temp_wire("_case_", res_ty.to_hw_type());
-        let target = AssignTarget::whole(tmp_sig);
-        let mut stmts = Vec::new();
-        let case_expr = AstExpr::Case {
-            scrutinee: Box::new(scrutinee.clone()),
-            arms: arms.to_vec(),
-            span,
-        };
-        self.lower_logic_stmt_expr(
-            &case_expr,
-            scope,
-            LogicMode::Comb,
-            Some((&target, &res_ty)),
-            0,
-            b,
-            &mut stmts,
+        let lhs = LValue::Whole { signal: tmp_sig };
+        let items: Vec<neo_ir::CaseItem> = arm_items
+            .into_iter()
+            .map(|(pat, hw)| neo_ir::CaseItem {
+                patterns: vec![pat],
+                stmts: vec![Stmt::Assign {
+                    lhs: lhs.clone(),
+                    rhs: hw.expr,
+                }],
+            })
+            .collect();
+        let default = default_hw
+            .map(|hw| {
+                vec![Stmt::Assign {
+                    lhs: lhs.clone(),
+                    rhs: hw.expr,
+                }]
+            })
+            .unwrap_or_default();
+        b.push_comb_block(
             None,
+            vec![Stmt::Case {
+                scrutinee: scr_hw.expr,
+                unique: false,
+                items,
+                default,
+            }],
         );
-        b.push_comb_block(None, stmts);
         Val::HwExpr(HwExpr::rvalue(
             Expr::Signal {
                 id: tmp_sig,
@@ -2852,25 +2899,8 @@ impl<'a> Elaborator<'a> {
         span: Span,
         scope: &Scope,
         expected_ty: Option<&ElabType>,
-        mut builder: Option<&mut ModuleBuilder>,
+        builder: Option<&mut ModuleBuilder>,
     ) -> Val {
-        let res_ty = if let Some(ety) = expected_ty {
-            ety.clone()
-        } else {
-            let Some(scr_hw) = self.eval_hw(scrutinee, scope, None, builder.as_deref_mut()) else {
-                return Val::Invalid;
-            };
-            let Some(first_arm) = arms.first() else {
-                return Val::Invalid;
-            };
-            let arm_scope = self.bind_match_arm_scope(&first_arm.pattern, &scr_hw, scope);
-            let Some(first_hw) =
-                self.eval_hw(&first_arm.body, &arm_scope, None, builder.as_deref_mut())
-            else {
-                return Val::Invalid;
-            };
-            first_hw.ty
-        };
         let Some(b) = builder else {
             self.emit_error(
                 "elab_match_outside_module",
@@ -2879,29 +2909,116 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
+        let Some(scr_hw) = self.eval_hw(scrutinee, scope, None, Some(b)) else {
+            return Val::Invalid;
+        };
+        let ElabType::Union {
+            tag_width,
+            ref variants,
+            ..
+        } = scr_hw.ty
+        else {
+            return Val::Invalid;
+        };
+
+        if tag_width == 0 {
+            // 1-variant union: evaluate only the single matching arm directly.
+            let chosen = variants
+                .first()
+                .and_then(|(vname, _, _)| {
+                    arms.iter().find(|a| {
+                        matches!(&a.pattern, MatchPattern::Variant { name, .. } if &name.name == vname)
+                    })
+                })
+                .or_else(|| {
+                    arms.iter()
+                        .find(|a| matches!(&a.pattern, MatchPattern::Wildcard(_)))
+                })
+                .or_else(|| arms.first());
+            let Some(arm) = chosen else {
+                return Val::Invalid;
+            };
+            let arm_scope = self.bind_match_arm_scope(&arm.pattern, &scr_hw, scope);
+            let Some(mut hw) = self.eval_hw(&arm.body, &arm_scope, expected_ty, Some(b)) else {
+                return Val::Invalid;
+            };
+            if let Some(ety) = expected_ty {
+                hw.ty = ety.clone();
+            }
+            return Val::HwExpr(hw);
+        }
+
+        // Evaluate every arm in a single pass and join arm types across all branches.
+        let mut arm_items: Vec<(BitConst, HwExpr)> = Vec::new();
+        let mut default_hw: Option<HwExpr> = None;
+        let mut acc_ty: Option<ElabType> = None;
+
+        for arm in arms {
+            let hint = expected_ty.or(acc_ty.as_ref());
+            match &arm.pattern {
+                MatchPattern::Wildcard(_) => {
+                    if let Some(hw) = self.eval_hw(&arm.body, scope, hint, Some(b)) {
+                        acc_ty = Some(match acc_ty {
+                            None => hw.ty.clone(),
+                            Some(prev) => prev.join(&hw.ty),
+                        });
+                        default_hw = Some(hw);
+                    }
+                    break;
+                }
+                MatchPattern::Variant { name, .. } => {
+                    let Some((_, tag, _)) = variants.iter().find(|(n, _, _)| n == &name.name) else {
+                        continue;
+                    };
+                    let arm_scope = self.bind_match_arm_scope(&arm.pattern, &scr_hw, scope);
+                    if let Some(hw) = self.eval_hw(&arm.body, &arm_scope, hint, Some(b)) {
+                        acc_ty = Some(match acc_ty {
+                            None => hw.ty.clone(),
+                            Some(prev) => prev.join(&hw.ty),
+                        });
+                        arm_items.push((BitConst::from_u64(*tag, tag_width), hw));
+                    }
+                }
+            }
+        }
+
+        let Some(res_ty) = expected_ty.cloned().or(acc_ty) else {
+            return Val::Invalid;
+        };
         let w = res_ty.width();
         if w == 0 {
             return Val::HwExpr(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), res_ty));
         }
         let tmp_sig = b.add_temp_wire("_match_", res_ty.to_hw_type());
-        let target = AssignTarget::whole(tmp_sig);
-        let mut stmts = Vec::new();
-        let match_expr = AstExpr::Match {
-            scrutinee: Box::new(scrutinee.clone()),
-            arms: arms.to_vec(),
-            span,
-        };
-        self.lower_logic_stmt_expr(
-            &match_expr,
-            scope,
-            LogicMode::Comb,
-            Some((&target, &res_ty)),
-            0,
-            b,
-            &mut stmts,
+        let lhs = LValue::Whole { signal: tmp_sig };
+        let tag_expr = make_slice(scr_hw.expr, tag_width - 1, 0);
+        let items: Vec<neo_ir::CaseItem> = arm_items
+            .into_iter()
+            .map(|(pat, hw)| neo_ir::CaseItem {
+                patterns: vec![pat],
+                stmts: vec![Stmt::Assign {
+                    lhs: lhs.clone(),
+                    rhs: hw.expr,
+                }],
+            })
+            .collect();
+        let default = default_hw
+            .map(|hw| {
+                vec![Stmt::Assign {
+                    lhs: lhs.clone(),
+                    rhs: hw.expr,
+                }]
+            })
+            .unwrap_or_default();
+        b.push_comb_block(
             None,
+            vec![Stmt::Case {
+                scrutinee: tag_expr,
+                unique: false,
+                items,
+                default,
+            }],
         );
-        b.push_comb_block(None, stmts);
         Val::HwExpr(HwExpr::rvalue(
             Expr::Signal {
                 id: tmp_sig,
