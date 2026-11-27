@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use neo_ir::{
     ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrCombBlock, IrInstance, IrModule,
@@ -259,10 +259,11 @@ impl ModuleBuilder {
         // 3. Plan promotions:
         //    - Wire driven ONLY in seq -> change kind to SignalKind::Reg in place.
         //    - PortOutput driven ONLY in seq -> create `<name>_q` Reg, rewrite seq LHS/RHS, assign port = name_q.
-        //    - PortOutput or Wire driven in BOTH comb and seq -> create per-slice `<name>_q_<lo>` Regs,
-        //      rewrite matching seq LHS slices to Whole(reg), assign Slice(sig, lo, w) = reg.
+        //    - PortOutput or Wire driven in BOTH comb and seq -> partition seq-written slices into
+        //      disjoint elementary intervals, create one `<name>_q_<lo>` Reg per interval, split
+        //      multi-interval seq writes, rewrite seq RHS reads, and assign Slice(sig, lo, w) = reg.
         let mut full_remap: HashMap<SignalId, SignalId> = HashMap::new();
-        let mut slice_remap: HashMap<(SignalId, u32, u32), SignalId> = HashMap::new();
+        let mut slice_regs: HashMap<SignalId, Vec<(u32, u32, SignalId)>> = HashMap::new();
 
         for (sig_id, ranges) in seq_writes {
             let (kind, sig_name, sig_width, sig_hw_type) = {
@@ -288,44 +289,63 @@ impl ModuleBuilder {
                     },
                 });
             } else {
-                // Mixed comb + seq drives on disjoint bit ranges: promote each seq slice independently.
-                let mut unique_ranges: Vec<(u32, u32)> = ranges;
-                unique_ranges.sort_unstable();
-                unique_ranges.dedup();
-                for (lo, w) in unique_ranges {
+                // Mixed comb + seq drives: partition seq-written slices into pairwise-disjoint
+                // elementary intervals so overlapping conditional seq writes share backing Regs.
+                let mut cuts: BTreeSet<u32> = BTreeSet::new();
+                for &(lo, w) in &ranges {
                     if w == 0 {
                         continue;
                     }
+                    let hi_excl = lo.saturating_add(w).min(sig_width);
+                    if lo < hi_excl {
+                        cuts.insert(lo);
+                        cuts.insert(hi_excl);
+                    }
+                }
+                let pts: Vec<u32> = cuts.into_iter().collect();
+                let mut intervals: Vec<(u32, u32, SignalId)> = Vec::new();
+                for pair in pts.windows(2) {
+                    let (iv_lo, iv_hi_excl) = (pair[0], pair[1]);
+                    let covered = ranges.iter().any(|&(lo, w)| {
+                        w > 0 && lo <= iv_lo && iv_hi_excl <= lo.saturating_add(w)
+                    });
+                    if !covered {
+                        continue;
+                    }
+                    let iv_w = iv_hi_excl - iv_lo;
                     let reg_id = self.add_signal(
-                        &format!("{sig_name}_q_{lo}"),
+                        &format!("{sig_name}_q_{iv_lo}"),
                         SignalKind::Reg,
-                        HwType::Bits { width: w },
+                        HwType::Bits { width: iv_w },
                     );
-                    slice_remap.insert((sig_id, lo, w), reg_id);
-                    let lhs = if lo == 0 && w == sig_width {
+                    intervals.push((iv_lo, iv_hi_excl, reg_id));
+                    let lhs = if iv_lo == 0 && iv_w == sig_width {
                         LValue::Whole { signal: sig_id }
                     } else {
                         LValue::Slice {
                             signal: sig_id,
-                            lo,
-                            width: w,
+                            lo: iv_lo,
+                            width: iv_w,
                         }
                     };
                     self.assigns.push(IrAssign {
                         lhs,
                         rhs: Expr::Signal {
                             id: reg_id,
-                            width: w,
+                            width: iv_w,
                         },
                     });
+                }
+                if !intervals.is_empty() {
+                    slice_regs.insert(sig_id, intervals);
                 }
             }
         }
 
-        if !full_remap.is_empty() || !slice_remap.is_empty() {
+        if !full_remap.is_empty() || !slice_regs.is_empty() {
             let widths: Vec<u32> = self.signals.iter().map(|s| s.width).collect();
             for block in &mut self.seq_blocks {
-                rewrite_seq_stmts(&mut block.stmts, &widths, &full_remap, &slice_remap);
+                rewrite_seq_stmts(&mut block.stmts, &widths, &full_remap, &slice_regs);
             }
         }
 
@@ -380,61 +400,232 @@ fn collect_stmt_writes(
 }
 
 fn rewrite_seq_stmts(
-    stmts: &mut [Stmt],
+    stmts: &mut Vec<Stmt>,
     widths: &[u32],
     full_remap: &HashMap<SignalId, SignalId>,
-    slice_remap: &HashMap<(SignalId, u32, u32), SignalId>,
+    slice_regs: &HashMap<SignalId, Vec<(u32, u32, SignalId)>>,
 ) {
-    for stmt in stmts {
+    let old_stmts = std::mem::take(stmts);
+    let mut new_stmts = Vec::with_capacity(old_stmts.len());
+    for stmt in old_stmts {
         match stmt {
-            Stmt::Assign { lhs, rhs } => {
-                rewrite_expr_signals(rhs, full_remap);
+            Stmt::Assign { mut lhs, mut rhs } => {
+                rewrite_expr_signals(&mut rhs, full_remap, slice_regs);
                 let sig_id = lhs.signal();
                 if let Some(&new_id) = full_remap.get(&sig_id) {
-                    match lhs {
+                    match &mut lhs {
                         LValue::Whole { signal } | LValue::Slice { signal, .. } => {
                             *signal = new_id;
                         }
                     }
-                } else {
+                    new_stmts.push(Stmt::Assign { lhs, rhs });
+                } else if let Some(intervals) = slice_regs.get(&sig_id) {
                     let sig_w = widths.get(sig_id.0 as usize).copied().unwrap_or(0);
-                    let (lo, w) = match lhs {
+                    let (w_lo, w_w) = match lhs {
                         LValue::Whole { .. } => (0, sig_w),
-                        LValue::Slice { lo, width, .. } => (*lo, *width),
+                        LValue::Slice { lo, width, .. } => (lo, width),
                     };
-                    if let Some(&new_id) = slice_remap.get(&(sig_id, lo, w)) {
-                        *lhs = LValue::Whole { signal: new_id };
+                    let w_hi_excl = w_lo.saturating_add(w_w);
+                    let covered: Vec<(u32, u32, SignalId)> = intervals
+                        .iter()
+                        .copied()
+                        .filter(|&(iv_lo, iv_hi_excl, _)| iv_lo >= w_lo && iv_hi_excl <= w_hi_excl)
+                        .collect();
+                    if covered.is_empty() {
+                        new_stmts.push(Stmt::Assign { lhs, rhs });
+                    } else {
+                        let rhs_w = rhs.width();
+                        for (iv_lo, iv_hi_excl, reg_id) in covered {
+                            let rel_lo = iv_lo - w_lo;
+                            let rel_hi = iv_hi_excl - 1 - w_lo;
+                            let part_rhs = if rel_lo == 0 && rel_hi + 1 == rhs_w {
+                                rhs.clone()
+                            } else {
+                                Expr::Slice {
+                                    operand: Box::new(rhs.clone()),
+                                    hi: rel_hi,
+                                    lo: rel_lo,
+                                }
+                            };
+                            new_stmts.push(Stmt::Assign {
+                                lhs: LValue::Whole { signal: reg_id },
+                                rhs: part_rhs,
+                            });
+                        }
                     }
+                } else {
+                    new_stmts.push(Stmt::Assign { lhs, rhs });
                 }
             }
             Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
+                mut cond,
+                mut then_stmts,
+                mut else_stmts,
             } => {
-                rewrite_expr_signals(cond, full_remap);
-                rewrite_seq_stmts(then_stmts, widths, full_remap, slice_remap);
-                rewrite_seq_stmts(else_stmts, widths, full_remap, slice_remap);
+                rewrite_expr_signals(&mut cond, full_remap, slice_regs);
+                rewrite_seq_stmts(&mut then_stmts, widths, full_remap, slice_regs);
+                rewrite_seq_stmts(&mut else_stmts, widths, full_remap, slice_regs);
+                new_stmts.push(Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                });
             }
             Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
+                mut scrutinee,
+                unique,
+                mut items,
+                mut default,
             } => {
-                rewrite_expr_signals(scrutinee, full_remap);
-                for item in items {
-                    rewrite_seq_stmts(&mut item.stmts, widths, full_remap, slice_remap);
+                rewrite_expr_signals(&mut scrutinee, full_remap, slice_regs);
+                for item in &mut items {
+                    rewrite_seq_stmts(&mut item.stmts, widths, full_remap, slice_regs);
                 }
-                rewrite_seq_stmts(default, widths, full_remap, slice_remap);
+                rewrite_seq_stmts(&mut default, widths, full_remap, slice_regs);
+                new_stmts.push(Stmt::Case {
+                    scrutinee,
+                    unique,
+                    items,
+                    default,
+                });
             }
         }
     }
+    *stmts = new_stmts;
 }
 
-fn rewrite_expr_signals(expr: &mut Expr, full_remap: &HashMap<SignalId, SignalId>) {
-    if full_remap.is_empty() {
+/// Builds a replacement expression for reading bits `[req_lo, req_hi_excl)` of `sig_id`,
+/// splicing backing `Reg` signals from `intervals` with slices of `sig_id` for any comb gaps.
+fn splice_slice_reg_read(
+    sig_id: SignalId,
+    sig_width: u32,
+    req_lo: u32,
+    req_hi_excl: u32,
+    intervals: &[(u32, u32, SignalId)],
+) -> Option<Expr> {
+    if req_lo >= req_hi_excl {
+        return None;
+    }
+    // Only rewrite if at least one backing register overlaps `[req_lo, req_hi_excl)`.
+    if !intervals
+        .iter()
+        .any(|&(iv_lo, iv_hi_excl, _)| iv_hi_excl > req_lo && iv_lo < req_hi_excl)
+    {
+        return None;
+    }
+
+    // Collect parts LSB-to-MSB, then reverse for MSB-first `Expr::Concat`.
+    let mut parts_lsb: Vec<Expr> = Vec::new();
+    let mut cursor = req_lo;
+    for &(iv_lo, iv_hi_excl, reg_id) in intervals {
+        if iv_hi_excl <= cursor {
+            continue;
+        }
+        if iv_lo >= req_hi_excl {
+            break;
+        }
+        if iv_lo > cursor {
+            // Unpromoted comb gap `[cursor, iv_lo)` stays on `sig_id`.
+            let gap_hi_excl = iv_lo.min(req_hi_excl);
+            parts_lsb.push(Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: sig_id,
+                    width: sig_width,
+                }),
+                hi: gap_hi_excl - 1,
+                lo: cursor,
+            });
+            cursor = gap_hi_excl;
+        }
+        let ov_lo = cursor.max(iv_lo);
+        let ov_hi_excl = req_hi_excl.min(iv_hi_excl);
+        if ov_lo < ov_hi_excl {
+            let reg_w = iv_hi_excl - iv_lo;
+            let rel_lo = ov_lo - iv_lo;
+            let rel_hi = ov_hi_excl - 1 - iv_lo;
+            let reg_sig = Expr::Signal {
+                id: reg_id,
+                width: reg_w,
+            };
+            if rel_lo == 0 && rel_hi + 1 == reg_w {
+                parts_lsb.push(reg_sig);
+            } else {
+                parts_lsb.push(Expr::Slice {
+                    operand: Box::new(reg_sig),
+                    hi: rel_hi,
+                    lo: rel_lo,
+                });
+            }
+            cursor = ov_hi_excl;
+        }
+    }
+    if cursor < req_hi_excl {
+        parts_lsb.push(Expr::Slice {
+            operand: Box::new(Expr::Signal {
+                id: sig_id,
+                width: sig_width,
+            }),
+            hi: req_hi_excl - 1,
+            lo: cursor,
+        });
+    }
+
+    if parts_lsb.len() == 1 {
+        parts_lsb.into_iter().next()
+    } else {
+        parts_lsb.reverse();
+        Some(Expr::Concat {
+            parts: parts_lsb,
+            width: req_hi_excl - req_lo,
+        })
+    }
+}
+
+fn peel_signal_slice(expr: &Expr) -> Option<(SignalId, u32, u32, u32)> {
+    let mut cur = expr;
+    let mut total_lo = 0u32;
+    let mut width: Option<u32> = None;
+    while let Expr::Slice { operand, hi, lo } = cur {
+        if width.is_none() {
+            width = Some(hi.saturating_sub(*lo).saturating_add(1));
+        }
+        total_lo = total_lo.saturating_add(*lo);
+        cur = operand.as_ref();
+    }
+    let w = width?;
+    let Expr::Signal {
+        id,
+        width: sig_width,
+    } = cur
+    else {
+        return None;
+    };
+    Some((*id, *sig_width, total_lo, total_lo.saturating_add(w)))
+}
+
+fn rewrite_expr_signals(
+    expr: &mut Expr,
+    full_remap: &HashMap<SignalId, SignalId>,
+    slice_regs: &HashMap<SignalId, Vec<(u32, u32, SignalId)>>,
+) {
+    if full_remap.is_empty() && slice_regs.is_empty() {
         return;
+    }
+    if !slice_regs.is_empty() {
+        if let Expr::Signal { id, width } = *expr
+            && let Some(ivs) = slice_regs.get(&id)
+            && let Some(replaced) = splice_slice_reg_read(id, width, 0, width, ivs)
+        {
+            *expr = replaced;
+            return;
+        }
+        if let Some((sig_id, sig_w, req_lo, req_hi_excl)) = peel_signal_slice(expr)
+            && let Some(ivs) = slice_regs.get(&sig_id)
+            && let Some(replaced) = splice_slice_reg_read(sig_id, sig_w, req_lo, req_hi_excl, ivs)
+        {
+            *expr = replaced;
+            return;
+        }
     }
     match expr {
         Expr::Const(_) => {}
@@ -447,14 +638,16 @@ fn rewrite_expr_signals(expr: &mut Expr, full_remap: &HashMap<SignalId, SignalId
         | Expr::Slice { operand, .. }
         | Expr::Repeat { operand, .. }
         | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => rewrite_expr_signals(operand, full_remap),
+        | Expr::SignExtend { operand, .. } => {
+            rewrite_expr_signals(operand, full_remap, slice_regs)
+        }
         Expr::Binary { lhs, rhs, .. } => {
-            rewrite_expr_signals(lhs, full_remap);
-            rewrite_expr_signals(rhs, full_remap);
+            rewrite_expr_signals(lhs, full_remap, slice_regs);
+            rewrite_expr_signals(rhs, full_remap, slice_regs);
         }
         Expr::Concat { parts, .. } => {
             for p in parts {
-                rewrite_expr_signals(p, full_remap);
+                rewrite_expr_signals(p, full_remap, slice_regs);
             }
         }
         Expr::Mux {
@@ -463,16 +656,16 @@ fn rewrite_expr_signals(expr: &mut Expr, full_remap: &HashMap<SignalId, SignalId
             else_val,
             ..
         } => {
-            rewrite_expr_signals(cond, full_remap);
-            rewrite_expr_signals(then_val, full_remap);
-            rewrite_expr_signals(else_val, full_remap);
+            rewrite_expr_signals(cond, full_remap, slice_regs);
+            rewrite_expr_signals(then_val, full_remap, slice_regs);
+            rewrite_expr_signals(else_val, full_remap, slice_regs);
         }
         Expr::Select {
             index, elements, ..
         } => {
-            rewrite_expr_signals(index, full_remap);
+            rewrite_expr_signals(index, full_remap, slice_regs);
             for e in elements {
-                rewrite_expr_signals(e, full_remap);
+                rewrite_expr_signals(e, full_remap, slice_regs);
             }
         }
     }

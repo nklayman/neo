@@ -1725,3 +1725,121 @@ fn all_advanced_examples_pass_check_verilator_lint_and_firtool() {
         );
     }
 }
+
+#[test]
+fn sim_mixed_comb_seq_overlapping_slices_and_single_pass_case_reg() {
+    let src = r#"
+@top
+module MixedSliceRegs(t: Timing) {
+  input en(t): Bits(1),
+  input sel(t + 1): Bits(1),
+  input lo(t + 1): Bits(4),
+  input a(t): Bits(4),
+  input b(t): Bits(2),
+  output out(t + 1): Bits(8),
+  output obs(t + 2): Bits(4),
+  output case_out(t + 1): Bits(4),
+} {
+  // Combinational lower nibble.
+  assign out{3:0} = lo;
+
+  // Overlapping conditional sequential writes to upper nibble:
+  // when en=1, writes out{7:4} = a; when en=0, updates out{7:6} = b and holds out{5:4}!
+  // Also reads out{7:4} on RHS in seq, which must read the promoted Regs directly.
+  seq {
+    if en {
+      out{7:4} = a;
+    } else {
+      out{7:6} = b;
+    };
+    obs = out{7:4};
+  }
+
+  // Single-pass case rvalue containing Reg(...) in arm 0.
+  assign case_out = case sel {
+    0#1 => Reg(a),
+    _ => lo,
+  };
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic clock, en, sel;
+  logic [3:0] lo, a, obs, case_out;
+  logic [1:0] b;
+  logic [7:0] out;
+  logic [3:0] exp_hi, exp_obs, exp_reg_a, exp_case;
+  integer i;
+
+  MixedSliceRegs dut (
+    .__defaultClock(clock),
+    .en(en),
+    .sel(sel),
+    .lo(lo),
+    .a(a),
+    .b(b),
+    .out(out),
+    .obs(obs),
+    .case_out(case_out)
+  );
+
+  initial begin
+    clock = 0;
+    en = 1;
+    sel = 0;
+    lo = 4'h0;
+    a = 4'hA;
+    b = 2'b00;
+    #1;
+
+    // Seed registers with known values (en=1 writes out[7:4]=4'hA, reg_a=4'hA).
+    clock = 1; #1; clock = 0; #1;
+    exp_hi = 4'hA;
+    exp_reg_a = 4'hA;
+    // One more tick to seed obs from out[7:4].
+    en = 1;
+    a = 4'h5;
+    #1;
+    clock = 1; #1; clock = 0; #1;
+    exp_obs = exp_hi;
+    exp_hi = 4'h5;
+    exp_reg_a = 4'h5;
+
+    for (i = 0; i < 16; i = i + 1) begin
+      en = i[0];
+      sel = i[1];
+      lo = i[3:0];
+      a = (i[3:0] ^ 4'h9);
+      b = i[3:2];
+      #1;
+
+      exp_case = (sel == 1'b0) ? exp_reg_a : lo;
+      if (out !== {exp_hi, lo})
+        $display("FAIL pre i=%0d out=%h exp=%h", i, out, {exp_hi, lo});
+      if (obs !== exp_obs)
+        $display("FAIL pre i=%0d obs=%h exp=%h", i, obs, exp_obs);
+      if (case_out !== exp_case)
+        $display("FAIL pre i=%0d case_out=%h exp=%h", i, case_out, exp_case);
+
+      // Next-state expectations on posedge clock.
+      exp_obs = exp_hi;
+      if (en)
+        exp_hi = a;
+      else
+        exp_hi = {b, exp_hi[1:0]};
+      exp_reg_a = a;
+
+      clock = 1; #1; clock = 0; #1;
+
+      $display("M %0d %h %h %h", i, out, obs, case_out);
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "MixedSliceRegs", tb);
+}
