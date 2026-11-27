@@ -1155,3 +1155,107 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
     assert!(msgs.iter().any(|m| m.contains("already bound to another port")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("duplicate instance name")), "{msgs:?}");
 }
+
+#[test]
+fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
+    // Non-cyclic: o[7:4] = Slice(Concat(x[3:0], o[7:4]), 7, 4) reads only x[3:0].
+    let mut m_ok = make_simple_module(0, "SliceConcatOk");
+    let concat_expr = Expr::Concat {
+        parts: vec![
+            Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+            Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(3),
+                    width: 8,
+                }),
+                hi: 7,
+                lo: 4,
+            },
+        ],
+        width: 8,
+    };
+    m_ok.assigns = vec![
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(3),
+                lo: 0,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+        },
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(3),
+                lo: 4,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(concat_expr.clone()),
+                hi: 7,
+                lo: 4,
+            },
+        },
+    ];
+    verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m_ok],
+    })
+    .expect("Slice(Concat(...)) selecting only non-cyclic part must pass");
+
+    // Cyclic: o[7:4] = Slice(Concat(x[3:0], o[7:4]), 3, 0) reads o[7:4].
+    let mut m_bad = make_simple_module(0, "SliceConcatLoop");
+    m_bad.assigns = vec![
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(3),
+                lo: 0,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+        },
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(3),
+                lo: 4,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(concat_expr),
+                hi: 3,
+                lo: 0,
+            },
+        },
+    ];
+    let errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m_bad],
+    })
+    .unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("combinational loop")),
+        "expected combinational loop when slicing cyclic concat part, got: {errs:?}"
+    );
+}

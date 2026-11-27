@@ -575,6 +575,67 @@ fn collect_stmt_comb_edges(
     }
 }
 
+fn collect_expr_comb_reads_slice(
+    expr: &Expr,
+    lo: u32,
+    hi: u32,
+    sig_map: &HashMap<SignalId, &IrSignal>,
+    out: &mut Vec<(SignalId, u32, u32)>,
+) {
+    // Peel nested static slices so e.g. `arr[0].field` maps to its exact bit range.
+    let mut cur = expr;
+    let mut eff_lo = lo;
+    let mut eff_hi = hi;
+    while let Expr::Slice {
+        operand: inner,
+        lo: inner_lo,
+        ..
+    } = cur
+    {
+        eff_lo = eff_lo.saturating_add(*inner_lo);
+        eff_hi = eff_hi.saturating_add(*inner_lo);
+        cur = inner.as_ref();
+    }
+    if eff_lo > eff_hi {
+        return;
+    }
+    let eff_hi_excl = eff_hi.saturating_add(1);
+
+    match cur {
+        Expr::Signal { id, .. } => {
+            if let Some(&sig) = sig_map.get(id)
+                && sig.kind != SignalKind::Reg
+            {
+                let hi_excl = eff_hi_excl.min(sig.width);
+                if eff_lo < hi_excl {
+                    out.push((*id, eff_lo, hi_excl));
+                }
+            }
+        }
+        Expr::Concat { parts, width } => {
+            // `Concat` parts are MSB-first; only recurse into parts overlapping `[eff_lo, eff_hi_excl)`.
+            let mut seg_hi_excl = *width;
+            for part in parts {
+                let pw = part.width();
+                let seg_lo = seg_hi_excl.saturating_sub(pw);
+                let ov_lo = eff_lo.max(seg_lo);
+                let ov_hi_excl = eff_hi_excl.min(seg_hi_excl);
+                if ov_lo < ov_hi_excl {
+                    let rel_lo = ov_lo - seg_lo;
+                    let rel_hi = ov_hi_excl - 1 - seg_lo;
+                    if rel_lo == 0 && rel_hi + 1 == pw {
+                        collect_expr_comb_reads(part, sig_map, out);
+                    } else {
+                        collect_expr_comb_reads_slice(part, rel_lo, rel_hi, sig_map, out);
+                    }
+                }
+                seg_hi_excl = seg_lo;
+            }
+        }
+        _ => collect_expr_comb_reads(cur, sig_map, out),
+    }
+}
+
 fn collect_expr_comb_reads(
     expr: &Expr,
     sig_map: &HashMap<SignalId, &IrSignal>,
@@ -594,33 +655,7 @@ fn collect_expr_comb_reads(
             }
         }
         Expr::Slice { operand, hi, lo } => {
-            // Peel nested static slices so e.g. `arr[0].field` maps to its exact bit range.
-            let mut cur = operand.as_ref();
-            let mut eff_lo = *lo;
-            let mut eff_hi = *hi;
-            while let Expr::Slice {
-                operand: inner,
-                lo: inner_lo,
-                ..
-            } = cur
-            {
-                eff_lo = eff_lo.saturating_add(*inner_lo);
-                eff_hi = eff_hi.saturating_add(*inner_lo);
-                cur = inner.as_ref();
-            }
-            if let Expr::Signal { id, .. } = cur {
-                if let Some(&sig) = sig_map.get(id)
-                    && sig.kind != SignalKind::Reg
-                    && eff_lo <= eff_hi
-                {
-                    let hi_excl = eff_hi.saturating_add(1).min(sig.width);
-                    if eff_lo < hi_excl {
-                        out.push((*id, eff_lo, hi_excl));
-                    }
-                }
-            } else {
-                collect_expr_comb_reads(cur, sig_map, out);
-            }
+            collect_expr_comb_reads_slice(operand, *lo, *hi, sig_map, out);
         }
         Expr::Unary { operand, .. }
         | Expr::Repeat { operand, .. }
