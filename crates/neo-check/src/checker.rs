@@ -8,12 +8,12 @@ use neo_syntax::{
 use neo_workspace::LoadedProgram;
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
-use crate::assign::AssignTracker;
-use crate::module::{CombReadState, ModuleCombEdge, ModuleSink};
+use crate::context::{IdGen, IdeCollector, LogicBlockCtx, ModuleCheckCtx};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
-    DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg, TypeWidthResolver,
+    AssignPath, DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg,
+    TypeWidthResolver,
 };
 
 /// Configuration options for symbolic checking.
@@ -161,37 +161,14 @@ pub(crate) struct Checker<'a> {
     pub(crate) file_symbols: HashMap<FileId, FileSymbolTable>,
     pub(crate) file_scopes: HashMap<FileId, Scope>,
     pub(crate) diagnostics: Vec<Diagnostic>,
-    pub(crate) references: Vec<SymbolRef>,
-    pub(crate) hovers: Vec<HoverInfo>,
-    pub(crate) dot_targets: Vec<DotTargetInfo>,
-    pub(crate) inlay_hints: Vec<InlayHintInfo>,
-    pub(crate) trigger_names: HashMap<u32, String>,
-    pub(crate) generic_names: HashMap<u32, String>,
-    pub(crate) suppress_ide_info: bool,
-    pub(crate) next_trigger: u32,
-    pub(crate) next_generic: u32,
-    pub(crate) next_signal_id: u32,
-    pub(crate) next_inst_id: u32,
-    pub(crate) next_clock_id: u32,
-    pub(crate) clock_names: HashMap<u32, String>,
-    pub(crate) derived_clock_ids: HashMap<String, u32>,
+    pub(crate) ids: IdGen,
+    pub(crate) ide: IdeCollector,
+    pub(crate) mod_ctx: ModuleCheckCtx,
+    pub(crate) logic_ctx: LogicBlockCtx,
     pub(crate) active_getters: HashSet<(DeclId, String)>,
-    pub(crate) active_module_assigns: Option<AssignTracker>,
-    pub(crate) active_module_sinks: Vec<ModuleSink>,
-    pub(crate) active_seq_clock: Option<ClockDomain>,
-    pub(crate) in_assign_lhs: bool,
-    pub(crate) in_logic_block: bool,
-    pub(crate) in_projection_base: bool,
     pub(crate) expr_depth: usize,
-    pub(crate) active_comb_reads: Option<CombReadState>,
-    pub(crate) active_guard_timings: Vec<(TimingVal, Span)>,
-    pub(crate) active_guard_reads: Vec<Vec<crate::types::AssignPath>>,
-    pub(crate) active_comb_edges: Vec<ModuleCombEdge>,
-    pub(crate) comb_read_sink: Option<Vec<crate::types::AssignPath>>,
     pub(crate) module_comb_feedthroughs: HashMap<DeclId, Vec<(String, String)>>,
-    pub(crate) active_logic_fn_capture: Option<crate::types::LogicFnCaptureState>,
     pub(crate) visiting_decls: Vec<(DeclId, Vec<crate::types::TypeArg>)>,
-    pub(crate) current_module: Option<DeclId>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
     pub(crate) seen_clog2_args: Vec<IntExpr>,
     pub(crate) struct_fields_cache: HashMap<String, Vec<(String, LogicTy, Span)>>,
@@ -212,37 +189,14 @@ impl<'a> Checker<'a> {
             file_symbols: HashMap::new(),
             file_scopes: HashMap::new(),
             diagnostics,
-            references: Vec::new(),
-            hovers: Vec::new(),
-            dot_targets: Vec::new(),
-            inlay_hints: Vec::new(),
-            trigger_names: HashMap::new(),
-            generic_names: HashMap::new(),
-            suppress_ide_info: !collect_ide_info,
-            next_trigger: 0,
-            next_generic: 0,
-            next_signal_id: 0,
-            next_inst_id: 0,
-            next_clock_id: 0,
-            clock_names: HashMap::new(),
-            derived_clock_ids: HashMap::new(),
+            ids: IdGen::default(),
+            ide: IdeCollector::new(collect_ide_info),
+            mod_ctx: ModuleCheckCtx::default(),
+            logic_ctx: LogicBlockCtx::default(),
             active_getters: HashSet::new(),
-            active_module_assigns: None,
-            active_module_sinks: Vec::new(),
-            active_seq_clock: None,
-            in_assign_lhs: false,
-            in_logic_block: false,
-            in_projection_base: false,
             expr_depth: 0,
-            active_comb_reads: None,
-            active_guard_timings: Vec::new(),
-            active_guard_reads: Vec::new(),
-            active_comb_edges: Vec::new(),
-            comb_read_sink: None,
             module_comb_feedthroughs: HashMap::new(),
-            active_logic_fn_capture: None,
             visiting_decls: Vec::new(),
-            current_module: None,
             module_inst_edges: HashMap::new(),
             seen_clog2_args: Vec::new(),
             struct_fields_cache: HashMap::new(),
@@ -257,61 +211,39 @@ impl<'a> Checker<'a> {
         CheckedProgram {
             diagnostics: self.diagnostics,
             file_symbols: self.file_symbols,
-            references: self.references,
-            hovers: self.hovers,
-            dot_targets: self.dot_targets,
-            inlay_hints: self.inlay_hints,
+            references: self.ide.references,
+            hovers: self.ide.hovers,
+            dot_targets: self.ide.dot_targets,
+            inlay_hints: self.ide.inlay_hints,
         }
     }
 
     pub(crate) fn fresh_trigger(&mut self) -> u32 {
-        let id = self.next_trigger;
-        self.next_trigger += 1;
-        id
+        self.ids.fresh_trigger()
     }
 
     pub(crate) fn fresh_generic(&mut self) -> u32 {
-        let id = self.next_generic;
-        self.next_generic += 1;
-        id
+        self.ids.fresh_generic()
     }
 
     pub(crate) fn fresh_signal_id(&mut self) -> u32 {
-        let id = self.next_signal_id;
-        self.next_signal_id += 1;
-        id
+        self.ids.fresh_signal_id()
     }
 
     pub(crate) fn fresh_inst_id(&mut self) -> u32 {
-        let id = self.next_inst_id;
-        self.next_inst_id += 1;
-        id
+        self.ids.fresh_inst_id()
     }
 
     pub(crate) fn fresh_clock_id(&mut self, name: impl Into<String>) -> u32 {
-        let id = self.next_clock_id;
-        self.next_clock_id += 1;
-        self.clock_names.insert(id, name.into());
-        id
+        self.ids.fresh_clock_id(name)
     }
 
     pub(crate) fn clock_domain_for_id(&self, id: u32) -> ClockDomain {
-        let name = self
-            .clock_names
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("clk#{id}"));
-        ClockDomain::Signal { id, name }
+        self.ids.clock_domain_for_id(id)
     }
 
-    pub(crate) fn derived_clock_id_for_path(&mut self, path: &crate::types::AssignPath) -> u32 {
-        let key = format!("{path:?}");
-        if let Some(&cid) = self.derived_clock_ids.get(&key) {
-            return cid;
-        }
-        let cid = self.fresh_clock_id(path.display_name());
-        self.derived_clock_ids.insert(key, cid);
-        cid
+    pub(crate) fn derived_clock_id_for_path(&mut self, path: &AssignPath) -> u32 {
+        self.ids.derived_clock_id_for_path(path)
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
@@ -323,10 +255,94 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn record_ref(&mut self, use_span: Span, def_span: Span) {
-        if self.suppress_ide_info {
-            return;
+        self.ide.record_ref(use_span, def_span);
+    }
+
+    /// Runs `f` with a fresh [`ModuleCheckCtx`] scoped to `decl_id`, returning `(result, final_mod_ctx)`
+    /// and restoring the outer module and guard-read contexts unconditionally.
+    pub(crate) fn with_module_ctx<R>(
+        &mut self,
+        decl_id: DeclId,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, ModuleCheckCtx) {
+        let prev_mod = std::mem::replace(
+            &mut self.mod_ctx,
+            ModuleCheckCtx {
+                current_module: Some(decl_id),
+                ..ModuleCheckCtx::default()
+            },
+        );
+        let prev_guard_reads = std::mem::take(&mut self.logic_ctx.active_guard_reads);
+        let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
+        let res = f(self);
+        let finished = std::mem::replace(&mut self.mod_ctx, prev_mod);
+        self.logic_ctx.active_guard_reads = prev_guard_reads;
+        self.logic_ctx.comb_read_sink = prev_comb_sink;
+        (res, finished)
+    }
+
+    /// Runs `f` inside a fresh [`LogicBlockCtx`] (for `comb`, `seq`, or `logic fn` bodies),
+    /// returning `(result, final_logic_ctx)` and restoring the previous context unconditionally.
+    pub(crate) fn with_logic_block_ctx<R>(
+        &mut self,
+        next: LogicBlockCtx,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, LogicBlockCtx) {
+        let prev = std::mem::replace(&mut self.logic_ctx, next);
+        let res = f(self);
+        let finished = std::mem::replace(&mut self.logic_ctx, prev);
+        (res, finished)
+    }
+
+    /// Runs `f` with `logic_ctx.in_assign_lhs = flag`, restoring the previous value afterward.
+    pub(crate) fn with_assign_lhs<R>(&mut self, flag: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.logic_ctx.in_assign_lhs;
+        self.logic_ctx.in_assign_lhs = flag;
+        let res = f(self);
+        self.logic_ctx.in_assign_lhs = prev;
+        res
+    }
+
+    /// Runs `f` with `logic_ctx.in_projection_base = flag`, restoring the previous value afterward.
+    pub(crate) fn with_projection_base<R>(
+        &mut self,
+        flag: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.logic_ctx.in_projection_base;
+        self.logic_ctx.in_projection_base = flag;
+        let res = f(self);
+        self.logic_ctx.in_projection_base = prev;
+        res
+    }
+
+    /// Runs `f` with optional guard timing & read sets pushed onto `logic_ctx`, popping them afterward.
+    pub(crate) fn with_guard<R>(
+        &mut self,
+        timing: Option<(TimingVal, Span)>,
+        reads: Option<Vec<AssignPath>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let pushed_timing = if let Some(t) = timing {
+            self.logic_ctx.active_guard_timings.push(t);
+            true
+        } else {
+            false
+        };
+        let pushed_reads = if let Some(r) = reads {
+            self.logic_ctx.active_guard_reads.push(r);
+            true
+        } else {
+            false
+        };
+        let res = f(self);
+        if pushed_reads {
+            self.logic_ctx.active_guard_reads.pop();
         }
-        self.references.push(SymbolRef { use_span, def_span });
+        if pushed_timing {
+            self.logic_ctx.active_guard_timings.pop();
+        }
+        res
     }
 
     /// Runs `f` inside a pushed Z3 solver scope, guaranteeing rollback even on early return.
@@ -728,8 +744,8 @@ impl<'a> Checker<'a> {
         crate::types::format_logic_ty_with_names(
             ty,
             &self.decls,
-            &self.generic_names,
-            &self.trigger_names,
+            &self.ids.generic_names,
+            &self.ids.trigger_names,
         )
     }
 
@@ -738,14 +754,14 @@ impl<'a> Checker<'a> {
         crate::types::format_type_arg_with_names(
             arg,
             &self.decls,
-            &self.generic_names,
-            &self.trigger_names,
+            &self.ids.generic_names,
+            &self.ids.trigger_names,
         )
     }
 
     /// Formats a [`TimingVal`] for diagnostics using recorded trigger names where available.
     pub(crate) fn format_timing(&self, timing: &TimingVal) -> String {
-        timing.format_with_names(&self.trigger_names)
+        timing.format_with_names(&self.ids.trigger_names)
     }
 }
 
@@ -775,6 +791,6 @@ impl TypeWidthResolver for Checker<'_> {
     }
 
     fn generic_type_name(&self, id: u32) -> Option<&str> {
-        self.generic_names.get(&id).map(String::as_str)
+        self.ids.generic_names.get(&id).map(String::as_str)
     }
 }

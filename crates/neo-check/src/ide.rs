@@ -1,7 +1,7 @@
 use neo_diag::Span;
 
 use crate::checker::{
-    Checker, CompletionItemInfo, CompletionKind, DotTargetInfo, HoverInfo, InlayHintInfo,
+    Checker, CompletionItemInfo, CompletionKind, DotTargetInfo, InlayHintInfo,
 };
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
@@ -16,10 +16,10 @@ impl Checker<'_> {
     /// Used when re-evaluating declaration AST nodes during instantiation at a call site so
     /// callee spans are not polluted with caller-specific types or duplicate references.
     pub(crate) fn with_suppressed_ide_info<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let prev = self.suppress_ide_info;
-        self.suppress_ide_info = true;
+        let prev = self.ide.suppressed;
+        self.ide.suppressed = true;
         let result = f(self);
-        self.suppress_ide_info = prev;
+        self.ide.suppressed = prev;
         result
     }
 
@@ -29,18 +29,11 @@ impl Checker<'_> {
         title: impl Into<String>,
         detail: impl Into<String>,
     ) {
-        if self.suppress_ide_info || span.is_empty() {
-            return;
-        }
-        self.hovers.push(HoverInfo {
-            span,
-            title: title.into(),
-            detail: detail.into(),
-        });
+        self.ide.record_hover(span, title, detail);
     }
 
     pub(crate) fn record_type_inlay_hint(&mut self, name_span: Span, val: &MetaVal) {
-        if self.suppress_ide_info || name_span.is_empty() {
+        if self.ide.is_suppressed() || name_span.is_empty() {
             return;
         }
         let (label, tooltip) = match val {
@@ -72,7 +65,7 @@ impl Checker<'_> {
             }
             _ => return,
         };
-        self.inlay_hints.push(InlayHintInfo {
+        self.ide.inlay_hints.push(InlayHintInfo {
             span: name_span,
             label,
             tooltip,
@@ -81,7 +74,8 @@ impl Checker<'_> {
 
     pub(crate) fn record_trigger_name(&mut self, timing: &TimingVal, name: &str) {
         if let TimingVal::SingleCycle { trigger, .. } = timing {
-            self.trigger_names
+            self.ids
+                .trigger_names
                 .entry(*trigger)
                 .or_insert_with(|| name.to_string());
         }
@@ -101,6 +95,7 @@ impl Checker<'_> {
                 clock,
             } => {
                 let base = self
+                    .ids
                     .trigger_names
                     .get(trigger)
                     .cloned()
@@ -290,7 +285,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_decl_hover(&mut self, span: Span, decl_id: DeclId) {
-        if self.suppress_ide_info || span.is_empty() {
+        if self.ide.is_suppressed() || span.is_empty() {
             return;
         }
         let (title, detail) = self.format_decl_hover(decl_id);
@@ -298,7 +293,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_meta_val_hover(&mut self, span: Span, name: &str, val: &MetaVal) {
-        if self.suppress_ide_info || span.is_empty() {
+        if self.ide.is_suppressed() || span.is_empty() {
             return;
         }
         match val {
@@ -377,12 +372,12 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_dot_target(&mut self, expr_span: Span, val: &MetaVal) {
-        if self.suppress_ide_info || expr_span.is_empty() {
+        if self.ide.is_suppressed() || expr_span.is_empty() {
             return;
         }
         let members = self.collect_dot_members(val);
         if !members.is_empty() {
-            self.dot_targets.push(DotTargetInfo { expr_span, members });
+            self.ide.dot_targets.push(DotTargetInfo { expr_span, members });
         }
     }
 
@@ -664,7 +659,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_interface_ref_hover(&mut self, span: Span, iref: &InterfaceRefInfo) {
-        if self.suppress_ide_info || span.is_empty() {
+        if self.ide.is_suppressed() || span.is_empty() {
             return;
         }
         let ty_str = self.format_interface_kind(&iref.kind, &iref.args);

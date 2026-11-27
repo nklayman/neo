@@ -395,22 +395,20 @@ impl Checker<'_> {
     pub(crate) fn check_module(&mut self, decl_id: DeclId, file_scope: &Scope) {
         let decl = self.get_module_decl(decl_id);
         self.with_solver_scope(|this| {
-            let prev_module = this.current_module.replace(decl_id);
-            let (mut mod_scope, param_args) = this.bind_symbolic_params(file_scope, &decl.params);
-            this.visiting_decls.push((decl_id, param_args));
-            mod_scope.insert("connect", MetaVal::BuiltinFn(BuiltinKind::Connect), None);
+            let ((port_inputs, port_outputs), finished_mod) =
+                this.with_module_ctx(decl_id, |this| {
+                    let (mut mod_scope, param_args) =
+                        this.bind_symbolic_params(file_scope, &decl.params);
+                    this.visiting_decls.push((decl_id, param_args));
+                    mod_scope.insert("connect", MetaVal::BuiltinFn(BuiltinKind::Connect), None);
 
-            // Track outputs, interface fields, submodule inputs, and internal logic sinks for
-            // undriven-sink warnings (Q13), plus port roots for comb cycle/feedthrough analysis.
-            let prev_sinks = std::mem::take(&mut this.active_module_sinks);
-            let prev_comb_edges = std::mem::take(&mut this.active_comb_edges);
-            let prev_guard_reads = std::mem::take(&mut this.active_guard_reads);
-            let prev_comb_sink = this.comb_read_sink.take();
-            let mut port_inputs: Vec<(String, AssignRoot)> = Vec::new();
-            let mut port_outputs: Vec<(String, AssignRoot)> = Vec::new();
-            let mut seen_io: HashMap<String, Span> = HashMap::new();
-            let mut seen_flat_ports: HashMap<String, (Span, String)> = HashMap::new();
-            let mut io_summaries: Vec<String> = Vec::new();
+                    // Track outputs, interface fields, submodule inputs, and internal logic sinks for
+                    // undriven-sink warnings (Q13), plus port roots for comb cycle/feedthrough analysis.
+                    let mut port_inputs: Vec<(String, AssignRoot)> = Vec::new();
+                    let mut port_outputs: Vec<(String, AssignRoot)> = Vec::new();
+                    let mut seen_io: HashMap<String, Span> = HashMap::new();
+                    let mut seen_flat_ports: HashMap<String, (Span, String)> = HashMap::new();
+                    let mut io_summaries: Vec<String> = Vec::new();
 
             for io in &decl.io {
                 let io_ident = io.name();
@@ -472,7 +470,7 @@ impl Checker<'_> {
                             let sid = this.fresh_signal_id();
                             let path = AssignPath::signal(sid, name.name.clone());
                             port_outputs.push((format!("port:{}", name.name), path.root.clone()));
-                            this.active_module_sinks.push(ModuleSink {
+                            this.mod_ctx.sinks.push(ModuleSink {
                                 display_name: name.name.clone(),
                                 ty: lty.clone(),
                                 root: path.root.clone(),
@@ -580,7 +578,7 @@ impl Checker<'_> {
                             let field_key = format!("intf:{}.{}", name.name, finfo.name);
                             if inst.field_is_assignable(finfo) {
                                 port_outputs.push((field_key, field_root.clone()));
-                                this.active_module_sinks.push(ModuleSink {
+                                this.mod_ctx.sinks.push(ModuleSink {
                                     display_name: format!("{}.{}", name.name, finfo.name),
                                     ty: finfo.ty.clone(),
                                     root: field_root,
@@ -610,21 +608,18 @@ impl Checker<'_> {
             };
             this.record_hover(decl.name.span, mod_title, mod_detail);
 
-            let prev_assigns = this.active_module_assigns.replace(AssignTracker::new());
+            this.mod_ctx.assigns = Some(AssignTracker::new());
 
             for stmt in &decl.body.stmts {
                 this.check_module_stmt(stmt, &mut mod_scope);
             }
 
-            let final_assigns = this.active_module_assigns.take().unwrap_or_default();
-            this.active_module_assigns = prev_assigns;
-            let final_sinks = std::mem::replace(&mut this.active_module_sinks, prev_sinks);
-            let final_comb_edges =
-                std::mem::replace(&mut this.active_comb_edges, prev_comb_edges);
-            this.active_guard_reads = prev_guard_reads;
-            this.comb_read_sink = prev_comb_sink;
             this.visiting_decls.pop();
-            this.current_module = prev_module;
+            (port_inputs, port_outputs)
+        });
+            let final_assigns = finished_mod.assigns.unwrap_or_default();
+            let final_sinks = finished_mod.sinks;
+            let final_comb_edges = finished_mod.comb_edges;
 
             this.check_module_comb_cycles(
                 decl_id,
@@ -771,7 +766,7 @@ impl Checker<'_> {
                 }
                 "LogicType" => {
                     let gid = self.fresh_generic();
-                    self.generic_names.insert(gid, param.name.name.clone());
+                    self.ids.generic_names.insert(gid, param.name.name.clone());
                     let w = crate::types::generic_width_expr(
                         &self.ctx,
                         gid,
@@ -792,7 +787,7 @@ impl Checker<'_> {
                 }
                 "Timing" => {
                     let trigger = self.fresh_trigger();
-                    self.trigger_names.insert(trigger, param.name.name.clone());
+                    self.ids.trigger_names.insert(trigger, param.name.name.clone());
                     let tv = TimingVal::SingleCycle {
                         trigger,
                         offset: self.ctx.int_val(0),
@@ -1516,7 +1511,7 @@ impl Checker<'_> {
             );
             return MetaVal::Invalid;
         }
-        if let Some(caller_mod) = self.current_module {
+        if let Some(caller_mod) = self.mod_ctx.current_module {
             if let Some(path) = self.module_can_reach(decl_id, caller_mod) {
                 let mut names = vec![format!("`{}`", self.decls.get(caller_mod).name)];
                 for id in path {
@@ -1640,7 +1635,7 @@ impl Checker<'_> {
                 init,
                 span,
             } => {
-                let mut tracker = self.active_module_assigns.take().unwrap_or_default();
+                let mut tracker = self.mod_ctx.assigns.take().unwrap_or_default();
                 if let Some((sid, lty)) = self.check_logic_decl_stmt(
                     name,
                     timing,
@@ -1652,7 +1647,7 @@ impl Checker<'_> {
                     false,
                 ) && init.is_none()
                 {
-                    self.active_module_sinks.push(ModuleSink {
+                    self.mod_ctx.sinks.push(ModuleSink {
                         display_name: name.name.clone(),
                         ty: lty,
                         root: AssignRoot::Signal {
@@ -1663,38 +1658,31 @@ impl Checker<'_> {
                         kind: SinkKind::Logic,
                     });
                 }
-                self.active_module_assigns = Some(tracker);
+                self.mod_ctx.assigns = Some(tracker);
             }
 
             Stmt::Assign { body, .. } => match body {
                 AssignBody::Expr(expr) => {
-                    let mut tracker = self.active_module_assigns.take().unwrap_or_default();
+                    let mut tracker = self.mod_ctx.assigns.take().unwrap_or_default();
                     self.check_single_assign(expr, scope, &mut tracker);
-                    self.active_module_assigns = Some(tracker);
+                    self.mod_ctx.assigns = Some(tracker);
                 }
                 AssignBody::Block(block) => {
-                    let mut tracker = self.active_module_assigns.take().unwrap_or_default();
+                    let mut tracker = self.mod_ctx.assigns.take().unwrap_or_default();
                     self.check_assign_block(block, scope, &mut tracker);
-                    self.active_module_assigns = Some(tracker);
+                    self.mod_ctx.assigns = Some(tracker);
                 }
             },
 
             Stmt::Comb { body, .. } => {
-                let outer = self.active_module_assigns.take().unwrap_or_default();
-                let prev_in = self.in_logic_block;
-                let prev_comb_reads = self.active_comb_reads.replace(CombReadState::default());
-                let prev_guards = std::mem::take(&mut self.active_guard_timings);
-                let prev_guard_reads = std::mem::take(&mut self.active_guard_reads);
-                self.in_logic_block = true;
-                let block_assigns =
-                    self.check_logic_block_expr(body, scope, LogicMode::Comb, None, &outer);
-                self.in_logic_block = prev_in;
-                self.active_comb_reads = prev_comb_reads;
-                self.active_guard_timings = prev_guards;
-                self.active_guard_reads = prev_guard_reads;
+                let outer = self.mod_ctx.assigns.take().unwrap_or_default();
+                let (block_assigns, _) =
+                    self.with_logic_block_ctx(crate::context::LogicBlockCtx::for_comb(), |this| {
+                        this.check_logic_block_expr(body, scope, LogicMode::Comb, None, &outer)
+                    });
                 let mut merged = outer;
                 self.merge_block_assigns(&block_assigns, body.span(), &mut merged);
-                self.active_module_assigns = Some(merged);
+                self.mod_ctx.assigns = Some(merged);
             }
 
             Stmt::Seq { clock, body, .. } => {
@@ -1702,24 +1690,14 @@ impl Checker<'_> {
                     Some(clk_ident) => self.validate_clock_ident(clk_ident, scope),
                     None => Some(ClockDomain::Default),
                 };
-                let outer = self.active_module_assigns.take().unwrap_or_default();
-                let prev_in = self.in_logic_block;
-                let prev_seq_clock = self.active_seq_clock.take();
-                let prev_comb_reads = self.active_comb_reads.take();
-                let prev_guards = std::mem::take(&mut self.active_guard_timings);
-                let prev_guard_reads = std::mem::take(&mut self.active_guard_reads);
-                self.in_logic_block = true;
-                self.active_seq_clock = seq_clock;
-                let block_assigns =
-                    self.check_logic_block_expr(body, scope, LogicMode::Seq, None, &outer);
-                self.active_seq_clock = prev_seq_clock;
-                self.active_comb_reads = prev_comb_reads;
-                self.active_guard_timings = prev_guards;
-                self.active_guard_reads = prev_guard_reads;
-                self.in_logic_block = prev_in;
+                let outer = self.mod_ctx.assigns.take().unwrap_or_default();
+                let (block_assigns, _) = self.with_logic_block_ctx(
+                    crate::context::LogicBlockCtx::for_seq(seq_clock),
+                    |this| this.check_logic_block_expr(body, scope, LogicMode::Seq, None, &outer),
+                );
                 let mut merged = outer;
                 self.merge_block_assigns(&block_assigns, body.span(), &mut merged);
-                self.active_module_assigns = Some(merged);
+                self.mod_ctx.assigns = Some(merged);
             }
 
             Stmt::ModInst { name, expr, .. } => {
@@ -1746,7 +1724,7 @@ impl Checker<'_> {
                             if let Some(port) = inst.ports.get(pname)
                                 && !port.is_output
                             {
-                                self.active_module_sinks.push(ModuleSink {
+                                self.mod_ctx.sinks.push(ModuleSink {
                                     display_name: format!("{}.{}", name.name, port.name),
                                     ty: port.ty.clone(),
                                     root: AssignRoot::SubmodulePort {
@@ -1764,7 +1742,7 @@ impl Checker<'_> {
                                 for fname in &intf.field_order {
                                     let finfo = &intf.fields[fname];
                                     if intf.field_is_assignable(finfo) {
-                                        self.active_module_sinks.push(ModuleSink {
+                                        self.mod_ctx.sinks.push(ModuleSink {
                                             display_name: format!("{}.{}", intf.inst_name, finfo.name),
                                             ty: finfo.ty.clone(),
                                             root: AssignRoot::InterfaceField {
@@ -1807,7 +1785,7 @@ impl Checker<'_> {
                                 if let (Some(dst), Some(src)) =
                                     (resolve_key(&out_key), resolve_key(&in_key))
                                 {
-                                    self.active_comb_edges.push(ModuleCombEdge {
+                                    self.mod_ctx.comb_edges.push(ModuleCombEdge {
                                         dst,
                                         srcs: vec![src],
                                         span: name.span,
@@ -1957,7 +1935,7 @@ impl Checker<'_> {
 
         if let Some(init_expr) = init {
             if is_seq_local
-                && let Some(ref seq_clk) = self.active_seq_clock
+                && let Some(ref seq_clk) = self.logic_ctx.active_seq_clock
                 && let Some(target_clk) = t.clock_domain()
                 && !ClockDomain::compatible(seq_clk, target_clk)
             {
@@ -1979,7 +1957,7 @@ impl Checker<'_> {
                     self.check_logic_assignable(&rv.ty, &lty, init_expr.span());
                     // Note: Q9 — local `logic` inside `seq` is a combinational wire (no +1 delay).
                     self.check_timing_assignable(&t, &rv.timing, init_expr.span());
-                    let guards = self.active_guard_timings.clone();
+                    let guards = self.logic_ctx.active_guard_timings.clone();
                     for (guard_timing, guard_span) in &guards {
                         self.check_timing_assignable(&t, guard_timing, *guard_span);
                     }
@@ -2029,10 +2007,7 @@ impl Checker<'_> {
             return;
         };
 
-        let prev_in_lhs = self.in_assign_lhs;
-        self.in_assign_lhs = true;
-        let lhs_val = self.eval_expr(lhs, scope, None);
-        self.in_assign_lhs = prev_in_lhs;
+        let lhs_val = self.with_assign_lhs(true, |this| this.eval_expr(lhs, scope, None));
 
         let target = match lhs_val {
             MetaVal::LogicVal(lv) => lv,
@@ -2093,6 +2068,7 @@ impl Checker<'_> {
                                 && let MetaVal::ModuleInst(ref mut inst) = binding.val
                             {
                                 let new_name = self
+                                    .ids
                                     .clock_names
                                     .get(&rv_cid)
                                     .cloned()
@@ -2317,10 +2293,10 @@ impl Checker<'_> {
     }
 
     pub(crate) fn collect_comb_reads<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, Vec<AssignPath>) {
-        let prev = self.comb_read_sink.replace(Vec::new());
+        let prev = self.logic_ctx.comb_read_sink.replace(Vec::new());
         let res = f(self);
-        let reads = self.comb_read_sink.take().unwrap_or_default();
-        self.comb_read_sink = prev;
+        let reads = self.logic_ctx.comb_read_sink.take().unwrap_or_default();
+        self.logic_ctx.comb_read_sink = prev;
         (res, reads)
     }
 
@@ -2334,11 +2310,11 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_comb_dep(&mut self, dst: AssignPath, mut srcs: Vec<AssignPath>, span: Span) {
-        for gr in &self.active_guard_reads {
+        for gr in &self.logic_ctx.active_guard_reads {
             srcs.extend(gr.iter().cloned());
         }
         if !srcs.is_empty() {
-            self.active_comb_edges.push(ModuleCombEdge { dst, srcs, span });
+            self.mod_ctx.comb_edges.push(ModuleCombEdge { dst, srcs, span });
         }
     }
 
@@ -2490,10 +2466,10 @@ impl Checker<'_> {
         if is_assignable {
             self.record_comb_read(path);
         }
-        if let Some(ref mut sink) = self.comb_read_sink {
+        if let Some(ref mut sink) = self.logic_ctx.comb_read_sink {
             sink.push(path.clone());
         }
-        if let Some(ref mut cap) = self.active_logic_fn_capture
+        if let Some(ref mut cap) = self.logic_ctx.active_logic_fn_capture
             && is_external_to_logic_fn(path, cap.min_local_sid)
         {
             cap.reads.push(crate::types::ExternalReadInfo {
@@ -2519,15 +2495,15 @@ impl Checker<'_> {
             if r.is_assignable {
                 self.record_comb_read(&r.path);
             }
-            if let Some(ref mut sink) = self.comb_read_sink {
+            if let Some(ref mut sink) = self.logic_ctx.comb_read_sink {
                 sink.push(r.path.clone());
             }
-            if let Some(ref mut cap) = self.active_logic_fn_capture
+            if let Some(ref mut cap) = self.logic_ctx.active_logic_fn_capture
                 && is_external_to_logic_fn(&r.path, cap.min_local_sid)
             {
                 cap.reads.push(r.clone());
             }
-            if let Some(ref seq_clk) = self.active_seq_clock
+            if let Some(ref seq_clk) = self.logic_ctx.active_seq_clock
                 && let Some(read_clk) = r.timing.clock_domain()
                 && !ClockDomain::compatible(seq_clk, read_clk)
             {
@@ -2562,7 +2538,7 @@ impl Checker<'_> {
     /// Records a read of an assignable hardware location inside an active `comb` block
     /// unless that location was already written earlier along the current execution path.
     pub(crate) fn record_comb_read(&mut self, path: &AssignPath) {
-        let Some(ref mut state) = self.active_comb_reads else {
+        let Some(ref mut state) = self.logic_ctx.active_comb_reads else {
             return;
         };
         if state.written.covers_path(path, &self.solver) {
@@ -2580,7 +2556,7 @@ impl Checker<'_> {
     /// Checks whether writing `path` in an active `comb` block violates read-before-write
     /// ordering, and records `path` as written along the current execution path.
     pub(crate) fn check_and_record_comb_write(&mut self, path: &AssignPath, span: Span) {
-        let Some(ref state) = self.active_comb_reads else {
+        let Some(ref state) = self.logic_ctx.active_comb_reads else {
             return;
         };
         let conflict = state
@@ -2597,7 +2573,7 @@ impl Checker<'_> {
                 ),
             );
         }
-        if let Some(ref mut state) = self.active_comb_reads {
+        if let Some(ref mut state) = self.logic_ctx.active_comb_reads {
             state.written.insert_unchecked(path.clone(), &self.solver);
         }
     }
@@ -2687,10 +2663,7 @@ impl Checker<'_> {
                     );
                     return AssignTracker::new();
                 }
-                let prev_in_lhs = self.in_assign_lhs;
-                self.in_assign_lhs = true;
-                let lhs_val = self.eval_expr(lhs, scope, None);
-                self.in_assign_lhs = prev_in_lhs;
+                let lhs_val = self.with_assign_lhs(true, |this| this.eval_expr(lhs, scope, None));
 
                 let mut target = match lhs_val {
                     MetaVal::LogicVal(lv) => lv,
@@ -2721,7 +2694,7 @@ impl Checker<'_> {
                     return AssignTracker::new();
                 }
                 if mode == LogicMode::Seq
-                    && let Some(ref seq_clk) = self.active_seq_clock
+                    && let Some(ref seq_clk) = self.logic_ctx.active_seq_clock
                     && let Some(target_clk) = target.timing.clock_domain()
                     && !ClockDomain::compatible(seq_clk, target_clk)
                 {
@@ -2854,7 +2827,7 @@ impl Checker<'_> {
 
                 for sid in local_ids {
                     block_tracker.remove_signal_root(sid);
-                    if let Some(ref mut reads) = self.active_comb_reads {
+                    if let Some(ref mut reads) = self.logic_ctx.active_comb_reads {
                         reads.written.remove_signal_root(sid);
                         reads.read_before_write.retain(|p| {
                             !matches!(p.root, AssignRoot::Signal { id, .. } if id == sid)
@@ -2870,21 +2843,9 @@ impl Checker<'_> {
                 else_branch,
                 span,
             } => {
-                let one_bit = LogicTy::Bits(self.ctx.int_val(1));
-                let (cond_val, cond_reads) =
-                    self.collect_comb_reads(|this| this.eval_expr(cond, scope, Some(&one_bit)));
-                let mut guard_pushed = false;
-                let symbolic_bool_cond = match cond_val {
-                    MetaVal::LogicVal(lv) => {
-                        self.require_one_bit_condition(&lv.ty, cond.span());
-                        self.active_guard_timings.push((lv.timing, cond.span()));
-                        self.active_guard_reads.push(cond_reads);
-                        guard_pushed = true;
-                        None
-                    }
-                    MetaVal::Bool(b) => {
-                        // Compile-time conditional inside comb/seq
-                        if let Some(true) = b.as_bool() {
+                let (guard_timing, guard_reads, symbolic_bool_cond) =
+                    match self.resolve_if_condition(cond, scope, true) {
+                        crate::expr::ResolvedIfCond::ConstBool(true) => {
                             return self.check_logic_block_expr(
                                 then_branch,
                                 scope,
@@ -2893,7 +2854,7 @@ impl Checker<'_> {
                                 outer_assigns,
                             );
                         }
-                        if let Some(false) = b.as_bool() {
+                        crate::expr::ResolvedIfCond::ConstBool(false) => {
                             return match else_branch {
                                 Some(eb) => {
                                     self.check_logic_block_expr(eb, scope, mode, ret, outer_assigns)
@@ -2901,88 +2862,83 @@ impl Checker<'_> {
                                 None => AssignTracker::new(),
                             };
                         }
-                        Some(b)
-                    }
-                    MetaVal::Invalid => None,
-                    other => {
-                        self.emit_error(
-                            "type_mismatch",
-                            cond.span(),
-                            format!(
-                                "`if` condition must be a 1-bit logic value, got `{}`.",
-                                other.kind_name()
-                            ),
-                        );
-                        None
-                    }
-                };
+                        crate::expr::ResolvedIfCond::SymbolicBool(b) => (None, None, Some(b)),
+                        crate::expr::ResolvedIfCond::Logic { val, reads } => {
+                            (Some((val.timing, cond.span())), Some(reads), None)
+                        }
+                        crate::expr::ResolvedIfCond::Invalid => (None, None, None),
+                    };
 
-                let base_reads = self.active_comb_reads.take();
-                if let Some(ref br) = base_reads {
-                    self.active_comb_reads = Some(br.clone());
-                }
-                let then_assigns = if let Some(ref b) = symbolic_bool_cond {
-                    self.with_solver_scope(|this| {
-                        this.solver.assert(b);
-                        this.check_logic_block_expr(then_branch, scope, mode, ret, outer_assigns)
-                    })
-                } else {
-                    self.check_logic_block_expr(then_branch, scope, mode, ret, outer_assigns)
-                };
-                let then_reads = self.active_comb_reads.take();
-
-                let result = if let Some(else_e) = else_branch {
+                self.with_guard(guard_timing, guard_reads, |this| {
+                    let base_reads = this.logic_ctx.active_comb_reads.take();
                     if let Some(ref br) = base_reads {
-                        self.active_comb_reads = Some(br.clone());
+                        this.logic_ctx.active_comb_reads = Some(br.clone());
                     }
-                    let else_assigns = if let Some(ref b) = symbolic_bool_cond {
-                        self.with_solver_scope(|this| {
-                            this.solver.assert(&b.not());
-                            this.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
+                    let then_assigns = if let Some(ref b) = symbolic_bool_cond {
+                        this.with_solver_scope(|this| {
+                            this.solver.assert(b);
+                            this.check_logic_block_expr(
+                                then_branch,
+                                scope,
+                                mode,
+                                ret,
+                                outer_assigns,
+                            )
                         })
                     } else {
-                        self.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
+                        this.check_logic_block_expr(then_branch, scope, mode, ret, outer_assigns)
                     };
-                    let else_reads = self.active_comb_reads.take();
-                    if let (Some(base), Some(tr), Some(er)) = (base_reads, then_reads, else_reads) {
-                        self.active_comb_reads =
-                            Some(self.merge_comb_read_states(base, vec![tr, er], true));
-                    }
-                    self.merge_branch_assignments(
-                        mode,
-                        vec![
-                            (then_branch.span(), then_assigns),
-                            (else_e.span(), else_assigns),
-                        ],
-                    )
-                } else {
-                    if let (Some(base), Some(tr)) = (base_reads, then_reads) {
-                        self.active_comb_reads =
-                            Some(self.merge_comb_read_states(base, vec![tr], false));
-                    }
-                    if ret.is_some() {
-                        self.emit_error(
-                            "inconsistent_conditional_assignments",
-                            *span,
-                            "`if` returning a value must include an `else` branch.",
-                        );
-                    } else if mode == LogicMode::Comb && !then_assigns.is_empty() {
-                        // Q5: `comb` requires `else` when `then` makes any assignment (no latches).
-                        self.emit_error(
-                            "inconsistent_conditional_assignments",
-                            *span,
-                            "`if` inside a `comb` block makes assignments without an `else` branch (would infer a latch).",
-                        );
-                    }
-                    // In `seq`, partial/missing `else` is allowed (flip-flop holds previous value).
-                    then_assigns
-                };
+                    let then_reads = this.logic_ctx.active_comb_reads.take();
 
-                if guard_pushed {
-                    self.active_guard_timings.pop();
-                    self.active_guard_reads.pop();
-                }
-                result
+                    if let Some(else_e) = else_branch {
+                        if let Some(ref br) = base_reads {
+                            this.logic_ctx.active_comb_reads = Some(br.clone());
+                        }
+                        let else_assigns = if let Some(ref b) = symbolic_bool_cond {
+                            this.with_solver_scope(|this| {
+                                this.solver.assert(&b.not());
+                                this.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
+                            })
+                        } else {
+                            this.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
+                        };
+                        let else_reads = this.logic_ctx.active_comb_reads.take();
+                        if let (Some(base), Some(tr), Some(er)) =
+                            (base_reads, then_reads, else_reads)
+                        {
+                            this.logic_ctx.active_comb_reads =
+                                Some(this.merge_comb_read_states(base, vec![tr, er], true));
+                        }
+                        this.merge_branch_assignments(
+                            mode,
+                            vec![
+                                (then_branch.span(), then_assigns),
+                                (else_e.span(), else_assigns),
+                            ],
+                        )
+                    } else {
+                        if let (Some(base), Some(tr)) = (base_reads, then_reads) {
+                            this.logic_ctx.active_comb_reads =
+                                Some(this.merge_comb_read_states(base, vec![tr], false));
+                        }
+                        if ret.is_some() {
+                            this.emit_error(
+                                "inconsistent_conditional_assignments",
+                                *span,
+                                "`if` returning a value must include an `else` branch.",
+                            );
+                        } else if mode == LogicMode::Comb && !then_assigns.is_empty() {
+                            // Q5: `comb` requires `else` when `then` makes any assignment (no latches).
+                            this.emit_error(
+                                "inconsistent_conditional_assignments",
+                                *span,
+                                "`if` inside a `comb` block makes assignments without an `else` branch (would infer a latch).",
+                            );
+                        }
+                        // In `seq`, partial/missing `else` is allowed (flip-flop holds previous value).
+                        then_assigns
+                    }
+                })
             }
 
             Expr::Case {
@@ -2990,80 +2946,53 @@ impl Checker<'_> {
                 arms,
                 span,
             } => {
-                let (scr_res, scr_reads) =
-                    self.collect_comb_reads(|this| this.eval_expr(scrutinee, scope, None));
-                let scrutinee_val = match scr_res {
-                    MetaVal::LogicVal(v) => Some(v),
-                    MetaVal::Invalid => None,
-                    other => {
-                        self.emit_error(
-                            "type_mismatch",
-                            scrutinee.span(),
-                            format!(
-                                "`case` scrutinee must be a logic value, got `{}`.",
-                                other.kind_name()
-                            ),
-                        );
-                        None
-                    }
+                let scrutinee_opt = self.resolve_case_scrutinee(scrutinee, scope, true);
+                let (scrutinee_ty, guard_timing, guard_reads) = match scrutinee_opt {
+                    Some((sv, reads)) => (
+                        Some(sv.ty),
+                        Some((sv.timing, scrutinee.span())),
+                        Some(reads),
+                    ),
+                    None => (None, None, None),
                 };
 
-                let guard_pushed = if let Some(ref sv) = scrutinee_val {
-                    self.active_guard_timings
-                        .push((sv.timing.clone(), scrutinee.span()));
-                    self.active_guard_reads.push(scr_reads);
-                    true
-                } else {
-                    false
-                };
-
-                let base_reads = self.active_comb_reads.take();
-                let mut branch_reads: Vec<CombReadState> = Vec::with_capacity(arms.len());
                 let mut case_state = CaseCheckState::default();
-                let mut branch_groups = Vec::with_capacity(arms.len());
+                let branch_groups = self.with_guard(guard_timing, guard_reads, |this| {
+                    let base_reads = this.logic_ctx.active_comb_reads.take();
+                    let mut branch_reads: Vec<CombReadState> = Vec::with_capacity(arms.len());
+                    let mut groups = Vec::with_capacity(arms.len());
 
-                for (arm_idx, arm) in arms.iter().enumerate() {
-                    if let Some(ref br) = base_reads {
-                        self.active_comb_reads = Some(br.clone());
+                    for (arm_idx, arm) in arms.iter().enumerate() {
+                        if let Some(ref br) = base_reads {
+                            this.logic_ctx.active_comb_reads = Some(br.clone());
+                        }
+                        let pat_guard = this.check_case_arm_pattern(
+                            arm_idx,
+                            arms.len(),
+                            &arm.pattern,
+                            scrutinee_ty.as_ref(),
+                            scope,
+                            &mut case_state,
+                        );
+                        let arm_assigns = this.with_guard(pat_guard, None, |this| {
+                            this.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns)
+                        });
+                        groups.push((arm.body.span(), arm_assigns));
+                        if let Some(ar) = this.logic_ctx.active_comb_reads.take() {
+                            branch_reads.push(ar);
+                        }
                     }
-                    let pat_guard_pushed = if let Some((pt, ps)) = self.check_case_arm_pattern(
-                        arm_idx,
-                        arms.len(),
-                        &arm.pattern,
-                        scrutinee_val.as_ref().map(|v| &v.ty),
-                        scope,
-                        &mut case_state,
-                    ) {
-                        self.active_guard_timings.push((pt, ps));
-                        true
-                    } else {
-                        false
-                    };
 
-                    let arm_assigns =
-                        self.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns);
-                    if pat_guard_pushed {
-                        self.active_guard_timings.pop();
+                    if let Some(base) = base_reads {
+                        let exhaustive = !branch_reads.is_empty();
+                        this.logic_ctx.active_comb_reads =
+                            Some(this.merge_comb_read_states(base, branch_reads, exhaustive));
                     }
-                    branch_groups.push((arm.body.span(), arm_assigns));
-                    if let Some(ar) = self.active_comb_reads.take() {
-                        branch_reads.push(ar);
-                    }
-                }
+                    groups
+                });
 
-                if let Some(base) = base_reads {
-                    let exhaustive = !branch_reads.is_empty();
-                    self.active_comb_reads =
-                        Some(self.merge_comb_read_states(base, branch_reads, exhaustive));
-                }
-
-                if guard_pushed {
-                    self.active_guard_timings.pop();
-                    self.active_guard_reads.pop();
-                }
-
-                if let Some(ref sv) = scrutinee_val {
-                    self.check_case_exhaustiveness(&sv.ty, &case_state, *span);
+                if let Some(ref sty) = scrutinee_ty {
+                    self.check_case_exhaustiveness(sty, &case_state, *span);
                 }
 
                 self.merge_branch_assignments(mode, branch_groups)
@@ -3074,67 +3003,55 @@ impl Checker<'_> {
                 arms,
                 span,
             } => {
-                let (scr_res, scr_reads) =
-                    self.collect_comb_reads(|this| this.eval_expr(scrutinee, scope, None));
-                let scrutinee_val = match scr_res {
-                    MetaVal::LogicVal(v) => v,
-                    MetaVal::Invalid => return AssignTracker::new(),
-                    other => {
-                        self.emit_error(
-                            "type_mismatch",
-                            scrutinee.span(),
-                            format!(
-                                "`match` scrutinee must be a union or `Option`, got `{}`.",
-                                other.kind_name()
-                            ),
-                        );
-                        return AssignTracker::new();
-                    }
-                };
-                let Some(variants) =
-                    self.get_matchable_variants(&scrutinee_val.ty, scrutinee.span())
+                let Some((scrutinee_val, variants, scr_reads)) =
+                    self.resolve_match_scrutinee(scrutinee, scope, true)
                 else {
                     return AssignTracker::new();
                 };
 
-                self.active_guard_timings
-                    .push((scrutinee_val.timing.clone(), scrutinee.span()));
-                self.active_guard_reads.push(scr_reads);
-
-                let base_reads = self.active_comb_reads.take();
-                let mut branch_reads: Vec<CombReadState> = Vec::with_capacity(arms.len());
                 let mut covered = HashSet::new();
                 let mut has_wildcard = false;
-                let mut branch_groups = Vec::with_capacity(arms.len());
+                let branch_groups = self.with_guard(
+                    Some((scrutinee_val.timing.clone(), scrutinee.span())),
+                    Some(scr_reads),
+                    |this| {
+                        let base_reads = this.logic_ctx.active_comb_reads.take();
+                        let mut branch_reads: Vec<CombReadState> = Vec::with_capacity(arms.len());
+                        let mut groups = Vec::with_capacity(arms.len());
 
-                for arm in arms {
-                    if let Some(ref br) = base_reads {
-                        self.active_comb_reads = Some(br.clone());
-                    }
-                    let arm_scope = self.bind_match_pattern(
-                        &arm.pattern,
-                        &variants,
-                        &scrutinee_val,
-                        scope,
-                        &mut covered,
-                        &mut has_wildcard,
-                    );
-                    let arm_assigns =
-                        self.check_logic_block_expr(&arm.body, &arm_scope, mode, ret, outer_assigns);
-                    branch_groups.push((arm.body.span(), arm_assigns));
-                    if let Some(ar) = self.active_comb_reads.take() {
-                        branch_reads.push(ar);
-                    }
-                }
+                        for arm in arms {
+                            if let Some(ref br) = base_reads {
+                                this.logic_ctx.active_comb_reads = Some(br.clone());
+                            }
+                            let arm_scope = this.bind_match_pattern(
+                                &arm.pattern,
+                                &variants,
+                                &scrutinee_val,
+                                scope,
+                                &mut covered,
+                                &mut has_wildcard,
+                            );
+                            let arm_assigns = this.check_logic_block_expr(
+                                &arm.body,
+                                &arm_scope,
+                                mode,
+                                ret,
+                                outer_assigns,
+                            );
+                            groups.push((arm.body.span(), arm_assigns));
+                            if let Some(ar) = this.logic_ctx.active_comb_reads.take() {
+                                branch_reads.push(ar);
+                            }
+                        }
 
-                if let Some(base) = base_reads {
-                    let exhaustive = !branch_reads.is_empty();
-                    self.active_comb_reads =
-                        Some(self.merge_comb_read_states(base, branch_reads, exhaustive));
-                }
-
-                self.active_guard_timings.pop();
-                self.active_guard_reads.pop();
+                        if let Some(base) = base_reads {
+                            let exhaustive = !branch_reads.is_empty();
+                            this.logic_ctx.active_comb_reads =
+                                Some(this.merge_comb_read_states(base, branch_reads, exhaustive));
+                        }
+                        groups
+                    },
+                );
 
                 self.check_match_exhaustiveness(&variants, &covered, has_wildcard, *span);
                 self.merge_branch_assignments(mode, branch_groups)
@@ -3185,9 +3102,9 @@ impl Checker<'_> {
 
                 // Check timing & clock domain of every external assignment performed by the
                 // logic function, applying `+1` cycle shift when invoked inside `seq`.
-                let guards = self.active_guard_timings.clone();
+                let guards = self.logic_ctx.active_guard_timings.clone();
                 for rec in &info.external_assign_timings {
-                    if let Some(ref mut cap) = self.active_logic_fn_capture
+                    if let Some(ref mut cap) = self.logic_ctx.active_logic_fn_capture
                         && is_external_to_logic_fn(&rec.path, cap.min_local_sid)
                     {
                         cap.assigns.push(rec.clone());
@@ -3206,7 +3123,7 @@ impl Checker<'_> {
                     let mut target_timing = rec.target_timing.clone();
                     let mut source_timing = rec.source_timing.clone();
                     if mode == LogicMode::Seq
-                        && let Some(seq_clk) = self.active_seq_clock.clone()
+                        && let Some(seq_clk) = self.logic_ctx.active_seq_clock.clone()
                     {
                         if let Some(target_clk) = target_timing.clock_domain()
                             && !ClockDomain::compatible(&seq_clk, target_clk)
@@ -3264,7 +3181,7 @@ impl Checker<'_> {
                         self.check_logic_assignable(&out.ty, &target.ty, *span);
                         if let Some(ref p) = target.assign_path {
                             let captured_ext = if let Some(ref mut cap) =
-                                self.active_logic_fn_capture
+                                self.logic_ctx.active_logic_fn_capture
                                 && is_external_to_logic_fn(p, cap.min_local_sid)
                             {
                                 cap.assigns.push(ExternalAssignTiming {
@@ -3350,7 +3267,7 @@ impl Checker<'_> {
                     return AssignTracker::new();
                 };
 
-                let guards = self.active_guard_timings.clone();
+                let guards = self.logic_ctx.active_guard_timings.clone();
                 let is_comb_write = mode == LogicMode::Comb || target.is_seq_local;
                 let (eval_res, rhs_reads) = if is_comb_write {
                     self.collect_comb_reads(|this| this.eval_expr(expr, scope, Some(&target.ty)))
@@ -3367,7 +3284,7 @@ impl Checker<'_> {
                     MetaVal::LogicVal(rv) => {
                         self.check_logic_assignable(&rv.ty, &target.ty, expr.span());
                         let captured_ext = if let Some(ref p) = target.assign_path
-                            && let Some(ref mut cap) = self.active_logic_fn_capture
+                            && let Some(ref mut cap) = self.logic_ctx.active_logic_fn_capture
                             && is_external_to_logic_fn(p, cap.min_local_sid)
                         {
                             cap.assigns.push(ExternalAssignTiming {

@@ -339,9 +339,9 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         }
         // `Reg(...)` introduces a clock-edge register, breaking combinational dependency paths.
-        let prev_comb_sink = self.comb_read_sink.take();
+        let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
         let val_opt = self.expect_logic_val_arg(&args[0], scope, None);
-        self.comb_read_sink = prev_comb_sink;
+        self.logic_ctx.comb_read_sink = prev_comb_sink;
         let Some(val) = val_opt else {
             return MetaVal::Invalid;
         };
@@ -365,7 +365,7 @@ impl Checker<'_> {
     }
 
     fn builtin_connect(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
-        if self.in_logic_block {
+        if self.logic_ctx.in_logic_block {
             self.emit_error(
                 "nested_logic_block",
                 call_span,
@@ -473,7 +473,7 @@ impl Checker<'_> {
             }
         }
 
-        if let Some(mut tracker) = self.active_module_assigns.take() {
+        if let Some(mut tracker) = self.mod_ctx.assigns.take() {
             for path in paths {
                 match tracker.record(path.clone(), &self.solver) {
                     AssignOutcome::Ok => {}
@@ -499,7 +499,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            self.active_module_assigns = Some(tracker);
+            self.mod_ctx.assigns = Some(tracker);
         }
 
         MetaVal::Void

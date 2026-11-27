@@ -3,6 +3,7 @@
 pub mod assign;
 mod builtins;
 mod checker;
+mod context;
 mod expr;
 mod ide;
 mod module;

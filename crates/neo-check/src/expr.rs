@@ -4,11 +4,11 @@ use neo_diag::{Diagnostic, Span};
 use neo_syntax::{
     BlockExpr, CasePattern, Expr, FieldName, MatchPattern, ModuleIo, Operator, Stmt,
 };
-use neo_z3::{IntExpr, Validity};
+use neo_z3::{BoolExpr, IntExpr, Validity};
 
 use crate::assign::AssignTracker;
 use crate::checker::Checker;
-use crate::module::{CombReadState, LogicMode};
+use crate::module::LogicMode;
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
@@ -32,6 +32,17 @@ pub(crate) struct MatchVariantInfo {
     pub def_span: Option<Span>,
 }
 
+/// Unified result of checking an `if` condition across expression and statement contexts.
+pub(crate) enum ResolvedIfCond {
+    ConstBool(bool),
+    SymbolicBool(BoolExpr),
+    Logic {
+        val: Box<LogicValInfo>,
+        reads: Vec<AssignPath>,
+    },
+    Invalid,
+}
+
 impl Checker<'_> {
     /// Evaluates an expression in value/compile-time position with an optional expected logic type.
     pub(crate) fn eval_expr(
@@ -53,8 +64,8 @@ impl Checker<'_> {
         self.expr_depth += 1;
         let val = self.eval_expr_inner(expr, scope, expected_ty);
         self.expr_depth -= 1;
-        if !self.in_assign_lhs
-            && !self.in_projection_base
+        if !self.logic_ctx.in_assign_lhs
+            && !self.logic_ctx.in_projection_base
             && let MetaVal::LogicVal(ref lv) = val
         {
             self.record_hardware_read(lv, expr.span());
@@ -197,7 +208,7 @@ impl Checker<'_> {
             }
             return resolved;
         }
-        if !self.in_assign_lhs
+        if !self.logic_ctx.in_assign_lhs
             && let MetaVal::LogicVal(ref mut lv) = val
         {
             self.check_seq_read_clock(lv, ident.span);
@@ -609,10 +620,7 @@ impl Checker<'_> {
             return self.resolve_type_variant(exp, ident);
         };
 
-        let prev_proj = self.in_projection_base;
-        self.in_projection_base = true;
-        let base_val = self.eval_expr(base_expr, scope, None);
-        self.in_projection_base = prev_proj;
+        let base_val = self.with_projection_base(true, |this| this.eval_expr(base_expr, scope, None));
         match base_val {
             MetaVal::Invalid => MetaVal::Invalid,
 
@@ -741,7 +749,7 @@ impl Checker<'_> {
                         )
                     };
                     info.clock_id = port.clock_id;
-                    if !self.in_assign_lhs {
+                    if !self.logic_ctx.in_assign_lhs {
                         self.check_seq_read_clock(&mut info, ident.span);
                     }
                     let dir = if port.is_output { "output" } else { "input" };
@@ -811,7 +819,7 @@ impl Checker<'_> {
                         ),
                     )
                 };
-                if !self.in_assign_lhs {
+                if !self.logic_ctx.in_assign_lhs {
                     self.check_seq_read_clock(&mut info, ident.span);
                 }
                 let dir = if finfo.is_output { "output" } else { "input" };
@@ -830,7 +838,7 @@ impl Checker<'_> {
                 let base_is_assignable = val.assign_path.is_some();
                 let base_timing = val.timing.clone();
                 let res = self.eval_logic_val_field_access(val, field, span);
-                if !self.in_assign_lhs
+                if !self.logic_ctx.in_assign_lhs
                     && !matches!(&res, MetaVal::LogicVal(rv) if rv.effective_path().is_some())
                     && let Some(ref p) = base_path
                 {
@@ -1233,10 +1241,7 @@ impl Checker<'_> {
     }
 
     fn eval_index(&mut self, base: &Expr, index: &Expr, span: Span, scope: &Scope) -> MetaVal {
-        let prev_proj = self.in_projection_base;
-        self.in_projection_base = true;
-        let base_res = self.eval_expr(base, scope, None);
-        self.in_projection_base = prev_proj;
+        let base_res = self.with_projection_base(true, |this| this.eval_expr(base, scope, None));
 
         let base_val = match base_res {
             MetaVal::LogicVal(v) => v,
@@ -1250,12 +1255,9 @@ impl Checker<'_> {
                 return MetaVal::Invalid;
             }
         };
-        let prev_lhs = self.in_assign_lhs;
-        self.in_projection_base = false;
-        self.in_assign_lhs = false;
-        let idx_res = self.eval_expr(index, scope, None);
-        self.in_projection_base = prev_proj;
-        self.in_assign_lhs = prev_lhs;
+        let idx_res = self.with_projection_base(false, |this| {
+            this.with_assign_lhs(false, |this| this.eval_expr(index, scope, None))
+        });
         let idx = match idx_res {
             MetaVal::UInt(n) => n,
             MetaVal::Invalid => return MetaVal::Invalid,
@@ -1305,10 +1307,7 @@ impl Checker<'_> {
         span: Span,
         scope: &Scope,
     ) -> MetaVal {
-        let prev_proj = self.in_projection_base;
-        self.in_projection_base = true;
-        let base_res = self.eval_expr(base, scope, None);
-        self.in_projection_base = prev_proj;
+        let base_res = self.with_projection_base(true, |this| this.eval_expr(base, scope, None));
 
         let base_val = match base_res {
             MetaVal::LogicVal(v) => v,
@@ -1353,13 +1352,10 @@ impl Checker<'_> {
         let mut total_w = self.ctx.int_val(0);
         let mut resolved_ranges: Vec<(IntExpr, IntExpr)> = Vec::with_capacity(ranges.len());
 
-        let prev_lhs = self.in_assign_lhs;
         for range in ranges {
-            self.in_projection_base = false;
-            self.in_assign_lhs = false;
-            let start_res = self.eval_expr(&range.msb, scope, None);
-            self.in_projection_base = prev_proj;
-            self.in_assign_lhs = prev_lhs;
+            let start_res = self.with_projection_base(false, |this| {
+                this.with_assign_lhs(false, |this| this.eval_expr(&range.msb, scope, None))
+            });
             let start = match start_res {
                 MetaVal::UInt(n) => n,
                 MetaVal::Invalid => return MetaVal::Invalid,
@@ -1381,11 +1377,9 @@ impl Checker<'_> {
             });
 
             if let Some(ref end_expr) = range.lsb {
-                self.in_projection_base = false;
-                self.in_assign_lhs = false;
-                let end_res = self.eval_expr(end_expr, scope, None);
-                self.in_projection_base = prev_proj;
-                self.in_assign_lhs = prev_lhs;
+                let end_res = self.with_projection_base(false, |this| {
+                    this.with_assign_lhs(false, |this| this.eval_expr(end_expr, scope, None))
+                });
                 let end = match end_res {
                     MetaVal::UInt(n) => n,
                     MetaVal::Invalid => return MetaVal::Invalid,
@@ -1421,7 +1415,7 @@ impl Checker<'_> {
 
         // When used on the LHS of an assignment, ranges within a single bit-select must
         // be pairwise disjoint (e.g., reject `assign x{3:0, 1:0} = ...`).
-        if self.in_assign_lhs && resolved_ranges.len() > 1 {
+        if self.logic_ctx.in_assign_lhs && resolved_ranges.len() > 1 {
             let mut reported_overlap = false;
             for i in 0..resolved_ranges.len() {
                 for j in (i + 1)..resolved_ranges.len() {
@@ -2020,67 +2014,35 @@ impl Checker<'_> {
         }
     }
 
-    fn eval_if_expr(
+    /// Evaluates an `if` condition expression (shared between expression and statement forms).
+    pub(crate) fn resolve_if_condition(
         &mut self,
         cond_expr: &Expr,
-        then_expr: &Expr,
-        else_expr: Option<&Expr>,
-        span: Span,
         scope: &Scope,
-        expected_ty: Option<&LogicTy>,
-    ) -> MetaVal {
+        collect_reads: bool,
+    ) -> ResolvedIfCond {
         let one_bit = LogicTy::Bits(self.ctx.int_val(1));
-        let cond = self.eval_expr(cond_expr, scope, Some(&one_bit));
-
-        // Compile-time Bool conditional
-        if let MetaVal::Bool(b) = cond {
-            if let Some(true) = b.as_bool() {
-                return self.eval_expr(then_expr, scope, expected_ty);
-            }
-            if let Some(false) = b.as_bool() {
-                return match else_expr {
-                    Some(e) => self.eval_expr(e, scope, expected_ty),
-                    None => MetaVal::Void,
-                };
-            }
-            let tv = self.with_solver_scope(|this| {
-                this.solver.assert(&b);
-                this.eval_expr(then_expr, scope, expected_ty)
-            });
-            let Some(else_e) = else_expr else {
-                return MetaVal::Void;
-            };
-            let ev = self.with_solver_scope(|this| {
-                this.solver.assert(&b.not());
-                this.eval_expr(else_e, scope, expected_ty)
-            });
-            return match (tv, ev) {
-                (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
-                    let ty = self.join_branch_types(&t.ty, &e.ty, span);
-                    let timing = self.join_timings(&t.timing, &e.timing, span);
-                    MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+        let (cond, cond_reads) = if collect_reads {
+            self.collect_comb_reads(|this| this.eval_expr(cond_expr, scope, Some(&one_bit)))
+        } else {
+            (self.eval_expr(cond_expr, scope, Some(&one_bit)), Vec::new())
+        };
+        match cond {
+            MetaVal::Bool(b) => {
+                if let Some(v) = b.as_bool() {
+                    ResolvedIfCond::ConstBool(v)
+                } else {
+                    ResolvedIfCond::SymbolicBool(b)
                 }
-                (MetaVal::UInt(t), MetaVal::UInt(e)) => MetaVal::UInt(b.ite_int(&t, &e).simplify()),
-                (MetaVal::Bool(t), MetaVal::Bool(e)) => MetaVal::Bool(b.ite_bool(&t, &e).simplify()),
-                (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
-                (a, c) => {
-                    self.emit_error(
-                        "type_mismatch",
-                        span,
-                        format!(
-                            "Incompatible `if` branch kinds `{}` and `{}`.",
-                            a.kind_name(),
-                            c.kind_name()
-                        ),
-                    );
-                    MetaVal::Invalid
+            }
+            MetaVal::LogicVal(val) => {
+                self.require_one_bit_condition(&val.ty, cond_expr.span());
+                ResolvedIfCond::Logic {
+                    val: Box::new(val),
+                    reads: cond_reads,
                 }
-            };
-        }
-
-        let cond_val = match cond {
-            MetaVal::LogicVal(v) => v,
-            MetaVal::Invalid => return MetaVal::Invalid,
+            }
+            MetaVal::Invalid => ResolvedIfCond::Invalid,
             other => {
                 self.emit_error(
                     "type_mismatch",
@@ -2090,10 +2052,133 @@ impl Checker<'_> {
                         other.kind_name()
                     ),
                 );
-                return MetaVal::Invalid;
+                ResolvedIfCond::Invalid
+            }
+        }
+    }
+
+    /// Evaluates a `case` scrutinee expression (shared between expression and statement forms).
+    pub(crate) fn resolve_case_scrutinee(
+        &mut self,
+        scrutinee_expr: &Expr,
+        scope: &Scope,
+        collect_reads: bool,
+    ) -> Option<(LogicValInfo, Vec<AssignPath>)> {
+        let (scr_res, scr_reads) = if collect_reads {
+            self.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
+        } else {
+            (self.eval_expr(scrutinee_expr, scope, None), Vec::new())
+        };
+        match scr_res {
+            MetaVal::LogicVal(v) => Some((v, scr_reads)),
+            MetaVal::Invalid => None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    scrutinee_expr.span(),
+                    format!(
+                        "`case` scrutinee must be a logic value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// Evaluates a `match` scrutinee expression and resolves its matchable variants
+    /// (shared between expression and statement forms).
+    pub(crate) fn resolve_match_scrutinee(
+        &mut self,
+        scrutinee_expr: &Expr,
+        scope: &Scope,
+        collect_reads: bool,
+    ) -> Option<(LogicValInfo, Vec<MatchVariantInfo>, Vec<AssignPath>)> {
+        let (scr_res, scr_reads) = if collect_reads {
+            self.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
+        } else {
+            (self.eval_expr(scrutinee_expr, scope, None), Vec::new())
+        };
+        let scrutinee = match scr_res {
+            MetaVal::LogicVal(v) => v,
+            MetaVal::Invalid => return None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    scrutinee_expr.span(),
+                    format!(
+                        "`match` scrutinee must be a union or `Option` logic value, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return None;
             }
         };
-        self.require_one_bit_condition(&cond_val.ty, cond_expr.span());
+        let variants = self.get_matchable_variants(&scrutinee.ty, scrutinee_expr.span())?;
+        Some((scrutinee, variants, scr_reads))
+    }
+
+    fn eval_if_expr(
+        &mut self,
+        cond_expr: &Expr,
+        then_expr: &Expr,
+        else_expr: Option<&Expr>,
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let cond_val = match self.resolve_if_condition(cond_expr, scope, false) {
+            ResolvedIfCond::ConstBool(true) => {
+                return self.eval_expr(then_expr, scope, expected_ty);
+            }
+            ResolvedIfCond::ConstBool(false) => {
+                return match else_expr {
+                    Some(e) => self.eval_expr(e, scope, expected_ty),
+                    None => MetaVal::Void,
+                };
+            }
+            ResolvedIfCond::SymbolicBool(b) => {
+                let tv = self.with_solver_scope(|this| {
+                    this.solver.assert(&b);
+                    this.eval_expr(then_expr, scope, expected_ty)
+                });
+                let Some(else_e) = else_expr else {
+                    return MetaVal::Void;
+                };
+                let ev = self.with_solver_scope(|this| {
+                    this.solver.assert(&b.not());
+                    this.eval_expr(else_e, scope, expected_ty)
+                });
+                return match (tv, ev) {
+                    (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
+                        let ty = self.join_branch_types(&t.ty, &e.ty, span);
+                        let timing = self.join_timings(&t.timing, &e.timing, span);
+                        MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+                    }
+                    (MetaVal::UInt(t), MetaVal::UInt(e)) => {
+                        MetaVal::UInt(b.ite_int(&t, &e).simplify())
+                    }
+                    (MetaVal::Bool(t), MetaVal::Bool(e)) => {
+                        MetaVal::Bool(b.ite_bool(&t, &e).simplify())
+                    }
+                    (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+                    (a, c) => {
+                        self.emit_error(
+                            "type_mismatch",
+                            span,
+                            format!(
+                                "Incompatible `if` branch kinds `{}` and `{}`.",
+                                a.kind_name(),
+                                c.kind_name()
+                            ),
+                        );
+                        MetaVal::Invalid
+                    }
+                };
+            }
+            ResolvedIfCond::Logic { val, .. } => val,
+            ResolvedIfCond::Invalid => return MetaVal::Invalid,
+        };
 
         let Some(else_e) = else_expr else {
             self.emit_error(
@@ -2137,20 +2222,8 @@ impl Checker<'_> {
         scope: &Scope,
         expected_ty: Option<&LogicTy>,
     ) -> MetaVal {
-        let scrutinee = match self.eval_expr(scrutinee_expr, scope, None) {
-            MetaVal::LogicVal(v) => v,
-            MetaVal::Invalid => return MetaVal::Invalid,
-            other => {
-                self.emit_error(
-                    "type_mismatch",
-                    scrutinee_expr.span(),
-                    format!(
-                        "`case` scrutinee must be a logic value, got `{}`.",
-                        other.kind_name()
-                    ),
-                );
-                return MetaVal::Invalid;
-            }
+        let Some((scrutinee, _)) = self.resolve_case_scrutinee(scrutinee_expr, scope, false) else {
+            return MetaVal::Invalid;
         };
 
         let mut case_state = CaseCheckState::default();
@@ -2384,23 +2457,8 @@ impl Checker<'_> {
         scope: &Scope,
         expected_ty: Option<&LogicTy>,
     ) -> MetaVal {
-        let scrutinee = match self.eval_expr(scrutinee_expr, scope, None) {
-            MetaVal::LogicVal(v) => v,
-            MetaVal::Invalid => return MetaVal::Invalid,
-            other => {
-                self.emit_error(
-                    "type_mismatch",
-                    scrutinee_expr.span(),
-                    format!(
-                        "`match` scrutinee must be a union or `Option` logic value, got `{}`.",
-                        other.kind_name()
-                    ),
-                );
-                return MetaVal::Invalid;
-            }
-        };
-
-        let Some(variants) = self.get_matchable_variants(&scrutinee.ty, scrutinee_expr.span())
+        let Some((scrutinee, variants, _)) =
+            self.resolve_match_scrutinee(scrutinee_expr, scope, false)
         else {
             return MetaVal::Invalid;
         };
@@ -2619,41 +2677,40 @@ impl Checker<'_> {
         // 1. Validate external capture targets (`#[out, ...]`).
         let mut external_assigns: Vec<AssignPath> = Vec::new();
         let mut external_assign_spans: Vec<Span> = Vec::new();
-        let prev_in_lhs = self.in_assign_lhs;
-        self.in_assign_lhs = true;
-        for cap_expr in assigns {
-            match self.eval_expr(cap_expr, scope, None) {
-                MetaVal::LogicVal(lv) => {
-                    if let Some(path) = lv.assign_path {
-                        external_assigns.push(path);
-                        external_assign_spans.push(cap_expr.span());
-                    } else {
-                        self.emit_error(
-                            "unassignable_target",
+        self.with_assign_lhs(true, |this| {
+            for cap_expr in assigns {
+                match this.eval_expr(cap_expr, scope, None) {
+                    MetaVal::LogicVal(lv) => {
+                        if let Some(path) = lv.assign_path {
+                            external_assigns.push(path);
+                            external_assign_spans.push(cap_expr.span());
+                        } else {
+                            this.emit_error(
+                                "unassignable_target",
+                                cap_expr.span(),
+                                "Captured target in logic function `#[...]` is not assignable.",
+                            );
+                        }
+                    }
+                    MetaVal::Invalid => {}
+                    other => {
+                        this.emit_error(
+                            "type_mismatch",
                             cap_expr.span(),
-                            "Captured target in logic function `#[...]` is not assignable.",
+                            format!(
+                                "Logic function capture must be a logic value, got `{}`.",
+                                other.kind_name()
+                            ),
                         );
                     }
                 }
-                MetaVal::Invalid => {}
-                other => {
-                    self.emit_error(
-                        "type_mismatch",
-                        cap_expr.span(),
-                        format!(
-                            "Logic function capture must be a logic value, got `{}`.",
-                            other.kind_name()
-                        ),
-                    );
-                }
             }
-        }
-        self.in_assign_lhs = prev_in_lhs;
+        });
 
         // 2. Resolve input parameters and bind in body scope.
         // Capture `min_local_sid` BEFORE creating parameter IDs so `is_external_to_logic_fn`
         // distinguishes outer captures from function parameters and body locals.
-        let min_local_sid = self.next_signal_id;
+        let min_local_sid = self.ids.peek_next_signal_id();
         let mut fn_scope = scope.child();
         let mut resolved_inputs = Vec::with_capacity(inputs.len());
         let mut seen_params = HashSet::new();
@@ -2748,41 +2805,24 @@ impl Checker<'_> {
             )
         });
 
-        let prev_in_logic = self.in_logic_block;
-        let prev_seq_clock = self.active_seq_clock.take();
-        let prev_comb_reads = self.active_comb_reads.replace(CombReadState::default());
-        let prev_guards = std::mem::take(&mut self.active_guard_timings);
-        let prev_guard_reads = std::mem::take(&mut self.active_guard_reads);
-        let prev_comb_edges = std::mem::take(&mut self.active_comb_edges);
-        let prev_comb_sink = self.comb_read_sink.take();
-        let prev_capture = self.active_logic_fn_capture.replace(
-            crate::types::LogicFnCaptureState {
-                min_local_sid,
-                assigns: Vec::new(),
-                reads: Vec::new(),
+        let prev_comb_edges = std::mem::take(&mut self.mod_ctx.comb_edges);
+        let (mut body_tracker, finished_logic) = self.with_logic_block_ctx(
+            crate::context::LogicBlockCtx::for_logic_fn(min_local_sid),
+            |this| {
+                this.check_logic_block_expr(
+                    body,
+                    &fn_scope,
+                    LogicMode::Comb,
+                    ret_target.as_ref(),
+                    &AssignTracker::new(),
+                )
             },
         );
-        self.in_logic_block = true;
-        let mut body_tracker = self.check_logic_block_expr(
-            body,
-            &fn_scope,
-            LogicMode::Comb,
-            ret_target.as_ref(),
-            &AssignTracker::new(),
-        );
-        self.in_logic_block = prev_in_logic;
-        self.active_seq_clock = prev_seq_clock;
-        self.active_comb_reads = prev_comb_reads;
-        self.active_guard_timings = prev_guards;
-        self.active_guard_reads = prev_guard_reads;
-        self.active_comb_edges = prev_comb_edges;
-        self.comb_read_sink = prev_comb_sink;
-        let (external_assign_timings, external_reads) = self
+        self.mod_ctx.comb_edges = prev_comb_edges;
+        let (external_assign_timings, external_reads) = finished_logic
             .active_logic_fn_capture
-            .take()
             .map(|cap| (cap.assigns, cap.reads))
             .unwrap_or_default();
-        self.active_logic_fn_capture = prev_capture;
 
         if let Some(ref rt) = ret_target
             && let Some(ref path) = rt.assign_path
@@ -2972,7 +3012,7 @@ impl Checker<'_> {
         if lv.ty == LogicTy::Clock {
             return;
         }
-        let Some(ref seq_clk) = self.active_seq_clock else {
+        let Some(ref seq_clk) = self.logic_ctx.active_seq_clock else {
             return;
         };
         if let Some(sig_clk) = lv.timing.clock_domain()
