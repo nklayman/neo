@@ -28,4 +28,4 @@ pub enum State {
 
 ## Elaboration & Code Generation
 
-In `neo-ir`, SystemVerilog, and FIRRTL, enum signals lower to packed bit vectors of width `State.width`, and variant references lower to sized constant literals (binary literals such as `2'b00`, `2'b01`, `2'b10` for widths `<= 16`, and hexadecimal literals for wider enums).
+In `neo-ir`, SystemVerilog, and FIRRTL, enum signals lower to packed bit vectors of width `State.width`, and variant references lower to sized constant bit literals.

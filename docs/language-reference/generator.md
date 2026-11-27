@@ -4,7 +4,7 @@ When `neo check` reports zero errors, `neo build` runs the monomorphizing elabor
 
 ## Monomorphizing Elaboration (`neo-elab`)
 
-1. **Entry Points**: The elaborator finds all `@top` modules in the entry file (or the single module specified via `--top <MODULE>`). A `@top` module may take zero or more `Timing` parameters (such as `@top module Top(t: Timing)` or `@top module Dual(t_a: Timing, t_b: Timing)`).
+1. **Entry Points**: The elaborator finds all `@top` modules in the entry file (or the single module specified via `--top <MODULE>`). A `@top` module may take any number of `Timing` parameters, and no other parameter types (such as `@top module Top`, `@top module Top(t: Timing)`, or `@top module Dual(t_a: Timing, t_b: Timing)`).
 2. **Specialization & Caching**: Every module instantiation `mod u = Sub(arg0, arg1, ...)` evaluates its compile-time arguments concretely and caches the resulting IR module keyed by `(file_id, item_idx, concrete_args)`. Identical specializations share a single generated module definition; distinct parameter sets receive deterministic mangled names.
 3. **Type Flattening (LSB-First)**: Composite types (`Struct`, `Tuple`, `Array`, `Union`, `Option`) are lowered to concrete packed bit vectors with well-defined bit slices:
    - `Struct`, `Tuple`, `Array`: **LSB-first** (`field_0` / `.0` / `[0]` at bit `0`).

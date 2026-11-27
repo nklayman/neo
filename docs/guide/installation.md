@@ -111,7 +111,7 @@ The VS Code extension launches `neo lsp` automatically and provides:
 
 ## Compilation Pipeline
 
-Every `neo build` runs through four clean stages:
+Every `neo build` runs through a staged pipeline:
 
 ```
 .neo sources (+ neo.toml)

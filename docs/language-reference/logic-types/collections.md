@@ -20,7 +20,7 @@ This page specifies Neo's remaining built-in composite logic types, `Clock`, uni
 
 ## `Tuple(T0, T1, ...)`
 
-- **Constructor**: `Tuple(T0: LogicType, T1: LogicType, ...)` (0 or more element types).
+- **Constructor**: `Tuple(T0: LogicType, T1: LogicType, ...)` (any number of element types, including empty `Tuple()`).
 - **Bit layout (LSB-first)**: Element `.0` sits at bit `0`, element `.1` immediately above it, etc. Total width is `sum(Ti.width)`.
 - **Literals**: `(e0, e1, ...)`; timing is the LUB of all element timings.
 - **Element access**: `tup.0`, `tup.1`, ... (bounds-checked at compile time). Projects `AssignPath` (`AssignStep::TupleIndex`) for independent element assignment.

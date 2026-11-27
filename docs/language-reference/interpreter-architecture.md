@@ -26,7 +26,7 @@ Neo is implemented as a modular Rust compiler and Language Server workspace. Rat
 | Crate | Responsibility |
 | --- | --- |
 | `neo-diag` | Unified diagnostics, UTF-8 byte spans, `relatedInformation` labels, and ANSI CLI rendering |
-| `neo-syntax` | UTF-8 lexer (24 keywords, 23 operators, 16 symbols), error-recovering parser, and AST |
+| `neo-syntax` | UTF-8 lexer, error-recovering partial-order precedence parser, and AST |
 | `neo-z3` | Safe RAII wrapper over `z3-sys` providing symbolic integer/boolean expressions, solver scopes, and `clog2` axioms |
 | `neo-workspace` | `SourceProvider` abstraction (physical + in-memory LSP overlay), `neo.toml` manifests, `import` path resolution, and reverse-dependency tracking |
 | `neo-check` | Unified symbolic type, bit-width, array/slice bounds, timing, clock-domain, single-assignment, exhaustiveness, and undriven-sink checker |
@@ -34,9 +34,9 @@ Neo is implemented as a modular Rust compiler and Language Server workspace. Rat
 | `neo-elab` | Concrete compile-time evaluator and monomorphizer lowering checked `@top` hierarchies into verified `neo-ir` |
 | `neo-sv` | Human-readable SystemVerilog emitter (`--format sv`) and Dart ROHD `ExternalSystemVerilogModule` stub generator (`--format rohd-stub`) |
 | `neo-firrtl` | FIRRTL 3.3.0 circuit emitter (`--format firrtl`) with partial-LValue bit splitting for CIRCT (`firtool`) |
-| `neo-cli` | Unified `neo` binary providing `neo check`, `neo build`, and `neo lsp` |
+| `neo-cli` | Unified `neo` binary providing CLI commands (`neo init`, `neo check`, `neo build`) and the integrated LSP server (`neo lsp`) |
 
-## Why a Two-Stage Symbolic + Concrete Architecture?
+## Why a Symbolic + Concrete Architecture?
 
 1. **Symbolic Frontend (`neo-check`)**: Every module, struct, union, and interface is checked *once* in topological file order by instantiating its parameters as symbolic Z3 constants constrained by their types (`UInt >= 0`, `Pos >= 1`, `where` invariants). Checking scales linearly with the codebase and guarantees that any valid instantiation is well-typed, in-bounds, latch-free, and timing/CDC-sound.
 2. **Monomorphizing Elaborator (`neo-elab`)**: Starting from `@top` modules in the entry file, the elaborator evaluates all compile-time parameters concretely, caches specializations by `(file, item, concrete_args)`, flattens aggregate types with deterministic LSB-first layouts, and emits verified Concrete HW-IR (`neo-ir`).

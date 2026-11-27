@@ -47,7 +47,7 @@ comb {
 }
 ```
 
-Neo enforces three strict safety rules in `comb` blocks:
+Neo enforces strict safety rules in `comb` blocks:
 
 1. **Single assignment**: Every signal (or disjoint struct field / tuple element / bit slice / array index) may be assigned at most once across the module. Double-driving any signal is a compile-time error (`multi_assignment`).
 2. **Consistent branch assignments (latch prevention)**: Every branch of an `if`, `case`, or `match` inside `comb` must assign the exact same set of signals, and every `if` inside `comb` must have an `else` branch. Missing assignments in a branch are rejected (`inconsistent_conditional_assignments`), guaranteeing latch-free combinational hardware.

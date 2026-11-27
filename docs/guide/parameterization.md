@@ -4,7 +4,7 @@ Modules, structs, unions, and interfaces can all be parameterized at compile tim
 
 ## Compile-Time Parameter Types
 
-Declarations accept parameters of five compile-time meta types:
+Declarations accept parameters of the following compile-time meta types:
 
 | Parameter Type | Meaning | Typical Uses |
 | --- | --- | --- |

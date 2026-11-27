@@ -23,7 +23,6 @@ export default defineConfig({
           items: [
             { text: 'Introduction', link: '/guide/' },
             { text: 'Installation & CLI', link: '/guide/installation' },
-            { text: 'Projects & Imports', link: '/guide/projects-and-imports' },
           ]
         },
         {
@@ -38,6 +37,7 @@ export default defineConfig({
             { text: 'Arrays & Tuples', link: '/guide/arrays-and-tuples' },
             { text: 'Parameterization', link: '/guide/parameterization' },
             { text: 'Interfaces & Decoupled', link: '/guide/decoupled' },
+            { text: 'Projects & Imports', link: '/guide/projects-and-imports' },
           ]
         },
       ],

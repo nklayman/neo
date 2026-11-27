@@ -39,7 +39,7 @@ module Adder(width: Pos, t: Timing) {
 
 Modules annotated with `@top` in the entry file serve as elaboration roots:
 
-- A `@top` module may take either **zero parameters** or a **single `Timing` parameter** (e.g., `module Top(t: Timing)`).
+- A `@top` module may take any number of **`Timing` parameters**, and no other parameter types (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(t_a: Timing, t_b: Timing)`).
 - Non-`@top` modules may take any number of parameters (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`), optionally constrained with `where` invariants. See [Parameterization](/guide/parameterization).
 
 ## Ports and Default Types
