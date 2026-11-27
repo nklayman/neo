@@ -3034,7 +3034,132 @@ module CasePatternCdc {
     );
 }
 
+#[test]
+fn clog2_symbolic_bounds_and_doubling_proven() {
+    let checked = check_single(
+        r#"
+module Clog2Proofs(n: Pos, m: Pos)
+  where n: n >= 4, m: m >= n {
+  input idx: Bits(clog2(n)),
+  input wide_in: Bits(clog2(n) + 1),
+  input m_idx: Bits(clog2(m)),
+  output lo2: Bits(2),
+  output wide: Bits(clog2(2 * n)),
+  output narrowed: Bits(clog2(n)),
+} {
+  assign lo2 = idx{1:0};
+  assign wide = wide_in;
+  assign narrowed = m_idx{clog2(n) - 1 : 0};
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.is_empty(),
+        "expected symbolic clog2 threshold, monotonicity & doubling proofs to succeed, got: {:?}",
+        checked.diagnostics
+    );
+}
 
+#[test]
+fn flattened_interface_port_collision_rejected() {
+    let checked = check_single(
+        r#"
+interface Handshake {
+  input data: Bits(8),
+  output ready: Bits(1),
+}
 
+module CollideScalar {
+  provides h: Handshake,
+  input h_ready: Bits(1),
+} {
+  assign h.data = 0#8;
+}
 
+interface InnerA {
+  input b_c: Bits(1),
+}
+
+interface InnerB {
+  input c: Bits(1),
+}
+
+module CollideTwoIntfs {
+  consumes a: InnerA,
+  consumes a_b: InnerB,
+} {}
+"#,
+    );
+    let dup_diags: Vec<_> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "duplicate_port_name")
+        .collect();
+    assert_eq!(
+        dup_diags.len(),
+        2,
+        "expected two duplicate_port_name diagnostics, got: {:?}",
+        checked.diagnostics
+    );
+    assert!(
+        dup_diags.iter().all(|d| !d.related.is_empty()),
+        "expected related location pointing to first port, got: {:?}",
+        dup_diags
+    );
+}
+
+#[test]
+fn clock_id_propagates_through_assign_for_cdc() {
+    let ok = check_single(
+        r#"
+module ClkAssignOk {
+  input clk_a: Clock,
+  input d_a(Dynamic(clk_a)): Int(8),
+  output q1(Dynamic(clk_a)): Int(8),
+  output q2(Dynamic(clk_a)): Int(8),
+} {
+  logic c1: Clock;
+  assign c1 = clk_a;
+  seq c1 {
+    q1 = d_a;
+  }
+
+  logic c2: Clock;
+  assign {
+    c2 = clk_a;
+  }
+  seq c2 {
+    q2 = d_a;
+  }
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected clock_id propagated through assign to pass CDC, got: {:?}",
+        ok.diagnostics
+    );
+
+    let bad = check_single(
+        r#"
+module ClkAssignBad {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input d_b(Dynamic(clk_b)): Int(8),
+  output q(Dynamic(clk_a)): Int(8),
+} {
+  logic c2: Clock;
+  assign c2 = clk_a;
+  seq c2 {
+    q = d_b;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad).contains(&"clock_domain_mismatch"),
+        "expected clock_domain_mismatch when reading clk_b signal under assigned clk_a alias, got: {:?}",
+        bad.diagnostics
+    );
+}
 

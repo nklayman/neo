@@ -396,6 +396,7 @@ impl Checker<'_> {
             // undriven-sink warnings (Q13).
             let prev_sinks = std::mem::take(&mut this.active_module_sinks);
             let mut seen_io: HashMap<String, Span> = HashMap::new();
+            let mut seen_flat_ports: HashMap<String, (Span, String)> = HashMap::new();
             let mut io_summaries: Vec<String> = Vec::new();
 
             for io in &decl.io {
@@ -425,6 +426,24 @@ impl Checker<'_> {
                         ty,
                         ..
                     } => {
+                        if let Some((prev_span, prev_origin)) = seen_flat_ports.get(&name.name) {
+                            this.diagnostics.push(
+                                Diagnostic::error(
+                                    "duplicate_port_name",
+                                    name.span,
+                                    format!(
+                                        "Port `{}` collides with flattened {prev_origin} on module `{}`.",
+                                        name.name, decl.name.name
+                                    ),
+                                )
+                                .with_related(*prev_span, format!("first declared as {prev_origin} here")),
+                            );
+                        } else {
+                            seen_flat_ports.insert(
+                                name.name.clone(),
+                                (name.span, format!("port `{}`", name.name)),
+                            );
+                        }
                         let t = this.resolve_timing_expr(timing, &mod_scope);
                         let lty = this.resolve_logic_type_opt(ty.as_ref(), &mod_scope);
                         let dir = if *is_output { "output" } else { "input" };
@@ -519,6 +538,23 @@ impl Checker<'_> {
                         io_summaries.push(format!("{dir} {}: {intf_ty_str}", name.name));
                         for fname in &inst.field_order {
                             let finfo = &inst.fields[fname];
+                            let flat_name = format!("{}_{}", name.name, finfo.name);
+                            let origin = format!("interface field `{}.{}`", name.name, finfo.name);
+                            if let Some((prev_span, prev_origin)) = seen_flat_ports.get(&flat_name) {
+                                this.diagnostics.push(
+                                    Diagnostic::error(
+                                        "duplicate_port_name",
+                                        name.span,
+                                        format!(
+                                            "Flattened port `{flat_name}` from {origin} collides with {prev_origin} on module `{}`.",
+                                            decl.name.name
+                                        ),
+                                    )
+                                    .with_related(*prev_span, format!("first declared as {prev_origin} here")),
+                                );
+                            } else {
+                                seen_flat_ports.insert(flat_name, (name.span, origin));
+                            }
                             if inst.field_is_assignable(finfo) {
                                 this.active_module_sinks.push(ModuleSink {
                                     display_name: format!("{}.{}", name.name, finfo.name),
@@ -1527,9 +1563,7 @@ impl Checker<'_> {
                 self.active_comb_reads = prev_comb_reads;
                 self.active_guard_timings = prev_guards;
                 let mut merged = outer;
-                for path in block_assigns.assigned_paths() {
-                    self.record_module_assign(path.clone(), body.span(), &mut merged);
-                }
+                self.merge_block_assigns(&block_assigns, body.span(), &mut merged);
                 self.active_module_assigns = Some(merged);
             }
 
@@ -1552,9 +1586,7 @@ impl Checker<'_> {
                 self.active_guard_timings = prev_guards;
                 self.in_logic_block = prev_in;
                 let mut merged = outer;
-                for path in block_assigns.assigned_paths() {
-                    self.record_module_assign(path.clone(), body.span(), &mut merged);
-                }
+                self.merge_block_assigns(&block_assigns, body.span(), &mut merged);
                 self.active_module_assigns = Some(merged);
             }
 
@@ -1812,7 +1844,7 @@ impl Checker<'_> {
     fn check_single_assign(
         &mut self,
         expr: &Expr,
-        scope: &Scope,
+        scope: &mut Scope,
         tracker: &mut AssignTracker,
     ) {
         let Expr::Assign { lhs, rhs, span } = expr else {
@@ -1863,6 +1895,15 @@ impl Checker<'_> {
             MetaVal::LogicVal(rv) => {
                 self.check_logic_assignable(&rv.ty, &target.ty, rhs.span());
                 self.check_timing_assignable(&target.timing, &rv.timing, rhs.span());
+                // Propagate clock identity through `assign c2 = clk_a;` just like `logic c2: Clock = clk_a;`.
+                if target.ty == LogicTy::Clock
+                    && let Some(rv_cid) = rv.clock_id
+                    && let Expr::Ident(lhs_ident) = lhs.as_ref()
+                    && let Some(binding) = scope.lookup_mut(&lhs_ident.name)
+                    && let MetaVal::LogicVal(ref mut lv) = binding.val
+                {
+                    lv.clock_id = Some(rv_cid);
+                }
             }
             MetaVal::Invalid => {}
             other => {
@@ -1883,26 +1924,26 @@ impl Checker<'_> {
     fn check_assign_block(
         &mut self,
         block: &BlockExpr,
-        scope: &Scope,
+        scope: &mut Scope,
         tracker: &mut AssignTracker,
     ) {
-        let mut child = scope.child();
+        scope.push_frame();
         let mut local_ids = Vec::new();
         let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
         for stmt in &block.stmts {
             match stmt {
                 Stmt::ExprStmt { expr, .. } => {
-                    self.check_single_assign(expr, &child, tracker);
+                    self.check_single_assign(expr, scope, tracker);
                 }
                 Stmt::Let { name, expr, .. } => {
-                    let v = self.eval_expr(expr, &child, None);
+                    let v = self.eval_expr(expr, scope, None);
                     if let MetaVal::Timing(ref tv) = v {
                         self.record_trigger_name(tv, &name.name);
                     }
                     self.record_meta_val_hover(name.span, &name.name, &v);
                     self.record_type_inlay_hint(name.span, &v);
                     self.record_dot_target(name.span, &v);
-                    child.insert(name.name.clone(), v, Some(name.span));
+                    scope.insert(name.name.clone(), v, Some(name.span));
                 }
                 Stmt::LogicDecl {
                     name,
@@ -1917,7 +1958,7 @@ impl Checker<'_> {
                         ty.as_ref(),
                         init.as_ref(),
                         *span,
-                        &mut child,
+                        scope,
                         tracker,
                         false,
                     ) {
@@ -1944,7 +1985,7 @@ impl Checker<'_> {
             }
         }
         if let Some(ref tail) = block.tail {
-            self.check_single_assign(tail, &child, tracker);
+            self.check_single_assign(tail, scope, tracker);
         }
         for (lname, lty, sid, lspan) in uninit_locals {
             let root = AssignRoot::Signal {
@@ -1969,6 +2010,7 @@ impl Checker<'_> {
         for sid in local_ids {
             tracker.remove_signal_root(sid);
         }
+        scope.pop_frame();
     }
 
     fn record_module_assign(
@@ -1999,6 +2041,44 @@ impl Checker<'_> {
                     ),
                 );
             }
+        }
+    }
+
+    fn merge_block_assigns(
+        &mut self,
+        block_assigns: &AssignTracker,
+        span: Span,
+        outer: &mut AssignTracker,
+    ) {
+        // Check each path written by this block against prior module-level assignments (`outer`)
+        // without flagging mutually-exclusive branch paths from the same block against each other.
+        for path in block_assigns.assigned_paths() {
+            match outer.check_conflict(path, &self.solver) {
+                AssignOutcome::Ok => {}
+                AssignOutcome::Conflict => {
+                    self.emit_error(
+                        "multi_assignment",
+                        span,
+                        format!(
+                            "Signal `{}` may have already been assigned.",
+                            path.display_name()
+                        ),
+                    );
+                }
+                AssignOutcome::SolverUnknown => {
+                    self.emit_error(
+                        "solver_unknown",
+                        span,
+                        format!(
+                            "Z3 solver could not prove `{}` is disjoint from prior assignments.",
+                            path.display_name()
+                        ),
+                    );
+                }
+            }
+        }
+        for path in block_assigns.assigned_paths() {
+            outer.insert_unchecked(path.clone(), &self.solver);
         }
     }
 
@@ -2258,8 +2338,8 @@ impl Checker<'_> {
                                 None,
                                 &combined_prior,
                             );
+                            self.merge_block_assigns(&stmt_assigns, *span, &mut block_tracker);
                             for path in stmt_assigns.assigned_paths() {
-                                self.record_module_assign(path.clone(), *span, &mut block_tracker);
                                 combined_prior.insert_unchecked(path.clone(), &self.solver);
                             }
                         }
@@ -2269,9 +2349,7 @@ impl Checker<'_> {
                 if let Some(ref tail) = block.tail {
                     let tail_assigns =
                         self.check_logic_block_expr(tail, &child, mode, ret, &combined_prior);
-                    for path in tail_assigns.assigned_paths() {
-                        self.record_module_assign(path.clone(), tail.span(), &mut block_tracker);
-                    }
+                    self.merge_block_assigns(&tail_assigns, tail.span(), &mut block_tracker);
                 }
 
                 for (lname, lty, sid, lspan) in uninit_locals {
