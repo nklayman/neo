@@ -112,6 +112,7 @@ struct ModuleEmitter<'a> {
     split_plan: SplitPlan,
     node_counter: u32,
     negedge_clocks: HashMap<SignalId, String>,
+    expr_depth: usize,
 }
 
 impl<'a> ModuleEmitter<'a> {
@@ -166,6 +167,7 @@ impl<'a> ModuleEmitter<'a> {
             split_plan,
             node_counter: 0,
             negedge_clocks: HashMap::new(),
+            expr_depth: 0,
         }
     }
 
@@ -264,7 +266,12 @@ impl<'a> ModuleEmitter<'a> {
             .map(String::as_str)
             .unwrap_or("module_");
         let vis = if self.is_public { "public module" } else { "module" };
-        let _ = writeln!(out, "  {vis} {mod_name} :");
+        if let Some(loc) = self.design.module_locs.get(&self.module.id) {
+            let escaped = escape_firrtl_info(&loc.file);
+            let _ = writeln!(out, "  {vis} {mod_name} : @[{escaped} {}:{}]", loc.line, loc.col);
+        } else {
+            let _ = writeln!(out, "  {vis} {mod_name} :");
+        }
 
         // Emit ports (eliding zero-width ports).
         for port in &self.module.ports {
@@ -852,7 +859,32 @@ impl<'a> ModuleEmitter<'a> {
         if w == 0 {
             return Ok("UInt<1>(0)".to_string());
         }
+        if matches!(expr, Expr::Const(_) | Expr::Signal { .. }) {
+            return self.lower_expr_inner(expr, indent, out);
+        }
+        self.expr_depth += 1;
+        let depth = self.expr_depth;
+        let res = self.lower_expr_inner(expr, indent, out);
+        self.expr_depth -= 1;
+        let rendered = res?;
+        // Periodically hoist deep subexpressions into `node` bindings so FIRRTL trees stay shallow
+        // and `firtool` never hits recursion limits on long combinational chains.
+        if depth > 0 && depth.is_multiple_of(12) {
+            let pad = "  ".repeat(indent);
+            let node_name = self.fresh_node("_e_");
+            let _ = writeln!(out, "{pad}node {node_name} = {rendered}");
+            Ok(node_name)
+        } else {
+            Ok(rendered)
+        }
+    }
 
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expr,
+        indent: usize,
+        out: &mut String,
+    ) -> Result<String, FirrtlError> {
         match expr {
             Expr::Const(c) => self.format_bit_const(c),
             Expr::Signal { id, .. } => {
@@ -1028,20 +1060,62 @@ impl<'a> ModuleEmitter<'a> {
                 for elem in elements {
                     rendered.push(self.lower_expr(elem, indent, out)?);
                 }
-                let (mut acc, limit) = if *default_zero {
-                    (format!("UInt<{width}>(0)"), rendered.len())
-                } else {
-                    let last = rendered.pop().unwrap_or_else(|| format!("UInt<{width}>(0)"));
-                    (last, rendered.len())
-                };
-                for i in (0..limit).rev() {
-                    acc = format!(
-                        "mux(eq({idx}, UInt<{idx_w}>({i})), {}, {acc})",
-                        rendered[i]
-                    );
+                if rendered.is_empty() {
+                    return Ok(format!("UInt<{width}>(0)"));
                 }
-                Ok(acc)
+                let in_range_tree =
+                    self.build_balanced_select_mux(&idx, idx_w, &rendered, 0, indent, out);
+                let total_slots = if idx_w >= 32 {
+                    u64::MAX
+                } else {
+                    1u64 << idx_w
+                };
+                if *default_zero && (rendered.len() as u64) < total_slots {
+                    Ok(format!(
+                        "mux(lt({idx}, UInt<{idx_w}>({})), {in_range_tree}, UInt<{width}>(0))",
+                        rendered.len()
+                    ))
+                } else {
+                    Ok(in_range_tree)
+                }
             }
+        }
+    }
+
+    /// Emits a balanced binary `mux` tree over `elems[0..]` (covering indices `base..base+elems.len()`),
+    /// hoisting intermediate nodes so `firtool` never sees deep linear mux chains.
+    fn build_balanced_select_mux(
+        &mut self,
+        idx: &str,
+        idx_w: u32,
+        elems: &[String],
+        base: usize,
+        indent: usize,
+        out: &mut String,
+    ) -> String {
+        if elems.len() == 1 {
+            return elems[0].clone();
+        }
+        let mid = elems.len() / 2;
+        let pivot = base + mid;
+        if idx_w < usize::BITS && pivot >= (1usize << idx_w) {
+            return self.build_balanced_select_mux(idx, idx_w, &elems[..mid], base, indent, out);
+        }
+        let lo = self.build_balanced_select_mux(idx, idx_w, &elems[..mid], base, indent, out);
+        let hi = self.build_balanced_select_mux(idx, idx_w, &elems[mid..], pivot, indent, out);
+        let cond = if elems.len() == 2 {
+            format!("eq({idx}, UInt<{idx_w}>({base}))")
+        } else {
+            format!("lt({idx}, UInt<{idx_w}>({pivot}))")
+        };
+        let mux_expr = format!("mux({cond}, {lo}, {hi})");
+        if elems.len() >= 8 {
+            let pad = "  ".repeat(indent);
+            let node_name = self.fresh_node("_sel_");
+            let _ = writeln!(out, "{pad}node {node_name} = {mux_expr}");
+            node_name
+        } else {
+            mux_expr
         }
     }
 
@@ -1097,6 +1171,22 @@ fn clog2(n: u32) -> u32 {
     }
 }
 
+/// Escapes a filename for inclusion in a FIRRTL `@[file line:col]` info locator.
+fn escape_firrtl_info(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn firrtl_type(ty: &HwType, width: u32) -> String {
     match ty {
         HwType::Clock => "Clock".to_string(),
@@ -1105,13 +1195,16 @@ fn firrtl_type(ty: &HwType, width: u32) -> String {
 }
 
 fn fold_cat(parts: &[String]) -> String {
-    debug_assert!(!parts.is_empty());
-    let mut iter = parts.iter().rev();
-    let mut acc = iter.next().cloned().unwrap_or_else(|| "UInt<1>(0)".to_string());
-    for part in iter {
-        acc = format!("cat({part}, {acc})");
+    match parts.len() {
+        0 => "UInt<1>(0)".to_string(),
+        1 => parts[0].clone(),
+        n => {
+            let mid = n / 2;
+            let hi = fold_cat(&parts[..mid]);
+            let lo = fold_cat(&parts[mid..]);
+            format!("cat({hi}, {lo})")
+        }
     }
-    acc
 }
 
 fn bin_to_hex(bits: &str) -> String {

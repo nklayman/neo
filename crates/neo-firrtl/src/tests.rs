@@ -187,6 +187,7 @@ fn firrtl_primops_signed_shl_guard_comb_seq() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -313,6 +314,7 @@ fn firrtl_partial_lvalue_splitting_wire_port_and_reg() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -417,6 +419,7 @@ fn firrtl_comb_only_instances_and_select_without_clock() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -501,6 +504,7 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -608,6 +612,7 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -726,6 +731,7 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
@@ -736,4 +742,89 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
         wire_pos < node_pos && node_pos < reg_pos,
         "expected wire < negclk node < reg, got:\n{fir}"
     );
+}
+
+#[test]
+fn firrtl_balanced_select_cat_hoisting_and_source_locators() {
+    let mut deep_expr = Expr::Signal {
+        id: SignalId(1),
+        width: 8,
+    };
+    for _ in 0..30 {
+        deep_expr = Expr::Binary {
+            op: BinaryOp::BitXor,
+            lhs: Box::new(deep_expr),
+            rhs: Box::new(Expr::Const(BitConst::from_u128(1, 8))),
+            width: 8,
+        };
+    }
+
+    let select_elems: Vec<Expr> = (0..16)
+        .map(|i| Expr::Const(BitConst::from_u128(i as u128, 8)))
+        .collect();
+    let select_expr = Expr::Select {
+        index: Box::new(Expr::Signal {
+            id: SignalId(0),
+            width: 4,
+        }),
+        elements: select_elems,
+        default_zero: false,
+        width: 8,
+    };
+
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "BalancedTop".into(),
+        source_name: "BalancedTop".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "sel", PortDir::Input, false),
+            port(1, "x", PortDir::Input, false),
+            port(2, "y_deep", PortDir::Output, false),
+            port(3, "y_sel", PortDir::Output, false),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "sel", SignalKind::PortInput, HwType::Bits { width: 4 }),
+            sig(1, "x", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "y_deep", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(3, "y_sel", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(2) },
+                rhs: deep_expr,
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(3) },
+                rhs: select_expr,
+            },
+        ],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+    let mut locs = std::collections::BTreeMap::new();
+    locs.insert(
+        ModuleId(0),
+        neo_ir::IrLoc {
+            file: "src/balanced.neo".into(),
+            line: 12,
+            col: 1,
+        },
+    );
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: locs,
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
+    assert!(
+        fir.contains("public module BalancedTop : @[src/balanced.neo 12:1]"),
+        "{fir}"
+    );
+    assert!(fir.contains("node _e_"), "expected deep expr node hoisting:\n{fir}");
+    assert!(fir.contains("node _sel_"), "expected balanced select node hoisting:\n{fir}");
 }

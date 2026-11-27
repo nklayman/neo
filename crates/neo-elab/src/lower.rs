@@ -99,6 +99,17 @@ impl<'a> Elaborator<'a> {
 
         let mod_id = self.alloc_module_id();
         self.spec_cache.insert(cache_key.clone(), mod_id);
+        if let Some(unit) = self.program.files.get(&file_id) {
+            let (line, col) = unit.line_col(decl.span.start);
+            self.module_locs.insert(
+                mod_id,
+                neo_ir::IrLoc {
+                    file: unit.display_name.clone(),
+                    line,
+                    col,
+                },
+            );
+        }
         if is_top {
             self.top_modules.push(mod_id);
         }

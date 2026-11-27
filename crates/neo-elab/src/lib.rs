@@ -5,11 +5,13 @@ mod eval;
 mod lower;
 mod value;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use neo_check::CheckedProgram;
 use neo_diag::{Diagnostic, FileId, Span};
-use neo_ir::{IrDesign, IrModule, ModuleId, sanitize_ident, verify_design};
+use neo_ir::{
+    IrDesign, IrLoc, IrModule, ModuleId, optimize_design, sanitize_ident, verify_design,
+};
 use neo_syntax::TopLevelItem;
 use neo_workspace::LoadedProgram;
 
@@ -73,6 +75,7 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) eval_depth: usize,
     pub(crate) module_meta: HashMap<ModuleId, ElaboratedModMeta>,
     pub(crate) modules: Vec<IrModule>,
+    pub(crate) module_locs: BTreeMap<ModuleId, IrLoc>,
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
     pub(crate) reserved_top_names: HashMap<(FileId, usize), String>,
@@ -90,6 +93,7 @@ impl<'a> Elaborator<'a> {
             eval_depth: 0,
             module_meta: HashMap::new(),
             modules: Vec::new(),
+            module_locs: BTreeMap::new(),
             top_modules: Vec::new(),
             used_module_names: HashSet::new(),
             reserved_top_names: HashMap::new(),
@@ -290,6 +294,23 @@ impl<'a> Elaborator<'a> {
         let mut design = IrDesign::new();
         design.top_modules = self.top_modules;
         design.modules = self.modules;
+        design.module_locs = self.module_locs;
+
+        if let Err(verify_errors) = verify_design(&design) {
+            for err in verify_errors {
+                self.diagnostics.push(Diagnostic::error(
+                    "ir_verification_error",
+                    Span::point(entry_file, 0),
+                    err.to_string(),
+                ));
+            }
+            return ElabResult {
+                design: None,
+                diagnostics: self.diagnostics,
+            };
+        }
+
+        optimize_design(&mut design);
 
         if let Err(verify_errors) = verify_design(&design) {
             for err in verify_errors {

@@ -82,6 +82,7 @@ fn sv_comb_only_no_clock_and_zero_width_elision() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -276,6 +277,7 @@ fn sv_hoisting_signed_ops_extends_select_and_blocks() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -348,6 +350,7 @@ fn sv_custom_clock_sequential_and_rohd_stub() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -433,6 +436,7 @@ fn sv_comb_instances_and_rohd_stubs_without_clock() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -567,6 +571,7 @@ fn sv_unions_arrays_ternary_repeat_and_comb_hoist() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -673,6 +678,7 @@ fn sv_nested_ashr_always_hoisted_and_select_default_zero_honored() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -760,6 +766,7 @@ fn sv_instance_temp_collision_and_child_port_uniquification() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -848,6 +855,7 @@ fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0), ModuleId(1)],
         modules: vec![top1, top2],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -961,6 +969,7 @@ fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
         schema_version: IR_SCHEMA_VERSION,
         top_modules: vec![ModuleId(0), ModuleId(1)],
         modules: vec![m1, m2],
+            module_locs: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 

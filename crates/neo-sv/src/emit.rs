@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use neo_ir::{
-    BinaryOp, BitConst, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrModule, IrSeqBlock,
-    IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp, alloc_unique_ident,
-    module_port_names, sanitize_ident,
+    BinaryOp, BitConst, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrLoc, IrModule,
+    IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
+    alloc_unique_ident, module_port_names, sanitize_ident,
 };
 
 /// Configuration options for SystemVerilog code generation.
@@ -21,7 +21,8 @@ pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        let mut emitter = ModuleEmitter::new(module, &mod_names, &child_port_names);
+        let loc = design.module_locs.get(&module.id);
+        let mut emitter = ModuleEmitter::new(module, loc, &mod_names, &child_port_names);
         emitter.emit(&mut out);
     }
     out
@@ -40,8 +41,9 @@ pub fn emit_sv_split(design: &IrDesign, _opts: &SvOptions) -> Vec<(String, Strin
                 .get(&module.id)
                 .cloned()
                 .unwrap_or_else(|| sanitize_ident(&module.name));
+            let loc = design.module_locs.get(&module.id);
             let mut out = String::new();
-            let mut emitter = ModuleEmitter::new(module, &mod_names, &child_port_names);
+            let mut emitter = ModuleEmitter::new(module, loc, &mod_names, &child_port_names);
             emitter.emit(&mut out);
             (name, out)
         })
@@ -66,6 +68,7 @@ fn build_child_port_name_map(design: &IrDesign) -> HashMap<ModuleId, HashMap<Str
 
 struct ModuleEmitter<'a> {
     module: &'a IrModule,
+    loc: Option<&'a IrLoc>,
     mod_names: &'a HashMap<ModuleId, String>,
     child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
     sig_map: HashMap<SignalId, &'a IrSignal>,
@@ -76,11 +79,13 @@ struct ModuleEmitter<'a> {
     hoisted_decls: Vec<(String, u32)>,
     hoisted_assigns: Vec<String>,
     hoisted_selects: Vec<String>,
+    expr_depth: usize,
 }
 
 impl<'a> ModuleEmitter<'a> {
     fn new(
         module: &'a IrModule,
+        loc: Option<&'a IrLoc>,
         mod_names: &'a HashMap<ModuleId, String>,
         child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
     ) -> Self {
@@ -117,6 +122,7 @@ impl<'a> ModuleEmitter<'a> {
 
         Self {
             module,
+            loc,
             mod_names,
             child_port_names,
             sig_map,
@@ -127,6 +133,7 @@ impl<'a> ModuleEmitter<'a> {
             hoisted_decls: Vec::new(),
             hoisted_assigns: Vec::new(),
             hoisted_selects: Vec::new(),
+            expr_depth: 0,
         }
     }
 
@@ -183,6 +190,9 @@ impl<'a> ModuleEmitter<'a> {
         }
 
         // Module header & ports.
+        if let Some(loc) = self.loc {
+            let _ = writeln!(out, "// source: {}:{}:{}", loc.file, loc.line, loc.col);
+        }
         if active_ports.is_empty() {
             let _ = writeln!(out, "module {mod_name};");
         } else {
@@ -646,6 +656,22 @@ impl<'a> ModuleEmitter<'a> {
         if w == 0 {
             return "1'b0".to_string();
         }
+        let depth = self.expr_depth;
+        self.expr_depth = depth + 1;
+        let out = self.lower_expr_inner(expr, need_ident, sensitive_ctx, sink, depth);
+        self.expr_depth = depth;
+        out
+    }
+
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expr,
+        need_ident: bool,
+        sensitive_ctx: bool,
+        sink: &mut HoistTarget<'_>,
+        depth: usize,
+    ) -> String {
+        let w = expr.width();
 
         // Always hoist Select into a temporary driven by a unique case block.
         if let Expr::Select {
@@ -900,7 +926,9 @@ impl<'a> ModuleEmitter<'a> {
             Expr::Select { .. } => unreachable!(),
         };
 
-        if (need_ident && !is_signal) || (sensitive_ctx && is_width_sensitive) {
+        let is_const = matches!(expr, Expr::Const(_));
+        let periodic_hoist = depth > 0 && depth.is_multiple_of(24) && !is_signal && !is_const;
+        if (need_ident && !is_signal) || (sensitive_ctx && is_width_sensitive) || periodic_hoist {
             self.hoist_wire(w, raw, sink)
         } else {
             raw
