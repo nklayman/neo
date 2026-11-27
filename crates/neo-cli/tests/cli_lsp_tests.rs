@@ -2992,3 +2992,239 @@ module AltTop(t: Timing) {
     );
     assert!(String::from_utf8_lossy(&err_no_out).contains("--out"));
 }
+
+#[test]
+fn lsp_remaps_stale_cross_file_def_spans_after_interface_preserving_edit() {
+    let tmp = TempDir::new("lsp_live_def_span");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n");
+
+    let helper_v1 = concat!(
+        "pub enum Mode { Off = 0, On = 1 }\n",
+        "pub module Buf(t: Timing) {\n",
+        "  input a(t): Mode,\n",
+        "  output y(t): Mode,\n",
+        "} {\n",
+        "  assign y = a;\n",
+        "}\n",
+    );
+    // Insert 5 comment lines above `Mode` without changing its interface hash.
+    let helper_v2 = format!(
+        "// comment 1\n// comment 2\n// comment 3\n// comment 4\n// comment 5\n{helper_v1}"
+    );
+    let main_src = concat!(
+        "import helper::{ Mode, Buf };\n",
+        "@top\n",
+        "module Top(t: Timing) {\n",
+        "  input x(t): Mode,\n",
+        "  output y(t): Mode,\n",
+        "} {\n",
+        "  mod u = Buf(t);\n",
+        "  assign u.a = x;\n",
+        "  assign y = u.y;\n",
+        "}\n",
+    );
+
+    let helper_path = tmp.write_file("src/helper.neo", helper_v1).canonicalize().unwrap();
+    let main_path = tmp.write_file("src/main.neo", main_src).canonicalize().unwrap();
+    let helper_uri = path_to_uri(&helper_path);
+    let main_uri = path_to_uri(&main_path);
+    let root_uri = path_to_uri(&tmp.path().canonicalize().unwrap());
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "rootUri": root_uri, "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "initialized", "params": {}
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": { "textDocument": { "uri": helper_uri, "languageId": "neo", "version": 1, "text": helper_v1 } }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": { "textDocument": { "uri": main_uri, "languageId": "neo", "version": 1, "text": main_src } }
+    })));
+    // Interface-preserving edit to helper.neo shifts `Mode` from line 0 to line 5!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": helper_uri, "version": 2 },
+            "contentChanges": [{ "text": helper_v2 }]
+        }
+    })));
+    // Go-to-definition on `Mode` in main.neo line 3 (`  input x(t): Mode,`)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+        "params": { "textDocument": { "uri": main_uri }, "position": { "line": 3, "character": 15 } }
+    })));
+    // Find references on `Mode` in helper.neo line 5 (`pub enum Mode ...`)
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": helper_uri },
+            "position": { "line": 5, "character": 10 },
+            "context": { "includeDeclaration": true }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "exit", "params": null
+    })));
+
+    let mut output = Vec::new();
+    assert_eq!(run_lsp_io_with_exit_code(Cursor::new(input), &mut output).unwrap(), 0);
+    let msgs = decode_lsp_messages(&output);
+
+    // Tier-2 cache hit: main.neo should only have been published ONCE (not re-checked on comment edit).
+    let main_diag_count = msgs
+        .iter()
+        .filter(|m| {
+            m.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+                && m.pointer("/params/uri") == Some(&json!(main_uri))
+        })
+        .count();
+    assert_eq!(main_diag_count, 1, "expected Tier-2 cache hit skipping main.neo recheck");
+
+    // Definition from cached main.neo must jump to UPDATED line 5 in helper.neo (not stale line 0).
+    let def_resp = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    assert_eq!(def_resp.pointer("/result/uri"), Some(&json!(helper_uri)));
+    assert_eq!(
+        def_resp.pointer("/result/range/start/line"),
+        Some(&json!(5)),
+        "expected updated line 5, got: {def_resp:#?}"
+    );
+
+    // References from helper.neo line 5 must match references in main.neo as well as helper.neo.
+    let refs = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("references array");
+    assert!(
+        refs.iter().any(|loc| loc.get("uri") == Some(&json!(main_uri))),
+        "expected references in cached main.neo, got: {refs:#?}"
+    );
+    assert!(
+        refs.iter().any(|loc| {
+            loc.get("uri") == Some(&json!(helper_uri))
+                && loc.pointer("/range/start/line") == Some(&json!(5))
+        }),
+        "expected declaration at line 5 in helper.neo, got: {refs:#?}"
+    );
+}
+
+#[test]
+fn lsp_workspace_index_finds_closed_file_symbols_references_and_rename() {
+    let tmp = TempDir::new("lsp_closed_workspace_index");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/closed_consumer.neo\"\n");
+
+    let defs_src = "pub struct SharedType { a: Int(8) }\n";
+    let closed_src = concat!(
+        "import defs::SharedType;\n",
+        "@top\n",
+        "module ClosedTop(t: Timing) {\n",
+        "  input x(t): SharedType,\n",
+        "  output y(t): SharedType,\n",
+        "} {\n",
+        "  assign y = x;\n",
+        "}\n",
+    );
+
+    let defs_path = tmp.write_file("src/defs.neo", defs_src).canonicalize().unwrap();
+    let closed_path = tmp
+        .write_file("src/closed_consumer.neo", closed_src)
+        .canonicalize()
+        .unwrap();
+    let defs_uri = path_to_uri(&defs_path);
+    let closed_uri = path_to_uri(&closed_path);
+    let root_uri = path_to_uri(&tmp.path().canonicalize().unwrap());
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "rootUri": root_uri, "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "initialized", "params": {}
+    })));
+    // Open ONLY defs.neo; closed_consumer.neo remains CLOSED on disk.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": { "textDocument": { "uri": defs_uri, "languageId": "neo", "version": 1, "text": defs_src } }
+    })));
+    // 1. workspace/symbol finds ClosedTop in the closed file.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "workspace/symbol",
+        "params": { "query": "Closed" }
+    })));
+    // 2. textDocument/references on SharedType in defs.neo finds references in closed_consumer.neo!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": defs_uri },
+            "position": { "line": 0, "character": 13 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    // 3. textDocument/rename on SharedType edits BOTH defs.neo AND closed_consumer.neo!
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": defs_uri },
+            "position": { "line": 0, "character": 13 },
+            "newName": "RenamedType"
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "exit", "params": null
+    })));
+
+    let mut output = Vec::new();
+    assert_eq!(run_lsp_io_with_exit_code(Cursor::new(input), &mut output).unwrap(), 0);
+    let msgs = decode_lsp_messages(&output);
+
+    let ws_syms = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("workspace/symbol array");
+    assert!(
+        ws_syms.iter().any(|s| {
+            s.get("name") == Some(&json!("ClosedTop"))
+                && s.pointer("/location/uri") == Some(&json!(closed_uri))
+        }),
+        "expected ClosedTop from closed file in workspace/symbol: {ws_syms:#?}"
+    );
+
+    let refs = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("references array");
+    assert!(
+        refs.iter().any(|loc| loc.get("uri") == Some(&json!(closed_uri))),
+        "expected cross-file references in closed file, got: {refs:#?}"
+    );
+
+    let rename = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(4)))
+        .and_then(|m| m.pointer("/result/changes"))
+        .and_then(Value::as_object)
+        .expect("rename changes map");
+    assert!(rename.contains_key(&defs_uri), "rename should edit defs.neo");
+    assert!(
+        rename.contains_key(&closed_uri),
+        "rename should edit closed_consumer.neo: {rename:#?}"
+    );
+}

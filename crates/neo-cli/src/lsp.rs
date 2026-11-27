@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use neo_check::{
     CheckOptions, CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo, SymbolKind,
@@ -20,10 +21,10 @@ use serde_json::{Value, json};
 
 use crate::lsp_features::{
     build_document_symbols, build_signature_help, collect_ast_callable_signatures,
-    collect_file_workspace_symbols, detect_import_completion_segments,
-    discover_workspace_neo_files, enclosing_top_level_span, find_call_context,
+    detect_import_completion_segments, enclosing_top_level_span, find_call_context,
     is_type_annotation_context, is_valid_neo_ident, list_module_dir_completions,
 };
+use crate::lsp_index::{CheckOutput, CheckWorker, LiveSpanRegistry, WorkspaceIndex};
 
 const SERVER_NAME: &str = "neo";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,10 +83,23 @@ pub fn run_lsp_io_with_exit_code<R: BufRead + Send, W: Write>(
         let mut queue: VecDeque<IncomingMessage> = VecDeque::new();
 
         while !server.should_exit {
+            server.drain_completed_checks()?;
+
             if queue.is_empty() {
-                match rx.recv() {
-                    Ok(first) => queue.push_back(first),
-                    Err(_) => break,
+                if server.has_pending_checks() {
+                    match rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(first) => queue.push_back(first),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            server.drain_all_pending_checks()?;
+                            break;
+                        }
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(first) => queue.push_back(first),
+                        Err(_) => break,
+                    }
                 }
             }
             // Non-blockingly drain any additional messages already queued by the reader thread.
@@ -112,6 +126,13 @@ pub fn run_lsp_io_with_exit_code<R: BufRead + Send, W: Write>(
                     }
 
                     if is_superseded_did_change(&msg, &queue) {
+                        continue;
+                    }
+
+                    if !server.prepare_for_message(&msg, &rx, &mut queue)? {
+                        if let Some(req_id) = msg.get("id") {
+                            server.send_error(req_id.clone(), -32800, "request cancelled")?;
+                        }
                         continue;
                     }
 
@@ -466,6 +487,8 @@ struct CachedFileCheck {
     ast: SourceFileAst,
     decl_sigs: HashMap<String, (String, Vec<String>, String)>,
     root_dir: PathBuf,
+    /// Snapshot of `LiveSpanRegistry` version numbers for every file in the checked program.
+    dep_versions: HashMap<FileId, u64>,
     checked: CheckedProgram,
 }
 
@@ -485,6 +508,10 @@ struct LspServer<W: Write> {
     published_dep_uris: HashMap<PathBuf, HashSet<PathBuf>>,
     cached_checks: HashMap<PathBuf, CachedFileCheck>,
     last_good_dots: HashMap<PathBuf, LastGoodDotCache>,
+    live_spans: LiveSpanRegistry,
+    workspace_index: WorkspaceIndex,
+    worker: CheckWorker,
+    pending_jobs: HashMap<PathBuf, u64>,
     check_options: CheckOptions,
     inlay_hints_enabled: bool,
     supports_related_info: bool,
@@ -507,6 +534,10 @@ impl<W: Write> LspServer<W> {
             published_dep_uris: HashMap::new(),
             cached_checks: HashMap::new(),
             last_good_dots: HashMap::new(),
+            live_spans: LiveSpanRegistry::default(),
+            workspace_index: WorkspaceIndex::default(),
+            worker: CheckWorker::spawn(),
+            pending_jobs: HashMap::new(),
             check_options: CheckOptions::default(),
             inlay_hints_enabled: true,
             supports_related_info: false,
@@ -518,27 +549,153 @@ impl<W: Write> LspServer<W> {
         }
     }
 
-    fn canonical_key(&self, path: &Path) -> PathBuf {
-        if let Some(canon) = self.provider.canonicalize(path) {
-            return canon;
+    fn has_pending_checks(&self) -> bool {
+        !self.pending_jobs.is_empty()
+    }
+
+    fn drain_completed_checks(&mut self) -> io::Result<()> {
+        while let Ok(output) = self.worker.try_recv() {
+            self.apply_check_output(output)?;
         }
-        let norm = normalize_lexical_path(path);
-        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = norm.as_path();
-        while let Some(parent) = cursor.parent() {
-            let Some(name) = cursor.file_name() else {
-                break;
-            };
-            suffix.push(name.to_os_string());
-            if let Some(mut canon_parent) = self.provider.canonicalize(parent) {
-                for seg in suffix.into_iter().rev() {
-                    canon_parent.push(seg);
+        Ok(())
+    }
+
+    fn drain_all_pending_checks(&mut self) -> io::Result<()> {
+        while !self.pending_jobs.is_empty() {
+            match self.worker.recv() {
+                Ok(output) => self.apply_check_output(output)?,
+                Err(_) => {
+                    self.pending_jobs.clear();
+                    break;
                 }
-                return canon_parent;
             }
-            cursor = parent;
         }
-        norm
+        Ok(())
+    }
+
+    /// Synchronizes pending worker checks before handling `msg`, while honoring in-flight
+    /// `$/cancelRequest` notifications and keeping `workspace/symbol` and same-file `didChange`
+    /// non-blocking. Returns `Ok(false)` if `msg` was cancelled while waiting.
+    fn prepare_for_message(
+        &mut self,
+        msg: &Value,
+        rx: &mpsc::Receiver<IncomingMessage>,
+        queue: &mut VecDeque<IncomingMessage>,
+    ) -> io::Result<bool> {
+        self.drain_completed_checks()?;
+        if self.pending_jobs.is_empty() {
+            return Ok(true);
+        }
+
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            // Fast index query & cancellation notifications never block on Z3.
+            "workspace/symbol" | "$/cancelRequest" | "exit" => Ok(true),
+
+            // Consecutive edits to the same pending file supersede the in-flight check
+            // without blocking; edits to a DIFFERENT file drain pending checks first to
+            // preserve cross-file chronological diagnostic ordering.
+            "textDocument/didChange" => {
+                let target = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .and_then(lsp_uri_to_path)
+                    .map(|p| self.canonical_key(&p));
+                let only_same_file_pending = target
+                    .as_ref()
+                    .is_some_and(|k| self.pending_jobs.len() == 1 && self.pending_jobs.contains_key(k));
+                if !only_same_file_pending {
+                    self.drain_all_pending_checks()?;
+                }
+                Ok(true)
+            }
+
+            // Lifecycle and cross-file boundary notifications flush pending diagnostics first.
+            "textDocument/didOpen"
+            | "textDocument/didClose"
+            | "textDocument/didSave"
+            | "workspace/didChangeWatchedFiles"
+            | "shutdown" => {
+                self.drain_all_pending_checks()?;
+                Ok(true)
+            }
+
+            // Document semantic requests wait for their target file's in-flight check while
+            // polling for `$/cancelRequest` on `req_id`.
+            "textDocument/documentSymbol"
+            | "textDocument/definition"
+            | "textDocument/hover"
+            | "textDocument/completion"
+            | "textDocument/documentHighlight"
+            | "textDocument/prepareRename"
+            | "textDocument/inlayHint"
+            | "textDocument/signatureHelp"
+            | "textDocument/references"
+            | "textDocument/rename" => {
+                let req_id = msg.get("id");
+                let target_key = if matches!(method, "textDocument/references" | "textDocument/rename") {
+                    None // wait for all pending checks so cross-file refs are fresh
+                } else {
+                    msg.pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .and_then(lsp_uri_to_path)
+                        .map(|p| self.canonical_key(&p))
+                };
+                self.wait_for_pending_check(target_key.as_deref(), req_id, rx, queue)
+            }
+
+            _ => Ok(true),
+        }
+    }
+
+    fn wait_for_pending_check(
+        &mut self,
+        target_key: Option<&Path>,
+        req_id: Option<&Value>,
+        rx: &mpsc::Receiver<IncomingMessage>,
+        queue: &mut VecDeque<IncomingMessage>,
+    ) -> io::Result<bool> {
+        while match target_key {
+            Some(k) => self.pending_jobs.contains_key(k),
+            None => !self.pending_jobs.is_empty(),
+        } {
+            while let Ok(next) = rx.try_recv() {
+                queue.push_back(next);
+            }
+            if let Some(id) = req_id
+                && consume_pending_cancel(queue, id)
+            {
+                return Ok(false);
+            }
+            match self.worker.recv_timeout(Duration::from_millis(2)) {
+                Ok(output) => self.apply_check_output(output)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending_jobs.clear();
+                    break;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn register_program_live_spans(&mut self, program: &LoadedProgram) -> HashMap<FileId, u64> {
+        let mut versions = HashMap::with_capacity(program.files.len());
+        for unit in program.files.values() {
+            let canon = self.canonical_key(&unit.path);
+            let ver = self.live_spans.register_file_ast(
+                &canon,
+                unit.file_id,
+                unit.content_hash,
+                &unit.ast,
+            );
+            versions.insert(unit.file_id, ver);
+        }
+        versions
+    }
+
+    fn canonical_key(&self, path: &Path) -> PathBuf {
+        canonical_key_with_provider(&self.provider, path)
     }
 
     fn uri_for_path(&self, path: &Path) -> String {
@@ -638,6 +795,7 @@ impl<W: Write> LspServer<W> {
 
                 // Collect workspace roots from `workspaceFolders`, `rootUri`, or `rootPath`.
                 self.workspace_roots.clear();
+                self.workspace_index.mark_roots_dirty();
                 if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
                     for folder in folders {
                         if let Some(uri) = folder.get("uri").and_then(Value::as_str)
@@ -847,6 +1005,8 @@ impl<W: Write> LspServer<W> {
 
         self.provider.set_overlay(&path, text.clone());
         let key = self.canonical_key(&path);
+        self.workspace_index
+            .upsert_file(key.clone(), uri.clone(), &text);
         self.open_docs.insert(key.clone(), uri);
         self.overlay_texts.insert(key.clone(), text);
 
@@ -889,6 +1049,8 @@ impl<W: Write> LspServer<W> {
 
         self.provider.set_overlay(&path, text.clone());
         let key = self.canonical_key(&path);
+        self.workspace_index
+            .upsert_file(key.clone(), uri.clone(), &text);
         self.open_docs.entry(key.clone()).or_insert(uri);
         self.overlay_texts.insert(key.clone(), text);
 
@@ -910,12 +1072,21 @@ impl<W: Write> LspServer<W> {
         let key = self.canonical_key(&path);
         let affected = self.workspace.affected_files(&key);
 
+        self.worker.cancel_file(&key);
+        self.pending_jobs.remove(&key);
         self.provider.remove_overlay(&path);
         self.open_docs.remove(&key);
         self.overlay_texts.remove(&key);
         self.cached_checks.remove(&key);
         self.last_good_dots.remove(&key);
         self.workspace.invalidate(&key);
+        if let Ok(disk_text) = std::fs::read_to_string(&key) {
+            let disk_uri = path_to_uri(&key);
+            self.workspace_index
+                .upsert_file(key.clone(), disk_uri, &disk_text);
+        } else {
+            self.workspace_index.remove_file(&key);
+        }
 
         // Clear diagnostics for the closed document and any closed deps it published.
         self.publish_diagnostics_raw(&uri, Vec::new())?;
@@ -1007,11 +1178,25 @@ impl<W: Write> LspServer<W> {
             self.workspace.invalidate(&key);
 
             let is_open = self.open_docs.contains_key(&key);
+            if force_recheck_deps {
+                self.workspace_index.mark_roots_dirty();
+            }
+            if is_deleted {
+                self.workspace_index.remove_file(&key);
+                self.cached_checks.remove(&key);
+            } else if !is_open && let Ok(disk_text) = std::fs::read_to_string(&key) {
+                let disk_uri = path_to_uri(&key);
+                self.workspace_index
+                    .upsert_file(key.clone(), disk_uri, &disk_text);
+                self.cached_checks.remove(&key);
+            }
             if is_open {
                 self.check_and_publish(&key)?;
                 already_checked.insert(key.clone());
-            } else if !is_deleted {
-                let _ = self.workspace.load_project(&key, &self.provider, None);
+            } else if !is_deleted
+                && let Ok((_, prog)) = self.workspace.load_project(&key, &self.provider, None)
+            {
+                self.register_program_live_spans(&prog);
             }
 
             let new_iface_hash = self.workspace.cached_interface_hash(&key);
@@ -1044,8 +1229,8 @@ impl<W: Write> LspServer<W> {
 
         if self.open_docs.contains_key(key) {
             self.check_and_publish(key)?;
-        } else {
-            let _ = self.workspace.load_project(key, &self.provider, None);
+        } else if let Ok((_, prog)) = self.workspace.load_project(key, &self.provider, None) {
+            self.register_program_live_spans(&prog);
         }
 
         let new_iface_hash = self.workspace.cached_interface_hash(key);
@@ -1134,12 +1319,44 @@ impl<W: Write> LspServer<W> {
             return Some(key);
         }
         let (config, program) = self.workspace.load_project(&key, &self.provider, None).ok()?;
+        let dep_versions = self.register_program_live_spans(&program);
         let entry_file = program.entry_file;
         let checked = check_program_with_options(&program, &self.check_options);
         self.record_last_good_dots(&key, entry_file, &checked);
-        let cached = build_cached_check(&config, &program, checked);
+        let cached = build_cached_check(&config, &program, dep_versions, checked);
         self.cached_checks.insert(key.clone(), cached);
         Some(key)
+    }
+
+    /// Scans the persistent workspace index and ensures closed workspace files that import
+    /// modules and mention the target symbol are checked so cross-file `references` and `rename`
+    /// include closed files.
+    fn ensure_workspace_dependents_checked(&mut self, target_key: &Path, def_span: Span) {
+        let provider = &self.provider;
+        self.workspace_index.ensure_scanned(
+            &self.workspace_roots,
+            &self.open_docs,
+            &self.overlay_texts,
+            |p| canonical_key_with_provider(provider, p),
+        );
+
+        let sym_name = self
+            .live_spans
+            .symbol_name_for_live_span(def_span)
+            .map(str::to_string)
+            .or_else(|| {
+                let f = self.workspace.source_db().get(def_span.file)?;
+                f.text.get(def_span.start..def_span.end).map(str::to_string)
+            });
+
+        let candidates = self.workspace_index.candidate_closed_files_for_references(
+            target_key,
+            sym_name.as_deref(),
+            &self.open_docs,
+        );
+        for cand in candidates {
+            let _ = self.ensure_checked(&cand);
+        }
     }
 
     fn file_id_to_canonical_path(&self, file_id: FileId, program: &LoadedProgram) -> Option<PathBuf> {
@@ -1157,136 +1374,19 @@ impl<W: Write> LspServer<W> {
         let uri = self.uri_for_path(path);
         match self.workspace.load_project(path, &self.provider, None) {
             Ok((config, program)) => {
-                let entry_file = program.entry_file;
-                let checked = check_program_with_options(&program, &self.check_options);
-
-                // Group all diagnostics by FileId.
-                let mut diags_by_file: HashMap<FileId, Vec<&Diagnostic>> = HashMap::new();
-                for diag in &checked.diagnostics {
-                    diags_by_file.entry(diag.span.file).or_default().push(diag);
-                }
-
-                // 1. Direct diagnostics on the open entry file.
-                let mut entry_diags: Vec<Value> = diags_by_file
-                    .get(&entry_file)
-                    .map(|list| self.convert_diagnostics_slice(list, entry_file))
-                    .unwrap_or_default();
-                let mut entry_has_errors = diags_by_file
-                    .get(&entry_file)
-                    .is_some_and(|list| list.iter().any(|d| d.severity.is_error()));
-
-                // 2. Project `circular_import` diagnostics whose primary span is in another file
-                //    onto `entry_file` whenever `related` contains a span in `entry_file`.
-                for diag in &checked.diagnostics {
-                    if diag.code == "circular_import" && diag.span.file != entry_file {
-                        for rel in &diag.related {
-                            if rel.span.file == entry_file {
-                                let mut projected = Diagnostic::error(
-                                    "circular_import",
-                                    rel.span,
-                                    diag.message.clone(),
-                                )
-                                .with_related(diag.span, "cycle closes here");
-                                for other_rel in &diag.related {
-                                    if other_rel.span != rel.span {
-                                        projected = projected.with_related(
-                                            other_rel.span,
-                                            other_rel.message.clone(),
-                                        );
-                                    }
-                                }
-                                if let Some(val) =
-                                    self.convert_single_diagnostic(&projected, entry_file)
-                                {
-                                    entry_diags.push(val);
-                                    entry_has_errors = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Collect diagnostics for closed imported files.
-                let mut new_dep_paths: HashSet<PathBuf> = HashSet::new();
-                let mut closed_dep_publishes: Vec<(String, Vec<Value>)> = Vec::new();
-                let mut closed_error_deps: Vec<(FileId, Vec<&Diagnostic>)> = Vec::new();
-
-                let mut other_file_ids: Vec<FileId> = diags_by_file
-                    .keys()
-                    .copied()
-                    .filter(|&fid| fid != entry_file)
-                    .collect();
-                other_file_ids.sort();
-
-                for dep_fid in other_file_ids {
-                    let Some(dep_path) = self.file_id_to_canonical_path(dep_fid, &program) else {
-                        continue;
-                    };
-                    if dep_path == path || self.open_docs.contains_key(&dep_path) {
-                        continue;
-                    }
-                    let Some(dep_list) = diags_by_file.get(&dep_fid) else {
-                        continue;
-                    };
-                    let dep_lsp_diags = self.convert_diagnostics_slice(dep_list, dep_fid);
-                    if dep_lsp_diags.is_empty() {
-                        continue;
-                    }
-                    let dep_errors: Vec<&Diagnostic> = dep_list
-                        .iter()
-                        .copied()
-                        .filter(|d| d.severity.is_error())
-                        .collect();
-                    if !dep_errors.is_empty() {
-                        closed_error_deps.push((dep_fid, dep_errors));
-                    }
-                    let dep_uri = self.uri_for_path(&dep_path);
-                    new_dep_paths.insert(dep_path);
-                    closed_dep_publishes.push((dep_uri, dep_lsp_diags));
-                }
-
-                // 4. If `entry_file` itself has 0 direct errors, emit a summary diagnostic on its
-                //    `import` statement for each closed imported file that has errors.
-                if !entry_has_errors && !closed_error_deps.is_empty() {
-                    let db = self.workspace.source_db();
-                    for (dep_fid, dep_errors) in closed_error_deps {
-                        let import_span = find_import_span_for_dep(&program, entry_file, dep_fid)
-                            .unwrap_or_else(|| Span::point(entry_file, 0));
-                        let dep_name = db
-                            .get(dep_fid)
-                            .map(|f| f.name.as_str())
-                            .unwrap_or("imported module");
-                        let first_msg = &dep_errors[0].message;
-                        let mut summary = Diagnostic::error(
-                            "imported_module_error",
-                            import_span,
-                            format!("imported module has errors (`{dep_name}`): {first_msg}"),
-                        );
-                        for err in &dep_errors {
-                            summary = summary.with_related(err.span, err.message.clone());
-                        }
-                        if let Some(val) = self.convert_single_diagnostic(&summary, entry_file) {
-                            entry_diags.push(val);
-                        }
-                    }
-                }
-
-                self.record_last_good_dots(path, entry_file, &checked);
-                let cached = build_cached_check(&config, &program, checked);
-                self.cached_checks.insert(path.to_path_buf(), cached);
-
-                // Publish diagnostics for the entry file.
-                self.publish_diagnostics_raw(&uri, entry_diags)?;
-
-                // Publish diagnostics for any closed imported files that have errors/warnings.
-                for (dep_uri, dep_diags) in closed_dep_publishes {
-                    self.publish_diagnostics_raw(&dep_uri, dep_diags)?;
-                }
-
-                // Clear stale diagnostics on previously published closed deps.
-                self.update_published_dep_uris(path, new_dep_paths)
+                self.register_program_live_spans(&program);
+                let epoch = self.worker.submit(
+                    path.to_path_buf(),
+                    config,
+                    program,
+                    self.check_options,
+                );
+                self.pending_jobs.insert(path.to_path_buf(), epoch);
+                Ok(())
             }
             Err(err) => {
+                self.worker.cancel_file(path);
+                self.pending_jobs.remove(path);
                 self.cached_checks.remove(path);
                 let diag = json!({
                     "range": {
@@ -1302,6 +1402,156 @@ impl<W: Write> LspServer<W> {
                 self.update_published_dep_uris(path, HashSet::new())
             }
         }
+    }
+
+    fn apply_check_output(&mut self, output: CheckOutput) -> io::Result<()> {
+        let CheckOutput {
+            epoch,
+            key,
+            config,
+            program,
+            checked,
+        } = output;
+        // Ignore superseded or cancelled jobs.
+        if self.pending_jobs.get(&key).copied() != Some(epoch) {
+            return Ok(());
+        }
+        self.pending_jobs.remove(&key);
+        let Some(checked) = checked else {
+            return Ok(());
+        };
+        if !self.open_docs.contains_key(&key) {
+            return Ok(());
+        }
+
+        let path = key.as_path();
+        let uri = self.uri_for_path(path);
+        let entry_file = program.entry_file;
+
+        // Group all diagnostics by FileId.
+        let mut diags_by_file: HashMap<FileId, Vec<&Diagnostic>> = HashMap::new();
+        for diag in &checked.diagnostics {
+            diags_by_file.entry(diag.span.file).or_default().push(diag);
+        }
+
+        // 1. Direct diagnostics on the open entry file.
+        let mut entry_diags: Vec<Value> = diags_by_file
+            .get(&entry_file)
+            .map(|list| self.convert_diagnostics_slice(list, entry_file))
+            .unwrap_or_default();
+        let mut entry_has_errors = diags_by_file
+            .get(&entry_file)
+            .is_some_and(|list| list.iter().any(|d| d.severity.is_error()));
+
+        // 2. Project `circular_import` diagnostics whose primary span is in another file
+        //    onto `entry_file` whenever `related` contains a span in `entry_file`.
+        for diag in &checked.diagnostics {
+            if diag.code == "circular_import" && diag.span.file != entry_file {
+                for rel in &diag.related {
+                    if rel.span.file == entry_file {
+                        let mut projected = Diagnostic::error(
+                            "circular_import",
+                            rel.span,
+                            diag.message.clone(),
+                        )
+                        .with_related(diag.span, "cycle closes here");
+                        for other_rel in &diag.related {
+                            if other_rel.span != rel.span {
+                                projected = projected.with_related(
+                                    other_rel.span,
+                                    other_rel.message.clone(),
+                                );
+                            }
+                        }
+                        if let Some(val) = self.convert_single_diagnostic(&projected, entry_file) {
+                            entry_diags.push(val);
+                            entry_has_errors = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Collect diagnostics for closed imported files.
+        let mut new_dep_paths: HashSet<PathBuf> = HashSet::new();
+        let mut closed_dep_publishes: Vec<(String, Vec<Value>)> = Vec::new();
+        let mut closed_error_deps: Vec<(FileId, Vec<&Diagnostic>)> = Vec::new();
+
+        let mut other_file_ids: Vec<FileId> = diags_by_file
+            .keys()
+            .copied()
+            .filter(|&fid| fid != entry_file)
+            .collect();
+        other_file_ids.sort();
+
+        for dep_fid in other_file_ids {
+            let Some(dep_path) = self.file_id_to_canonical_path(dep_fid, &program) else {
+                continue;
+            };
+            if dep_path == path || self.open_docs.contains_key(&dep_path) {
+                continue;
+            }
+            let Some(dep_list) = diags_by_file.get(&dep_fid) else {
+                continue;
+            };
+            let dep_lsp_diags = self.convert_diagnostics_slice(dep_list, dep_fid);
+            if dep_lsp_diags.is_empty() {
+                continue;
+            }
+            let dep_errors: Vec<&Diagnostic> = dep_list
+                .iter()
+                .copied()
+                .filter(|d| d.severity.is_error())
+                .collect();
+            if !dep_errors.is_empty() {
+                closed_error_deps.push((dep_fid, dep_errors));
+            }
+            let dep_uri = self.uri_for_path(&dep_path);
+            new_dep_paths.insert(dep_path);
+            closed_dep_publishes.push((dep_uri, dep_lsp_diags));
+        }
+
+        // 4. If `entry_file` itself has 0 direct errors, emit a summary diagnostic on its
+        //    `import` statement for each closed imported file that has errors.
+        if !entry_has_errors && !closed_error_deps.is_empty() {
+            let db = self.workspace.source_db();
+            for (dep_fid, dep_errors) in closed_error_deps {
+                let import_span = find_import_span_for_dep(&program, entry_file, dep_fid)
+                    .unwrap_or_else(|| Span::point(entry_file, 0));
+                let dep_name = db
+                    .get(dep_fid)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("imported module");
+                let first_msg = &dep_errors[0].message;
+                let mut summary = Diagnostic::error(
+                    "imported_module_error",
+                    import_span,
+                    format!("imported module has errors (`{dep_name}`): {first_msg}"),
+                );
+                for err in &dep_errors {
+                    summary = summary.with_related(err.span, err.message.clone());
+                }
+                if let Some(val) = self.convert_single_diagnostic(&summary, entry_file) {
+                    entry_diags.push(val);
+                }
+            }
+        }
+
+        self.record_last_good_dots(path, entry_file, &checked);
+        let dep_versions = self.register_program_live_spans(&program);
+        let cached = build_cached_check(&config, &program, dep_versions, checked);
+        self.cached_checks.insert(path.to_path_buf(), cached);
+
+        // Publish diagnostics for the entry file.
+        self.publish_diagnostics_raw(&uri, entry_diags)?;
+
+        // Publish diagnostics for any closed imported files that have errors/warnings.
+        for (dep_uri, dep_diags) in closed_dep_publishes {
+            self.publish_diagnostics_raw(&dep_uri, dep_diags)?;
+        }
+
+        // Clear stale diagnostics on previously published closed deps.
+        self.update_published_dep_uris(path, new_dep_paths)
     }
 
     fn update_published_dep_uris(
@@ -1476,7 +1726,12 @@ impl<W: Write> LspServer<W> {
         let Some(sym_ref) = best_ref else {
             return Value::Null;
         };
-        let Some(def_file) = db.get(sym_ref.def_span.file) else {
+        // Remap cross-file def_span to the live FileId/byte offset in case Tier-2 interface-hash
+        // caching skipped re-checking this file after the dependency's body/comments shifted.
+        let live_def_span = self
+            .live_spans
+            .resolve_live_span(sym_ref.def_span, &cached.dep_versions);
+        let Some(def_file) = db.get(live_def_span.file) else {
             return Value::Null;
         };
 
@@ -1488,7 +1743,7 @@ impl<W: Write> LspServer<W> {
 
         json!({
             "uri": def_uri,
-            "range": span_to_lsp_range(def_file, sym_ref.def_span),
+            "range": span_to_lsp_range(def_file, live_def_span),
         })
     }
 
@@ -1608,23 +1863,35 @@ impl<W: Write> LspServer<W> {
                 .map(|r| r.def_span);
         }
 
-        let Some(def_span) = target_def_span else {
+        let Some(raw_def_span) = target_def_span else {
             return Value::Array(Vec::new());
         };
+        let def_span = self
+            .live_spans
+            .resolve_live_span(raw_def_span, &cached.dep_versions);
+
+        // Ensure closed workspace files that import and reference this symbol are also checked.
+        self.ensure_workspace_dependents_checked(&key, def_span);
+        let db = self.workspace.source_db();
 
         let mut seen: HashSet<(FileId, usize, usize)> = HashSet::new();
         let mut spans: Vec<Span> = Vec::new();
 
         for entry in self.cached_checks.values() {
             for sym_ref in &entry.checked.references {
-                if sym_ref.def_span == def_span
-                    && seen.insert((
-                        sym_ref.use_span.file,
-                        sym_ref.use_span.start,
-                        sym_ref.use_span.end,
-                    ))
+                let resolved_def = self
+                    .live_spans
+                    .resolve_live_span(sym_ref.def_span, &entry.dep_versions);
+                let resolved_use = self
+                    .live_spans
+                    .resolve_live_span(sym_ref.use_span, &entry.dep_versions);
+                if resolved_def == def_span
+                    && self
+                        .live_spans
+                        .is_version_live(resolved_use.file, &entry.dep_versions)
+                    && seen.insert((resolved_use.file, resolved_use.start, resolved_use.end))
                 {
-                    spans.push(sym_ref.use_span);
+                    spans.push(resolved_use);
                 }
             }
         }
@@ -1966,7 +2233,11 @@ impl<W: Write> LspServer<W> {
             })
             .min_by_key(|r| (usize::from(offset == r.use_span.end), r.use_span.len()))
         {
-            return Some((sym_ref.def_span, sym_ref.use_span));
+            return Some((
+                self.live_spans
+                    .resolve_live_span(sym_ref.def_span, &cached.dep_versions),
+                sym_ref.use_span,
+            ));
         }
 
         // 2. Cursor on a top-level declaration name in `file_symbols`.
@@ -1986,20 +2257,26 @@ impl<W: Write> LspServer<W> {
                     )
                 })
         {
-            return Some((info.name_span, info.name_span));
+            let live = self
+                .live_spans
+                .resolve_live_span(info.name_span, &cached.dep_versions);
+            return Some((live, live));
         }
 
         // 3. Cursor on any declaration referenced anywhere across cached programs.
-        if let Some(sym_ref) = self
+        if let Some(live_def) = self
             .cached_checks
             .values()
-            .flat_map(|entry| entry.checked.references.iter())
-            .filter(|r| {
-                r.def_span.file == file_id && r.def_span.start <= offset && offset <= r.def_span.end
+            .flat_map(|entry| {
+                entry.checked.references.iter().map(|r| {
+                    self.live_spans
+                        .resolve_live_span(r.def_span, &entry.dep_versions)
+                })
             })
-            .min_by_key(|r| (usize::from(offset == r.def_span.end), r.def_span.len()))
+            .filter(|d| d.file == file_id && d.start <= offset && offset <= d.end)
+            .min_by_key(|d| (usize::from(offset == d.end), d.len()))
         {
-            return Some((sym_ref.def_span, sym_ref.def_span));
+            return Some((live_def, live_def));
         }
 
         None
@@ -2032,7 +2309,10 @@ impl<W: Write> LspServer<W> {
             highlights.push((def_span.start, def_span.end, 3)); // DocumentHighlightKind.Write
         }
         for sym_ref in &cached.checked.references {
-            if sym_ref.def_span == def_span
+            let resolved_def = self
+                .live_spans
+                .resolve_live_span(sym_ref.def_span, &cached.dep_versions);
+            if resolved_def == def_span
                 && sym_ref.use_span.file == file_id
                 && seen.insert((sym_ref.use_span.start, sym_ref.use_span.end))
             {
@@ -2109,6 +2389,10 @@ impl<W: Write> LspServer<W> {
             return Ok(Value::Null);
         };
 
+        // Ensure closed workspace dependents are checked so rename updates closed files too.
+        self.ensure_workspace_dependents_checked(&key, def_span);
+        let db = self.workspace.source_db();
+
         let mut seen: HashSet<(FileId, usize, usize)> = HashSet::new();
         let mut by_file: HashMap<FileId, Vec<Span>> = HashMap::new();
 
@@ -2117,17 +2401,22 @@ impl<W: Write> LspServer<W> {
         }
         for entry in self.cached_checks.values() {
             for sym_ref in &entry.checked.references {
-                if sym_ref.def_span == def_span
-                    && seen.insert((
-                        sym_ref.use_span.file,
-                        sym_ref.use_span.start,
-                        sym_ref.use_span.end,
-                    ))
+                let resolved_def = self
+                    .live_spans
+                    .resolve_live_span(sym_ref.def_span, &entry.dep_versions);
+                let resolved_use = self
+                    .live_spans
+                    .resolve_live_span(sym_ref.use_span, &entry.dep_versions);
+                if resolved_def == def_span
+                    && self
+                        .live_spans
+                        .is_version_live(resolved_use.file, &entry.dep_versions)
+                    && seen.insert((resolved_use.file, resolved_use.start, resolved_use.end))
                 {
                     by_file
-                        .entry(sym_ref.use_span.file)
+                        .entry(resolved_use.file)
                         .or_default()
-                        .push(sym_ref.use_span);
+                        .push(resolved_use);
                 }
             }
         }
@@ -2168,28 +2457,16 @@ impl<W: Write> LspServer<W> {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+        let provider = &self.provider;
+        self.workspace_index.ensure_scanned(
+            &self.workspace_roots,
+            &self.open_docs,
+            &self.overlay_texts,
+            |p| canonical_key_with_provider(provider, p),
+        );
+
         let mut results: Vec<Value> = Vec::new();
-
-        // 1. Open documents first (using live overlay text).
-        let mut open_keys: Vec<PathBuf> = self.open_docs.keys().cloned().collect();
-        open_keys.sort();
-        for key in open_keys {
-            visited_paths.insert(key.clone());
-            let uri = self.open_docs.get(&key).map(String::as_str);
-            let text = self.overlay_texts.get(&key).map(String::as_str);
-            collect_file_workspace_symbols(&key, uri, text, &query, &mut results);
-        }
-
-        // 2. Discover remaining `.neo` files under workspace roots.
-        let disk_files = discover_workspace_neo_files(&self.workspace_roots);
-        for p in disk_files {
-            let key = self.canonical_key(&p);
-            if visited_paths.insert(key) {
-                collect_file_workspace_symbols(&p, None, None, &query, &mut results);
-            }
-        }
-
+        self.workspace_index.query_symbols(&query, &mut results);
         Value::Array(results)
     }
 
@@ -2339,9 +2616,36 @@ impl<W: Write> LspServer<W> {
     }
 }
 
+fn canonical_key_with_provider(
+    provider: &OverlaySourceProvider<PhysicalSourceProvider>,
+    path: &Path,
+) -> PathBuf {
+    if let Some(canon) = provider.canonicalize(path) {
+        return canon;
+    }
+    let norm = normalize_lexical_path(path);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = norm.as_path();
+    while let Some(parent) = cursor.parent() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if let Some(mut canon_parent) = provider.canonicalize(parent) {
+            for seg in suffix.into_iter().rev() {
+                canon_parent.push(seg);
+            }
+            return canon_parent;
+        }
+        cursor = parent;
+    }
+    norm
+}
+
 fn build_cached_check(
     config: &neo_workspace::ProjectConfig,
     program: &LoadedProgram,
+    dep_versions: HashMap<FileId, u64>,
     checked: CheckedProgram,
 ) -> CachedFileCheck {
     let entry_file = program.entry_file;
@@ -2375,6 +2679,7 @@ fn build_cached_check(
         ast,
         decl_sigs,
         root_dir: config.root_dir.clone(),
+        dep_versions,
         checked,
     }
 }

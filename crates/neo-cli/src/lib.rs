@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod lsp;
 mod lsp_features;
+mod lsp_index;
 
 pub use cli::{
     BuildArgs, BuildFormat, CheckArgs, Cli, ColorChoice, Command, InitArgs, LspArgs,

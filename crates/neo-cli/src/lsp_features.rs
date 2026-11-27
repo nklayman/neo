@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use neo_check::{CompletionItemInfo, CompletionKind};
-use neo_diag::{FileId, SourceFile, Span};
+use neo_diag::{SourceFile, Span};
 use neo_syntax::{
-    ModuleIo, ParamBlock, SourceFileAst, Stmt, TopLevelItem, parse_file,
+    ModuleIo, ParamBlock, SourceFileAst, Stmt, TopLevelItem,
 };
 use serde_json::{Value, json};
 
-use crate::lsp::{NEO_KEYWORDS, path_to_uri, span_to_lsp_range};
+use crate::lsp::{NEO_KEYWORDS, span_to_lsp_range};
 
 const MAX_WORKSPACE_SCAN_FILES: usize = 2000;
 
@@ -467,49 +467,6 @@ fn scan_dir_for_neo(dir: &Path, seen_dirs: &mut HashSet<PathBuf>, out: &mut Vec<
             scan_dir_for_neo(&p, seen_dirs, out);
         } else if p.extension().and_then(|e| e.to_str()) == Some("neo") {
             out.push(p);
-        }
-    }
-}
-
-/// Collects matching top-level workspace symbols from an arbitrary `.neo` file on disk.
-pub(crate) fn collect_file_workspace_symbols(
-    path: &Path,
-    uri_override: Option<&str>,
-    text_override: Option<&str>,
-    query_lower: &str,
-    out: &mut Vec<Value>,
-) {
-    let owned_text;
-    let text = if let Some(t) = text_override {
-        t
-    } else {
-        let Ok(disk) = std::fs::read_to_string(path) else {
-            return;
-        };
-        owned_text = disk;
-        &owned_text
-    };
-    let sf = SourceFile::new(
-        FileId(0),
-        path.to_string_lossy().into_owned(),
-        Some(path.to_path_buf()),
-        text.to_string(),
-    );
-    let parsed = parse_file(FileId(0), text);
-    let uri = uri_override
-        .map(str::to_string)
-        .unwrap_or_else(|| path_to_uri(path));
-    for item in &parsed.ast.items {
-        let name = &item.name().name;
-        if query_lower.is_empty() || name.to_ascii_lowercase().contains(query_lower) {
-            out.push(flat_symbol_info(
-                &sf,
-                &uri,
-                name,
-                top_level_lsp_kind(item),
-                item.name().span,
-                None,
-            ));
         }
     }
 }
