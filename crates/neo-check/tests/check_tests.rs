@@ -3330,3 +3330,140 @@ module LogicFnCombRbw(t: Timing) {
     );
 }
 
+#[test]
+fn cross_block_combinational_cycles_detected_while_disjoint_and_reg_pass() {
+    // 1. Cross-assign mutual loop: `assign a = b; assign b = a;`
+    let assign_loop = check_single(
+        r#"
+module AssignLoop(t: Timing) {
+  output out(t): Int(8),
+} {
+  logic a(t): Int(8);
+  logic b(t): Int(8);
+  assign a = b;
+  assign b = a;
+  assign out = a;
+}
+"#,
+    );
+    assert!(
+        error_codes(&assign_loop).contains(&"combinational_loop"),
+        "expected combinational_loop for cross-assign loop, got: {:?}",
+        assign_loop.diagnostics
+    );
+
+    // 2. Cross-block `assign` + `comb` loop (including via guard!)
+    let guard_loop = check_single(
+        r#"
+module GuardLoop(t: Timing) {
+  output y(t): Int(8),
+} {
+  logic sel(t): Bits(1);
+  assign sel = y{0:0};
+  comb {
+    if sel {
+      y = 1#8;
+    } else {
+      y = 0#8;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&guard_loop).contains(&"combinational_loop"),
+        "expected combinational_loop for comb guard feedback, got: {:?}",
+        guard_loop.diagnostics
+    );
+
+    // 3. Loop through `LogicFn` external capture read
+    let lfn_loop = check_single(
+        r#"
+module LogicFnLoop(t: Timing) {
+  output y(t): Int(8),
+} {
+  logic a(t): Int(8);
+  let read_a = #() -> output r(t): Int(8) => a + 1#8;
+  assign y = read_a#();
+  assign a = y;
+}
+"#,
+    );
+    assert!(
+        error_codes(&lfn_loop).contains(&"combinational_loop"),
+        "expected combinational_loop through LogicFn capture read, got: {:?}",
+        lfn_loop.diagnostics
+    );
+
+    // 4. Cross-instance combinational feedthrough loop
+    let sub_loop = check_single(
+        r#"
+module CombBuf(t: Timing) {
+  input d(t): Int(8),
+  output q(t): Int(8),
+} {
+  assign q = d;
+}
+
+module SubLoop(t: Timing) {
+  output y(t): Int(8),
+} {
+  mod u = CombBuf(t);
+  assign u.d = u.q;
+  assign y = u.q;
+}
+"#,
+    );
+    assert!(
+        error_codes(&sub_loop).contains(&"combinational_loop"),
+        "expected combinational_loop across submodule feedthrough, got: {:?}",
+        sub_loop.diagnostics
+    );
+
+    // 5. Valid acyclic designs: disjoint struct fields, disjoint bit slices, `Reg(...)`, and `seq`
+    let valid = check_single(
+        r#"
+struct Pair {
+  lo: Int(4),
+  hi: Int(4),
+}
+
+module SeqBuf(t: Timing) {
+  input d(*): Int(8),
+  output q(*): Int(8),
+} {
+  seq {
+    q = d;
+  }
+}
+
+module AcyclicOk(t: Timing) {
+  input a(t): Int(4),
+  output pkt(t): Pair,
+  output bits_out(t): Bits(8),
+  output reg_loop(*): Int(8),
+  output sub_reg(*): Int(8),
+} {
+  assign pkt.lo = a;
+  assign pkt.hi = pkt.lo + 1#4;
+
+  assign bits_out{3:0} = a;
+  assign bits_out{7:4} = bits_out{3:0};
+
+  logic fb(*): Int(8);
+  assign fb = Reg(reg_loop);
+  assign reg_loop = fb + 1#8;
+
+  mod s = SeqBuf(t);
+  assign s.d = s.q + 1#8;
+  assign sub_reg = s.q;
+}
+"#,
+    );
+    assert!(
+        valid.diagnostics.is_empty(),
+        "expected disjoint slices, struct fields, Reg, and seq submodule to pass, got: {:?}",
+        valid.diagnostics
+    );
+}
+

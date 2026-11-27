@@ -2752,6 +2752,9 @@ impl Checker<'_> {
         let prev_seq_clock = self.active_seq_clock.take();
         let prev_comb_reads = self.active_comb_reads.replace(CombReadState::default());
         let prev_guards = std::mem::take(&mut self.active_guard_timings);
+        let prev_guard_reads = std::mem::take(&mut self.active_guard_reads);
+        let prev_comb_edges = std::mem::take(&mut self.active_comb_edges);
+        let prev_comb_sink = self.comb_read_sink.take();
         let prev_capture = self.active_logic_fn_capture.replace(
             crate::types::LogicFnCaptureState {
                 min_local_sid,
@@ -2771,6 +2774,9 @@ impl Checker<'_> {
         self.active_seq_clock = prev_seq_clock;
         self.active_comb_reads = prev_comb_reads;
         self.active_guard_timings = prev_guards;
+        self.active_guard_reads = prev_guard_reads;
+        self.active_comb_edges = prev_comb_edges;
+        self.comb_read_sink = prev_comb_sink;
         let (external_assign_timings, external_reads) = self
             .active_logic_fn_capture
             .take()

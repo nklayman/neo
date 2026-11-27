@@ -338,7 +338,11 @@ impl Checker<'_> {
         if !self.check_arg_count(1, args.len(), call_span) {
             return MetaVal::Invalid;
         }
-        let Some(val) = self.expect_logic_val_arg(&args[0], scope, None) else {
+        // `Reg(...)` introduces a clock-edge register, breaking combinational dependency paths.
+        let prev_comb_sink = self.comb_read_sink.take();
+        let val_opt = self.expect_logic_val_arg(&args[0], scope, None);
+        self.comb_read_sink = prev_comb_sink;
+        let Some(val) = val_opt else {
             return MetaVal::Invalid;
         };
         let mut reg_timing = val.timing;
@@ -443,18 +447,29 @@ impl Checker<'_> {
             return MetaVal::Void;
         }
 
-        // Mark all assignable fields on both sides as driven in the active module's assign tracker.
+        // Mark all assignable fields on both sides as driven in the active module's assign tracker,
+        // and record combinational dependencies between connected interface fields.
         let mut paths = Vec::new();
-        for intf in [&a_intf, &b_intf] {
-            for field_name in &intf.field_order {
-                let field = &intf.fields[field_name];
-                if intf.field_is_assignable(field) {
-                    paths.push(AssignPath::interface_field(
-                        intf.inst_id,
-                        intf.inst_name.clone(),
-                        field.name.clone(),
-                    ));
-                }
+        for field_name in &a_intf.field_order {
+            let a_field = &a_intf.fields[field_name];
+            let a_path = AssignPath::interface_field(
+                a_intf.inst_id,
+                a_intf.inst_name.clone(),
+                a_field.name.clone(),
+            );
+            let b_path = AssignPath::interface_field(
+                b_intf.inst_id,
+                b_intf.inst_name.clone(),
+                a_field.name.clone(),
+            );
+            if a_intf.field_is_assignable(a_field) {
+                paths.push(a_path.clone());
+                self.record_comb_dep(a_path, vec![b_path], call_span);
+            } else if let Some(b_field) = b_intf.fields.get(field_name)
+                && b_intf.field_is_assignable(b_field)
+            {
+                paths.push(b_path.clone());
+                self.record_comb_dep(b_path, vec![a_path], call_span);
             }
         }
 

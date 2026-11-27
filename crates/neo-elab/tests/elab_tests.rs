@@ -1011,8 +1011,24 @@ module CombLoop(t: Timing) {
 }
 "#,
     );
-    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
-    let res = elaborate(&prog, &checked);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "combinational_loop" && d.severity == Severity::Error),
+        "Expected checker to catch combinational_loop directly: {:?}",
+        checked.diagnostics
+    );
+    // Defense in depth: bypassing check errors, `verify_design` still catches the IR cycle.
+    let clean_checked = CheckedProgram {
+        diagnostics: Vec::new(),
+        file_symbols: HashMap::new(),
+        references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
+        inlay_hints: Vec::new(),
+    };
+    let res = elaborate(&prog, &clean_checked);
     assert!(res.design.is_none());
     assert!(
         res.diagnostics

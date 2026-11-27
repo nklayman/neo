@@ -9,7 +9,7 @@ use neo_workspace::LoadedProgram;
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
 use crate::assign::AssignTracker;
-use crate::module::{CombReadState, ModuleSink};
+use crate::module::{CombReadState, ModuleCombEdge, ModuleSink};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
@@ -185,6 +185,10 @@ pub(crate) struct Checker<'a> {
     pub(crate) expr_depth: usize,
     pub(crate) active_comb_reads: Option<CombReadState>,
     pub(crate) active_guard_timings: Vec<(TimingVal, Span)>,
+    pub(crate) active_guard_reads: Vec<Vec<crate::types::AssignPath>>,
+    pub(crate) active_comb_edges: Vec<ModuleCombEdge>,
+    pub(crate) comb_read_sink: Option<Vec<crate::types::AssignPath>>,
+    pub(crate) module_comb_feedthroughs: HashMap<DeclId, Vec<(String, String)>>,
     pub(crate) active_logic_fn_capture: Option<crate::types::LogicFnCaptureState>,
     pub(crate) visiting_decls: Vec<(DeclId, Vec<crate::types::TypeArg>)>,
     pub(crate) current_module: Option<DeclId>,
@@ -230,6 +234,10 @@ impl<'a> Checker<'a> {
             expr_depth: 0,
             active_comb_reads: None,
             active_guard_timings: Vec::new(),
+            active_guard_reads: Vec::new(),
+            active_comb_edges: Vec::new(),
+            comb_read_sink: None,
+            module_comb_feedthroughs: HashMap::new(),
             active_logic_fn_capture: None,
             visiting_decls: Vec::new(),
             current_module: None,
