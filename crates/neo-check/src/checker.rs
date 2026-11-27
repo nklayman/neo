@@ -211,6 +211,9 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn run(mut self) -> CheckedProgram {
         for &file_id in &self.program.topo_order {
+            if self.ctx.is_cancelled() {
+                break;
+            }
             self.check_file(file_id);
         }
         CheckedProgram {
@@ -222,6 +225,27 @@ impl<'a> Checker<'a> {
             inlay_hints: self.ide.inlay_hints,
             hir: self.hir,
         }
+    }
+
+    pub(crate) fn run_cancellable(mut self) -> Option<CheckedProgram> {
+        for &file_id in &self.program.topo_order {
+            if self.ctx.is_cancelled() {
+                return None;
+            }
+            self.check_file(file_id);
+        }
+        if self.ctx.is_cancelled() {
+            return None;
+        }
+        Some(CheckedProgram {
+            diagnostics: self.diagnostics,
+            file_symbols: self.file_symbols,
+            references: self.ide.references,
+            hovers: self.ide.hovers,
+            dot_targets: self.ide.dot_targets,
+            inlay_hints: self.ide.inlay_hints,
+            hir: self.hir,
+        })
     }
 
     pub(crate) fn fresh_trigger(&mut self) -> u32 {
@@ -375,11 +399,13 @@ impl<'a> Checker<'a> {
                 false
             }
             Validity::Unknown => {
-                self.emit_error(
-                    "solver_unknown",
-                    span,
-                    format!("Z3 solver could not decide constraint `{cond}`."),
-                );
+                if !self.ctx.is_cancelled() {
+                    self.emit_error(
+                        "solver_unknown",
+                        span,
+                        format!("Z3 solver could not decide constraint `{cond}`."),
+                    );
+                }
                 false
             }
         }
@@ -684,6 +710,9 @@ impl<'a> Checker<'a> {
 
         // 3. Validate each top-level declaration body.
         for (_item_idx, decl_id) in item_decls {
+            if self.ctx.is_cancelled() {
+                return;
+            }
             let kind = self.decls.get(decl_id).kind;
             match kind {
                 DeclKind::Enum => self.check_enum(decl_id),

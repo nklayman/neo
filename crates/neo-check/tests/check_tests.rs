@@ -3543,4 +3543,42 @@ module Top(t: Timing) {
     assert!(has_struct_field, "missing StructField HIR resolution");
 }
 
+#[test]
+fn check_program_cancellable_honors_cancel_token() {
+    let mut provider = MemorySourceProvider::new();
+    provider.insert(
+        "/proj/src/main.neo",
+        r#"
+@top
+module Top(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  assign y = x + 1#8;
+}
+"#,
+    );
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .unwrap();
+
+    // Uncancelled token succeeds normally.
+    let ok_token = neo_check::CancelToken::new();
+    let checked = neo_check::check_program_cancellable(&prog, &CheckOptions::default(), ok_token)
+        .expect("expected Some(CheckedProgram) when uncancelled");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+
+    // Pre-cancelled token returns None immediately.
+    let cancelled = neo_check::CancelToken::new();
+    cancelled.cancel();
+    assert!(
+        neo_check::check_program_cancellable(&prog, &CheckOptions::default(), cancelled).is_none()
+    );
+}
+
 

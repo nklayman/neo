@@ -13,6 +13,7 @@ pub mod timing;
 pub mod types;
 
 use neo_workspace::LoadedProgram;
+pub use neo_z3::CancelToken;
 
 pub use checker::{
     CheckOptions, CheckedProgram, CompletionItemInfo, CompletionKind, DotTargetInfo,
@@ -37,5 +38,20 @@ pub fn check_program_with_options(
 ) -> CheckedProgram {
     neo_z3::with_context(opts.z3_timeout_ms, opts.z3_rlimit, |ctx| {
         checker::Checker::new(program, ctx, opts.collect_ide_info).run()
+    })
+}
+
+/// Runs symbolic checking on a [`LoadedProgram`] with a [`CancelToken`] that interrupts
+/// in-flight Z3 queries via `Z3_interrupt`. Returns `None` if cancelled before completion.
+pub fn check_program_cancellable(
+    program: &LoadedProgram,
+    opts: &CheckOptions,
+    cancel: CancelToken,
+) -> Option<CheckedProgram> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    neo_z3::with_context_cancellable(opts.z3_timeout_ms, opts.z3_rlimit, cancel, |ctx| {
+        checker::Checker::new(program, ctx, opts.collect_ide_info).run_cancellable()
     })
 }

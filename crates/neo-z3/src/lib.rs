@@ -4,16 +4,64 @@ mod fmt;
 
 use std::fmt as std_fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use z3::ast::{Ast, Dynamic};
 
 /// Default solver timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
 
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    finished: bool,
+}
+
+/// Thread-safe cooperative & mid-solve cancellation token for [`with_context_cancellable`].
+///
+/// Calling [`CancelToken::cancel`] wakes any active Z3 watchdog immediately and invokes
+/// `Z3_interrupt` on the running solver context without busy-polling or `unsafe` code.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    signal: Arc<(Mutex<CancelState>, Condvar)>,
+}
+
+impl CancelToken {
+    /// Creates a new uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Triggers cancellation and wakes any active Z3 interrupt watcher immediately.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut state) = self.signal.0.lock() {
+            state.cancelled = true;
+            self.signal.1.notify_all();
+        }
+    }
+
+    /// Returns `true` if [`CancelToken::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl std_fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
 struct ContextInner {
     clog2_decl: Rc<z3::FuncDecl>,
     timeout_ms: u32,
     rlimit: Option<u32>,
+    cancel: Option<CancelToken>,
 }
 
 /// Handle to the active scoped Z3 logical context.
@@ -43,12 +91,43 @@ where
     F: FnOnce(Z3Context) -> R + Send + Sync,
     R: Send + Sync,
 {
+    with_context_inner(timeout_ms, rlimit, None, f)
+}
+
+/// Runs `f` with a fresh, isolated Z3 context that can be interrupted mid-solve via `cancel`.
+///
+/// When [`CancelToken::cancel`] is called from another thread while Z3 is solving, a scoped
+/// condvar watcher wakes immediately and calls `z3::ContextHandle::interrupt()` (`Z3_interrupt`).
+pub fn with_context_cancellable<R, F>(
+    timeout_ms: u32,
+    rlimit: Option<u32>,
+    cancel: CancelToken,
+    f: F,
+) -> R
+where
+    F: FnOnce(Z3Context) -> R + Send + Sync,
+    R: Send + Sync,
+{
+    with_context_inner(timeout_ms, rlimit, Some(cancel), f)
+}
+
+fn with_context_inner<R, F>(
+    timeout_ms: u32,
+    rlimit: Option<u32>,
+    cancel: Option<CancelToken>,
+    f: F,
+) -> R
+where
+    F: FnOnce(Z3Context) -> R + Send + Sync,
+    R: Send + Sync,
+{
     let mut cfg = z3::Config::new();
     cfg.set_timeout_msec(u64::from(timeout_ms));
     if let Some(limit) = rlimit {
         cfg.set_param_value("rlimit", &limit.to_string());
     }
     z3::with_z3_config(&cfg, || {
+        let raw_ctx = z3::Context::thread_local();
         let int_sort = z3::Sort::int();
         let clog2_decl = Rc::new(z3::FuncDecl::new("clog2", &[&int_sort], &int_sort));
         let ctx = Z3Context {
@@ -56,9 +135,54 @@ where
                 clog2_decl,
                 timeout_ms,
                 rlimit,
+                cancel: cancel.clone(),
             }),
         };
-        f(ctx)
+
+        let Some(token) = cancel else {
+            return f(ctx);
+        };
+
+        if token.is_cancelled() {
+            raw_ctx.interrupt();
+            return f(ctx);
+        }
+
+        // Reset `finished = false` for this scoped watcher and guarantee notification on exit/panic.
+        if let Ok(mut st) = token.signal.0.lock() {
+            st.finished = false;
+        }
+        struct FinishGuard<'a>(&'a (Mutex<CancelState>, Condvar));
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut st) = self.0.0.lock() {
+                    st.finished = true;
+                    self.0.1.notify_all();
+                }
+            }
+        }
+
+        let handle = raw_ctx.handle();
+        let signal = Arc::clone(&token.signal);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let Ok(mut st) = signal.0.lock() else {
+                    return;
+                };
+                while !st.cancelled && !st.finished {
+                    st = match signal.1.wait(st) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+                if st.cancelled {
+                    handle.interrupt();
+                }
+            });
+
+            let _finish_guard = FinishGuard(&token.signal);
+            f(ctx)
+        })
     })
 }
 
@@ -210,9 +334,21 @@ impl Z3Context {
         ]
     }
 
+    /// Returns `true` if this context has an attached [`CancelToken`] that has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+
     /// Creates a new incremental `Z3Solver` associated with this context.
     pub fn solver(&self) -> Z3Solver {
-        Z3Solver::new(self.inner.timeout_ms, self.inner.rlimit)
+        Z3Solver::new(
+            self.inner.timeout_ms,
+            self.inner.rlimit,
+            self.inner.cancel.clone(),
+        )
     }
 }
 
@@ -457,6 +593,7 @@ pub struct Z3Solver {
     solver: z3::Solver,
     timeout_ms: u32,
     rlimit: Option<u32>,
+    cancel: Option<CancelToken>,
     /// Per-scope validity memoization stack.
     ///
     /// Invariants:
@@ -469,15 +606,23 @@ pub struct Z3Solver {
 }
 
 impl Z3Solver {
-    fn new(timeout_ms: u32, rlimit: Option<u32>) -> Self {
+    fn new(timeout_ms: u32, rlimit: Option<u32>, cancel: Option<CancelToken>) -> Self {
         let s = Self {
             solver: z3::Solver::new(),
             timeout_ms,
             rlimit,
+            cancel,
             validity_cache: std::cell::RefCell::new(vec![std::collections::HashMap::new()]),
         };
         s.apply_params();
         s
+    }
+
+    /// Returns `true` if the solver's attached [`CancelToken`] has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
     }
 
     fn apply_params(&self) {
@@ -542,6 +687,9 @@ impl Z3Solver {
 
     /// Checks satisfiability of all currently asserted constraints.
     pub fn check(&self) -> CheckResult {
+        if self.is_cancelled() {
+            return CheckResult::Unknown;
+        }
         match self.solver.check() {
             z3::SatResult::Sat => CheckResult::Sat,
             z3::SatResult::Unsat => CheckResult::Unsat,
@@ -560,6 +708,9 @@ impl Z3Solver {
             Some(true) => return Validity::Valid,
             Some(false) => return Validity::Invalid,
             None => {}
+        }
+        if self.is_cancelled() {
+            return Validity::Unknown;
         }
         {
             let cache = self.validity_cache.borrow();
@@ -583,7 +734,9 @@ impl Z3Solver {
                 CheckResult::Unknown => Validity::Unknown,
             }
         });
-        if let Some(top) = self.validity_cache.borrow_mut().last_mut() {
+        if !self.is_cancelled()
+            && let Some(top) = self.validity_cache.borrow_mut().last_mut()
+        {
             top.insert(expr.clone(), res);
         }
         res
@@ -1072,5 +1225,59 @@ mod tests {
             assert!(!formatted.is_empty());
             assert!(!formatted.contains('!'));
         });
+    }
+
+    #[test]
+    fn cancel_token_interrupts_slow_z3_solve_mid_flight() {
+        let token = CancelToken::new();
+        let trigger = token.clone();
+        let start = std::time::Instant::now();
+
+        let (check_res, validity_res) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                trigger.cancel();
+            });
+
+            // 10s timeout, but cancellation should interrupt it in well under 1s.
+            with_context_cancellable(10_000, None, token.clone(), |ctx| {
+                let solver = ctx.solver();
+                // Nonlinear integer factoring problem (hard for Z3 NIA solver -> takes >10s).
+                let x = ctx.fresh_int("x");
+                let y = ctx.fresh_int("y");
+                let two = ctx.int_val(2);
+                let prod = x.mul(&y);
+                let target = ctx.int_val(999_999_937_i64).mul(&ctx.int_val(999_999_929_i64));
+                solver.assert(&x.ge(&two));
+                solver.assert(&y.ge(&two));
+                solver.assert(&prod.eq(&target));
+                let r1 = solver.check();
+                // Subsequent query after cancellation must short-circuit immediately.
+                let r2 = solver.check_validity(&x.ge(&ctx.int_val(10)));
+                (r1, r2)
+            })
+        });
+
+        let elapsed = start.elapsed();
+        assert!(token.is_cancelled());
+        assert_eq!(check_res, CheckResult::Unknown);
+        assert_eq!(validity_res, Validity::Unknown);
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "expected mid-solve Z3 interrupt well before 10s timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pre_cancelled_token_short_circuits_without_solving() {
+        let token = CancelToken::new();
+        token.cancel();
+        let res = with_context_cancellable(5_000, None, token, |ctx| {
+            assert!(ctx.is_cancelled());
+            let solver = ctx.solver();
+            let x = ctx.fresh_int("x");
+            solver.check_validity(&x.eq(&ctx.int_val(0)))
+        });
+        assert_eq!(res, Validity::Unknown);
     }
 }
