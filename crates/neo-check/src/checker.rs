@@ -189,6 +189,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) visiting_decls: Vec<DeclId>,
     pub(crate) current_module: Option<DeclId>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
+    pub(crate) seen_clog2_args: Vec<IntExpr>,
 }
 
 impl<'a> Checker<'a> {
@@ -232,6 +233,7 @@ impl<'a> Checker<'a> {
             visiting_decls: Vec::new(),
             current_module: None,
             module_inst_edges: HashMap::new(),
+            seen_clog2_args: Vec::new(),
         }
     }
 
@@ -306,8 +308,11 @@ impl<'a> Checker<'a> {
 
     /// Runs `f` inside a pushed Z3 solver scope, guaranteeing rollback even on early return.
     pub(crate) fn with_solver_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev_clog2_len = self.seen_clog2_args.len();
         let solver = Rc::clone(&self.solver);
-        solver.with_scope(|_| f(self))
+        let res = solver.with_scope(|_| f(self));
+        self.seen_clog2_args.truncate(prev_clog2_len);
+        res
     }
 
     /// Checks a Boolean condition in Z3; emits `invalid_code` on `Invalid` or `solver_unknown` on `Unknown`.
@@ -335,11 +340,20 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Computes `clog2(arg)` and asserts any symbolic ground axioms into the current solver scope.
-    pub(crate) fn clog2_with_axioms(&self, arg: &IntExpr) -> IntExpr {
+    /// Computes `clog2(arg)` and asserts any symbolic ground and pairwise axioms into the
+    /// current solver scope (deduplicating repeated assertions for identical AST arguments).
+    pub(crate) fn clog2_with_axioms(&mut self, arg: &IntExpr) -> IntExpr {
         let (expr, axioms) = self.ctx.clog2(arg);
-        for ax in &axioms {
-            self.solver.assert(ax);
+        if !axioms.is_empty() && !self.seen_clog2_args.contains(arg) {
+            for ax in &axioms {
+                self.solver.assert(ax);
+            }
+            for prev in &self.seen_clog2_args {
+                for pax in self.ctx.clog2_pair_axioms(prev, arg) {
+                    self.solver.assert(&pax);
+                }
+            }
+            self.seen_clog2_args.push(arg.clone());
         }
         expr
     }

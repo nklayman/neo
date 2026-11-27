@@ -161,13 +161,53 @@ impl Z3Context {
         let one = self.int_val(1);
         let two = self.int_val(2);
 
-        let ax_bounds = arg
-            .ge(&one)
-            .implies(&zero.le(app).and(&app.lt(arg)));
-        let ax_one = arg.eq(&one).implies(&app.eq(&zero));
-        let ax_ge_two = arg.ge(&two).implies(&app.ge(&one));
+        let mut axioms = vec![
+            arg.ge(&one).implies(&zero.le(app).and(&app.lt(arg))),
+            arg.eq(&one).implies(&app.eq(&zero)),
+            arg.ge(&two).implies(&app.ge(&one)),
+        ];
 
-        vec![ax_bounds, ax_one, ax_ge_two]
+        // Exact linear power-of-two thresholds for common hardware widths (up to 64):
+        //   2^(k-1) < arg  ==> clog2(arg) >= k
+        //   1 <= arg <= 2^k ==> clog2(arg) <= k
+        for (k, lo, hi) in [
+            (1i64, 2i64, 2i64),
+            (2, 3, 4),
+            (3, 5, 8),
+            (4, 9, 16),
+            (5, 17, 32),
+            (6, 33, 64),
+        ] {
+            let kv = self.int_val(k);
+            let lov = self.int_val(lo);
+            let hiv = self.int_val(hi);
+            if k >= 2 {
+                axioms.push(arg.ge(&lov).implies(&app.ge(&kv)));
+            }
+            axioms.push(arg.ge(&one).and(&arg.le(&hiv)).implies(&app.le(&kv)));
+        }
+
+        axioms
+    }
+
+    /// Returns pairwise monotonicity and doubling ground axioms relating `clog2(a)` and `clog2(b)`.
+    pub fn clog2_pair_axioms(&self, a: &IntExpr, b: &IntExpr) -> Vec<BoolExpr> {
+        let one = self.int_val(1);
+        let two = self.int_val(2);
+        let ca = self.clog2_expr(a);
+        let cb = self.clog2_expr(b);
+
+        let two_a = two.mul(a);
+        let two_b = two.mul(b);
+
+        vec![
+            // Monotonicity in both directions.
+            a.ge(&one).and(&a.le(b)).implies(&ca.le(&cb)),
+            b.ge(&one).and(&b.le(a)).implies(&cb.le(&ca)),
+            // Doubling identities: clog2(2 * x) == clog2(x) + 1 for x >= 1.
+            a.ge(&one).and(&b.eq(&two_a)).implies(&cb.eq(&ca.add(&one))),
+            b.ge(&one).and(&a.eq(&two_b)).implies(&ca.eq(&cb.add(&one))),
+        ]
     }
 
     /// Creates a new incremental `Z3Solver` associated with this context.
@@ -700,7 +740,7 @@ mod tests {
             let n = ctx.int_const("n");
             let (cn, axioms) = ctx.clog2(&n);
             assert_eq!(cn.as_i64(), None);
-            assert_eq!(axioms.len(), 3);
+            assert!(axioms.len() >= 3);
 
             for ax in &axioms {
                 solver.assert(ax);
@@ -862,6 +902,81 @@ mod tests {
             assert!(
                 dup_sum.contains("dup#"),
                 "expected disambiguated `#` suffixes in {dup_sum}"
+            );
+        });
+    }
+
+    #[test]
+    fn clog2_stronger_axioms_and_pair_axioms() {
+        with_default_context(|ctx| {
+            let solver = ctx.solver();
+            let n = ctx.fresh_int("n");
+            let m = ctx.fresh_int("m");
+            let two_n = ctx.int_val(2).mul(&n).simplify();
+
+            for ax in ctx.clog2_axioms(&n) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_axioms(&m) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_axioms(&two_n) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_pair_axioms(&n, &two_n) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_pair_axioms(&n, &m) {
+                solver.assert(&ax);
+            }
+
+            let cn = ctx.clog2_expr(&n);
+            let cm = ctx.clog2_expr(&m);
+            let c2n = ctx.clog2_expr(&two_n);
+
+            // Power-of-two thresholds
+            assert_eq!(
+                solver.check_implies(&n.ge(&ctx.int_val(4)), &cn.ge(&ctx.int_val(2))),
+                Validity::Valid
+            );
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(1)).and(&n.le(&ctx.int_val(8))),
+                    &cn.le(&ctx.int_val(3)),
+                ),
+                Validity::Valid
+            );
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(17)).and(&n.le(&ctx.int_val(32))),
+                    &cn.eq(&ctx.int_val(5)),
+                ),
+                Validity::Valid
+            );
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(33)).and(&n.le(&ctx.int_val(64))),
+                    &cn.eq(&ctx.int_val(6)),
+                ),
+                Validity::Valid
+            );
+
+            // Doubling axiom: n >= 1 => clog2(2 * n) == clog2(n) + 1
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(1)),
+                    &c2n.eq(&cn.add(&ctx.int_val(1))),
+                ),
+                Validity::Valid
+            );
+
+            // Monotonicity axiom: 1 <= n <= m => clog2(n) <= clog2(m)
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(1)).and(&n.le(&m)),
+                    &cn.le(&cm),
+                ),
+                Validity::Valid
             );
         });
     }
