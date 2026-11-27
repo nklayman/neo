@@ -1259,3 +1259,240 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         "expected combinational loop when slicing cyclic concat part, got: {errs:?}"
     );
 }
+
+#[test]
+fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
+    // Child module `SplitPass`:
+    //   y[3:0] = x[3:0] (combinational feedthrough on low nibble only)
+    //   y[7:4] = 4'b0   (constant on high nibble; no dependency on x[7:4])
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "SplitPass".into(),
+        source_name: "SplitPass".into(),
+        is_top: false,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "x".into(),
+                dir: PortDir::Input,
+                is_default_clock: false,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "y".into(),
+                dir: PortDir::Output,
+                is_default_clock: false,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: SignalId(0),
+                name: "x".into(),
+                kind: SignalKind::PortInput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(1),
+                name: "y".into(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+        ],
+        instances: vec![],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Slice {
+                    signal: SignalId(1),
+                    lo: 0,
+                    width: 4,
+                },
+                rhs: Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(0),
+                        width: 8,
+                    }),
+                    hi: 3,
+                    lo: 0,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Slice {
+                    signal: SignalId(1),
+                    lo: 4,
+                    width: 4,
+                },
+                rhs: Expr::Const(BitConst::from_u64(0, 4)),
+            },
+        ],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+    };
+
+    // 1. Acyclic feedback: parent connects u_x[3:0] = a[3:0], u_x[7:4] = u_y[3:0].
+    //    Whole-port feedthrough analysis used to falsely report a loop; bit-accurate passes!
+    let mut top_ok = make_simple_module(0, "TopAcyclicFeedthrough");
+    top_ok.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "u_x".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    top_ok.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "u_y".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    top_ok.instances.push(IrInstance {
+        name: "u".into(),
+        module: ModuleId(1),
+        connections: vec![("x".into(), SignalId(10)), ("y".into(), SignalId(11))],
+    });
+    top_ok.assigns = vec![
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(10),
+                lo: 0,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+        },
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(10),
+                lo: 4,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(11),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+        },
+        IrAssign {
+            lhs: LValue::Whole {
+                signal: SignalId(3),
+            },
+            rhs: Expr::Signal {
+                id: SignalId(11),
+                width: 8,
+            },
+        },
+    ];
+    verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child.clone(), top_ok],
+    })
+    .expect("bit-accurate cross-instance feedthrough must allow disjoint nibble feedback");
+
+    // 2. Genuine loop: parent feeds u_y[3:0] back into u_x[3:0].
+    let mut top_loop = make_simple_module(0, "TopCyclicFeedthrough");
+    top_loop.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "u_x".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    top_loop.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "u_y".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    top_loop.instances.push(IrInstance {
+        name: "u".into(),
+        module: ModuleId(1),
+        connections: vec![("x".into(), SignalId(10)), ("y".into(), SignalId(11))],
+    });
+    top_loop.assigns = vec![
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(10),
+                lo: 0,
+                width: 4,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(11),
+                    width: 8,
+                }),
+                hi: 3,
+                lo: 0,
+            },
+        },
+        IrAssign {
+            lhs: LValue::Slice {
+                signal: SignalId(10),
+                lo: 4,
+                width: 4,
+            },
+            rhs: Expr::Const(BitConst::from_u64(0, 4)),
+        },
+        IrAssign {
+            lhs: LValue::Whole {
+                signal: SignalId(3),
+            },
+            rhs: Expr::Signal {
+                id: SignalId(11),
+                width: 8,
+            },
+        },
+    ];
+    let loop_errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child.clone(), top_loop],
+    })
+    .unwrap_err();
+    assert!(
+        loop_errs
+            .iter()
+            .any(|e| e.message.contains("combinational loop")),
+        "expected combinational loop for cyclic nibble feedback, got: {loop_errs:?}"
+    );
+
+    // 3. Missing input port connection on IrInstance must be rejected.
+    let mut top_missing = make_simple_module(0, "TopMissingInput");
+    top_missing.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "u_y".into(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    top_missing.instances.push(IrInstance {
+        name: "u".into(),
+        module: ModuleId(1),
+        connections: vec![("y".into(), SignalId(11))],
+    });
+    let missing_errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child, top_missing],
+    })
+    .unwrap_err();
+    assert!(
+        missing_errs
+            .iter()
+            .any(|e| e.message.contains("missing connection for input port 'x'")),
+        "expected missing input port error, got: {missing_errs:?}"
+    );
+}

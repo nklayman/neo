@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use crate::{
@@ -225,6 +225,9 @@ struct CombEdge {
     srcs: Vec<BitInterval>,
 }
 
+type SliceFeedthrough = (u32, u32, Vec<(String, u32, u32)>);
+type PortFeedthroughs = HashMap<String, Vec<SliceFeedthrough>>;
+
 fn verify_comb_loops(
     _design: &IrDesign,
     module_map: &HashMap<ModuleId, &IrModule>,
@@ -232,9 +235,9 @@ fn verify_comb_loops(
     cyclic_mods: &HashSet<ModuleId>,
     errors: &mut Vec<VerifyError>,
 ) {
-    // Maps child ModuleId -> (child_output_port_name -> list of child_input_port_names that
-    // combinationally feed it).
-    let mut module_feedthroughs: HashMap<ModuleId, HashMap<String, Vec<String>>> = HashMap::new();
+    // Maps child ModuleId -> (child_output_port_name -> list of (out_lo, out_hi,
+    // list of (child_input_port_name, in_lo, in_hi)) combinational feedthroughs).
+    let mut module_feedthroughs: HashMap<ModuleId, PortFeedthroughs> = HashMap::new();
 
     for &mod_id in topo_order {
         let Some(&m) = module_map.get(&mod_id) else {
@@ -262,7 +265,7 @@ fn verify_comb_loops(
             collect_stmt_comb_edges(&block.stmts, &sig_map, &mut ctrl_reads, &mut raw_edges);
         }
 
-        // 3. Cross-instance combinational feedthroughs (only for acyclic child modules).
+        // 3. Cross-instance bit-accurate combinational feedthroughs (only for acyclic child modules).
         if !cyclic_mods.contains(&mod_id) {
             for inst in &m.instances {
                 if cyclic_mods.contains(&inst.module) {
@@ -276,7 +279,7 @@ fn verify_comb_loops(
                     .iter()
                     .map(|(p, s)| (p.as_str(), *s))
                     .collect();
-                for (out_port, in_ports) in child_ft {
+                for (out_port, out_slices) in child_ft {
                     let Some(&parent_out_id) = conn_map.get(out_port.as_str()) else {
                         continue;
                     };
@@ -286,23 +289,34 @@ fn verify_comb_loops(
                     if parent_out_sig.kind == SignalKind::Reg || parent_out_sig.width == 0 {
                         continue;
                     }
-                    let mut srcs = Vec::new();
-                    for in_port in in_ports {
-                        let Some(&parent_in_id) = conn_map.get(in_port.as_str()) else {
+                    for (olo, ohi, in_slices) in out_slices {
+                        let dlo = (*olo).min(parent_out_sig.width);
+                        let dhi = (*ohi).min(parent_out_sig.width);
+                        if dlo >= dhi {
                             continue;
-                        };
-                        let Some(&parent_in_sig) = sig_map.get(&parent_in_id) else {
-                            continue;
-                        };
-                        if parent_in_sig.kind != SignalKind::Reg && parent_in_sig.width > 0 {
-                            srcs.push((parent_in_id, 0, parent_in_sig.width));
                         }
-                    }
-                    if !srcs.is_empty() {
-                        raw_edges.push(CombEdge {
-                            dst: (parent_out_id, 0, parent_out_sig.width),
-                            srcs,
-                        });
+                        let mut srcs = Vec::new();
+                        for (in_port, ilo, ihi) in in_slices {
+                            let Some(&parent_in_id) = conn_map.get(in_port.as_str()) else {
+                                continue;
+                            };
+                            let Some(&parent_in_sig) = sig_map.get(&parent_in_id) else {
+                                continue;
+                            };
+                            if parent_in_sig.kind != SignalKind::Reg && parent_in_sig.width > 0 {
+                                let slo = (*ilo).min(parent_in_sig.width);
+                                let shi = (*ihi).min(parent_in_sig.width);
+                                if slo < shi {
+                                    srcs.push((parent_in_id, slo, shi));
+                                }
+                            }
+                        }
+                        if !srcs.is_empty() {
+                            raw_edges.push(CombEdge {
+                                dst: (parent_out_id, dlo, dhi),
+                                srcs,
+                            });
+                        }
                     }
                 }
             }
@@ -452,41 +466,59 @@ fn verify_comb_loops(
             }
         }
 
-        // Compute input-to-output combinational feedthrough map for parent modules.
+        // Compute bit-accurate input-to-output combinational feedthrough map for parent modules.
         if !found_cycle && !cyclic_mods.contains(&mod_id) {
-            let input_ports: HashMap<SignalId, &str> = m
-                .ports
-                .iter()
-                .filter(|p| p.dir == PortDir::Input)
-                .map(|p| (p.signal, p.name.as_str()))
-                .collect();
-            let mut ft: HashMap<String, Vec<String>> = HashMap::new();
+            let mut node_input_seg: Vec<Option<(&str, u32, u32)>> = vec![None; adj.len()];
+            for port in m.ports.iter().filter(|p| p.dir == PortDir::Input) {
+                if let Some(segs) = sig_segs.get(&port.signal) {
+                    for &(slo, shi, nid) in segs {
+                        node_input_seg[nid] = Some((port.name.as_str(), slo, shi));
+                    }
+                }
+            }
+            let mut ft: PortFeedthroughs = HashMap::new();
             for out_port in m.ports.iter().filter(|p| p.dir == PortDir::Output) {
                 let Some(out_segs) = sig_segs.get(&out_port.signal) else {
                     continue;
                 };
-                let mut visited = vec![false; adj.len()];
-                let mut queue = VecDeque::new();
-                for &(_, _, nid) in out_segs {
-                    visited[nid] = true;
-                    queue.push_back(nid);
-                }
-                let mut reached_inputs: BTreeSet<String> = BTreeSet::new();
-                while let Some(u) = queue.pop_front() {
-                    if let Some(sid) = node_sig[u]
-                        && let Some(&in_name) = input_ports.get(&sid)
-                    {
-                        reached_inputs.insert(in_name.to_string());
-                    }
-                    for &v in &adj[u] {
-                        if !visited[v] {
-                            visited[v] = true;
-                            queue.push_back(v);
+                let mut port_slices: Vec<SliceFeedthrough> = Vec::new();
+                for &(olo, ohi, start_nid) in out_segs {
+                    let mut visited = vec![false; adj.len()];
+                    let mut queue = VecDeque::new();
+                    visited[start_nid] = true;
+                    queue.push_back(start_nid);
+                    let mut reached_by_port: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+                    while let Some(u) = queue.pop_front() {
+                        if let Some((in_name, ilo, ihi)) = node_input_seg[u] {
+                            reached_by_port.entry(in_name).or_default().push((ilo, ihi));
+                        }
+                        for &v in &adj[u] {
+                            if !visited[v] {
+                                visited[v] = true;
+                                queue.push_back(v);
+                            }
                         }
                     }
+                    let mut in_intervals: Vec<(String, u32, u32)> = Vec::new();
+                    for (in_name, mut ivals) in reached_by_port {
+                        ivals.sort_unstable();
+                        for (lo, hi) in ivals {
+                            if let Some((prev_name, _, prev_hi)) = in_intervals.last_mut()
+                                && prev_name == in_name
+                                && lo <= *prev_hi
+                            {
+                                *prev_hi = (*prev_hi).max(hi);
+                            } else {
+                                in_intervals.push((in_name.to_string(), lo, hi));
+                            }
+                        }
+                    }
+                    if !in_intervals.is_empty() {
+                        port_slices.push((olo, ohi, in_intervals));
+                    }
                 }
-                if !reached_inputs.is_empty() {
-                    ft.insert(out_port.name.clone(), reached_inputs.into_iter().collect());
+                if !port_slices.is_empty() {
+                    ft.insert(out_port.name.clone(), port_slices);
                 }
             }
             module_feedthroughs.insert(mod_id, ft);
@@ -850,6 +882,19 @@ fn verify_module(
                     &mut drives,
                     errors,
                 );
+            }
+        }
+        for child_port in &child.ports {
+            if child_port.dir == PortDir::Input
+                && !connected_ports.contains(child_port.name.as_str())
+            {
+                errors.push(VerifyError::in_module(
+                    &m.name,
+                    format!(
+                        "instance '{}' of module '{}' is missing connection for input port '{}'",
+                        inst.name, child.name, child_port.name
+                    ),
+                ));
             }
         }
     }
