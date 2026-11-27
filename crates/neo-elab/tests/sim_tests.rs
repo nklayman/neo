@@ -1849,3 +1849,110 @@ endmodule
 
     diff_sim(src, "MixedSliceRegs", tb);
 }
+
+#[test]
+fn sim_in_place_comb_nested_case_match_and_branch_locals() {
+    let src = r#"
+union Maybe8 {
+  None,
+  Some(Int(8)),
+}
+
+@top
+module InPlaceCombSim(t: Timing) {
+  input a(t): Int(8),
+  input b(t): Int(8),
+  input c(t): Bits(1),
+  input sel(t): Bits(1),
+  input u(t): Maybe8,
+  output out1(t): Int(8),
+  output out2(t): Int(8),
+} {
+  let bump = #(input v(t): Int(8)) -> output r(t): Int(8) => {
+    if sel {
+      v + 3#8
+    } else {
+      v + 4#8
+    }
+  };
+
+  comb {
+    logic tmp(t): Int(8);
+    tmp = a + 1#8;
+    if c {
+      logic local_v(t): Int(8) = tmp + 2#8;
+      out1 = case sel {
+        0#1 => local_v,
+        _ => match u {
+          Some(v) => v + tmp,
+          None => bump#(tmp),
+        },
+      };
+      out2 = {
+        logic z(t): Int(8) = tmp + b;
+        z + 1#8
+      };
+    } else {
+      out1 = b;
+      out2 = a;
+    }
+  }
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic [7:0] a, b, out1, out2;
+  logic c, sel;
+  logic [8:0] u;
+  logic [7:0] tmp, exp1, exp2;
+  integer i;
+
+  InPlaceCombSim dut (
+    .a(a),
+    .b(b),
+    .c(c),
+    .sel(sel),
+    .u(u),
+    .out1(out1),
+    .out2(out2)
+  );
+
+  initial begin
+    for (i = 0; i < 32; i = i + 1) begin
+      a = 8'd10 + i[7:0];
+      b = 8'd40 + (i[7:0] << 1);
+      c = i[0];
+      sel = i[1];
+      // Union tag in LSB: 0 = None, 1 = Some(payload in [8:1])
+      u = { (8'd5 + i[7:0]), i[2] };
+      #1;
+
+      tmp = a + 8'd1;
+      if (c) begin
+        if (sel == 1'b0)
+          exp1 = tmp + 8'd2;
+        else if (u[0] == 1'b1)
+          exp1 = u[8:1] + tmp;
+        else
+          exp1 = tmp + (sel ? 8'd3 : 8'd4);
+        exp2 = tmp + b + 8'd1;
+      end else begin
+        exp1 = b;
+        exp2 = a;
+      end
+
+      if (out1 !== exp1)
+        $display("FAIL out1 i=%0d got=%0d exp=%0d", i, out1, exp1);
+      if (out2 !== exp2)
+        $display("FAIL out2 i=%0d got=%0d exp=%0d", i, out2, exp2);
+      $display("I %0d %h %h", i, out1, out2);
+    end
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "InPlaceCombSim", tb);
+}

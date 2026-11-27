@@ -1,9 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use neo_ir::{
-    ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrCombBlock, IrInstance, IrModule,
-    IrPort, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
+    BitConst, ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrCombBlock, IrInstance,
+    IrModule, IrPort, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
 };
+
+/// Active in-place combinational lowering context for the enclosing `comb` block
+/// (or top-level rvalue `case`/`match`/`LogicCall`/`Array.map`).
+#[derive(Default)]
+pub(crate) struct InlineCombState {
+    /// Default-zero assignments prepended to the enclosing `IrCombBlock` so inline temp wires
+    /// and branch-local wires are guaranteed latch-free.
+    pub(crate) preamble: Vec<Stmt>,
+    /// Inline combinational statements emitted while evaluating rvalue subexpressions,
+    /// drained immediately before the consuming statement.
+    pub(crate) pending: Vec<Stmt>,
+}
 
 /// Mutable builder for a single monomorphized [`IrModule`].
 pub(crate) struct ModuleBuilder {
@@ -22,6 +34,7 @@ pub(crate) struct ModuleBuilder {
     used_names: HashSet<String>,
     temp_counter: u32,
     seq_locals: HashSet<SignalId>,
+    inline_comb: Option<InlineCombState>,
 }
 
 impl ModuleBuilder {
@@ -42,6 +55,7 @@ impl ModuleBuilder {
             used_names: HashSet::new(),
             temp_counter: 0,
             seq_locals: HashSet::new(),
+            inline_comb: None,
         }
     }
 
@@ -213,6 +227,57 @@ impl ModuleBuilder {
     pub(crate) fn push_comb_block(&mut self, name: Option<String>, stmts: Vec<Stmt>) {
         if !stmts.is_empty() {
             self.comb_blocks.push(IrCombBlock { name, stmts });
+        }
+    }
+
+    pub(crate) fn has_inline_comb(&self) -> bool {
+        self.inline_comb.is_some()
+    }
+
+    pub(crate) fn begin_inline_comb(&mut self) -> Option<InlineCombState> {
+        self.inline_comb.replace(InlineCombState::default())
+    }
+
+    pub(crate) fn end_inline_comb(&mut self, prev: Option<InlineCombState>) -> InlineCombState {
+        let cur = self.inline_comb.take().unwrap_or_default();
+        self.inline_comb = prev;
+        cur
+    }
+
+    pub(crate) fn take_inline_comb_pending(&mut self) -> Vec<Stmt> {
+        self.inline_comb
+            .as_mut()
+            .map_or_default(|ic| std::mem::take(&mut ic.pending))
+    }
+
+    pub(crate) fn restore_inline_comb_pending(&mut self, saved: Vec<Stmt>) {
+        if let Some(ref mut ic) = self.inline_comb {
+            ic.pending = saved;
+        }
+    }
+
+    pub(crate) fn add_inline_comb_default_zero(&mut self, sig: SignalId, width: u32) {
+        if width > 0
+            && let Some(ref mut ic) = self.inline_comb
+        {
+            ic.preamble.push(Stmt::Assign {
+                lhs: LValue::Whole { signal: sig },
+                rhs: Expr::Const(BitConst::zero(width)),
+            });
+        }
+    }
+
+    pub(crate) fn push_inline_comb_stmts(&mut self, stmts: Vec<Stmt>) {
+        if let Some(ref mut ic) = self.inline_comb {
+            ic.pending.extend(stmts);
+        } else {
+            self.push_comb_block(None, stmts);
+        }
+    }
+
+    pub(crate) fn drain_inline_comb(&mut self, out_stmts: &mut Vec<Stmt>) {
+        if let Some(ref mut ic) = self.inline_comb {
+            out_stmts.append(&mut ic.pending);
         }
     }
 

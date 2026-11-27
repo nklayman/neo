@@ -288,6 +288,7 @@ impl<'a> Elaborator<'a> {
 
             AstStmt::Comb { body, .. } => {
                 let mut stmts = Vec::new();
+                let prev_inline = builder.begin_inline_comb();
                 self.lower_logic_stmt_expr(
                     body,
                     scope,
@@ -298,7 +299,13 @@ impl<'a> Elaborator<'a> {
                     &mut stmts,
                     None,
                 );
-                builder.push_comb_block(None, stmts);
+                let mut ic = builder.end_inline_comb(prev_inline);
+                if !stmts.is_empty() || !ic.pending.is_empty() {
+                    let mut all = ic.preamble;
+                    all.append(&mut stmts);
+                    all.append(&mut ic.pending);
+                    builder.push_comb_block(None, all);
+                }
             }
 
             AstStmt::Seq { clock, body, span } => {
@@ -614,6 +621,9 @@ impl<'a> Elaborator<'a> {
                     match stmt {
                         AstStmt::Let { name, expr, .. } => {
                             let v = self.eval_expr(expr, &child, None, Some(builder));
+                            if mode == LogicMode::Comb {
+                                builder.drain_inline_comb(out_stmts);
+                            }
                             child.insert(name.name.clone(), v);
                         }
                         AstStmt::LogicDecl {
@@ -640,6 +650,16 @@ impl<'a> Elaborator<'a> {
                             );
                             child.insert(name.name.clone(), Val::HwExpr(sig_hw));
 
+                            if mode == LogicMode::Comb
+                                && branch_depth > 0
+                                && builder.has_inline_comb()
+                            {
+                                // Pre-initialize branch-local wires to zero in the enclosing
+                                // `comb` block preamble so conditional branches stay in-place
+                                // without inferring latches or separate `always_comb` blocks.
+                                builder.add_inline_comb_default_zero(sig_id, lty.width());
+                            }
+
                             if let Some(init_expr) = init {
                                 if mode == LogicMode::Seq {
                                     // Emit into the parallel combinational block so later
@@ -656,9 +676,8 @@ impl<'a> Elaborator<'a> {
                                             None,
                                         );
                                     }
-                                } else if branch_depth > 0 {
-                                    // Emit unconditionally as a combinational wire (latch-free for
-                                    // nested comb branches).
+                                } else if branch_depth > 0 && !builder.has_inline_comb() {
+                                    // Fallback when outside an inline comb context.
                                     let mut init_stmts = Vec::new();
                                     self.lower_logic_stmt_expr(
                                         init_expr,
@@ -729,6 +748,9 @@ impl<'a> Elaborator<'a> {
             } => {
                 let one_bit = ElabType::Bits(1);
                 let cond_val = self.eval_expr(cond, scope, Some(&one_bit), Some(builder));
+                if mode == LogicMode::Comb {
+                    builder.drain_inline_comb(out_stmts);
+                }
                 match cond_val {
                     Val::Bool(true) => {
                         self.lower_logic_stmt_expr(
@@ -813,6 +835,9 @@ impl<'a> Elaborator<'a> {
                 let Some(scr_hw) = self.eval_hw(scrutinee, scope, None, Some(builder)) else {
                     return;
                 };
+                if mode == LogicMode::Comb {
+                    builder.drain_inline_comb(out_stmts);
+                }
                 let scr_w = scr_hw.ty.width();
                 if scr_w == 0 {
                     // Never emit a 0-width Stmt::Case; lower first arm directly.
@@ -922,6 +947,9 @@ impl<'a> Elaborator<'a> {
                 let Some(scr_hw) = self.eval_hw(scrutinee, scope, None, Some(builder)) else {
                     return;
                 };
+                if mode == LogicMode::Comb {
+                    builder.drain_inline_comb(out_stmts);
+                }
                 let ElabType::Union {
                     tag_width,
                     ref variants,
@@ -1055,6 +1083,9 @@ impl<'a> Elaborator<'a> {
                         Val::HwExpr(HwExpr::rvalue(arg_hw.expr, pty.clone())),
                     );
                 }
+                if mode == LogicMode::Comb {
+                    builder.drain_inline_comb(out_stmts);
+                }
                 self.lower_logic_stmt_expr(
                     &lfn.body,
                     &call_scope,
@@ -1072,6 +1103,9 @@ impl<'a> Elaborator<'a> {
                     return;
                 };
                 if let Some(rhs_hw) = self.eval_hw(expr, scope, Some(expected_ty), Some(builder)) {
+                    if mode == LogicMode::Comb {
+                        builder.drain_inline_comb(out_stmts);
+                    }
                     emit_assign_target_to_stmts(builder, target, rhs_hw.expr, out_stmts);
                 }
             }

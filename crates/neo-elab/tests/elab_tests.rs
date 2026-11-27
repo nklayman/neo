@@ -1300,3 +1300,66 @@ module CaseMatchSinglePass(t: Timing) {
     assert_full_pipeline(&design);
 }
 
+#[test]
+fn in_place_comb_lowering_keeps_nested_rvalues_and_branch_locals_in_single_comb_block() {
+    let design = elaborate_ok(
+        r#"
+union Maybe8 {
+  None,
+  Some(Int(8)),
+}
+
+@top
+module InPlaceComb(t: Timing) {
+  input a(t): Int(8),
+  input b(t): Int(8),
+  input c(t): Bits(1),
+  input sel(t): Bits(1),
+  input u(t): Maybe8,
+  output out1(t): Int(8),
+  output out2(t): Int(8),
+} {
+  let bump = #(input v(t): Int(8)) -> output r(t): Int(8) => {
+    if sel {
+      v + 3#8
+    } else {
+      v + 4#8
+    }
+  };
+
+  comb {
+    logic tmp(t): Int(8);
+    tmp = a + 1#8;
+    if c {
+      logic local_v(t): Int(8) = tmp + 2#8;
+      out1 = case sel {
+        0#1 => local_v,
+        _ => match u {
+          Some(v) => v + tmp,
+          None => bump#(tmp),
+        },
+      };
+      out2 = {
+        logic z(t): Int(8) = tmp + b;
+        z + 1#8
+      };
+    } else {
+      out1 = b;
+      out2 = a;
+    }
+  }
+}
+"#,
+    );
+
+    let top = &design.modules[0];
+    assert_eq!(
+        top.comb_blocks.len(),
+        1,
+        "Expected all nested case/match/LogicCall/block/branch-local comb logic in 1 single IrCombBlock, got {}: {:?}",
+        top.comb_blocks.len(),
+        top.comb_blocks
+    );
+    assert_full_pipeline(&design);
+}
+
