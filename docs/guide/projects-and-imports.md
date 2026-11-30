@@ -1,6 +1,6 @@
 # Projects & Imports
 
-Neo supports multi-file hardware projects using a `neo.toml` manifest, module-path `import` declarations, and explicit `pub` visibility.
+A Neo project is a directory with a `neo.toml` manifest and any number of `.neo` files that `import` each other's `pub` declarations. `neo init` creates one for you.
 
 ## Project Manifest (`neo.toml`)
 
@@ -12,19 +12,16 @@ root = "src"
 entry = "src/main.neo"
 ```
 
-- `[project].root` (optional, defaults to `"src"`): Base directory for root-relative module imports.
-- `[project].entry` (optional, defaults to `<root>/main.neo`): Default entry file when running `neo check` or `neo build` on a project directory or `neo.toml`.
-- Top-level `root` or `entry` keys outside `[project]` are rejected.
+Both keys are optional:
 
-When running `neo check path/to/file.neo` or `neo build path/to/file.neo`:
+- `root` (default `"src"`): the directory that import paths are resolved from.
+- `entry` (default `<root>/main.neo`): the file checked or built when you run `neo check` or `neo build` on the project directory.
 
-1. Neo searches upward from the target file or directory for `neo.toml`.
-2. If found, `root` comes from `[project].root` (or `<manifest_dir>/src`) unless overridden with `--root <dir>`.
-3. If no `neo.toml` exists, the entry file's parent directory serves as the import root (unless `--root <dir>` is supplied).
+When you pass a single file instead (`neo check path/to/file.neo`), Neo looks for a `neo.toml` in that file's directory and its parents and uses its `root`. If there is no manifest, the file's own directory is the root. `--root <dir>` overrides the root in both cases.
 
 ## Visibility: `pub` and `pub import`
 
-Top-level declarations (`enum`, `struct`, `union`, `interface`, `module`) are **private to their file by default**. Mark a declaration `pub` to allow other files to import it:
+Declarations (`enum`, `struct`, `union`, `interface`, `module`) are **private to their file** unless marked `pub`:
 
 ```neo
 // src/types.neo
@@ -44,9 +41,7 @@ struct InternalTemp {
 }
 ```
 
-Attempting to import a private symbol produces an error pointing back to its declaration.
-
-You can re-export imported symbols from another file using `pub import`:
+Importing a private declaration is an error. To re-export something you imported, use `pub import`:
 
 ```neo
 // src/reexport.neo
@@ -55,7 +50,7 @@ pub import types::Pair as ReexportedPair;
 
 ## Import Syntax & Path Resolution
 
-Import statements appear at the top of a `.neo` file and use `::`-separated module paths:
+Imports go at the top of a file. A path names a file (without `.neo`) and then an item in it, separated by `::`:
 
 ```neo
 // Single item import
@@ -82,8 +77,8 @@ import super::common::{Word, Byte};
 - **Root-relative** (`foo::bar::Item`): Resolves to `<root>/foo/bar.neo` and imports `Item`.
 - **Sibling-relative** (`self::foo::Item`): Resolves to `<current_file_dir>/foo.neo`.
 - **Parent-relative** (`super::...::foo::Item`): Moves up one directory per leading `super::` from `<current_file_dir>`, then resolves `foo.neo`.
-- **Sandboxed to root**: Any import path that escapes `<root>` (e.g., too many `super::` segments) is rejected.
-- **No circular imports**: Circular file imports are rejected, while forward references *within* the same file are supported.
+- Import paths can't reach outside `<root>` (e.g., with too many `super::` segments).
+- Files can't import each other in a cycle. Within one file, declarations can be used before they are defined.
 
 ## Example Layout
 
@@ -98,4 +93,4 @@ my-project/
         └── adder.neo     # pub module Alu
 ```
 
-Run `neo check` or `neo build --format sv` from `my-project/` and Neo automatically finds `neo.toml`, resolves all imports, verifies the project, and builds every `@top` module in `src/main.neo`.
+Running `neo check` or `neo build` in `my-project/` uses `neo.toml` to find `src/main.neo`, follows its imports, and builds every `@top` module in it.

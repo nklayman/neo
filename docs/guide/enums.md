@@ -13,7 +13,7 @@ pub enum AluOp {
 }
 ```
 
-The bit width of an enum is the minimum number of bits needed to represent its largest variant value, with a minimum width of `1` (so a 1-value enum such as `enum Unit { Only = 0 }` has width `1`). You can query the width at compile time via `AluOp.width`.
+An enum is as wide as its largest variant value needs, and at least 1 bit (so `enum Unit { Only = 0 }` is 1 bit wide). `AluOp` above is 2 bits; `AluOp.width` gives the width at compile time.
 
 ## Usage
 
@@ -30,8 +30,8 @@ module Alu(t: Timing) {
     out = case op {
       .Add => a + b,
       .Sub => a - b,
-      .And => (a & b).asInt(),
-      .Or => (a | b).asInt(),
+      .And => a & b,
+      .Or => a | b,
     };
   }
 }
@@ -45,8 +45,4 @@ logic is_add(t): Bits(1) = op == AluOp.Add;
 
 ## Exhaustiveness Checking
 
-Neo checks at compile time that `case` expressions on enums handle every variant:
-
-- Omitting a variant without a `_` wildcard arm is an error that lists the missing variants.
-- Repeating a variant produces a warning.
-- Including a `_` wildcard arm when all variants are already covered produces a warning.
+A `case` on an enum must handle every variant or include a `_` arm. Missing variants are a compile-time error that lists them; repeated variants and an unnecessary `_` arm produce warnings.

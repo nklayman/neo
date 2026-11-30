@@ -1,15 +1,15 @@
 # Static Verification
 
-Neo verifies every `enum`, `struct`, `union`, `interface`, and `module` symbolically at compile time using the [Z3](https://github.com/Z3Prover/z3) SMT solver.
+Neo checks every `enum`, `struct`, `union`, `interface`, and `module` at compile time, using the [Z3](https://github.com/Z3Prover/z3) SMT solver to reason about parameters.
 
-If a module passes `neo check` with zero errors, **every** valid instantiation of its parameters is proven to be well-typed, in-bounds, latch-free, single-assigned, and safe with respect to timing and clock domains.
+If a declaration passes `neo check` with no errors, **every** valid instantiation of it is well-typed, in bounds, latch-free, driven at most once per signal, and correct with respect to timing and clock domains.
 
 ## What Neo Checks
 
 ### 1. Parameter Constraints & Arithmetic
 
 - `UInt` parameters are assumed `>= 0`; `Pos` parameters are assumed `>= 1` inside the declaration and checked `>= 1` at every call site.
-- `where` clauses on `module`, `struct`, `union`, and `interface` declarations are checked for satisfiability, assumed inside the declaration body, and verified at every instantiation site.
+- `where` clauses are assumed inside the declaration and checked at every instantiation. A `where` clause that no parameter values can satisfy is an error.
 - `UInt` subtraction checks `a >= b` (no underflow); `/` and `%` check `b >= 1` (no division by zero).
 - `clog2(n)` requires `n >= 1` and automatically proves standard width properties (such as `n <= 2^clog2(n)`).
 
@@ -33,9 +33,10 @@ If a module passes `neo check` with zero errors, **every** valid instantiation o
 ### 4. Single Assignment & Latch Prevention
 
 - Each hardware location (whole signal, struct field, tuple element, array element, or bit slice) may be assigned at most once. For parameterized array indices and bit slices, Neo verifies that multiple assignments are disjoint.
-- Inside `comb` blocks, every branch of an `if`, `case`, or `match` must assign the exact same set of targets, `if` must include an `else` branch, and reading a signal before writing it in the same block is rejected.
-- Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value), while `seq`-local `logic` signals act as combinational temporaries that default to `0` when written conditionally.
-- Logic blocks (`assign`, `comb`, `seq`) cannot be nested inside one another, and unused `#[...]` captures in logic functions produce a warning.
+- Inside `comb` blocks, every branch of an `if`, `case`, or `match` must assign exactly the same set of targets, an `if` that assigns anything must have an `else`, and a signal can't be read before it is assigned later in the same block.
+- Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value). A `logic` declared inside `seq` is a combinational temporary and is `0` on paths that don't assign it.
+- `assign`, `comb`, and `seq` blocks can't be nested inside one another.
+- A logic function must list every outer signal it drives in `#[...]`; listing a signal it never drives is a warning.
 
 ### 5. Timing & Clock Domains
 
@@ -51,7 +52,7 @@ If a module passes `neo check` with zero errors, **every** valid instantiation o
 
 ### 7. Undriven Signal Warnings
 
-At the end of checking a module (and at the end of blocks for uninitialized locals), Neo warns if any of the following are left undriven:
+Neo warns if any of the following are never driven:
 
 - A module `output` port is never assigned.
 - An assignable field on a module interface is neither assigned nor connected via `connect(...)`.
@@ -60,9 +61,9 @@ At the end of checking a module (and at the end of blocks for uninitialized loca
 
 ### 8. Interfaces & Visibility
 
-- `connect(a, b)` checks that both sides use the same interface type with matching parameter values, have opposite directions, and haven't already been driven.
+- `connect(a, b)` checks that both sides are the same interface with the same parameter values, have compatible directions, and haven't already been driven.
 - Imports enforce `pub` visibility, check that imported names exist, reject duplicate declarations, and forbid circular file imports.
 
 ## Solver Limits
 
-If a symbolic constraint is too complex to decide within the solver timeout (default `2000 ms`), Neo reports an error rather than silently accepting an unproven design. You can adjust limits with `--z3-timeout <MS>` and `--z3-rlimit <N>`.
+If the solver can't decide a check within its time limit (default `2000 ms` per query), Neo reports an error instead of accepting a design it couldn't prove. Raise the limit with `--z3-timeout`, or use `--z3-rlimit` for limits that don't depend on machine speed (see [CLI options](/guide/installation#neo-check)).

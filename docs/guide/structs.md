@@ -1,6 +1,6 @@
 # Structs
 
-Structs group related signals into a single type, sharing one timing and port direction while supporting field-level reads, partial assignments, computed `get` getters, and [parameterization](/guide/parameterization).
+Structs group related values into a single named type. A struct signal has one timing and, as a port, one direction (use an [interface](/guide/decoupled) when fields need different directions). Fields can be read and assigned individually, structs can declare computed `get` properties, and they can be [parameterized](/guide/parameterization).
 
 ## Definition
 
@@ -17,11 +17,11 @@ struct Pair(T: LogicType) {
 }
 ```
 
-Fields are packed **LSB-first** into the flattened bit vector: the first declared field occupies the least significant bits (`[w0 - 1 : 0]`), and subsequent fields are placed at higher bit offsets. The total width `Packet.width` equals the sum of all field widths.
+In generated hardware, a struct is one bit vector with fields packed **LSB-first**: the first field (`valid`) is in the lowest bits and later fields are above it. `Packet.width` is the sum of the field widths (here `1 + 16 + 32 = 49`).
 
 ## Instantiating and Using Structs
 
-Unparameterized structs are used directly by name; parameterized structs are called like functions:
+Use an unparameterized struct by name; pass arguments to a parameterized one:
 
 ```neo
 logic pkt(t): Packet;
@@ -30,7 +30,7 @@ logic pair(t): Pair(Int(32));
 
 ### Struct Literals and `.{...}` Shorthand
 
-Construct a struct value with explicit type syntax `MyStruct.{ ... }` or inferred `.{ ... }` shorthand when the target struct type is known from context:
+Build a struct value with `Packet.{ ... }`, or just `.{ ... }` when the struct type is known from context. Every field must be given exactly once:
 
 ```neo
 assign pkt = .{

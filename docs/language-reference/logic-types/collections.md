@@ -1,6 +1,6 @@
 # Arrays, Tuples & Interfaces
 
-This page covers Neo's remaining built-in composite types, `Clock`, interfaces, and universal type/value operations.
+This page covers arrays, tuples, `Clock`, interfaces, and the operations every logic type supports.
 
 ## `Array(T, len)`
 
@@ -15,7 +15,7 @@ This page covers Neo's remaining built-in composite types, `Clock`, interfaces, 
   - Returns `T` with the combined timing of `arr` and `idx`.
   - Out-of-range runtime indices (`idx >= len` when `len` is not a power of two) evaluate to all-zeros (`0`).
 - **Functional mapping `arr.map(fn)`**:
-  - `fn` must be a pure hardware logic function `#(input x(...): T) -> output y(...): U => ...` with 1 input, a declared output, and no external captures (`#[...]`).
+  - `fn` must be a logic function `#(input x(...): T) -> output y(...): U => ...` with one input, a declared output, and no `#[...]` list (it may read outer signals but not drive them).
   - Returns `Array(U, len)` with the output timing of `fn`.
 
 ## `Tuple(T0, T1, ...)`
@@ -46,11 +46,11 @@ pub interface Stream(T: LogicType, t: Timing) {
 - Directions in the `interface` body are written from the **provider's** perspective:
   - In a `provides` module, `output` fields are assignable and `input` fields are read-only.
   - In a `consumes` module, directions flip (`input` fields are assignable, `output` fields are read-only).
-  - Accessing a submodule's interface (`sub.intf`) flips perspective relative to the parent module.
+  - From the parent module, a submodule's interface (`sub.intf`) is seen from the other side: the parent drives the fields the submodule reads, and reads the fields it drives.
 - **`connect(a, b)`**:
   - Valid at module top level (not inside `comb`/`seq`).
   - Requires both sides to have the same interface type and matching parameter values.
-  - Requires opposite directions, supporting both peer-to-peer (`connect(prod.bus, cons.bus)`) and passthrough (`connect(sub.bus, parent_bus)`) wiring.
+  - Requires compatible directions, so it works both between submodules (`connect(prod.bus, cons.bus)`) and for passthrough to the parent's own interface (`connect(sub.bus, parent_bus)`).
   - Marks all assignable fields on both sides as driven so they cannot be assigned a second time.
 
 ### Built-In `Decoupled(T)`
@@ -70,5 +70,5 @@ interface Decoupled(T: LogicType) {
 
 ## Universal Properties & Methods
 
-- **`<LogicType>.width`**: Evaluates to a compile-time `UInt` equal to the packed bit width of any `LogicType` (including generic `T: LogicType` parameters, structs, unions, options, tuples, arrays, enums, `Bits`, `Int`, and `Clock`).
+- **`T.width`**: The bit width of any logic type `T` as a compile-time `UInt`, including type parameters (`T: LogicType`).
 - **`val.castTo(T: LogicType)`**: Reinterprets any hardware value as `T` while preserving its timing, provided both types have the same total bit width.

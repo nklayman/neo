@@ -1,10 +1,12 @@
 # Timing & Clock Domains
 
-Inspired by [Filament](https://filamenthdl.com/), every hardware value in Neo carries both a **cycle timing** and a **clock domain**. This lets Neo catch pipeline misalignment (such as combining a cycle-`t` signal with a cycle-`t + 1` signal) and accidental clock-domain crossings (CDC) at compile time.
+Inspired by [Filament](https://filamenthdl.com/), every logic value in Neo has a **cycle timing** (the cycle when it is valid) and a **clock domain**. This lets Neo catch pipeline misalignment (such as adding a cycle-`t` signal to a cycle-`t + 1` signal) and accidental clock-domain crossings (CDC) at compile time.
 
-## The Timing Lattice
+In a port or `logic` declaration, the timing goes in parentheses after the name: `input a(t)`, `output y(t + 2)`, `input ready(*)`. Leaving it out means `Constant`.
 
-Neo's timings form a three-level ordering:
+## Kinds of Timing
+
+There are three kinds of timing, ordered from most to least specific:
 
 ```text
 Constant  <=  SingleCycle(trigger, offset, clock)  <=  Dynamic(clock)
@@ -12,43 +14,43 @@ Constant  <=  SingleCycle(trigger, offset, clock)  <=  Dynamic(clock)
 
 ### 1. `Constant` (Bottom)
 
-- Written by omitting the timing annotation (e.g., `logic mask: Bits(4) = "1010";`), or produced by literals (`42#32`, `"0101"`, `0`, `1`, enum variants, payload-less union variants, `b.toBits()`).
-- Compatible with **every** timing and crosses **every** clock domain safely because constant values never change.
-- A `Constant`-timed target can only be assigned from a `Constant` source.
+- Written by omitting the timing annotation (e.g., `logic mask: Bits(4) = "1010";`). Literals (`42#32`, `"0101"`, `0`, `1`), enum variants, payload-less union variants, and `b.toBits()` are also `Constant`.
+- Can be used with **any** timing and in **any** clock domain, because the value never changes.
+- A `Constant` target can only be assigned a `Constant` value.
 
 ### 2. `SingleCycle(trigger, offset, clock)`
 
-- Represents a value valid at `trigger + offset` cycles relative to `clock`.
+- A value that is valid on one particular cycle: `offset` cycles after the cycle `trigger`, on `clock`. In source code this is written `t`, `t + 1`, etc.
 - Created by:
-  - A `t: Timing` module or interface parameter (polymorphic over the caller's clock domain).
+  - A `t: Timing` module or interface parameter (in whatever clock domain the caller uses).
   - `Timing()` — creates a fresh single-cycle trigger on the default clock.
   - `Timing(clk)` — creates a fresh single-cycle trigger bound to an explicit `Clock` signal `clk`.
   - Arithmetic `t + n` where `t: Timing` and `n: UInt`.
-- A `SingleCycle(t1, o1, c1)` target accepts:
-  - `Constant`, or
-  - `SingleCycle(t2, o2, c2)` when `t1 == t2`, `c1` and `c2` are compatible clock domains, and `o1 == o2`.
-- **`SingleCycle <- Dynamic` is forbidden**: you cannot assign an untimed `Dynamic` value into a cycle-timed `SingleCycle` signal.
+- A target with timing `t + n` accepts a `Constant`, or a value with exactly the same timing `t + n` in a compatible clock domain. To get from `t` to `t + 1`, go through a register (see [below](#cycle-advancement-seq-and-reg)).
+- A `Dynamic` value can never be assigned to a `SingleCycle` target, because it isn't known to be valid on that cycle.
 
 ### 3. `Dynamic(clock)` (Top within a clock domain)
 
-- Written `(*)` for clock-polymorphic dynamic timing, or `(Dynamic(clk))` to bind a dynamic signal to a specific `Clock` signal `clk`.
-- Useful for handshakes (such as `Decoupled(T)`'s `ready` and `req`), state machines, and control signals not tied to a fixed pipeline cycle.
-- Accepts `Constant`, `SingleCycle`, or `Dynamic` values in a compatible clock domain.
+- A value that may change on any cycle. Written `(*)` (works in any one clock domain) or `(Dynamic(clk))` (tied to the `Clock` signal `clk`).
+- Used for handshakes (such as `Decoupled(T)`'s `ready` and `req`), state machines, and control signals that aren't tied to a fixed pipeline cycle.
+- Accepts a value of any timing in a compatible clock domain.
 
 ## Combining Timings
 
-When combining signals in binary operators (`a + b`, `a & b`, `a == b`), concatenation (`a ## b`), struct literals (`.{ a, b }`), tuple literals (`(a, b)`), `Array.select(idx)`, or `if`/`case`/`match` branches, Neo takes the **least upper bound (LUB)** of their timings:
+When an expression combines several values (operators like `a + b` or `a ## b`, struct and tuple literals, `Array.select(idx)`, or the branches of `if`/`case`/`match`), its timing is the least specific of their timings:
 
-- `join(Constant, x) = x`
-- `join(Dynamic(c1), x(c2)) = Dynamic(merge(c1, c2))` (when clocks are compatible)
-- `join(SingleCycle(t1, o1, c1), SingleCycle(t2, o2, c2)) = SingleCycle(t1, o1, merge(c1, c2))` when `t1 == t2`, clocks are compatible, and `o1 == o2` (otherwise a timing mismatch error is reported).
-- Combining non-constant signals from incompatible clock domains is a compile-time error.
+- A `Constant` combined with anything takes the other value's timing.
+- Two `SingleCycle` values must have exactly the same timing (e.g., both `t + 1`); otherwise it's a timing mismatch error.
+- If either value is `Dynamic`, the result is `Dynamic`.
+- Combining non-constant values from incompatible clock domains is an error.
 
 ## Cycle Advancement (`seq` and `Reg`)
 
-- Inside a `seq` or `seq clk` block, assigning an expression to a register advances its timing by **`+1` cycle** (`t` becomes `t + 1`; `Constant` and `Dynamic` stay unchanged).
-- A local `logic` signal declared *inside* a `seq` block is a combinational temporary and does **not** advance cycles.
-- `Reg(expr)` registers `expr` on the default clock and returns a value advanced by `+1` cycle.
+Registers are the only way to move a value to a later cycle:
+
+- Inside a `seq` or `seq clk` block, assigning to a register adds one cycle: a `t` value drives a `t + 1` target. (`Constant` and `Dynamic` values stay `Constant` and `Dynamic`.)
+- A `logic` declared *inside* a `seq` block is a combinational temporary and does **not** add a cycle.
+- `Reg(expr)` registers `expr` on the default clock, so its result is one cycle later than `expr`.
 
 ```neo
 @top
@@ -69,20 +71,20 @@ module Pipeline(t: Timing) {
 
 ## Clock Domains & CDC Verification
 
-Every non-constant timing belongs to one of three clock-domain categories:
+Every non-constant value is in one of three kinds of clock domain:
 
-- **Default clock**: The module's implicit `__defaultClock` (used by `Timing()`, `seq { ... }`, and `Reg(...)`).
-- **Explicit clock**: A specific `Clock`-typed port or wire (used by `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`).
-- **Polymorphic**: Domain-independent timing (`(*)` or a `t: Timing` parameter), which works with any single clock domain and narrows to a concrete clock when combined with one.
+- **Default clock**: The module's implicit clock, used by `Timing()`, `seq { ... }`, and `Reg(...)`.
+- **Explicit clock**: A specific `Clock` port or wire, used by `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
+- **Polymorphic**: `(*)` or a `t: Timing` parameter. These work with any single clock domain, and take on a specific clock once combined with a value that has one.
 
-Two clock domains are compatible if either is polymorphic or both refer to the exact same clock.
+Two clock domains are compatible if either is polymorphic or both are the same clock.
 
 ### Catching Clock-Domain Crossings
 
-Neo catches clock-domain crossings automatically:
+Neo reports an error for:
 
-1. **Cross-domain reads**: Reading a signal from `clk_a` inside `seq clk_b { ... }` (or inside default-clocked `seq { ... }` / `Reg(...)`), or combining signals from different clock domains in an expression.
-2. **Cross-domain writes**: Assigning to a register belonging to `clk_a` inside a `seq clk_b { ... }` block.
+1. **Cross-domain reads**: Reading a `clk_a` signal inside `seq clk_b { ... }` (or in the default-clocked `seq { ... }` or `Reg(...)`), or combining signals from different clock domains in one expression.
+2. **Cross-domain writes**: Assigning a `clk_a` register inside `seq clk_b { ... }`.
 
 ```neo
 @top
@@ -94,7 +96,6 @@ module DualClock {
   input in_b(Dynamic(clk_b)): Bits(8),
   output out_b(Dynamic(clk_b)): Bits(8),
 } {
-  // No __defaultClock is emitted because only explicit clocks are used
   seq clk_a {
     out_a = in_a; // OK: clk_a -> clk_a
     // out_a = in_b; // ERROR: reading clk_b inside seq clk_a
@@ -107,4 +108,4 @@ module DualClock {
 }
 ```
 
-Because `DualClock` uses only explicit `clk_a` and `clk_b` (no implicit `seq { ... }` or `Reg(...)`), no `__defaultClock` port is emitted in the generated hardware.
+Because `DualClock` only uses its explicit clocks, its generated module has no `__defaultClock` port.

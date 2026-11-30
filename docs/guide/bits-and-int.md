@@ -2,8 +2,8 @@
 
 `Bits(w)` and `Int(w)` are Neo's core bit-vector types. Both take a compile-time width `w: UInt` (including zero-width `Bits(0)` and `Int(0)`).
 
-- `Bits(w)` represents an untyped bit vector supporting bitwise operations, shifts, concatenation, bit selection, and equality.
-- `Int(w)` is a subtype of `Bits(w)`: an `Int(w)` can be used wherever a `Bits(w)` is expected, and adds arithmetic (`+`, `-`, `*`, `/`, `%`), unsigned comparisons (`<`, `<=`, `>`, `>=`), signed comparisons (`.slt`, `.slte`, `.sgt`, `.sgte`), and sign extension (`.sextend`).
+- `Bits(w)` is a plain bit vector supporting bitwise operations, shifts, concatenation, bit selection, and equality.
+- `Int(w)` is a `Bits(w)` that can also do arithmetic (`+`, `-`, `*`, `/`, `%`), unsigned comparisons (`<`, `<=`, `>`, `>=`), signed comparisons (`.slt`, `.slte`, `.sgt`, `.sgte`), and sign extension (`.sextend`). An `Int(w)` can be used anywhere a `Bits(w)` is expected; going the other way requires `.asInt()`.
 
 ## Literals and Constants
 
@@ -38,7 +38,7 @@ logic en(t): Bits(1) = 1;
 logic ready(t) = 0;
 ```
 
-Outside a hardware context, bare integers like `0`, `1`, or `0xFF` have compile-time type `UInt`. You can convert a `UInt` to a hardware constant with `.toBits(w)` or `.toInt(w)`.
+Anywhere else, a bare integer like `2`, `16`, or `0xFF` is a compile-time `UInt` (used for widths, indices, and parameters), not a hardware value. Use `value#width`, `.toBits(w)`, or `.toInt(w)` to turn it into a hardware constant.
 
 ## Operators
 
@@ -62,6 +62,24 @@ Outside a hardware context, bare integers like `0`, `1`, or `0xFF` have compile-
 - Arithmetic: `+`, `-`, `*`, `/`, `%` (results wrap/truncate to operand width)
 - Unsigned comparisons: `<`, `<=`, `>`, `>=` (return `Bits(1)`)
 - Signed comparisons: `a.slt(b)`, `a.slte(b)`, `a.sgt(b)`, `a.sgte(b)` (require width `>= 1`; return `Bits(1)`)
+
+Bitwise operators return `Int(w)` when both operands are `Int(w)`, and `Bits(w)` otherwise.
+
+### Operator Precedence
+
+Neo only applies precedence where it is unsurprising, and requires parentheses everywhere else:
+
+- `*`, `/`, `%` bind tighter than `+`, `-`.
+- Arithmetic, bitwise, and shift operators bind tighter than comparisons (`==`, `<`, ...).
+- Comparisons bind tighter than `&&` and `||`.
+- Chains of the same operator group left to right (`a + b - c`, `a & b & c`, `a ## b ## c`).
+
+Everything else is an error until you add parentheses, including:
+
+- Mixing `&`, `|`, and `^` with each other, with arithmetic, or with shifts: `(a & b) | c`, `(a + b) & c`.
+- Mixing shifts with arithmetic, or chaining shifts: `a << (b + c)`, `(a << b) << c`.
+- Mixing `##` with any other operator: `(a + b) ## c`.
+- Chaining comparisons, or mixing `&&` with `||`: `(x && y) || z`.
 
 ## Concatenation (`##`)
 

@@ -2,23 +2,23 @@
 
 Neo has a two-level type system:
 
-1. **Compile-time types** govern parameters and compile-time expressions (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, lambdas, and logic functions).
-2. **Hardware logic types** (`LogicType`) describe the actual signals, ports, wires, and registers in your circuit (`Bits(w)`, `Int(w)`, `Clock`, `Enum`, `Struct`, `Union`, `Option(T)`, `Tuple(...)`, `Array(T, len)`).
+1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, lambdas, and logic functions.
+2. **Logic types** describe the signals in your circuit: `Bits(w)`, `Int(w)`, `Clock`, enums, structs, unions, `Option(T)`, `Tuple(...)`, and `Array(T, len)`. A logic type is itself a compile-time value of type `LogicType`.
 
 ## Compile-Time Types
 
 ### `UInt` and `Pos`
 
-Neo provides two non-negative compile-time integer types:
+Neo has two compile-time integer types, both unbounded:
 
-- **`UInt`** (`>= 0`): Non-negative integer.
+- **`UInt`** (`>= 0`):
   - Supports `+`, `-`, `*`, `/`, `%`, and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=` returning `Bool`).
   - Subtraction `a - b` is checked at compile time to ensure `a >= b` (no underflow).
   - Division `a / b` and modulo `a % b` are checked to ensure `b >= 1` (no division by zero).
-  - Supports zero-based array indexing (`arr[0]`), zero-width types (`Bits(0)`, `Int(0)`, `Array(T, 0)`), and zero-width constants (`0#0`).
+  - Can be `0`, so it can describe zero-width types (`Bits(0)`, `Array(T, 0)`) and constants (`0#0`).
   - Methods: `.toBits(w: UInt)` -> `Bits(w)` constant, `.toInt(w: UInt)` -> `Int(w)` constant.
-- **`Pos`** (`>= 1`): Strictly positive integer.
-  - Assumed `>= 1` inside the declaration body and checked `>= 1` at every call site.
+- **`Pos`** (`>= 1`):
+  - Assumed `>= 1` inside the declaration and checked at every instantiation.
   - Useful for non-empty widths and lengths: `Array(T, len)` with `data[len - 1]`, `clog2(n)`, `.repeat(n)`, and `.sextend(w2)`.
 
 ### `Bool`
@@ -32,7 +32,7 @@ Compile-time boolean with literals `true` and `false`:
 
 ### `LogicType`
 
-`LogicType` represents a hardware type treated as a first-class compile-time value. Built-in constructors (`Bits`, `Int`, `Array`, `Option`, `Tuple`) and parameterized `struct`/`union` declarations return a `LogicType`.
+`LogicType` is the type of logic types. Built-in constructors (`Bits`, `Int`, `Array`, `Option`, `Tuple`) and parameterized `struct`/`union` declarations return a `LogicType`, and an unparameterized `enum`, `struct`, or `union` name is one.
 
 Every `LogicType` has a `.width` property giving its packed bit width as a `UInt`:
 
@@ -42,31 +42,22 @@ let total_w = MyStruct.width;
 
 ### `Timing`
 
-Represents a cycle-accurate timing value (`Constant`, `SingleCycle`, or `Dynamic`). Supports `t + n` (`Timing + UInt`), `Timing()`, `Timing(clk)`, and `Dynamic(clk)`. See [Timing & Clock Domains](/language-reference/timing).
-
-### Hardware Values
-
-Every hardware signal, port, wire, register, or combinational expression carries:
-
-- A hardware type (`LogicType`)
-- A cycle timing and clock domain
-
-Every hardware value supports `.castTo(T: LogicType)`, which reinterprets its packed bits as `T` whenever both types have the same total bit width.
-
-### `Clock`
-
-`Clock` is a built-in 1-bit `LogicType` representing a clock wire. Each `Clock`-typed port or wire identifies its own clock domain for use with `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
+A cycle timing (`Constant`, `SingleCycle`, or `Dynamic`). Supports `t + n` (`Timing + UInt`), `Timing()`, `Timing(clk)`, and `Dynamic(clk)`. See [Timing & Clock Domains](/language-reference/timing).
 
 ### Interfaces, Modules, and Functions
 
 - **Interfaces**: `interface` declarations and `Decoupled(T)` define directional port bundles used with `provides`, `consumes`, and `connect(a, b)`.
 - **Modules**: `mod inst = MyMod(...);` instantiates a submodule whose ports and interfaces are accessed as named fields.
-- **Compile-time lambdas**: `(a, b) => expr` abstract over compile-time expressions.
-- **Hardware logic functions**: `#[caps](input x(t): T) -> output y(t): U => expr` abstract over combinational hardware logic, invoked via `fn#(arg)` or passed to `Array.map(fn)`.
+- **Lambdas**: `(a, b) => expr` are functions over compile-time values.
+- **Logic functions**: `#[drives](input x(t): T) -> output y(t): U => expr` are reusable pieces of combinational logic, called with `fn#(arg)` or passed to `Array.map(fn)`. `#[...]` lists outer signals the function drives. See [Parameterization](/guide/parameterization#logic-functions).
 
-## Hardware Logic Types & Subtyping
+## Logic Types
 
-| Hardware Type | Packed Width | Bit Layout |
+Every logic value (port, `logic` signal, register, or expression) has a logic type, a [timing, and a clock domain](/language-reference/timing). Every logic value supports `.castTo(T)`, which reinterprets its bits as `T` when both types have the same width.
+
+`Clock` is a 1-bit logic type for clock wires. Each `Clock` port or wire is its own clock domain, used with `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
+
+| Type | Width | Bit Layout |
 | --- | --- | --- |
 | `Bits(w)` | `w` | Raw bit vector (`w >= 0`) |
 | `Int(w)` | `w` | Integer bit vector (`Int(w) <: Bits(w)`) |
@@ -78,8 +69,8 @@ Every hardware value supports `.castTo(T: LogicType)`, which reinterprets its pa
 | `Tuple(T0, ...)` | `sum(Ti.width)` | LSB-first element packing (`.0`, `.1`, ...) |
 | `Array(T, len)` | `len * T.width` | LSB-first element packing (`[0]` at LSB) |
 
-### Subtyping and Type Joins
+### Subtyping and Type Compatibility
 
 - **`Int(w) <: Bits(w)`**: Any `Int(w)` can be used wherever a `Bits(w)` of the same width is expected. Converting `Bits(w)` back to `Int(w)` requires `.asInt()`.
-- **Branch type joins**: When branches of `if`, `case`, `match`, or ternary `?:` produce `Int(w)` and `Bits(w)` of equal width, the combined result has type `Bits(w)`.
-- **Nominal identity**: Distinct `enum`, `struct`, `union`, and `interface` declarations are distinct types and cannot be implicitly interchanged (use `.castTo(T)` for explicit same-width bit reinterpretation).
+- **Mixed branches**: When the branches of an `if`, `case`, `match`, or `?:` produce `Int(w)` and `Bits(w)`, the result is `Bits(w)`.
+- **Declarations are distinct types**: Two different `enum`, `struct`, `union`, or `interface` declarations are never interchangeable, even with identical fields. Use `.castTo(T)` to convert between same-width types explicitly.

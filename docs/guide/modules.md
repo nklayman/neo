@@ -6,7 +6,6 @@ Modules are the basic building blocks of a Neo design. Each module can take opti
 
 ```neo
 // @top marks a module as an entry point for code generation.
-// Non-@top modules are only emitted when instantiated by a @top hierarchy.
 @top
 module MyModule(t: Timing) {
   // Inputs and outputs declare a timing annotation and a logic type
@@ -37,10 +36,10 @@ module Adder(width: Pos, t: Timing) {
 
 ## `@top` Modules
 
-Modules marked with `@top` in the entry file are the top-level modules emitted by `neo build`:
+`neo build` emits every module marked `@top` in the entry file, plus every module they instantiate.
 
-- A `@top` module may take any number of **`Timing` parameters**, and no other parameter types (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(t_a: Timing, t_b: Timing)`).
-- Non-`@top` modules may take any number of parameters (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`), optionally constrained with `where` clauses. See [Parameterization](/guide/parameterization).
+- A `@top` module can only take `Timing` parameters (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(t_a: Timing, t_b: Timing)`), because the generated top-level module can't be specialized for widths or types.
+- Other modules can take any compile-time parameters (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`), optionally constrained with `where` clauses. See [Parameterization](/guide/parameterization).
 
 ## Ports and Default Types
 
@@ -58,23 +57,17 @@ module Example(t: Timing) {
 }
 ```
 
-If `: Type` is omitted, Neo defaults the port type to `Bits(1)`. If the timing annotation is omitted, the signal has `Constant` timing.
+If `: Type` is omitted, the port type defaults to `Bits(1)`. If the timing annotation is omitted, the signal has `Constant` timing (it never changes). `(t)`, `(t + 1)`, and `(*)` are explained in [Timing & Clock Domains](/language-reference/timing).
 
 ## Automatic Clock Wiring
 
-Neo adds a default clock port only when a module actually needs one:
+You don't need to declare a clock for ordinary sequential logic. If a module uses `seq { ... }`, `Reg(...)`, or a submodule that does, Neo adds an `__defaultClock` input to the generated module and wires it through the hierarchy. Purely combinational modules get no clock port.
 
-- Modules that only contain combinational logic (`assign` and `comb`) or only use explicit `Clock` ports emit **no** `__defaultClock` port in the generated hardware.
-- Modules that use a default-clocked `seq { ... }` block, `Reg(...)`, or a submodule that needs a clock automatically receive an `input logic __defaultClock` port wired through the hierarchy.
-- Modules can also declare explicit `Clock` ports (e.g., `input fast_clk: Clock`) and use them with `seq fast_clk { ... }`. See [Timing & Clock Domains](/language-reference/timing).
-
-## How Parameters Are Compiled
-
-Because Neo parameters can include types (`LogicType`), booleans (`Bool`), and arbitrary compile-time expressions, parameters are resolved at compile time rather than emitted as SystemVerilog parameters. Each unique combination of parameter values becomes its own concrete module in the generated output.
+For designs with several clocks, declare explicit `Clock` ports (e.g., `input fast_clk: Clock`) and use them with `seq fast_clk { ... }`. See [Timing & Clock Domains](/language-reference/timing).
 
 ## Undriven Signal Warnings
 
-Neo checks that every signal and port in a module is driven, and warns you if anything is left unconnected:
+Neo warns when something in a module is left undriven:
 
 - A module `output` port is never assigned.
 - An assignable field on a module interface is never assigned or connected via `connect(...)`.

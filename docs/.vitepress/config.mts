@@ -28,6 +28,7 @@ export default defineConfig({
           items: [
             { text: 'Introduction', link: '/guide/' },
             { text: 'Installation & CLI', link: '/guide/installation' },
+            { text: 'Comparison With Other HDLs', link: '/guide/comparison' },
           ]
         },
         {
@@ -51,10 +52,10 @@ export default defineConfig({
           text: 'Language Design',
           items: [
             { text: 'Introduction', link: '/language-reference/' },
-            { text: 'Compilation Overview', link: '/language-reference/interpreter-architecture' },
+            { text: 'Compilation Overview', link: '/language-reference/compilation' },
             { text: 'Type System', link: '/language-reference/type-system' },
-            { text: 'Static Verification', link: '/language-reference/validator' },
-            { text: 'Code Generation', link: '/language-reference/generator' },
+            { text: 'Static Verification', link: '/language-reference/verification' },
+            { text: 'Code Generation', link: '/language-reference/code-generation' },
             { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
           ]
         },

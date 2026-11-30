@@ -34,7 +34,7 @@ Fields are packed tightly in declaration order from **LSB to MSB**:
 
 ## Hardware Output
 
-In generated SystemVerilog (`--format sv`), a struct lowers to a single packed bit vector of width `S.width` with LSB-first field slicing and MSB-first concatenation (`{hi, lo}`).
+In generated SystemVerilog, a struct becomes a single bit vector of width `S.width`. Field reads become slices, and struct literals become concatenations (written MSB-first, so the last field comes first).
 
 ### Example
 
@@ -55,7 +55,7 @@ module PassPair(t: Timing) {
 }
 ```
 
-Generated SystemVerilog (combinational-only, so no `__defaultClock` port is emitted):
+Generated SystemVerilog:
 
 ```verilog
 module PassPair (
@@ -66,4 +66,4 @@ module PassPair (
 endmodule
 ```
 
-In FIRRTL (`--format firrtl`), partial field assignments (such as `assign out.a = ...; assign out.b = ...;`) are automatically combined into valid whole-signal connections. In ROHD stubs (`--format rohd-stub`), helper methods are generated for packing struct ports in Dart.
+In FIRRTL output, separate field assignments (such as `assign out.a = ...; assign out.b = ...;`) are combined into one connection to `out`. ROHD stubs include helper methods for packing struct ports.

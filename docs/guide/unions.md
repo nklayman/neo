@@ -1,6 +1,6 @@
 # Unions & Option
 
-A `union` (tagged union) represents a value that is one of several named variants, each optionally carrying a typed hardware payload. Neo also provides the built-in `Option(T)` union for representing valid/invalid data safely.
+A `union` (tagged union) holds exactly one of several named variants, each of which can carry a typed payload. The built-in `Option(T)` union represents data that may or may not be valid.
 
 ## Defining a Union
 
@@ -12,12 +12,7 @@ union MemReq(addr_w: Pos, data_w: Pos) {
 }
 ```
 
-Unions are packed as **`[data (MSB), tag (LSB)]`**:
-
-- `tag` occupies the least significant bits (`clog2(variant_count)` bits). Variants are numbered `0, 1, ...` in declaration order.
-- `data` occupies the upper bits, sized to the widest variant payload (zero-padded in the upper bits for narrower payloads).
-- **1-variant unions** have a 0-bit tag (width equals the single variant's payload width).
-- **Tag-only unions** (no variant carries a payload) have a 0-bit data field (width equals `tag_width`).
+In generated hardware, a union is a tag in the low bits followed by the payload in the high bits. The tag numbers variants `0, 1, ...` in declaration order, and the payload area is as wide as the widest payload. `MemReq(16, 32)` above has a 2-bit tag and a 48-bit payload area. See the [Unions reference](/language-reference/logic-types/unions) for the exact layout.
 
 ## Constructing Union Values
 
@@ -41,12 +36,7 @@ A variant with a payload inherits its payload's timing; a payload-less variant h
 
 ## Built-In `Option(T)`
 
-`Option(T)` is a built-in 2-variant union with exact bit encoding:
-
-- `Invalid` (tag = `0`, no payload)
-- `Valid(T)` (tag = `1`, payload of type `T`)
-
-Total width is `1 + T.width`, with the 1-bit validity tag at bit `0` (LSB) and the payload `T` in bits `[T.width : 1]` (MSB).
+`Option(T)` is a built-in union with two variants, `Invalid` (tag `0`) and `Valid(T)` (tag `1`). It is `1 + T.width` bits wide: bit `0` is the valid bit and the payload sits above it.
 
 ```neo
 logic maybe_val(t): Option(Int(32)) = if en {
@@ -58,7 +48,7 @@ logic maybe_val(t): Option(Int(32)) = if en {
 
 ## Pattern Matching with `match`
 
-To inspect a union or `Option(T)` safely, use `match`. Each arm checks the tag and binds the variant's payload to a read-only local variable of the exact payload type and matching timing:
+Use `match` to read a union or `Option(T)`. Each arm handles one variant and can bind its payload to a read-only name, so you can only read a payload when its variant is active:
 
 ```neo
 comb {
@@ -69,7 +59,7 @@ comb {
 }
 ```
 
-`match` supports a catch-all wildcard arm `_`:
+Use `_` to ignore a payload, or as a catch-all arm:
 
 ```neo
 comb {
@@ -80,9 +70,4 @@ comb {
 }
 ```
 
-Neo verifies `match` expressions at compile time:
-
-- Missing variants without a `_` arm are rejected.
-- Duplicate variant arms are rejected.
-- Multiple `_` arms are rejected.
-- Binding a variable on a payload-less variant is rejected.
+A `match` must cover every variant (or have a `_` arm). Neo also rejects duplicate arms, more than one `_` arm, and payload bindings on variants that have no payload.

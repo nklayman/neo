@@ -55,23 +55,34 @@ neo init [path] [--force]
 
 ### `neo check`
 
-Verify a file or project (types, bit widths, bounds, timing, clock domains, assignments, and exhaustiveness) without generating hardware output:
+Verify a file or project without generating hardware output. See [Static Verification](/language-reference/verification) for the full list of checks.
 
 ```bash
-neo check [path] [--root <dir>] [--deny-warnings] [--color auto|always|never]
+neo check [path] [options]
 ```
 
-- `path`: A `.neo` source file, a `neo.toml` manifest, or a project directory (defaults to `.`).
-- `--root <dir>`: Overrides the source root directory used to resolve imports.
-- `--deny-warnings`: Treat warnings as errors.
+`path` is a `.neo` source file, a `neo.toml` manifest, or a project directory (defaults to `.`). When given a project, Neo checks the manifest's entry file and everything it imports (see [Projects & Imports](/guide/projects-and-imports)).
+
+Options shared by `neo check` and `neo build`:
+
+| Option | Description |
+| --- | --- |
+| `--root <dir>` | Override the source root used to resolve imports. |
+| `--deny-warnings` | Exit with a non-zero code if any warnings are reported. |
+| `--message-format human\|json` | Print diagnostics for people (default) or as newline-delimited JSON for CI and tooling. |
+| `--color auto\|always\|never` | Control colored diagnostic output (default `auto`). |
+| `--z3-timeout <ms>` | Time limit for each solver query, in milliseconds (default `2000`). |
+| `--z3-rlimit <n>` | Optional resource limit for each solver query, for results that don't depend on machine speed. |
 
 ### `neo build`
 
-Verify a design and compile it to hardware output:
+Verify a design and, if there are no errors, compile it to hardware output:
 
 ```bash
-neo build [path] [--root <dir>] [--format sv|firrtl|ir|rohd-stub] [--out <path>] [--top <module>] [--split-files]
+neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-files] [options]
 ```
+
+`neo build` accepts all of the `neo check` options above, plus:
 
 | `--format` value | Default extension | Description |
 | --- | --- | --- |
@@ -80,9 +91,11 @@ neo build [path] [--root <dir>] [--format sv|firrtl|ir|rohd-stub] [--out <path>]
 | `ir` | `.neo.ir.json` | Concrete hardware IR in JSON format |
 | `rohd-stub` | `.rohd.dart` | Dart wrapper stubs for integrating with ROHD |
 
-- `--out <path>`: Writes output to a file, or into a directory (naming the file after the top module). When omitted, output is printed to `stdout`.
-- `--top <module>`: Compiles a specific module in the entry file as the top module instead of `@top`.
-- `--split-files`: With `--format sv --out <dir>`, writes one `.sv` file per module.
+- `--out <path>`: Write output to a file, or into a directory (an existing directory, or any path ending in `/`) using a file named after the top module. Without `--out`, output goes to `stdout`.
+- `--top <module>`: Build this module from the entry file instead of the `@top` modules.
+- `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
+
+See [Code Generation](/language-reference/code-generation) for details on each format.
 
 Examples:
 
@@ -105,13 +118,13 @@ neo build src/main.neo --format rohd-stub --out build/design.rohd.dart
 
 ### `neo lsp`
 
-Starts Neo's language server for editor integration:
+Start Neo's language server (over stdio) for editor integration:
 
 ```bash
 neo lsp
 ```
 
-The VS Code extension starts `neo lsp` automatically and provides:
+The VS Code extension starts `neo lsp` automatically. Any editor with LSP support can use it too. It provides:
 
 - Live errors and warnings as you type, with links to related declarations or constraints
 - Hover information for types, timings, and declarations

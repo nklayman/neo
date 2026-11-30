@@ -1,10 +1,10 @@
 # Interfaces & Decoupled
 
-Interfaces bundle related directional wires (inputs and outputs) into a reusable port contract that modules can `provides` or `consumes`. Neo supports both user-defined `interface` declarations and the built-in `Decoupled(T)` ready/valid interface.
+An interface bundles related signals that flow in both directions, such as a request and its response, into one port. One module *provides* the interface and another *consumes* it. You can declare your own interfaces or use the built-in `Decoupled(T)` ready/valid interface.
 
 ## Defining Custom Interfaces
 
-An `interface` lists `input` and `output` fields from the **provider's** perspective. Like structs and modules, interfaces can be parameterized with `UInt`, `Pos`, `Bool`, `LogicType`, and `Timing` (plus `where` invariants):
+An `interface` lists `input` and `output` fields from the **provider's** point of view. Interfaces can be [parameterized](/guide/parameterization) like modules and structs:
 
 ```neo
 pub interface MemBus(addr_w: Pos, data_w: Pos, t: Timing) {
@@ -19,8 +19,8 @@ pub interface MemBus(addr_w: Pos, data_w: Pos, t: Timing) {
 
 A module exposes an interface in its I/O block using `provides` or `consumes`:
 
-- **`provides`**: The module is the provider—interface `output` fields are assignable inside the module, and `input` fields are read-only.
-- **`consumes`**: Directions are flipped—interface `input` fields are assignable inside the module, and `output` fields are read-only.
+- **`provides`**: The module drives the interface's `output` fields and reads its `input` fields.
+- **`consumes`**: The reverse: the module drives the `input` fields and reads the `output` fields.
 
 ```neo
 module Producer(t: Timing) {
@@ -44,10 +44,10 @@ module Consumer(t: Timing) {
 
 ## Connecting Interfaces with `connect(a, b)`
 
-At the top level of a module body, `connect(a, b)` wires every field between two compatible interfaces of opposite direction:
+`connect(a, b)` wires up every field of two matching interfaces at once. Use it at the top level of a module body (not inside `comb` or `seq`) in two ways:
 
-- **Peer-to-peer**: Connect a submodule's `provides` interface to another submodule's `consumes` interface.
-- **Passthrough**: Connect a submodule's interface directly to the enclosing module's matching `provides` or `consumes` interface.
+- **Between submodules**: connect one submodule's `provides` interface to another's `consumes` interface.
+- **Passthrough**: connect a submodule's interface to the same interface on the enclosing module, so the parent exposes the submodule's interface as its own.
 
 ```neo
 @top
@@ -64,16 +64,11 @@ module System(t: Timing) {
 }
 ```
 
-Neo verifies that:
-
-- Both interfaces have the same type and matching parameter values.
-- The two sides have opposite directions.
-- None of the interface's assignable fields have already been driven.
-- Any interface field left neither explicitly assigned nor connected via `connect(...)` triggers a warning.
+Neo checks that both sides are the same interface with the same parameters, that their directions are compatible, and that none of the fields are already driven. Interface fields that are never assigned or connected produce a warning.
 
 ## Built-In `Decoupled(T)` Interface
 
-For ready/valid handshakes and dynamically stalled pipelines, Neo provides the built-in `Decoupled(T)` interface. From the **provider's** perspective, `Decoupled(T)` is equivalent to:
+For ready/valid handshakes, Neo provides the built-in `Decoupled(T)` interface. The provider sends data and the consumer signals when it can accept it. It is equivalent to:
 
 ```neo
 interface Decoupled(T: LogicType) {
@@ -82,7 +77,7 @@ interface Decoupled(T: LogicType) {
 }
 ```
 
-Using `Option(T)` for `req` binds the valid bit and payload together in a single tagged union (`Invalid` = tag `0`, `Valid(T)` = tag `1`), so consumers must `match` on `req` before accessing the data.
+Because `req` is an [`Option(T)`](/guide/unions#built-in-option-t), the valid bit and data travel together, and a consumer has to `match` on `req` before it can read the data. Both fields use `(*)` dynamic timing because a handshake can complete on any cycle.
 
 ### Example: Combinational Pass-Through Stage
 
@@ -127,8 +122,8 @@ module Arbiter(T: LogicType) {
 }
 ```
 
-Because `comb` enforces consistent branch assignments across all `match` arms, forgetting to drive `a.ready`, `b.ready`, or `out.req` in either branch is caught immediately at compile time.
+Because every branch of a `comb` block must assign the same signals, forgetting to drive `a.ready`, `b.ready`, or `out.req` in either arm is a compile-time error.
 
 ### Generated Port Flattening
 
-In generated hardware, interface ports are flattened into readable ports prefixed with the interface instance name (e.g., `in_ready`, `in_req`, `out_ready`, `out_req`).
+In generated hardware, each interface field becomes its own port named `<interface>_<field>` (e.g., `in_ready`, `in_req`, `out_ready`, `out_req`).

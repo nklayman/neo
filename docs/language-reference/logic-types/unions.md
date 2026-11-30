@@ -46,9 +46,9 @@ For a union with `N >= 1` variants:
   - Payload variant: `U.Var(expr)` or inferred `.Var(expr)`. Inherits `expr`'s timing.
   - Payload-less variant: `U.Var` or `U.Var()` (and `.Var` / `.Var()`). Has `Constant` timing.
 - **Pattern matching (`match`)**:
-  - Scrutinee must be a `union` or `Option(T)`.
+  - The matched value must be a `union` or `Option(T)`.
   - Each arm matches either a variant (`Var` or `Var(binding)`) or the catch-all wildcard `_`.
-  - When a payload binding `x` is present, `x` is bound as a read-only value with the variant's payload type and the scrutinee's timing.
+  - A binding such as `Var(x)` makes `x` a read-only value with the variant's payload type and the matched value's timing.
   - Checked for exhaustiveness, duplicate variant arms, multiple wildcards, and unexpected bindings on payload-less variants.
   - Inside `comb`, all `match` arms must assign the exact same set of signals.
 
@@ -83,5 +83,4 @@ module UnionMux(t: Timing) {
 In generated SystemVerilog:
 
 - `in` has width `2 + 32 = 34` bits: `in[1:0]` is the tag (`A = 0`, `B = 1`, `C = 2`) and `in[33:2]` is the data region (`B`'s payload is `in[33:2]`, `C`'s 1-bit payload is `in[2]`).
-- `match` lowers to a `case (in[1:0])` block inside `always_comb`.
-- Because `UnionMux` has no sequential logic, no `__defaultClock` port is emitted.
+- `match` becomes a `case (in[1:0])` statement inside `always_comb`.

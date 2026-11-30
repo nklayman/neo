@@ -1,14 +1,14 @@
 # Arrays & Tuples
 
-Neo provides built-in `Array(T, len)` and `Tuple(T0, T1, ...)` types for fixed-size lists and mixed groups of hardware signals. Both pack their elements **LSB-first**.
+`Array(T, len)` is a fixed-size list of values of one type, and `Tuple(T0, T1, ...)` is a fixed group of values of different types. Both pack their elements **LSB-first**: element `0` is in the lowest bits.
 
 ## Arrays: `Array(T, len)`
 
-`Array(T, len)` creates a fixed-length array of `len: UInt` elements of type `T: LogicType`. Element `0` occupies the least significant bits (`[T.width - 1 : 0]`), and element `i` occupies `[i * T.width + T.width - 1 : i * T.width]`. Total width is `len * T.width`.
+`Array(T, len)` holds `len` elements of type `T` and is `len * T.width` bits wide.
 
 ### Static Indexing (`arr[i]`)
 
-Square-bracket indexing `arr[i]` takes a compile-time `UInt` index `i`. Neo verifies `0 <= i < len` at compile time across all valid parameter values:
+`arr[i]` takes a compile-time index. Neo proves `i < len` for every valid parameter value:
 
 ```neo
 module LastElement(T: LogicType, len: Pos, t: Timing) {
@@ -21,11 +21,11 @@ module LastElement(T: LogicType, len: Pos, t: Timing) {
 }
 ```
 
-Static indexing can also appear on the left-hand side of assignments to drive individual elements.
+You can also assign individual elements with `arr[i] = ...`, as long as no element is driven twice.
 
 ### Dynamic Indexing (`.select(idx)`)
 
-To multiplex an array using a hardware signal index at runtime, use `.select(idx)`:
+To pick an element using a hardware signal, use `.select(idx)`, which builds a multiplexer:
 
 ```neo
 module Mux(T: LogicType, len: Pos, t: Timing) {
@@ -37,14 +37,12 @@ module Mux(T: LogicType, len: Pos, t: Timing) {
 }
 ```
 
-- Requires a non-empty array (`len >= 1`).
-- `idx` must be `Bits(clog2(len))` or `Int(clog2(len))`.
-- If `len` is not a power of two and `idx >= len` at runtime, `.select(idx)` safely evaluates to all-zeros (`0`).
-- The result combines the timings of the array and `idx`.
+- The array must be non-empty, and `idx` must be exactly `clog2(len)` bits wide (`Bits` or `Int`).
+- If `len` isn't a power of two, out-of-range indices produce `0`.
 
 ### Functional Mapping (`.map(fn)`)
 
-Transform every element of an array using a pure hardware logic function `#(input x(t): T) -> output y(t): U => ...`:
+`.map(fn)` applies a [logic function](/guide/parameterization#logic-functions) to every element and returns a new array:
 
 ```neo
 module IncrementAll(len: Pos, t: Timing) {
@@ -56,11 +54,11 @@ module IncrementAll(len: Pos, t: Timing) {
 }
 ```
 
-The function passed to `.map(...)` must take one input, declare an output, and have no side-effect assignments.
+The function must take one input and declare an output. It can read other signals, but can't drive any (no `#[...]` list).
 
 ## Tuples: `Tuple(T0, T1, ...)`
 
-`Tuple` creates a lightweight group of values of different types. Element `.0` occupies the least significant bits, `.1` the next bits, and so on.
+A tuple groups values without declaring a struct. Elements are accessed by position: `.0`, `.1`, and so on.
 
 ```neo
 module Swap(A: LogicType, B: LogicType, t: Timing) {
@@ -71,15 +69,14 @@ module Swap(A: LogicType, B: LogicType, t: Timing) {
 }
 ```
 
-- Construct tuple values with `(e0, e1, ...)`.
-- Access or assign individual elements with numeric field syntax `.0`, `.1`, etc. (bounds-checked at compile time).
-- A tuple literal combines the timings of its elements.
-- Query total bit width with `Tuple(A, B).width`.
+- Build a tuple with `(e0, e1, ...)`.
+- Read or assign individual elements with `.0`, `.1`, etc.
+- `Tuple(A, B).width` is `A.width + B.width`.
 
 ## Bit-Width Reinterpretation (`.castTo(T)`)
 
-Any logic value—including `Bits`, `Int`, `Enum`, `Struct`, `Union`, `Option`, `Tuple`, and `Array`—supports `.castTo(T)` to reinterpret its packed bit representation as another `LogicType` `T`, as long as both types have the same total bit width:
+Any logic value (arrays, tuples, structs, unions, enums, `Bits`, and `Int`) can be reinterpreted as another type of the same total width with `.castTo(T)`. The bits are unchanged:
 
 ```neo
-logic raw(t): Bits(pair_ty.width) = pair.castTo(Bits(pair_ty.width));
+logic bytes(t): Array(Bits(8), 4) = word.castTo(Array(Bits(8), 4)); // word: Bits(32)
 ```

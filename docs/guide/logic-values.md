@@ -1,6 +1,6 @@
 # Logic Values & Control Flow
 
-Logic values represent hardware wires and registers in Neo. Unlike Verilog's untyped bit vectors, every logic value carries a strong type, a cycle timing, and a clock domain.
+Logic values are the wires and registers of a Neo design. Unlike Verilog's untyped bit vectors, every logic value has a type, a cycle timing, and a clock domain, and Neo checks all three wherever values are combined or assigned.
 
 ## Declaring Logic Values
 
@@ -8,7 +8,7 @@ Declare internal signals with the `logic` keyword:
 
 ```neo
 logic flag(t);                    // Defaults to Bits(1)
-logic bus(t): Bits(32);           // Uninitialized wire (must be assigned once)
+logic bus(t): Bits(32);           // No initializer: assign it exactly once elsewhere
 logic sum(t): Int(32) = a + b;    // Declared with an inline initializer
 logic mask: Bits(4) = "1010";     // Omitted timing => Constant
 ```
@@ -29,7 +29,11 @@ assign {
 }
 ```
 
-Inside `assign`, the source timing must match the target's timing without advancing cycles (e.g., `t` to `t`, or `Constant` to anything).
+`assign` never adds a register, so the value's timing must match the target's (e.g., `t` to `t`, or a constant to anything).
+
+## Single Assignment
+
+Every signal can be driven at most once in a module, whether by an initializer, `assign`, `comb`, `seq`, or `connect`. Different parts of one signal (struct fields, tuple elements, array elements, or bit slices) can be driven separately as long as they don't overlap. Driving the same bits twice is a compile-time error, and leaving a signal undriven is a warning (see [Modules](/guide/modules#undriven-signal-warnings)).
 
 ## Combinational Blocks (`comb`)
 
@@ -47,15 +51,10 @@ comb {
 }
 ```
 
-Neo enforces strict safety rules in `comb` blocks:
+To guarantee that `comb` blocks never infer latches, Neo enforces two rules:
 
-1. **Single assignment**: Every signal (or disjoint struct field, tuple element, bit slice, or array element) may be assigned at most once in a module. Driving the same signal twice is a compile-time error.
-2. **Consistent branch assignments (latch prevention)**: Every branch of an `if`, `case`, or `match` inside `comb` must assign the exact same set of signals, and every `if` inside `comb` must have an `else` branch. This guarantees latch-free combinational hardware.
-3. **Write-before-read ordering**: Within a `comb` block, you cannot read a signal and then assign to it later in the same block.
-
-### Operator Precedence
-
-To prevent subtle hardware bugs, Neo requires explicit parentheses for potentially ambiguous operator combinations. Standard rules (`*`/`/`/`%` before `+`/`-`, arithmetic/bitwise/shifts before comparisons `<`/`==`, and comparisons before `&&`/`||`) work automatically, while mixing `&`, `|`, and `^` with each other or with `+`/`-`, or mixing `&&` with `||`, requires parentheses.
+1. **Every branch assigns the same signals**: Each branch of an `if`, `case`, or `match` must assign exactly the same set of signals, and an `if` that assigns anything must have an `else`.
+2. **Write before read**: You can't read a signal and then assign it later in the same block.
 
 ## Sequential Blocks (`seq` and `seq clk`)
 
@@ -81,18 +80,18 @@ seq fast_clk {
 
 Key `seq` rules:
 
-- **+1 cycle advancement**: Assigning a value of timing `t` to a register inside `seq` advances the timing by `+1` cycle, matching a target of timing `t + 1`.
-- **Optional `else` for hold**: Unlike `comb`, an `if` inside `seq` can omit `else` (or assign different registers in different branches); unassigned registers keep their previous value.
-- **Local combinational temporaries**: A `logic` variable declared *inside* a `seq` block acts as a combinational temporary (no `+1` cycle delay), making intermediate calculations easy to write without adding extra registers. If an uninitialized local is assigned conditionally (for example, inside an `if` without `else`), it defaults to `0` when the branch is not taken:
+- **Registers add one cycle**: Assigning a value with timing `t` inside `seq` produces a register output with timing `t + 1`, so the target must be declared with timing `t + 1`.
+- **Branches may hold**: Unlike `comb`, an `if` inside `seq` can omit `else`, and different branches can assign different registers. A register that isn't assigned keeps its previous value.
+- **Clock domains are checked**: Reading or writing a signal from a different clock domain inside `seq` is a compile-time error.
+
+A `logic` declared *inside* a `seq` block is a combinational temporary, not a register: it adds no cycle of delay, so you can name intermediate results without adding pipeline stages. If such a temporary is only assigned in some branches, it is `0` when no branch assigns it.
 
 ```neo
 seq {
-  logic sum(t): Int(32) = a + b;
-  out = sum + c; // `out` has timing `t + 1`
+  logic sum(t): Int(32) = a + b; // combinational, still timing `t`
+  out = sum + c;                 // registered: `out` has timing `t + 1`
 }
 ```
-
-- **Clock-domain checking**: Reading from or writing to a signal in an incompatible clock domain inside `seq` is a compile-time error.
 
 ## Expression-Based Control Flow
 
@@ -124,8 +123,8 @@ comb {
 Neo checks `case` expressions for completeness at compile time:
 
 - For `Enum` types, every variant must be handled unless a `_` wildcard arm is included.
-- For `Bits(w)` and `Int(w)` with concrete width `w <= 8`, Neo checks whether all `2^w` values are covered; wider or parameterized widths require a `_` wildcard arm.
-- Duplicate patterns, unreachable `_` wildcards (when all values are already covered), and `_` arms placed before the final arm produce warnings.
+- For `Bits(w)` and `Int(w)` with a concrete width `w <= 8`, Neo checks whether all `2^w` values are covered. Wider or parameterized widths always need a `_` arm.
+- Duplicate patterns, a `_` arm when every value is already covered, and a `_` arm that isn't last produce warnings.
 
 ### `match` Expressions
 
