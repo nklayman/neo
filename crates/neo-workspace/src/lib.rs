@@ -19,7 +19,7 @@ use neo_syntax::{
 pub use manifest::{
     MANIFEST_FILE_NAME, ManifestError, ProjectConfig, ProjectManifest, discover_project,
 };
-pub use resolve::{ImportResolveError, resolve_import_path};
+pub use resolve::{ImportResolveError, resolve_import_dir, resolve_import_path};
 pub use source::{
     MemorySourceProvider, OverlaySourceProvider, PhysicalSourceProvider, SourceProvider,
     normalize_lexical_path,

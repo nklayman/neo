@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use neo_check::{CompletionItemInfo, CompletionKind};
-use neo_diag::{SourceFile, Span};
+use neo_diag::{FileId, SourceFile, Span};
 use neo_syntax::{
-    ModuleIo, ParamBlock, SourceFileAst, Stmt, TopLevelItem,
+    Keyword, ModuleIo, ParamBlock, SourceFileAst, Stmt, Symbol, Token, TokenKind, TopLevelItem,
+    lex,
 };
+use neo_workspace::normalize_lexical_path;
 use serde_json::{Value, json};
 
 use crate::lsp::{NEO_KEYWORDS, span_to_lsp_range};
@@ -471,89 +473,222 @@ fn scan_dir_for_neo(dir: &Path, seen_dirs: &mut HashSet<PathBuf>, out: &mut Vec<
     }
 }
 
-/// Detects `import seg0::seg1::...` completion context before the cursor, returning the module segments.
-pub(crate) fn detect_import_completion_segments(prefix: &str) -> Option<Vec<String>> {
-    // Isolate text from the start of the current statement (after the last `;`, `{`, or `}`).
-    let stmt_start = prefix
-        .rfind([';', '}'])
-        .map_or(0, |i| i + 1);
-    let stmt = prefix[stmt_start..].trim_start();
-    let rest = stmt
-        .strip_prefix("pub")
-        .and_then(|r| {
-            if r.starts_with(char::is_whitespace) {
-                Some(r.trim_start())
-            } else {
-                None
-            }
-        })
-        .unwrap_or(stmt);
-    let after_import = rest.strip_prefix("import")?;
-    if !after_import.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let path_part = after_import.trim_start();
-    // Handle both `import a::b::partial` and `import a::b::{ Foo, partial`.
-    let before_brace = if let Some(brace_idx) = path_part.find('{') {
-        path_part[..brace_idx].trim_end()
-    } else {
-        path_part
-    };
-    let before_colon = before_brace.strip_suffix("::").or_else(|| {
-        // Also handle partial identifier after `::` (e.g., `import a::b::Ad`)
-        let idx = before_brace.rfind("::")?;
-        let tail = &before_brace[idx + 2..];
-        if tail.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            Some(&before_brace[..idx])
-        } else {
-            None
-        }
-    })?;
+/// Context detected inside a top-level `import` statement before the cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImportCompletionContext {
+    /// Completing a module path segment or imported symbol at `segments` (empty after `import `).
+    Path { segments: Vec<String> },
+    /// Completing a symbol name inside `import a::b::{ ... }`, excluding `already_imported`.
+    GroupItem {
+        segments: Vec<String>,
+        already_imported: Vec<String>,
+    },
+    /// Immediately after a complete imported symbol where `as` is valid.
+    AfterItem,
+    /// Inside an `import` statement where no suggestions should be shown (e.g. `import a:`, `as `).
+    Suppress,
+}
 
-    let mut segments = Vec::new();
-    for seg in before_colon.split("::") {
-        let s = seg.trim();
-        if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        segments.push(s.to_string());
-    }
-    if segments.is_empty() {
-        None
-    } else {
-        Some(segments)
+fn token_ident_like(tok: &Token) -> Option<&str> {
+    match &tok.kind {
+        TokenKind::Ident(s) => Some(s.as_str()),
+        TokenKind::Keyword(kw) => Some(kw.as_str()),
+        _ => None,
     }
 }
 
-/// Lists child `.neo` modules and subdirectories under `dir` for `import ...::` completions.
-pub(crate) fn list_module_dir_completions(dir: &Path) -> Vec<CompletionItemInfo> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// Detects whether `prefix` (text before cursor) is inside a top-level `import` declaration.
+pub(crate) fn detect_import_completion_context(prefix: &str) -> Option<ImportCompletionContext> {
+    let lexed = lex(FileId(0), prefix);
+    let tokens = match lexed.tokens.last() {
+        Some(t) if matches!(t.kind, TokenKind::Eof) => &lexed.tokens[..lexed.tokens.len() - 1],
+        _ => &lexed.tokens[..],
     };
-    let mut items = Vec::new();
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|de| de.path())).collect();
-    paths.sort();
-    for p in paths {
-        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if fname.starts_with('.') {
-            continue;
+    let last_tok = tokens.last()?;
+    // Everything after `last_tok` is pure lexer trivia (whitespace and `//` comments).
+    if prefix[last_tok.span.end..]
+        .rsplit(['\n', '\r'])
+        .next()
+        .is_some_and(|line| line.contains("//"))
+    {
+        return None;
+    }
+
+    let import_idx = find_active_import(tokens, prefix.len())?;
+    if tokens[import_idx].span.end == prefix.len() {
+        return None;
+    }
+
+    let rest = &tokens[import_idx + 1..];
+    let ends_with_gap = last_tok.span.end < prefix.len();
+    let mut segments = Vec::new();
+    let mut i = 0;
+    while let (
+        Some(Token { kind: TokenKind::Ident(seg), .. }),
+        Some(Token { kind: TokenKind::Symbol(Symbol::DoubleColon), .. }),
+    ) = (rest.get(i), rest.get(i + 1))
+    {
+        segments.push(seg.clone());
+        i += 2;
+    }
+
+    let (tail, group_already) = match rest[i..].split_first() {
+        Some((Token { kind: TokenKind::Symbol(Symbol::LBrace), .. }, inside))
+            if !segments.is_empty() =>
+        {
+            let mut parts: Vec<&[Token]> = inside
+                .split(|t| matches!(t.kind, TokenKind::Symbol(Symbol::Comma)))
+                .collect();
+            let last_part = parts.pop().unwrap_or(&[]);
+            let already = parts
+                .into_iter()
+                .filter_map(|p| match &p.first()?.kind {
+                    TokenKind::Ident(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            (last_part, Some(already))
         }
-        if p.is_dir() {
-            items.push(CompletionItemInfo {
-                label: fname.to_string(),
-                kind: CompletionKind::Module,
-                detail: Some("module directory".to_string()),
-            });
-        } else if let Some(stem) = fname.strip_suffix(".neo") {
-            items.push(CompletionItemInfo {
-                label: stem.to_string(),
-                kind: CompletionKind::Module,
-                detail: Some("module file".to_string()),
-            });
+        _ => (&rest[i..], None),
+    };
+
+    let can_alias = group_already.is_some() || !segments.is_empty();
+    let path_or_group = |segments, group_already| match group_already {
+        Some(already_imported) => ImportCompletionContext::GroupItem {
+            segments,
+            already_imported,
+        },
+        None => ImportCompletionContext::Path { segments },
+    };
+
+    Some(match tail {
+        [] => path_or_group(segments, group_already),
+        [only] if !ends_with_gap && token_ident_like(only).is_some() => {
+            path_or_group(segments, group_already)
+        }
+        [only] if can_alias && ends_with_gap && matches!(only.kind, TokenKind::Ident(_)) => {
+            ImportCompletionContext::AfterItem
+        }
+        [first, second]
+            if can_alias
+                && matches!(first.kind, TokenKind::Ident(_))
+                && !ends_with_gap
+                && token_ident_like(second).is_some_and(|w| "as".starts_with(w)) =>
+        {
+            ImportCompletionContext::AfterItem
+        }
+        _ => ImportCompletionContext::Suppress,
+    })
+}
+
+fn find_active_import(tokens: &[Token], prefix_len: usize) -> Option<usize> {
+    for i in (0..tokens.len()).rev() {
+        match tokens[i].kind {
+            TokenKind::Keyword(Keyword::Import) => return Some(i),
+            TokenKind::Symbol(Symbol::Semicolon | Symbol::RBrace) => return None,
+            TokenKind::Symbol(Symbol::LBrace)
+                if !i
+                    .checked_sub(1)
+                    .is_some_and(|p| matches!(tokens[p].kind, TokenKind::Symbol(Symbol::DoubleColon))) =>
+            {
+                return None;
+            }
+            TokenKind::Keyword(
+                Keyword::Pub
+                | Keyword::Module
+                | Keyword::Enum
+                | Keyword::Struct
+                | Keyword::Union
+                | Keyword::Interface,
+            )
+            | TokenKind::Symbol(Symbol::At) => {
+                let is_partial = i + 1 == tokens.len()
+                    && tokens[i].span.end == prefix_len
+                    && i.checked_sub(1).is_some_and(|p| {
+                        matches!(
+                            tokens[p].kind,
+                            TokenKind::Keyword(Keyword::Import)
+                                | TokenKind::Symbol(Symbol::DoubleColon)
+                                | TokenKind::Symbol(Symbol::LBrace)
+                                | TokenKind::Symbol(Symbol::Comma)
+                        )
+                    });
+                if !is_partial {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
+    None
+}
+
+fn is_valid_import_segment(name: &str) -> bool {
+    is_valid_neo_ident(name) && !matches!(name, "self" | "super")
+}
+
+fn is_ignored_module_dir(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "target" | "node_modules" | "dist" | "out" | "build")
+}
+
+/// Lists child `.neo` modules and subdirectories under `dir` (disk + unsaved overlays),
+/// excluding `current_file` and non-identifier / ignored names.
+pub(crate) fn list_module_dir_completions<'a>(
+    dir: &Path,
+    current_file: Option<&Path>,
+    overlay_paths: impl IntoIterator<Item = &'a Path>,
+) -> Vec<CompletionItemInfo> {
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical_path(dir));
+    let mut entries: HashMap<String, CompletionItemInfo> = HashMap::new();
+    let mut add = |name: &str, detail: &str, overwrite: bool| {
+        let item = || CompletionItemInfo {
+            label: name.to_string(),
+            kind: CompletionKind::Module,
+            detail: Some(detail.to_string()),
+        };
+        if overwrite {
+            entries.insert(name.to_string(), item());
+        } else {
+            entries.entry(name.to_string()).or_insert_with(item);
+        }
+    };
+
+    if let Ok(read_dir) = std::fs::read_dir(&canon_dir) {
+        for p in read_dir.filter_map(|e| e.ok().map(|de| de.path())) {
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            if p.is_dir() {
+                if !is_ignored_module_dir(fname) && is_valid_import_segment(fname) {
+                    add(fname, "module directory", false);
+                }
+            } else if let Some(stem) = fname.strip_suffix(".neo")
+                && is_valid_import_segment(stem)
+                && current_file.is_none_or(|cur| {
+                    std::fs::canonicalize(&p).unwrap_or_else(|_| normalize_lexical_path(&p)) != cur
+                })
+            {
+                add(stem, "module file", true);
+            }
+        }
+    }
+
+    for ov_path in overlay_paths {
+        let Ok(rel) = ov_path.strip_prefix(&canon_dir) else { continue };
+        let mut comps = rel.components();
+        let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else { continue };
+        if comps.next().is_none() {
+            if let Some(stem) = first.strip_suffix(".neo")
+                && is_valid_import_segment(stem)
+                && current_file != Some(ov_path)
+            {
+                add(stem, "module file", false);
+            }
+        } else if !is_ignored_module_dir(first) && is_valid_import_segment(first) {
+            add(first, "module directory", false);
+        }
+    }
+
+    let mut items: Vec<CompletionItemInfo> = entries.into_values().collect();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
     items
 }
 
@@ -869,4 +1004,43 @@ fn builtin_method_signature(name: &str) -> Option<(String, Vec<String>, String)>
         params.iter().map(|s| (*s).to_string()).collect(),
         doc.to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImportCompletionContext as Ctx, detect_import_completion_context};
+
+    #[test]
+    fn detect_import_context_covers_paths_groups_aliases_comments_and_boundaries() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let cases: &[(&str, Option<Ctx>)] = &[
+            ("import ", Some(Ctx::Path { segments: s(&[]) })),
+            ("import ty", Some(Ctx::Path { segments: s(&[]) })),
+            ("import mod", Some(Ctx::Path { segments: s(&[]) })),
+            ("pub import ", Some(Ctx::Path { segments: s(&[]) })),
+            ("// header with ; and }\nimport ", Some(Ctx::Path { segments: s(&[]) })),
+            ("import types::Op;\n// next\nimport ", Some(Ctx::Path { segments: s(&[]) })),
+            ("import", None),
+            ("// import ", None),
+            ("import // foo", None),
+            ("import types:", Some(Ctx::Suppress)),
+            ("import alu::adder:", Some(Ctx::Suppress)),
+            ("import alu::", Some(Ctx::Path { segments: s(&["alu"]) })),
+            ("import alu::ad", Some(Ctx::Path { segments: s(&["alu"]) })),
+            ("import super::super::", Some(Ctx::Path { segments: s(&["super", "super"]) })),
+            ("import types::{", Some(Ctx::GroupItem { segments: s(&["types"]), already_imported: s(&[]) })),
+            ("import types::{ Op, Pa", Some(Ctx::GroupItem { segments: s(&["types"]), already_imported: s(&["Op"]) })),
+            ("import types::{ Op as AluOp, ", Some(Ctx::GroupItem { segments: s(&["types"]), already_imported: s(&["Op"]) })),
+            ("import types::Op ", Some(Ctx::AfterItem)),
+            ("import types::Op a", Some(Ctx::AfterItem)),
+            ("import types::Op as ", Some(Ctx::Suppress)),
+            ("import types::{ Op ", Some(Ctx::AfterItem)),
+            ("import types::{ Op as ", Some(Ctx::Suppress)),
+            ("import foo\nmodule Top {\n  input x: ", None),
+            ("import \nimport alu::", Some(Ctx::Path { segments: s(&["alu"]) })),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_import_completion_context(input), *expected, "input: {input:?}");
+        }
+    }
 }

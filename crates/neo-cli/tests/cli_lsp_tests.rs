@@ -3228,3 +3228,118 @@ fn lsp_workspace_index_finds_closed_file_symbols_references_and_rename() {
         "rename should edit closed_consumer.neo: {rename:#?}"
     );
 }
+
+#[test]
+fn lsp_import_completion_suggests_accessible_paths_subdirs_relative_and_groups() {
+    let tmp = TempDir::new("lsp_import_paths");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n");
+    tmp.write_file(
+        "src/types.neo",
+        "pub struct Pair { a: Int(8), }\npub enum Op { Add = 0, Sub = 1, }\nstruct Hidden { x: Bits(1), }\n",
+    );
+    tmp.write_file("src/reexport.neo", "pub import types::Pair as AliasPair;\n");
+    let adder_src = "import \n\npub module Adder { input a: Int(8), output y: Int(8), } { assign y = a; }\n";
+    let adder_path = tmp.write_file("src/alu/adder.neo", adder_src).canonicalize().unwrap();
+    let leaf_src = "import super::\n\npub struct Leaf { v: Bits(4), }\n";
+    let leaf_path = tmp.write_file("src/alu/deep/leaf.neo", leaf_src).canonicalize().unwrap();
+    let main_base = "import \nimport reexport::AliasPair;\n\n@top\nmodule Top { input x: Int(8), output y: Int(8), } { assign y = x; }\n";
+    let main_path = tmp.write_file("src/main.neo", main_base).canonicalize().unwrap();
+
+    let main_uri = path_to_uri(&main_path);
+    let adder_uri = path_to_uri(&adder_path);
+    let leaf_uri = path_to_uri(&leaf_path);
+    let overlay_uri = path_to_uri(&main_path.parent().unwrap().join("draft_mod.neo"));
+
+    let mut input = Vec::new();
+    let push = |buf: &mut Vec<u8>, msg: Value| buf.extend(encode_lsp_message(&msg));
+    let open = |buf: &mut Vec<u8>, uri: &str, text: &str| {
+        push(buf, json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "neo", "version": 1, "text": text } }
+        }));
+    };
+    let edit_and_complete = |buf: &mut Vec<u8>, uri: &str, ver: i64, text: &str, id: i64, line: u32, ch: u32| {
+        push(buf, json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": { "textDocument": { "uri": uri, "version": ver }, "contentChanges": [{ "text": text }] }
+        }));
+        push(buf, json!({
+            "jsonrpc": "2.0", "id": id, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": line, "character": ch } }
+        }));
+    };
+    let complete = |buf: &mut Vec<u8>, uri: &str, id: i64, line: u32, ch: u32| {
+        push(buf, json!({
+            "jsonrpc": "2.0", "id": id, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": line, "character": ch } }
+        }));
+    };
+
+    push(&mut input, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "capabilities": {} } }));
+    push(&mut input, json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    open(&mut input, &overlay_uri, "pub struct Draft { x: Bits(1), }\n");
+    open(&mut input, &main_uri, main_base);
+    complete(&mut input, &main_uri, 2, 0, 7); // `import ` in src/main.neo
+
+    let main_edits: &[(i64, &str, u32, u32)] = &[
+        (3, "// note;\nimport al\n", 1, 9),      // comment + partial first segment
+        (4, "import alu:\n", 0, 11),             // single `:` suppressed (no type leak)
+        (5, "import alu::\n", 0, 12),            // directory without alu.neo
+        (6, "import alu::adder::\n", 0, 19),     // nested module file
+        (7, "import types::{ Op, \n", 0, 20),    // group excludes Op & Hidden
+        (8, "import types::Op \n", 0, 17),       // suggests `as`
+        (9, "import types::Op as \n", 0, 20),    // alias suppressed
+    ];
+    for (idx, &(id, replacement, line, ch)) in main_edits.iter().enumerate() {
+        let text = main_base.replace("import \n", replacement);
+        edit_and_complete(&mut input, &main_uri, (idx + 2) as i64, &text, id, line, ch);
+    }
+
+    open(&mut input, &adder_uri, adder_src);
+    complete(&mut input, &adder_uri, 10, 0, 7); // `import ` in src/alu/adder.neo
+    edit_and_complete(&mut input, &adder_uri, 2, &adder_src.replace("import \n", "import super::\n"), 11, 0, 14);
+    edit_and_complete(&mut input, &adder_uri, 3, &adder_src.replace("import \n", "import super::super::\n"), 12, 0, 21);
+
+    open(&mut input, &leaf_uri, leaf_src);
+    complete(&mut input, &leaf_uri, 13, 0, 14); // `import super::` in src/alu/deep/leaf.neo
+
+    push(&mut input, json!({ "jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null }));
+    push(&mut input, json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+
+    let mut output = Vec::new();
+    assert_eq!(run_lsp_io_with_exit_code(Cursor::new(input), &mut output).unwrap(), 0);
+    let msgs = decode_lsp_messages(&output);
+    let labels_for = |req_id: i64| -> Vec<String> {
+        msgs.iter()
+            .find(|m| m.get("id") == Some(&json!(req_id)))
+            .and_then(|m| m.get("result"))
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|it| it.get("label").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+
+    let root_labels = labels_for(2);
+    for exp in ["alu", "types", "reexport", "draft_mod", "self"] {
+        assert!(root_labels.contains(&exp.to_string()), "missing `{exp}`: {root_labels:?}");
+    }
+    for bad in ["main", "super", "Top", "Bits", "Int", "assign", "module"] {
+        assert!(!root_labels.contains(&bad.to_string()), "unexpected `{bad}`: {root_labels:?}");
+    }
+    assert!(labels_for(3).contains(&"alu".to_string()) && !labels_for(3).contains(&"Top".to_string()));
+    assert!(labels_for(4).is_empty());
+    assert_eq!(labels_for(5), vec!["adder", "deep"]);
+    assert_eq!(labels_for(6), vec!["Adder"]);
+    assert_eq!(labels_for(7), vec!["Pair"]);
+    assert_eq!(labels_for(8), vec!["as"]);
+    assert!(labels_for(9).is_empty());
+    for exp in ["alu", "main", "types", "reexport", "self", "super"] {
+        assert!(labels_for(10).contains(&exp.to_string()));
+    }
+    assert!(labels_for(11).contains(&"types".to_string()) && !labels_for(11).contains(&"super".to_string()));
+    assert!(labels_for(12).is_empty());
+    for exp in ["adder", "deep", "super"] {
+        assert!(labels_for(13).contains(&exp.to_string()));
+    }
+}

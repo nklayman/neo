@@ -15,14 +15,15 @@ use neo_diag::{Diagnostic, FileId, SourceFile, Span};
 use neo_syntax::SourceFileAst;
 use neo_workspace::{
     LoadedProgram, MANIFEST_FILE_NAME, OverlaySourceProvider, PhysicalSourceProvider,
-    SourceProvider, Workspace, normalize_lexical_path, resolve_import_path,
+    SourceProvider, Workspace, normalize_lexical_path, resolve_import_dir, resolve_import_path,
 };
 use serde_json::{Value, json};
 
 use crate::lsp_features::{
-    build_document_symbols, build_signature_help, collect_ast_callable_signatures,
-    detect_import_completion_segments, enclosing_top_level_span, find_call_context,
-    is_type_annotation_context, is_valid_neo_ident, list_module_dir_completions,
+    ImportCompletionContext, build_document_symbols, build_signature_help,
+    collect_ast_callable_signatures, detect_import_completion_context, enclosing_top_level_span,
+    find_call_context, is_type_annotation_context, is_valid_neo_ident,
+    list_module_dir_completions,
 };
 use crate::lsp_index::{CheckOutput, CheckWorker, LiveSpanRegistry, WorkspaceIndex};
 
@@ -1966,9 +1967,10 @@ impl<W: Write> LspServer<W> {
             return Value::Array(Vec::new());
         }
 
-        // 1b. Import path completion (`import seg0::seg1::` or `import seg0::{ ...`).
-        if let Some(segments) = detect_import_completion_segments(prefix) {
-            let import_items = self.complete_import_segments(&key, &cached.root_dir, &segments);
+        // 1b. Import path / item completion (`import `, `import seg0::seg1::`, `import seg0::{ ...`).
+        if let Some(import_ctx) = detect_import_completion_context(prefix) {
+            let import_items =
+                self.complete_import_context(&key, &cached.root_dir, &import_ctx);
             return Value::Array(import_items.iter().map(completion_item_to_json).collect());
         }
 
@@ -2130,89 +2132,130 @@ impl<W: Write> LspServer<W> {
         Value::Array(items.iter().map(completion_item_to_json).collect())
     }
 
-    fn complete_import_segments(
+    fn complete_import_context(
         &self,
         current_file_path: &Path,
         root_dir: &Path,
-        segments: &[String],
+        ctx: &ImportCompletionContext,
     ) -> Vec<CompletionItemInfo> {
-        let mut items = Vec::new();
-        let mut seen = HashSet::new();
+        let canon = |p: &Path| {
+            self.provider
+                .canonicalize(p)
+                .unwrap_or_else(|| normalize_lexical_path(p))
+        };
+        let kw_item = |label: &str, detail: &str| CompletionItemInfo {
+            label: label.to_string(),
+            kind: CompletionKind::Keyword,
+            detail: Some(detail.to_string()),
+        };
 
-        // 1. Try resolving `segments` as a `.neo` module file and listing its `pub` items.
-        if let Ok(target_path) =
+        match ctx {
+            ImportCompletionContext::Suppress => Vec::new(),
+            ImportCompletionContext::AfterItem => vec![kw_item("as", "alias imported symbol")],
+            ImportCompletionContext::GroupItem {
+                segments,
+                already_imported,
+            } => {
+                let mut seen: HashSet<String> = already_imported.iter().cloned().collect();
+                let mut items = Vec::new();
+                self.collect_exported_file_items(
+                    current_file_path,
+                    &canon(current_file_path),
+                    root_dir,
+                    segments,
+                    &mut seen,
+                    &mut items,
+                );
+                items
+            }
+            ImportCompletionContext::Path { segments } => {
+                let canon_current = canon(current_file_path);
+                let (mut items, mut seen) = (Vec::new(), HashSet::new());
+
+                if !segments.is_empty() {
+                    self.collect_exported_file_items(
+                        current_file_path,
+                        &canon_current,
+                        root_dir,
+                        segments,
+                        &mut seen,
+                        &mut items,
+                    );
+                }
+                if let Some((dir_path, allow_self, allow_super)) =
+                    resolve_import_dir(current_file_path, root_dir, segments, &self.provider)
+                {
+                    for item in list_module_dir_completions(
+                        &dir_path,
+                        Some(&canon_current),
+                        self.overlay_texts.keys().map(PathBuf::as_path),
+                    ) {
+                        if seen.insert(item.label.clone()) {
+                            items.push(item);
+                        }
+                    }
+                    if allow_self && seen.insert("self".to_string()) {
+                        items.push(kw_item("self", "current directory"));
+                    }
+                    if allow_super && seen.insert("super".to_string()) {
+                        items.push(kw_item("super", "parent directory"));
+                    }
+                }
+                items
+            }
+        }
+    }
+
+    fn collect_exported_file_items(
+        &self,
+        current_file_path: &Path,
+        canon_current: &Path,
+        root_dir: &Path,
+        segments: &[String],
+        seen: &mut HashSet<String>,
+        items: &mut Vec<CompletionItemInfo>,
+    ) {
+        let Ok(target_path) =
             resolve_import_path(current_file_path, root_dir, segments, &self.provider)
-        {
-            if let Some(text) = self.provider.read_to_string(&target_path) {
-                let parsed = neo_syntax::parse_file(FileId(0), &text);
-                for item in &parsed.ast.items {
-                    if item.is_public() {
-                        let name = item.name().name.clone();
-                        if seen.insert(name.clone()) {
-                            let kind = match item {
-                                neo_syntax::TopLevelItem::Module(_) => CompletionKind::Module,
-                                neo_syntax::TopLevelItem::Struct(_) => CompletionKind::Struct,
-                                neo_syntax::TopLevelItem::Union(_) => CompletionKind::Union,
-                                neo_syntax::TopLevelItem::Enum(_) => CompletionKind::Enum,
-                                neo_syntax::TopLevelItem::Interface(_) => CompletionKind::Interface,
-                            };
-                            items.push(CompletionItemInfo {
-                                label: name,
-                                kind,
-                                detail: Some("pub".to_string()),
-                            });
-                        }
-                    }
-                }
-                for imp in &parsed.ast.imports {
-                    if imp.is_public {
-                        for it in &imp.items {
-                            let name = it.local_name().name.clone();
-                            if seen.insert(name.clone()) {
-                                items.push(CompletionItemInfo {
-                                    label: name,
-                                    kind: CompletionKind::Variable,
-                                    detail: Some("pub re-export".to_string()),
-                                });
-                            }
-                        }
-                    }
-                }
+        else {
+            return;
+        };
+        if target_path == canon_current {
+            return;
+        }
+        let Some(text) = self.provider.read_to_string(&target_path) else {
+            return;
+        };
+        let parsed = neo_syntax::parse_file(FileId(0), &text);
+        for item in parsed.ast.items.iter().filter(|i| i.is_public()) {
+            let name = item.name().name.clone();
+            if seen.insert(name.clone()) {
+                let kind = match item {
+                    neo_syntax::TopLevelItem::Module(_) => CompletionKind::Module,
+                    neo_syntax::TopLevelItem::Struct(_) => CompletionKind::Struct,
+                    neo_syntax::TopLevelItem::Union(_) => CompletionKind::Union,
+                    neo_syntax::TopLevelItem::Enum(_) => CompletionKind::Enum,
+                    neo_syntax::TopLevelItem::Interface(_) => CompletionKind::Interface,
+                };
+                items.push(CompletionItemInfo {
+                    label: name,
+                    kind,
+                    detail: Some("pub".to_string()),
+                });
             }
-
-            // 2. Also list child `.neo` modules / subdirectories under the corresponding directory.
-            if let Some(dir_path) = target_path.with_extension("").to_str().map(PathBuf::from)
-                && dir_path.is_dir()
-            {
-                for item in list_module_dir_completions(&dir_path) {
-                    if seen.insert(item.label.clone()) {
-                        items.push(item);
-                    }
-                }
-            }
-        } else if segments.len() == 1 && segments[0] == "self" {
-            if let Some(dir) = current_file_path.parent() {
-                for item in list_module_dir_completions(dir) {
-                    if seen.insert(item.label.clone()) {
-                        items.push(item);
-                    }
-                }
-            }
-        } else if segments.iter().all(|s| s == "super") {
-            let mut dir = current_file_path.parent().map(Path::to_path_buf);
-            for _ in segments {
-                dir = dir.and_then(|d| d.parent().map(Path::to_path_buf));
-            }
-            if let Some(d) = dir {
-                for item in list_module_dir_completions(&d) {
-                    if seen.insert(item.label.clone()) {
-                        items.push(item);
-                    }
+        }
+        for imp in parsed.ast.imports.iter().filter(|imp| imp.is_public) {
+            for it in &imp.items {
+                let name = it.local_name().name.clone();
+                if seen.insert(name.clone()) {
+                    items.push(CompletionItemInfo {
+                        label: name,
+                        kind: CompletionKind::Variable,
+                        detail: Some("pub re-export".to_string()),
+                    });
                 }
             }
         }
-
-        items
     }
 
     /// Resolves the definition span and cursor token span for the symbol under `(line, character)`.
