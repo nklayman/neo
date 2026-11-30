@@ -59,6 +59,20 @@ impl ModuleBuilder {
         }
     }
 
+    /// Returns a signal carrying the given `Clock`-typed expression, reusing the signal
+    /// directly when the expression is already a clock signal and otherwise routing it
+    /// through a fresh `_clk_` wire.
+    pub(crate) fn clock_signal_for(&mut self, expr: &Expr) -> SignalId {
+        if let Expr::Signal { id, .. } = expr
+            && matches!(self.signal_hw_type(*id), Some(HwType::Clock))
+        {
+            return *id;
+        }
+        let tmp = self.add_temp_wire("_clk_", HwType::Clock);
+        self.push_assign(LValue::Whole { signal: tmp }, expr.clone());
+        tmp
+    }
+
     /// Lazily allocates the implicit `__defaultClock` input port on demand.
     pub(crate) fn ensure_default_clock(&mut self) -> SignalId {
         if let Some(clk_id) = self.default_clock {

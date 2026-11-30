@@ -1540,7 +1540,7 @@ impl<'a> Elaborator<'a> {
                 Val::UInt(n) => eval_args.push(CallArg::UInt(n)),
                 Val::Bool(b) => eval_args.push(CallArg::Bool(b)),
                 Val::LogicType(t) => eval_args.push(CallArg::LogicType(t)),
-                Val::Timing => eval_args.push(CallArg::Timing),
+                Val::Timing(clk) => eval_args.push(CallArg::Timing(clk)),
                 Val::Invalid => return Val::Invalid,
                 _ => {
                     self.emit_error(
@@ -1574,7 +1574,14 @@ impl<'a> Elaborator<'a> {
             }
             TopLevelItem::Module(_) => {
                 match self.elaborate_module(file_id, item_idx, &eval_args, false, span) {
-                    Some(mod_id) => Val::ModuleSpec(mod_id),
+                    Some(mod_id) => {
+                        // The checker guarantees all clocked timing arguments share one clock.
+                        let clock = eval_args.iter().find_map(|a| match a {
+                            CallArg::Timing(clk) => *clk,
+                            _ => None,
+                        });
+                        Val::ModuleSpec(mod_id, clock)
+                    }
                     None => Val::Invalid,
                 }
             }
@@ -1592,7 +1599,7 @@ impl<'a> Elaborator<'a> {
         let mut non_timing_iter = concrete_args.iter();
         for p in &decl.params.params {
             if p.ty.name == "Timing" {
-                scope.insert(p.name.name.clone(), Val::Timing);
+                scope.insert(p.name.name.clone(), Val::Timing(None));
             } else if let Some(arg) = non_timing_iter.next() {
                 let v = match arg {
                     ConcreteArg::UInt(n) => Val::UInt(*n),
@@ -1846,7 +1853,19 @@ impl<'a> Elaborator<'a> {
                 };
                 Val::UInt(clog2_u128(n) as i128)
             }
-            Builtin::Timing | Builtin::Dynamic => Val::Timing,
+            Builtin::Timing | Builtin::Dynamic => {
+                // `Timing()` is on the default clock; `Timing(clk)` / `Dynamic(clk)` are on `clk`.
+                let Some(clk_arg) = args.first() else {
+                    return Val::Timing(None);
+                };
+                let Some(clk) = self.eval_hw(clk_arg, scope, None, builder.as_deref_mut()) else {
+                    return Val::Invalid;
+                };
+                match builder {
+                    Some(b) => Val::Timing(Some(b.clock_signal_for(&clk.expr))),
+                    None => Val::Timing(None),
+                }
+            }
             Builtin::Reg => {
                 let Some(v) = args
                     .first()
@@ -2467,7 +2486,7 @@ impl<'a> Elaborator<'a> {
                 _ => Val::Invalid,
             },
 
-            (Val::Timing, Val::UInt(_)) if op == Operator::Plus => Val::Timing,
+            (Val::Timing(clk), Val::UInt(_)) if op == Operator::Plus => Val::Timing(clk),
 
             (Val::HwExpr(a), Val::HwExpr(b)) => self.eval_hw_binary(op, a, b, span),
 

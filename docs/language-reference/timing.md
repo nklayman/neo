@@ -22,7 +22,7 @@ Constant  <=  SingleCycle(trigger, offset, clock)  <=  Dynamic(clock)
 
 - A value that is valid on one particular cycle: `offset` cycles after the cycle `trigger`, on `clock`. In source code this is written `t`, `t + 1`, etc.
 - Created by:
-  - A `t: Timing` module or interface parameter (in whatever clock domain the caller uses).
+  - A `t: Timing` module or interface parameter (on the module's default clock; see [Choosing a Module's Clock](#choosing-a-module-s-clock)).
   - `Timing()` — creates a fresh single-cycle trigger on the default clock.
   - `Timing(clk)` — creates a fresh single-cycle trigger bound to an explicit `Clock` signal `clk`.
   - Arithmetic `t + n` where `t: Timing` and `n: UInt`.
@@ -31,7 +31,7 @@ Constant  <=  SingleCycle(trigger, offset, clock)  <=  Dynamic(clock)
 
 ### 3. `Dynamic(clock)` (Top within a clock domain)
 
-- A value that may change on any cycle. Written `(*)` (works in any one clock domain) or `(Dynamic(clk))` (tied to the `Clock` signal `clk`).
+- A value that may change on any cycle. Written `(*)` (on the module's default clock) or `(Dynamic(clk))` (on the `Clock` signal `clk`).
 - Used for handshakes (such as `Decoupled(T)`'s `ready` and `req`), state machines, and control signals that aren't tied to a fixed pipeline cycle.
 - Accepts a value of any timing in a compatible clock domain.
 
@@ -71,13 +71,40 @@ module Pipeline(t: Timing) {
 
 ## Clock Domains & CDC Verification
 
-Every non-constant value is in one of three kinds of clock domain:
+Every non-constant value is on one of two kinds of clock:
 
-- **Default clock**: The module's implicit clock, used by `Timing()`, `seq { ... }`, and `Reg(...)`.
-- **Explicit clock**: A specific `Clock` port or wire, used by `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
-- **Polymorphic**: `(*)` or a `t: Timing` parameter. These work with any single clock domain, and take on a specific clock once combined with a value that has one.
+- **The module's default clock**: used by `t: Timing` parameters, `Timing()`, `(*)`, `Decoupled(T)` fields, `seq { ... }`, and `Reg(...)`.
+- **An explicit clock**: a specific `Clock` port or wire, used by `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
 
-Two clock domains are compatible if either is polymorphic or both are the same clock.
+Two values are in compatible clock domains only if they are on the same clock.
+
+### Choosing a Module's Clock
+
+Inside a module, its default clock is just "this module's clock". Which physical clock that is gets decided where the module is instantiated: it is the clock of the module's `Timing` arguments.
+
+```neo
+module Stage(t: Timing) {
+  input x(t): Int(8),
+  output y(t + 1): Int(8),
+} {
+  assign y = Reg(x);
+}
+
+@top
+module Top {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  // ...
+} {
+  mod sa = Stage(Timing(clk_a)); // sa's registers run on clk_a
+  mod sb = Stage(Timing(clk_b)); // sb's registers run on clk_b
+  mod sc = Stage(Timing());      // sc runs on Top's own default clock
+}
+```
+
+`sa`'s ports are on `clk_a` and `sb`'s are on `clk_b`, so connecting one to the other is a clock-domain crossing error. This lets you write single-clock modules once and use them in any clock domain.
+
+All of a module's `Timing` arguments must be on the same clock, since the module has only one default clock. A module with no clocked `Timing` arguments uses its parent's default clock.
 
 ### Catching Clock-Domain Crossings
 
@@ -109,3 +136,5 @@ module DualClock {
 ```
 
 Because `DualClock` only uses its explicit clocks, its generated module has no `__defaultClock` port.
+
+`DualClock` uses `Dynamic(clk)` because a single module can't declare cycle-timed ports on more than one clock. To keep cycle timing in each domain, write the per-domain logic as a module with a `t: Timing` parameter and instantiate it once per clock, as in [Choosing a Module's Clock](#choosing-a-module-s-clock).

@@ -457,6 +457,32 @@ impl Checker<'_> {
             return MetaVal::Void;
         }
 
+        // Each pair of connected fields must be in compatible clock domains. Interface parameters
+        // don't capture this on their own: an instance's default-clocked fields (such as
+        // `Decoupled`'s) follow the clock of that instance's `Timing` arguments.
+        for field_name in &a_intf.field_order {
+            let (Some(a_field), Some(b_field)) =
+                (a_intf.fields.get(field_name), b_intf.fields.get(field_name))
+            else {
+                continue;
+            };
+            if let (Some(ca), Some(cb)) =
+                (a_field.timing.clock_domain(), b_field.timing.clock_domain())
+                && !ClockDomain::compatible(ca, cb)
+            {
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    call_span,
+                    format!(
+                        "Cannot connect `{}.{field_name}` in clock domain `{ca}` to `{}.{field_name}` in clock domain `{cb}`.",
+                        a_intf.inst_name, b_intf.inst_name
+                    ),
+                );
+                // Still mark the fields as driven below to avoid cascading undriven warnings.
+                break;
+            }
+        }
+
         // Mark all assignable fields on both sides as driven in the active module's assign tracker,
         // and record combinational dependencies between connected interface fields.
         let mut paths = Vec::new();

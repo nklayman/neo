@@ -10,7 +10,7 @@ When verification passes with no errors, `neo build` specializes your parameteri
    - `Struct`, `Tuple`, and `Array` pack **LSB-first** (the first field, `.0`, or `[0]` starts at bit `0`).
    - `Union` and `Option(T)` pack as **`[data (MSB), tag (LSB)]`**.
    - Interface ports flatten into `<interface>_<field>` ports with matching directions.
-4. **Default clock**: Modules that use `seq { ... }`, `Reg(...)`, or a submodule that needs the default clock get an `__defaultClock` input. Other modules get no clock port.
+4. **Default clock**: Modules that use `seq { ... }`, `Reg(...)`, or a submodule that needs the default clock get an `__defaultClock` input. Other modules get no clock port. Each instance's `__defaultClock` is connected to the clock of its `Timing` arguments, or to the parent's default clock if they don't name one.
 5. **Zero-width signals**: `Bits(0)`, `Int(0)`, and other zero-width values are left out of the generated hardware.
 
 ## Output Formats

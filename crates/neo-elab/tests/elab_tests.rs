@@ -1368,3 +1368,53 @@ module InPlaceComb(t: Timing) {
     assert_full_pipeline(&design);
 }
 
+
+#[test]
+fn submodule_default_clock_is_wired_to_timing_argument_clock() {
+    let design = elaborate_ok(
+        r#"
+module Stage(t: Timing) {
+  input x(t): Int(8),
+  output y(t + 1): Int(8),
+} {
+  assign y = Reg(x);
+}
+
+@top
+module Top {
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input a(Dynamic(clk_a)): Int(8),
+  input b(Dynamic(clk_b)): Int(8),
+  output oa(Dynamic(clk_a)): Int(8),
+  output ob(Dynamic(clk_b)): Int(8),
+} {
+  mod sa = Stage(Timing(clk_a));
+  mod sb = Stage(Timing(clk_b));
+  assign {
+    sa.x = 0#8;
+    sb.x = 0#8;
+    oa = sa.y;
+    ob = sb.y;
+  }
+}
+"#,
+    );
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+    assert!(sv.contains(".__defaultClock(clk_a)"), "sa should be clocked by clk_a:\n{sv}");
+    assert!(sv.contains(".__defaultClock(clk_b)"), "sb should be clocked by clk_b:\n{sv}");
+    assert!(
+        firrtl.contains("connect sa.__defaultClock, clk_a")
+            && firrtl.contains("connect sb.__defaultClock, clk_b"),
+        "FIRRTL clock wiring:\n{firrtl}"
+    );
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "Top")
+        .expect("Top module");
+    assert!(
+        !top.ports.iter().any(|p| p.is_default_clock),
+        "Top only uses explicit clocks and should not get a __defaultClock port"
+    );
+}

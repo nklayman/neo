@@ -63,6 +63,8 @@ If `: Type` is omitted, the port type defaults to `Bits(1)`. If the timing annot
 
 You don't need to declare a clock for ordinary sequential logic. If a module uses `seq { ... }`, `Reg(...)`, or a submodule that does, Neo adds an `__defaultClock` input to the generated module and wires it through the hierarchy. Purely combinational modules get no clock port.
 
+To run a submodule on a different clock, pass it a timing on that clock: `mod s = Adder(32, Timing(fast_clk))` clocks all of `s`'s registers with `fast_clk`. See [Choosing a Module's Clock](/language-reference/timing#choosing-a-module-s-clock).
+
 For designs with several clocks, declare explicit `Clock` ports (e.g., `input fast_clk: Clock`) and use them with `seq fast_clk { ... }`. See [Timing & Clock Domains](/language-reference/timing).
 
 ## Undriven Signal Warnings

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use neo_diag::{FileId, Span};
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, HwType, InterfaceFieldPort, InterfacePortMeta, LValue,
+    BitConst, CaseItem, ClockEdge, Expr, InterfaceFieldPort, InterfacePortMeta, LValue,
     ModuleId, PortDir, SignalId, SignalKind, Stmt,
 };
 use neo_syntax::{
@@ -323,18 +323,9 @@ impl<'a> Elaborator<'a> {
                 let clk_sig = match clock {
                     None => builder.ensure_default_clock(),
                     Some(clk_ident) => match scope.lookup(&clk_ident.name) {
-                        Some(Val::HwExpr(hw)) if hw.ty == ElabType::Clock => match hw.expr {
-                            Expr::Signal { id, .. }
-                                if matches!(builder.signal_hw_type(id), Some(HwType::Clock)) =>
-                            {
-                                id
-                            }
-                            _ => {
-                                let tmp = builder.add_temp_wire("_clk_", HwType::Clock);
-                                builder.push_assign(LValue::Whole { signal: tmp }, hw.expr.clone());
-                                tmp
-                            }
-                        },
+                        Some(Val::HwExpr(hw)) if hw.ty == ElabType::Clock => {
+                            builder.clock_signal_for(&hw.expr)
+                        }
                         _ => {
                             self.emit_error(
                                 "elab_invalid_clock",
@@ -363,10 +354,11 @@ impl<'a> Elaborator<'a> {
             }
 
             AstStmt::ModInst { name, expr, .. } => {
-                if let Val::ModuleSpec(child_id) =
+                if let Val::ModuleSpec(child_id, child_clock) =
                     self.eval_expr(expr, scope, None, Some(builder))
                 {
-                    let inst_val = self.instantiate_child_module(&name.name, child_id, builder);
+                    let inst_val =
+                        self.instantiate_child_module(&name.name, child_id, child_clock, builder);
                     scope.insert(name.name.clone(), Val::ModuleInst(Box::new(inst_val)));
                 }
             }
@@ -386,6 +378,7 @@ impl<'a> Elaborator<'a> {
         &self,
         inst_name: &str,
         child_id: ModuleId,
+        child_clock: Option<SignalId>,
         builder: &mut ModuleBuilder,
     ) -> ModuleInstVal {
         let meta = &self.module_meta[&child_id];
@@ -394,14 +387,16 @@ impl<'a> Elaborator<'a> {
         let mut interfaces = HashMap::new();
 
         // Auto-connect `__defaultClock` only if the elaborated child module requires one.
+        // The child's default clock is the clock of its `Timing` arguments, falling back to the
+        // parent's default clock when the arguments don't name one.
         let child_has_default_clock = self
             .modules
             .iter()
             .find(|m| m.id == child_id)
             .is_some_and(|m| m.ports.iter().any(|p| p.is_default_clock));
         if child_has_default_clock {
-            let parent_clk = builder.ensure_default_clock();
-            connections.push(("__defaultClock".to_string(), parent_clk));
+            let clk = child_clock.unwrap_or_else(|| builder.ensure_default_clock());
+            connections.push(("__defaultClock".to_string(), clk));
         }
 
         for (pname, is_output, ty) in &meta.ports {

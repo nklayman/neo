@@ -301,7 +301,7 @@ impl<'a> Elaborator<'a> {
             };
             let params = &m.params.params;
             if params.iter().all(|p| p.ty.name == "Timing") {
-                let args: Vec<CallArg> = vec![CallArg::Timing; params.len()];
+                let args: Vec<CallArg> = vec![CallArg::Timing(None); params.len()];
                 self.elaborate_module(entry_file, idx, &args, true, m.span);
             } else {
                 self.emit_error(

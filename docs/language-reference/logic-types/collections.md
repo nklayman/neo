@@ -64,7 +64,7 @@ interface Decoupled(T: LogicType) {
 }
 ```
 
-- Both fields have clock-polymorphic dynamic `(*)` timing.
+- Both fields have `(*)` dynamic timing on the module's default clock. To put a `Decoupled` stage on another clock, give the module a `t: Timing` parameter and instantiate it with a timing on that clock (see [Choosing a Module's Clock](/language-reference/timing#choosing-a-module-s-clock)).
 - Works with `provides`, `consumes`, and `connect(a, b)` just like user-defined interfaces.
 - Flattens in generated hardware to `<name>_ready` (1 bit) and `<name>_req` (`1 + T.width` bits).
 

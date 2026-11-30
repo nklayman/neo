@@ -311,7 +311,9 @@ pub enum CallArg {
     UInt(i128),
     Bool(bool),
     LogicType(ElabType),
-    Timing,
+    /// A timing argument, with the caller-side clock signal it is bound to
+    /// (`None` means the caller's default clock).
+    Timing(Option<SignalId>),
 }
 
 impl CallArg {
@@ -320,7 +322,7 @@ impl CallArg {
             Self::UInt(n) => Some(ConcreteArg::UInt(*n)),
             Self::Bool(b) => Some(ConcreteArg::Bool(*b)),
             Self::LogicType(t) => Some(ConcreteArg::LogicType(t.clone())),
-            Self::Timing => None,
+            Self::Timing(_) => None,
         }
     }
 
@@ -329,7 +331,9 @@ impl CallArg {
             Self::UInt(n) => Val::UInt(*n),
             Self::Bool(b) => Val::Bool(*b),
             Self::LogicType(t) => Val::LogicType(t.clone()),
-            Self::Timing => Val::Timing,
+            // A clock signal belongs to the caller's module, so inside the callee a
+            // timing parameter always refers to the callee's own default clock.
+            Self::Timing(_) => Val::Timing(None),
         }
     }
 }
@@ -586,13 +590,16 @@ pub struct LogicFnVal {
 pub enum Val {
     UInt(i128),
     Bool(bool),
-    Timing,
+    /// A timing value and the clock signal it is bound to (`None` = the current module's default clock).
+    Timing(Option<SignalId>),
     LogicType(ElabType),
     HwExpr(HwExpr),
     DeclRef(FileId, usize),
     Builtin(Box<Builtin>),
     Lambda(Box<LambdaVal>),
-    ModuleSpec(ModuleId),
+    /// A module specialization plus the caller-side clock that drives its default clock
+    /// (`None` = the caller's default clock).
+    ModuleSpec(ModuleId, Option<SignalId>),
     ModuleInst(Box<ModuleInstVal>),
     InterfaceRef(Box<InterfaceRefVal>),
     InterfaceInst(Box<InterfaceInstVal>),

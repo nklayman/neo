@@ -1549,6 +1549,7 @@ impl Checker<'_> {
             }
         }
         let decl = self.get_module_decl(decl_id);
+        let instance_clock = self.instance_default_clock(&decl.name.name, args, call_span);
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mod_inst_id = this.fresh_inst_id();
@@ -1622,6 +1623,25 @@ impl Checker<'_> {
                 }
             }
 
+            // Inside the module body, its default clock (used by `seq { ... }`, `Reg(...)`,
+            // `Timing()`, `(*)`, and `Decoupled`) is whatever clock the caller's `Timing`
+            // arguments are on, so remap default-clocked ports to that clock.
+            if let Some(clk) = &instance_clock {
+                let rebind = |timing: &mut TimingVal| {
+                    if matches!(timing.clock_domain(), Some(ClockDomain::Default)) {
+                        *timing = timing.with_clock(clk.clone());
+                    }
+                };
+                for p in ports.values_mut() {
+                    rebind(&mut p.timing);
+                }
+                for intf in interfaces.values_mut() {
+                    for f in intf.fields.values_mut() {
+                        rebind(&mut f.timing);
+                    }
+                }
+            }
+
             MetaVal::ModuleInst(ModuleInstInfo {
                 decl: decl_id,
                 args: args.to_vec(),
@@ -1636,6 +1656,43 @@ impl Checker<'_> {
         });
         self.visiting_decls.pop();
         res
+    }
+
+    /// Returns the explicit clock that a module instance's default clock is bound to, based on
+    /// the clocks of its `Timing` arguments, or `None` when it uses the caller's default clock.
+    ///
+    /// A module has a single default clock, so `Timing` arguments on two different clocks are
+    /// rejected: inside the body both would be treated as the same clock.
+    fn instance_default_clock(
+        &mut self,
+        module_name: &str,
+        args: &[TypeArg],
+        call_span: Span,
+    ) -> Option<ClockDomain> {
+        let mut bound = ClockDomain::Any;
+        for arg in args {
+            let TypeArg::Timing(t) = arg else { continue };
+            let Some(clk) = t.clock_domain() else { continue };
+            match ClockDomain::merge(&bound, clk) {
+                Some(merged) => bound = merged,
+                None => {
+                    self.emit_error(
+                        "timing_clock_mismatch",
+                        call_span,
+                        format!(
+                            "`Timing` arguments to `{module_name}` use different clocks ({} and {}); a module's timing parameters must all share one clock.",
+                            bound.describe_clock(),
+                            clk.describe_clock()
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        match bound {
+            ClockDomain::Signal { .. } => Some(bound),
+            ClockDomain::Default | ClockDomain::Any => None,
+        }
     }
 
     // =========================================================================

@@ -3870,3 +3870,121 @@ module DefaultVsFast {
 
 
 
+
+#[test]
+fn timing_arguments_bind_submodule_default_clock() {
+    // A submodule's default clock follows the clock of its `Timing` arguments, so its
+    // registers on `clk_a` may be fed `clk_a` data...
+    const SUB: &str = r#"
+module Sub(t: Timing) {
+  input x(t): Bits(8),
+  output y(t + 1): Bits(8),
+} {
+  assign y = Reg(x);
+}
+"#;
+    let ok = check_single(&format!(
+        r#"{SUB}
+module Top {{
+  input clk_a: Clock,
+  input a(Dynamic(clk_a)): Bits(8),
+  output o(Dynamic(clk_a)): Bits(8),
+}} {{
+  mod s = Sub(Dynamic(clk_a));
+  assign s.x = a;
+  assign o = s.y;
+}}
+"#
+    ));
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected same-domain submodule to pass, got: {:?}",
+        ok.diagnostics
+    );
+
+    // ...but not data from another clock domain.
+    let cross = check_single(&format!(
+        r#"{SUB}
+module Top {{
+  input clk_a: Clock,
+  input clk_b: Clock,
+  input b(Dynamic(clk_b)): Bits(8),
+}} {{
+  mod s = Sub(Dynamic(clk_a));
+  assign s.x = b;
+}}
+"#
+    ));
+    assert!(
+        error_codes(&cross).contains(&"clock_domain_mismatch"),
+        "expected clock_domain_mismatch feeding clk_b data into a clk_a instance, got: {:?}",
+        cross.diagnostics
+    );
+
+    // Timing arguments on different clocks can't share one default clock.
+    let split = check_single(
+        r#"
+module Pair(ta: Timing, tb: Timing) {
+  input a(ta): Bits(8),
+  input b(tb): Bits(8),
+} {}
+
+module Top {
+  input clk_a: Clock,
+  input clk_b: Clock,
+} {
+  mod p = Pair(Dynamic(clk_a), Dynamic(clk_b));
+  assign p.a = "00000000";
+  assign p.b = "00000000";
+}
+"#,
+    );
+    assert!(
+        error_codes(&split).contains(&"timing_clock_mismatch"),
+        "expected timing_clock_mismatch, got: {:?}",
+        split.diagnostics
+    );
+}
+
+#[test]
+fn connect_rejects_interfaces_in_different_clock_domains() {
+    // `Decoupled` fields are on the instance's default clock, so an instance on `clk_b`
+    // can't be connected to the parent's default-clocked interface.
+    let checked = check_single(
+        r#"
+module Inc(t: Timing) {
+  consumes in: Decoupled(Int(8)),
+  provides out: Decoupled(Int(8)),
+} {
+  assign in.ready = out.ready;
+  comb {
+    out.req = match in.req {
+      Valid(x) => .Valid(x + 1#8),
+      Invalid => .Invalid,
+    };
+  }
+}
+
+module Wrap {
+  input clk_b: Clock,
+  consumes in: Decoupled(Int(8)),
+  provides out: Decoupled(Int(8)),
+} {
+  mod i = Inc(Dynamic(clk_b));
+  connect(i.in, in);
+  connect(i.out, out);
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&checked),
+        vec!["clock_domain_mismatch", "clock_domain_mismatch"],
+        "got: {:?}",
+        checked.diagnostics
+    );
+    assert!(
+        warning_codes(&checked).is_empty(),
+        "a rejected connect should still mark fields as driven, got: {:?}",
+        checked.diagnostics
+    );
+}
