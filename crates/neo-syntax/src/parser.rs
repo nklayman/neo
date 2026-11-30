@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use neo_diag::{Diagnostic, FileId, Span};
 
 use crate::ast::*;
+use crate::completion::{CompletionContext, CompletionProbe};
 use crate::lexer::lex;
 use crate::precedence::{Precedence, compare_precedence};
 use crate::token::{Keyword, Operator, Symbol, Token, TokenKind};
@@ -20,12 +21,13 @@ pub fn parse_file(file: FileId, source: &str) -> ParseResult {
 
 const MAX_PARSE_DEPTH: usize = 256;
 
-struct Parser {
+pub(crate) struct Parser {
     file: FileId,
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
     diagnostics: Vec<Diagnostic>,
+    completion: Option<CompletionProbe>,
 }
 
 impl Parser {
@@ -36,7 +38,74 @@ impl Parser {
             pos: 0,
             depth: 0,
             diagnostics,
+            completion: None,
         }
+    }
+
+    pub(crate) fn new_with_probe(
+        file: FileId,
+        tokens: Vec<Token>,
+        diagnostics: Vec<Diagnostic>,
+        probe: CompletionProbe,
+    ) -> Self {
+        Self {
+            file,
+            tokens,
+            pos: 0,
+            depth: 0,
+            diagnostics,
+            completion: Some(probe),
+        }
+    }
+
+    pub(crate) fn take_completion_result(&mut self) -> Option<CompletionContext> {
+        self.completion.as_mut().and_then(|p| p.result.take())
+    }
+
+    fn is_cursor_ident(&self, ident: &Ident) -> bool {
+        self.completion
+            .as_ref()
+            .is_some_and(|p| p.is_cursor_span(ident.span))
+    }
+
+    fn current_cursor_ident_prefix(&self) -> Option<&str> {
+        let probe = self.completion.as_ref()?;
+        let tok = self.current();
+        if probe.is_cursor_span(tok.span)
+            && let TokenKind::Ident(ref name) = tok.kind
+        {
+            return name.get(..probe.prefix_len());
+        }
+        None
+    }
+
+    fn record_completion(&mut self, ctx: CompletionContext) {
+        if let Some(ref mut probe) = self.completion {
+            probe.record(ctx);
+        }
+    }
+
+    fn check_type_expr_completion(&mut self, ty: &Expr) {
+        if let Expr::Ident(id) = ty
+            && self.is_cursor_ident(id)
+        {
+            self.record_completion(CompletionContext::TypeAnnotation);
+        }
+    }
+
+    fn finish_import_completion(&mut self, import_span: Span) {
+        if let Some(ref mut probe) = self.completion
+            && probe.result.is_none()
+            && probe.span_contains_cursor(import_span)
+        {
+            probe.record(CompletionContext::ImportSuppress);
+        }
+    }
+
+    fn completion_found(&self) -> bool {
+        self.completion
+            .as_ref()
+            .is_some_and(|p| p.result.is_some())
     }
 
     fn current(&self) -> &Token {
@@ -468,12 +537,12 @@ impl Parser {
         (top_span, pub_span)
     }
 
-    fn parse_source_file(&mut self) -> SourceFileAst {
+    pub(crate) fn parse_source_file(&mut self) -> SourceFileAst {
         let mut imports = Vec::new();
         let mut items = Vec::new();
         let mut seen_names: HashMap<String, Span> = HashMap::new();
 
-        while !self.is_eof() {
+        while !self.is_eof() && !self.completion_found() {
             let before = self.pos;
             let item_start = self.current().span;
             let (top_span, pub_span) = self.parse_top_level_modifiers();
@@ -606,6 +675,11 @@ impl Parser {
         let mut alias = None;
         if self.take_if_keyword(Keyword::As) {
             alias = self.take_ident();
+        } else if self
+            .current_cursor_ident_prefix()
+            .is_some_and(|prefix| "as".starts_with(prefix))
+        {
+            self.record_completion(CompletionContext::ImportAfterItem);
         }
         let span = match &alias {
             Some(a) => symbol.span.merge(a.span),
@@ -619,6 +693,12 @@ impl Parser {
     }
 
     fn parse_import(&mut self, is_public: bool, start: Span) -> Option<ImportDecl> {
+        let decl = self.parse_import_inner(is_public, start);
+        self.finish_import_completion(self.span_from(start));
+        decl
+    }
+
+    fn parse_import_inner(&mut self, is_public: bool, start: Span) -> Option<ImportDecl> {
         if !self.take_if_keyword(Keyword::Import) {
             return None;
         }
@@ -627,6 +707,12 @@ impl Parser {
             self.recover_import();
             return None;
         };
+        if self.is_cursor_ident(&first_seg) {
+            self.record_completion(CompletionContext::ImportPath {
+                segments: Vec::new(),
+            });
+            return None;
+        }
 
         let mut segments = vec![first_seg];
         let mut items = Vec::new();
@@ -637,12 +723,23 @@ impl Parser {
             if self.take_if_symbol(Symbol::LBrace) {
                 let brace_start = self.prev_span();
                 parsed_group = true;
+                let mut cursor_in_group = false;
                 self.comma_separate_until(Symbol::RBrace, true, |p| {
                     if let Some(sym) = p.take_ident() {
-                        let item = p.parse_import_item(sym);
-                        items.push(item);
+                        if p.is_cursor_ident(&sym) {
+                            cursor_in_group = true;
+                        } else {
+                            let item = p.parse_import_item(sym);
+                            items.push(item);
+                        }
                     }
                 });
+                if cursor_in_group {
+                    self.record_completion(CompletionContext::ImportGroupItem {
+                        segments: segments.iter().map(|s| s.name.clone()).collect(),
+                        already_imported: items.iter().map(|it| it.symbol.name.clone()).collect(),
+                    });
+                }
                 group_span = Some(self.span_from(brace_start));
                 break;
             } else {
@@ -650,6 +747,12 @@ impl Parser {
                     self.recover_import();
                     return None;
                 };
+                if self.is_cursor_ident(&next_seg) {
+                    self.record_completion(CompletionContext::ImportPath {
+                        segments: segments.iter().map(|s| s.name.clone()).collect(),
+                    });
+                    return None;
+                }
                 segments.push(next_seg);
             }
         }
@@ -821,7 +924,9 @@ impl Parser {
                     let gstart = p.prev_span();
                     let gname = p.take_ident();
                     let ty = if p.take_if_symbol(Symbol::Colon) {
-                        Some(p.parse_expression())
+                        let ty = p.parse_expression();
+                        p.check_type_expr_completion(&ty);
+                        Some(ty)
                     } else {
                         None
                     };
@@ -858,7 +963,9 @@ impl Parser {
                     return;
                 };
                 let ty = if p.take_if_symbol(Symbol::Colon) {
-                    Some(p.parse_expression())
+                    let ty = p.parse_expression();
+                    p.check_type_expr_completion(&ty);
+                    Some(ty)
                 } else {
                     None
                 };
@@ -921,7 +1028,9 @@ impl Parser {
             };
             let timing = p.parse_timing_expr();
             let ty = if p.take_if_symbol(Symbol::Colon) {
-                Some(p.parse_expression())
+                let ty = p.parse_expression();
+                p.check_type_expr_completion(&ty);
+                Some(ty)
             } else {
                 None
             };
@@ -1019,7 +1128,9 @@ impl Parser {
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
                 let ty = if self.take_if_symbol(Symbol::Colon) {
-                    Some(self.parse_expression())
+                    let ty = self.parse_expression();
+                    self.check_type_expr_completion(&ty);
+                    Some(ty)
                 } else {
                     None
                 };
@@ -1037,6 +1148,7 @@ impl Parser {
                 let name = self.take_ident()?;
                 self.require_symbol(Symbol::Colon);
                 let ty = self.parse_expression();
+                self.check_type_expr_completion(&ty);
                 Some(ModuleIo::Interface {
                     is_consumer,
                     name,
@@ -1084,6 +1196,9 @@ impl Parser {
                 };
                 if p.take_if_symbol(Symbol::Colon) {
                     if let Some(param_ty) = p.take_ident() {
+                        if p.is_cursor_ident(&param_ty) {
+                            p.record_completion(CompletionContext::TypeAnnotation);
+                        }
                         let span = param_name.span.merge(param_ty.span);
                         params.push(ParamDecl {
                             name: param_name,
@@ -1147,7 +1262,9 @@ impl Parser {
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
                 let ty = if self.take_if_symbol(Symbol::Colon) {
-                    Some(self.parse_expression_opts(false, true, None))
+                    let ty = self.parse_expression_opts(false, true, None);
+                    self.check_type_expr_completion(&ty);
+                    Some(ty)
                 } else {
                     None
                 };
@@ -1886,6 +2003,14 @@ impl Parser {
                 }
             }
         } else if let Some(ident) = self.take_if_ident() {
+            if let Some(ref base_expr) = base
+                && !matches!(base_expr, Expr::Error(_))
+                && self.is_cursor_ident(&ident)
+            {
+                self.record_completion(CompletionContext::Dot {
+                    receiver_end: base_expr.span().end,
+                });
+            }
             let span = start_span.merge(ident.span);
             Expr::FieldAccess {
                 base: base.map(Box::new),

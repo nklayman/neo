@@ -1,0 +1,543 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use neo_cli::run_cli;
+use neo_ir::IrDesign;
+use serde_json::{Value, json};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("neo_cli_test_{prefix}_{pid}_{id}"));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_file(&self, rel: &str, content: &str) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        std::fs::write(&full, content).expect("write temp file");
+        full
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn examples_imports_main() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/simple/imports/src/main.neo")
+        .canonicalize()
+        .expect("locate examples/simple/imports/src/main.neo")
+}
+
+fn examples_seq_neo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/simple/seq/seq.neo")
+        .canonicalize()
+        .expect("locate examples/simple/seq/seq.neo")
+}
+
+fn run_cli_capture(args: &[&str]) -> (i32, String, String) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli(args, &mut stdout, &mut stderr);
+    (
+        code,
+        String::from_utf8(stdout).expect("utf8 stdout"),
+        String::from_utf8(stderr).expect("utf8 stderr"),
+    )
+}
+
+#[test]
+fn cli_check_passes_on_valid_example_and_fails_on_invalid_file() {
+    let main_neo = examples_imports_main();
+    let main_str = main_neo.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_cli_capture(&["neo", "check", main_str, "--color", "never"]);
+    assert_eq!(code, 0, "expected check to pass; stderr:\n{stderr}");
+    assert!(stdout.is_empty(), "unexpected stdout:\n{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+
+    // Invalid file should exit 1 with formatted diagnostic on stderr.
+    let tmp = TempDir::new("check_invalid");
+    let bad = tmp.write_file(
+        "bad.neo",
+        "@top\nmodule Bad {\n  input a: Int(8),\n  output b: Int(16),\n} {\n  assign b = a;\n}\n",
+    );
+    let bad_str = bad.to_str().unwrap();
+
+    let (code, _stdout, stderr_plain) =
+        run_cli_capture(&["neo", "check", bad_str, "--color", "never"]);
+    assert_eq!(code, 1, "expected check to fail on width mismatch");
+    assert!(
+        stderr_plain.contains("error["),
+        "expected formatted error diagnostic, got:\n{stderr_plain}"
+    );
+    assert!(
+        !stderr_plain.contains("\x1b["),
+        "expected no ANSI escapes with --color never"
+    );
+
+    let (code_color, _stdout, stderr_color) =
+        run_cli_capture(&["neo", "check", bad_str, "--color", "always"]);
+    assert_eq!(code_color, 1);
+    assert!(
+        stderr_color.contains("\x1b["),
+        "expected ANSI escapes with --color always"
+    );
+}
+
+#[test]
+fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
+    let main_neo = examples_imports_main();
+    let main_str = main_neo.to_str().unwrap();
+
+    // 1. SystemVerilog to stdout (default format)
+    let (code, sv_out, stderr) = run_cli_capture(&["neo", "build", main_str]);
+    assert_eq!(code, 0, "sv build failed:\n{stderr}");
+    assert!(sv_out.contains("module Top"), "missing module Top:\n{sv_out}");
+    assert!(
+        !sv_out.contains("__defaultClock"),
+        "comb-only imports example should not emit __defaultClock:\n{sv_out}"
+    );
+
+    // 2. FIRRTL to stdout
+    let (code, fir_out, stderr) =
+        run_cli_capture(&["neo", "build", main_str, "--format", "firrtl"]);
+    assert_eq!(code, 0, "firrtl build failed:\n{stderr}");
+    assert!(
+        fir_out.contains("FIRRTL version 3.3.0"),
+        "missing FIRRTL header:\n{fir_out}"
+    );
+    assert!(
+        fir_out.contains("circuit Top :"),
+        "missing circuit Top:\n{fir_out}"
+    );
+    assert!(
+        !fir_out.contains("__defaultClock"),
+        "comb-only imports example should not emit __defaultClock in FIRRTL:\n{fir_out}"
+    );
+
+    // 3. IR JSON to stdout and roundtrip via IrDesign::from_json
+    let (code, ir_out, stderr) =
+        run_cli_capture(&["neo", "build", main_str, "--format", "ir"]);
+    assert_eq!(code, 0, "ir build failed:\n{stderr}");
+    let design = IrDesign::from_json(&ir_out).expect("IR JSON should roundtrip cleanly");
+    assert!(!design.modules.is_empty());
+    assert!(!design.top_modules.is_empty());
+
+    // 4. ROHD Dart stub to stdout
+    let (code, rohd_out, stderr) =
+        run_cli_capture(&["neo", "build", main_str, "--format", "rohd-stub"]);
+    assert_eq!(code, 0, "rohd-stub build failed:\n{stderr}");
+    assert!(
+        rohd_out.contains("ExternalSystemVerilogModule"),
+        "missing ExternalSystemVerilogModule:\n{rohd_out}"
+    );
+
+    // 5. `--out` pointing to a nested file path (auto-creates parent dirs)
+    let tmp = TempDir::new("build_out");
+    let nested_sv = tmp.path().join("nested/out/custom_top.sv");
+    let (code, stdout, stderr) = run_cli_capture(&[
+        "neo",
+        "build",
+        main_str,
+        "--format",
+        "sv",
+        "--out",
+        nested_sv.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "build to nested file failed:\n{stderr}");
+    assert!(stdout.is_empty());
+    let file_sv = std::fs::read_to_string(&nested_sv).expect("read nested sv file");
+    assert_eq!(file_sv, sv_out);
+
+    // 6. `--out` pointing to an existing directory writes `<primary_top_name>.<ext>`
+    let out_dir = tmp.path().join("artifacts");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_dir_str = out_dir.to_str().unwrap();
+
+    for (fmt, expected_name) in [
+        ("sv", "Top.sv"),
+        ("firrtl", "Top.fir"),
+        ("ir", "Top.neo.ir.json"),
+        ("rohd-stub", "Top.rohd.dart"),
+    ] {
+        let (code, stdout, stderr) = run_cli_capture(&[
+            "neo",
+            "build",
+            main_str,
+            "--format",
+            fmt,
+            "--out",
+            out_dir_str,
+        ]);
+        assert_eq!(code, 0, "build format {fmt} to dir failed:\n{stderr}");
+        assert!(stdout.is_empty());
+        let expected_path = out_dir.join(expected_name);
+        assert!(
+            expected_path.is_file(),
+            "expected output file `{}` to exist",
+            expected_path.display()
+        );
+    }
+
+    let dir_ir = std::fs::read_to_string(out_dir.join("Top.neo.ir.json")).unwrap();
+    let roundtrip = IrDesign::from_json(&dir_ir).expect("dir IR JSON roundtrip");
+    assert_eq!(roundtrip, design);
+    let dir_rohd = std::fs::read_to_string(out_dir.join("Top.rohd.dart")).unwrap();
+    assert!(dir_rohd.contains("ExternalSystemVerilogModule"));
+}
+
+#[test]
+fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
+    // 1. Strict 2-state bit-strings: `"01xz"` must fail `neo build` cleanly with an error.
+    let tmp = TempDir::new("build_two_state");
+    let src = tmp.write_file(
+        "top.neo",
+        "@top\nmodule Top {\n  output y: Bits(4),\n} {\n  assign y = \"01xz\";\n}\n",
+    );
+    let src_str = src.to_str().unwrap();
+
+    let (code, _stdout, stderr) =
+        run_cli_capture(&["neo", "build", src_str, "--color", "never"]);
+    assert_eq!(code, 1, "expected 4-state literal error in neo build");
+    assert!(
+        stderr.contains("error["),
+        "expected formatted diagnostic error, got:\n{stderr}"
+    );
+
+    // 2. Comb-only module emits zero `__defaultClock` ports across SV, FIRRTL, and ROHD stubs.
+    let comb_src = tmp.write_file(
+        "comb.neo",
+        "@top\nmodule CombAdd {\n  input a: Int(8),\n  input b: Int(8),\n  output out: Int(8),\n} {\n  assign out = a + b;\n}\n",
+    );
+    let comb_str = comb_src.to_str().unwrap();
+
+    let (code, comb_sv, stderr) = run_cli_capture(&["neo", "build", comb_str, "--format", "sv"]);
+    assert_eq!(code, 0, "comb sv build failed:\n{stderr}");
+    assert!(
+        !comb_sv.contains("__defaultClock"),
+        "comb-only SV must not contain __defaultClock:\n{comb_sv}"
+    );
+
+    let (code, comb_fir, stderr) =
+        run_cli_capture(&["neo", "build", comb_str, "--format", "firrtl"]);
+    assert_eq!(code, 0, "comb firrtl build failed:\n{stderr}");
+    assert!(
+        !comb_fir.contains("__defaultClock"),
+        "comb-only FIRRTL must not contain __defaultClock:\n{comb_fir}"
+    );
+
+    let (code, comb_rohd, stderr) =
+        run_cli_capture(&["neo", "build", comb_str, "--format", "rohd-stub"]);
+    assert_eq!(code, 0, "comb rohd-stub build failed:\n{stderr}");
+    assert!(
+        !comb_rohd.contains("defaultClock"),
+        "comb-only ROHD stub must not contain defaultClock:\n{comb_rohd}"
+    );
+
+    // 3. Default-clocked `seq.neo` emits `__defaultClock` across SV and FIRRTL.
+    let seq_neo = examples_seq_neo();
+    let seq_str = seq_neo.to_str().unwrap();
+
+    let (code, seq_sv, stderr) = run_cli_capture(&["neo", "build", seq_str, "--format", "sv"]);
+    assert_eq!(code, 0, "seq sv build failed:\n{stderr}");
+    assert!(
+        seq_sv.contains("input logic __defaultClock"),
+        "seq.neo SV must contain __defaultClock input:\n{seq_sv}"
+    );
+
+    let (code, seq_fir, stderr) =
+        run_cli_capture(&["neo", "build", seq_str, "--format", "firrtl"]);
+    assert_eq!(code, 0, "seq firrtl build failed:\n{stderr}");
+    assert!(
+        seq_fir.contains("input __defaultClock : Clock"),
+        "seq.neo FIRRTL must contain __defaultClock input:\n{seq_fir}"
+    );
+}
+
+#[test]
+fn cli_build_refuses_to_overwrite_input_source_file() {
+    let tmp = TempDir::new("build_no_overwrite");
+    let src = "@top\nmodule Safe {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
+    let src_path = tmp.write_file("safe.neo", src);
+    let src_str = src_path.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "sv",
+        "--out",
+        src_str,
+    ]);
+    assert_eq!(code, 1, "expected exit code 1 when --out targets input .neo file");
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("refusing to overwrite input source file"),
+        "expected clear refusal message, got:\n{stderr}"
+    );
+    // Input source file must remain completely untouched.
+    assert_eq!(std::fs::read_to_string(&src_path).unwrap(), src);
+}
+
+#[test]
+fn cli_lsp_accepts_stdio_flag() {
+    use clap::Parser;
+    use neo_cli::{Cli, Command};
+
+    let parsed_bare = Cli::try_parse_from(["neo", "lsp"]).expect("parse `neo lsp`");
+    match parsed_bare.command {
+        Command::Lsp(args) => assert!(!args.stdio),
+        other => panic!("expected Command::Lsp, got {other:?}"),
+    }
+
+    let parsed_stdio =
+        Cli::try_parse_from(["neo", "lsp", "--stdio"]).expect("parse `neo lsp --stdio`");
+    match parsed_stdio.command {
+        Command::Lsp(args) => assert!(args.stdio),
+        other => panic!("expected Command::Lsp, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_build_out_trailing_slash_creates_directory_and_writes_top_file() {
+    let dir = TempDir::new("cli_out_dir_slash");
+    let src_path = dir.path().join("top.neo");
+    std::fs::write(
+        &src_path,
+        r#"
+@top
+module TrailingDirTop(t: Timing) {
+  input a(t): Bits(4),
+  output b(t): Bits(4),
+} {
+  assign b = a;
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir_with_slash = format!("{}/", dir.path().join("new_out_dir").display());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli(
+        [
+            "neo",
+            "build",
+            src_path.to_str().unwrap(),
+            "--format",
+            "sv",
+            "--out",
+            &out_dir_with_slash,
+        ],
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(
+        code,
+        0,
+        "expected exit code 0, stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let expected_file = dir.path().join("new_out_dir").join("TrailingDirTop.sv");
+    assert!(
+        expected_file.is_file(),
+        "expected output file at {}",
+        expected_file.display()
+    );
+    let contents = std::fs::read_to_string(&expected_file).unwrap();
+    assert!(contents.contains("module TrailingDirTop"));
+}
+
+#[test]
+fn cli_init_scaffolds_working_project_and_respects_force() {
+    let dir = TempDir::new("cli_init_test");
+    let proj_dir = dir.path().join("my_chip");
+    let proj_str = proj_dir.to_str().unwrap();
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli(["neo", "init", proj_str], &mut stdout, &mut stderr);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert!(proj_dir.join("neo.toml").is_file());
+    assert!(proj_dir.join("src/main.neo").is_file());
+
+    // Running `neo check` and `neo build` on the scaffolded project passes with zero warnings.
+    let mut c_out = Vec::new();
+    let mut c_err = Vec::new();
+    let check_code = run_cli(
+        ["neo", "check", proj_str, "--deny-warnings"],
+        &mut c_out,
+        &mut c_err,
+    );
+    assert_eq!(check_code, 0, "stderr: {}", String::from_utf8_lossy(&c_err));
+
+    let mut b_out = Vec::new();
+    let mut b_err = Vec::new();
+    let build_code = run_cli(["neo", "build", proj_str], &mut b_out, &mut b_err);
+    assert_eq!(build_code, 0, "stderr: {}", String::from_utf8_lossy(&b_err));
+    assert!(String::from_utf8_lossy(&b_out).contains("module Top"));
+
+    // Second `neo init` without `--force` fails; with `--force` succeeds.
+    let mut err2 = Vec::new();
+    assert_eq!(run_cli(["neo", "init", proj_str], &mut Vec::new(), &mut err2), 1);
+    assert!(String::from_utf8_lossy(&err2).contains("already exists"));
+
+    let mut err3 = Vec::new();
+    assert_eq!(
+        run_cli(["neo", "init", proj_str, "--force"], &mut Vec::new(), &mut err3),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err3)
+    );
+}
+
+#[test]
+fn cli_check_json_diagnostics_deny_warnings_and_z3_limits() {
+    let dir = TempDir::new("cli_check_flags");
+    let warn_src = dir.path().join("warn.neo");
+    std::fs::write(
+        &warn_src,
+        r#"
+@top
+module WarnMod(t: Timing) {
+  input a(t): Bits(4),
+  output b(t): Bits(4),
+  output unused_out(t): Bits(4),
+} {
+  assign b = a;
+}
+"#,
+    )
+    .unwrap();
+    let warn_str = warn_src.to_str().unwrap();
+
+    // Without --deny-warnings: exit 0, emits JSON diagnostic line on stderr.
+    let mut stderr = Vec::new();
+    let code = run_cli(
+        ["neo", "check", warn_str, "--message-format", "json"],
+        &mut Vec::new(),
+        &mut stderr,
+    );
+    assert_eq!(code, 0);
+    let err_str = String::from_utf8_lossy(&stderr);
+    let parsed: Value = serde_json::from_str(err_str.trim()).expect("valid JSON diagnostic");
+    assert_eq!(parsed.get("severity"), Some(&json!("warning")));
+    assert_eq!(parsed.get("code"), Some(&json!("undriven_output")));
+    assert!(parsed.get("line").and_then(Value::as_u64).is_some());
+
+    // With --deny-warnings: exit 1.
+    let mut stderr_deny = Vec::new();
+    let code_deny = run_cli(
+        [
+            "neo",
+            "check",
+            warn_str,
+            "--deny-warnings",
+            "--z3-timeout",
+            "1500",
+        ],
+        &mut Vec::new(),
+        &mut stderr_deny,
+    );
+    assert_eq!(code_deny, 1);
+}
+
+#[test]
+fn cli_build_top_override_and_split_files() {
+    let dir = TempDir::new("cli_top_split");
+    let src_path = dir.path().join("multi.neo");
+    std::fs::write(
+        &src_path,
+        r#"
+module Leaf(t: Timing) {
+  input x(t): Int(8),
+  output y(t): Int(8),
+} {
+  assign y = x + 1#8;
+}
+
+module AltTop(t: Timing) {
+  input a(t): Int(8),
+  output b(t): Int(8),
+} {
+  mod u = Leaf(t);
+  assign u.x = a;
+  assign b = u.y;
+}
+"#,
+    )
+    .unwrap();
+    let src_str = src_path.to_str().unwrap();
+    let split_dir = dir.path().join("split_out");
+    let split_str = split_dir.to_str().unwrap();
+
+    // Without --top, fails (`no_top_module`).
+    let mut err_no_top = Vec::new();
+    assert_eq!(
+        run_cli(["neo", "build", src_str], &mut Vec::new(), &mut err_no_top),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err_no_top).contains("no_top_module"));
+
+    // With `--top AltTop --split-files --out <dir>`, creates both `Leaf.sv` and `AltTop.sv`.
+    let mut b_out = Vec::new();
+    let mut b_err = Vec::new();
+    let code = run_cli(
+        [
+            "neo",
+            "build",
+            src_str,
+            "--top",
+            "AltTop",
+            "--format",
+            "sv",
+            "--split-files",
+            "--out",
+            split_str,
+        ],
+        &mut b_out,
+        &mut b_err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&b_err));
+    let leaf_sv = std::fs::read_to_string(split_dir.join("Leaf.sv")).expect("Leaf.sv");
+    let top_sv = std::fs::read_to_string(split_dir.join("AltTop.sv")).expect("AltTop.sv");
+    assert!(leaf_sv.contains("module Leaf"));
+    assert!(!leaf_sv.contains("module AltTop"));
+    assert!(top_sv.contains("module AltTop"));
+    assert!(!top_sv.contains("module Leaf ("));
+
+    // `--split-files` without `--out` is rejected cleanly.
+    let mut err_no_out = Vec::new();
+    assert_eq!(
+        run_cli(
+            ["neo", "build", src_str, "--top", "AltTop", "--split-files"],
+            &mut Vec::new(),
+            &mut err_no_out
+        ),
+        1
+    );
+    assert!(String::from_utf8_lossy(&err_no_out).contains("--out"));
+}
+

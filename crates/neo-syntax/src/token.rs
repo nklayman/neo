@@ -73,6 +73,34 @@ pub enum Keyword {
 }
 
 impl Keyword {
+    /// Every reserved keyword of Neo in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::If,
+        Self::Else,
+        Self::Module,
+        Self::Input,
+        Self::Output,
+        Self::Logic,
+        Self::Mod,
+        Self::Assign,
+        Self::Comb,
+        Self::Seq,
+        Self::Case,
+        Self::As,
+        Self::Enum,
+        Self::Struct,
+        Self::Import,
+        Self::Pub,
+        Self::Interface,
+        Self::Provides,
+        Self::Consumes,
+        Self::Get,
+        Self::Union,
+        Self::Match,
+        Self::Let,
+        Self::Where,
+    ];
+
     pub fn from_ident(s: &str) -> Option<Self> {
         match s {
             "if" => Some(Self::If),

@@ -1,0 +1,14 @@
+[package]
+name = "neo-lsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+neo-diag.workspace = true
+neo-syntax.workspace = true
+neo-workspace.workspace = true
+neo-check.workspace = true
+lsp-types.workspace = true
+lsp-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true

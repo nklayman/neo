@@ -195,7 +195,7 @@ where
         Command::Init(init_args) => run_init(&init_args, &mut stdout, &mut stderr),
         Command::Lsp(_) => {
             let reader = BufReader::new(std::io::stdin());
-            match crate::lsp::run_lsp_io_with_exit_code(reader, stdout) {
+            match neo_lsp::run_lsp_io_with_exit_code(reader, stdout) {
                 Ok(code) => code,
                 Err(err) => {
                     let _ = writeln!(stderr, "error: LSP server failed: {err}");

@@ -45,4 +45,5 @@ cargo run --bin neo -- lsp
 - `neo-elab`: Compile-time evaluator and monomorphizer lowering to `neo-ir`
 - `neo-sv`: IEEE 1800-2012/2017 SystemVerilog emitter + ROHD `ExternalSystemVerilogModule` stub generator
 - `neo-firrtl`: FIRRTL 3.3.0 emitter with partial-LValue bit splitting
-- `neo-cli`: Unified `neo` CLI and LSP server
+- `neo-lsp`: JSON-RPC 2.0 Language Server Protocol implementation
+- `neo-cli`: Unified `neo` CLI driver
