@@ -40,12 +40,30 @@ impl ClockDomain {
             _ => None,
         }
     }
+    /// Human-readable clock-domain phrase for diagnostics (e.g. `the default clock domain` or
+    /// ``clock domain `fast` ``).
+    pub fn describe_domain(&self) -> String {
+        match self {
+            Self::Default => "the default clock domain".to_string(),
+            Self::Signal { name, .. } => format!("clock domain `{name}`"),
+            Self::Any => "any clock domain (`*`)".to_string(),
+        }
+    }
+
+    /// Human-readable clock name phrase for diagnostics (e.g. `the default clock` or `` `fast` ``).
+    pub fn describe_clock(&self) -> String {
+        match self {
+            Self::Default => "the default clock".to_string(),
+            Self::Signal { name, .. } => format!("`{name}`"),
+            Self::Any => "`*`".to_string(),
+        }
+    }
 }
 
 impl fmt::Display for ClockDomain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Default => write!(f, "__defaultClock"),
+            Self::Default => write!(f, "default clock"),
             Self::Signal { name, .. } => write!(f, "{name}"),
             Self::Any => write!(f, "*"),
         }
@@ -128,7 +146,8 @@ impl TimingVal {
             Self::Constant => "const".to_string(),
             Self::Dynamic { clock } => match clock {
                 ClockDomain::Any => "(*)".to_string(),
-                _ => format!("Dynamic({clock})"),
+                ClockDomain::Default => "Dynamic".to_string(),
+                ClockDomain::Signal { name, .. } => format!("Dynamic({name})"),
             },
             Self::SingleCycle {
                 trigger,
@@ -141,8 +160,8 @@ impl TimingVal {
                     .unwrap_or_else(|| format!("t#{trigger}"));
                 let cycle = format_timing_offset(&base, offset);
                 match clock {
-                    ClockDomain::Any => cycle,
-                    _ => format!("{cycle} @{clock}"),
+                    ClockDomain::Any | ClockDomain::Default => cycle,
+                    ClockDomain::Signal { name, .. } => format!("{cycle} @{name}"),
                 }
             }
             Self::Invalid => "<invalid timing>".to_string(),
@@ -367,7 +386,8 @@ impl fmt::Display for TimingVal {
             Self::Constant => write!(f, "const"),
             Self::Dynamic { clock } => match clock {
                 ClockDomain::Any => write!(f, "(*)"),
-                _ => write!(f, "Dynamic({clock})"),
+                ClockDomain::Default => write!(f, "Dynamic"),
+                ClockDomain::Signal { name, .. } => write!(f, "Dynamic({name})"),
             },
             Self::SingleCycle {
                 trigger,
@@ -377,8 +397,8 @@ impl fmt::Display for TimingVal {
                 let cycle = format_timing_offset(&format!("t#{trigger}"), offset);
                 f.write_str(&cycle)?;
                 match clock {
-                    ClockDomain::Any => Ok(()),
-                    _ => write!(f, " @{clock}"),
+                    ClockDomain::Any | ClockDomain::Default => Ok(()),
+                    ClockDomain::Signal { name, .. } => write!(f, " @{name}"),
                 }
             }
             Self::Invalid => write!(f, "<invalid timing>"),

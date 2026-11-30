@@ -85,7 +85,7 @@ impl Checker<'_> {
         match timing {
             TimingVal::Constant => "Constant".to_string(),
             TimingVal::Dynamic { clock } => match clock {
-                ClockDomain::Default => "Dynamic (__defaultClock)".to_string(),
+                ClockDomain::Default => "Dynamic (default clock)".to_string(),
                 ClockDomain::Signal { name, .. } => format!("Dynamic ({name})"),
                 ClockDomain::Any => "Dynamic (*)".to_string(),
             },
@@ -102,7 +102,7 @@ impl Checker<'_> {
                     .unwrap_or_else(|| format!("t#{trigger}"));
                 let cycle = crate::timing::format_timing_offset(&base, offset);
                 match clock {
-                    ClockDomain::Default => format!("{cycle} (__defaultClock)"),
+                    ClockDomain::Default => format!("{cycle} (default clock)"),
                     ClockDomain::Signal { name, .. } => format!("{cycle} ({name})"),
                     ClockDomain::Any => format!("{cycle} (*)"),
                 }
@@ -729,7 +729,7 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
         ),
         BuiltinKind::Reg => (
             "Reg(x) -> LogicVal".to_string(),
-            "1-cycle register delay on __defaultClock".to_string(),
+            "1-cycle register delay on the default clock".to_string(),
         ),
         BuiltinKind::Connect => (
             "connect(a, b)".to_string(),

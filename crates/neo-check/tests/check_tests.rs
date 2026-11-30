@@ -1531,7 +1531,7 @@ module RegBad() {
 fn clock_domain_and_timing_display() {
     use neo_check::{ClockDomain, TimingVal};
 
-    assert_eq!(ClockDomain::Default.to_string(), "__defaultClock");
+    assert_eq!(ClockDomain::Default.to_string(), "default clock");
     assert_eq!(ClockDomain::Any.to_string(), "*");
     assert_eq!(
         ClockDomain::Signal {
@@ -1541,7 +1541,13 @@ fn clock_domain_and_timing_display() {
         .to_string(),
         "clk_a"
     );
+    assert_eq!(ClockDomain::Default.describe_domain(), "the default clock domain");
+    assert_eq!(ClockDomain::Default.describe_clock(), "the default clock");
 
+    let dyn_default = TimingVal::Dynamic {
+        clock: ClockDomain::Default,
+    };
+    assert_eq!(dyn_default.display_with_clock(), "Dynamic");
     let dyn_any = TimingVal::Dynamic {
         clock: ClockDomain::Any,
     };
@@ -2624,7 +2630,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= raddr_pos && raddr_pos < h.span.end)
         .expect("hover on `raddr`");
     assert_eq!(raddr_hover.title, "raddr: Bits(clog2(len))");
-    assert_eq!(raddr_hover.detail, "timing: t (__defaultClock), width: clog2(len)");
+    assert_eq!(raddr_hover.detail, "timing: t (default clock), width: clog2(len)");
 
     let rdata_pos = ok_src.find("assign rdata =").unwrap() + "assign ".len();
     let rdata_hover = checked
@@ -2633,7 +2639,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= rdata_pos && rdata_pos < h.span.end)
         .expect("hover on `rdata`");
     assert_eq!(rdata_hover.title, "rdata: T");
-    assert_eq!(rdata_hover.detail, "timing: t (__defaultClock), width: T.width");
+    assert_eq!(rdata_hover.detail, "timing: t (default clock), width: T.width");
 
     let mem_pos = ok_src.find("logic mem(").unwrap() + "logic ".len();
     let mem_hover = checked
@@ -2643,7 +2649,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .expect("hover on `mem`");
     assert_eq!(mem_hover.title, "logic mem: Array(T, len)");
     assert!(
-        mem_hover.detail.contains("timing: t (__defaultClock)")
+        mem_hover.detail.contains("timing: t (default clock)")
             && mem_hover.detail.contains("T.width")
             && mem_hover.detail.contains("len"),
         "expected clean symbolic array width in mem hover, got: {mem_hover:?}"
@@ -2725,9 +2731,10 @@ module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|d| d.code == "timing_mismatch")
         .expect("expected timing_mismatch");
     assert!(
-        timing_err.message.contains("`t + 1 @__defaultClock`")
-            && timing_err.message.contains("`t @__defaultClock`"),
-        "expected real trigger names `t + 1` and `t`, got: {}",
+        timing_err.message.contains("`t + 1`")
+            && timing_err.message.contains("`t`")
+            && !timing_err.message.contains("__defaultClock"),
+        "expected clean trigger names `t + 1` and `t` without `@__defaultClock`, got: {}",
         timing_err.message
     );
     assert!(
@@ -3788,6 +3795,76 @@ module Concrete(w: Pos, t: Timing) {
         concrete_diag.notes.is_empty(),
         "concrete mismatch must not attach unrelated parameter notes, got: {:?}",
         concrete_diag.notes
+    );
+}
+
+#[test]
+fn default_clock_diagnostics_use_readable_wording_without_internal_ident() {
+    // 1. Default-clock timing mismatch omits `@__defaultClock`.
+    let mac = check_single(
+        r#"
+module MacStage(t: Timing) {
+  input a(t): Int(32),
+  input b(t): Int(32),
+  input acc(t): Int(32),
+  output out(t + 1): Int(32),
+} {
+  logic product(t + 1): Int(32) = Reg(a * b);
+  assign out = product + acc;
+}
+"#,
+    );
+    let tm = mac
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "timing_mismatch")
+        .expect("expected timing_mismatch");
+    assert_eq!(tm.message, "Incompatible timings `t + 1` and `t`.");
+
+    // 2. Default-clock vs explicit-clock diagnostics use plain English (`the default clock` /
+    //    `the default clock domain`) rather than `__defaultClock`.
+    let cdc = check_single(
+        r#"
+module DefaultVsFast {
+  input fast: Clock,
+  input x(Dynamic(fast)): Bits(8),
+  input d(*): Bits(8),
+  output y(*): Bits(8),
+  output z(Dynamic(fast)): Bits(8),
+  output r(*): Bits(8),
+} {
+  seq {
+    y = x;
+  }
+  seq fast {
+    z = d;
+  }
+  assign r = Reg(x);
+}
+"#,
+    );
+    let msgs: Vec<&str> = cdc.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter().all(|m| !m.contains("__defaultClock")),
+        "default clock diagnostics must not leak `__defaultClock`: {msgs:#?}"
+    );
+    assert!(
+        msgs.iter().any(|m| {
+            *m == "Cannot read signal in clock domain `fast` inside `seq` block clocked by the default clock."
+        }),
+        "expected readable seq default-clock read error, got: {msgs:#?}"
+    );
+    assert!(
+        msgs.iter().any(|m| {
+            *m == "Cannot read signal in the default clock domain inside `seq` block clocked by `fast`."
+        }),
+        "expected readable seq explicit-clock read error, got: {msgs:#?}"
+    );
+    assert!(
+        msgs.iter().any(|m| {
+            *m == "`Reg(...)` is clocked by the default clock, which is incompatible with signal in clock domain `fast`."
+        }),
+        "expected readable Reg default-clock error, got: {msgs:#?}"
     );
 }
 

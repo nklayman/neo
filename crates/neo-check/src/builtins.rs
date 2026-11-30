@@ -353,7 +353,8 @@ impl Checker<'_> {
                     "clock_domain_mismatch",
                     call_span,
                     format!(
-                        "`Reg(...)` is clocked by `__defaultClock`, which is incompatible with signal in clock domain `{sig_clk}`."
+                        "`Reg(...)` is clocked by the default clock, which is incompatible with signal in {}.",
+                        sig_clk.describe_domain()
                     ),
                 );
             }
@@ -949,7 +950,9 @@ impl Checker<'_> {
                             "clock_domain_mismatch",
                             in_param.span,
                             format!(
-                                "`Array.map` function input expects clock domain `{target}`, incompatible with array clock domain `{source}`."
+                                "`Array.map` function input expects {}, incompatible with array in {}.",
+                                target.describe_domain(),
+                                source.describe_domain()
                             ),
                         );
                     }
@@ -993,7 +996,9 @@ impl Checker<'_> {
                     "clock_domain_mismatch",
                     span,
                     format!(
-                        "Clock domain mismatch: cannot combine signals from clock domains `{lhs}` and `{rhs}`."
+                        "Clock domain mismatch: cannot combine signals from {} and {}.",
+                        lhs.describe_domain(),
+                        rhs.describe_domain()
                     ),
                 );
                 TimingVal::Invalid

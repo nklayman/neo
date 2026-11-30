@@ -3070,13 +3070,13 @@ impl Checker<'_> {
         if let Some(sig_clk) = lv.timing.clock_domain()
             && !ClockDomain::compatible(seq_clk, sig_clk)
         {
-            let seq_clk_str = seq_clk.to_string();
-            let sig_clk_str = sig_clk.to_string();
+            let seq_clk_str = seq_clk.describe_clock();
+            let sig_clk_str = sig_clk.describe_domain();
             self.emit_error(
                 "clock_domain_mismatch",
                 span,
                 format!(
-                    "Cannot read signal in clock domain `{sig_clk_str}` inside `seq` block clocked by `{seq_clk_str}`."
+                    "Cannot read signal in {sig_clk_str} inside `seq` block clocked by {seq_clk_str}."
                 ),
             );
             // Relax clock domain on the recovered value to prevent cascading duplicate CDC errors
@@ -3101,7 +3101,9 @@ impl Checker<'_> {
                     "clock_domain_mismatch",
                     span,
                     format!(
-                        "Clock domain mismatch: target expects clock domain `{target_clk}`, but source is in clock domain `{source_clk}`."
+                        "Clock domain mismatch: target expects {}, but source is in {}.",
+                        target_clk.describe_domain(),
+                        source_clk.describe_domain()
                     ),
                 );
             }

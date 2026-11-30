@@ -1955,13 +1955,13 @@ impl Checker<'_> {
                 && let Some(target_clk) = t.clock_domain()
                 && !ClockDomain::compatible(seq_clk, target_clk)
             {
-                let seq_clk_str = seq_clk.to_string();
-                let target_clk_str = target_clk.to_string();
+                let seq_clk_str = seq_clk.describe_clock();
+                let target_clk_str = target_clk.describe_domain();
                 self.emit_error(
                     "seq_block_clock_mismatch",
                     name.span,
                     format!(
-                        "Cannot assign to `{}` in clock domain `{target_clk_str}` inside `seq` block clocked by `{seq_clk_str}`.",
+                        "Cannot assign to `{}` in {target_clk_str} inside `seq` block clocked by {seq_clk_str}.",
                         name.name
                     ),
                 );
@@ -2527,13 +2527,13 @@ impl Checker<'_> {
                 && let Some(read_clk) = r.timing.clock_domain()
                 && !ClockDomain::compatible(seq_clk, read_clk)
             {
-                let seq_clk_str = seq_clk.to_string();
-                let read_clk_str = read_clk.to_string();
+                let seq_clk_str = seq_clk.describe_clock();
+                let read_clk_str = read_clk.describe_domain();
                 self.emit_error(
                     "clock_domain_mismatch",
                     call_span,
                     format!(
-                        "Logic function reads `{}` in clock domain `{read_clk_str}` inside `seq` block clocked by `{seq_clk_str}`.",
+                        "Logic function reads `{}` in {read_clk_str} inside `seq` block clocked by {seq_clk_str}.",
                         r.path.display_name()
                     ),
                 );
@@ -2541,13 +2541,13 @@ impl Checker<'_> {
                 && let (Some(tc), Some(rc)) = (tt.clock_domain(), r.timing.clock_domain())
                 && !ClockDomain::compatible(tc, rc)
             {
-                let tc_str = tc.to_string();
-                let rc_str = rc.to_string();
+                let tc_str = tc.describe_domain();
+                let rc_str = rc.describe_domain();
                 self.emit_error(
                     "clock_domain_mismatch",
                     call_span,
                     format!(
-                        "Logic function reads `{}` in clock domain `{rc_str}`, which is incompatible with target clock domain `{tc_str}`.",
+                        "Logic function reads `{}` in {rc_str}, which is incompatible with target in {tc_str}.",
                         r.path.display_name()
                     ),
                 );
@@ -2718,8 +2718,8 @@ impl Checker<'_> {
                     && let Some(target_clk) = target.timing.clock_domain()
                     && !ClockDomain::compatible(seq_clk, target_clk)
                 {
-                    let seq_clk_str = seq_clk.to_string();
-                    let target_clk_str = target_clk.to_string();
+                    let seq_clk_str = seq_clk.describe_clock();
+                    let target_clk_str = target_clk.describe_domain();
                     let target_name = target
                         .assign_path
                         .as_ref()
@@ -2728,7 +2728,7 @@ impl Checker<'_> {
                         "seq_block_clock_mismatch",
                         lhs.span(),
                         format!(
-                            "Cannot assign to `{target_name}` in clock domain `{target_clk_str}` inside `seq` block clocked by `{seq_clk_str}`."
+                            "Cannot assign to `{target_name}` in {target_clk_str} inside `seq` block clocked by {seq_clk_str}."
                         ),
                     );
                     target.timing = target.timing.with_clock(ClockDomain::Any);
@@ -3150,13 +3150,13 @@ impl Checker<'_> {
                         if let Some(target_clk) = target_timing.clock_domain()
                             && !ClockDomain::compatible(&seq_clk, target_clk)
                         {
-                            let seq_clk_str = seq_clk.to_string();
-                            let target_clk_str = target_clk.to_string();
+                            let seq_clk_str = seq_clk.describe_clock();
+                            let target_clk_str = target_clk.describe_domain();
                             self.emit_error(
                                 "seq_block_clock_mismatch",
                                 *span,
                                 format!(
-                                    "Cannot assign to `{}` in clock domain `{target_clk_str}` inside `seq` block clocked by `{seq_clk_str}`.",
+                                    "Cannot assign to `{}` in {target_clk_str} inside `seq` block clocked by {seq_clk_str}.",
                                     rec.path.display_name()
                                 ),
                             );
@@ -3165,13 +3165,13 @@ impl Checker<'_> {
                         if let Some(src_clk) = source_timing.clock_domain()
                             && !ClockDomain::compatible(&seq_clk, src_clk)
                         {
-                            let seq_clk_str = seq_clk.to_string();
-                            let src_clk_str = src_clk.to_string();
+                            let seq_clk_str = seq_clk.describe_clock();
+                            let src_clk_str = src_clk.describe_domain();
                             self.emit_error(
                                 "clock_domain_mismatch",
                                 *span,
                                 format!(
-                                    "Cannot read signal in clock domain `{src_clk_str}` inside `seq` block clocked by `{seq_clk_str}`."
+                                    "Cannot read signal in {src_clk_str} inside `seq` block clocked by {seq_clk_str}."
                                 ),
                             );
                             source_timing = source_timing.with_clock(ClockDomain::Any);
