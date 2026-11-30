@@ -1,6 +1,6 @@
 # Arrays & Tuples
 
-Neo provides built-in `Array(T, len)` and `Tuple(T0, T1, ...)` aggregate types for fixed-size homogeneous and heterogeneous collections of hardware signals. Both pack their elements **LSB-first**.
+Neo provides built-in `Array(T, len)` and `Tuple(T0, T1, ...)` types for fixed-size lists and mixed groups of hardware signals. Both pack their elements **LSB-first**.
 
 ## Arrays: `Array(T, len)`
 
@@ -8,14 +8,14 @@ Neo provides built-in `Array(T, len)` and `Tuple(T0, T1, ...)` aggregate types f
 
 ### Static Indexing (`arr[i]`)
 
-Square-bracket indexing `arr[i]` takes a compile-time `UInt` index `i`. Z3 symbolically verifies `0 <= i < len` for all valid parameter values:
+Square-bracket indexing `arr[i]` takes a compile-time `UInt` index `i`. Neo verifies `0 <= i < len` at compile time across all valid parameter values:
 
 ```neo
 module LastElement(T: LogicType, len: Pos, t: Timing) {
   input data(t): Array(T, len),
   output last(t): T,
 } {
-  // Because `len` is `Pos` (>= 1), Z3 proves `len - 1` cannot underflow
+  // Because `len` is `Pos` (>= 1), Neo proves `len - 1` cannot underflow
   // and `0 <= len - 1 < len`.
   assign last = data[len - 1];
 }
@@ -40,7 +40,7 @@ module Mux(T: LogicType, len: Pos, t: Timing) {
 - Requires a non-empty array (`len >= 1`).
 - `idx` must be `Bits(clog2(len))` or `Int(clog2(len))`.
 - If `len` is not a power of two and `idx >= len` at runtime, `.select(idx)` safely evaluates to all-zeros (`0`).
-- Result timing is the LUB of the array's timing and `idx`'s timing.
+- The result combines the timings of the array and `idx`.
 
 ### Functional Mapping (`.map(fn)`)
 
@@ -56,11 +56,11 @@ module IncrementAll(len: Pos, t: Timing) {
 }
 ```
 
-The function passed to `.map(...)` must take exactly one input, declare an output, and perform no external side-effect assignments.
+The function passed to `.map(...)` must take one input, declare an output, and have no side-effect assignments.
 
 ## Tuples: `Tuple(T0, T1, ...)`
 
-`Tuple` creates an anonymous heterogeneous product type. Element `.0` occupies the least significant bits, `.1` the next bits, and so on.
+`Tuple` creates a lightweight group of values of different types. Element `.0` occupies the least significant bits, `.1` the next bits, and so on.
 
 ```neo
 module Swap(A: LogicType, B: LogicType, t: Timing) {
@@ -73,12 +73,12 @@ module Swap(A: LogicType, B: LogicType, t: Timing) {
 
 - Construct tuple values with `(e0, e1, ...)`.
 - Access or assign individual elements with numeric field syntax `.0`, `.1`, etc. (bounds-checked at compile time).
-- Tuple literal timing is the LUB of all element timings.
+- A tuple literal combines the timings of its elements.
 - Query total bit width with `Tuple(A, B).width`.
 
 ## Bit-Width Reinterpretation (`.castTo(T)`)
 
-Any logic value—including `Bits`, `Int`, `Enum`, `Struct`, `Union`, `Option`, `Tuple`, and `Array`—supports `.castTo(T)` to reinterpret its packed bit representation as another `LogicType` `T`, provided Z3 proves both types have the exact same total bit width:
+Any logic value—including `Bits`, `Int`, `Enum`, `Struct`, `Union`, `Option`, `Tuple`, and `Array`—supports `.castTo(T)` to reinterpret its packed bit representation as another `LogicType` `T`, as long as both types have the same total bit width:
 
 ```neo
 logic raw(t): Bits(pair_ty.width) = pair.castTo(Bits(pair_ty.width));

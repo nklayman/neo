@@ -1,14 +1,14 @@
 # Neo: A Hardware Design Language
 
-Neo is a standalone, statically-checked hardware description language (HDL) implemented in Rust. It combines an expressive, modern syntax with a Z3-powered symbolic checker that verifies parameterized designs **before** they are even instantiated.
+Neo is a standalone hardware description language (HDL) designed to make writing safe, parameterized RTL straightforward. It pairs a modern, expression-based syntax with symbolic verification that checks parameterized designs **before** they are even instantiated.
 
 ## Why Neo?
 
-- **Symbolic parameter verification**: Parameterized modules, structs, unions, and interfaces are verified once with [Z3](https://github.com/Z3Prover/z3) across all valid parameter inputs and constraints. Bit-width mismatches, underflows, division by zero, and out-of-bounds slices are caught at definition time.
-- **Cycle-accurate timing & clock-domain safety**: Signals carry cycle timing and clock-domain annotations, catching pipeline misalignment and accidental clock-domain crossings (CDC) statically.
-- **Strict 2-state, latch-free RTL**: Neo enforces strict 2-state logic (no unknown or high-impedance states), single-assignment checks, consistent branch assignments in combinational blocks, exhaustive pattern matching, and warnings for undriven outputs and signals.
-- **Clean multi-backend output**: Verified designs elaborate into a versioned Concrete HW-IR and compile to human-readable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT), or **Dart ROHD** interop stubs.
-- **First-class editor experience**: The CLI includes an integrated Language Server powering diagnostics with related spans, hover info, go-to-definition, find-references, document symbols, and completions.
+- **Verify parameterized designs up front**: Parameterized modules, structs, unions, and interfaces are checked once across all valid parameter values and constraints. Bit-width mismatches, underflows, division by zero, and out-of-bounds slices are caught at definition time.
+- **Cycle-accurate timing & clock-domain safety**: Signals carry cycle timing and clock-domain information, catching pipeline misalignment and accidental clock-domain crossings (CDC) at compile time.
+- **Safe, latch-free RTL by default**: Neo uses 2-state logic (no unknown or high-impedance states), enforces single assignment and exhaustive pattern matching, prevents accidental latches in combinational blocks, and warns about undriven signals and outputs.
+- **Clean hardware output**: Compile verified designs to readable **SystemVerilog**, **FIRRTL**, or **ROHD** wrappers.
+- **Built-in editor support**: The CLI includes a language server providing live diagnostics, hover info, go-to-definition, find-references, document outlines, and completions.
 
 ## Quick Example
 
@@ -25,7 +25,7 @@ module PipelinedAdd(t: Timing) {
 }
 ```
 
-Compile it to SystemVerilog (`neo build` runs full symbolic verification first; use `neo check` when you only want to verify without generating output):
+Compile it to SystemVerilog (`neo build` verifies your design first; use `neo check` to verify without generating output):
 
 ```bash
 neo build main.neo --format sv --out PipelinedAdd.sv
@@ -33,6 +33,6 @@ neo build main.neo --format sv --out PipelinedAdd.sv
 
 ## Where to Go Next
 
-- Follow the [Installation & CLI](/guide/installation) guide to build `neo` and configure your editor.
+- Follow the [Installation & CLI](/guide/installation) guide to install `neo` and set up your editor.
 - Walk through the language starting with [Modules](/guide/modules) and [Logic Values & Control Flow](/guide/logic-values).
-- Dive into the compiler internals in the [Language Reference](/language-reference/).
+- Explore the full specification in the [Language Reference](/language-reference/).

@@ -1,6 +1,6 @@
 # Unions & Option
 
-A `union` is a nominal, optionally parameterized tagged sum type with packed layout **`[data (MSB), tag (LSB)]`**. Neo also provides the built-in `Option(T)` union.
+A `union` is a named, optionally parameterized tagged union with packed layout **`[data (MSB), tag (LSB)]`**. Neo also provides the built-in `Option(T)` union.
 
 ## Syntax
 
@@ -26,7 +26,7 @@ For a union with `N >= 1` variants:
   - Occupies bits `[tag_width + data_width - 1 : tag_width]`.
   - Payloads narrower than `data_width` are placed at the LSB of the data region (`[tag_width + pw - 1 : tag_width]`) and zero-padded in the upper bits.
 - **Total width**: `tag_width + data_width` (queryable via `Packet(T).width`).
-- Empty unions (0 variants) are rejected (`empty_union`).
+- Unions must declare at least one variant.
 
 ### Built-In `Option(T)`
 
@@ -40,7 +40,7 @@ For a union with `N >= 1` variants:
 - `tag_width = 1`, `data_width = T.width`, total width `1 + T.width`.
 - Bit `0` is the validity bit; bits `[T.width : 1]` carry the payload `T`.
 
-## Validation Rules
+## Rules
 
 - **Construction**:
   - Payload variant: `U.Var(expr)` or inferred `.Var(expr)`. Inherits `expr`'s timing.
@@ -48,11 +48,11 @@ For a union with `N >= 1` variants:
 - **Pattern matching (`match`)**:
   - Scrutinee must be a `union` or `Option(T)`.
   - Each arm matches either a variant (`Var` or `Var(binding)`) or the catch-all wildcard `_`.
-  - When a payload binding `x` is present, `x` is bound as a read-only `LogicVal` with the variant's payload type and the scrutinee's timing.
-  - Checked for exhaustiveness (`non_exhaustive_match`), duplicate arms (`duplicate_match_arm`), multiple wildcards (`multiple_default_cases`), and unexpected bindings on payload-less variants (`union_variant_no_data`).
-  - Inside `comb`, all `match` arms must assign the exact same set of signals (`inconsistent_conditional_assignments`).
+  - When a payload binding `x` is present, `x` is bound as a read-only value with the variant's payload type and the scrutinee's timing.
+  - Checked for exhaustiveness, duplicate variant arms, multiple wildcards, and unexpected bindings on payload-less variants.
+  - Inside `comb`, all `match` arms must assign the exact same set of signals.
 
-## Elaboration & Code Generation
+## Hardware Output
 
 ### Example
 
@@ -80,7 +80,7 @@ module UnionMux(t: Timing) {
 }
 ```
 
-In `neo-ir` and SystemVerilog:
+In generated SystemVerilog:
 
 - `in` has width `2 + 32 = 34` bits: `in[1:0]` is the tag (`A = 0`, `B = 1`, `C = 2`) and `in[33:2]` is the data region (`B`'s payload is `in[33:2]`, `C`'s 1-bit payload is `in[2]`).
 - `match` lowers to a `case (in[1:0])` block inside `always_comb`.

@@ -46,10 +46,10 @@ export default defineConfig({
           text: 'Language Design',
           items: [
             { text: 'Introduction', link: '/language-reference/' },
-            { text: 'Compiler Architecture', link: '/language-reference/interpreter-architecture' },
+            { text: 'Compilation Overview', link: '/language-reference/interpreter-architecture' },
             { text: 'Type System', link: '/language-reference/type-system' },
-            { text: 'Symbolic Validator', link: '/language-reference/validator' },
-            { text: 'Elaboration & Backends', link: '/language-reference/generator' },
+            { text: 'Static Verification', link: '/language-reference/validator' },
+            { text: 'Code Generation', link: '/language-reference/generator' },
             { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
           ]
         },

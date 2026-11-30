@@ -44,7 +44,7 @@ module Consumer(t: Timing) {
 
 ## Connecting Interfaces with `connect(a, b)`
 
-At the top level of a module body, `connect(a, b)` wires every field between two compatible interfaces of opposite effective direction:
+At the top level of a module body, `connect(a, b)` wires every field between two compatible interfaces of opposite direction:
 
 - **Peer-to-peer**: Connect a submodule's `provides` interface to another submodule's `consumes` interface.
 - **Passthrough**: Connect a submodule's interface directly to the enclosing module's matching `provides` or `consumes` interface.
@@ -66,10 +66,10 @@ module System(t: Timing) {
 
 Neo verifies that:
 
-- Both interfaces have the same nominal interface kind and Z3-equal parameter arguments (`connect_type_mismatch`).
-- The two sides have opposite effective directions (`connect_same_direction`).
-- None of the interface's assignable fields have already been driven (`multi_assignment`).
-- Any interface field left neither explicitly assigned nor connected via `connect(...)` triggers an `undriven_interface_field` warning.
+- Both interfaces have the same type and matching parameter values.
+- The two sides have opposite directions.
+- None of the interface's assignable fields have already been driven.
+- Any interface field left neither explicitly assigned nor connected via `connect(...)` triggers a warning.
 
 ## Built-In `Decoupled(T)` Interface
 
@@ -84,7 +84,7 @@ interface Decoupled(T: LogicType) {
 
 Using `Option(T)` for `req` binds the valid bit and payload together in a single tagged union (`Invalid` = tag `0`, `Valid(T)` = tag `1`), so consumers must `match` on `req` before accessing the data.
 
-### Example: Register-Sliced / Combinational Pass-Through Stage
+### Example: Combinational Pass-Through Stage
 
 ```neo
 module IncrementStage {
@@ -131,4 +131,4 @@ Because `comb` enforces consistent branch assignments across all `match` arms, f
 
 ### Generated Port Flattening
 
-During elaboration, interface ports are flattened into deterministic, readable hardware ports prefixed with the interface instance name (e.g., `in_ready`, `in_req`, `out_ready`, `out_req`).
+In generated hardware, interface ports are flattened into readable ports prefixed with the interface instance name (e.g., `in_ready`, `in_req`, `out_ready`, `out_req`).

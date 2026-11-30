@@ -1,6 +1,6 @@
 # Unions & Option
 
-A `union` (tagged union / sum type) represents a value that is one of several named variants, each optionally carrying a typed hardware payload. Neo also provides the built-in `Option(T)` union for representing valid/invalid data safely.
+A `union` (tagged union) represents a value that is one of several named variants, each optionally carrying a typed hardware payload. Neo also provides the built-in `Option(T)` union for representing valid/invalid data safely.
 
 ## Defining a Union
 
@@ -82,7 +82,7 @@ comb {
 
 Neo verifies `match` expressions at compile time:
 
-- Missing variants without a `_` arm trigger a `non_exhaustive_match` error.
-- Duplicate variant arms trigger a `duplicate_match_arm` error.
-- Multiple `_` arms trigger a `multiple_default_cases` error.
-- Binding a variable on a payload-less variant triggers a `union_variant_no_data` error.
+- Missing variants without a `_` arm are rejected.
+- Duplicate variant arms are rejected.
+- Multiple `_` arms are rejected.
+- Binding a variable on a payload-less variant is rejected.

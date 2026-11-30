@@ -15,9 +15,9 @@ hero:
 
 features:
   - title: Modern Features and Syntax
-    details: Neo combines expression-based hardware design with first-class parameterizable types—structs with getters, tagged unions, Option, tuples, arrays, and directional interfaces—so complex RTL stays concise and safe.
-  - title: Instant Symbolic Z3 Verification
-    details: Neo's unified Rust frontend uses Z3 symbolic execution to verify parameter invariants, bit widths, array bounds, single-assignment rules, pipeline timing, clock domains, and pattern exhaustiveness for all possible instantiations—directly in your editor via LSP.
-  - title: Multi-Backend Hardware Compilation
-    details: Neo elaborates verified designs into a versioned Concrete HW-IR and emits human-readable IEEE 1800 SystemVerilog, FIRRTL 3.3.0 for CIRCT (firtool), or Dart ROHD ExternalSystemVerilogModule interop stubs.
+    details: Expression-based hardware design with first-class parameterizable types—structs with getters, tagged unions, Option, tuples, arrays, and directional interfaces—so complex RTL stays concise and readable.
+  - title: Instant Static Verification
+    details: Check parameter invariants, bit widths, array bounds, single-assignment rules, pipeline timing, clock domains, and pattern exhaustiveness across every valid parameter combination—right in your editor.
+  - title: Clean Hardware Output
+    details: Compile verified designs to readable SystemVerilog, FIRRTL, or ROHD wrappers that drop straight into your existing simulation and synthesis flows.
 ---

@@ -1,6 +1,6 @@
 # Structs
 
-Structs group related signals under a single `LogicType`, enforcing a unified timing and port direction while supporting field-level reads, partial assignments, computed `get` getters, and [parameterization](/guide/parameterization).
+Structs group related signals into a single type, sharing one timing and port direction while supporting field-level reads, partial assignments, computed `get` getters, and [parameterization](/guide/parameterization).
 
 ## Definition
 
@@ -21,7 +21,7 @@ Fields are packed **LSB-first** into the flattened bit vector: the first declare
 
 ## Instantiating and Using Structs
 
-Unparameterized structs are `LogicType` values directly; parameterized structs are called like functions:
+Unparameterized structs are used directly by name; parameterized structs are called like functions:
 
 ```neo
 logic pkt(t): Packet;
@@ -46,11 +46,11 @@ Field-name punning is supported when a variable in scope has the same name as th
 assign pkt = .{ valid, addr, data };
 ```
 
-The timing of a struct literal is the **least upper bound (LUB)** of its field timings in Neo's [timing lattice](/language-reference/timing).
+A struct literal combines the timings of its fields (see [Timing & Clock Domains](/language-reference/timing)).
 
 ### Reading and Assigning Fields
 
-Fields can be read or assigned individually (provided each field is driven at most once), or the struct can be assigned as a whole:
+Fields can be read or assigned individually (as long as each field is driven at most once), or the struct can be assigned as a whole:
 
 ```neo
 assign pair.left = a;
@@ -72,4 +72,4 @@ struct AluPair {
 }
 ```
 
-Getters are purely combinational and read-only (they cannot be assigned to). Direct or mutual getter recursion cycles are statically rejected (`recursive_getter`).
+Getters are purely combinational and read-only (they cannot be assigned to). Direct or mutual recursion between getters is not allowed.

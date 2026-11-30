@@ -14,11 +14,11 @@ entry = "src/main.neo"
 
 - `[project].root` (optional, defaults to `"src"`): Base directory for root-relative module imports.
 - `[project].entry` (optional, defaults to `<root>/main.neo`): Default entry file when running `neo check` or `neo build` on a project directory or `neo.toml`.
-- Top-level `root` or `entry` keys outside `[project]` are rejected as invalid schema.
+- Top-level `root` or `entry` keys outside `[project]` are rejected.
 
 When running `neo check path/to/file.neo` or `neo build path/to/file.neo`:
 
-1. Neo walks upward from the target file or directory looking for `neo.toml`.
+1. Neo searches upward from the target file or directory for `neo.toml`.
 2. If found, `root` comes from `[project].root` (or `<manifest_dir>/src`) unless overridden with `--root <dir>`.
 3. If no `neo.toml` exists, the entry file's parent directory serves as the import root (unless `--root <dir>` is supplied).
 
@@ -44,7 +44,7 @@ struct InternalTemp {
 }
 ```
 
-Attempting to import a non-`pub` symbol produces a `private_import` error with related span information pointing to its declaration.
+Attempting to import a private symbol produces an error pointing back to its declaration.
 
 You can re-export imported symbols from another file using `pub import`:
 
@@ -81,9 +81,9 @@ import super::common::{Word, Byte};
 
 - **Root-relative** (`foo::bar::Item`): Resolves to `<root>/foo/bar.neo` and imports `Item`.
 - **Sibling-relative** (`self::foo::Item`): Resolves to `<current_file_dir>/foo.neo`.
-- **Parent-relative** (`super::...::foo::Item`): Pops one directory per leading `super::` from `<current_file_dir>`, then resolves `foo.neo`.
-- **Sandboxed to root**: Any resolved import path that escapes `<root>` (e.g., too many `super::` segments) is rejected.
-- **Acyclic dependency graph**: Circular file imports are detected and reported cleanly during workspace loading, while forward references *within* the same file are supported.
+- **Parent-relative** (`super::...::foo::Item`): Moves up one directory per leading `super::` from `<current_file_dir>`, then resolves `foo.neo`.
+- **Sandboxed to root**: Any import path that escapes `<root>` (e.g., too many `super::` segments) is rejected.
+- **No circular imports**: Circular file imports are rejected, while forward references *within* the same file are supported.
 
 ## Example Layout
 
@@ -98,4 +98,4 @@ my-project/
         └── adder.neo     # pub module Alu
 ```
 
-Run `neo check` or `neo build --format sv` from `my-project/` and Neo automatically discovers `neo.toml`, resolves the transitive import graph, checks all files in topological order, and elaborates every `@top` module in `src/main.neo`.
+Run `neo check` or `neo build --format sv` from `my-project/` and Neo automatically finds `neo.toml`, resolves all imports, verifies the project, and builds every `@top` module in `src/main.neo`.
