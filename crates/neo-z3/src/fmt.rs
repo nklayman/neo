@@ -175,8 +175,54 @@ impl SymbolTable {
     }
 }
 
+/// Collects all uninterpreted 0-ary constant names and `clog2(arg)` applications appearing in `root`.
+pub(crate) fn collect_free_consts_and_clog2(
+    root: &Dynamic,
+) -> (HashSet<String>, Vec<(z3::ast::Int, z3::ast::Int)>) {
+    fn visit(
+        node: &Dynamic,
+        depth: usize,
+        visited: &mut HashSet<Dynamic>,
+        consts: &mut HashSet<String>,
+        clog2_apps: &mut Vec<(z3::ast::Int, z3::ast::Int)>,
+    ) {
+        if depth >= MAX_FMT_DEPTH || node.kind() != AstKind::App {
+            return;
+        }
+        if !visited.insert(node.clone()) {
+            return;
+        }
+        let Ok(decl) = node.safe_decl() else {
+            return;
+        };
+        let children = node.children();
+        let raw = decl.name();
+        if children.is_empty() {
+            if classify_op(&raw, 0) == OpKind::Uninterpreted {
+                consts.insert(raw);
+            }
+            return;
+        }
+        if raw == "clog2"
+            && children.len() == 1
+            && let (Some(app_int), Some(arg_int)) = (node.as_int(), children[0].as_int())
+        {
+            clog2_apps.push((app_int, arg_int));
+        }
+        for child in &children {
+            visit(child, depth + 1, visited, consts, clog2_apps);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut consts = HashSet::new();
+    let mut clog2_apps = Vec::new();
+    visit(root, 0, &mut visited, &mut consts, &mut clog2_apps);
+    (consts, clog2_apps)
+}
+
 /// Extracts `(is_negative, magnitude_digits)` from an integer numeral node.
-fn numeral_parts(node: &Dynamic) -> Option<(bool, String)> {
+pub(crate) fn numeral_parts(node: &Dynamic) -> Option<(bool, String)> {
     if node.kind() != AstKind::Numeral {
         return None;
     }

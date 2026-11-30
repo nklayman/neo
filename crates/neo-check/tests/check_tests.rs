@@ -3581,4 +3581,215 @@ module Top(t: Timing) {
     );
 }
 
+#[test]
+fn diagnostics_include_sample_parameter_values_for_symbolic_failures() {
+    // 1. UInt underflow (`len - 1` when `len: UInt`): uniquely fails at `len = 0`, omitting unrelated `T`.
+    let underflow = check_single(
+        r#"
+module Last(T: LogicType, len: UInt, t: Timing) {
+  input data(t): Array(T, len),
+  output last(t): T,
+} {
+  assign last = data[len - 1];
+}
+"#,
+    );
+    let uf_diag = underflow
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "uint_underflow")
+        .expect("expected uint_underflow diagnostic");
+    assert_eq!(
+        uf_diag.notes,
+        vec!["for example, when `len = 0`".to_string()],
+        "unexpected notes: {:?}",
+        uf_diag.notes
+    );
+
+    // 2. Multi-parameter out-of-bounds bit-select with off-by-one `where` clause.
+    let slice = check_single(
+        r#"
+module SliceHigh(w: Pos, lo: UInt, t: Timing)
+where lo: lo <= w {
+  input x(t): Bits(w),
+  output y(t): Bits(w - lo),
+} {
+  assign y = x{w - 1 : lo};
+}
+"#,
+    );
+    let oob = slice
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "select_out_of_bounds")
+        .expect("expected select_out_of_bounds");
+    assert!(
+        oob.notes
+            .iter()
+            .any(|n| n.contains("for example, when") && n.contains("`w = ") && n.contains("`lo = ")),
+        "expected sample values for both `w` and `lo`, got: {:?}",
+        oob.notes
+    );
+
+    // 3. Generic `LogicType` `.width` mismatch on `castTo`.
+    let cast = check_single(
+        r#"
+module Pack(T: LogicType, w: Pos, t: Timing) {
+  input x(t): T,
+  output y(t): Bits(w),
+} {
+  assign y = x.castTo(Bits(w));
+}
+"#,
+    );
+    let cast_diag = cast
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "type_mismatch")
+        .expect("expected type_mismatch on castTo");
+    assert!(
+        cast_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("`T.width = ") && n.contains("`w = ")),
+        "expected sample values for `T.width` and `w`, got: {:?}",
+        cast_diag.notes
+    );
+
+    // 4. Symbolic timing mismatch (`t + stages` vs `t + 1`).
+    let timing = check_single(
+        r#"
+module Pipe(stages: UInt, t: Timing) {
+  input x(t): Int(32),
+  output y(t + stages): Int(32),
+} {
+  assign y = Reg(x);
+}
+"#,
+    );
+    let timing_diag = timing
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "timing_mismatch")
+        .expect("expected timing_mismatch");
+    assert!(
+        timing_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("for example, when `stages = ")),
+        "expected sample value for `stages`, got: {:?}",
+        timing_diag.notes
+    );
+
+    // 5. Symbolic `multi_assignment` overlap (`arr[i]` and `arr[j]`).
+    let multi = check_single(
+        r#"
+module WriteArr(n: Pos, i: UInt, j: UInt, t: Timing)
+where i: i < n, j: j < n {
+  input a(t): Bits(8),
+  input b(t): Bits(8),
+  output arr(t): Array(Bits(8), n),
+} {
+  assign arr[i] = a;
+  assign arr[j] = b;
+}
+"#,
+    );
+    let multi_diag = multi
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "multi_assignment")
+        .expect("expected multi_assignment");
+    assert!(
+        multi_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("`i = ") && n.contains("`j = ")),
+        "expected sample values for `i` and `j`, got: {:?}",
+        multi_diag.notes
+    );
+
+    // 6. Symbolic `where` invariant failure at instantiation site.
+    let inv = check_single(
+        r#"
+module Alu(w: Pos, t: Timing)
+where w: w >= 4 {
+  input x(t): Bits(w),
+  output y(t): Bits(w),
+} {
+  assign y = x;
+}
+
+module Caller(w: Pos, t: Timing) {
+  input x(t): Bits(w),
+  output y(t): Bits(w),
+} {
+  mod a = Alu(w, t);
+  assign a.x = x;
+  assign y = a.y;
+}
+"#,
+    );
+    let inv_diag = inv
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "argument_invariant_error")
+        .expect("expected argument_invariant_error");
+    assert!(
+        inv_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("for example, when `w = ")),
+        "expected sample value for `w`, got: {:?}",
+        inv_diag.notes
+    );
+
+    // 7. Compile-time `Bool` parameter counterexample (`empty = true`).
+    let bool_ce = check_single(
+        r#"
+module Flagged(empty: Bool, t: Timing) {
+  input x(t): Bits(8),
+  output y(t): Bits(1),
+} {
+  let n = if empty { 0 } else { 8 };
+  assign y = x{n - 1 : 0};
+}
+"#,
+    );
+    let bool_diag = bool_ce
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "uint_underflow")
+        .expect("expected uint_underflow for Bool param");
+    assert_eq!(
+        bool_diag.notes,
+        vec!["for example, when `empty = true`".to_string()],
+        "unexpected notes: {:?}",
+        bool_diag.notes
+    );
+
+    // 8. Purely concrete failure inside a parameterized module must NOT emit unrelated parameter notes.
+    let concrete = check_single(
+        r#"
+module Concrete(w: Pos, t: Timing) {
+  input a(t): Bits(8),
+  output b(t): Bits(4),
+} {
+  assign b = a;
+}
+"#,
+    );
+    let concrete_diag = concrete
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "type_mismatch")
+        .expect("expected concrete type_mismatch");
+    assert!(
+        concrete_diag.notes.is_empty(),
+        "concrete mismatch must not attach unrelated parameter notes, got: {:?}",
+        concrete_diag.notes
+    );
+}
+
+
 

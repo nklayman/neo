@@ -5,7 +5,7 @@ use neo_syntax::{
     AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, ModuleIo, ParamBlock, Stmt,
     TimingExpr,
 };
-use neo_z3::{CheckResult, Validity};
+use neo_z3::{CheckResult, SymbolicVar, Validity};
 
 use crate::assign::{AssignOutcome, AssignTracker};
 use crate::checker::Checker;
@@ -740,6 +740,10 @@ impl Checker<'_> {
                     let sym = self.ctx.fresh_int(&param.name.name);
                     let zero = self.ctx.int_val(0);
                     self.solver.assert(&sym.ge(&zero));
+                    self.active_symbolic_params.push(SymbolicVar::Int {
+                        name: param.name.name.clone(),
+                        expr: sym.clone(),
+                    });
                     let meta = MetaVal::UInt(sym.clone());
                     self.record_hover(
                         param.name.span,
@@ -754,6 +758,10 @@ impl Checker<'_> {
                     let sym = self.ctx.fresh_int(&param.name.name);
                     let one = self.ctx.int_val(1);
                     self.solver.assert(&sym.ge(&one));
+                    self.active_symbolic_params.push(SymbolicVar::Int {
+                        name: param.name.name.clone(),
+                        expr: sym.clone(),
+                    });
                     let meta = MetaVal::UInt(sym.clone());
                     self.record_hover(
                         param.name.span,
@@ -774,6 +782,10 @@ impl Checker<'_> {
                     );
                     let zero = self.ctx.int_val(0);
                     self.solver.assert(&w.ge(&zero));
+                    self.active_symbolic_params.push(SymbolicVar::Int {
+                        name: format!("{}.width", param.name.name),
+                        expr: w,
+                    });
                     let ty = LogicTy::Generic(gid);
                     let meta = MetaVal::LogicType(ty.clone());
                     self.record_hover(
@@ -808,6 +820,10 @@ impl Checker<'_> {
                 }
                 "Bool" => {
                     let b = self.ctx.fresh_bool(&param.name.name);
+                    self.active_symbolic_params.push(SymbolicVar::Bool {
+                        name: param.name.name.clone(),
+                        expr: b.clone(),
+                    });
                     let meta = MetaVal::Bool(b.clone());
                     self.record_hover(
                         param.name.span,
@@ -1098,17 +1114,17 @@ impl Checker<'_> {
                         match self.solver.check_validity(&b) {
                             Validity::Valid => {}
                             Validity::Invalid => {
-                                self.diagnostics.push(
-                                    Diagnostic::error(
-                                        "argument_invariant_error",
-                                        call_span,
-                                        format!(
-                                            "Parameter invariant `{b}` for `{}` on `{}` is not satisfied.",
-                                            inv.target.name, entry.name
-                                        ),
-                                    )
-                                    .with_related(cond_expr.span(), "invariant declared here"),
-                                );
+                                let mut diag = Diagnostic::error(
+                                    "argument_invariant_error",
+                                    call_span,
+                                    format!(
+                                        "Parameter invariant `{b}` for `{}` on `{}` is not satisfied.",
+                                        inv.target.name, entry.name
+                                    ),
+                                )
+                                .with_related(cond_expr.span(), "invariant declared here");
+                                self.attach_counterexample(&mut diag, &b);
+                                self.diagnostics.push(diag);
                             }
                             Validity::Unknown => {
                                 self.diagnostics.push(
@@ -2224,13 +2240,15 @@ impl Checker<'_> {
         match tracker.record(path.clone(), &self.solver) {
             AssignOutcome::Ok => {}
             AssignOutcome::Conflict => {
-                self.emit_error(
+                let cond = tracker.conflict_condition(&path, &self.solver);
+                self.emit_error_with_opt_counterexample(
                     "multi_assignment",
                     span,
                     format!(
                         "Signal `{}` may have already been assigned.",
                         path.display_name()
                     ),
+                    cond.as_ref(),
                 );
             }
             AssignOutcome::SolverUnknown => {
@@ -2258,13 +2276,15 @@ impl Checker<'_> {
             match outer.check_conflict(path, &self.solver) {
                 AssignOutcome::Ok => {}
                 AssignOutcome::Conflict => {
-                    self.emit_error(
+                    let cond = outer.conflict_condition(path, &self.solver);
+                    self.emit_error_with_opt_counterexample(
                         "multi_assignment",
                         span,
                         format!(
                             "Signal `{}` may have already been assigned.",
                             path.display_name()
                         ),
+                        cond.as_ref(),
                     );
                 }
                 AssignOutcome::SolverUnknown => {
@@ -3088,13 +3108,15 @@ impl Checker<'_> {
                     self.check_and_record_comb_write(ext_path, *span);
                     if outer_assigns.check_conflict(ext_path, &self.solver) == AssignOutcome::Conflict
                     {
-                        self.emit_error(
+                        let cond = outer_assigns.conflict_condition(ext_path, &self.solver);
+                        self.emit_error_with_opt_counterexample(
                             "multi_assignment",
                             *span,
                             format!(
                                 "Signal `{}` assigned by logic function may have already been assigned.",
                                 ext_path.display_name()
                             ),
+                            cond.as_ref(),
                         );
                     }
                     tracker.insert_unchecked(ext_path.clone(), &self.solver);

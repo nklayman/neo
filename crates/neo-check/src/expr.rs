@@ -14,7 +14,7 @@ use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo,
     LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind,
-    is_assignable_to, join_logic_ty,
+    failing_cond_assignable_to, failing_cond_join_logic_ty, is_assignable_to, join_logic_ty,
 };
 
 pub(crate) const MAX_EXPR_DEPTH: usize = 256;
@@ -1475,10 +1475,11 @@ impl Checker<'_> {
                         Validity::Valid => {}
                         Validity::Invalid => {
                             if !reported_overlap {
-                                self.emit_error(
+                                self.emit_error_with_counterexample(
                                     "multi_assignment",
                                     span,
                                     "Bit-select assignment target contains overlapping bit ranges.",
+                                    &disjoint,
                                 );
                                 reported_overlap = true;
                             }
@@ -3039,10 +3040,12 @@ impl Checker<'_> {
             Validity::Invalid => {
                 let dst_s = self.format_ty(dst);
                 let src_s = self.format_ty(src);
-                self.emit_error(
+                let cond = failing_cond_assignable_to(src, dst, &self.solver);
+                self.emit_error_with_opt_counterexample(
                     "type_mismatch",
                     span,
                     format!("Expected logic type `{dst_s}`, but got `{src_s}`."),
+                    cond.as_ref(),
                 );
             }
             Validity::Unknown => {
@@ -3105,10 +3108,12 @@ impl Checker<'_> {
             TimingAssign::TimingMismatch => {
                 let target_s = self.format_timing(target);
                 let source_s = self.format_timing(source);
-                self.emit_error(
+                let cond = target.failing_offset_cond(source);
+                self.emit_error_with_opt_counterexample(
                     "timing_mismatch",
                     span,
                     format!("Expected timing `{target_s}`, but got `{source_s}`."),
+                    cond.as_ref(),
                 );
             }
             TimingAssign::Unknown => {
@@ -3134,10 +3139,12 @@ impl Checker<'_> {
             Err(Validity::Invalid) => {
                 let sa = self.format_ty(a);
                 let sb = self.format_ty(b);
-                self.emit_error(
+                let cond = failing_cond_join_logic_ty(a, b, &self.solver);
+                self.emit_error_with_opt_counterexample(
                     "type_mismatch",
                     span,
                     format!("Incompatible branch types `{sa}` and `{sb}`."),
+                    cond.as_ref(),
                 );
                 LogicTy::Invalid
             }

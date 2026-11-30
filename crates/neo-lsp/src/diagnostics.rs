@@ -245,12 +245,18 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             None
         };
 
+        let mut message = diag.message.clone();
+        for note in &diag.notes {
+            message.push_str("\nnote: ");
+            message.push_str(note);
+        }
+
         Some(LspDiagnostic {
             range: range_from_span(file, diag.span),
             severity: Some(severity_to_lsp(diag.severity)),
             code: Some(NumberOrString::String(diag.code.to_string())),
             source: Some("neo".to_string()),
-            message: diag.message.clone(),
+            message,
             related_information,
             ..Default::default()
         })

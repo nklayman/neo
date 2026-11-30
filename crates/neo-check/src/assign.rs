@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use neo_z3::{IntExpr, Validity, Z3Solver};
+use neo_z3::{BoolExpr, IntExpr, Validity, Z3Solver};
 
 use crate::types::{AssignPath, AssignRoot, AssignStep};
 
@@ -55,6 +55,17 @@ impl AssignTracker {
         } else {
             AssignOutcome::Ok
         }
+    }
+
+    /// Returns the symbolic disjointness condition that failed when `path` conflicts with an
+    /// existing assignment in `self`, if the overlap involved symbolic indices or bit ranges.
+    pub fn conflict_condition(&self, path: &AssignPath, solver: &Z3Solver) -> Option<BoolExpr> {
+        for existing in self.paths_for_root(&path.root) {
+            if paths_disjoint(existing, path, solver) == Validity::Invalid {
+                return paths_disjoint_failing_cond(existing, path, solver);
+            }
+        }
+        None
     }
 
     /// Records `path` as assigned, returning [`AssignOutcome::Conflict`] or
@@ -339,4 +350,54 @@ fn bit_ranges_disjoint(
         }
     }
     acc
+}
+
+fn bit_ranges_disjoint_failing_cond(
+    r1: &[(IntExpr, IntExpr)],
+    r2: &[(IntExpr, IntExpr)],
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    for (m1, l1) in r1 {
+        for (m2, l2) in r2 {
+            let cond = m1.lt(l2).or(&m2.lt(l1));
+            if solver.check_validity(&cond) == Validity::Invalid {
+                return Some(cond);
+            }
+        }
+    }
+    None
+}
+
+fn paths_disjoint_failing_cond(
+    a: &AssignPath,
+    b: &AssignPath,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    if a.root != b.root {
+        return None;
+    }
+    let mut disjuncts: Vec<BoolExpr> = Vec::new();
+    for (s1, s2) in a.steps.iter().zip(b.steps.iter()) {
+        match (s1, s2) {
+            (AssignStep::Field(f1), AssignStep::Field(f2)) if f1 == f2 => {}
+            (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) if i1 == i2 => {}
+            (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                let cond = i1.neq(i2);
+                if solver.check_validity(&cond) == Validity::Invalid {
+                    disjuncts.push(cond);
+                } else {
+                    return None;
+                }
+            }
+            (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => {
+                let cond = bit_ranges_disjoint_failing_cond(r1, r2, solver)?;
+                disjuncts.push(cond);
+                if bit_ranges_equal(r1, r2, solver) != Validity::Valid {
+                    break;
+                }
+            }
+            _ => return None,
+        }
+    }
+    disjuncts.into_iter().reduce(|acc, c| acc.or(&c))
 }

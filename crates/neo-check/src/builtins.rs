@@ -10,7 +10,8 @@ use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 use crate::types::{
     AssignPath, BoolMethodKind, BuiltinKind, InterfaceFieldInfo, InterfaceKind, InterfaceRefInfo,
-    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind, interface_kind_eq,
+    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind,
+    failing_cond_assignable_to, failing_cond_interface_kind_eq, interface_kind_eq,
     is_assignable_to,
 };
 
@@ -418,10 +419,18 @@ impl Checker<'_> {
         ) {
             Validity::Valid => {}
             Validity::Invalid => {
-                self.emit_error(
+                let cond = failing_cond_interface_kind_eq(
+                    &a_intf.kind,
+                    &a_intf.args,
+                    &b_intf.kind,
+                    &b_intf.args,
+                    &self.solver,
+                );
+                self.emit_error_with_opt_counterexample(
                     "connect_type_mismatch",
                     call_span,
                     "Cannot connect interfaces of different types or parameter arguments.",
+                    cond.as_ref(),
                 );
                 return MetaVal::Void;
             }
@@ -525,12 +534,14 @@ impl Checker<'_> {
             Validity::Invalid => {
                 let exp_str = self.format_ty(&payload_ty);
                 let act_str = self.format_ty(&val.ty);
-                self.emit_error(
+                let cond = failing_cond_assignable_to(&val.ty, &payload_ty, &self.solver);
+                self.emit_error_with_opt_counterexample(
                     "type_mismatch",
                     args[0].span(),
                     format!(
                         "Variant `{variant_name}` expects payload type `{exp_str}`, but got `{act_str}`."
                     ),
+                    cond.as_ref(),
                 );
             }
             Validity::Unknown => {
@@ -913,12 +924,14 @@ impl Checker<'_> {
                     Validity::Invalid => {
                         let e_str = self.format_ty(&elem_ty);
                         let p_str = self.format_ty(&in_param.ty);
-                        self.emit_error(
+                        let cond = failing_cond_assignable_to(&elem_ty, &in_param.ty, &self.solver);
+                        self.emit_error_with_opt_counterexample(
                             "type_mismatch",
                             in_param.span,
                             format!(
                                 "`Array.map` function input expects `{p_str}`, incompatible with element type `{e_str}`."
                             ),
+                            cond.as_ref(),
                         );
                     }
                     Validity::Unknown => {
@@ -943,12 +956,14 @@ impl Checker<'_> {
                     TimingAssign::TimingMismatch => {
                         let param_t = self.format_timing(&in_param.timing);
                         let recv_t = self.format_timing(&receiver.timing);
-                        self.emit_error(
+                        let cond = in_param.timing.failing_offset_cond(&receiver.timing);
+                        self.emit_error_with_opt_counterexample(
                             "timing_mismatch",
                             in_param.span,
                             format!(
                                 "`Array.map` function input timing `{param_t}` cannot accept array timing `{recv_t}`."
                             ),
+                            cond.as_ref(),
                         );
                     }
                     TimingAssign::Unknown => {
@@ -986,10 +1001,12 @@ impl Checker<'_> {
             TimingJoin::Mismatch => {
                 let sa = self.format_timing(a);
                 let sb = self.format_timing(b);
-                self.emit_error(
+                let cond = a.failing_offset_cond(b);
+                self.emit_error_with_opt_counterexample(
                     "timing_mismatch",
                     span,
                     format!("Incompatible timings `{sa}` and `{sb}`."),
+                    cond.as_ref(),
                 );
                 TimingVal::Invalid
             }
@@ -1022,16 +1039,18 @@ impl Checker<'_> {
             }
         } else {
             let req = self.ctx.int_val(req_bits);
-            match self.solver.check_validity(&w.ge(&req)) {
+            let cond = w.ge(&req);
+            match self.solver.check_validity(&cond) {
                 Validity::Valid => {}
                 Validity::Invalid => {
-                    self.diagnostics.push(Diagnostic::error(
+                    self.emit_error_with_counterexample(
                         "possible_truncated_constant",
                         span,
                         format!(
                             "Constant `{value}` requires {req_bits} bit(s) and may be truncated to symbolic width `{w}`."
                         ),
-                    ));
+                        &cond,
+                    );
                 }
                 Validity::Unknown => {
                     self.diagnostics.push(Diagnostic::error(

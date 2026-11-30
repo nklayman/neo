@@ -708,6 +708,123 @@ pub fn interface_kind_eq(
     }
 }
 
+/// Returns the first Z3 condition that caused [`type_arg_eq`] to return `Invalid`, if any.
+pub fn failing_cond_type_arg_eq(
+    a: &TypeArg,
+    b: &TypeArg,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (a, b) {
+        (TypeArg::UInt(x), TypeArg::UInt(y)) => {
+            let cond = x.eq(y);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (TypeArg::Bool(x), TypeArg::Bool(y)) => {
+            let cond = x.eq(y);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (TypeArg::LogicType(x), TypeArg::LogicType(y)) => failing_cond_logic_ty_eq(x, y, solver),
+        (TypeArg::Timing(x), TypeArg::Timing(y)) => {
+            let cond = x.failing_offset_cond(y)?;
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the first Z3 condition that caused [`logic_ty_eq`] to return `Invalid`, if any.
+pub fn failing_cond_logic_ty_eq(
+    a: &LogicTy,
+    b: &LogicTy,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (a, b) {
+        (LogicTy::Bits(w1), LogicTy::Bits(w2)) | (LogicTy::Int(w1), LogicTy::Int(w2)) => {
+            let cond = w1.eq(w2);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (LogicTy::Option(t1), LogicTy::Option(t2)) => failing_cond_logic_ty_eq(t1, t2, solver),
+        (LogicTy::Tuple(v1), LogicTy::Tuple(v2)) if v1.len() == v2.len() => v1
+            .iter()
+            .zip(v2.iter())
+            .find_map(|(e1, e2)| failing_cond_logic_ty_eq(e1, e2, solver)),
+        (LogicTy::Array { elem: e1, len: l1 }, LogicTy::Array { elem: e2, len: l2 }) => {
+            failing_cond_logic_ty_eq(e1, e2, solver).or_else(|| {
+                let cond = l1.eq(l2);
+                (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+            })
+        }
+        (LogicTy::Struct { decl: d1, args: a1 }, LogicTy::Struct { decl: d2, args: a2 })
+        | (LogicTy::Union { decl: d1, args: a1 }, LogicTy::Union { decl: d2, args: a2 })
+            if d1 == d2 && a1.len() == a2.len() =>
+        {
+            a1.iter()
+                .zip(a2.iter())
+                .find_map(|(x, y)| failing_cond_type_arg_eq(x, y, solver))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the first Z3 condition that caused [`is_assignable_to`] to return `Invalid`, if any.
+pub fn failing_cond_assignable_to(
+    src: &LogicTy,
+    dst: &LogicTy,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (src, dst) {
+        (LogicTy::Int(w_src), LogicTy::Bits(w_dst))
+        | (LogicTy::Bits(w_src), LogicTy::Bits(w_dst))
+        | (LogicTy::Int(w_src), LogicTy::Int(w_dst)) => {
+            let cond = w_src.eq(w_dst);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (LogicTy::Option(t1), LogicTy::Option(t2)) => failing_cond_assignable_to(t1, t2, solver),
+        (LogicTy::Tuple(v1), LogicTy::Tuple(v2)) if v1.len() == v2.len() => v1
+            .iter()
+            .zip(v2.iter())
+            .find_map(|(e1, e2)| failing_cond_assignable_to(e1, e2, solver)),
+        (LogicTy::Array { elem: e1, len: l1 }, LogicTy::Array { elem: e2, len: l2 }) => {
+            failing_cond_assignable_to(e1, e2, solver).or_else(|| {
+                let cond = l1.eq(l2);
+                (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+            })
+        }
+        _ => failing_cond_logic_ty_eq(src, dst, solver),
+    }
+}
+
+/// Returns the first Z3 condition that caused [`join_logic_ty`] to return `Err(Validity::Invalid)`.
+pub fn failing_cond_join_logic_ty(
+    a: &LogicTy,
+    b: &LogicTy,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    failing_cond_assignable_to(a, b, solver)
+        .or_else(|| failing_cond_assignable_to(b, a, solver))
+}
+
+/// Returns the first Z3 condition that caused [`interface_kind_eq`] to return `Invalid`, if any.
+pub fn failing_cond_interface_kind_eq(
+    k1: &InterfaceKind,
+    a1: &[TypeArg],
+    k2: &InterfaceKind,
+    a2: &[TypeArg],
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (k1, k2) {
+        (InterfaceKind::Decoupled(t1), InterfaceKind::Decoupled(t2)) => {
+            failing_cond_logic_ty_eq(t1, t2, solver)
+        }
+        (InterfaceKind::User(d1), InterfaceKind::User(d2)) if d1 == d2 && a1.len() == a2.len() => {
+            a1.iter()
+                .zip(a2.iter())
+                .find_map(|(x, y)| failing_cond_type_arg_eq(x, y, solver))
+        }
+        _ => None,
+    }
+}
+
 /// Helper trait implemented by the checker to compute symbolic bit widths of nominal types.
 pub trait TypeWidthResolver {
     fn enum_bit_width(&self, decl: DeclId) -> i64;

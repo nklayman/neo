@@ -109,6 +109,7 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub span: Span,
+    pub notes: Vec<String>,
     pub related: Vec<RelatedLocation>,
 }
 
@@ -119,6 +120,7 @@ impl Diagnostic {
             severity: Severity::Error,
             message: message.into(),
             span,
+            notes: Vec::new(),
             related: Vec::new(),
         }
     }
@@ -129,6 +131,7 @@ impl Diagnostic {
             severity: Severity::Warning,
             message: message.into(),
             span,
+            notes: Vec::new(),
             related: Vec::new(),
         }
     }
@@ -139,8 +142,14 @@ impl Diagnostic {
             severity: Severity::Info,
             message: message.into(),
             span,
+            notes: Vec::new(),
             related: Vec::new(),
         }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
     }
 
     pub fn with_related(mut self, span: Span, message: impl Into<String>) -> Self {
@@ -331,16 +340,16 @@ impl DiagnosticFormatter {
     }
 
     fn write_diagnostic(&self, out: &mut String, diag: &Diagnostic, db: &SourceDb) {
-        let (sev_start, bold, reset) = if self.use_color {
+        let (sev_start, bold, note_start, reset) = if self.use_color {
             let sev = match diag.severity {
                 Severity::Error => "\x1b[1;31m",
                 Severity::Warning => "\x1b[1;33m",
                 Severity::Info => "\x1b[1;36m",
                 Severity::Hint => "\x1b[1;32m",
             };
-            (sev, "\x1b[1m", "\x1b[0m")
+            (sev, "\x1b[1m", "\x1b[1;36m", "\x1b[0m")
         } else {
-            ("", "", "")
+            ("", "", "", "")
         };
 
         out.push_str(&format!(
@@ -350,6 +359,18 @@ impl DiagnosticFormatter {
             diag.message
         ));
         self.write_snippet(out, diag.span, '^', None, db);
+        if !diag.notes.is_empty() {
+            let gutter_width = db.get(diag.span.file).map_or(1, |file| {
+                (file.line_col(diag.span.start).line + 1).to_string().len()
+            });
+            for note in &diag.notes {
+                out.push_str(&format!(
+                    "{:>w$} {note_start}= note:{reset} {note}\n",
+                    "",
+                    w = gutter_width
+                ));
+            }
+        }
         for rel in &diag.related {
             self.write_snippet(out, rel.span, '-', Some(&rel.message), db);
         }
@@ -439,6 +460,36 @@ mod tests {
         assert!(formatted.contains("a.neo:3:10"));
         assert!(formatted.contains("note: first declared here"));
         assert!(formatted.contains("a.neo:2:9"));
+    }
+
+    #[test]
+    fn diagnostic_notes_align_with_snippet_gutter() {
+        let mut db = SourceDb::new();
+        let f = db.add_file(
+            "main.neo",
+            None,
+            "module Last(T: LogicType, len: UInt, t: Timing) {\n  input data(t): Array(T, len),\n  output last(t): T,\n} {\n  assign last = data[len - 1];\n}\n",
+        );
+        let text = db.get(f).unwrap().text.clone();
+        let start = text.find("len - 1").unwrap();
+        let span = Span::new(f, start, start + "len - 1".len());
+        let diag = Diagnostic::error(
+            "uint_underflow",
+            span,
+            "`UInt` subtraction `len - 1` may underflow below 0.",
+        )
+        .with_note("for example, when `len = 0`");
+
+        let formatted = DiagnosticFormatter::new(false).format(&diag, &db);
+        let expected = concat!(
+            "error[uint_underflow]: `UInt` subtraction `len - 1` may underflow below 0.\n",
+            " --> main.neo:5:22\n",
+            "  |\n",
+            "5 |   assign last = data[len - 1];\n",
+            "  |                      ^^^^^^^\n",
+            "  = note: for example, when `len = 0`\n",
+        );
+        assert_eq!(formatted, expected);
     }
 
     #[test]

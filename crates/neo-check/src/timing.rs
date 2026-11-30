@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use neo_z3::{IntExpr, Validity, Z3Solver};
+use neo_z3::{BoolExpr, IntExpr, Validity, Z3Solver};
 
 /// Clock domain associated with a signal's timing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -296,6 +296,26 @@ impl TimingVal {
                     _ => unreachable!(),
                 }
             }
+        }
+    }
+
+    /// Returns the symbolic cycle-offset equality condition `o1 == o2` when both timings are
+    /// `SingleCycle` sharing the same trigger (used to extract counterexamples on mismatch).
+    pub fn failing_offset_cond(&self, other: &Self) -> Option<BoolExpr> {
+        match (self, other) {
+            (
+                Self::SingleCycle {
+                    trigger: t1,
+                    offset: o1,
+                    ..
+                },
+                Self::SingleCycle {
+                    trigger: t2,
+                    offset: o2,
+                    ..
+                },
+            ) if t1 == t2 => Some(o1.eq(o2)),
+            _ => None,
         }
     }
 
