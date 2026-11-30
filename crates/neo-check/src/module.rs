@@ -11,6 +11,7 @@ use crate::assign::{AssignOutcome, AssignTracker};
 use crate::checker::Checker;
 use crate::expr::{CaseCheckState, MAX_EXPR_DEPTH};
 use crate::scope::Scope;
+use crate::hir::HirClockPort;
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, ExternalAssignTiming,
@@ -118,7 +119,7 @@ impl Checker<'_> {
     pub(crate) fn check_struct(&mut self, decl_id: DeclId, file_scope: &Scope) {
         let decl = self.get_struct_decl(decl_id);
         self.with_solver_scope(|this| {
-            let (param_scope, param_args) =
+            let (param_scope, param_args, _) =
                 this.bind_symbolic_params(file_scope, &decl.params);
 
             // Validate field types under recursion guard.
@@ -320,7 +321,7 @@ impl Checker<'_> {
             return;
         }
         self.with_solver_scope(|this| {
-            let (param_scope, param_args) = this.bind_symbolic_params(file_scope, &decl.params);
+            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params);
             this.visiting_decls.push((decl_id, param_args));
             let mut variant_summaries = Vec::new();
             for variant in &decl.variants {
@@ -365,7 +366,7 @@ impl Checker<'_> {
     pub(crate) fn check_interface(&mut self, decl_id: DeclId, file_scope: &Scope) {
         let decl = self.get_interface_decl(decl_id);
         self.with_solver_scope(|this| {
-            let (param_scope, param_args) = this.bind_symbolic_params(file_scope, &decl.params);
+            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params);
             this.visiting_decls.push((decl_id, param_args));
             let mut field_summaries = Vec::new();
             for field in &decl.fields {
@@ -397,9 +398,45 @@ impl Checker<'_> {
         self.with_solver_scope(|this| {
             let ((port_inputs, port_outputs), finished_mod) =
                 this.with_module_ctx(decl_id, |this| {
-                    let (mut mod_scope, param_args) =
+                    let (mut mod_scope, param_args, clock_ports) =
                         this.bind_symbolic_params(file_scope, &decl.params);
                     this.visiting_decls.push((decl_id, param_args));
+                    let entry = this.decls.get(decl_id).clone();
+                    // Generated clock port names (`clk`, `t_clk`) must not collide with each
+                    // other or with user ports. This is checked for every clock parameter, used
+                    // or not, so the rule doesn't depend on the module body.
+                    let mut clock_port_names: HashMap<String, String> = HashMap::new();
+                    for cp in &clock_ports {
+                        if cp.param != cp.canonical_param {
+                            continue;
+                        }
+                        let param_span = decl
+                            .params
+                            .params
+                            .iter()
+                            .find(|p| p.name.name == cp.canonical_param)
+                            .map_or(decl.params.span, |p| p.name.span);
+                        let origin = if cp.param == cp.port {
+                            format!("clock parameter `{}`", cp.param)
+                        } else {
+                            format!("the generated clock port for `{}.clock`", cp.canonical_param)
+                        };
+                        if let Some(prev) = clock_port_names.get(&cp.port) {
+                            this.emit_error(
+                                "clock_port_collision",
+                                param_span,
+                                format!(
+                                    "Generated port `{}` from {origin} collides with {prev} on module `{}`; rename one of the parameters.",
+                                    cp.port, decl.name.name
+                                ),
+                            );
+                        } else {
+                            clock_port_names.insert(cp.port.clone(), origin);
+                        }
+                    }
+                    this.hir
+                        .module_clocks
+                        .insert((entry.file_id, entry.item_index), clock_ports);
                     mod_scope.insert("connect", MetaVal::BuiltinFn(BuiltinKind::Connect), None);
 
                     // Track outputs, interface fields, submodule inputs, and internal logic sinks for
@@ -412,7 +449,6 @@ impl Checker<'_> {
 
             for io in &decl.io {
                 let io_ident = io.name();
-                this.check_reserved_ident(io_ident);
                 if let Some(&prev_span) = seen_io.get(&io_ident.name) {
                     this.diagnostics.push(
                         Diagnostic::error(
@@ -437,6 +473,16 @@ impl Checker<'_> {
                         ty,
                         ..
                     } => {
+                        if let Some(origin) = clock_port_names.get(&name.name) {
+                            this.emit_error(
+                                "clock_port_collision",
+                                name.span,
+                                format!(
+                                    "Port `{}` collides with {origin} on module `{}`; rename the port or the parameter.",
+                                    name.name, decl.name.name
+                                ),
+                            );
+                        }
                         if let Some((prev_span, prev_origin)) = seen_flat_ports.get(&name.name) {
                             this.diagnostics.push(
                                 Diagnostic::error(
@@ -466,7 +512,7 @@ impl Checker<'_> {
                             detail,
                         );
                         io_summaries.push(format!("{dir} {}: {ty_str}", name.name));
-                        let mut val = if *is_output {
+                        let val = if *is_output {
                             let sid = this.fresh_signal_id();
                             let path = AssignPath::signal(sid, name.name.clone());
                             port_outputs.push((format!("port:{}", name.name), path.root.clone()));
@@ -484,9 +530,6 @@ impl Checker<'_> {
                             port_inputs.push((format!("port:{}", name.name), path.root.clone()));
                             LogicValInfo::rvalue_with_path(lty.clone(), t, path)
                         };
-                        if lty == LogicTy::Clock {
-                            val.clock_id = Some(this.fresh_clock_id(name.name.clone()));
-                        }
                         let meta_val = MetaVal::LogicVal(val);
                         this.record_dot_target(name.span, &meta_val);
                         mod_scope.insert(
@@ -555,6 +598,16 @@ impl Checker<'_> {
                             let finfo = &inst.fields[fname];
                             let flat_name = format!("{}_{}", name.name, finfo.name);
                             let origin = format!("interface field `{}.{}`", name.name, finfo.name);
+                            if let Some(clock_origin) = clock_port_names.get(&flat_name) {
+                                this.emit_error(
+                                    "clock_port_collision",
+                                    name.span,
+                                    format!(
+                                        "Flattened port `{flat_name}` from {origin} collides with {clock_origin} on module `{}`; rename the interface or the parameter.",
+                                        decl.name.name
+                                    ),
+                                );
+                            }
                             if let Some((prev_span, prev_origin)) = seen_flat_ports.get(&flat_name) {
                                 this.diagnostics.push(
                                     Diagnostic::error(
@@ -718,7 +771,7 @@ impl Checker<'_> {
         &mut self,
         parent_scope: &Scope,
         param_block: &ParamBlock,
-    ) -> (Scope, Vec<TypeArg>) {
+    ) -> (Scope, Vec<TypeArg>, Vec<HirClockPort>) {
         let mut scope = parent_scope.child();
         let mut args = Vec::with_capacity(param_block.params.len());
         let mut param_names: HashMap<String, Span> = HashMap::new();
@@ -798,12 +851,17 @@ impl Checker<'_> {
                     args.push(TypeArg::LogicType(ty));
                 }
                 "Timing" => {
+                    // Each timing parameter has its own trigger and its own clock (§2.3).
                     let trigger = self.fresh_trigger();
                     self.ids.trigger_names.insert(trigger, param.name.name.clone());
+                    let clock = self.fresh_clock(
+                        format!("{}.clock", param.name.name),
+                        Some(param.name.name.clone()),
+                    );
                     let tv = TimingVal::SingleCycle {
                         trigger,
                         offset: self.ctx.int_val(0),
-                        clock: ClockDomain::Default,
+                        clock,
                     };
                     let timing_str = self.format_timing_hover(&tv);
                     self.record_hover(
@@ -811,12 +869,23 @@ impl Checker<'_> {
                         format!("{}: Timing", param.name.name),
                         format!("symbolic timing parameter ({timing_str})"),
                     );
-                    scope.insert(
-                        param.name.name.clone(),
-                        MetaVal::Timing(tv.clone()),
-                        Some(param.name.span),
-                    );
+                    let meta = MetaVal::Timing(tv.clone());
+                    self.record_dot_target(param.name.span, &meta);
+                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
                     args.push(TypeArg::Timing(tv));
+                }
+                "Clock" => {
+                    let clock =
+                        self.fresh_clock(param.name.name.clone(), Some(param.name.name.clone()));
+                    let meta = MetaVal::Clock(clock.clone());
+                    self.record_hover(
+                        param.name.span,
+                        format!("{}: Clock", param.name.name),
+                        "compile-time clock parameter",
+                    );
+                    self.record_dot_target(param.name.span, &meta);
+                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
+                    args.push(TypeArg::Clock(clock));
                 }
                 "Bool" => {
                     let b = self.ctx.fresh_bool(&param.name.name);
@@ -888,7 +957,9 @@ impl Checker<'_> {
             }
         }
 
+        let mut satisfiable = true;
         if !param_block.invariants.is_empty() && self.solver.check() == CheckResult::Unsat {
+            satisfiable = false;
             let span = param_block
                 .invariants
                 .last()
@@ -900,7 +971,80 @@ impl Checker<'_> {
             );
         }
 
-        (scope, args)
+        let clock_ports =
+            self.canonicalize_param_clocks(param_block, &mut scope, &mut args, satisfiable);
+        (scope, args, clock_ports)
+    }
+
+    /// Merges parameter clocks that the `where` clauses prove equal
+    /// (`where tb: tb.clock == ta.clock`), so later parameters use the first parameter's clock,
+    /// and returns the generated clock port of each clock parameter (§2.5).
+    fn canonicalize_param_clocks(
+        &mut self,
+        param_block: &ParamBlock,
+        scope: &mut Scope,
+        args: &mut [TypeArg],
+        satisfiable: bool,
+    ) -> Vec<HirClockPort> {
+        // (param name, clock, port name) of each canonical clock so far.
+        let mut canonical: Vec<(String, ClockDomain, String)> = Vec::new();
+        let mut ports = Vec::new();
+        for (param, arg) in param_block.params.iter().zip(args.iter_mut()) {
+            let name = &param.name.name;
+            let (clock, own_port) = match arg {
+                TypeArg::Clock(c) => (c.clone(), name.clone()),
+                TypeArg::Timing(t) => match t.clock_domain() {
+                    Some(c) => (c.clone(), format!("{name}_clk")),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let ClockDomain::Clock { expr, .. } = &clock else {
+                continue;
+            };
+            let equal_to = if satisfiable && !param_block.invariants.is_empty() {
+                canonical.iter().find(|(_, c, _)| match c {
+                    ClockDomain::Clock { expr: e2, .. } => {
+                        self.solver.check_validity(&expr.eq(e2)) == Validity::Valid
+                    }
+                    ClockDomain::Any => false,
+                })
+            } else {
+                None
+            };
+            match equal_to {
+                Some((canon_param, canon_clock, canon_port)) => {
+                    ports.push(HirClockPort {
+                        param: name.clone(),
+                        canonical_param: canon_param.clone(),
+                        port: canon_port.clone(),
+                    });
+                    let canon_clock = canon_clock.clone();
+                    let new_val = match arg {
+                        TypeArg::Clock(_) => {
+                            *arg = TypeArg::Clock(canon_clock.clone());
+                            MetaVal::Clock(canon_clock)
+                        }
+                        TypeArg::Timing(t) => {
+                            let t2 = t.with_clock(canon_clock);
+                            *arg = TypeArg::Timing(t2.clone());
+                            MetaVal::Timing(t2)
+                        }
+                        _ => unreachable!(),
+                    };
+                    scope.insert(name.clone(), new_val, Some(param.name.span));
+                }
+                None => {
+                    ports.push(HirClockPort {
+                        param: name.clone(),
+                        canonical_param: name.clone(),
+                        port: own_port.clone(),
+                    });
+                    canonical.push((name.clone(), clock, own_port));
+                }
+            }
+        }
+        ports
     }
 
     /// Evaluates arguments at a declaration call site, verifies `where` invariants via Z3,
@@ -1074,6 +1218,34 @@ impl Checker<'_> {
                         type_args.push(TypeArg::Invalid);
                     }
                 },
+                "Clock" => match val {
+                    MetaVal::Clock(c) => {
+                        subst_scope.insert(
+                            param.name.name.clone(),
+                            MetaVal::Clock(c.clone()),
+                            Some(param.name.span),
+                        );
+                        type_args.push(TypeArg::Clock(c));
+                    }
+                    other => {
+                        let hint = if matches!(other, MetaVal::Timing(_)) {
+                            " Use `.clock` to pass a timing's clock."
+                        } else {
+                            ""
+                        };
+                        self.emit_error(
+                            "type_mismatch",
+                            arg_expr.span(),
+                            format!(
+                                "Parameter `{}` expects `Clock`, got `{}`.{hint}",
+                                param.name.name,
+                                other.kind_name()
+                            ),
+                        );
+                        args_valid = false;
+                        type_args.push(TypeArg::Invalid);
+                    }
+                },
                 "Bool" => match val {
                     MetaVal::Bool(b) => {
                         subst_scope.insert(
@@ -1172,6 +1344,7 @@ impl Checker<'_> {
                 TypeArg::Bool(b) => MetaVal::Bool(b.clone()),
                 TypeArg::LogicType(t) => MetaVal::LogicType(t.clone()),
                 TypeArg::Timing(t) => MetaVal::Timing(t.clone()),
+                TypeArg::Clock(c) => MetaVal::Clock(c.clone()),
                 TypeArg::Invalid => MetaVal::Invalid,
             };
             scope.insert(param.name.name.clone(), val, Some(param.name.span));
@@ -1179,15 +1352,6 @@ impl Checker<'_> {
         Some(scope)
     }
 
-    pub(crate) fn check_reserved_ident(&mut self, ident: &Ident) {
-        if ident.name == "__defaultClock" {
-            self.emit_error(
-                "reserved_identifier",
-                ident.span,
-                "Identifier `__defaultClock` is reserved for the implicit module clock.",
-            );
-        }
-    }
 
     pub(crate) fn format_decl_cycle(&self, target: DeclId) -> String {
         let start = self
@@ -1217,6 +1381,7 @@ impl Checker<'_> {
             (TypeArg::Timing(t1), TypeArg::Timing(t2)) => {
                 t1.eq_with_solver(t2, &self.solver) == Validity::Valid
             }
+            (TypeArg::Clock(c1), TypeArg::Clock(c2)) => ClockDomain::compatible(c1, c2),
             (TypeArg::LogicType(l1), TypeArg::LogicType(l2)) => {
                 self.logic_ty_equivalent_strict(l1, l2)
             }
@@ -1230,7 +1395,6 @@ impl Checker<'_> {
             (LogicTy::Bits(w1), LogicTy::Bits(w2)) | (LogicTy::Int(w1), LogicTy::Int(w2)) => {
                 w1 == w2 || self.solver.check_validity(&w1.eq(w2)) == Validity::Valid
             }
-            (LogicTy::Clock, LogicTy::Clock) => true,
             (LogicTy::Enum(d1), LogicTy::Enum(d2)) => d1 == d2,
             (LogicTy::Generic(g1), LogicTy::Generic(g2)) => g1 == g2,
             (LogicTy::Option(i1), LogicTy::Option(i2)) => self.logic_ty_equivalent_strict(i1, i2),
@@ -1328,7 +1492,6 @@ impl Checker<'_> {
             }
             LogicTy::Bits(_)
             | LogicTy::Int(_)
-            | LogicTy::Clock
             | LogicTy::Enum(_)
             | LogicTy::Generic(_)
             | LogicTy::Invalid => {}
@@ -1549,7 +1712,6 @@ impl Checker<'_> {
             }
         }
         let decl = self.get_module_decl(decl_id);
-        let instance_clock = self.instance_default_clock(&decl.name.name, args, call_span);
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mod_inst_id = this.fresh_inst_id();
@@ -1570,13 +1732,7 @@ impl Checker<'_> {
                     } => {
                         let t = this.resolve_timing_expr(timing, &io_scope);
                         let lty = this.resolve_logic_type_opt(ty.as_ref(), &io_scope);
-                        let clock_id = if lty == LogicTy::Clock {
-                            Some(this.fresh_clock_id(name.name.clone()))
-                        } else {
-                            None
-                        };
-                        let mut port_val = LogicValInfo::rvalue(lty.clone(), t.clone());
-                        port_val.clock_id = clock_id;
+                        let port_val = LogicValInfo::rvalue(lty.clone(), t.clone());
                         io_scope.insert(
                             name.name.clone(),
                             MetaVal::LogicVal(port_val),
@@ -1590,7 +1746,6 @@ impl Checker<'_> {
                                 is_output: *is_output,
                                 ty: lty,
                                 timing: t,
-                                clock_id,
                                 def_span: name.span,
                             },
                         );
@@ -1623,25 +1778,6 @@ impl Checker<'_> {
                 }
             }
 
-            // Inside the module body, its default clock (used by `seq { ... }`, `Reg(...)`,
-            // `Timing()`, `(*)`, and `Decoupled`) is whatever clock the caller's `Timing`
-            // arguments are on, so remap default-clocked ports to that clock.
-            if let Some(clk) = &instance_clock {
-                let rebind = |timing: &mut TimingVal| {
-                    if matches!(timing.clock_domain(), Some(ClockDomain::Default)) {
-                        *timing = timing.with_clock(clk.clone());
-                    }
-                };
-                for p in ports.values_mut() {
-                    rebind(&mut p.timing);
-                }
-                for intf in interfaces.values_mut() {
-                    for f in intf.fields.values_mut() {
-                        rebind(&mut f.timing);
-                    }
-                }
-            }
-
             MetaVal::ModuleInst(ModuleInstInfo {
                 decl: decl_id,
                 args: args.to_vec(),
@@ -1656,43 +1792,6 @@ impl Checker<'_> {
         });
         self.visiting_decls.pop();
         res
-    }
-
-    /// Returns the explicit clock that a module instance's default clock is bound to, based on
-    /// the clocks of its `Timing` arguments, or `None` when it uses the caller's default clock.
-    ///
-    /// A module has a single default clock, so `Timing` arguments on two different clocks are
-    /// rejected: inside the body both would be treated as the same clock.
-    fn instance_default_clock(
-        &mut self,
-        module_name: &str,
-        args: &[TypeArg],
-        call_span: Span,
-    ) -> Option<ClockDomain> {
-        let mut bound = ClockDomain::Any;
-        for arg in args {
-            let TypeArg::Timing(t) = arg else { continue };
-            let Some(clk) = t.clock_domain() else { continue };
-            match ClockDomain::merge(&bound, clk) {
-                Some(merged) => bound = merged,
-                None => {
-                    self.emit_error(
-                        "timing_clock_mismatch",
-                        call_span,
-                        format!(
-                            "`Timing` arguments to `{module_name}` use different clocks ({} and {}); a module's timing parameters must all share one clock.",
-                            bound.describe_clock(),
-                            clk.describe_clock()
-                        ),
-                    );
-                    return None;
-                }
-            }
-        }
-        match bound {
-            ClockDomain::Signal { .. } => Some(bound),
-            ClockDomain::Default | ClockDomain::Any => None,
-        }
     }
 
     // =========================================================================
@@ -1759,10 +1858,7 @@ impl Checker<'_> {
             }
 
             Stmt::Seq { clock, body, .. } => {
-                let seq_clock = match clock {
-                    Some(clk_ident) => self.validate_clock_ident(clk_ident, scope),
-                    None => Some(ClockDomain::Default),
-                };
+                let seq_clock = self.expect_clock_arg(clock, scope);
                 let outer = self.mod_ctx.assigns.take().unwrap_or_default();
                 let (block_assigns, _) = self.with_logic_block_ctx(
                     crate::context::LogicBlockCtx::for_seq(seq_clock),
@@ -1774,7 +1870,6 @@ impl Checker<'_> {
             }
 
             Stmt::ModInst { name, expr, .. } => {
-                self.check_reserved_ident(name);
                 if let Some(prev) = scope.get_local(&name.name) {
                     let mut diag = Diagnostic::error(
                         "duplicate_declaration",
@@ -1924,42 +2019,6 @@ impl Checker<'_> {
         }
     }
 
-    fn validate_clock_ident(&mut self, clk: &Ident, scope: &Scope) -> Option<ClockDomain> {
-        let Some(binding) = scope.lookup(&clk.name) else {
-            self.emit_error(
-                "unknown_identifier",
-                clk.span,
-                format!("Could not find clock identifier `{}`.", clk.name),
-            );
-            return None;
-        };
-        if let Some(ds) = binding.def_span {
-            self.record_ref(clk.span, ds);
-        }
-        let val = binding.val.clone();
-        self.record_meta_val_hover(clk.span, &clk.name, &val);
-        match &val {
-            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Clock => {
-                if let Some(cid) = lv.clock_id {
-                    Some(self.clock_domain_for_id(cid))
-                } else {
-                    let cid = self.fresh_clock_id(clk.name.clone());
-                    Some(self.clock_domain_for_id(cid))
-                }
-            }
-            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Invalid => None,
-            MetaVal::Invalid => None,
-            _ => {
-                self.emit_error(
-                    "invalid_clock",
-                    clk.span,
-                    format!("`seq` clock `{}` must have type `Clock`.", clk.name),
-                );
-                None
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_logic_decl_stmt(
         &mut self,
@@ -1972,7 +2031,6 @@ impl Checker<'_> {
         tracker: &mut AssignTracker,
         is_seq_local: bool,
     ) -> Option<(u32, LogicTy)> {
-        self.check_reserved_ident(name);
         if let Some(prev) = scope.get_local(&name.name) {
             let mut diag = Diagnostic::error(
                 "duplicate_declaration",
@@ -1993,9 +2051,6 @@ impl Checker<'_> {
 
         let mut val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path.clone());
         val_info.is_seq_local = is_seq_local;
-        if lty == LogicTy::Clock {
-            val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
-        }
         let ty_str = self.format_ty(&lty);
         let detail = self.format_logic_val_detail(&lty, &t);
         self.record_hover(name.span, format!("logic {}: {ty_str}", name.name), detail);
@@ -2033,13 +2088,6 @@ impl Checker<'_> {
                     let guards = self.logic_ctx.active_guard_timings.clone();
                     for (guard_timing, guard_span) in &guards {
                         self.check_timing_assignable(&t, guard_timing, *guard_span);
-                    }
-                    // Propagate clock identity for aliased clock wires (`logic c2: Clock = clk_a;`).
-                    if lty == LogicTy::Clock
-                        && let Some(rv_cid) = rv.clock_id
-                    {
-                        val_info.clock_id = Some(rv_cid);
-                        scope.insert(name.name.clone(), MetaVal::LogicVal(val_info), Some(name.span));
                     }
                 }
                 MetaVal::Invalid => {}
@@ -2118,64 +2166,6 @@ impl Checker<'_> {
             MetaVal::LogicVal(rv) => {
                 self.check_logic_assignable(&rv.ty, &target.ty, rhs.span());
                 self.check_timing_assignable(&target.timing, &rv.timing, rhs.span());
-                // Propagate clock identity through `assign c2 = clk_a;` and `assign u.clk = clk_a;`.
-                if target.ty == LogicTy::Clock
-                    && let Some(rv_cid) = rv.clock_id
-                {
-                    match lhs.as_ref() {
-                        Expr::Ident(lhs_ident) => {
-                            if let Some(binding) = scope.lookup_mut(&lhs_ident.name)
-                                && let MetaVal::LogicVal(ref mut lv) = binding.val
-                            {
-                                lv.clock_id = Some(rv_cid);
-                            }
-                        }
-                        Expr::FieldAccess {
-                            base,
-                            field: neo_syntax::FieldName::Named(port_ident),
-                            ..
-                        } => {
-                            if let Some(Expr::Ident(inst_ident)) = base.as_deref()
-                                && let Some(old_cid) = target.clock_id
-                                && let Some(binding) = scope.lookup_mut(&inst_ident.name)
-                                && let MetaVal::ModuleInst(ref mut inst) = binding.val
-                            {
-                                let new_name = self
-                                    .ids
-                                    .clock_names
-                                    .get(&rv_cid)
-                                    .cloned()
-                                    .unwrap_or_else(|| port_ident.name.clone());
-                                let new_dom = ClockDomain::Signal {
-                                    id: rv_cid,
-                                    name: new_name,
-                                };
-                                if let Some(p) = inst.ports.get_mut(&port_ident.name) {
-                                    p.clock_id = Some(rv_cid);
-                                }
-                                for p in inst.ports.values_mut() {
-                                    if matches!(
-                                        p.timing.clock_domain(),
-                                        Some(ClockDomain::Signal { id, .. }) if *id == old_cid
-                                    ) {
-                                        p.timing = p.timing.with_clock(new_dom.clone());
-                                    }
-                                }
-                                for intf in inst.interfaces.values_mut() {
-                                    for f in intf.fields.values_mut() {
-                                        if matches!(
-                                            f.timing.clock_domain(),
-                                            Some(ClockDomain::Signal { id, .. }) if *id == old_cid
-                                        ) {
-                                            f.timing = f.timing.with_clock(new_dom.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
             }
             MetaVal::Invalid => {}
             other => {

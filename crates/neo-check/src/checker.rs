@@ -266,16 +266,18 @@ impl<'a> Checker<'a> {
         self.ids.fresh_inst_id()
     }
 
-    pub(crate) fn fresh_clock_id(&mut self, name: impl Into<String>) -> u32 {
-        self.ids.fresh_clock_id(name)
-    }
-
-    pub(crate) fn clock_domain_for_id(&self, id: u32) -> ClockDomain {
-        self.ids.clock_domain_for_id(id)
-    }
-
-    pub(crate) fn derived_clock_id_for_path(&mut self, path: &AssignPath) -> u32 {
-        self.ids.derived_clock_id_for_path(path)
+    /// Creates a new root clock named `name` (`clk`, `t.clock`) provided by module parameter
+    /// `param`.
+    pub(crate) fn fresh_clock(&mut self, name: impl Into<String>, param: Option<String>) -> ClockDomain {
+        let name = name.into();
+        let id = self.ids.fresh_clock_id();
+        let expr = self.ctx.fresh_int(&name);
+        ClockDomain::Clock {
+            id,
+            name,
+            expr,
+            param,
+        }
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
@@ -811,9 +813,6 @@ impl<'a> Checker<'a> {
     pub(crate) fn resolve_timing_expr(&mut self, expr: &neo_syntax::TimingExpr, scope: &Scope) -> TimingVal {
         match expr {
             neo_syntax::TimingExpr::Constant(_) => TimingVal::Constant,
-            neo_syntax::TimingExpr::Dynamic(_) => TimingVal::Dynamic {
-                clock: ClockDomain::Default,
-            },
             neo_syntax::TimingExpr::SingleCycle { expr, span } => {
                 match self.eval_expr(expr, scope, None) {
                     MetaVal::Timing(t) => t,
@@ -846,6 +845,17 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn resolve_logic_type(&mut self, expr: &neo_syntax::Expr, scope: &Scope) -> LogicTy {
+        if let neo_syntax::Expr::Ident(id) = expr
+            && id.name == "Clock"
+            && scope.lookup("Clock").is_none()
+        {
+            self.emit_error(
+                "clock_not_logic_type",
+                expr.span(),
+                "`Clock` is a compile-time type, not a logic type. Take input clocks as module parameters: `module M(clk: Clock)`.",
+            );
+            return LogicTy::Invalid;
+        }
         match self.eval_expr(expr, scope, None) {
             MetaVal::LogicType(ty) => ty,
             MetaVal::Invalid => LogicTy::Invalid,

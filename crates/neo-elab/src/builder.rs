@@ -23,7 +23,15 @@ pub(crate) struct ModuleBuilder {
     name: String,
     source_name: String,
     is_top: bool,
-    default_clock: Option<SignalId>,
+    /// Declared clock ports in parameter order: `(port name, providing parameter)`.
+    declared_clocks: Vec<(String, String)>,
+    /// Mapping from every `Clock`/`Timing` parameter name to its clock port name (immune to
+    /// local variable shadowing).
+    param_clocks: HashMap<String, String>,
+    /// Clock port associated with each hardware signal in this module (used by `Reg(x)`).
+    signal_clocks: HashMap<SignalId, String>,
+    /// Clock ports created so far (only clocks the module uses become ports).
+    clock_ports: HashMap<String, SignalId>,
     ports: Vec<IrPort>,
     interfaces: Vec<InterfacePortMeta>,
     signals: Vec<IrSignal>,
@@ -38,13 +46,17 @@ pub(crate) struct ModuleBuilder {
 }
 
 impl ModuleBuilder {
-    pub(crate) fn new(id: ModuleId, name: String, source_name: String, is_top: bool) -> Self {
-        Self {
+    #[inline(never)]
+    pub(crate) fn new(id: ModuleId, name: String, source_name: String, is_top: bool) -> Box<Self> {
+        Box::new(Self {
             id,
             name,
             source_name,
             is_top,
-            default_clock: None,
+            declared_clocks: Vec::new(),
+            param_clocks: HashMap::new(),
+            signal_clocks: HashMap::new(),
+            clock_ports: HashMap::new(),
             ports: Vec::new(),
             interfaces: Vec::new(),
             signals: Vec::new(),
@@ -56,41 +68,112 @@ impl ModuleBuilder {
             temp_counter: 0,
             seq_locals: HashSet::new(),
             inline_comb: None,
+        })
+    }
+
+    /// Declares a potential clock port `port`, provided by module parameter `param`, and
+    /// reserves its name. The port itself is only created if the module uses the clock.
+    pub(crate) fn declare_clock_port(&mut self, port: &str, param: &str) {
+        if self.declared_clocks.iter().any(|(p, _)| p == port) {
+            return;
+        }
+        self.used_names.insert(port.to_string());
+        self.declared_clocks.push((port.to_string(), param.to_string()));
+    }
+
+    /// Records that module parameter `param` maps to clock port `port`.
+    pub(crate) fn bind_param_clock(&mut self, param: &str, port: &str) {
+        self.param_clocks.insert(param.to_string(), port.to_string());
+    }
+
+    /// Returns the clock port for module parameter `param`, if any.
+    pub(crate) fn clock_port_for_param(&self, param: &str) -> Option<&str> {
+        self.param_clocks.get(param).map(String::as_str)
+    }
+
+    /// Associates hardware signal `sig` with clock port `port`.
+    pub(crate) fn set_signal_clock(&mut self, sig: SignalId, port: &str) {
+        self.signal_clocks.insert(sig, port.to_string());
+    }
+
+    /// Infers the clock port of an IR expression from the signals it references.
+    pub(crate) fn expr_clock_port(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Signal { id, .. } => self.signal_clocks.get(id).cloned(),
+            Expr::Const(_) => None,
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => self.expr_clock_port(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_clock_port(lhs).or_else(|| self.expr_clock_port(rhs))
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => self
+                .expr_clock_port(cond)
+                .or_else(|| self.expr_clock_port(then_val))
+                .or_else(|| self.expr_clock_port(else_val)),
+            Expr::Concat { parts, .. } => parts.iter().find_map(|p| self.expr_clock_port(p)),
+            Expr::Select {
+                index, elements, ..
+            } => self
+                .expr_clock_port(index)
+                .or_else(|| elements.iter().find_map(|e| self.expr_clock_port(e))),
         }
     }
 
-    /// Returns a signal carrying the given `Clock`-typed expression, reusing the signal
-    /// directly when the expression is already a clock signal and otherwise routing it
-    /// through a fresh `_clk_` wire.
-    pub(crate) fn clock_signal_for(&mut self, expr: &Expr) -> SignalId {
-        if let Expr::Signal { id, .. } = expr
-            && matches!(self.signal_hw_type(*id), Some(HwType::Clock))
-        {
-            return *id;
+    /// Returns the input port carrying clock `port`, creating it on first use.
+    pub(crate) fn ensure_clock_port(&mut self, port: &str) -> SignalId {
+        if let Some(&id) = self.clock_ports.get(port) {
+            return id;
         }
-        let tmp = self.add_temp_wire("_clk_", HwType::Clock);
-        self.push_assign(LValue::Whole { signal: tmp }, expr.clone());
-        tmp
-    }
-
-    /// Lazily allocates the implicit `__defaultClock` input port on demand.
-    pub(crate) fn ensure_default_clock(&mut self) -> SignalId {
-        if let Some(clk_id) = self.default_clock {
-            return clk_id;
+        if !self.declared_clocks.iter().any(|(p, _)| p == port) {
+            self.declared_clocks.push((port.to_string(), port.to_string()));
         }
-        let clk_id =
-            self.alloc_signal_exact("__defaultClock", SignalKind::PortInput, HwType::Clock);
-        self.default_clock = Some(clk_id);
+        let id = SignalId(self.signals.len() as u32);
+        self.used_names.insert(port.to_string());
+        self.signals.push(IrSignal {
+            id,
+            name: port.to_string(),
+            kind: SignalKind::PortInput,
+            width: HwType::Clock.width(),
+            hw_type: HwType::Clock,
+        });
+        self.clock_ports.insert(port.to_string(), id);
+        // Clock ports come first, in parameter order.
+        let order = |name: &str, decl: &[(String, String)]| decl.iter().position(|(p, _)| p == name);
+        let my_idx = order(port, &self.declared_clocks);
+        let insert_at = self
+            .ports
+            .iter()
+            .take_while(|p| {
+                self.clock_ports.contains_key(&p.name)
+                    && order(&p.name, &self.declared_clocks) < my_idx
+            })
+            .count();
         self.ports.insert(
-            0,
+            insert_at,
             IrPort {
-                signal: clk_id,
-                name: "__defaultClock".to_string(),
+                signal: id,
+                name: port.to_string(),
                 dir: PortDir::Input,
-                is_default_clock: true,
             },
         );
-        clk_id
+        id
+    }
+
+    /// Clock ports the module created, as `(port name, providing parameter)`, in port order.
+    pub(crate) fn used_clock_ports(&self) -> Vec<(String, String)> {
+        self.declared_clocks
+            .iter()
+            .filter(|(p, _)| self.clock_ports.contains_key(p))
+            .cloned()
+            .collect()
     }
 
     fn alloc_signal_exact(&mut self, name: &str, kind: SignalKind, hw_type: HwType) -> SignalId {
@@ -131,7 +214,6 @@ impl ModuleBuilder {
             signal: sig_id,
             name: name.to_string(),
             dir,
-            is_default_clock: false,
         });
         sig_id
     }
@@ -199,10 +281,6 @@ impl ModuleBuilder {
 
     pub(crate) fn mark_seq_local(&mut self, id: SignalId) {
         self.seq_locals.insert(id);
-    }
-
-    pub(crate) fn signal_hw_type(&self, id: SignalId) -> Option<&HwType> {
-        self.signals.get(id.0 as usize).map(|s| &s.hw_type)
     }
 
     pub(crate) fn is_seq_local(&self, id: SignalId) -> bool {

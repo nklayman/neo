@@ -18,8 +18,6 @@ pub(crate) struct IdGen {
     next_clock_id: u32,
     pub(crate) trigger_names: HashMap<u32, String>,
     pub(crate) generic_names: HashMap<u32, String>,
-    pub(crate) clock_names: HashMap<u32, String>,
-    pub(crate) derived_clock_ids: HashMap<String, u32>,
 }
 
 impl IdGen {
@@ -51,30 +49,10 @@ impl IdGen {
         id
     }
 
-    pub(crate) fn fresh_clock_id(&mut self, name: impl Into<String>) -> u32 {
+    pub(crate) fn fresh_clock_id(&mut self) -> u32 {
         let id = self.next_clock_id;
         self.next_clock_id += 1;
-        self.clock_names.insert(id, name.into());
         id
-    }
-
-    pub(crate) fn clock_domain_for_id(&self, id: u32) -> ClockDomain {
-        let name = self
-            .clock_names
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("clk#{id}"));
-        ClockDomain::Signal { id, name }
-    }
-
-    pub(crate) fn derived_clock_id_for_path(&mut self, path: &AssignPath) -> u32 {
-        let key = format!("{path:?}");
-        if let Some(&cid) = self.derived_clock_ids.get(&key) {
-            return cid;
-        }
-        let cid = self.fresh_clock_id(path.display_name());
-        self.derived_clock_ids.insert(key, cid);
-        cid
     }
 }
 

@@ -19,6 +19,6 @@ Neo borrows ideas from modern software languages, embedded HDLs, and timing-chec
 
 Neo's cycle timing annotations are inspired by [Filament](https://filamenthdl.com/). Neo applies them in a general-purpose RTL language and adds:
 
-- Dynamic (`(*)`) timing for handshakes and control signals that aren't tied to a fixed cycle.
-- Clock-domain tracking, so accidental clock-domain crossings are compile-time errors.
-- Built-in `Decoupled(T)` and `Option(T)` for ready/valid interfaces.
+- Dynamic (`Dynamic(clk)`) timing for handshakes and control signals that aren't tied to a fixed cycle.
+- Explicit clocks and clock-domain tracking, so accidental clock-domain crossings are compile-time errors.
+- Built-in `Decoupled(T, clk)` and `Option(T)` for ready/valid interfaces.

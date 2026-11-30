@@ -9,7 +9,7 @@ pub use types::*;
 pub use verify::{VerifyError, verify_design};
 
 /// Current concrete HW-IR schema version.
-pub const IR_SCHEMA_VERSION: u32 = 1;
+pub const IR_SCHEMA_VERSION: u32 = 2;
 
 /// Sanitize a name into a valid, non-keyword identifier safe for SystemVerilog and FIRRTL.
 pub fn sanitize_ident(name: &str) -> String {

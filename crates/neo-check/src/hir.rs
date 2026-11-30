@@ -46,6 +46,22 @@ pub enum HirResolution {
         field_name: String,
         field_index: usize,
     },
+    /// `Reg(x)` call: the register runs on the clock of module parameter `param`
+    /// (a `Clock` parameter, or the clock of a `Timing` parameter).
+    RegClock { param: String },
+}
+
+/// Generated clock input port of a module (§2.5 of the clocks spec).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirClockPort {
+    /// The `Clock` or `Timing` parameter providing the clock.
+    pub param: String,
+    /// The parameter whose clock this one is proven equal to by a `where` clause
+    /// (the first such parameter in declaration order), or `param` itself.
+    pub canonical_param: String,
+    /// Generated port name (`clk` for `clk: Clock`, `t_clk` for `t: Timing`), named after
+    /// `canonical_param`.
+    pub port: String,
 }
 
 /// Typed HIR resolution tables produced unconditionally by [`crate::check_program`]
@@ -65,6 +81,10 @@ pub struct CheckedHir {
     pub enum_layouts: HashMap<(FileId, usize), HirEnumLayout>,
     /// Span-indexed semantic resolutions recorded during primary checking passes.
     pub resolutions: HashMap<Span, HirResolution>,
+    /// Clock parameters of every checked module, in parameter order, keyed by
+    /// `(file_id, item_index)`. Unused clocks still appear here; downstream passes create
+    /// ports only for clocks that are used.
+    pub module_clocks: HashMap<(FileId, usize), Vec<HirClockPort>>,
 }
 
 impl CheckedHir {

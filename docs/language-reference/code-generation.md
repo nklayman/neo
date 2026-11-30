@@ -4,13 +4,13 @@ When verification passes with no errors, `neo build` specializes your parameteri
 
 ## Specialization & Lowering
 
-1. **Entry points**: Neo builds all `@top` modules in the entry file (or the single module named by `--top`). `@top` modules can only take `Timing` parameters.
+1. **Entry points**: Neo builds all `@top` modules in the entry file (or the single module named by `--top`). `@top` modules can only take `Timing` and `Clock` parameters.
 2. **Parameter specialization**: Each submodule instantiation is evaluated with concrete arguments. Instantiations with the same arguments share one generated module; different arguments produce separate modules, named deterministically.
 3. **Bit-vector flattening (LSB-first)**: Composite types are lowered into packed bit vectors with deterministic layouts:
    - `Struct`, `Tuple`, and `Array` pack **LSB-first** (the first field, `.0`, or `[0]` starts at bit `0`).
    - `Union` and `Option(T)` pack as **`[data (MSB), tag (LSB)]`**.
    - Interface ports flatten into `<interface>_<field>` ports with matching directions.
-4. **Default clock**: Modules that use `seq { ... }`, `Reg(...)`, or a submodule that needs the default clock get an `__defaultClock` input. Other modules get no clock port. Each instance's `__defaultClock` is connected to the clock of its `Timing` arguments, or to the parent's default clock if they don't name one.
+4. **Clock ports**: Each clock a module uses (in a `seq` block, a `Reg(...)`, or a submodule that uses it) becomes a clock input port: `clk` for a `clk: Clock` parameter and `t_clk` for the clock of a `t: Timing` parameter. Parameters whose clocks a `where` clause makes equal share one port, named after the first. Clock ports come first, in parameter order. Purely combinational modules get no clock port. Each instance's clock ports are connected to the caller's clocks for those parameters.
 5. **Zero-width signals**: `Bits(0)`, `Int(0)`, and other zero-width values are left out of the generated hardware.
 
 ## Output Formats

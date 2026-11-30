@@ -2,8 +2,8 @@
 
 Neo has a two-level type system:
 
-1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, lambdas, and logic functions.
-2. **Logic types** describe the signals in your circuit: `Bits(w)`, `Int(w)`, `Clock`, enums, structs, unions, `Option(T)`, `Tuple(...)`, and `Array(T, len)`. A logic type is itself a compile-time value of type `LogicType`.
+1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, `Clock`, lambdas, and logic functions.
+2. **Logic types** describe the signals in your circuit: `Bits(w)`, `Int(w)`, enums, structs, unions, `Option(T)`, `Tuple(...)`, and `Array(T, len)`. A logic type is itself a compile-time value of type `LogicType`.
 
 ## Compile-Time Types
 
@@ -42,11 +42,15 @@ let total_w = MyStruct.width;
 
 ### `Timing`
 
-A cycle timing (`Constant`, `SingleCycle`, or `Dynamic`). Supports `t + n` (`Timing + UInt`), `Timing()`, `Timing(clk)`, and `Dynamic(clk)`. See [Timing & Clock Domains](/language-reference/timing).
+A cycle timing (`Constant`, `SingleCycle`, or `Dynamic`). Supports `t + n` (`Timing + UInt`), `t.clock`, `Timing(clk)`, and `Dynamic(clk)`. See [Timing & Clock Domains](/language-reference/timing).
+
+### `Clock`
+
+A clock domain. Clocks come from `clk: Clock` parameters and from timings (`t.clock`), and are used by `seq clk { ... }`, `Timing(clk)`, `Dynamic(clk)`, and `Decoupled(T, clk)`. Clocks support `==` and `!=` (producing a `Bool`), so they can be related in `where` clauses. A `Clock` is not a logic type: it can't be stored in a signal or used in an expression. See [Timing & Clock Domains](/language-reference/timing#clocks).
 
 ### Interfaces, Modules, and Functions
 
-- **Interfaces**: `interface` declarations and `Decoupled(T)` define directional port bundles used with `provides`, `consumes`, and `connect(a, b)`.
+- **Interfaces**: `interface` declarations and `Decoupled(T, clk)` define directional port bundles used with `provides`, `consumes`, and `connect(a, b)`.
 - **Modules**: `mod inst = MyMod(...);` instantiates a submodule whose ports and interfaces are accessed as named fields.
 - **Lambdas**: `(a, b) => expr` are functions over compile-time values.
 - **Logic functions**: `#[drives](input x(t): T) -> output y(t): U => expr` are reusable pieces of combinational logic, called with `fn#(arg)` or passed to `Array.map(fn)`. `#[...]` lists outer signals the function drives. See [Parameterization](/guide/parameterization#logic-functions).
@@ -55,13 +59,10 @@ A cycle timing (`Constant`, `SingleCycle`, or `Dynamic`). Supports `t + n` (`Tim
 
 Every logic value (port, `logic` signal, register, or expression) has a logic type, a [timing, and a clock domain](/language-reference/timing). Every logic value supports `.castTo(T)`, which reinterprets its bits as `T` when both types have the same width.
 
-`Clock` is a 1-bit logic type for clock wires. Each `Clock` port or wire is its own clock domain, used with `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
-
 | Type | Width | Bit Layout |
 | --- | --- | --- |
 | `Bits(w)` | `w` | Raw bit vector (`w >= 0`) |
 | `Int(w)` | `w` | Integer bit vector (`Int(w) <: Bits(w)`) |
-| `Clock` | `1` | Single clock wire with its own clock domain |
 | `Enum` | `max(1, bit_len(max_val))` | Minimum unsigned width (at least 1 bit) |
 | `Struct` | `sum(field.width)` | LSB-first field packing |
 | `Union` | `tag_w + max(payload.width)` | `[data (MSB), tag (LSB)]`; 1-variant has `tag_w = 0` |

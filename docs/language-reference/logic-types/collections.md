@@ -1,6 +1,6 @@
 # Arrays, Tuples & Interfaces
 
-This page covers arrays, tuples, `Clock`, interfaces, and the operations every logic type supports.
+This page covers arrays, tuples, interfaces, and the operations every logic type supports.
 
 ## `Array(T, len)`
 
@@ -25,13 +25,7 @@ This page covers arrays, tuples, `Clock`, interfaces, and the operations every l
 - **Literals**: `(e0, e1, ...)`; combines the timings of all elements.
 - **Element access**: `tup.0`, `tup.1`, ... (bounds-checked at compile time). Individual elements can be assigned independently.
 
-## `Clock`
-
-- Built-in 1-bit `LogicType` (`Clock.width == 1`).
-- Every `Clock`-typed port or wire identifies its own clock domain for use with `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
-- See [Timing & Clock Domains](/language-reference/timing).
-
-## Interfaces & `Decoupled(T)`
+## Interfaces & `Decoupled(T, clk)`
 
 ### User-Defined Interfaces
 
@@ -53,18 +47,18 @@ pub interface Stream(T: LogicType, t: Timing) {
   - Requires compatible directions, so it works both between submodules (`connect(prod.bus, cons.bus)`) and for passthrough to the parent's own interface (`connect(sub.bus, parent_bus)`).
   - Marks all assignable fields on both sides as driven so they cannot be assigned a second time.
 
-### Built-In `Decoupled(T)`
+### Built-In `Decoupled(T, clk)`
 
-`Decoupled(T: LogicType)` is a built-in interface equivalent to:
+`Decoupled(T: LogicType, clk: Clock)` is a built-in interface equivalent to:
 
 ```neo
-interface Decoupled(T: LogicType) {
-  input ready(*): Bits(1),
-  output req(*): Option(T),
+interface Decoupled(T: LogicType, clk: Clock) {
+  input ready(Dynamic(clk)): Bits(1),
+  output req(Dynamic(clk)): Option(T),
 }
 ```
 
-- Both fields have `(*)` dynamic timing on the module's default clock. To put a `Decoupled` stage on another clock, give the module a `t: Timing` parameter and instantiate it with a timing on that clock (see [Choosing a Module's Clock](/language-reference/timing#choosing-a-module-s-clock)).
+- Both fields are `Dynamic(clk)`. A `Decoupled` stage usually takes the clock as a `clk: Clock` parameter, so each instance runs on whatever clock its caller passes (see [Timing & Clock Domains](/language-reference/timing#timing-parameters-assume-nothing)).
 - Works with `provides`, `consumes`, and `connect(a, b)` just like user-defined interfaces.
 - Flattens in generated hardware to `<name>_ready` (1 bit) and `<name>_req` (`1 + T.width` bits).
 

@@ -1,6 +1,6 @@
 # Clocks, Resets, and Registers
 
-**Status:** Draft. Not implemented.
+**Status:** Phase 1 (clocks) implemented. Phases 2–5 not started.
 **Date:** 2026-11-30
 
 This spec replaces Neo's implicit default clock with explicit compile-time clocks. It adds derived clocks whose relationships Neo checks with Z3, resets bundled with clocks, and explicit register declarations.
@@ -16,7 +16,7 @@ Problems with the current design:
 5. **No reset concept.** Resets are ordinary data inputs used in `if rst { ... }`. Nothing ties a reset to a clock, there are no asynchronous resets, and nothing catches state registers that are never reset.
 6. **Whether a signal is a register depends on where it is assigned.** A `logic` assigned in `seq` is a register, unless it is declared inside the `seq` block, in which case it is a combinational temporary.
 
-An interim fix (Timing arguments choose a submodule's default clock, plus a `timing_clock_mismatch` error) is in the tree. This spec supersedes it.
+An interim fix (Timing arguments choose a submodule's default clock, plus a `timing_clock_mismatch` error) was removed by phase 1.
 
 ### Goals
 
@@ -443,7 +443,7 @@ All examples, playground examples, docs pages, and the landing page need updatin
 
 ## 11. Implementation plan
 
-1. **Clocks.** Compile-time `Clock`, `t.clock`, independent timing-parameter clocks, `where` on clocks, removing the default clock, `seq c`, `Dynamic(c)`, `Decoupled(T, c)`, `@top` clock parameters, and clock-port generation. Migrate examples and docs.
+1. **Clocks** (done). Compile-time `Clock`, `t.clock`, independent timing-parameter clocks, `where` on clocks, removing the default clock, `seq c`, `Dynamic(c)`, `Decoupled(T, c)`, `@top` clock parameters, and clock-port generation. Migrate examples and docs.
 2. **Registers and resets.** `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
 3. **Crossings.** `Synchronize` and `withResetFrom`.
 4. **Clock families.** `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation, and trusted PLL relationships.

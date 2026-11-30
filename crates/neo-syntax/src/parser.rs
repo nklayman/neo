@@ -288,91 +288,6 @@ impl Parser {
         false
     }
 
-    /// Look ahead when parsing `seq <ident> { ... }` to distinguish a bit-select
-    /// expression (e.g. `seq q{0} = d;` or `seq q{7:0} = d;`) from a clocked block
-    /// (`seq clk { stmt; }`).
-    ///
-    /// Assumes `self.current()` is `Ident` and `self.peek_kind(1)` is `{`.
-    fn is_seq_ident_bit_select(&self) -> bool {
-        let mut idx = self.pos + 2;
-        let mut brace_depth = 1usize;
-        let mut inner_delim_depth = 0usize;
-        let mut ternary_depth = 0usize;
-        let mut has_bit_select_punct = false;
-
-        while let Some(tok) = self.tokens.get(idx) {
-            match &tok.kind {
-                TokenKind::Eof => return false,
-                TokenKind::Symbol(Symbol::LBrace) => {
-                    brace_depth += 1;
-                }
-                TokenKind::Symbol(Symbol::RBrace) => {
-                    brace_depth -= 1;
-                    if brace_depth == 0 {
-                        let next_kind = self
-                            .tokens
-                            .get(idx + 1)
-                            .map(|t| &t.kind)
-                            .unwrap_or(&TokenKind::Eof);
-                        let continues_expr = match next_kind {
-                            TokenKind::Operator(op) => !op.is_unary_only(),
-                            TokenKind::Symbol(
-                                Symbol::Dot
-                                | Symbol::LBracket
-                                | Symbol::LParen
-                                | Symbol::LBrace
-                                | Symbol::Hash
-                                | Symbol::Question,
-                            ) => true,
-                            _ => false,
-                        };
-                        return continues_expr || has_bit_select_punct;
-                    }
-                }
-                TokenKind::Symbol(Symbol::LParen | Symbol::LBracket) => {
-                    if brace_depth == 1 {
-                        inner_delim_depth += 1;
-                    }
-                }
-                TokenKind::Symbol(Symbol::RParen | Symbol::RBracket) => {
-                    if brace_depth == 1 {
-                        inner_delim_depth = inner_delim_depth.saturating_sub(1);
-                    }
-                }
-                _ if brace_depth == 1 && inner_delim_depth == 0 => match tok.kind {
-                    // Block-only constructs cannot appear at top level of a bit-select.
-                    TokenKind::Symbol(Symbol::Semicolon)
-                    | TokenKind::Operator(Operator::Assign)
-                    | TokenKind::Keyword(
-                        Keyword::Logic
-                            | Keyword::Assign
-                            | Keyword::Comb
-                            | Keyword::Seq
-                            | Keyword::Mod
-                            | Keyword::Let,
-                    ) => return false,
-                    TokenKind::Symbol(Symbol::Question) => {
-                        ternary_depth += 1;
-                    }
-                    TokenKind::Symbol(Symbol::Colon) => {
-                        if ternary_depth > 0 {
-                            ternary_depth -= 1;
-                        } else {
-                            has_bit_select_punct = true;
-                        }
-                    }
-                    TokenKind::Symbol(Symbol::Comma) => {
-                        has_bit_select_punct = true;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-            idx += 1;
-        }
-        false
-    }
-
     /// Emit `max_nesting_depth_exceeded` and iteratively skip over the deeply nested
     /// construct so unwinding finishes cleanly without cascading errors or stack overflow.
     fn handle_depth_exceeded(&mut self) -> Expr {
@@ -1169,7 +1084,16 @@ impl Parser {
         if self.take_if_symbol(Symbol::LParen) {
             if self.take_if_operator(Operator::Mul) {
                 self.require_symbol(Symbol::RParen);
-                TimingExpr::Dynamic(self.span_from(start))
+                let span = self.span_from(start);
+                self.diagnostics.push(Diagnostic::error(
+                    "removed_dynamic_star",
+                    span,
+                    "`(*)` has been removed: write `(Dynamic(c))`, where `c` is the clock the value changes on.",
+                ));
+                TimingExpr::SingleCycle {
+                    expr: Box::new(Expr::Error(span)),
+                    span,
+                }
             } else {
                 let expr = self.parse_expression();
                 self.require_symbol(Symbol::RParen);
@@ -1310,24 +1234,16 @@ impl Parser {
             }
             Keyword::Seq => {
                 self.advance();
-                let clock = if matches!(self.current().kind, TokenKind::Ident(_))
-                    && match self.peek_kind(1) {
-                        TokenKind::Operator(_)
-                        | TokenKind::Symbol(
-                            Symbol::Dot
-                                | Symbol::LBracket
-                                | Symbol::LParen
-                                | Symbol::Hash
-                                | Symbol::Semicolon
-                                | Symbol::RBrace
-                                | Symbol::Question,
-                        ) => false,
-                        TokenKind::Symbol(Symbol::LBrace) => !self.is_seq_ident_bit_select(),
-                        _ => true,
-                    } {
-                    self.take_if_ident()
+                let clock = if matches!(self.current().kind, TokenKind::Symbol(Symbol::LBrace)) {
+                    let span = Span::point(self.file, self.prev_span().end);
+                    self.diagnostics.push(Diagnostic::error(
+                        "seq_missing_clock",
+                        self.prev_span(),
+                        "`seq` needs a clock: write `seq t.clock { ... }` or `seq clk { ... }`.",
+                    ));
+                    Expr::Error(span)
                 } else {
-                    None
+                    self.parse_expression_opts(true, true, None)
                 };
                 let body = self.parse_expression();
                 if !matches!(body, Expr::Block(_)) {

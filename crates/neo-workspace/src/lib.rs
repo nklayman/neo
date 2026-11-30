@@ -624,7 +624,6 @@ fn hash_param_block(pb: &ParamBlock, h: &mut impl Hasher) {
 fn hash_timing_expr(timing: &TimingExpr, h: &mut impl Hasher) {
     match timing {
         TimingExpr::Constant(_) => 0u8.hash(h),
-        TimingExpr::Dynamic(_) => 1u8.hash(h),
         TimingExpr::SingleCycle { expr, .. } => {
             2u8.hash(h);
             hash_expr(expr, h);
@@ -713,7 +712,7 @@ fn hash_stmt(stmt: &Stmt, h: &mut impl Hasher) {
         }
         Stmt::Seq { clock, body, .. } => {
             3u8.hash(h);
-            clock.as_ref().map(|c| c.name.as_str()).hash(h);
+            hash_expr(clock, h);
             hash_expr(body, h);
         }
         Stmt::ModInst { name, expr, .. } => {

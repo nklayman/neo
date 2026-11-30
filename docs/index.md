@@ -27,11 +27,11 @@ features:
     link: /language-reference/timing
     linkText: Timing & clock domains
   - title: Clock-domain safety
-    details: Signals know which clock they belong to. Reading a signal from one clock domain in logic clocked by another is a compile-time error, not a bug found in silicon.
-    link: /language-reference/timing#clock-domains-cdc-verification
+    details: Every register names its clock, and every signal knows which clock it belongs to. Reading a signal from one clock domain in logic clocked by another is a compile-time error, not a bug found in silicon.
+    link: /language-reference/timing#catching-clock-domain-crossings
     linkText: Clock domains
   - title: Safe ready/valid handshakes
-    details: The built-in <code>Decoupled(T)</code> interface carries data in an <code>Option(T)</code>, so data can't be read without checking that it's valid, and every branch must drive <code>ready</code>.
+    details: The built-in <code>Decoupled(T, clk)</code> interface carries data in an <code>Option(T)</code>, so data can't be read without checking that it's valid, and every branch must drive <code>ready</code>.
     link: /guide/decoupled
     linkText: Interfaces & Decoupled
   - title: Generic hardware, modern syntax
@@ -114,10 +114,10 @@ error[timing_mismatch]: Incompatible timings `t + 1` and `t`.
 When `a` has data, this arbiter never drives `b.ready`, so `b` can't tell whether its request was accepted. Every branch of a `comb` block must drive the same signals, so Neo catches it.
 
 ```neo
-module Arbiter(T: LogicType) {
-  consumes a: Decoupled(T),
-  consumes b: Decoupled(T),
-  provides out: Decoupled(T),
+module Arbiter(T: LogicType, clk: Clock) {
+  consumes a: Decoupled(T, clk),
+  consumes b: Decoupled(T, clk),
+  provides out: Decoupled(T, clk),
 } {
   comb {
     match a.req {
@@ -151,7 +151,7 @@ error[inconsistent_conditional_assignments]: All branches of a conditional insid
 
 ### An accidental clock-domain crossing
 
-`a` runs on the module's clock and `b` runs on `slow`, so wiring `a`'s output straight into `b` crosses clock domains without a synchronizer, and the value can go metastable. Neo tracks which clock drives every instance and rejects the connection.
+`a` runs on `t.clock` and `b` runs on `slow`, so wiring `a`'s output straight into `b` crosses clock domains without a synchronizer, and the value can go metastable. Neo tracks which clock drives every instance and rejects the connection.
 
 ```neo
 module Stage(t: Timing) {
@@ -161,8 +161,7 @@ module Stage(t: Timing) {
   assign y = Reg(x);
 }
 
-module Bridge(t: Timing) {
-  input slow: Clock,
+module Bridge(t: Timing, slow: Clock) {
   input x(t): Bits(8),
 } {
   mod a = Stage(t);
@@ -175,10 +174,10 @@ module Bridge(t: Timing) {
 <div class="neo-catch-error">
 
 ```text
-error[clock_domain_mismatch]: Clock domain mismatch: target expects clock domain `slow`, but source is in the default clock domain.
-  --> main.neo:15:16
+error[clock_domain_mismatch]: Clock domain mismatch: target expects clock domain `slow`, but source is in clock domain `t.clock`.
+  --> main.neo:14:16
    |
-15 |   assign b.x = a.y;
+14 |   assign b.x = a.y;
    |                ^^^
 ```
 

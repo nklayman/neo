@@ -274,15 +274,14 @@ module SelBad(t: Timing) {
 fn seq_timing_plus_one_pass_and_fail_and_clock_validation() {
     let ok = check_single(
         r#"
-module SeqOk(t: Timing) {
-  input clk(*): Clock,
+module SeqOk(t: Timing, clk: Clock) {
   input en(t),
   input d(t): Int(16),
   input d_c(Dynamic(clk)): Int(16),
   output q(t + 1): Int(16),
   output q_c(Dynamic(clk)): Int(16),
 } {
-  seq {
+  seq t.clock {
     logic tmp(t): Int(16) = d + 1#16;
     if en {
       q = tmp;
@@ -303,7 +302,7 @@ module SeqBadTiming(t: Timing) {
   input d(t): Int(16),
   output q(t): Int(16),
 } {
-  seq {
+  seq t.clock {
     q = d;
   }
 }
@@ -339,7 +338,7 @@ module SeqBadClk(t: Timing) {
     let dyn_into_sc = check_single(
         r#"
 module DynFail(t: Timing) {
-  input d(*): Int(8),
+  input d(Dynamic(t.clock)): Int(8),
   output o(t): Int(8),
 } {
   assign o = d;
@@ -383,7 +382,7 @@ module SeqHold(t: Timing) {
   input a(t): Int(8),
   output out(t + 1): Int(8),
 } {
-  seq {
+  seq t.clock {
     if sel {
       out = a;
     }
@@ -503,13 +502,12 @@ struct Pair {
   hi: Bits(4),
 }
 
-module Builtins(t: Timing) {
-  input clk(*): Clock,
+module Builtins(t: Timing, clk: Clock) {
   input sel(t),
   input x(t): Int(8),
   input y(t): Int(8),
   input opt(t): Option(Int(8)),
-  provides bus: Decoupled(Int(8)),
+  provides bus: Decoupled(Int(8), t.clock),
   output out_ext(t): Int(16),
   output out_zext(t): Int(16),
   output out_cmp(t),
@@ -950,7 +948,6 @@ module WidthCheck(w: Pos) where w: w == 12 {
   output opt: Bits(Option(Rec).width),
   output tup: Bits(Tuple(Bits(3), Int(5)).width),
   output arr: Bits(Array(Rec, 2).width),
-  output clk: Bits(Clock.width),
 } {
   assign {
     e1 = 0#1;
@@ -961,7 +958,6 @@ module WidthCheck(w: Pos) where w: w == 12 {
     opt = 0#9;
     tup = 0#8;
     arr = 0#16;
-    clk = 0#1;
   }
 }
 "#,
@@ -1346,17 +1342,15 @@ module Pipe(t: Timing) {
 }
 
 @top
-module CdcOk() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module CdcOk(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input in_a(Dynamic(clk_a)): Int(8),
   input in_b(Dynamic(clk_b)): Int(8),
   output out_a(Dynamic(clk_a)): Int(8),
   output out_b(Dynamic(clk_b)): Int(8),
-  output out_def(*): Int(8),
+  output out_def(Dynamic(clk)): Int(8),
 } {
   let ta = Timing(clk_a);
-  let td = Timing();
+  let td = Timing(clk);
 
   logic a0(ta): Int(8) = 5#8;
   logic a1(ta + 1): Int(8);
@@ -1375,11 +1369,11 @@ module CdcOk() {
     out_b = in_b + 3#8;
   }
 
-  seq {
+  seq clk {
     d1 = d0;
   }
 
-  assign out_def = Reg(d0) + Reg(9#8) + d1;
+  assign out_def = Reg(d0) + 9#8 + d1;
 }
 "#,
     );
@@ -1395,12 +1389,10 @@ fn cdc_cross_domain_reads_combines_writes_and_reg_emit_errors() {
     // 1. Combining signals from clk_a and clk_b -> `clock_domain_mismatch`
     let combine_bad = check_single(
         r#"
-module CombineBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module CombineBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   input y(Dynamic(clk_b)): Int(8),
-  output z(*): Int(8),
+  output z(Dynamic(clk)): Int(8),
 } {
   assign z = x + y;
 }
@@ -1415,9 +1407,7 @@ module CombineBad() {
     // 2. Assigning clk_a signal to clk_b output -> `clock_domain_mismatch`
     let assign_bad = check_single(
         r#"
-module AssignBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module AssignBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   output y(Dynamic(clk_b)): Int(8),
 } {
@@ -1434,9 +1424,7 @@ module AssignBad() {
     // 3. Reading clk_a signal inside `seq clk_b` -> `clock_domain_mismatch`
     let seq_read_bad = check_single(
         r#"
-module SeqReadBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module SeqReadBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   output y(Dynamic(clk_b)): Int(8),
 } {
@@ -1460,9 +1448,7 @@ module SeqReadBad() {
     // 4. Writing clk_a target inside `seq clk_b` -> `seq_block_clock_mismatch`
     let seq_write_bad = check_single(
         r#"
-module SeqWriteBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module SeqWriteBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_b)): Int(8),
   output y(Dynamic(clk_a)): Int(8),
 } {
@@ -1481,15 +1467,14 @@ module SeqWriteBad() {
     // 5. Default `seq` vs custom clock (read & write)
     let default_vs_custom = check_single(
         r#"
-module DefaultVsCustom() {
-  input clk_a(*): Clock,
+module DefaultVsCustom(clk: Clock, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   output y(Dynamic(clk_a)): Int(8),
 } {
-  let td = Timing();
+  let td = Timing(clk);
   logic d(td): Int(8) = 1#8;
   logic dq(td + 1): Int(8);
-  seq {
+  seq clk {
     y = 0#8;
     dq = x;
   }
@@ -1511,10 +1496,9 @@ module DefaultVsCustom() {
     // 6. `Reg(clk_a_sig)` -> `clock_domain_mismatch`
     let reg_bad = check_single(
         r#"
-module RegBad() {
-  input clk_a(*): Clock,
+module RegBad(clk: Clock, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8),
-  output y(*): Int(8),
+  output y(Dynamic(clk)): Int(8),
 } {
   assign y = Reg(x);
 }
@@ -1531,34 +1515,29 @@ module RegBad() {
 fn clock_domain_and_timing_display() {
     use neo_check::{ClockDomain, TimingVal};
 
-    assert_eq!(ClockDomain::Default.to_string(), "default clock");
-    assert_eq!(ClockDomain::Any.to_string(), "*");
-    assert_eq!(
-        ClockDomain::Signal {
-            id: 1,
-            name: "clk_a".to_string()
-        }
-        .to_string(),
-        "clk_a"
-    );
-    assert_eq!(ClockDomain::Default.describe_domain(), "the default clock domain");
-    assert_eq!(ClockDomain::Default.describe_clock(), "the default clock");
-
-    let dyn_default = TimingVal::Dynamic {
-        clock: ClockDomain::Default,
-    };
-    assert_eq!(dyn_default.display_with_clock(), "Dynamic");
-    let dyn_any = TimingVal::Dynamic {
-        clock: ClockDomain::Any,
-    };
-    assert_eq!(dyn_any.display_with_clock(), "(*)");
-    let dyn_a = TimingVal::Dynamic {
-        clock: ClockDomain::Signal {
+    neo_z3::with_default_context(|ctx| {
+        let clk_a = ClockDomain::Clock {
             id: 1,
             name: "clk_a".to_string(),
-        },
-    };
-    assert_eq!(dyn_a.display_with_clock(), "Dynamic(clk_a)");
+            expr: ctx.fresh_int("clk_a"),
+            param: Some("clk_a".to_string()),
+        };
+        let clk_b = ClockDomain::Clock {
+            id: 2,
+            name: "clk_b".to_string(),
+            expr: ctx.fresh_int("clk_b"),
+            param: Some("clk_b".to_string()),
+        };
+        assert_eq!(clk_a.to_string(), "clk_a");
+        assert_eq!(clk_a.describe_domain(), "clock domain `clk_a`");
+        assert_eq!(clk_a.describe_clock(), "`clk_a`");
+        assert!(ClockDomain::compatible(&clk_a, &clk_a.clone()));
+        assert!(!ClockDomain::compatible(&clk_a, &clk_b));
+        assert!(ClockDomain::compatible(&clk_a, &ClockDomain::Any));
+
+        let dyn_a = TimingVal::Dynamic { clock: clk_a };
+        assert_eq!(dyn_a.display_with_clock(), "Dynamic(clk_a)");
+    });
 }
 
 // =============================================================================
@@ -1918,8 +1897,7 @@ module Sub(t: Timing) {
 }
 
 @top
-module Top(w: Pos) {
-  input clk_a: Clock,
+module Top(w: Pos, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   input p: Pair,
   output y(Dynamic(clk_a)): Int(8),
@@ -1958,12 +1936,12 @@ module Top(w: Pos) {
         "expected Int(8) in hover title, got: {x_hover:?}"
     );
     assert!(
-        x_hover.detail.contains("Dynamic (clk_a)") && x_hover.detail.contains("width: 8"),
-        "expected Dynamic (clk_a) and width: 8 in hover detail, got: {x_hover:?}"
+        x_hover.detail.contains("Dynamic(clk_a)") && x_hover.detail.contains("width: 8"),
+        "expected Dynamic(clk_a) and width: 8 in hover detail, got: {x_hover:?}"
     );
 
     // 2. Verify hover on `Pos` param `w`.
-    let w_decl_offset = src.find("module Top(w: Pos)").unwrap() + "module Top(".len();
+    let w_decl_offset = src.find("module Top(w: Pos").unwrap() + "module Top(".len();
     let w_hover = checked
         .hovers
         .iter()
@@ -2207,7 +2185,7 @@ module SeqIfGuard(t: Timing) {
   input a(t): Int(8),
   output out(t + 1): Int(8),
 } {
-  seq {
+  seq t.clock {
     if sel {
       out = a;
     }
@@ -2271,9 +2249,7 @@ module CombMatchGuard(t: Timing) {
     // 5. Clock domain mismatch on `if` condition in `comb` -> `clock_domain_mismatch`
     let comb_cdc = check_single(
         r#"
-module CombIfCdc() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module CombIfCdc(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input sel(Dynamic(clk_a)): Bits(1),
   input a(Dynamic(clk_b)): Int(8),
   input b(Dynamic(clk_b)): Int(8),
@@ -2308,7 +2284,7 @@ module SeqLogicFnBad(t: Timing) {
   let fn = #[out](input a(t): Int(8)) => {
     out = a;
   };
-  seq {
+  seq t.clock {
     fn#(inp);
   }
 }
@@ -2330,7 +2306,7 @@ module SeqLogicFnOk(t: Timing) {
   let fn = #[out](input a(t): Int(8)) => {
     out = a;
   };
-  seq {
+  seq t.clock {
     fn#(inp);
   }
 }
@@ -2345,9 +2321,7 @@ module SeqLogicFnOk(t: Timing) {
     // 3. Calling `#[out]` LogicFn in `seq clk_b` when `out` is in `clk_a` -> `seq_block_clock_mismatch`
     let bad_clk = check_single(
         r#"
-module SeqLogicFnBadClk() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module SeqLogicFnBadClk(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input inp(Dynamic(clk_b)): Int(8),
   output out(Dynamic(clk_a)): Int(8),
 } {
@@ -2518,41 +2492,6 @@ fn empty_enum_and_duplicate_enum_value_emit_errors_with_related_location() {
         "Expected RelatedLocation pointing to first variant, got: {dup_diag:?}"
     );
 }
-
-#[test]
-fn reserved_default_clock_identifier_rejected() {
-    let checked = check_single(
-        r#"
-interface Bus {
-  input req: Bits(1),
-}
-module BadClock() {
-  input __defaultClock: Clock,
-} {
-  logic a: Bits(1) = 0;
-}
-module BadLogic() {
-  output out: Bits(1),
-} {
-  logic __defaultClock: Bits(1) = 0;
-  assign out = __defaultClock;
-}
-module BadIntf() {
-  provides __defaultClock: Bus,
-} {}
-"#,
-    );
-    let count = error_codes(&checked)
-        .iter()
-        .filter(|&&c| c == "reserved_identifier")
-        .count();
-    assert_eq!(
-        count, 3,
-        "Expected 3 reserved_identifier errors, got: {:?}",
-        checked.diagnostics
-    );
-}
-
 #[test]
 fn flat_1200_term_binary_expr_succeeds_and_deep_nesting_hits_depth_guard() {
     // 1. 1,200-term flat `x | x | ... | x` and `a + a + ... + a` check cleanly with 0 errors!
@@ -2630,7 +2569,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= raddr_pos && raddr_pos < h.span.end)
         .expect("hover on `raddr`");
     assert_eq!(raddr_hover.title, "raddr: Bits(clog2(len))");
-    assert_eq!(raddr_hover.detail, "timing: t (default clock), width: clog2(len)");
+    assert_eq!(raddr_hover.detail, "timing: t (on t.clock), width: clog2(len)");
 
     let rdata_pos = ok_src.find("assign rdata =").unwrap() + "assign ".len();
     let rdata_hover = checked
@@ -2639,7 +2578,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= rdata_pos && rdata_pos < h.span.end)
         .expect("hover on `rdata`");
     assert_eq!(rdata_hover.title, "rdata: T");
-    assert_eq!(rdata_hover.detail, "timing: t (default clock), width: T.width");
+    assert_eq!(rdata_hover.detail, "timing: t (on t.clock), width: T.width");
 
     let mem_pos = ok_src.find("logic mem(").unwrap() + "logic ".len();
     let mem_hover = checked
@@ -2649,7 +2588,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .expect("hover on `mem`");
     assert_eq!(mem_hover.title, "logic mem: Array(T, len)");
     assert!(
-        mem_hover.detail.contains("timing: t (default clock)")
+        mem_hover.detail.contains("timing: t (on t.clock)")
             && mem_hover.detail.contains("T.width")
             && mem_hover.detail.contains("len"),
         "expected clean symbolic array width in mem hover, got: {mem_hover:?}"
@@ -2671,9 +2610,9 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
     // 2. Compiler diagnostics: type mismatch, `where` invariant failure, and timing mismatch
     //    must all render clean symbolic expressions, generic names, and trigger names.
     let err_src = r#"
-module NeedsWide(w: Pos) where w: w >= 8 {
-  input x(*): Bits(w),
-  output y(*): Bits(w),
+module NeedsWide(w: Pos, clk: Clock) where w: w >= 8 {
+  input x(Dynamic(clk)): Bits(w),
+  output y(Dynamic(clk)): Bits(w),
 } {
   assign y = x;
 }
@@ -2685,7 +2624,7 @@ module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
   output bad_w(t): Bits(len + 1),
   output bad_t(t + 1): T,
 } {
-  mod sub = NeedsWide(len);
+  mod sub = NeedsWide(len, t.clock);
   assign sub.x = wide_in;
   assign bad_w = raddr;
   assign bad_t = a;
@@ -2799,33 +2738,6 @@ module FullStruct(t: Timing) {
         full.diagnostics
     );
 }
-
-#[test]
-fn reg_on_dynamic_any_binds_output_to_default_clock() {
-    let checked = check_single(
-        r#"
-module RegCdcCheck {
-  input clk_b: Clock,
-  input d(*): Int(8),
-  output q(Dynamic(clk_b)): Int(8),
-} {
-  let r = Reg(d);
-  seq clk_b {
-    q = r;
-  }
-}
-"#,
-    );
-    assert!(
-        checked
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "clock_domain_mismatch"),
-        "expected clock_domain_mismatch when reading Reg(...) inside seq clk_b, got: {:?}",
-        checked.diagnostics
-    );
-}
-
 #[test]
 fn logic_fn_capture_requires_containment_not_overlap() {
     let bad = check_single(
@@ -2990,11 +2902,10 @@ module DisjointLhs(t: Timing) {
 }
 
 #[test]
-fn module_instantiation_with_clock_port_referencing_earlier_clock_port() {
+fn submodule_clock_parameter_binds_port_clock_domains() {
     let checked = check_single(
         r#"
-module SubClk {
-  input clk: Clock,
+module SubClk(clk: Clock) {
   input d(Dynamic(clk)): Int(8),
   output q(Dynamic(clk)): Int(8),
 } {
@@ -3003,13 +2914,11 @@ module SubClk {
   }
 }
 
-module Parent {
-  input clk_a: Clock,
+module Parent(clk_a: Clock) {
   input d(Dynamic(clk_a)): Int(8),
   output q(Dynamic(clk_a)): Int(8),
 } {
-  mod u = SubClk();
-  assign u.clk = clk_a;
+  mod u = SubClk(clk_a);
   assign u.d = d;
   assign q = u.q;
 }
@@ -3017,15 +2926,14 @@ module Parent {
     );
     assert!(
         checked.diagnostics.is_empty(),
-        "expected no diagnostics when instantiating module whose ports reference an earlier Clock port, got: {:?}",
+        "expected no diagnostics when instantiating a module whose ports use its Clock parameter, got: {:?}",
         checked.diagnostics
     );
 
-    // Connecting a wrong-domain signal after `assign u.clk = clk_a;` must emit `clock_domain_mismatch`.
+    // Driving a `SubClk(clk_a)` port with `clk_b` data must emit `clock_domain_mismatch`.
     let bad = check_single(
         r#"
-module SubClk {
-  input clk: Clock,
+module SubClk(clk: Clock) {
   input d(Dynamic(clk)): Int(8),
   output q(Dynamic(clk)): Int(8),
 } {
@@ -3034,14 +2942,11 @@ module SubClk {
   }
 }
 
-module ParentBad {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module ParentBad(clk_a: Clock, clk_b: Clock) {
   input d_b(Dynamic(clk_b)): Int(8),
   output q(Dynamic(clk_a)): Int(8),
 } {
-  mod u = SubClk();
-  assign u.clk = clk_a;
+  mod u = SubClk(clk_a);
   assign u.d = d_b;
   assign q = u.q;
 }
@@ -3058,9 +2963,7 @@ module ParentBad {
 fn case_pattern_timing_and_clock_domain_checked() {
     let bad = check_single(
         r#"
-module CasePatternCdc {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module CasePatternCdc(clk_a: Clock, clk_b: Clock) {
   input s(Dynamic(clk_a)): Int(4),
   input p_other(Dynamic(clk_b)): Int(4),
   output y(Dynamic(clk_a)): Int(4),
@@ -3152,62 +3055,6 @@ module CollideTwoIntfs {
         dup_diags
     );
 }
-
-#[test]
-fn clock_id_propagates_through_assign_for_cdc() {
-    let ok = check_single(
-        r#"
-module ClkAssignOk {
-  input clk_a: Clock,
-  input d_a(Dynamic(clk_a)): Int(8),
-  output q1(Dynamic(clk_a)): Int(8),
-  output q2(Dynamic(clk_a)): Int(8),
-} {
-  logic c1: Clock;
-  assign c1 = clk_a;
-  seq c1 {
-    q1 = d_a;
-  }
-
-  logic c2: Clock;
-  assign {
-    c2 = clk_a;
-  }
-  seq c2 {
-    q2 = d_a;
-  }
-}
-"#,
-    );
-    assert!(
-        ok.diagnostics.is_empty(),
-        "expected clock_id propagated through assign to pass CDC, got: {:?}",
-        ok.diagnostics
-    );
-
-    let bad = check_single(
-        r#"
-module ClkAssignBad {
-  input clk_a: Clock,
-  input clk_b: Clock,
-  input d_b(Dynamic(clk_b)): Int(8),
-  output q(Dynamic(clk_a)): Int(8),
-} {
-  logic c2: Clock;
-  assign c2 = clk_a;
-  seq c2 {
-    q = d_b;
-  }
-}
-"#,
-    );
-    assert!(
-        error_codes(&bad).contains(&"clock_domain_mismatch"),
-        "expected clock_domain_mismatch when reading clk_b signal under assigned clk_a alias, got: {:?}",
-        bad.diagnostics
-    );
-}
-
 #[test]
 fn parametric_non_recursive_type_nesting_passes_while_divergent_recursion_fails() {
     let ok = check_single(
@@ -3261,42 +3108,12 @@ struct Grow(n: Pos) {
         bad.diagnostics
     );
 }
-
-#[test]
-fn dynamic_star_does_not_erase_clock_domains() {
-    let checked = check_single(
-        r#"
-module StarBridgeBad {
-  input clk_a: Clock,
-  input clk_b: Clock,
-  input d_a(Dynamic(clk_a)): Int(8),
-  output q_b(Dynamic(clk_b)): Int(8),
-} {
-  logic bridge(*): Int(8);
-  assign bridge = d_a;
-  assign q_b = bridge;
-}
-"#,
-    );
-    let cdc_count = error_codes(&checked)
-        .iter()
-        .filter(|&&c| c == "clock_domain_mismatch")
-        .count();
-    assert_eq!(
-        cdc_count, 2,
-        "expected (*) to bind to __defaultClock and reject both clk_a -> (*) and (*) -> clk_b, got: {:?}",
-        checked.diagnostics
-    );
-}
-
 #[test]
 fn logic_fn_external_reads_checked_for_cdc_and_comb_rbw() {
     // 1. LogicFn capturing and reading a clk_b input cannot be invoked inside `seq clk_a`.
     let cdc_bad = check_single(
         r#"
-module LogicFnReadCdc {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module LogicFnReadCdc(clk_a: Clock, clk_b: Clock) {
   input d_a(Dynamic(clk_a)): Int(8),
   input d_b(Dynamic(clk_b)): Int(8),
   output q_a(Dynamic(clk_a)): Int(8),
@@ -3436,10 +3253,10 @@ struct Pair {
 }
 
 module SeqBuf(t: Timing) {
-  input d(*): Int(8),
-  output q(*): Int(8),
+  input d(Dynamic(t.clock)): Int(8),
+  output q(Dynamic(t.clock)): Int(8),
 } {
-  seq {
+  seq t.clock {
     q = d;
   }
 }
@@ -3448,8 +3265,8 @@ module AcyclicOk(t: Timing) {
   input a(t): Int(4),
   output pkt(t): Pair,
   output bits_out(t): Bits(8),
-  output reg_loop(*): Int(8),
-  output sub_reg(*): Int(8),
+  output reg_loop(Dynamic(t.clock)): Int(8),
+  output sub_reg(Dynamic(t.clock)): Int(8),
 } {
   assign pkt.lo = a;
   assign pkt.hi = pkt.lo + 1#4;
@@ -3457,7 +3274,7 @@ module AcyclicOk(t: Timing) {
   assign bits_out{3:0} = a;
   assign bits_out{7:4} = bits_out{3:0};
 
-  logic fb(*): Int(8);
+  logic fb(Dynamic(t.clock)): Int(8);
   assign fb = Reg(reg_loop);
   assign reg_loop = fb + 1#8;
 
@@ -3797,164 +3614,15 @@ module Concrete(w: Pos, t: Timing) {
         concrete_diag.notes
     );
 }
-
-#[test]
-fn default_clock_diagnostics_use_readable_wording_without_internal_ident() {
-    // 1. Default-clock timing mismatch omits `@__defaultClock`.
-    let mac = check_single(
-        r#"
-module MacStage(t: Timing) {
-  input a(t): Int(32),
-  input b(t): Int(32),
-  input acc(t): Int(32),
-  output out(t + 1): Int(32),
-} {
-  logic product(t + 1): Int(32) = Reg(a * b);
-  assign out = product + acc;
-}
-"#,
-    );
-    let tm = mac
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "timing_mismatch")
-        .expect("expected timing_mismatch");
-    assert_eq!(tm.message, "Incompatible timings `t + 1` and `t`.");
-
-    // 2. Default-clock vs explicit-clock diagnostics use plain English (`the default clock` /
-    //    `the default clock domain`) rather than `__defaultClock`.
-    let cdc = check_single(
-        r#"
-module DefaultVsFast {
-  input fast: Clock,
-  input x(Dynamic(fast)): Bits(8),
-  input d(*): Bits(8),
-  output y(*): Bits(8),
-  output z(Dynamic(fast)): Bits(8),
-  output r(*): Bits(8),
-} {
-  seq {
-    y = x;
-  }
-  seq fast {
-    z = d;
-  }
-  assign r = Reg(x);
-}
-"#,
-    );
-    let msgs: Vec<&str> = cdc.diagnostics.iter().map(|d| d.message.as_str()).collect();
-    assert!(
-        msgs.iter().all(|m| !m.contains("__defaultClock")),
-        "default clock diagnostics must not leak `__defaultClock`: {msgs:#?}"
-    );
-    assert!(
-        msgs.iter().any(|m| {
-            *m == "Cannot read signal in clock domain `fast` inside `seq` block clocked by the default clock."
-        }),
-        "expected readable seq default-clock read error, got: {msgs:#?}"
-    );
-    assert!(
-        msgs.iter().any(|m| {
-            *m == "Cannot read signal in the default clock domain inside `seq` block clocked by `fast`."
-        }),
-        "expected readable seq explicit-clock read error, got: {msgs:#?}"
-    );
-    assert!(
-        msgs.iter().any(|m| {
-            *m == "`Reg(...)` is clocked by the default clock, which is incompatible with signal in clock domain `fast`."
-        }),
-        "expected readable Reg default-clock error, got: {msgs:#?}"
-    );
-}
-
-
-
-
-#[test]
-fn timing_arguments_bind_submodule_default_clock() {
-    // A submodule's default clock follows the clock of its `Timing` arguments, so its
-    // registers on `clk_a` may be fed `clk_a` data...
-    const SUB: &str = r#"
-module Sub(t: Timing) {
-  input x(t): Bits(8),
-  output y(t + 1): Bits(8),
-} {
-  assign y = Reg(x);
-}
-"#;
-    let ok = check_single(&format!(
-        r#"{SUB}
-module Top {{
-  input clk_a: Clock,
-  input a(Dynamic(clk_a)): Bits(8),
-  output o(Dynamic(clk_a)): Bits(8),
-}} {{
-  mod s = Sub(Dynamic(clk_a));
-  assign s.x = a;
-  assign o = s.y;
-}}
-"#
-    ));
-    assert!(
-        ok.diagnostics.is_empty(),
-        "expected same-domain submodule to pass, got: {:?}",
-        ok.diagnostics
-    );
-
-    // ...but not data from another clock domain.
-    let cross = check_single(&format!(
-        r#"{SUB}
-module Top {{
-  input clk_a: Clock,
-  input clk_b: Clock,
-  input b(Dynamic(clk_b)): Bits(8),
-}} {{
-  mod s = Sub(Dynamic(clk_a));
-  assign s.x = b;
-}}
-"#
-    ));
-    assert!(
-        error_codes(&cross).contains(&"clock_domain_mismatch"),
-        "expected clock_domain_mismatch feeding clk_b data into a clk_a instance, got: {:?}",
-        cross.diagnostics
-    );
-
-    // Timing arguments on different clocks can't share one default clock.
-    let split = check_single(
-        r#"
-module Pair(ta: Timing, tb: Timing) {
-  input a(ta): Bits(8),
-  input b(tb): Bits(8),
-} {}
-
-module Top {
-  input clk_a: Clock,
-  input clk_b: Clock,
-} {
-  mod p = Pair(Dynamic(clk_a), Dynamic(clk_b));
-  assign p.a = "00000000";
-  assign p.b = "00000000";
-}
-"#,
-    );
-    assert!(
-        error_codes(&split).contains(&"timing_clock_mismatch"),
-        "expected timing_clock_mismatch, got: {:?}",
-        split.diagnostics
-    );
-}
-
 #[test]
 fn connect_rejects_interfaces_in_different_clock_domains() {
-    // `Decoupled` fields are on the instance's default clock, so an instance on `clk_b`
-    // can't be connected to the parent's default-clocked interface.
+    // `Decoupled(T, c)` fields are `Dynamic(c)`, so an instance on `clk_b` can't be
+    // connected to the parent's `clk_a` interfaces.
     let checked = check_single(
         r#"
 module Inc(t: Timing) {
-  consumes in: Decoupled(Int(8)),
-  provides out: Decoupled(Int(8)),
+  consumes in: Decoupled(Int(8), t.clock),
+  provides out: Decoupled(Int(8), t.clock),
 } {
   assign in.ready = out.ready;
   comb {
@@ -3965,10 +3633,9 @@ module Inc(t: Timing) {
   }
 }
 
-module Wrap {
-  input clk_b: Clock,
-  consumes in: Decoupled(Int(8)),
-  provides out: Decoupled(Int(8)),
+module Wrap(clk_a: Clock, clk_b: Clock) {
+  consumes in: Decoupled(Int(8), clk_a),
+  provides out: Decoupled(Int(8), clk_a),
 } {
   mod i = Inc(Dynamic(clk_b));
   connect(i.in, in);
@@ -3987,4 +3654,299 @@ module Wrap {
         "a rejected connect should still mark fields as driven, got: {:?}",
         checked.diagnostics
     );
+}
+
+// =============================================================================
+// Explicit clocks (design/clocks-and-resets.md, phase 1)
+// =============================================================================
+
+#[test]
+fn clock_diagnostics_name_the_clocks_involved() {
+    let checked = check_single(
+        r#"
+module Cross(slow: Clock, fast: Clock) {
+  input x(Dynamic(fast)): Bits(8),
+  input d(Dynamic(slow)): Bits(8),
+  output y(Dynamic(slow)): Bits(8),
+  output z(Dynamic(fast)): Bits(8),
+  output r(Dynamic(slow)): Bits(8),
+} {
+  seq slow {
+    y = x;
+  }
+  seq fast {
+    z = d;
+  }
+  assign r = Reg(x);
+}
+"#,
+    );
+    let msgs: Vec<&str> = checked.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    for expected in [
+        "Cannot read signal in clock domain `fast` inside `seq` block clocked by `slow`.",
+        "Cannot read signal in clock domain `slow` inside `seq` block clocked by `fast`.",
+        "Clock domain mismatch: target expects clock domain `slow`, but source is in clock domain `fast`.",
+    ] {
+        assert!(msgs.contains(&expected), "missing {expected:?} in {msgs:#?}");
+    }
+    assert!(
+        msgs.iter().all(|m| !m.contains("default")),
+        "no diagnostic may mention a default clock: {msgs:#?}"
+    );
+}
+
+#[test]
+fn timing_parameters_have_independent_clocks_unless_where_relates_them() {
+    // Without a `where` clause, two timing parameters are in different clock domains.
+    let unrelated = check_single(
+        r#"
+module Pair(ta: Timing, tb: Timing) {
+  input a(ta): Int(8),
+  output y(ta + 1): Int(8),
+} {
+  seq tb.clock { y = a; }
+}
+"#,
+    );
+    assert!(
+        error_codes(&unrelated).contains(&"seq_block_clock_mismatch"),
+        "got: {:?}",
+        unrelated.diagnostics
+    );
+    assert!(
+        error_codes(&unrelated).contains(&"clock_domain_mismatch"),
+        "got: {:?}",
+        unrelated.diagnostics
+    );
+
+    // `where tb: tb.clock == ta.clock` makes them one clock, checked at each instantiation.
+    let related = r#"
+module Pair(ta: Timing, tb: Timing)
+where tb: tb.clock == ta.clock {
+  input a(ta): Int(8),
+  input b(tb): Int(8),
+  output y(ta + 1): Int(8),
+  output z(Dynamic(ta.clock)): Int(8),
+} {
+  seq tb.clock { y = a; }
+  assign z = b;
+}
+"#;
+    let ok = check_single(&format!(
+        r#"{related}
+module Top(clk: Clock) {{
+  input a(Dynamic(clk)): Int(8),
+}} {{
+  mod p = Pair(Dynamic(clk), Dynamic(clk));
+  assign p.a = a;
+  assign p.b = a;
+}}
+"#
+    ));
+    assert!(ok.diagnostics.is_empty(), "got: {:?}", ok.diagnostics);
+
+    let bad = check_single(&format!(
+        r#"{related}
+module Top(clk_a: Clock, clk_b: Clock) {{
+  input a(Dynamic(clk_a)): Int(8),
+  input b(Dynamic(clk_b)): Int(8),
+}} {{
+  mod p = Pair(Dynamic(clk_a), Dynamic(clk_b));
+  assign p.a = a;
+  assign p.b = b;
+}}
+"#
+    ));
+    assert_eq!(
+        error_codes(&bad),
+        vec!["argument_invariant_error"],
+        "got: {:?}",
+        bad.diagnostics
+    );
+
+    // Timing arguments on different clocks are fine when the module doesn't relate them.
+    let split = check_single(
+        r#"
+module Pair(ta: Timing, tb: Timing) {
+  input a(ta): Bits(8),
+  input b(tb): Bits(8),
+} {}
+
+module Top(clk_a: Clock, clk_b: Clock) {} {
+  mod p = Pair(Dynamic(clk_a), Dynamic(clk_b));
+  assign p.a = "00000000";
+  assign p.b = "00000000";
+}
+"#,
+    );
+    assert!(split.diagnostics.is_empty(), "got: {:?}", split.diagnostics);
+}
+
+#[test]
+fn submodule_ports_take_the_clock_of_each_timing_argument() {
+    const SUB: &str = r#"
+module Sub(t: Timing) {
+  input x(t): Bits(8),
+  output y(t + 1): Bits(8),
+} {
+  assign y = Reg(x);
+}
+"#;
+    let ok = check_single(&format!(
+        r#"{SUB}
+module Top(clk_a: Clock) {{
+  input a(Dynamic(clk_a)): Bits(8),
+  output o(Dynamic(clk_a)): Bits(8),
+}} {{
+  mod s = Sub(Dynamic(clk_a));
+  assign s.x = a;
+  assign o = s.y;
+}}
+"#
+    ));
+    assert!(ok.diagnostics.is_empty(), "got: {:?}", ok.diagnostics);
+
+    let cross = check_single(&format!(
+        r#"{SUB}
+module Top(clk_a: Clock, clk_b: Clock) {{
+  input b(Dynamic(clk_b)): Bits(8),
+}} {{
+  mod s = Sub(Dynamic(clk_a));
+  assign s.x = b;
+}}
+"#
+    ));
+    assert!(
+        error_codes(&cross).contains(&"clock_domain_mismatch"),
+        "got: {:?}",
+        cross.diagnostics
+    );
+}
+
+#[test]
+fn removed_default_clock_forms_are_errors() {
+    let checked = check_single(
+        r#"
+module NoClocks(t: Timing) {
+  input clk: Clock,
+  input a(t): Bits(1),
+  output y(Dynamic(t.clock)): Bits(1),
+  provides p: Decoupled(Bits(1)),
+} {
+  let t2 = Timing();
+  let d = Dynamic();
+  assign y = Reg(0#1);
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert!(codes.contains(&"clock_not_logic_type"), "{codes:?}");
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "missing_clock").count(),
+        3,
+        "Timing(), Dynamic(), Decoupled(T) each need a clock: {:?}",
+        checked.diagnostics
+    );
+    assert!(codes.contains(&"reg_of_constant"), "{codes:?}");
+}
+
+#[test]
+fn clock_values_are_compile_time_only() {
+    let checked = check_single(
+        r#"
+module M(clk: Clock, t: Timing) {
+  input a(t): Bits(1),
+  output y(t): Bits(1),
+} {
+  seq a { }
+  assign y = clk;
+  let d = Dynamic(t);
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert!(
+        codes.iter().filter(|&&c| c == "invalid_clock").count() >= 2,
+        "`seq a` and `Dynamic(t)` need Clocks: {:?}",
+        checked.diagnostics
+    );
+    assert!(codes.contains(&"type_mismatch"), "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn generated_clock_port_names_must_not_collide_with_user_ports() {
+    let checked = check_single(
+        r#"
+module M(t: Timing, clk: Clock) {
+  input t_clk(t): Bits(1),
+  input clk_x(t): Bits(1),
+} {}
+"#,
+    );
+    let collisions: Vec<_> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "clock_port_collision")
+        .collect();
+    assert_eq!(collisions.len(), 1, "got: {:?}", checked.diagnostics);
+    assert!(
+        collisions[0].message.contains("generated clock port for `t.clock`"),
+        "{}",
+        collisions[0].message
+    );
+}
+
+#[test]
+fn hir_records_clock_ports_and_shared_where_clocks() {
+    let checked = check_single(
+        r#"
+module M(clk: Clock, ta: Timing, n: Pos, tb: Timing, tc: Timing)
+where tb: tb.clock == ta.clock, tc: tc.clock == clk {
+  input a(ta): Bits(1),
+} {}
+"#,
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let ports = checked
+        .hir
+        .module_clocks
+        .values()
+        .next()
+        .expect("module clocks recorded");
+    let summary: Vec<(&str, &str, &str)> = ports
+        .iter()
+        .map(|p| (p.param.as_str(), p.canonical_param.as_str(), p.port.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("clk", "clk", "clk"),
+            ("ta", "ta", "ta_clk"),
+            ("tb", "ta", "ta_clk"),
+            ("tc", "clk", "clk"),
+        ]
+    );
+}
+
+#[test]
+fn generated_clock_ports_collide_with_each_other() {
+    let bad = check_single(
+        r#"
+module CollideClock(t: Timing, t_clk: Clock) {} {}
+"#,
+    );
+    let n = bad
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "clock_port_collision")
+        .count();
+    assert_eq!(n, 1, "expected 1 clock_port_collision error, got: {:?}", bad.diagnostics);
+
+    let ok = check_single(
+        r#"
+module SharedClocks(ta: Timing, tb: Timing)
+where tb: tb.clock == ta.clock {} {}
+"#,
+    );
+    assert!(ok.diagnostics.is_empty(), "shared clocks should not collide: {:?}", ok.diagnostics);
 }

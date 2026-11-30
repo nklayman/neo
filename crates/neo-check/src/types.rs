@@ -6,7 +6,7 @@ use neo_syntax::{Expr, Ident};
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
 use crate::scope::Scope;
-use crate::timing::TimingVal;
+use crate::timing::{ClockDomain, TimingVal};
 
 /// Opaque identifier for a top-level declaration in a checked program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -65,6 +65,7 @@ pub enum TypeArg {
     Bool(BoolExpr),
     LogicType(LogicTy),
     Timing(TimingVal),
+    Clock(ClockDomain),
     Invalid,
 }
 
@@ -73,7 +74,6 @@ pub enum TypeArg {
 pub enum LogicTy {
     Bits(IntExpr),
     Int(IntExpr),
-    Clock,
     Enum(DeclId),
     Struct { decl: DeclId, args: Vec<TypeArg> },
     Union { decl: DeclId, args: Vec<TypeArg> },
@@ -210,8 +210,6 @@ pub struct LogicValInfo {
     pub is_seq_local: bool,
     /// True when produced by accessing a payload-less union/option variant so `U.A()` is also accepted.
     pub is_zero_payload_variant_ctor: bool,
-    /// Unique identifier for `Clock`-typed ports and wires (used for clock-domain verification).
-    pub clock_id: Option<u32>,
     /// Known compile-time bit-pattern value (for enum variants, sized constants, bit-strings, etc.).
     pub const_val: Option<u128>,
 }
@@ -225,7 +223,6 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: None,
         }
     }
@@ -238,7 +235,6 @@ impl LogicValInfo {
             read_path: Some(path),
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: None,
         }
     }
@@ -251,7 +247,6 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: Some(const_val),
         }
     }
@@ -264,7 +259,6 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: None,
         }
     }
@@ -277,7 +271,6 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: true,
-            clock_id: None,
             const_val: None,
         }
     }
@@ -415,7 +408,6 @@ pub struct PortInfo {
     pub is_output: bool,
     pub ty: LogicTy,
     pub timing: TimingVal,
-    pub clock_id: Option<u32>,
     pub def_span: Span,
 }
 
@@ -499,6 +491,8 @@ pub enum MetaVal {
     Bool(BoolExpr),
     LogicType(LogicTy),
     Timing(TimingVal),
+    /// A compile-time clock (`clk: Clock` parameter, `t.clock`).
+    Clock(ClockDomain),
     LogicVal(LogicValInfo),
     BuiltinFn(BuiltinKind),
     DeclRef(DeclId),
@@ -518,6 +512,7 @@ impl MetaVal {
             Self::Bool(_) => "Bool",
             Self::LogicType(_) => "LogicType",
             Self::Timing(_) => "Timing",
+            Self::Clock(_) => "Clock",
             Self::LogicVal(_) => "LogicVal",
             Self::BuiltinFn(_) => "Function",
             Self::DeclRef(_) => "Declaration",
@@ -549,6 +544,13 @@ pub fn type_arg_eq(a: &TypeArg, b: &TypeArg, solver: &Z3Solver) -> Validity {
         (TypeArg::Bool(x), TypeArg::Bool(y)) => solver.check_validity(&x.eq(y)),
         (TypeArg::LogicType(x), TypeArg::LogicType(y)) => logic_ty_eq(x, y, solver),
         (TypeArg::Timing(x), TypeArg::Timing(y)) => x.eq_with_solver(y, solver),
+        (TypeArg::Clock(x), TypeArg::Clock(y)) => {
+            if ClockDomain::compatible(x, y) {
+                Validity::Valid
+            } else {
+                Validity::Invalid
+            }
+        }
         _ => Validity::Invalid,
     }
 }
@@ -559,7 +561,6 @@ pub fn logic_ty_eq(a: &LogicTy, b: &LogicTy, solver: &Z3Solver) -> Validity {
         (LogicTy::Invalid, _) | (_, LogicTy::Invalid) => Validity::Valid,
         (LogicTy::Bits(w1), LogicTy::Bits(w2)) => solver.check_validity(&w1.eq(w2)),
         (LogicTy::Int(w1), LogicTy::Int(w2)) => solver.check_validity(&w1.eq(w2)),
-        (LogicTy::Clock, LogicTy::Clock) => Validity::Valid,
         (LogicTy::Enum(d1), LogicTy::Enum(d2)) => {
             if d1 == d2 {
                 Validity::Valid
@@ -866,7 +867,6 @@ fn bit_width_inner(
 ) -> Option<IntExpr> {
     match ty {
         LogicTy::Bits(w) | LogicTy::Int(w) => Some(w.clone()),
-        LogicTy::Clock => Some(ctx.int_val(1)),
         LogicTy::Enum(decl) => Some(ctx.int_val(resolver.enum_bit_width(*decl))),
         LogicTy::Struct { decl, args } => {
             if !visiting.insert(*decl) {
@@ -937,7 +937,6 @@ pub fn format_logic_ty_with_names(
     match ty {
         LogicTy::Bits(w) => format!("Bits({w})"),
         LogicTy::Int(w) => format!("Int({w})"),
-        LogicTy::Clock => "Clock".to_string(),
         LogicTy::Enum(d) => decls.get(*d).name.clone(),
         LogicTy::Struct { decl, args } | LogicTy::Union { decl, args } => {
             let name = &decls.get(*decl).name;
@@ -990,6 +989,7 @@ pub fn format_type_arg_with_names(
         TypeArg::Bool(b) => b.to_string(),
         TypeArg::LogicType(t) => format_logic_ty_with_names(t, decls, generic_names, trigger_names),
         TypeArg::Timing(t) => t.format_with_names(trigger_names),
+        TypeArg::Clock(c) => c.name().to_string(),
         TypeArg::Invalid => "<invalid>".to_string(),
     }
 }
@@ -999,7 +999,6 @@ impl fmt::Display for LogicTy {
         match self {
             Self::Bits(w) => write!(f, "Bits({w})"),
             Self::Int(w) => write!(f, "Int({w})"),
-            Self::Clock => write!(f, "Clock"),
             Self::Enum(d) => write!(f, "enum#{}", d.0),
             Self::Struct { decl, .. } => write!(f, "struct#{}", decl.0),
             Self::Union { decl, .. } => write!(f, "union#{}", decl.0),

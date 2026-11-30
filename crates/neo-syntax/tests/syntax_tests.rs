@@ -528,7 +528,7 @@ interface Bus(t: Timing) {
 fn expressions_statements_and_spans() {
     let src = r#"
 module M(w: Pos) where w: [w > 0, w <= 64] {
-  input dyn_in(*): Bits(w),
+  input dyn_in(Dynamic(clk)): Bits(w),
   input c_in,
   output out(t+1): Bits(w),
 } {
@@ -576,9 +576,9 @@ module M(w: Pos) where w: [w > 0, w <= 64] {
     assert!(matches!(
         &m.io[0],
         ModuleIo::Port {
-            timing: TimingExpr::Dynamic(_),
+            timing: TimingExpr::SingleCycle { expr, .. },
             ..
-        }
+        } if matches!(expr.as_ref(), Expr::Call { .. })
     ));
     assert!(matches!(
         &m.io[1],
@@ -661,7 +661,7 @@ module M(w: Pos) where w: [w > 0, w <= 64] {
     // `seq clk { ... }`
     assert!(matches!(
         &m.body.stmts[9],
-        Stmt::Seq { clock: Some(c), .. } if c.name == "clk"
+        Stmt::Seq { clock: Expr::Ident(c), .. } if c.name == "clk"
     ));
 
     // `case` & `match` wildcards
@@ -762,17 +762,17 @@ fn utf8_bom_prefix_lexes_and_parses_cleanly() {
 }
 
 #[test]
-fn seq_bit_select_lhs_vs_clocked_block() {
+fn seq_clock_expression_vs_bit_select_lhs() {
     let src = r#"
 module M() {} {
-  seq q{0} = d;
-  seq q{7:0} = d;
-  seq q{7, 3:0} = d;
-  seq q{0}.field = d;
+  seq clk q{0} = d;
+  seq clk q{7:0} = d;
+  seq clk q{7, 3:0} = d;
+  seq clk q{0}.field = d;
   seq clk {
     q = d;
   }
-  seq clk2 {
+  seq t.clock {
     logic x: Int(8) = 0;
     q{0} = d;
   }
@@ -785,69 +785,85 @@ module M() {} {
         panic!("expected module M");
     };
     assert_eq!(m.body.stmts.len(), 6);
+    let is_clk = |e: &Expr| matches!(e, Expr::Ident(id) if id.name == "clk");
 
-    // `seq q{0} = d;` -> clock is None, body is Assign(BitSelect(q, [0]), d)
+    // `seq clk q{0} = d;` -> body is Assign(BitSelect(q, [0]), d)
     assert!(matches!(
         &m.body.stmts[0],
         Stmt::Seq {
-            clock: None,
+            clock,
             body: Expr::Assign { lhs, .. },
             ..
-        } if matches!(lhs.as_ref(), Expr::BitSelect { base, ranges, .. }
+        } if is_clk(clock) && matches!(lhs.as_ref(), Expr::BitSelect { base, ranges, .. }
             if matches!(base.as_ref(), Expr::Ident(id) if id.name == "q") && ranges.len() == 1)
     ));
 
-    // `seq q{7:0} = d;` -> clock is None, BitSelect with range
+    // `seq clk q{7:0} = d;` -> BitSelect with range
     assert!(matches!(
         &m.body.stmts[1],
         Stmt::Seq {
-            clock: None,
+            clock,
             body: Expr::Assign { lhs, .. },
             ..
-        } if matches!(lhs.as_ref(), Expr::BitSelect { ranges, .. }
+        } if is_clk(clock) && matches!(lhs.as_ref(), Expr::BitSelect { ranges, .. }
             if ranges.len() == 1 && ranges[0].lsb.is_some())
     ));
 
-    // `seq q{7, 3:0} = d;` -> clock is None, BitSelect with 2 ranges
+    // `seq clk q{7, 3:0} = d;` -> BitSelect with 2 ranges
     assert!(matches!(
         &m.body.stmts[2],
         Stmt::Seq {
-            clock: None,
+            clock,
             body: Expr::Assign { lhs, .. },
             ..
-        } if matches!(lhs.as_ref(), Expr::BitSelect { ranges, .. } if ranges.len() == 2)
+        } if is_clk(clock) && matches!(lhs.as_ref(), Expr::BitSelect { ranges, .. } if ranges.len() == 2)
     ));
 
-    // `seq q{0}.field = d;` -> clock is None, FieldAccess on BitSelect
+    // `seq clk q{0}.field = d;` -> FieldAccess on BitSelect
     assert!(matches!(
         &m.body.stmts[3],
         Stmt::Seq {
-            clock: None,
+            clock,
             body: Expr::Assign { lhs, .. },
             ..
-        } if matches!(lhs.as_ref(), Expr::FieldAccess { base: Some(b), .. }
+        } if is_clk(clock) && matches!(lhs.as_ref(), Expr::FieldAccess { base: Some(b), .. }
             if matches!(b.as_ref(), Expr::BitSelect { .. }))
     ));
 
-    // `seq clk { q = d; }` -> clock is Some("clk"), body is Block
+    // `seq clk { q = d; }` -> body is Block
     assert!(matches!(
         &m.body.stmts[4],
         Stmt::Seq {
-            clock: Some(clk),
+            clock,
             body: Expr::Block(_),
             ..
-        } if clk.name == "clk"
+        } if is_clk(clock)
     ));
 
-    // `seq clk2 { logic x: Int(8) = 0; q{0} = d; }` -> clock is Some("clk2"), body is Block
+    // `seq t.clock { ... }` -> clock is a field access, body is a Block
     assert!(matches!(
         &m.body.stmts[5],
         Stmt::Seq {
-            clock: Some(clk),
+            clock: Expr::FieldAccess { field: FieldName::Named(f), .. },
             body: Expr::Block(b),
             ..
-        } if clk.name == "clk2" && b.stmts.len() == 2
+        } if f.name == "clock" && b.stmts.len() == 2
     ));
+}
+
+#[test]
+fn seq_without_clock_and_dynamic_star_are_errors() {
+    let src = r#"
+module M() {
+  input a(*): Bits(1),
+} {
+  seq { q = d; }
+}
+"#;
+    let parsed = parse_file(FileId(0), src);
+    let codes: Vec<&str> = parsed.diagnostics.iter().map(|d| d.code).collect();
+    assert!(codes.contains(&"removed_dynamic_star"), "{codes:?}");
+    assert!(codes.contains(&"seq_missing_clock"), "{codes:?}");
 }
 
 #[test]

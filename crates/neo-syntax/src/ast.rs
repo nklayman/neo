@@ -224,9 +224,7 @@ pub struct InvariantDecl {
 /// Timing annotation on a port, interface field, or `logic` signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimingExpr {
-    /// `(*)` dynamic timing.
-    Dynamic(Span),
-    /// `(expr)` single-cycle timing expression.
+    /// `(expr)` timing expression (`(t + 1)`, `(Dynamic(clk))`, ...).
     SingleCycle { expr: Box<Expr>, span: Span },
     /// Omitted (constant) timing, carrying a zero-length point span.
     Constant(Span),
@@ -235,7 +233,7 @@ pub enum TimingExpr {
 impl TimingExpr {
     pub fn span(&self) -> Span {
         match self {
-            Self::Dynamic(s) | Self::Constant(s) => *s,
+            Self::Constant(s) => *s,
             Self::SingleCycle { span, .. } => *span,
         }
     }
@@ -309,8 +307,9 @@ pub enum Stmt {
         body: Expr,
         span: Span,
     },
+    /// `seq <clock> { ... }`. The clock is any `Clock`-valued expression (`clk`, `t.clock`).
     Seq {
-        clock: Option<Ident>,
+        clock: Expr,
         body: Expr,
         span: Span,
     },

@@ -5,7 +5,7 @@ module Seq(t: Timing) {
   input b(t): Int(32),
   output out(t+1): Int(32),
 } {
-  seq {
+  seq t.clock {
     if sel {
       out = a;
     } else {

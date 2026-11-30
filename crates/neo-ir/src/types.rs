@@ -110,7 +110,6 @@ pub struct IrPort {
     pub signal: SignalId,
     pub name: String,
     pub dir: PortDir,
-    pub is_default_clock: bool,
 }
 
 /// Metadata recording how a Neo interface port was flattened into scalar ports.

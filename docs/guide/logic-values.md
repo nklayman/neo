@@ -56,20 +56,18 @@ To guarantee that `comb` blocks never infer latches, Neo enforces two rules:
 1. **Every branch assigns the same signals**: Each branch of an `if`, `case`, or `match` must assign exactly the same set of signals, and an `if` that assigns anything must have an `else`.
 2. **Write before read**: You can't read a signal and then assign it later in the same block.
 
-## Sequential Blocks (`seq` and `seq clk`)
+## Sequential Blocks (`seq c`)
 
-Use `seq` for edge-triggered flip-flop logic (similar to `always_ff @(posedge ...)`):
+Use `seq c` for edge-triggered flip-flop logic clocked by `c` (similar to `always_ff @(posedge c)`). The clock is any `Clock` value, usually a timing's clock (`t.clock`) or a `clk: Clock` parameter:
 
 ```neo
-seq {
+seq t.clock {
   if en {
     reg_out = next_val;
   }
   // Optional `else`: when omitted, `reg_out` holds its previous value.
 }
 ```
-
-To clock a sequential block with an explicit `Clock` port or wire instead of the default clock, pass the clock name after `seq`:
 
 ```neo
 seq fast_clk {
@@ -82,12 +80,12 @@ Key `seq` rules:
 
 - **Registers add one cycle**: Assigning a value with timing `t` inside `seq` produces a register output with timing `t + 1`, so the target must be declared with timing `t + 1`.
 - **Branches may hold**: Unlike `comb`, an `if` inside `seq` can omit `else`, and different branches can assign different registers. A register that isn't assigned keeps its previous value.
-- **Clock domains are checked**: Reading or writing a signal from a different clock domain inside `seq` is a compile-time error.
+- **Clock domains are checked**: Reading or writing a signal on a different clock inside `seq c` is a compile-time error.
 
 A `logic` declared *inside* a `seq` block is a combinational temporary, not a register: it adds no cycle of delay, so you can name intermediate results without adding pipeline stages. If such a temporary is only assigned in some branches, it is `0` when no branch assigns it.
 
 ```neo
-seq {
+seq t.clock {
   logic sum(t): Int(32) = a + b; // combinational, still timing `t`
   out = sum + c;                 // registered: `out` has timing `t + 1`
 }

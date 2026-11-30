@@ -248,13 +248,10 @@ impl<'a> ModuleEmitter<'a> {
         self.module
             .ports
             .iter()
-            .find(|p| p.is_default_clock)
-            .or_else(|| {
-                self.module.ports.iter().find(|p| {
-                    self.sig_map
-                        .get(&p.signal)
-                        .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
-                })
+            .find(|p| {
+                self.sig_map
+                    .get(&p.signal)
+                    .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
             })
             .map(|p| p.signal)
     }

@@ -729,6 +729,46 @@ impl Checker<'_> {
                 }
             }
 
+            MetaVal::Timing(t) => {
+                let FieldName::Named(ident) = field else {
+                    self.emit_error(
+                        "unknown_field",
+                        field.span(),
+                        "Numeric field access is not valid on `Timing`.",
+                    );
+                    return MetaVal::Invalid;
+                };
+                if ident.name != "clock" {
+                    self.emit_error(
+                        "unknown_field",
+                        ident.span,
+                        format!("`Timing` has no property named `{}`. Did you mean `clock`?", ident.name),
+                    );
+                    return MetaVal::Invalid;
+                }
+                match t.clock_domain() {
+                    Some(clock) => {
+                        let m = MetaVal::Clock(clock.clone());
+                        self.record_meta_val_hover(ident.span, &ident.name, &m);
+                        m
+                    }
+                    None => MetaVal::Invalid,
+                }
+            }
+
+            MetaVal::Clock(_) => {
+                let name = match field {
+                    FieldName::Named(ident) => ident.name.clone(),
+                    FieldName::Index(i, _) => i.to_string(),
+                };
+                self.emit_error(
+                    "unknown_field",
+                    field.span(),
+                    format!("`Clock` has no property named `{name}`."),
+                );
+                MetaVal::Invalid
+            }
+
             MetaVal::ModuleInst(inst) => {
                 let FieldName::Named(ident) = field else {
                     self.emit_error(
@@ -762,7 +802,6 @@ impl Checker<'_> {
                             ),
                         )
                     };
-                    info.clock_id = port.clock_id;
                     if !self.logic_ctx.in_assign_lhs {
                         self.check_seq_read_clock(&mut info, ident.span);
                     }
@@ -1232,11 +1271,6 @@ impl Checker<'_> {
                     info.read_path = val
                         .read_path
                         .map(|p| p.push(AssignStep::Field(ident.name.clone())));
-                    if info.ty == LogicTy::Clock
-                        && let Some(p) = info.effective_path().cloned()
-                    {
-                        info.clock_id = Some(self.derived_clock_id_for_path(&p));
-                    }
                     info.is_seq_local = val.is_seq_local;
                     let fty_str = self.format_ty(&info.ty);
                     let detail = self.format_logic_val_detail(&info.ty, &info.timing);
@@ -1719,6 +1753,25 @@ impl Checker<'_> {
             // Timing + UInt
             (MetaVal::Timing(t), MetaVal::UInt(n)) if op == Operator::Plus => {
                 MetaVal::Timing(t.add_cycles(&n))
+            }
+
+            // Clock == Clock, Clock != Clock (compile-time `Bool`, e.g. in `where` clauses)
+            (MetaVal::Clock(a), MetaVal::Clock(b)) if matches!(op, Operator::Eq | Operator::Ne) => {
+                let eq = match (&a, &b) {
+                    (ClockDomain::Clock { expr: ea, .. }, ClockDomain::Clock { expr: eb, .. }) => {
+                        if ClockDomain::compatible(&a, &b) {
+                            self.ctx.bool_val(true)
+                        } else {
+                            ea.eq(eb)
+                        }
+                    }
+                    _ => self.ctx.bool_val(true),
+                };
+                if op == Operator::Eq {
+                    MetaVal::Bool(eq.simplify())
+                } else {
+                    MetaVal::Bool(eq.not().simplify())
+                }
             }
 
             // Hardware LogicVal binary ops
@@ -2784,14 +2837,11 @@ impl Checker<'_> {
                     let t = self.resolve_timing_expr(timing, scope);
                     let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
                     let param_sid = self.fresh_signal_id();
-                    let mut val_info = LogicValInfo::rvalue_with_path(
+                    let val_info = LogicValInfo::rvalue_with_path(
                         lty.clone(),
                         t.clone(),
                         AssignPath::signal(param_sid, name.name.clone()),
                     );
-                    if lty == LogicTy::Clock {
-                        val_info.clock_id = Some(self.fresh_clock_id(name.name.clone()));
-                    }
                     let meta = MetaVal::LogicVal(val_info);
                     self.record_meta_val_hover(name.span, &name.name, &meta);
                     self.record_dot_target(name.span, &meta);
@@ -3061,9 +3111,6 @@ impl Checker<'_> {
     }
 
     pub(crate) fn check_seq_read_clock(&mut self, lv: &mut LogicValInfo, span: Span) {
-        if lv.ty == LogicTy::Clock {
-            return;
-        }
         let Some(ref seq_clk) = self.logic_ctx.active_seq_clock else {
             return;
         };

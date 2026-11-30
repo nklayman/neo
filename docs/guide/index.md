@@ -19,7 +19,7 @@ module PipelinedAdd(t: Timing) {
   input b(t): Int(32),
   output sum(t + 1): Int(32),
 } {
-  seq {
+  seq t.clock {
     sum = a + b;
   }
 }

@@ -436,7 +436,7 @@ module EnumAndSingleSelect(t: Timing) {
     // Wrap layout (LSB-first): bit 0 = e (ZeroOnly, width 1), bits [8:1] = x (Int(8)) -> 9 bits total.
     // Array(Wrap, 2): [8:0] = arr_wrap[0], [17:9] = arr_wrap[1] -> 18 bits total.
     let tb = r#"
-module tb;
+module tb ;
   logic [17:0] arr_wrap;
   logic [7:0]  arr1;
   logic [8:0]  out_wrap;
@@ -830,7 +830,7 @@ endmodule
 
 #[test]
 fn sim_sequential_hold_seq_local_reg_and_custom_clock() {
-    // Part A: Default-clock seq with optional-else hold, seq-local comb wire, and Reg(d)
+    // Part A: `seq t.clock` with optional-else hold, seq-local comb wire, and Reg(d)
     let src_default_clk = r#"
 @top
 module SeqDefaultClk(t: Timing) {
@@ -841,7 +841,7 @@ module SeqDefaultClk(t: Timing) {
   output q_reg(t + 1): Int(8),
 } {
   assign q_reg = Reg(d);
-  seq {
+  seq t.clock {
     logic tmp(t): Int(8) = d + 1#8;
     q_local = tmp;
     if en {
@@ -853,7 +853,7 @@ module SeqDefaultClk(t: Timing) {
 
     let tb_default_clk = r#"
 module tb;
-  logic       __defaultClock;
+  logic       t_clk;
   logic       en;
   logic [7:0] d;
   logic [7:0] q_hold;
@@ -861,7 +861,7 @@ module tb;
   logic [7:0] q_reg;
 
   SeqDefaultClk dut (
-    .__defaultClock(__defaultClock),
+    .t_clk(t_clk),
     .en(en),
     .d(d),
     .q_hold(q_hold),
@@ -871,14 +871,14 @@ module tb;
 
   task tick;
     begin
-      #5; __defaultClock = 1'b1;
-      #5; __defaultClock = 1'b0;
+      #5; t_clk = 1'b1;
+      #5; t_clk = 1'b0;
       #1;
     end
   endtask
 
   initial begin
-    __defaultClock = 1'b0;
+    t_clk = 1'b0;
 
     // Cycle 1: en=1, d=10 -> q_hold=10, q_local=11 (same edge!), q_reg=10
     en = 1'b1; d = 8'd10;
@@ -909,11 +909,10 @@ endmodule
 
     diff_sim(src_default_clk, "SeqDefaultClk", tb_default_clk);
 
-    // Part B: Custom-clock seq my_clk (must NOT have __defaultClock port!)
+    // Part B: `seq my_clk` on a `Clock` parameter
     let src_custom_clk = r#"
 @top
-module SeqCustomClk {
-  input my_clk(*): Clock,
+module SeqCustomClk(my_clk: Clock) {
   input d(Dynamic(my_clk)): Int(8),
   output q(Dynamic(my_clk)): Int(8),
 } {
@@ -924,15 +923,13 @@ module SeqCustomClk {
 "#;
 
     let (design, sv, firrtl) = compile_neo(src_custom_clk);
-    assert!(
-        design
-            .modules
-            .iter()
-            .all(|m| !m.ports.iter().any(|p| p.is_default_clock)),
-        "SeqCustomClk must NOT have __defaultClock port"
+    assert_eq!(
+        design.modules[0].ports.first().map(|p| p.name.as_str()),
+        Some("my_clk"),
+        "SeqCustomClk's only clock port is `my_clk`"
     );
-    assert!(!sv.contains("__defaultClock"));
-    assert!(!firrtl.contains("__defaultClock"));
+    assert!(!sv.contains("t_clk"));
+    assert!(!firrtl.contains("t_clk"));
 
     let tb_custom_clk = r#"
 module tb;
@@ -975,7 +972,7 @@ fn sim_hierarchy_imports_and_interface_passthrough() {
 
     // Part A: imports/src/main.neo (AluOp: Add = 0, Sub = 1; Pair { a: Int(32), b: Int(32) })
     let imports_tb = r#"
-module tb;
+module tb ;
   logic [63:0] pair;
   logic        op;
   logic [31:0] out;
@@ -1129,7 +1126,7 @@ module SeqLocalCond(t: Timing) {
   output o_init(t + 1): Int(8),
   output o_case(t + 1): Int(8),
 } {
-  seq {
+  seq t.clock {
     logic tmp(t): Int(8);
     if c {
       tmp = a + 1#8;
@@ -1161,7 +1158,7 @@ module SeqLocalCond(t: Timing) {
 
     let tb = r#"
 module tb;
-  logic       __defaultClock;
+  logic       t_clk;
   logic       c;
   logic [1:0] sel;
   logic [7:0] a, b;
@@ -1171,7 +1168,7 @@ module tb;
   integer i;
 
   SeqLocalCond dut (
-    .__defaultClock(__defaultClock),
+    .t_clk(t_clk),
     .c(c), .sel(sel), .a(a), .b(b),
     .o_ifelse(o_ifelse),
     .o_single(o_single),
@@ -1181,14 +1178,14 @@ module tb;
 
   task tick;
     begin
-      #5; __defaultClock = 1'b1;
-      #5; __defaultClock = 1'b0;
+      #5; t_clk = 1'b1;
+      #5; t_clk = 1'b0;
       #1;
     end
   endtask
 
   initial begin
-    __defaultClock = 1'b0;
+    t_clk = 1'b0;
     rng = 32'hCAFEBABE;
 
     for (i = 0; i < 40; i = i + 1) begin
@@ -1404,52 +1401,18 @@ endmodule
 }
 
 #[test]
-fn sim_clock_order_branch_locals_and_wildcard_priority() {
+fn sim_branch_locals_and_wildcard_priority() {
     let src = r#"
-struct ClkBundle {
-  clk: Clock,
-  tag: Bits(1),
-}
-
 @top
-module HardeningCombo {
-  input clk_in: Clock,
-  input clk_bundle: ClkBundle,
-  input bit_clk: Bits(1),
+module HardeningCombo(clk_in: Clock) {
   input en(Dynamic(clk_in)): Bits(1),
-  input sel(*): Bits(2),
+  input sel(Dynamic(clk_in)): Bits(2),
   input x(Dynamic(clk_in)): Int(8),
-  input x_b(Dynamic(clk_bundle.clk)): Int(8),
-  input x_c(Dynamic(bit_clk.castTo(Clock))): Int(8),
-  input x_w(*): Int(8),
-  output tag_out(*): Bits(1),
-  output reg_order(Dynamic(clk_in)): Int(8),
-  output reg_bundle(Dynamic(clk_bundle.clk)): Int(8),
-  output reg_cast(Dynamic(bit_clk.castTo(Clock))): Int(8),
+  input x_w(Dynamic(clk_in)): Int(8),
   output branch_out(Dynamic(clk_in)): Int(8),
-  output wild_out(*): Int(8),
+  output wild_out(Dynamic(clk_in)): Int(8),
 } {
-  assign tag_out = clk_bundle.tag;
-
-  // 1. Register declared BEFORE internal clock wire alias (used to trigger firtool use-before-decl).
-  logic r_ord(Dynamic(clk_in)): Int(8);
-  logic c_alias: Clock = clk_in;
-  seq c_alias {
-    r_ord = x;
-  }
-  assign reg_order = r_ord;
-
-  // 2. seq over non-signal Clock slice and castTo(Clock) (used to fail elab or IR verification).
-  let bclk = clk_bundle.clk;
-  seq bclk {
-    reg_bundle = x_b + 1#8;
-  }
-  let cclk = bit_clk.castTo(Clock);
-  seq cclk {
-    reg_cast = x_c + 2#8;
-  }
-
-  // 3. Asymmetric branch-local logic wires inside seq (used to infer Verilator LATCH).
+  // 1. Asymmetric branch-local logic wires inside seq (used to infer Verilator LATCH).
   seq clk_in {
     if en {
       logic t1(Dynamic(clk_in)): Int(8) = x + 1#8;
@@ -1460,7 +1423,7 @@ module HardeningCombo {
     }
   }
 
-  // 4. Non-trailing wildcard in case (arms after `_` must stay shadowed).
+  // 2. Non-trailing wildcard in case (arms after `_` must stay shadowed).
   assign wild_out = case sel {
     1#2 => x_w + 10#8,
     _ => x_w + 20#8,
@@ -1470,36 +1433,26 @@ module HardeningCombo {
 "#;
 
     let tb = r#"
-module tb;
-  logic clk_in, bit_clk, en, tag_out;
-  logic [1:0] clk_bundle, sel;
+module tb ;
+  logic clk_in, en;
+  logic [1:0] sel;
   logic [7:0] x;
-  logic [7:0] reg_order, reg_bundle, reg_cast, branch_out, wild_out;
+  logic [7:0] branch_out, wild_out;
   integer i;
   logic [7:0] exp_wild, exp_branch;
 
   HardeningCombo dut (
     .clk_in(clk_in),
-    .clk_bundle(clk_bundle),
-    .bit_clk(bit_clk),
     .en(en),
     .sel(sel),
     .x(x),
-    .x_b(x),
-    .x_c(x),
     .x_w(x),
-    .tag_out(tag_out),
-    .reg_order(reg_order),
-    .reg_bundle(reg_bundle),
-    .reg_cast(reg_cast),
     .branch_out(branch_out),
     .wild_out(wild_out)
   );
 
   initial begin
     clk_in = 0;
-    clk_bundle = 2'b00;
-    bit_clk = 0;
     en = 0;
     sel = 2'd0;
     x = 8'd0;
@@ -1509,37 +1462,22 @@ module tb;
       x = 8'd10 + i[7:0];
       en = i[0];
       sel = i[1:0];
-      clk_bundle = {i[0], 1'b0};
       #1;
-
-      if (tag_out !== i[0])
-        $display("FAIL tag_out i=%0d got=%b", i, tag_out);
 
       exp_wild = (sel == 2'd1) ? (x + 8'd10) : (x + 8'd20);
       if (wild_out !== exp_wild)
         $display("FAIL wild i=%0d sel=%0d got=%0d exp=%0d", i, sel, wild_out, exp_wild);
 
-      // Pulse all clocks.
       clk_in = 1;
-      clk_bundle = {i[0], 1'b1};
-      bit_clk = 1;
       #1;
       clk_in = 0;
-      clk_bundle = {i[0], 1'b0};
-      bit_clk = 0;
       #1;
 
       exp_branch = en ? (x + 8'd1) : (x + 8'd2);
-      if (reg_order !== x)
-        $display("FAIL reg_order i=%0d got=%0d exp=%0d", i, reg_order, x);
-      if (reg_bundle !== (x + 8'd1))
-        $display("FAIL reg_bundle i=%0d got=%0d exp=%0d", i, reg_bundle, x + 8'd1);
-      if (reg_cast !== (x + 8'd2))
-        $display("FAIL reg_cast i=%0d got=%0d exp=%0d", i, reg_cast, x + 8'd2);
       if (branch_out !== exp_branch)
         $display("FAIL branch_out i=%0d got=%0d exp=%0d", i, branch_out, exp_branch);
 
-      $display("H %0d %b %h %h %h %h %h", i, tag_out, reg_order, reg_bundle, reg_cast, branch_out, wild_out);
+      $display("H %0d %h %h", i, branch_out, wild_out);
     end
 
     $display("PASS");
@@ -1634,7 +1572,7 @@ module ChainedLhs(t1: Timing, t2: Timing) {
 "#;
 
     let tb = r#"
-module tb;
+module tb ;
   logic [3:0] val, nval;
   logic [1:0] hi, mid, passthru;
   logic [7:0] out, rev_out;
@@ -1752,7 +1690,7 @@ module MixedSliceRegs(t: Timing) {
   // Overlapping conditional sequential writes to upper nibble:
   // when en=1, writes out{7:4} = a; when en=0, updates out{7:6} = b and holds out{5:4}!
   // Also reads out{7:4} on RHS in seq, which must read the promoted Regs directly.
-  seq {
+  seq t.clock {
     if en {
       out{7:4} = a;
     } else {
@@ -1770,7 +1708,7 @@ module MixedSliceRegs(t: Timing) {
 "#;
 
     let tb = r#"
-module tb;
+module tb ;
   logic clock, en, sel;
   logic [3:0] lo, a, obs, case_out;
   logic [1:0] b;
@@ -1779,7 +1717,7 @@ module tb;
   integer i;
 
   MixedSliceRegs dut (
-    .__defaultClock(clock),
+    .t_clk(clock),
     .en(en),
     .sel(sel),
     .lo(lo),

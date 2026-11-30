@@ -22,7 +22,6 @@ If a declaration passes `neo check` with no errors, **every** valid instantiatio
 - `.castTo(T)` requires both types to have the exact same total bit width.
 - Direct or mutual recursion in struct getters, types, or modules is rejected.
 - Enums must be non-empty, have unique variant values, and fit in a 64-bit unsigned integer.
-- User declarations cannot shadow the reserved `__defaultClock` identifier.
 
 ### 3. Array & Bit-Select Bounds
 
@@ -43,7 +42,9 @@ If a declaration passes `neo check` with no errors, **every** valid instantiatio
 - Assignments must follow Neo's timing rules (`Constant <= SingleCycle <= Dynamic`).
 - Assigning a `Dynamic` value to a `SingleCycle` target is rejected.
 - Cross-domain reads and writes between incompatible clocks are rejected. See [Timing & Clock Domains](/language-reference/timing).
-- A module instance's `Timing` arguments must all be on the same clock, which becomes that instance's default clock.
+- Every register runs on a named clock: `seq c { ... }` names it, and `Reg(x)` uses `x`'s clock (`Reg` of a constant is rejected).
+- Different timing and clock parameters are different clocks unless a `where` clause relates them (`where tb: tb.clock == ta.clock`). These clauses are checked at every instantiation.
+- Generated clock port names (`clk`, `t_clk`) must not collide with the module's ports.
 
 ### 6. `match` and `case` Exhaustiveness
 
