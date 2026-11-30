@@ -15,6 +15,7 @@ pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     finished: bool,
 }
 
@@ -148,41 +149,49 @@ where
             return f(ctx);
         }
 
-        // Reset `finished = false` for this scoped watcher and guarantee notification on exit/panic.
-        if let Ok(mut st) = token.signal.0.lock() {
-            st.finished = false;
+        #[cfg(target_arch = "wasm32")]
+        {
+            f(ctx)
         }
-        struct FinishGuard<'a>(&'a (Mutex<CancelState>, Condvar));
-        impl Drop for FinishGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut st) = self.0.0.lock() {
-                    st.finished = true;
-                    self.0.1.notify_all();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Reset `finished = false` for this scoped watcher and guarantee notification on exit/panic.
+            if let Ok(mut st) = token.signal.0.lock() {
+                st.finished = false;
+            }
+            struct FinishGuard<'a>(&'a (Mutex<CancelState>, Condvar));
+            impl Drop for FinishGuard<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut st) = self.0.0.lock() {
+                        st.finished = true;
+                        self.0.1.notify_all();
+                    }
                 }
             }
-        }
 
-        let handle = raw_ctx.handle();
-        let signal = Arc::clone(&token.signal);
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let Ok(mut st) = signal.0.lock() else {
-                    return;
-                };
-                while !st.cancelled && !st.finished {
-                    st = match signal.1.wait(st) {
-                        Ok(guard) => guard,
-                        Err(_) => return,
+            let handle = raw_ctx.handle();
+            let signal = Arc::clone(&token.signal);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let Ok(mut st) = signal.0.lock() else {
+                        return;
                     };
-                }
-                if st.cancelled {
-                    handle.interrupt();
-                }
-            });
+                    while !st.cancelled && !st.finished {
+                        st = match signal.1.wait(st) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    if st.cancelled {
+                        handle.interrupt();
+                    }
+                });
 
-            let _finish_guard = FinishGuard(&token.signal);
-            f(ctx)
-        })
+                let _finish_guard = FinishGuard(&token.signal);
+                f(ctx)
+            })
+        }
     })
 }
 

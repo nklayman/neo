@@ -48,12 +48,14 @@ impl WorkspaceIndex {
         self.roots_scanned = false;
     }
 
-    /// Ensures all `.neo` files under `roots` are indexed (skips disk walk if already scanned).
+    /// Ensures all `.neo` files under `roots` are indexed (skips disk walk if already scanned
+    /// or when physical filesystem access is disabled).
     pub(crate) fn ensure_scanned(
         &mut self,
         roots: &[PathBuf],
         open_docs: &HashMap<PathBuf, String>,
         overlay_texts: &HashMap<PathBuf, String>,
+        use_physical_fs: bool,
         canonicalize: impl Fn(&Path) -> PathBuf,
     ) {
         for (key, uri) in open_docs {
@@ -62,7 +64,7 @@ impl WorkspaceIndex {
             }
         }
 
-        if self.roots_scanned || roots.is_empty() {
+        if !use_physical_fs || cfg!(target_arch = "wasm32") || self.roots_scanned || roots.is_empty() {
             return;
         }
 
@@ -80,6 +82,11 @@ impl WorkspaceIndex {
         }
         self.files.retain(|k, _| live_keys.contains(k));
         self.roots_scanned = true;
+    }
+
+    /// Returns an iterator over all indexed file paths.
+    pub(crate) fn file_paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
     }
 
     /// Updates or inserts a single file into the index (no-op if content hash is unchanged).

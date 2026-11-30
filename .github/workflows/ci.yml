@@ -68,14 +68,43 @@ jobs:
         run: npm test
 
   docs:
-    name: Documentation Site Build
+    name: Documentation Site & WASM Playground Build
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: docs
+    env:
+      Z3_VERSION: "5.4.1"
+      EMSDK_VERSION: "7.0.1"
+      Z3_OUT_DIR: /home/runner/.cache/neo-wasm-z3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-unknown-emscripten)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-emscripten
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+
+      - name: Cache Emscripten single-threaded libz3.a
+        id: cache-z3
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.Z3_OUT_DIR }}
+          key: wasm-z3-${{ runner.os }}-z3-${{ env.Z3_VERSION }}-emsdk-${{ env.EMSDK_VERSION }}-${{ hashFiles('scripts/build-wasm-z3.sh') }}
+
+      - name: Install Ninja (on Z3 cache miss)
+        if: steps.cache-z3.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build Neo WASM bundle (compiler + LSP + Z3)
+        run: ./scripts/build-wasm.sh
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -86,6 +115,8 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+        working-directory: docs
 
       - name: Build VitePress docs
         run: npm run build
+        working-directory: docs

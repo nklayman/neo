@@ -1,0 +1,24 @@
+[package]
+name = "neo-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "neo_wasm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "neo_wasm"
+path = "src/bin/neo_wasm.rs"
+
+[dependencies]
+neo-diag.workspace = true
+neo-workspace.workspace = true
+neo-check.workspace = true
+neo-elab.workspace = true
+neo-ir.workspace = true
+neo-sv.workspace = true
+neo-firrtl.workspace = true
+neo-lsp.workspace = true
+serde.workspace = true
+serde_json.workspace = true

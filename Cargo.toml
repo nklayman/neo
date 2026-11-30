@@ -11,6 +11,7 @@ members = [
     "crates/neo-sv",
     "crates/neo-firrtl",
     "crates/neo-lsp",
+    "crates/neo-wasm",
     "crates/neo-cli",
 ]
 

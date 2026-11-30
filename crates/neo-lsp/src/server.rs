@@ -55,9 +55,10 @@ pub(crate) struct LastGoodDotCache {
     pub(crate) dot_targets: Vec<DotTargetInfo>,
 }
 
-pub(crate) struct LspServer<W: Write> {
+pub(crate) struct LspServer<W: Write, P: SourceProvider = PhysicalSourceProvider> {
     pub(crate) writer: W,
-    pub(crate) provider: OverlaySourceProvider<PhysicalSourceProvider>,
+    pub(crate) provider: OverlaySourceProvider<P>,
+    pub(crate) use_physical_fs: bool,
     pub(crate) workspace: Workspace,
     pub(crate) workspace_roots: Vec<PathBuf>,
     pub(crate) open_docs: HashMap<PathBuf, String>,
@@ -79,11 +80,28 @@ pub(crate) struct LspServer<W: Write> {
     pub(crate) should_exit: bool,
 }
 
-impl<W: Write> LspServer<W> {
+impl<W: Write> LspServer<W, PhysicalSourceProvider> {
     pub(crate) fn new(writer: W) -> Self {
+        Self::with_provider(
+            writer,
+            PhysicalSourceProvider::new(),
+            CheckWorker::spawn(),
+            true,
+        )
+    }
+}
+
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
+    pub(crate) fn with_provider(
+        writer: W,
+        base_provider: P,
+        worker: CheckWorker,
+        use_physical_fs: bool,
+    ) -> Self {
         Self {
             writer,
-            provider: OverlaySourceProvider::new(PhysicalSourceProvider::new()),
+            provider: OverlaySourceProvider::new(base_provider),
+            use_physical_fs,
             workspace: Workspace::new(),
             workspace_roots: Vec::new(),
             open_docs: HashMap::new(),
@@ -93,7 +111,7 @@ impl<W: Write> LspServer<W> {
             last_good_dots: HashMap::new(),
             live_spans: LiveSpanRegistry::default(),
             workspace_index: WorkspaceIndex::default(),
-            worker: CheckWorker::spawn(),
+            worker,
             pending_jobs: HashMap::new(),
             check_options: CheckOptions::default(),
             inlay_hints_enabled: true,
@@ -586,8 +604,8 @@ impl<W: Write> LspServer<W> {
     }
 }
 
-pub(crate) fn canonical_key_with_provider(
-    provider: &OverlaySourceProvider<PhysicalSourceProvider>,
+pub(crate) fn canonical_key_with_provider<P: SourceProvider>(
+    provider: &OverlaySourceProvider<P>,
     path: &Path,
 ) -> PathBuf {
     if let Some(canon) = provider.canonicalize(path) {

@@ -10,6 +10,7 @@ use lsp_types::{
 };
 use neo_diag::{FileId, Span};
 use neo_syntax::Keyword;
+use neo_workspace::SourceProvider;
 use serde::Deserialize;
 
 use crate::convert::{
@@ -49,7 +50,7 @@ fn span_match_key(span: Span, offset: usize) -> (usize, usize) {
     (usize::from(offset == span.end), span.len())
 }
 
-impl<W: Write> LspServer<W> {
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_definition(
         &mut self,
         params: TextDocumentPositionParams,

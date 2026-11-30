@@ -10,14 +10,14 @@ use lsp_types::{
 };
 use neo_check::{CheckedProgram, check_program_with_options};
 use neo_diag::{FileId, Span};
-use neo_workspace::MANIFEST_FILE_NAME;
+use neo_workspace::{MANIFEST_FILE_NAME, SourceProvider};
 
 use crate::server::{
     LastGoodDotCache, LspServer, build_cached_check, canonical_key_with_provider,
 };
 use crate::uri::{lsp_uri_to_path, path_to_uri, uri_to_path};
 
-impl<W: Write> LspServer<W> {
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_did_open_raw(&mut self, uri: String, text: String) -> io::Result<()> {
         let Some(path) = lsp_uri_to_path(&uri) else {
             return Ok(());
@@ -86,9 +86,9 @@ impl<W: Write> LspServer<W> {
         self.cached_checks.remove(&key);
         self.last_good_dots.remove(&key);
         self.workspace.invalidate(&key);
-        if let Ok(disk_text) = std::fs::read_to_string(&key) {
+        if let Some(base_text) = self.provider.read_to_string(&key) {
             self.workspace_index
-                .upsert_file(key.clone(), path_to_uri(&key), &disk_text);
+                .upsert_file(key.clone(), path_to_uri(&key), &base_text);
         } else {
             self.workspace_index.remove_file(&key);
         }
@@ -177,7 +177,7 @@ impl<W: Write> LspServer<W> {
                 self.workspace_index.remove_file(&key);
                 self.cached_checks.remove(&key);
             } else if !is_open
-                && let Ok(disk_text) = std::fs::read_to_string(&key)
+                && let Some(disk_text) = self.provider.read_to_string(&key)
             {
                 self.workspace_index
                     .upsert_file(key.clone(), path_to_uri(&key), &disk_text);
@@ -311,10 +311,12 @@ impl<W: Write> LspServer<W> {
 
     pub(crate) fn ensure_workspace_dependents_checked(&mut self, target_key: &Path, def_span: Span) {
         let provider = &self.provider;
+        let use_physical_fs = self.use_physical_fs;
         self.workspace_index.ensure_scanned(
             &self.workspace_roots,
             &self.open_docs,
             &self.overlay_texts,
+            use_physical_fs,
             |p| canonical_key_with_provider(provider, p),
         );
 

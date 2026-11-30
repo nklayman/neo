@@ -7,6 +7,7 @@ use lsp_types::{
 };
 use neo_diag::FileId;
 use neo_syntax::{SourceFileAst, Symbol, TokenKind, TopLevelItem, lex};
+use neo_workspace::SourceProvider;
 
 use crate::convert::offset_from_position;
 use crate::server::LspServer;
@@ -47,7 +48,7 @@ pub(crate) struct CallContext {
     pub(crate) active_parameter: u32,
 }
 
-impl<W: Write> LspServer<W> {
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_signature_help(
         &mut self,
         params: TextDocumentPositionParams,

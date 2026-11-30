@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use lsp_types::notification::{Notification as LspNotification, PublishDiagnostics};
 use lsp_types::{Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, NumberOrString};
 use neo_diag::{Diagnostic, FileId, Span};
-use neo_workspace::LoadedProgram;
+use neo_workspace::{LoadedProgram, SourceProvider};
 use serde_json::json;
 
 use crate::convert::{location, range_from_span, severity_to_lsp};
@@ -13,7 +13,7 @@ use crate::server::{LspServer, build_cached_check};
 use crate::uri::path_to_uri;
 use crate::worker::CheckOutput;
 
-impl<W: Write> LspServer<W> {
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn apply_check_output(&mut self, output: CheckOutput) -> io::Result<()> {
         let CheckOutput {
             epoch,

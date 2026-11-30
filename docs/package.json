@@ -2,9 +2,14 @@
   "scripts": {
     "dev": "vitepress dev",
     "build": "vitepress build",
-    "preview": "vitepress preview"
+    "preview": "vitepress preview",
+    "build:wasm": "bash ../scripts/build-wasm.sh",
+    "generate:examples": "node ../scripts/generate-playground-examples.mjs"
   },
   "devDependencies": {
     "vitepress": "^1.6.4"
+  },
+  "dependencies": {
+    "monaco-editor": "^0.58.0"
   }
 }

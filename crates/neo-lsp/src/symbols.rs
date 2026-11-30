@@ -6,12 +6,13 @@ use lsp_types::{
 };
 use neo_diag::{SourceFile, Span};
 use neo_syntax::{ModuleIo, ParamBlock, SourceFileAst, Stmt, TopLevelItem};
+use neo_workspace::SourceProvider;
 
 use crate::convert::{location, range_from_span};
 use crate::server::{LspServer, canonical_key_with_provider};
 use crate::uri::lsp_uri_to_path;
 
-impl<W: Write> LspServer<W> {
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_document_symbol(
         &mut self,
         params: DocumentSymbolParams,
@@ -48,10 +49,12 @@ impl<W: Write> LspServer<W> {
     ) -> Vec<SymbolInformation> {
         let query = params.query.to_ascii_lowercase();
         let provider = &self.provider;
+        let use_physical_fs = self.use_physical_fs;
         self.workspace_index.ensure_scanned(
             &self.workspace_roots,
             &self.open_docs,
             &self.overlay_texts,
+            use_physical_fs,
             |p| canonical_key_with_provider(provider, p),
         );
         self.workspace_index.query_symbols(&query)

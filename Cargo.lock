@@ -293,6 +293,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-wasm"
+version = "0.1.0"
+dependencies = [
+ "neo-check",
+ "neo-diag",
+ "neo-elab",
+ "neo-firrtl",
+ "neo-ir",
+ "neo-lsp",
+ "neo-sv",
+ "neo-workspace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "neo-workspace"
 version = "0.1.0"
 dependencies = [

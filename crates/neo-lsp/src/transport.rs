@@ -230,7 +230,7 @@ fn is_superseded_did_change(msg: &Message, queue: &VecDeque<IncomingMessage>) ->
 }
 
 /// Reads a single `Content-Length`-framed JSON-RPC payload with [`MAX_LSP_MESSAGE_BYTES`] guard.
-fn read_lsp_payload<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_lsp_payload<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
     let mut saw_header = false;
     let mut line = String::new();
@@ -298,7 +298,7 @@ fn write_parse_error<W: Write>(writer: &mut W, err: String) -> io::Result<()> {
     writer.flush()
 }
 
-fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
+pub(crate) fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {

@@ -71,7 +71,7 @@ fn is_valid_import_segment(name: &str) -> bool {
     is_valid_neo_ident(name) && !matches!(name, "self" | "super")
 }
 
-impl<W: Write> LspServer<W> {
+impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_completion(
         &mut self,
         params: TextDocumentPositionParams,
@@ -164,10 +164,16 @@ impl<W: Write> LspServer<W> {
         if let Some((dir_path, allow_self, allow_super)) =
             resolve_import_dir(current_file_path, root_dir, segments, &self.provider)
         {
+            let known_paths = self
+                .overlay_texts
+                .keys()
+                .map(PathBuf::as_path)
+                .chain(self.workspace_index.file_paths());
             for item in list_module_dir_completions(
                 &dir_path,
                 Some(&canon_current),
-                self.overlay_texts.keys().map(PathBuf::as_path),
+                known_paths,
+                self.use_physical_fs,
             ) {
                 if seen.insert(item.label.clone()) {
                     items.push(item);
@@ -419,8 +425,14 @@ fn list_module_dir_completions<'a>(
     dir: &Path,
     current_file: Option<&Path>,
     overlay_paths: impl IntoIterator<Item = &'a Path>,
+    use_physical_fs: bool,
 ) -> Vec<CompletionItem> {
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical_path(dir));
+    let allow_fs = use_physical_fs && !cfg!(target_arch = "wasm32");
+    let canon_dir = if allow_fs {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical_path(dir))
+    } else {
+        normalize_lexical_path(dir)
+    };
     let mut entries: HashMap<String, CompletionItem> = HashMap::new();
     let mut add = |name: &str, detail: &str, overwrite: bool| {
         let item = || completion_item(name, CompletionItemKind::MODULE, Some(detail.to_string()));
@@ -431,7 +443,7 @@ fn list_module_dir_completions<'a>(
         }
     };
 
-    if let Ok(read_dir) = std::fs::read_dir(&canon_dir) {
+    if allow_fs && let Ok(read_dir) = std::fs::read_dir(&canon_dir) {
         for p in read_dir.filter_map(|e| e.ok().map(|de| de.path())) {
             let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;

@@ -19,5 +19,5 @@ features:
   - title: Instant Static Verification
     details: Check parameter invariants, bit widths, array bounds, single-assignment rules, pipeline timing, clock domains, and pattern exhaustiveness across every valid parameter combination—right in your editor.
   - title: Clean Hardware Output
-    details: Compile verified designs to readable SystemVerilog, FIRRTL, or ROHD wrappers that drop straight into your existing simulation and synthesis flows.
+    details: Compile verified designs to readable SystemVerilog or FIRRTL that drop straight into your existing simulation and synthesis flows.
 ---

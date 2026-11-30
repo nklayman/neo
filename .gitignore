@@ -4,3 +4,4 @@ examples/**/*.fir
 .vscode/svlangserver
 vscode-extension/node_modules/
 vscode-extension/out/
+docs/public/wasm/

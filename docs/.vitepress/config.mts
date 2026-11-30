@@ -5,6 +5,11 @@ import neoSyntax from "../../vscode-extension/syntaxes/neo.tmLanguage.json"
 export default defineConfig({
   title: "Neo HDL",
   description: "A modern HDL for building hardware you can trust",
+  vite: {
+    worker: {
+      format: 'es'
+    }
+  },
   markdown: {
     languages: [neoSyntax]
   },

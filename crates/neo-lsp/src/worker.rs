@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use neo_check::{CancelToken, CheckOptions, CheckedProgram, check_program_cancellable};
+use neo_check::{
+    CancelToken, CheckOptions, CheckedProgram, check_program_cancellable,
+    check_program_with_options,
+};
 use neo_workspace::{LoadedProgram, ProjectConfig};
 
 /// Background job submitted to [`CheckWorker`].
@@ -27,18 +30,25 @@ pub(crate) struct CheckOutput {
     pub(crate) checked: Option<CheckedProgram>,
 }
 
-/// Dedicated background checker worker thread with per-file epoch superseding and mid-solve
-/// `Z3_interrupt` cancellation.
-///
-/// Offloads Z3-backed checking off the LSP JSON-RPC dispatch thread so edits immediately interrupt
-/// stale in-flight Z3 queries and requests can honor `$/cancelRequest`.
+enum WorkerMode {
+    Threaded {
+        job_tx: Option<mpsc::Sender<CheckJob>>,
+        res_rx: mpsc::Receiver<CheckOutput>,
+        latest_epochs: Arc<Mutex<HashMap<PathBuf, u64>>>,
+        active_tokens: Arc<Mutex<HashMap<PathBuf, CancelToken>>>,
+        next_epoch: AtomicU64,
+        handle: Option<JoinHandle<()>>,
+    },
+    Sync {
+        results: VecDeque<CheckOutput>,
+        next_epoch: u64,
+    },
+}
+
+/// Checker worker supporting both threaded background execution (native LSP over stdio)
+/// and synchronous single-threaded execution (in-memory sessions / WASM).
 pub(crate) struct CheckWorker {
-    job_tx: Option<mpsc::Sender<CheckJob>>,
-    res_rx: mpsc::Receiver<CheckOutput>,
-    latest_epochs: Arc<Mutex<HashMap<PathBuf, u64>>>,
-    active_tokens: Arc<Mutex<HashMap<PathBuf, CancelToken>>>,
-    next_epoch: AtomicU64,
-    handle: Option<JoinHandle<()>>,
+    mode: WorkerMode,
 }
 
 impl CheckWorker {
@@ -81,83 +91,163 @@ impl CheckWorker {
             .expect("spawn neo-lsp-checker worker thread");
 
         Self {
-            job_tx: Some(job_tx),
-            res_rx,
-            latest_epochs,
-            active_tokens,
-            next_epoch: AtomicU64::new(1),
-            handle: Some(handle),
+            mode: WorkerMode::Threaded {
+                job_tx: Some(job_tx),
+                res_rx,
+                latest_epochs,
+                active_tokens,
+                next_epoch: AtomicU64::new(1),
+                handle: Some(handle),
+            },
+        }
+    }
+
+    /// Creates a synchronous single-threaded worker that runs checks inline during [`Self::submit`]
+    /// without spawning an OS thread (safe for `wasm32` and deterministic in-memory sessions).
+    pub(crate) fn new_sync() -> Self {
+        Self {
+            mode: WorkerMode::Sync {
+                results: VecDeque::new(),
+                next_epoch: 1,
+            },
         }
     }
 
     /// Submits a new check job for `key`, immediately cancelling any in-flight or queued check
     /// for the same file via its [`CancelToken`].
     pub(crate) fn submit(
-        &self,
+        &mut self,
         key: PathBuf,
         config: ProjectConfig,
         program: LoadedProgram,
         check_options: CheckOptions,
     ) -> u64 {
-        let epoch = self.next_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut map) = self.latest_epochs.lock() {
-            map.insert(key.clone(), epoch);
+        match &mut self.mode {
+            WorkerMode::Threaded {
+                job_tx,
+                latest_epochs,
+                active_tokens,
+                next_epoch,
+                ..
+            } => {
+                let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut map) = latest_epochs.lock() {
+                    map.insert(key.clone(), epoch);
+                }
+                let cancel = CancelToken::new();
+                if let Ok(mut tokens) = active_tokens.lock()
+                    && let Some(prev) = tokens.insert(key.clone(), cancel.clone())
+                {
+                    prev.cancel();
+                }
+                if let Some(tx) = job_tx {
+                    let _ = tx.send(CheckJob {
+                        epoch,
+                        key,
+                        config,
+                        program,
+                        check_options,
+                        cancel,
+                    });
+                }
+                epoch
+            }
+            WorkerMode::Sync {
+                results,
+                next_epoch,
+            } => {
+                let epoch = *next_epoch;
+                *next_epoch += 1;
+                results.retain(|out| out.key != key);
+                let checked = Some(check_program_with_options(&program, &check_options));
+                results.push_back(CheckOutput {
+                    epoch,
+                    key,
+                    config,
+                    program,
+                    checked,
+                });
+                epoch
+            }
         }
-        let cancel = CancelToken::new();
-        if let Ok(mut tokens) = self.active_tokens.lock()
-            && let Some(prev) = tokens.insert(key.clone(), cancel.clone())
-        {
-            prev.cancel();
-        }
-        if let Some(ref tx) = self.job_tx {
-            let _ = tx.send(CheckJob {
-                epoch,
-                key,
-                config,
-                program,
-                check_options,
-                cancel,
-            });
-        }
-        epoch
     }
 
     /// Immediately cancels any queued or in-flight check for `key` (e.g. on `didClose`).
-    pub(crate) fn cancel_file(&self, key: &Path) {
-        let epoch = self.next_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut map) = self.latest_epochs.lock() {
-            map.insert(key.to_path_buf(), epoch);
+    pub(crate) fn cancel_file(&mut self, key: &Path) {
+        match &mut self.mode {
+            WorkerMode::Threaded {
+                latest_epochs,
+                active_tokens,
+                next_epoch,
+                ..
+            } => {
+                let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut map) = latest_epochs.lock() {
+                    map.insert(key.to_path_buf(), epoch);
+                }
+                if let Ok(mut tokens) = active_tokens.lock()
+                    && let Some(prev) = tokens.remove(key)
+                {
+                    prev.cancel();
+                }
+            }
+            WorkerMode::Sync {
+                results,
+                next_epoch,
+            } => {
+                *next_epoch += 1;
+                results.retain(|out| out.key != key);
+            }
         }
-        if let Ok(mut tokens) = self.active_tokens.lock()
-            && let Some(prev) = tokens.remove(key)
-        {
-            prev.cancel();
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<CheckOutput, mpsc::TryRecvError> {
+        match &mut self.mode {
+            WorkerMode::Threaded { res_rx, .. } => res_rx.try_recv(),
+            WorkerMode::Sync { results, .. } => {
+                results.pop_front().ok_or(mpsc::TryRecvError::Empty)
+            }
         }
     }
 
-    pub(crate) fn try_recv(&self) -> Result<CheckOutput, mpsc::TryRecvError> {
-        self.res_rx.try_recv()
+    pub(crate) fn recv_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<CheckOutput, mpsc::RecvTimeoutError> {
+        match &mut self.mode {
+            WorkerMode::Threaded { res_rx, .. } => res_rx.recv_timeout(timeout),
+            WorkerMode::Sync { results, .. } => {
+                results.pop_front().ok_or(mpsc::RecvTimeoutError::Disconnected)
+            }
+        }
     }
 
-    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<CheckOutput, mpsc::RecvTimeoutError> {
-        self.res_rx.recv_timeout(timeout)
-    }
-
-    pub(crate) fn recv(&self) -> Result<CheckOutput, mpsc::RecvError> {
-        self.res_rx.recv()
+    pub(crate) fn recv(&mut self) -> Result<CheckOutput, mpsc::RecvError> {
+        match &mut self.mode {
+            WorkerMode::Threaded { res_rx, .. } => res_rx.recv(),
+            WorkerMode::Sync { results, .. } => results.pop_front().ok_or(mpsc::RecvError),
+        }
     }
 }
 
 impl Drop for CheckWorker {
     fn drop(&mut self) {
-        if let Ok(mut tokens) = self.active_tokens.lock() {
-            for (_, tok) in tokens.drain() {
-                tok.cancel();
+        if let WorkerMode::Threaded {
+            job_tx,
+            active_tokens,
+            handle,
+            ..
+        } = &mut self.mode
+        {
+            if let Ok(mut tokens) = active_tokens.lock() {
+                for (_, tok) in tokens.drain() {
+                    tok.cancel();
+                }
             }
-        }
-        self.job_tx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            job_tx.take();
+            if let Some(handle) = handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
