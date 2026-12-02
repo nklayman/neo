@@ -38,7 +38,7 @@ module Adder(width: Pos, t: Timing) {
 
 `neo build` emits every module marked `@top` in the entry file, plus every module they instantiate.
 
-- A `@top` module can only take `Timing` and `Clock` parameters (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(clk_a: Clock, clk_b: Clock)`), because the generated top-level module can't be specialized for widths or types. Their clocks become top-level clock ports.
+- A `@top` module can only take `Timing` and `Clock` parameters (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(clk_a: Clock, clk_b: Clock)`), because the generated top-level module can't be specialized for widths or types. Their clocks become top-level clock ports. A `@top` clock declares its reset: `clk: Clock(reset: sync)` or `clk: Clock(reset: async, active: low)` (see [Registers & Resets](/language-reference/registers-and-resets)).
 - Other modules can take any compile-time parameters (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, `Clock`), optionally constrained with `where` clauses. See [Parameterization](/guide/parameterization).
 
 ## Ports and Default Types

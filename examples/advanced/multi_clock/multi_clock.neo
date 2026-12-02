@@ -13,11 +13,11 @@ pub module DomainAlu(w: Pos, t: Timing) {
 module DualClockTop(clk_a: Clock, clk_b: Clock) {
   input en_a(Dynamic(clk_a)): Bits(1),
   input in_a(Dynamic(clk_a)): Int(16),
-  output out_a(Dynamic(clk_a)): Int(16),
+  output reg out_a(Dynamic(clk_a)): Int(16),
 
   input en_b(Dynamic(clk_b)): Bits(1),
   input in_b(Dynamic(clk_b)): Int(8),
-  output out_b(Dynamic(clk_b)): Int(8),
+  output reg out_b(Dynamic(clk_b)): Int(8),
 } {
   mod alu_a = DomainAlu(16, Dynamic(clk_a));
   mod alu_b = DomainAlu(8, Dynamic(clk_b));

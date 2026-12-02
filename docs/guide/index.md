@@ -17,7 +17,7 @@ Neo is a standalone hardware description language (HDL) for writing safe, parame
 module PipelinedAdd(t: Timing) {
   input a(t): Int(32),
   input b(t): Int(32),
-  output sum(t + 1): Int(32),
+  output reg sum(t + 1): Int(32),
 } {
   seq t.clock {
     sum = a + b;

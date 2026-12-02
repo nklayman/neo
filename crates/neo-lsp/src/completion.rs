@@ -349,6 +349,7 @@ fn complete_general(
             } else if hover.title.starts_with("mod ") {
                 CompletionKind::Module
             } else if hover.title.starts_with("logic ")
+                || hover.title.starts_with("reg ")
                 || (hover.title.starts_with(&format!("{ident}: ")) && hover.span.start <= offset)
             {
                 CompletionKind::Variable

@@ -326,6 +326,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         name: Some("bad_clk_type".into()),
         clock: SignalId(20),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(22),
@@ -341,6 +342,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         name: Some("missing_clk".into()),
         clock: SignalId(999),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(23),
@@ -1036,6 +1038,7 @@ fn verifier_catches_errors() {
         name: Some("s0".into()),
         clock: SignalId(0),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(11),
@@ -1050,6 +1053,7 @@ fn verifier_catches_errors() {
         name: Some("s1".into()),
         clock: SignalId(12),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(11),

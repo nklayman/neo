@@ -212,6 +212,42 @@ pub struct LogicValInfo {
     pub is_zero_payload_variant_ctor: bool,
     /// Known compile-time bit-pattern value (for enum variants, sized constants, bit-strings, etc.).
     pub const_val: Option<u128>,
+    /// For a `match` payload binding: the hardware reads of the matched value. Reading the
+    /// binding is a read of the matched payload, guarded by the match on its tag (§6.4).
+    pub payload_reads: Option<std::rc::Rc<Vec<CtrlRead>>>,
+}
+
+/// A hardware read tracked for the reset rules (§6.4 of the clocks spec): which root was read,
+/// whether it was read through a `match` payload binding, and whether the value read was a
+/// union (so a decision on its tag only depends on the tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtrlRead {
+    pub root: AssignRoot,
+    pub guarded: bool,
+    pub is_union: bool,
+}
+
+/// How a register is reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegResetDecision {
+    /// `= v` (or `Reg(x, reset: v)`).
+    Value,
+    /// `noreset`.
+    NoReset,
+    /// No annotation; the `@reset` variants of the type's unions are reset. `whole` is true when
+    /// the register's type itself is such a union, so its whole observable value is reset.
+    DefaultTags { whole: bool },
+    /// No annotation and no `@reset` variants: the register is not reset.
+    None,
+}
+
+/// A register declared in the module being checked.
+#[derive(Debug, Clone)]
+pub struct RegisterInfo {
+    pub name: String,
+    pub span: Span,
+    pub ty: LogicTy,
+    pub reset: RegResetDecision,
 }
 
 impl LogicValInfo {
@@ -224,6 +260,7 @@ impl LogicValInfo {
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -236,6 +273,7 @@ impl LogicValInfo {
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -248,6 +286,7 @@ impl LogicValInfo {
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             const_val: Some(const_val),
+            payload_reads: None,
         }
     }
 
@@ -260,6 +299,7 @@ impl LogicValInfo {
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -272,6 +312,7 @@ impl LogicValInfo {
             is_seq_local: false,
             is_zero_payload_variant_ctor: true,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -442,6 +483,8 @@ pub struct LogicFnParam {
     pub ty: LogicTy,
     pub timing: TimingVal,
     pub span: Span,
+    /// Signal id of an input parameter inside the function body.
+    pub sid: Option<u32>,
 }
 
 /// Recorded external assignment inside a `LogicFn` body, deferred to call sites so the

@@ -70,6 +70,7 @@ pub enum Keyword {
     Match,
     Let,
     Where,
+    Reg,
 }
 
 impl Keyword {
@@ -99,6 +100,7 @@ impl Keyword {
         Self::Match,
         Self::Let,
         Self::Where,
+        Self::Reg,
     ];
 
     pub fn from_ident(s: &str) -> Option<Self> {
@@ -127,6 +129,7 @@ impl Keyword {
             "match" => Some(Self::Match),
             "let" => Some(Self::Let),
             "where" => Some(Self::Where),
+            "reg" => Some(Self::Reg),
             _ => None,
         }
     }
@@ -157,6 +160,7 @@ impl Keyword {
             Self::Match => "match",
             Self::Let => "let",
             Self::Where => "where",
+            Self::Reg => "reg",
         }
     }
 }

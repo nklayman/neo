@@ -13,7 +13,19 @@ logic sum(t): Int(32) = a + b;    // Declared with an inline initializer
 logic mask: Bits(4) = "1010";     // Omitted timing => Constant
 ```
 
-Local `logic` declarations can appear at the top level of a module, inside `assign { ... }` blocks, or inside `comb` and `seq` blocks.
+Local `logic` declarations can appear at the top level of a module, inside `assign { ... }` blocks, or inside `comb` and `seq` blocks. A `logic` is always combinational.
+
+## Declaring Registers
+
+Registers are declared with `reg` (or `output reg` for a registered output), and can only be assigned inside a `seq` block on their clock:
+
+```neo
+reg count(t + 1): Int(8) = 0#8;   // reset to 0 when the clock's reset is active
+reg data(t + 1): Bits(64);        // datapath value: not reset
+output reg valid(t + 1),          // in a module's I/O block
+```
+
+A register's clock is the clock of its timing. Registers that hold state or control decisions must say how they are reset; see [Registers & Resets](/language-reference/registers-and-resets).
 
 ## Continuous Assignments (`assign`)
 
@@ -63,7 +75,7 @@ Use `seq c` for edge-triggered flip-flop logic clocked by `c` (similar to `alway
 ```neo
 seq t.clock {
   if en {
-    reg_out = next_val;
+    reg_out = next_val;  // `reg_out` is declared `reg reg_out(t + 1): ...`
   }
   // Optional `else`: when omitted, `reg_out` holds its previous value.
 }
@@ -78,6 +90,7 @@ seq fast_clk {
 
 Key `seq` rules:
 
+- **Only registers are assigned**: Targets in `seq` must be declared with `reg` (or `output reg`), apart from `logic` temporaries declared inside the block.
 - **Registers add one cycle**: Assigning a value with timing `t` inside `seq` produces a register output with timing `t + 1`, so the target must be declared with timing `t + 1`.
 - **Branches may hold**: Unlike `comb`, an `if` inside `seq` can omit `else`, and different branches can assign different registers. A register that isn't assigned keeps its previous value.
 - **Clock domains are checked**: Reading or writing a signal on a different clock inside `seq c` is a compile-time error.

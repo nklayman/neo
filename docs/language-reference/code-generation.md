@@ -11,7 +11,8 @@ When verification passes with no errors, `neo build` specializes your parameteri
    - `Union` and `Option(T)` pack as **`[data (MSB), tag (LSB)]`**.
    - Interface ports flatten into `<interface>_<field>` ports with matching directions.
 4. **Clock ports**: Each clock a module uses (in a `seq` block, a `Reg(...)`, or a submodule that uses it) becomes a clock input port: `clk` for a `clk: Clock` parameter and `t_clk` for the clock of a `t: Timing` parameter. Parameters whose clocks a `where` clause makes equal share one port, named after the first. Clock ports come first, in parameter order. Purely combinational modules get no clock port. Each instance's clock ports are connected to the caller's clocks for those parameters.
-5. **Zero-width signals**: `Bits(0)`, `Int(0)`, and other zero-width values are left out of the generated hardware.
+5. **Reset ports and reset logic**: A clock with a reset gets a reset input port next to its clock port (`clk_rst`, active high; `@top` may declare `clk_rst_n`, active low, inverted at the port). Modules are specialized per reset kind of each clock. Reset registers go in their own `always_ff` with `if (rst)` (synchronous) or `posedge rst` in the sensitivity list (asynchronous); unreset registers on the same clock get a separate block. See [Registers & Resets](/language-reference/registers-and-resets#code-generation).
+6. **Zero-width signals**: `Bits(0)`, `Int(0)`, and other zero-width values are left out of the generated hardware.
 
 ## Output Formats
 

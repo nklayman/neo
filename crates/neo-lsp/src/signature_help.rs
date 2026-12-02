@@ -200,7 +200,7 @@ fn builtin_fn_signature(name: &str) -> Option<CallableSignature> {
         "clog2" => ("clog2(n: Pos) -> UInt", &["n: Pos"], "Ceiling base-2 logarithm"),
         "Timing" => ("Timing(clk: Clock) -> Timing", &["clk: Clock"], "Fresh single-cycle trigger on `clk`"),
         "Dynamic" => ("Dynamic(clk: Clock) -> Timing", &["clk: Clock"], "A value that may change on any cycle of `clk`"),
-        "Reg" => ("Reg(x: LogicVal) -> LogicVal", &["x: LogicVal"], "1-cycle register delay on the clock of `x`"),
+        "Reg" => ("Reg(x: LogicVal, reset: v | noreset) -> LogicVal", &["x: LogicVal", "reset: v | noreset"], "1-cycle register delay on the clock of `x`, with an optional reset value or `noreset`"),
         "connect" => ("connect(a: Interface, b: Interface)", &["a: Interface", "b: Interface"], "Connects matching provider and consumer interfaces"),
         _ => return None,
     };

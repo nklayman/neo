@@ -473,8 +473,8 @@ module MixedFeatures(t: Timing) {
   output sum1(t): Int(1),
   output lt_signed(t),
   output ext(t): Int(16),
-  output held(t + 1): Int(8),
-  output local_sum(t + 1): Int(8),
+  output reg held(t + 1): Int(8),
+  output reg local_sum(t + 1): Int(8),
 } {
   mod pass = Passthrough(t);
   assign pass.d = x;
@@ -733,7 +733,7 @@ module Advanced(t: Timing, clk: Clock) {
   output out_pure_match(t): Int(8),
   output out_pure_fn(t): Int(8),
   output out_tup(t): Tuple(Int(8), Int(8)),
-  output out_clk(Dynamic(clk)): Int(8),
+  output reg out_clk(Dynamic(clk)): Int(8),
   output out_bits(t): Bits(4),
 } {
   let inc = #(input v(t): Int(8)) -> output r(t): Int(8) => v + 1#8;
@@ -1176,8 +1176,8 @@ module SeqLocalBranch(t: Timing) {
   input c(t),
   input a(t): Int(8),
   input b(t): Int(8),
-  output o1(t + 1): Int(8),
-  output o2(t + 1): Int(8),
+  output reg o1(t + 1): Int(8),
+  output reg o2(t + 1): Int(8),
 } {
   seq t.clock {
     logic tmp1(t): Int(8);
@@ -1389,6 +1389,105 @@ module Top(clk_a: Clock, clk_b: Clock) {
         .find(|m| m.name == "Top")
         .expect("Top module");
     assert_eq!(clock_ports(top), ["clk_a", "clk_b"]);
+}
+
+#[test]
+fn reset_fixes_multi_seq_const_exprs_active_low_collision_and_comb_dedup() {
+    let design = elaborate_ok(
+        r#"
+struct Pair {
+  a: Int(8),
+  b: Int(8),
+}
+
+module CombAdd(t: Timing) {
+  input x(t): Int(8),
+  input y(t): Int(8),
+  output sum(t): Int(8),
+} {
+  assign sum = x + y;
+}
+
+module DeadBranchReg(clk: Clock) {
+  output reg r(Dynamic(clk)): Int(8) = 5#8,
+} {
+  seq clk {
+    if !clk.hasReset {
+      r = 5#8;
+    };
+  }
+}
+
+@top
+module Top(clk: Clock(reset: async, active: low), aux: Clock) {
+  input x(Dynamic(clk)): Int(8),
+  input y(Dynamic(clk)): Int(8),
+  input ax(Dynamic(aux)): Int(8),
+  input ay(Dynamic(aux)): Int(8),
+  output clk_rst(Dynamic(clk)): Bits(1),
+  output out_pair(Dynamic(clk)): Pair,
+  output reg out_sub(Dynamic(clk)): Int(8) = 0#8 - 1#8,
+  output reg out_not(Dynamic(clk)): Bits(8) = ~0#8,
+  output reg out_sum_const(Dynamic(clk)): Int(8) = 1#8 + 2#8,
+  output out_wire_const(Dynamic(clk)): Int(8),
+  output add_a(Dynamic(clk)): Int(8),
+  output add_b(Dynamic(aux)): Int(8),
+  output dead_r(Dynamic(clk)): Int(8),
+} {
+  logic INIT: Int(8) = 42#8;
+  reg wire_const_r(Dynamic(clk)): Int(8) = INIT;
+  reg p(Dynamic(clk)): Pair = Pair.{ a: 1#8, b: 2#8 };
+  seq clk {
+    p.a = x;
+    out_sub = x;
+    out_not = x.castTo(Bits(8));
+    out_sum_const = y;
+    wire_const_r = y;
+  }
+  seq clk {
+    p.b = y;
+  }
+  mod ca = CombAdd(Dynamic(clk));
+  mod cb = CombAdd(Dynamic(aux));
+  mod dr = DeadBranchReg(clk);
+  assign {
+    clk_rst = 1;
+    out_pair = p;
+    out_wire_const = wire_const_r;
+    ca.x = x;
+    ca.y = y;
+    add_a = ca.sum;
+    cb.x = ax;
+    cb.y = ay;
+    add_b = cb.sum;
+    dead_r = dr.r;
+  }
+}
+"#,
+    );
+
+    let (sv, _, _) = assert_full_pipeline(&design);
+    let comb_add_mods: Vec<_> = design
+        .modules
+        .iter()
+        .filter(|m| m.source_name == "CombAdd")
+        .collect();
+    assert_eq!(
+        comb_add_mods.len(),
+        1,
+        "purely combinational CombAdd should not be duplicated per reset kind: {:?}",
+        comb_add_mods.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+    let top = design.modules.iter().find(|m| m.name == "Top").unwrap();
+    let unique_sig_names: std::collections::HashSet<_> =
+        top.signals.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        unique_sig_names.len(),
+        top.signals.len(),
+        "user port `clk_rst` must not share a signal name with internal inverted reset wire: {:?}",
+        top.signals.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert!(sv.contains("DeadBranchReg_async"), "expected DeadBranchReg_async in SV:\n{sv}");
 }
 
 #[test]

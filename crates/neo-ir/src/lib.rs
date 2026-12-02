@@ -4,12 +4,12 @@ pub mod opt;
 pub mod types;
 pub mod verify;
 
-pub use opt::{optimize_design, optimize_module};
+pub use opt::{fold_const_expr, optimize_design, optimize_module};
 pub use types::*;
 pub use verify::{VerifyError, verify_design};
 
 /// Current concrete HW-IR schema version.
-pub const IR_SCHEMA_VERSION: u32 = 2;
+pub const IR_SCHEMA_VERSION: u32 = 3;
 
 /// Sanitize a name into a valid, non-keyword identifier safe for SystemVerilog and FIRRTL.
 pub fn sanitize_ident(name: &str) -> String {

@@ -164,6 +164,8 @@ pub struct UnionDecl {
 pub struct UnionVariant {
     pub name: Ident,
     pub payload: Option<Expr>,
+    /// Span of the `@reset` attribute marking this as the union's default reset variant.
+    pub reset_attr: Option<Span>,
     pub span: Span,
 }
 
@@ -211,6 +213,8 @@ pub struct ParamBlock {
 pub struct ParamDecl {
     pub name: Ident,
     pub ty: Ident,
+    /// Arguments of the parameter type, e.g. `Clock(reset: async, active: low)`.
+    pub ty_args: Vec<Expr>,
     pub span: Span,
 }
 
@@ -239,6 +243,17 @@ impl TimingExpr {
     }
 }
 
+/// Reset decision of a register (`reg` declaration or `output reg` port).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegReset {
+    /// No reset value and no `noreset`: the type's `@reset` variant applies, if any.
+    Default,
+    /// `= v`: the value the register takes while its clock's reset is active.
+    Value(Expr),
+    /// `noreset`: an explicit, unchecked assertion that the register needs no reset.
+    NoReset(Span),
+}
+
 /// A port or interface declaration in a module IO block or logic function signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleIo {
@@ -248,6 +263,8 @@ pub enum ModuleIo {
         timing: TimingExpr,
         /// `None` means the `: Type` annotation was omitted (defaults to `Bits(1)`).
         ty: Option<Expr>,
+        /// `Some` for a registered output (`output reg q(t + 1): T = v`).
+        reg: Option<RegReset>,
         span: Span,
     },
     Interface {
@@ -299,6 +316,15 @@ pub enum Stmt {
         init: Option<Expr>,
         span: Span,
     },
+    /// `reg name(timing): Type [= reset | noreset];`
+    RegDecl {
+        name: Ident,
+        timing: TimingExpr,
+        /// `None` means the `: Type` annotation was omitted (defaults to `Bits(1)`).
+        ty: Option<Expr>,
+        reset: RegReset,
+        span: Span,
+    },
     Assign {
         body: AssignBody,
         span: Span,
@@ -333,6 +359,7 @@ impl Stmt {
     pub fn span(&self) -> Span {
         match self {
             Self::LogicDecl { span, .. }
+            | Self::RegDecl { span, .. }
             | Self::Assign { span, .. }
             | Self::Comb { span, .. }
             | Self::Seq { span, .. }
@@ -524,6 +551,12 @@ pub enum Expr {
         rhs: Box<Expr>,
         span: Span,
     },
+    /// A named call argument `name: value` (e.g. `Reg(x, reset: 0#8)`).
+    NamedArg {
+        name: Ident,
+        value: Box<Expr>,
+        span: Span,
+    },
     Ternary {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
@@ -557,6 +590,7 @@ impl Expr {
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
             | Self::Assign { span, .. }
+            | Self::NamedArg { span, .. }
             | Self::Ternary { span, .. } => *span,
         }
     }

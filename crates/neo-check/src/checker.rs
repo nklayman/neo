@@ -267,16 +267,26 @@ impl<'a> Checker<'a> {
     }
 
     /// Creates a new root clock named `name` (`clk`, `t.clock`) provided by module parameter
-    /// `param`.
-    pub(crate) fn fresh_clock(&mut self, name: impl Into<String>, param: Option<String>) -> ClockDomain {
+    /// `param`. `has_reset` is known for `@top` clocks and symbolic otherwise.
+    pub(crate) fn fresh_clock(
+        &mut self,
+        name: impl Into<String>,
+        param: Option<String>,
+        has_reset: Option<bool>,
+    ) -> ClockDomain {
         let name = name.into();
         let id = self.ids.fresh_clock_id();
         let expr = self.ctx.fresh_int(&name);
+        let has_reset = match has_reset {
+            Some(b) => self.ctx.bool_val(b),
+            None => self.ctx.fresh_bool(&format!("{name}.hasReset")),
+        };
         ClockDomain::Clock {
             id,
             name,
             expr,
             param,
+            has_reset,
         }
     }
 

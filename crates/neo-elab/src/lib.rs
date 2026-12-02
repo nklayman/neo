@@ -3,6 +3,7 @@
 mod builder;
 mod eval;
 mod lower;
+mod resets;
 mod value;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,7 +49,9 @@ pub fn elaborate_with_top(
     elab.run(top_override)
 }
 
-pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>);
+/// `(file, item, concrete args, reset of each clock parameter)`. A clock's reset kind changes
+/// the generated registers, so it is part of the specialization.
+pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>, Vec<Option<neo_ir::IrResetKind>>);
 
 pub(crate) const MAX_ELAB_DEPTH: usize = 128;
 pub(crate) const MAX_EVAL_DEPTH: usize = 256;
@@ -66,6 +69,8 @@ pub(crate) struct ElaboratedModMeta {
     pub(crate) interfaces: Vec<ElaboratedIfaceMeta>,
     /// Generated clock input ports the module uses, as `(port name, providing parameter)`.
     pub(crate) clock_ports: Vec<(String, String)>,
+    /// Generated reset input ports the module uses, as `(port name, providing parameter)`.
+    pub(crate) reset_ports: Vec<(String, String)>,
 }
 
 pub(crate) struct Elaborator<'a> {
@@ -306,9 +311,18 @@ impl<'a> Elaborator<'a> {
                 let args: Vec<CallArg> = params
                     .iter()
                     .map(|p| {
+                        let (spec, _) = neo_check::parse_clock_reset_args(&p.ty_args);
+                        let reset = spec.map(|s| {
+                            let kind = match s.kind {
+                                neo_check::ResetKind::Sync => neo_ir::IrResetKind::Sync,
+                                neo_check::ResetKind::Async => neo_ir::IrResetKind::Async,
+                            };
+                            (kind, s.active_low)
+                        });
                         let clk = ElabClock {
                             port: p.name.name.clone(),
                             param: p.name.name.clone(),
+                            reset: if p.ty.name == "Clock" { reset } else { None },
                         };
                         if p.ty.name == "Clock" {
                             CallArg::Clock(clk)

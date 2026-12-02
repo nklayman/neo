@@ -27,7 +27,7 @@ features:
     link: /language-reference/timing
     linkText: Timing & clock domains
   - title: Clock-domain safety
-    details: Every register names its clock, and every signal knows which clock it belongs to. Reading a signal from one clock domain in logic clocked by another is a compile-time error, not a bug found in silicon.
+    details: Every register names its clock and how it is reset, and every signal knows which clock it belongs to. Reading a signal from one clock domain in logic clocked by another is a compile-time error, not a bug found in silicon.
     link: /language-reference/timing#catching-clock-domain-crossings
     linkText: Clock domains
   - title: Safe ready/valid handshakes
@@ -143,6 +143,40 @@ error[inconsistent_conditional_assignments]: All branches of a conditional insid
    |
 12 |       Invalid => {
    |                  ^
+```
+
+</div>
+</div>
+<div class="neo-catch">
+
+### A register that powers up anywhere
+
+`armed` decides whether a button press toggles the light, but nothing resets it, so after power-up the first press may or may not count. Neo follows every register into the decisions it controls and asks for a reset value, or an explicit `noreset`.
+
+```neo
+module Toggle(clk: Clock) {
+  input press(Dynamic(clk)): Bits(1),
+  output reg light(Dynamic(clk)): Bits(1) = 0,
+} {
+  reg armed(Dynamic(clk)): Bits(1);
+  seq clk {
+    if armed && press {
+      light = !light;
+    };
+    armed = !press;
+  }
+}
+```
+
+<div class="neo-catch-error">
+
+```text
+error[unreset_control_register]: `armed` controls the `if` condition on line 7, but has no reset value.
+ --> main.neo:5:3
+  |
+5 |   reg armed(Dynamic(clk)): Bits(1);
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read
 ```
 
 </div>

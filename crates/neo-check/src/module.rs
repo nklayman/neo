@@ -48,6 +48,7 @@ pub(crate) enum SinkKind {
     SubmoduleInput,
     SubmoduleInterfaceField,
     Logic,
+    Register,
 }
 
 #[derive(Debug, Clone)]
@@ -120,7 +121,7 @@ impl Checker<'_> {
         let decl = self.get_struct_decl(decl_id);
         self.with_solver_scope(|this| {
             let (param_scope, param_args, _) =
-                this.bind_symbolic_params(file_scope, &decl.params);
+                this.bind_symbolic_params(file_scope, &decl.params, false);
 
             // Validate field types under recursion guard.
             this.visiting_decls.push((decl_id, param_args.clone()));
@@ -320,8 +321,37 @@ impl Checker<'_> {
             );
             return;
         }
+        // At most one `@reset` variant, and it must hold nothing (§6.3).
+        let mut first_reset: Option<Span> = None;
+        for variant in &decl.variants {
+            let Some(attr) = variant.reset_attr else {
+                continue;
+            };
+            if let Some(prev) = first_reset {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "duplicate_reset_variant",
+                        attr,
+                        format!("Union `{}` already has a `@reset` variant.", decl.name.name),
+                    )
+                    .with_related(prev, "first `@reset` variant here"),
+                );
+            } else {
+                first_reset = Some(attr);
+            }
+            if variant.payload.is_some() {
+                self.emit_error(
+                    "reset_variant_with_payload",
+                    attr,
+                    format!(
+                        "`@reset` variant `{}` must have no payload, so that its default reset means \"holds nothing\".",
+                        variant.name.name
+                    ),
+                );
+            }
+        }
         self.with_solver_scope(|this| {
-            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params, false);
             this.visiting_decls.push((decl_id, param_args));
             let mut variant_summaries = Vec::new();
             for variant in &decl.variants {
@@ -366,7 +396,7 @@ impl Checker<'_> {
     pub(crate) fn check_interface(&mut self, decl_id: DeclId, file_scope: &Scope) {
         let decl = self.get_interface_decl(decl_id);
         self.with_solver_scope(|this| {
-            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params);
+            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params, false);
             this.visiting_decls.push((decl_id, param_args));
             let mut field_summaries = Vec::new();
             for field in &decl.fields {
@@ -399,12 +429,12 @@ impl Checker<'_> {
             let ((port_inputs, port_outputs), finished_mod) =
                 this.with_module_ctx(decl_id, |this| {
                     let (mut mod_scope, param_args, clock_ports) =
-                        this.bind_symbolic_params(file_scope, &decl.params);
+                        this.bind_symbolic_params(file_scope, &decl.params, decl.is_top);
                     this.visiting_decls.push((decl_id, param_args));
                     let entry = this.decls.get(decl_id).clone();
-                    // Generated clock port names (`clk`, `t_clk`) must not collide with each
-                    // other or with user ports. This is checked for every clock parameter, used
-                    // or not, so the rule doesn't depend on the module body.
+                    // Generated clock/reset port names (`clk`, `t_clk`, `clk_rst`) must not
+                    // collide with each other or with user ports. This is checked for every
+                    // clock parameter, used or not, so the rule doesn't depend on the body.
                     let mut clock_port_names: HashMap<String, String> = HashMap::new();
                     for cp in &clock_ports {
                         if cp.param != cp.canonical_param {
@@ -421,7 +451,9 @@ impl Checker<'_> {
                         } else {
                             format!("the generated clock port for `{}.clock`", cp.canonical_param)
                         };
+                        let mut clock_collided = false;
                         if let Some(prev) = clock_port_names.get(&cp.port) {
+                            clock_collided = true;
                             this.emit_error(
                                 "clock_port_collision",
                                 param_span,
@@ -432,6 +464,41 @@ impl Checker<'_> {
                             );
                         } else {
                             clock_port_names.insert(cp.port.clone(), origin);
+                        }
+                        // The clock's reset port: always possible below `@top`; at `@top`,
+                        // only for clocks that declare a reset.
+                        let reset_port = if decl.is_top {
+                            decl.params
+                                .params
+                                .iter()
+                                .find(|p| p.name.name == cp.canonical_param)
+                                .and_then(|p| crate::regs::parse_clock_reset_args(&p.ty_args).0)
+                                .map(|spec| {
+                                    if spec.active_low {
+                                        format!("{}_rst_n", cp.port)
+                                    } else {
+                                        format!("{}_rst", cp.port)
+                                    }
+                                })
+                        } else {
+                            Some(format!("{}_rst", cp.port))
+                        };
+                        if let Some(rp) = reset_port {
+                            let rst_origin = format!("the generated reset port for `{}`", cp.canonical_param);
+                            if let Some(prev) = clock_port_names.get(&rp) {
+                                if !clock_collided {
+                                    this.emit_error(
+                                        "clock_port_collision",
+                                        param_span,
+                                        format!(
+                                            "Generated port `{rp}` from {rst_origin} collides with {prev} on module `{}`; rename one of the parameters.",
+                                            decl.name.name
+                                        ),
+                                    );
+                                }
+                            } else {
+                                clock_port_names.insert(rp, rst_origin);
+                            }
                         }
                     }
                     this.hir
@@ -471,7 +538,8 @@ impl Checker<'_> {
                         name,
                         timing,
                         ty,
-                        ..
+                        reg,
+                        span: port_span,
                     } => {
                         if let Some(origin) = clock_port_names.get(&name.name) {
                             this.emit_error(
@@ -503,9 +571,19 @@ impl Checker<'_> {
                         }
                         let t = this.resolve_timing_expr(timing, &mod_scope);
                         let lty = this.resolve_logic_type_opt(ty.as_ref(), &mod_scope);
-                        let dir = if *is_output { "output" } else { "input" };
+                        let dir = if *is_output {
+                            if reg.is_some() { "output reg" } else { "output" }
+                        } else {
+                            "input"
+                        };
                         let ty_str = this.format_ty(&lty);
-                        let detail = this.format_logic_val_detail(&lty, &t);
+                        let mut detail = this.format_logic_val_detail(&lty, &t);
+                        if let Some(reset) = reg
+                            && let Some(note) = this.implied_reset_note(&lty, reset)
+                        {
+                            detail.push_str("; ");
+                            detail.push_str(&note);
+                        }
                         this.record_hover(
                             name.span,
                             format!("{dir} {}: {ty_str}", name.name),
@@ -514,6 +592,10 @@ impl Checker<'_> {
                         io_summaries.push(format!("{dir} {}: {ty_str}", name.name));
                         let val = if *is_output {
                             let sid = this.fresh_signal_id();
+                            this.mod_ctx.ctrl.outputs.insert(sid);
+                            if let Some(reset) = reg {
+                                this.register_decl(sid, name, &t, &lty, reset, *port_span, &mod_scope);
+                            }
                             let path = AssignPath::signal(sid, name.name.clone());
                             port_outputs.push((format!("port:{}", name.name), path.root.clone()));
                             this.mod_ctx.sinks.push(ModuleSink {
@@ -666,6 +748,7 @@ impl Checker<'_> {
             for stmt in &decl.body.stmts {
                 this.check_module_stmt(stmt, &mut mod_scope);
             }
+            this.check_register_resets();
 
             this.visiting_decls.pop();
             (port_inputs, port_outputs)
@@ -713,6 +796,10 @@ impl Checker<'_> {
                                 "Submodule interface field `{}` is never assigned or connected.",
                                 sink.display_name
                             ),
+                        ),
+                        SinkKind::Register => (
+                            "undriven_register",
+                            format!("Register `{}` is never assigned.", sink.display_name),
                         ),
                         SinkKind::Logic => (
                             "undriven_logic",
@@ -771,6 +858,7 @@ impl Checker<'_> {
         &mut self,
         parent_scope: &Scope,
         param_block: &ParamBlock,
+        is_top: bool,
     ) -> (Scope, Vec<TypeArg>, Vec<HirClockPort>) {
         let mut scope = parent_scope.child();
         let mut args = Vec::with_capacity(param_block.params.len());
@@ -787,6 +875,13 @@ impl Checker<'_> {
                 continue;
             }
             param_names.insert(param.name.name.clone(), param.name.span);
+            if param.ty.name != "Clock" && !param.ty_args.is_empty() {
+                self.emit_error(
+                    "unexpected_type_arguments",
+                    param.span,
+                    format!("Parameter type `{}` takes no arguments.", param.ty.name),
+                );
+            }
             match param.ty.name.as_str() {
                 // Q1: `UInt` is assumed >= 0; `Pos` is assumed >= 1.
                 "UInt" => {
@@ -854,9 +949,11 @@ impl Checker<'_> {
                     // Each timing parameter has its own trigger and its own clock (§2.3).
                     let trigger = self.fresh_trigger();
                     self.ids.trigger_names.insert(trigger, param.name.name.clone());
+                    // `@top` timing parameters carry no reset; elsewhere it is symbolic.
                     let clock = self.fresh_clock(
                         format!("{}.clock", param.name.name),
                         Some(param.name.name.clone()),
+                        is_top.then_some(false),
                     );
                     let tv = TimingVal::SingleCycle {
                         trigger,
@@ -875,8 +972,28 @@ impl Checker<'_> {
                     args.push(TypeArg::Timing(tv));
                 }
                 "Clock" => {
-                    let clock =
-                        self.fresh_clock(param.name.name.clone(), Some(param.name.name.clone()));
+                    // Resets are declared where a clock enters the design: on `@top` clock
+                    // parameters. Elsewhere `hasReset` is symbolic (§5.1–§5.2).
+                    let (spec, errors) = crate::regs::parse_clock_reset_args(&param.ty_args);
+                    for (span, msg) in errors {
+                        self.emit_error("invalid_clock_argument", span, msg);
+                    }
+                    if !is_top && !param.ty_args.is_empty() {
+                        self.emit_error(
+                            "reset_on_non_top_clock",
+                            param.span,
+                            format!(
+                                "Resets are declared only on `@top` clock parameters. To require a reset here, write `where {0}: {0}.hasReset`.",
+                                param.name.name
+                            ),
+                        );
+                    }
+                    let has_reset = is_top.then_some(spec.is_some());
+                    let clock = self.fresh_clock(
+                        param.name.name.clone(),
+                        Some(param.name.name.clone()),
+                        has_reset,
+                    );
                     let meta = MetaVal::Clock(clock.clone());
                     self.record_hover(
                         param.name.span,
@@ -916,6 +1033,25 @@ impl Checker<'_> {
                     );
                     args.push(TypeArg::Invalid);
                 }
+            }
+        }
+
+        // Congruence: equal clocks must agree on `hasReset` (so `where b: b == a && b.hasReset`
+        // propagates to `a`, and contradictory resets on equal clocks are unsatisfiable).
+        let clock_vars: Vec<(&neo_z3::IntExpr, &neo_z3::BoolExpr)> = args
+            .iter()
+            .filter_map(|arg| match arg {
+                TypeArg::Clock(ClockDomain::Clock { expr, has_reset, .. }) => Some((expr, has_reset)),
+                TypeArg::Timing(t) => match t.clock_domain() {
+                    Some(ClockDomain::Clock { expr, has_reset, .. }) => Some((expr, has_reset)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (i, &(ea, ha)) in clock_vars.iter().enumerate() {
+            for &(eb, hb) in &clock_vars[i + 1..] {
+                self.solver.assert(&ea.eq(eb).implies(&ha.eq(hb)));
             }
         }
 
@@ -1800,6 +1936,53 @@ impl Checker<'_> {
 
     fn check_module_stmt(&mut self, stmt: &Stmt, scope: &mut Scope) {
         match stmt {
+            Stmt::RegDecl {
+                name,
+                timing,
+                ty,
+                reset,
+                span,
+            } => {
+                if let Some(prev) = scope.get_local(&name.name) {
+                    let mut diag = Diagnostic::error(
+                        "duplicate_declaration",
+                        name.span,
+                        format!("`{}` has already been declared in this scope.", name.name),
+                    );
+                    if let Some(ps) = prev.def_span {
+                        diag = diag.with_related(ps, "first declared here");
+                    }
+                    self.diagnostics.push(diag);
+                    return;
+                }
+                let t = self.resolve_timing_expr(timing, scope);
+                let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
+                let sid = self.fresh_signal_id();
+                let path = AssignPath::signal(sid, name.name.clone());
+                let val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path);
+                let ty_str = self.format_ty(&lty);
+                let mut detail = self.format_logic_val_detail(&lty, &t);
+                if let Some(note) = self.implied_reset_note(&lty, reset) {
+                    detail.push_str("; ");
+                    detail.push_str(&note);
+                }
+                self.record_hover(name.span, format!("reg {}: {ty_str}", name.name), detail);
+                let meta_val = MetaVal::LogicVal(val_info);
+                self.record_dot_target(name.span, &meta_val);
+                scope.insert(name.name.clone(), meta_val, Some(name.span));
+                self.register_decl(sid, name, &t, &lty, reset, *span, scope);
+                self.mod_ctx.sinks.push(ModuleSink {
+                    display_name: name.name.clone(),
+                    ty: lty,
+                    root: AssignRoot::Signal {
+                        id: sid,
+                        name: name.name.clone(),
+                    },
+                    span: name.span,
+                    kind: SinkKind::Register,
+                });
+            }
+
             Stmt::LogicDecl {
                 name,
                 timing,
@@ -1995,7 +2178,7 @@ impl Checker<'_> {
                     }
                     self.diagnostics.push(diag);
                 }
-                let val = self.eval_expr(expr, scope, None);
+                let val = self.eval_let_binding(expr, name, scope);
                 if let MetaVal::Timing(ref tv) = val {
                     self.record_trigger_name(tv, &name.name);
                 }
@@ -2078,8 +2261,10 @@ impl Checker<'_> {
                     ),
                 );
             }
-            let (init_res, init_reads) =
-                self.collect_comb_reads(|this| this.eval_expr(init_expr, scope, Some(&lty)));
+            let ((init_res, init_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
+                this.collect_comb_reads(|this| this.eval_expr(init_expr, scope, Some(&lty)))
+            });
+            self.record_ctrl_edge(&path, &ctrl_reads);
             match init_res {
                 MetaVal::LogicVal(rv) => {
                     self.check_logic_assignable(&rv.ty, &lty, init_expr.span());
@@ -2159,9 +2344,12 @@ impl Checker<'_> {
             self.eval_expr(rhs, scope, Some(&target.ty));
             return;
         };
+        self.check_assign_target_kind(&path, false, false, lhs.span());
 
-        let (rhs_val, rhs_reads) =
-            self.collect_comb_reads(|this| this.eval_expr(rhs, scope, Some(&target.ty)));
+        let ((rhs_val, rhs_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
+            this.collect_comb_reads(|this| this.eval_expr(rhs, scope, Some(&target.ty)))
+        });
+        self.record_ctrl_edge(&path, &ctrl_reads);
         match rhs_val {
             MetaVal::LogicVal(rv) => {
                 self.check_logic_assignable(&rv.ty, &target.ty, rhs.span());
@@ -2201,7 +2389,7 @@ impl Checker<'_> {
                     self.check_single_assign(expr, scope, tracker);
                 }
                 Stmt::Let { name, expr, .. } => {
-                    let v = self.eval_expr(expr, scope, None);
+                    let v = self.eval_let_binding(expr, name, scope);
                     if let MetaVal::Timing(ref tv) = v {
                         self.record_trigger_name(tv, &name.name);
                     }
@@ -2232,6 +2420,13 @@ impl Checker<'_> {
                             uninit_locals.push((name.name.clone(), lty, sid, name.span));
                         }
                     }
+                }
+                Stmt::RegDecl { span, .. } => {
+                    self.emit_error(
+                        "reg_in_block",
+                        *span,
+                        "Registers are declared at module level (`reg x(t + 1): T;`), not inside a block.",
+                    );
                 }
                 Stmt::Comb { span, .. } | Stmt::Seq { span, .. } | Stmt::Assign { span, .. } => {
                     self.emit_error(
@@ -2355,6 +2550,12 @@ impl Checker<'_> {
     /// capture tracking.
     pub(crate) fn record_hardware_read(&mut self, lv: &LogicValInfo, span: Span) {
         if let Some(path) = lv.effective_path() {
+            let is_union = crate::regs::ty_can_carry_tag(&lv.ty);
+            self.record_ctrl_read(crate::types::CtrlRead {
+                root: path.root.clone(),
+                guarded: false,
+                is_union,
+            });
             self.record_hardware_read_parts(path, lv.assign_path.is_some(), &lv.timing, span);
         }
     }
@@ -2559,6 +2760,11 @@ impl Checker<'_> {
         call_span: Span,
     ) {
         for r in reads {
+            self.record_ctrl_read(crate::types::CtrlRead {
+                root: r.path.root.clone(),
+                guarded: false,
+                is_union: false,
+            });
             if r.is_assignable {
                 self.record_comb_read(&r.path);
             }
@@ -2760,6 +2966,22 @@ impl Checker<'_> {
                     self.eval_expr(rhs, scope, Some(&target.ty));
                     return AssignTracker::new();
                 }
+                if let Some(ref p) = target.assign_path {
+                    // A logic function's assignments to outer signals are checked at its calls.
+                    let external_in_fn = self
+                        .logic_ctx
+                        .active_logic_fn_capture
+                        .as_ref()
+                        .is_some_and(|cap| is_external_to_logic_fn(p, cap.min_local_sid));
+                    if !external_in_fn {
+                        self.check_assign_target_kind(
+                            p,
+                            target.is_seq_local,
+                            mode == LogicMode::Seq,
+                            lhs.span(),
+                        );
+                    }
+                }
                 if mode == LogicMode::Seq
                     && let Some(ref seq_clk) = self.logic_ctx.active_seq_clock
                     && let Some(target_clk) = target.timing.clock_domain()
@@ -2792,6 +3014,13 @@ impl Checker<'_> {
 
                 for stmt in &block.stmts {
                     match stmt {
+                        Stmt::RegDecl { span, .. } => {
+                            self.emit_error(
+                                "reg_in_block",
+                                *span,
+                                "Registers are declared at module level (`reg x(t + 1): T;`), not inside a block.",
+                            );
+                        }
                         Stmt::Comb { span, .. }
                         | Stmt::Seq { span, .. }
                         | Stmt::Assign { span, .. } => {
@@ -2809,7 +3038,7 @@ impl Checker<'_> {
                             );
                         }
                         Stmt::Let { name, expr, .. } => {
-                            let v = self.eval_expr(expr, &child, None);
+                            let v = self.eval_let_binding(expr, name, &child);
                             if let MetaVal::Timing(ref tv) = v {
                                 self.record_trigger_name(tv, &name.name);
                             }
@@ -3126,8 +3355,10 @@ impl Checker<'_> {
 
             Expr::LogicCall { callee, args, span } => {
                 let mut tracker = AssignTracker::new();
-                let (info_opt, mut call_reads) = self.collect_comb_reads(|this| {
-                    this.validate_logic_call_args(callee, args, *span, scope)
+                let ((info_opt, mut call_reads), mut ctrl_reads) = self.collect_ctrl_reads(|this| {
+                    this.collect_comb_reads(|this| {
+                        this.validate_logic_call_args(callee, args, *span, scope)
+                    })
                 });
                 let Some(info) = info_opt else {
                     if let Some(r) = ret
@@ -3139,15 +3370,34 @@ impl Checker<'_> {
                     return tracker;
                 };
 
-                self.replay_logic_fn_external_reads(
-                    &info.external_reads,
-                    ret.map(|r| &r.timing).or_else(|| info.output.as_ref().map(|o| &o.timing)),
-                    *span,
-                );
+                let ((), replayed) = self.collect_ctrl_reads(|this| {
+                    this.replay_logic_fn_external_reads(
+                        &info.external_reads,
+                        ret.map(|r| &r.timing).or_else(|| info.output.as_ref().map(|o| &o.timing)),
+                        *span,
+                    );
+                });
+                ctrl_reads.extend(replayed);
+                if let Some(r) = ret
+                    && let Some(ref p) = r.assign_path
+                {
+                    self.record_ctrl_edge(p, &ctrl_reads);
+                }
+                for ext_path in &info.external_assigns {
+                    self.record_ctrl_edge(ext_path, &ctrl_reads);
+                }
                 for r in &info.external_reads {
                     call_reads.push(r.path.clone());
                 }
 
+                for ext in &info.external_assign_timings {
+                    self.check_assign_target_kind(
+                        &ext.path,
+                        ext.target_is_seq_local,
+                        mode == LogicMode::Seq,
+                        *span,
+                    );
+                }
                 for ext_path in &info.external_assigns {
                     if mode == LogicMode::Comb {
                         self.record_comb_dep(ext_path.clone(), call_reads.clone(), *span);
@@ -3338,11 +3588,18 @@ impl Checker<'_> {
 
                 let guards = self.logic_ctx.active_guard_timings.clone();
                 let is_comb_write = mode == LogicMode::Comb || target.is_seq_local;
-                let (eval_res, rhs_reads) = if is_comb_write {
-                    self.collect_comb_reads(|this| this.eval_expr(expr, scope, Some(&target.ty)))
-                } else {
-                    (self.eval_expr(expr, scope, Some(&target.ty)), Vec::new())
-                };
+                let ((eval_res, rhs_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
+                    if is_comb_write {
+                        this.collect_comb_reads(|this| {
+                            this.eval_expr(expr, scope, Some(&target.ty))
+                        })
+                    } else {
+                        (this.eval_expr(expr, scope, Some(&target.ty)), Vec::new())
+                    }
+                });
+                if let Some(ref p) = target.assign_path {
+                    self.record_ctrl_edge(p, &ctrl_reads);
+                }
                 if is_comb_write
                     && let Some(ref p) = target.assign_path
                     && !self.is_zero_width_ty(&target.ty)
@@ -3501,7 +3758,9 @@ fn collect_getter_refs<'a>(
                 collect_getter_refs(b, getter_names, out);
             }
         }
-        Expr::Paren { expr, .. } | Expr::Unary { operand: expr, .. } => {
+        Expr::Paren { expr, .. }
+        | Expr::Unary { operand: expr, .. }
+        | Expr::NamedArg { value: expr, .. } => {
             collect_getter_refs(expr, getter_names, out);
         }
         Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs, .. } => {

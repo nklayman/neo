@@ -20,6 +20,9 @@ pub enum ClockDomain {
         expr: IntExpr,
         /// Parameter of the enclosing module that provides this clock (`clk` or `t`).
         param: Option<String>,
+        /// Whether the clock carries a reset (`c.hasReset`): concrete for `@top` clocks,
+        /// symbolic for clock parameters of other modules.
+        has_reset: BoolExpr,
     },
     /// Error-recovery wildcard used after a clock-domain error has been reported, so the same
     /// crossing isn't reported again downstream. Never produced by user code.

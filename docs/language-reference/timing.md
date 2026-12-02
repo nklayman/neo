@@ -64,9 +64,9 @@ When an expression combines several values (operators like `a + b` or `a ## b`, 
 
 Registers are the only way to move a value to a later cycle:
 
-- `seq c { ... }` is a block of registers clocked by `c`, where `c` is any `Clock` expression, such as `seq clk { ... }` or `seq t.clock { ... }`. Assigning to a register inside it adds one cycle: a `t` value drives a `t + 1` target. (`Constant` and `Dynamic` values stay `Constant` and `Dynamic`.) Every value read or written inside the block must be on `c`.
+- `seq c { ... }` is a block of registers clocked by `c`, where `c` is any `Clock` expression, such as `seq clk { ... }` or `seq t.clock { ... }`. Only registers (declared with `reg` or `output reg`, see [Registers & Resets](/language-reference/registers-and-resets)) can be assigned in it. Assigning to a register adds one cycle: a `t` value drives a `t + 1` target. (`Constant` and `Dynamic` values stay `Constant` and `Dynamic`.) Every value read or written inside the block must be on `c`.
 - A `logic` declared *inside* a `seq` block is a combinational temporary and does **not** add a cycle.
-- `Reg(x)` registers `x` on `x`'s own clock, so its result is one cycle later than `x`. `Reg` of a constant is an error, because a constant has no clock.
+- `Reg(x)` registers `x` on `x`'s own clock, so its result is one cycle later than `x`. `Reg` of a constant is an error, because a constant has no clock. `Reg(x, reset: v)` and `Reg(x, noreset)` set its reset.
 
 ```neo
 @top
@@ -74,7 +74,7 @@ module Pipeline(t: Timing) {
   input x(t): Int(32),
   output y(t + 2): Int(32),
 } {
-  logic s1(t + 1): Int(32);
+  reg s1(t + 1): Int(32);
 
   seq t.clock {
     logic doubled(t): Int(32) = x + x; // seq-local combinational temp
@@ -94,7 +94,7 @@ module Dual(ta: Timing, tb: Timing)
 where tb: tb.clock == ta.clock {
   input a(ta): Int(8),
   input b(tb): Int(8),
-  output y(ta + 1): Int(8),
+  output reg y(ta + 1): Int(8),
 } {
   seq tb.clock {
     y = a; // OK: `tb.clock` is `ta.clock`
@@ -168,9 +168,9 @@ Neo reports an error for:
 @top
 module DualClock(clk_a: Clock, clk_b: Clock) {
   input in_a(Dynamic(clk_a)): Bits(8),
-  output out_a(Dynamic(clk_a)): Bits(8),
+  output reg out_a(Dynamic(clk_a)): Bits(8),
   input in_b(Dynamic(clk_b)): Bits(8),
-  output out_b(Dynamic(clk_b)): Bits(8),
+  output reg out_b(Dynamic(clk_b)): Bits(8),
 } {
   seq clk_a {
     out_a = in_a; // OK: clk_a -> clk_a

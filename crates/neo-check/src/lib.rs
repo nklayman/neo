@@ -8,6 +8,8 @@ mod expr;
 pub mod hir;
 mod ide;
 mod module;
+mod regs;
+pub use regs::{ClockResetSpec, ResetKind, parse_clock_reset_args};
 pub mod scope;
 pub mod timing;
 pub mod types;

@@ -247,6 +247,7 @@ fn sv_hoisting_signed_ops_extends_select_and_blocks() {
             name: Some("s0".into()),
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::If {
                 cond: Expr::Slice {
                     operand: Box::new(Expr::Signal {
@@ -336,6 +337,7 @@ fn sv_custom_clock_sequential_and_rohd_stub() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::Assign {
                 lhs: LValue::Whole { signal: SignalId(3) },
                 rhs: Expr::Signal {

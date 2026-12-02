@@ -491,7 +491,7 @@ impl<'a> Elaborator<'a> {
         mut builder: Option<&mut ModuleBuilder>,
     ) -> Val {
         match expr {
-            AstExpr::Error(_) => Val::Invalid,
+            AstExpr::Error(_) | AstExpr::NamedArg { .. } => Val::Invalid,
             AstExpr::Paren { expr, .. } => self.eval_expr(expr, scope, expected_ty, builder),
 
             AstExpr::Ident(ident) => {
@@ -904,6 +904,18 @@ impl<'a> Elaborator<'a> {
         let base_val = self.eval_expr(base_expr, scope, None, builder.as_deref_mut());
         match base_val {
             Val::Invalid => Val::Invalid,
+
+            Val::Clock(c) => match field {
+                FieldName::Named(ident) if ident.name == "hasReset" => Val::Bool(c.reset.is_some()),
+                _ => {
+                    self.emit_error(
+                        "elab_type_error",
+                        field.span(),
+                        "Only `.hasReset` can be read from a `Clock`.",
+                    );
+                    Val::Invalid
+                }
+            },
 
             Val::Timing(clk) => match (field, clk) {
                 (FieldName::Named(ident), Some(c)) if ident.name == "clock" => Val::Clock(c),
@@ -1939,10 +1951,9 @@ impl<'a> Elaborator<'a> {
                 };
                 let reg_id = b.add_temp_reg("_reg_", v.ty.to_hw_type());
                 b.set_signal_clock(reg_id, &clock_port);
-                let clk = b.ensure_clock_port(&clock_port);
+                self.plan_anon_reg_reset(reg_id, &v.ty, &clock_port, &args[1..], span, scope, b);
                 b.push_seq_block(
-                    None,
-                    clk,
+                    &clock_port,
                     ClockEdge::Posedge,
                     vec![Stmt::Assign {
                         lhs: LValue::Whole { signal: reg_id },

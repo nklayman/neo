@@ -34,6 +34,21 @@ assign req = .Fence();
 
 A variant with a payload inherits its payload's timing; a payload-less variant has `Constant` timing.
 
+## Default Reset Variant (`@reset`)
+
+One payload-less variant can be marked `@reset`. A register of the union's type with no reset value resets to that variant, and only its tag bits are reset:
+
+```neo
+union Slot {
+  @reset Empty,
+  Full(Bits(32)),
+}
+
+reg slot(t + 1): Slot;   // resets to .Empty when the clock's reset is active
+```
+
+`Option(T)` resets to `.Invalid` by default. See [Registers & Resets](/language-reference/registers-and-resets#default-reset-variants-reset).
+
 ## Built-In `Option(T)`
 
 `Option(T)` is a built-in union with two variants, `Invalid` (tag `0`) and `Valid(T)` (tag `1`). It is `1 + T.width` bits wide: bit `0` is the valid bit and the payload sits above it.

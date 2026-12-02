@@ -53,7 +53,7 @@ const EXAMPLES = [
     id: 'fsm-handshake',
     title: 'Ready/Valid FSM',
     description:
-      'Decoupled(T, clk) handshakes, Option pattern matching, and comb/seq blocks.',
+      'Decoupled(T, clk) handshakes, Option pattern matching, comb/seq blocks, and register resets.',
     path: 'examples/advanced/fsm_handshake/fsm_handshake.neo',
   },
   {

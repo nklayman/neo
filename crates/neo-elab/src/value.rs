@@ -306,6 +306,9 @@ impl ConcreteArg {
 pub struct ElabClock {
     pub port: String,
     pub param: String,
+    /// The clock's reset: `(kind, active low)`. Only `@top` clocks have active-low resets;
+    /// inside other modules resets are active high.
+    pub reset: Option<(neo_ir::IrResetKind, bool)>,
 }
 
 /// Full concrete argument including `Timing` and `Clock` (for binding module/struct/union/interface params).

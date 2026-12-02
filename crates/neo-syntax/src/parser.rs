@@ -779,6 +779,22 @@ impl Parser {
 
         if self.require_symbol(Symbol::LBrace) {
             self.comma_separate_until(Symbol::RBrace, true, |p| {
+                let mut reset_attr = None;
+                if p.take_if_symbol(Symbol::At) {
+                    let at = p.prev_span();
+                    if let Some(attr) = p.take_ident() {
+                        let span = at.merge(attr.span);
+                        if attr.name == "reset" {
+                            reset_attr = Some(span);
+                        } else {
+                            p.diagnostics.push(Diagnostic::error(
+                                "unknown_annotation",
+                                span,
+                                format!("The annotation `@{}` is not recognized on a union variant.", attr.name),
+                            ));
+                        }
+                    }
+                }
                 let Some(vname) = p.take_ident() else {
                     return;
                 };
@@ -807,6 +823,7 @@ impl Parser {
                     variants.push(UnionVariant {
                         name: vname,
                         payload,
+                        reset_attr,
                         span: vspan,
                     });
                 }
@@ -1040,12 +1057,25 @@ impl Parser {
             Some(Keyword::Input | Keyword::Output) => {
                 let is_output = self.peek_keyword() == Some(Keyword::Output);
                 self.advance();
+                let is_reg = self.take_if_keyword(Keyword::Reg);
+                if is_reg && !is_output {
+                    self.diagnostics.push(Diagnostic::error(
+                        "input_reg",
+                        self.prev_span(),
+                        "Only outputs can be registers: `output reg`.",
+                    ));
+                }
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
                 let ty = if self.take_if_symbol(Symbol::Colon) {
-                    let ty = self.parse_expression();
+                    let ty = self.parse_expression_opts(false, true, None);
                     self.check_type_expr_completion(&ty);
                     Some(ty)
+                } else {
+                    None
+                };
+                let reg = if is_reg {
+                    Some(self.parse_reg_reset())
                 } else {
                     None
                 };
@@ -1054,6 +1084,7 @@ impl Parser {
                     name,
                     timing,
                     ty,
+                    reg: if is_output { reg } else { None },
                     span: self.span_from(io_start),
                 })
             }
@@ -1123,10 +1154,17 @@ impl Parser {
                         if p.is_cursor_ident(&param_ty) {
                             p.record_completion(CompletionContext::TypeAnnotation);
                         }
-                        let span = param_name.span.merge(param_ty.span);
+                        let mut ty_args = Vec::new();
+                        if p.take_if_symbol(Symbol::LParen) {
+                            p.comma_separate_until(Symbol::RParen, true, |p2| {
+                                ty_args.push(p2.parse_call_arg());
+                            });
+                        }
+                        let span = param_name.span.merge(p.prev_span());
                         params.push(ParamDecl {
                             name: param_name,
                             ty: param_ty,
+                            ty_args,
                             span,
                         });
                     }
@@ -1203,6 +1241,27 @@ impl Parser {
                     timing,
                     ty,
                     init,
+                    span: self.span_from(start),
+                })
+            }
+            Keyword::Reg => {
+                self.advance();
+                let name = self.take_ident()?;
+                let timing = self.parse_timing_expr();
+                let ty = if self.take_if_symbol(Symbol::Colon) {
+                    let ty = self.parse_expression_opts(false, true, None);
+                    self.check_type_expr_completion(&ty);
+                    Some(ty)
+                } else {
+                    None
+                };
+                let reset = self.parse_reg_reset();
+                self.require_symbol(Symbol::Semicolon);
+                Some(Stmt::RegDecl {
+                    name,
+                    timing,
+                    ty,
+                    reset,
                     span: self.span_from(start),
                 })
             }
@@ -1295,6 +1354,7 @@ impl Parser {
             self.peek_keyword(),
             Some(
                 Keyword::Logic
+                    | Keyword::Reg
                     | Keyword::Assign
                     | Keyword::Comb
                     | Keyword::Seq
@@ -1302,6 +1362,35 @@ impl Parser {
                     | Keyword::Let
             )
         )
+    }
+
+    /// Parses the optional reset part of a register declaration: `= v`, `noreset`, or nothing.
+    fn parse_reg_reset(&mut self) -> RegReset {
+        if self.take_if_operator(Operator::Assign) {
+            RegReset::Value(self.parse_expression())
+        } else if matches!(&self.current().kind, TokenKind::Ident(n) if n == "noreset") {
+            RegReset::NoReset(self.advance().span)
+        } else {
+            RegReset::Default
+        }
+    }
+
+    /// Parses one call argument: `expr` or a named `name: expr`.
+    fn parse_call_arg(&mut self) -> Expr {
+        if matches!(self.current().kind, TokenKind::Ident(_))
+            && matches!(self.peek_kind(1), TokenKind::Symbol(Symbol::Colon))
+            && let Some(name) = self.take_if_ident()
+        {
+            self.advance();
+            let value = self.parse_expression();
+            let span = name.span.merge(value.span());
+            return Expr::NamedArg {
+                name,
+                value: Box::new(value),
+                span,
+            };
+        }
+        self.parse_expression()
     }
 
     fn parse_block(&mut self, start_span: Span) -> BlockExpr {
@@ -1566,7 +1655,7 @@ impl Parser {
         } else if self.take_if_symbol(Symbol::LParen) {
             let mut args = Vec::new();
             self.comma_separate_until(Symbol::RParen, true, |p| {
-                args.push(p.parse_expression());
+                args.push(p.parse_call_arg());
             });
             let span = ret.span().merge(self.prev_span());
             Expr::Call {

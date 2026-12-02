@@ -1,6 +1,6 @@
 # Clocks, Resets, and Registers
 
-**Status:** Phase 1 (clocks) implemented. Phases 2–5 not started.
+**Status:** Phases 1 (clocks) and 2 (registers and resets) implemented. Phases 3–5 not started.
 **Date:** 2026-11-30
 
 This spec replaces Neo's implicit default clock with explicit compile-time clocks. It adds derived clocks whose relationships Neo checks with Z3, resets bundled with clocks, and explicit register declarations.
@@ -277,6 +277,7 @@ logic sum(t): Int(8) = a + b;                // always a wire, wherever declared
 - A register's clock is its timing's clock. A register with `Constant` timing is an error.
 - A register can only be assigned inside `seq c { }`, where `c` is its clock. Assigning a register under a different clock is an error.
 - Assigning a `logic` inside `seq` is a combinational temporary, as today. Declaring a `logic` outside `seq` and assigning it inside is an error that suggests `reg`.
+- Likewise, a plain output (suggests `output reg`), a submodule input, or an interface field can't be assigned in `seq`; only registers and `seq`-local temporaries can.
 - Registered outputs are declared `output reg count(t + 1): Int(8) = 0#8`.
 - `Reg(x)` follows the same rules: `Reg(x)`, `Reg(x, reset: v)`, or `Reg(x, noreset)`.
 
@@ -332,6 +333,9 @@ Every other register (datapath values) needs no annotation and is not reset.
 - Synchronous reset: `always_ff @(posedge clk) if (rst) ... else ...`.
 - Asynchronous reset: `always_ff @(posedge clk or posedge rst)`.
 - Active-low resets are inverted at the port.
+- Each clock with a reset gets a reset port next to its clock port: `<clock port>_rst` (active high) below `@top`, and `_rst` or `_rst_n` at `@top`. It is created only if a register on that clock is reset, and its name is reserved for the collision check of §2.5.
+- A module is specialized per reset kind of each clock parameter (e.g. `Counter_sync`, `Counter_async`), since the generated registers differ.
+- `@top` timing parameters carry no reset.
 - Registers without reset are emitted in a separate `always_ff` from reset registers on the same clock, so data registers don't pick up the reset in their sensitivity list or logic.
 
 ## 7. Examples
@@ -412,6 +416,8 @@ Known gaps:
 - **Data-only registers.** An unreset register that only flows into data (an accumulator, a checksum) is not flagged. Its value is wrong after power-up, but it never reaches a decision.
 - **Module outputs.** The control-flow check stops at module boundaries. A plain `Bits(1)` register driving an output port used as a valid bit by the parent isn't flagged. Using `Option` (caught by type) avoids this.
 - **`noreset` and trusted clock relationships** (§4.4) are unchecked assertions.
+- **Reinterpreting a union's bits.** `castTo` on a union register exposes its payload outside a `match`; a decision on those bits is satisfied by the default tag-only reset.
+- **Index expressions** (`arr[i]`, `arr.select(i)`) are not counted as control decisions by §6.4.
 - **Electrical timing** is out of scope.
 
 ## 9. Open questions and TODOs
@@ -444,7 +450,7 @@ All examples, playground examples, docs pages, and the landing page need updatin
 ## 11. Implementation plan
 
 1. **Clocks** (done). Compile-time `Clock`, `t.clock`, independent timing-parameter clocks, `where` on clocks, removing the default clock, `seq c`, `Dynamic(c)`, `Decoupled(T, c)`, `@top` clock parameters, and clock-port generation. Migrate examples and docs.
-2. **Registers and resets.** `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
+2. **Registers and resets** (done). `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
 3. **Crossings.** `Synchronize` and `withResetFrom`.
 4. **Clock families.** `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation, and trusted PLL relationships.
 5. **Later:** validity windows and the other §9 items.

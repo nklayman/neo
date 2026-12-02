@@ -57,6 +57,7 @@ export default defineConfig({
             { text: 'Static Verification', link: '/language-reference/verification' },
             { text: 'Code Generation', link: '/language-reference/code-generation' },
             { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
+            { text: 'Registers & Resets', link: '/language-reference/registers-and-resets' },
           ]
         },
         {

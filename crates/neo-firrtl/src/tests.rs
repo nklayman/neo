@@ -165,6 +165,7 @@ fn firrtl_primops_signed_shl_guard_comb_seq() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::If {
                 cond: Expr::Signal {
                     id: SignalId(3),
@@ -279,6 +280,7 @@ fn firrtl_partial_lvalue_splitting_wire_port_and_reg() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::If {
                 cond: Expr::Signal {
                     id: SignalId(3),
@@ -490,6 +492,7 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Negedge,
+            reset: None,
             stmts: vec![Stmt::Assign {
                 lhs: LValue::Whole { signal: SignalId(5) },
                 rhs: Expr::ZeroExtend {
@@ -714,6 +717,7 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
             name: None,
             clock: SignalId(4),
             edge: ClockEdge::Negedge,
+            reset: None,
             stmts: vec![Stmt::Assign {
                 lhs: LValue::Whole { signal: SignalId(3) },
                 rhs: Expr::Signal {

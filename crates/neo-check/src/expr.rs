@@ -83,6 +83,15 @@ impl Checker<'_> {
         match expr {
             Expr::Error(_) => MetaVal::Invalid,
 
+            Expr::NamedArg { span, .. } => {
+                self.emit_error(
+                    "unexpected_named_argument",
+                    *span,
+                    "Named arguments are only allowed in `Reg(x, reset: v)` and `@top` clock parameters.",
+                );
+                MetaVal::Invalid
+            }
+
             Expr::Paren { expr, .. } => self.eval_expr(expr, scope, expected_ty),
 
             Expr::Ident(ident) => self.eval_ident(ident, scope),
@@ -197,6 +206,15 @@ impl Checker<'_> {
             self.record_ref(ident.span, def_span);
         }
         let mut val = binding.val.clone();
+        // Reading a `match` payload binding reads the matched value's payload.
+        if !self.logic_ctx.in_assign_lhs
+            && let MetaVal::LogicVal(lv) = &val
+            && let Some(reads) = lv.payload_reads.clone()
+        {
+            for r in reads.iter() {
+                self.record_ctrl_read(r.clone());
+            }
+        }
         // Record resolved top-level declaration reference in HIR unconditionally.
         let resolved_decl_id = match &val {
             MetaVal::DeclRef(id) => Some(*id),
@@ -756,17 +774,29 @@ impl Checker<'_> {
                 }
             }
 
-            MetaVal::Clock(_) => {
+            MetaVal::Clock(clock) => {
                 let name = match field {
                     FieldName::Named(ident) => ident.name.clone(),
                     FieldName::Index(i, _) => i.to_string(),
                 };
-                self.emit_error(
-                    "unknown_field",
-                    field.span(),
-                    format!("`Clock` has no property named `{name}`."),
-                );
-                MetaVal::Invalid
+                match (&clock, name.as_str()) {
+                    (ClockDomain::Clock { has_reset, .. }, "hasReset") => {
+                        let m = MetaVal::Bool(has_reset.clone());
+                        if let FieldName::Named(ident) = field {
+                            self.record_meta_val_hover(ident.span, &ident.name, &m);
+                        }
+                        m
+                    }
+                    (ClockDomain::Any, "hasReset") => MetaVal::Invalid,
+                    _ => {
+                        self.emit_error(
+                            "unknown_field",
+                            field.span(),
+                            format!("`Clock` has no property named `{name}`. Did you mean `hasReset`?"),
+                        );
+                        MetaVal::Invalid
+                    }
+                }
             }
 
             MetaVal::ModuleInst(inst) => {
@@ -895,6 +925,21 @@ impl Checker<'_> {
                     && !matches!(&res, MetaVal::LogicVal(rv) if rv.effective_path().is_some())
                     && let Some(ref p) = base_path
                 {
+                    let is_union = matches!(
+                        &res,
+                        MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                            receiver,
+                            method: ValueMethodKind::Select,
+                        }) if matches!(
+                            &receiver.ty,
+                            LogicTy::Array { elem, .. } if crate::regs::ty_can_carry_tag(elem)
+                        )
+                    );
+                    self.record_ctrl_read(crate::types::CtrlRead {
+                        root: p.root.clone(),
+                        guarded: false,
+                        is_union,
+                    });
                     self.record_hardware_read_parts(p, base_is_assignable, &base_timing, span);
                 }
                 res
@@ -1986,7 +2031,10 @@ impl Checker<'_> {
     ) -> MetaVal {
         let one = self.ctx.int_val(1);
         let one_bit = LogicTy::Bits(one.clone());
-        let cond_val = match self.eval_expr(cond_expr, scope, Some(&one_bit)) {
+        let (cond_res, ctrl_reads) =
+            self.collect_ctrl_reads(|this| this.eval_expr(cond_expr, scope, Some(&one_bit)));
+        self.record_decision(&ctrl_reads, crate::context::DecisionKind::Ternary, cond_expr.span());
+        let cond_val = match cond_res {
             MetaVal::LogicVal(v) => v,
             MetaVal::Invalid => return MetaVal::Invalid,
             other => {
@@ -2041,7 +2089,7 @@ impl Checker<'_> {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let { name, expr, .. } => {
-                    let v = self.eval_expr(expr, &child, None);
+                    let v = self.eval_let_binding(expr, name, &child);
                     if let MetaVal::Timing(ref tv) = v {
                         self.record_trigger_name(tv, &name.name);
                     }
@@ -2070,6 +2118,13 @@ impl Checker<'_> {
                     {
                         uninit_locals.push((name.name.clone(), lty, sid, name.span));
                     }
+                }
+                Stmt::RegDecl { span, .. } => {
+                    self.emit_error(
+                        "reg_in_block",
+                        *span,
+                        "Registers are declared at module level (`reg x(t + 1): T;`), not inside a block.",
+                    );
                 }
                 Stmt::Comb { span, .. } | Stmt::Seq { span, .. } | Stmt::Assign { span, .. } => {
                     self.emit_error(
@@ -2118,6 +2173,19 @@ impl Checker<'_> {
     }
 
     /// Evaluates an `if` condition expression (shared between expression and statement forms).
+    /// Evaluates a `case` pattern expression, which takes part in the `case` decision.
+    fn eval_case_pattern(
+        &mut self,
+        pat_expr: &Expr,
+        scope: &Scope,
+        scrutinee_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let (v, reads) =
+            self.collect_ctrl_reads(|this| this.eval_expr(pat_expr, scope, scrutinee_ty));
+        self.record_decision(&reads, crate::context::DecisionKind::Case, pat_expr.span());
+        v
+    }
+
     pub(crate) fn resolve_if_condition(
         &mut self,
         cond_expr: &Expr,
@@ -2125,11 +2193,16 @@ impl Checker<'_> {
         collect_reads: bool,
     ) -> ResolvedIfCond {
         let one_bit = LogicTy::Bits(self.ctx.int_val(1));
-        let (cond, cond_reads) = if collect_reads {
-            self.collect_comb_reads(|this| this.eval_expr(cond_expr, scope, Some(&one_bit)))
-        } else {
-            (self.eval_expr(cond_expr, scope, Some(&one_bit)), Vec::new())
-        };
+        let ((cond, cond_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
+            if collect_reads {
+                this.collect_comb_reads(|this| this.eval_expr(cond_expr, scope, Some(&one_bit)))
+            } else {
+                (this.eval_expr(cond_expr, scope, Some(&one_bit)), Vec::new())
+            }
+        });
+        if matches!(cond, MetaVal::LogicVal(_)) {
+            self.record_decision(&ctrl_reads, crate::context::DecisionKind::If, cond_expr.span());
+        }
         match cond {
             MetaVal::Bool(b) => {
                 if let Some(v) = b.as_bool() {
@@ -2167,11 +2240,14 @@ impl Checker<'_> {
         scope: &Scope,
         collect_reads: bool,
     ) -> Option<(LogicValInfo, Vec<AssignPath>)> {
-        let (scr_res, scr_reads) = if collect_reads {
-            self.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
-        } else {
-            (self.eval_expr(scrutinee_expr, scope, None), Vec::new())
-        };
+        let ((scr_res, scr_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
+            if collect_reads {
+                this.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
+            } else {
+                (this.eval_expr(scrutinee_expr, scope, None), Vec::new())
+            }
+        });
+        self.record_decision(&ctrl_reads, crate::context::DecisionKind::Case, scrutinee_expr.span());
         match scr_res {
             MetaVal::LogicVal(v) => Some((v, scr_reads)),
             MetaVal::Invalid => None,
@@ -2197,13 +2273,19 @@ impl Checker<'_> {
         scope: &Scope,
         collect_reads: bool,
     ) -> Option<(LogicValInfo, Vec<MatchVariantInfo>, Vec<AssignPath>)> {
-        let (scr_res, scr_reads) = if collect_reads {
-            self.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
-        } else {
-            (self.eval_expr(scrutinee_expr, scope, None), Vec::new())
-        };
+        let ((scr_res, scr_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
+            if collect_reads {
+                this.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
+            } else {
+                (this.eval_expr(scrutinee_expr, scope, None), Vec::new())
+            }
+        });
+        self.record_decision(&ctrl_reads, crate::context::DecisionKind::Match, scrutinee_expr.span());
         let scrutinee = match scr_res {
-            MetaVal::LogicVal(v) => v,
+            MetaVal::LogicVal(mut v) => {
+                v.payload_reads = Self::payload_reads_of(&ctrl_reads);
+                v
+            }
             MetaVal::Invalid => return None,
             other => {
                 self.emit_error(
@@ -2412,7 +2494,7 @@ impl Checker<'_> {
                 }
                 None
             }
-            CasePattern::Expr(pat_expr) => match self.eval_expr(pat_expr, scope, scrutinee_ty) {
+            CasePattern::Expr(pat_expr) => match self.eval_case_pattern(pat_expr, scope, scrutinee_ty) {
                 MetaVal::LogicVal(pv) => {
                     if let Some(sty) = scrutinee_ty {
                         self.check_logic_assignable(&pv.ty, sty, pat_expr.span());
@@ -2714,10 +2796,10 @@ impl Checker<'_> {
                 if let Some(b) = binding {
                     match &variant.payload {
                         Some(pty) => {
-                            let meta = MetaVal::LogicVal(LogicValInfo::rvalue(
-                                pty.clone(),
-                                scrutinee.timing.clone(),
-                            ));
+                            let mut binding_val =
+                                LogicValInfo::rvalue(pty.clone(), scrutinee.timing.clone());
+                            binding_val.payload_reads = scrutinee.payload_reads.clone();
+                            let meta = MetaVal::LogicVal(binding_val);
                             self.record_meta_val_hover(b.span, &b.name, &meta);
                             self.record_type_inlay_hint(b.span, &meta);
                             self.record_dot_target(b.span, &meta);
@@ -2824,8 +2906,16 @@ impl Checker<'_> {
                     name,
                     timing,
                     ty,
+                    reg,
                     span: io_span,
                 } => {
+                    if reg.is_some() {
+                        self.emit_error(
+                            "reg_in_logic_fn",
+                            *io_span,
+                            "Logic function ports can't be registers.",
+                        );
+                    }
                     if !seen_params.insert(name.name.clone()) {
                         self.emit_error(
                             "duplicate_declaration",
@@ -2852,6 +2942,7 @@ impl Checker<'_> {
                         ty: lty,
                         timing: t,
                         span: *io_span,
+                        sid: Some(param_sid),
                     });
                 }
                 ModuleIo::Interface { span: io_span, .. } => {
@@ -2872,8 +2963,16 @@ impl Checker<'_> {
                 name,
                 timing,
                 ty,
+                reg,
                 span: io_span,
             }) => {
+                if reg.is_some() {
+                    self.emit_error(
+                        "reg_in_logic_fn",
+                        *io_span,
+                        "Logic function ports can't be registers.",
+                    );
+                }
                 let t = self.resolve_timing_expr(timing, scope);
                 let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
                 Some(LogicFnParam {
@@ -2882,6 +2981,7 @@ impl Checker<'_> {
                     ty: lty,
                     timing: t,
                     span: *io_span,
+                    sid: None,
                 })
             }
             Some(ModuleIo::Interface { span: io_span, .. }) => {
@@ -3041,7 +3141,13 @@ impl Checker<'_> {
         }
 
         for (arg_expr, param) in args.iter().zip(info.inputs.iter()) {
-            match self.eval_expr(arg_expr, scope, Some(&param.ty)) {
+            let (arg_val, arg_reads) =
+                self.collect_ctrl_reads(|this| this.eval_expr(arg_expr, scope, Some(&param.ty)));
+            // The parameter takes its value from the argument (for the reset rules).
+            if let Some(sid) = param.sid {
+                self.record_ctrl_edge(&AssignPath::signal(sid, param.name.clone()), &arg_reads);
+            }
+            match arg_val {
                 MetaVal::LogicVal(v) => {
                     self.check_logic_assignable(&v.ty, &param.ty, arg_expr.span());
                     self.check_timing_assignable(&param.timing, &v.timing, arg_expr.span());

@@ -1,0 +1,146 @@
+# Registers & Resets
+
+Every register in Neo is declared as one, runs on a named clock, and states how it is reset. Neo checks that registers which hold state or control decisions are reset, and generates the reset logic for whichever kind of reset each clock has.
+
+## Declaring Registers
+
+Registers are declared with `reg`. A `logic` is always combinational.
+
+```neo
+reg count(t + 1): Int(8) = 0#8;              // reset value
+reg acc(t + 1): Array(Int(32), n) = 0;       // `0` = all-zero bits, for any type
+reg data(t + 1): Bits(64);                   // no reset
+reg ctrl(t + 1): Bits(4) noreset;            // explicit opt-out
+logic sum(t): Int(8) = a + b;                // always a wire
+```
+
+- A register runs on the clock of its timing (`t.clock` for `t + 1`, `clk` for `Dynamic(clk)`). A register with `Constant` timing has no clock and is an error.
+- A register can only be assigned inside `seq c { ... }`, where `c` is its clock. Assigning it in `assign` or `comb` is an error.
+- Inside `seq`, only registers can be assigned, plus `logic` temporaries declared in the block. Assigning a module-level `logic`, a plain output, or a submodule port in `seq` is an error that suggests the fix.
+- Registered outputs are declared `output reg`: `output reg count(t + 1): Int(8) = 0#8`.
+- Registers are declared at module level, not inside blocks.
+- `Reg(x)` is an anonymous register on `x`'s clock and follows the same rules: `Reg(x)`, `Reg(x, reset: v)`, or `Reg(x, noreset)`. `Reg` of a constant is an error.
+
+```neo
+module Counter(clk: Clock) {
+  input en(Dynamic(clk)): Bits(1),
+  output reg count(Dynamic(clk)): Int(8) = 0#8,
+} {
+  seq clk {
+    if en {
+      count = count + 1#8;
+    };
+  }
+}
+```
+
+## Resets Belong to Clocks
+
+A clock domain is a clock plus an optional reset. Modules never take separate reset inputs.
+
+- Resets are declared where a clock enters the design, on `@top` clock parameters:
+
+  ```neo
+  @top
+  module Top(
+    clk: Clock(reset: async),               // ports: clk, clk_rst (active high)
+    io_clk: Clock(reset: sync, active: low), // ports: io_clk, io_clk_rst_n
+    aux_clk: Clock,                          // no reset
+  ) { ... }
+  ```
+
+  `reset: sync` or `reset: async` sets the kind; `active: high` (the default) or `active: low` sets polarity. Declaring a reset on a clock parameter of a non-`@top` module is an error.
+- `c.hasReset` is a compile-time `Bool`. A module that requires a reset says so with `where clk: clk.hasReset`, which is checked at every instantiation. A module can also branch on it (`if clk.hasReset { ... } else { ... }`); both branches are checked.
+- The kind and polarity only affect code generation and port names. Module bodies never see them, so a module works with any kind of reset.
+- Whoever drives the chip's reset pins is responsible for releasing an `@top` async reset in step with its clock.
+
+## Reset Values
+
+- `= v` means "while this clock's reset is active, this register becomes `v`". On a clock with no reset, it has no effect.
+- `v` must be a constant of the register's type. `0` is accepted for any type and means all-zero bits.
+- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the union's tag bits are reset. Its payload can only be read through a `match` on a variant that holds one, which requires a later write, so its power-up contents are never observed through `match`. A struct literal reset value applies this rule to each of its union-typed fields.
+
+## Default Reset Variants (`@reset`)
+
+A union may mark one payload-less variant as its default reset value:
+
+```neo
+union MemReq(addr_w: Pos) {
+  @reset Idle,
+  Read(Bits(addr_w)),
+  Write(Tuple(Bits(addr_w), Bits(32))),
+}
+
+reg req(t + 1): MemReq(16);   // resets to .Idle (tag bits only)
+```
+
+- At most one variant may be marked `@reset`, and it must have no payload.
+- `Option(T)` resets to `.Invalid` by default, as if declared with `@reset Invalid`.
+- A register with no reset value and no `noreset` takes the `@reset` variant of its type. This also applies to such unions inside structs, tuples, and arrays, as long as they aren't inside another union's payload. An array of such unions resets the tag of every element; use `noreset` for large arrays that don't need it.
+- Enums can't use `@reset`. A default enum value would be a state machine's starting state, which belongs at the register.
+
+## When a Reset Decision Is Required
+
+After default reset variants are applied, a register that has neither a reset value nor `noreset` is an error when either of these holds:
+
+1. **Its type holds state** (`unreset_state_register`): an enum, or a union with no `@reset` variant, that isn't inside another union's payload.
+2. **Its value reaches a control decision** in the module (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, or the scrutinee of a `match`. This is followed through wires, other registers, logic function arguments, and `Reg(...)`.
+
+Reads of a `match` payload binding are guarded by the match on the tag, so they don't require the matched register itself to be reset beyond its tag. Neo still follows the payload back to whatever was written into it:
+
+```neo
+struct Insn { op: Bits(2), arg: Bits(6) }
+
+module Decode(clk: Clock) {
+  input in(Dynamic(clk)): Option(Insn),
+  output y(Dynamic(clk)): Bits(6),
+} {
+  reg stage(Dynamic(clk)): Option(Insn);   // resets to .Invalid by default
+  seq clk {
+    stage = in;
+  }
+  comb {
+    y = match stage {
+      Valid(x) => case x.op { 0#2 => x.arg, _ => "000000" },  // OK: guarded by the tag
+      Invalid => "000000",
+    };
+  }
+}
+```
+
+If `stage` were instead written from an unreset register (`stage = .Valid(raw)`), `raw` would reach the `case` through the payload and need a reset decision.
+
+The error names the decision:
+
+```text
+error[unreset_control_register]: `state` controls the `case` on line 12, but has no reset value.
+  = note: give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read
+```
+
+`noreset` is meant to be rare, like Rust's `unsafe`: an assertion the checker can't verify. Expected uses are designs that reset by flushing, registers a reset state machine always loads before reading, and very wide control registers where reset logic is too expensive.
+
+Every other register (datapath values) needs no annotation and is not reset.
+
+## Code Generation
+
+- Each clock that has a reset gets a reset input port next to its clock port: `clk_rst` below `@top` (active high), and `clk_rst` or `clk_rst_n` at `@top` as declared. Active-low resets are inverted at the `@top` port. A reset port is only created if some register on that clock is reset.
+- A module is specialized for the reset kind of each of its clocks, since the generated registers differ (for example `Counter_sync` and `Counter_async`).
+- Synchronous reset: `always_ff @(posedge clk) if (clk_rst) ... else ...`.
+- Asynchronous reset: `always_ff @(posedge clk or posedge clk_rst)`. FIRRTL output uses `regreset` with an `AsyncReset`.
+- Registers without a reset are emitted in a separate `always_ff` from reset registers on the same clock, so data registers don't pick up the reset in their sensitivity list or logic.
+- Tag-only resets reset just the tag bits of a union register (for example `pipe_q[0] <= 1'b0`).
+
+## Guarantees and Known Gaps
+
+Neo guarantees:
+
+- Every register runs on a named clock.
+- Every register whose type holds state, or whose value reaches a decision in its module, has a reset value (explicit, or its type's `@reset` variant) or an explicit `noreset`.
+
+Known gaps:
+
+- **Data-only registers.** An unreset register that only flows into data (an accumulator, a checksum) is not flagged. Its value is wrong after power-up, but it never reaches a decision.
+- **Module outputs.** The control-flow check stops at module boundaries. A plain `Bits(1)` register driving an output port used as a valid bit by the parent isn't flagged. Using `Option` (caught by type) avoids this.
+- **Reinterpreting a union's bits.** `castTo` on a union register exposes its payload outside a `match`. A decision on those bits is satisfied by the union's default tag-only reset, so the payload may still be unwritten.
+- **Index expressions.** Array indices (`arr[i]`, `arr.select(i)`) are not counted as control decisions.
+- **`noreset`** is an unchecked assertion.

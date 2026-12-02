@@ -57,7 +57,9 @@ impl Checker<'_> {
                 union_ty,
                 variant_name,
                 payload_ty,
-            } => self.builtin_union_ctor(union_ty, &variant_name, payload_ty, args, call_span, scope),
+            } => self.with_union_payload(|this| {
+                this.builtin_union_ctor(union_ty, &variant_name, payload_ty, args, call_span, scope)
+            }),
             BuiltinKind::UIntMethod { value, method } => {
                 self.builtin_uint_method(value, method, args, call_span, scope)
             }
@@ -350,16 +352,64 @@ impl Checker<'_> {
     }
 
     fn builtin_reg(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
-        if !self.check_arg_count(1, args.len(), call_span) {
+        if args.is_empty() {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`Reg` expects a value: `Reg(x)`, `Reg(x, reset: v)`, or `Reg(x, noreset)`.",
+            );
             return MetaVal::Invalid;
+        }
+        let mut reset_expr: Option<&Expr> = None;
+        let mut noreset = false;
+        for a in &args[1..] {
+            match a {
+                Expr::NamedArg { name, value, .. } if name.name == "reset" && reset_expr.is_none() => {
+                    reset_expr = Some(value);
+                }
+                Expr::Ident(id) if id.name == "noreset" && !noreset => noreset = true,
+                other => {
+                    self.emit_error(
+                        "invalid_reg_argument",
+                        other.span(),
+                        "`Reg` takes a value, then optionally `reset: v` or `noreset`.",
+                    );
+                }
+            }
+        }
+        if noreset && reset_expr.is_some() {
+            self.emit_error(
+                "invalid_reg_argument",
+                call_span,
+                "A register can't have both a reset value and `noreset`.",
+            );
         }
         // `Reg(...)` introduces a clock-edge register, breaking combinational dependency paths.
         let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
-        let val_opt = self.expect_logic_val_arg(&args[0], scope, None);
+        let (val_opt, x_reads) =
+            self.collect_ctrl_reads(|this| this.expect_logic_val_arg(&args[0], scope, None));
         self.logic_ctx.comb_read_sink = prev_comb_sink;
         let Some(val) = val_opt else {
             return MetaVal::Invalid;
         };
+        // The register is anonymous: track it as its own signal for the reset rules.
+        let sid = self.fresh_signal_id();
+        let reg_path = AssignPath::signal(sid, "Reg(...)");
+        self.record_ctrl_edge(&reg_path, &x_reads);
+        let decision = if noreset {
+            crate::types::RegResetDecision::NoReset
+        } else if let Some(v) = reset_expr {
+            self.check_reset_value(v, &val.ty, scope);
+            crate::types::RegResetDecision::Value
+        } else {
+            self.default_reset_decision(&val.ty)
+        };
+        self.declare_register(sid, "Reg(...)", call_span, val.ty.clone(), decision);
+        self.record_ctrl_read(crate::types::CtrlRead {
+            root: reg_path.root,
+            guarded: false,
+            is_union: crate::regs::ty_can_carry_tag(&val.ty),
+        });
         // `Reg(x)` registers on `x`'s clock, so `x` must have one.
         match val.timing.clock_domain() {
             Some(ClockDomain::Clock { param, .. }) => {
@@ -912,6 +962,7 @@ impl Checker<'_> {
                 if !self.check_arg_count(1, args.len(), call_span) {
                     return MetaVal::Invalid;
                 }
+                let recv_root = receiver.effective_path().map(|p| p.root.clone());
                 let (elem_ty, len) = match receiver.ty {
                     LogicTy::Array { elem, len } => (*elem, len),
                     LogicTy::Invalid => return MetaVal::Invalid,
@@ -959,6 +1010,18 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 };
                 let in_param = &fn_val.inputs[0];
+                // The function's parameter takes each element's value (for the reset rules).
+                if let (Some(sid), Some(root)) = (in_param.sid, recv_root) {
+                    let read = crate::types::CtrlRead {
+                        root,
+                        guarded: false,
+                        is_union: false,
+                    };
+                    self.record_ctrl_edge(
+                        &AssignPath::signal(sid, in_param.name.clone()),
+                        &[(read, false)],
+                    );
+                }
                 match is_assignable_to(&elem_ty, &in_param.ty, &self.solver) {
                     Validity::Valid => {}
                     Validity::Invalid => {

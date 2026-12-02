@@ -397,6 +397,12 @@ impl Checker<'_> {
                 None => Vec::new(),
             },
 
+            MetaVal::Clock(_) => vec![CompletionItemInfo {
+                label: "hasReset".to_string(),
+                kind: CompletionKind::Field,
+                detail: Some("Bool".to_string()),
+            }],
+
             MetaVal::ModuleInst(inst) => {
                 let mut members = Vec::new();
                 for pname in &inst.port_order {
@@ -733,7 +739,7 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
             "a value that may change on any cycle of `clk`".to_string(),
         ),
         BuiltinKind::Reg => (
-            "Reg(x) -> LogicVal".to_string(),
+            "Reg(x[, reset: v | noreset]) -> LogicVal".to_string(),
             "1-cycle register delay on the clock of `x`".to_string(),
         ),
         BuiltinKind::Connect => (
