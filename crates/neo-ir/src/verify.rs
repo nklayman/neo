@@ -967,6 +967,40 @@ fn verify_module(
         for stmt in &block.stmts {
             verify_stmt(m, &sig_map, stmt, &src, &mut drives, errors);
         }
+        if let Some(reset) = &block.reset {
+            match sig_map.get(&reset.signal) {
+                None => errors.push(VerifyError::in_module(
+                    &m.name,
+                    format!(
+                        "seq block #{block_idx} references unknown reset SignalId({})",
+                        reset.signal.0
+                    ),
+                )),
+                Some(rst) if rst.width != 1 || matches!(rst.hw_type, HwType::Clock) => {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "seq block #{block_idx} reset signal '{}' must be a 1-bit non-clock signal",
+                            rst.name
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+            for stmt in &reset.stmts {
+                match stmt {
+                    Stmt::Assign { rhs: Expr::Const(_), .. } => {
+                        verify_stmt(m, &sig_map, stmt, &src, &mut drives, errors);
+                    }
+                    _ => errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "seq block #{block_idx}: reset statements must assign constants"
+                        ),
+                    )),
+                }
+            }
+        }
     }
 }
 

@@ -31,10 +31,10 @@ pub module PipelinedAlu(w: Pos, t: Timing)
   input req(t): AluReq(w),
   output resp(t + 2): AluResp(w),
 } {
-  logic s1_result(t + 1): Int(w);
-  logic s1_lt(t + 1): Bits(1);
+  reg s1_result(t + 1): Int(w);
+  reg s1_lt(t + 1): Bits(1);
 
-  seq {
+  seq t.clock {
     logic comb_res(t): Int(w) = case req.op {
       .Add => req.a + req.b,
       .Sub => req.a - req.b,

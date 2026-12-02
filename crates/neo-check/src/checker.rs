@@ -6,7 +6,7 @@ use neo_syntax::{
     EnumDecl, InterfaceDecl, ModuleDecl, StructDecl, TopLevelItem, UnionDecl,
 };
 use neo_workspace::LoadedProgram;
-use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
+use neo_z3::{BoolExpr, IntExpr, SymbolicVar, Validity, Z3Context, Z3Solver};
 
 use crate::context::{IdGen, IdeCollector, LogicBlockCtx, ModuleCheckCtx};
 use crate::hir::{CheckedHir, DeclOrigin, HirEnumLayout, HirResolution};
@@ -175,6 +175,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) visiting_decls: Vec<(DeclId, Vec<crate::types::TypeArg>)>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
     pub(crate) seen_clog2_args: Vec<IntExpr>,
+    pub(crate) active_symbolic_params: Vec<SymbolicVar>,
     pub(crate) struct_fields_cache: HashMap<String, Vec<(String, LogicTy, Span)>>,
     pub(crate) union_variants_cache: HashMap<String, Vec<(String, Option<LogicTy>, Span)>>,
 }
@@ -204,6 +205,7 @@ impl<'a> Checker<'a> {
             visiting_decls: Vec::new(),
             module_inst_edges: HashMap::new(),
             seen_clog2_args: Vec::new(),
+            active_symbolic_params: Vec::new(),
             struct_fields_cache: HashMap::new(),
             union_variants_cache: HashMap::new(),
         }
@@ -264,20 +266,75 @@ impl<'a> Checker<'a> {
         self.ids.fresh_inst_id()
     }
 
-    pub(crate) fn fresh_clock_id(&mut self, name: impl Into<String>) -> u32 {
-        self.ids.fresh_clock_id(name)
-    }
-
-    pub(crate) fn clock_domain_for_id(&self, id: u32) -> ClockDomain {
-        self.ids.clock_domain_for_id(id)
-    }
-
-    pub(crate) fn derived_clock_id_for_path(&mut self, path: &AssignPath) -> u32 {
-        self.ids.derived_clock_id_for_path(path)
+    /// Creates a new root clock named `name` (`clk`, `t.clock`) provided by module parameter
+    /// `param`. `has_reset` is known for `@top` clocks and symbolic otherwise.
+    pub(crate) fn fresh_clock(
+        &mut self,
+        name: impl Into<String>,
+        param: Option<String>,
+        has_reset: Option<bool>,
+    ) -> ClockDomain {
+        let name = name.into();
+        let id = self.ids.fresh_clock_id();
+        let expr = self.ctx.fresh_int(&name);
+        let has_reset = match has_reset {
+            Some(b) => self.ctx.bool_val(b),
+            None => self.ctx.fresh_bool(&format!("{name}.hasReset")),
+        };
+        ClockDomain::Clock {
+            id,
+            name,
+            expr,
+            param,
+            has_reset,
+        }
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(code, span, msg));
+    }
+
+    pub(crate) fn format_counterexample_note(&self, cond: &BoolExpr) -> Option<String> {
+        let ce = self
+            .solver
+            .counterexample(cond, &self.active_symbolic_params)?;
+        let assignments: Vec<String> = ce
+            .into_iter()
+            .map(|(name, val)| format!("`{name} = {val}`"))
+            .collect();
+        Some(format!("for example, when {}", assignments.join(", ")))
+    }
+
+    pub(crate) fn attach_counterexample(&self, diag: &mut Diagnostic, cond: &BoolExpr) {
+        if let Some(note) = self.format_counterexample_note(cond) {
+            diag.notes.push(note);
+        }
+    }
+
+    pub(crate) fn emit_error_with_counterexample(
+        &mut self,
+        code: &'static str,
+        span: Span,
+        msg: impl Into<String>,
+        cond: &BoolExpr,
+    ) {
+        let mut diag = Diagnostic::error(code, span, msg);
+        self.attach_counterexample(&mut diag, cond);
+        self.diagnostics.push(diag);
+    }
+
+    pub(crate) fn emit_error_with_opt_counterexample(
+        &mut self,
+        code: &'static str,
+        span: Span,
+        msg: impl Into<String>,
+        cond: Option<&BoolExpr>,
+    ) {
+        let mut diag = Diagnostic::error(code, span, msg);
+        if let Some(c) = cond {
+            self.attach_counterexample(&mut diag, c);
+        }
+        self.diagnostics.push(diag);
     }
 
     pub(crate) fn emit_warning(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
@@ -378,9 +435,11 @@ impl<'a> Checker<'a> {
     /// Runs `f` inside a pushed Z3 solver scope, guaranteeing rollback even on early return.
     pub(crate) fn with_solver_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let prev_clog2_len = self.seen_clog2_args.len();
+        let prev_params_len = self.active_symbolic_params.len();
         let solver = Rc::clone(&self.solver);
         let res = solver.with_scope(|_| f(self));
         self.seen_clog2_args.truncate(prev_clog2_len);
+        self.active_symbolic_params.truncate(prev_params_len);
         res
     }
 
@@ -395,7 +454,7 @@ impl<'a> Checker<'a> {
         match self.solver.check_validity(cond) {
             Validity::Valid => true,
             Validity::Invalid => {
-                self.emit_error(invalid_code, span, invalid_msg());
+                self.emit_error_with_counterexample(invalid_code, span, invalid_msg(), cond);
                 false
             }
             Validity::Unknown => {
@@ -764,9 +823,6 @@ impl<'a> Checker<'a> {
     pub(crate) fn resolve_timing_expr(&mut self, expr: &neo_syntax::TimingExpr, scope: &Scope) -> TimingVal {
         match expr {
             neo_syntax::TimingExpr::Constant(_) => TimingVal::Constant,
-            neo_syntax::TimingExpr::Dynamic(_) => TimingVal::Dynamic {
-                clock: ClockDomain::Default,
-            },
             neo_syntax::TimingExpr::SingleCycle { expr, span } => {
                 match self.eval_expr(expr, scope, None) {
                     MetaVal::Timing(t) => t,
@@ -799,6 +855,17 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn resolve_logic_type(&mut self, expr: &neo_syntax::Expr, scope: &Scope) -> LogicTy {
+        if let neo_syntax::Expr::Ident(id) = expr
+            && id.name == "Clock"
+            && scope.lookup("Clock").is_none()
+        {
+            self.emit_error(
+                "clock_not_logic_type",
+                expr.span(),
+                "`Clock` is a compile-time type, not a logic type. Take input clocks as module parameters: `module M(clk: Clock)`.",
+            );
+            return LogicTy::Invalid;
+        }
         match self.eval_expr(expr, scope, None) {
             MetaVal::LogicType(ty) => ty,
             MetaVal::Invalid => LogicTy::Invalid,

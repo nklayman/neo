@@ -31,9 +31,9 @@ const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
     ("Array", CompletionKind::Type, "Array(T: LogicType, n: UInt)"),
     ("Tuple", CompletionKind::Type, "Tuple(T0, ...)"),
     ("Option", CompletionKind::Type, "Option(T: LogicType)"),
-    ("Decoupled", CompletionKind::Interface, "Decoupled(T: LogicType)"),
-    ("Clock", CompletionKind::Type, "1-bit hardware clock signal"),
-    ("Timing", CompletionKind::Type, "Timing([clk: Clock])"),
+    ("Decoupled", CompletionKind::Interface, "Decoupled(T: LogicType, clk: Clock)"),
+    ("Clock", CompletionKind::Type, "compile-time clock (parameter type)"),
+    ("Timing", CompletionKind::Type, "Timing(clk: Clock)"),
     ("Dynamic", CompletionKind::Function, "Dynamic(clk: Clock) -> Timing"),
     ("clog2", CompletionKind::Function, "clog2(n: Pos) -> UInt"),
     ("Reg", CompletionKind::Function, "Reg(x) -> 1-cycle register"),
@@ -349,6 +349,7 @@ fn complete_general(
             } else if hover.title.starts_with("mod ") {
                 CompletionKind::Module
             } else if hover.title.starts_with("logic ")
+                || hover.title.starts_with("reg ")
                 || (hover.title.starts_with(&format!("{ident}: ")) && hover.span.start <= offset)
             {
                 CompletionKind::Variable

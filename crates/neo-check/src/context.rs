@@ -6,7 +6,7 @@ use crate::assign::AssignTracker;
 use crate::checker::{DotTargetInfo, HoverInfo, InlayHintInfo, SymbolRef};
 use crate::module::{CombReadState, ModuleCombEdge, ModuleSink};
 use crate::timing::{ClockDomain, TimingVal};
-use crate::types::{AssignPath, DeclId, LogicFnCaptureState};
+use crate::types::{AssignPath, AssignRoot, CtrlRead, DeclId, LogicFnCaptureState, RegisterInfo};
 
 /// Fresh symbolic/signal/clock ID allocator and display-name registry.
 #[derive(Default)]
@@ -18,8 +18,6 @@ pub(crate) struct IdGen {
     next_clock_id: u32,
     pub(crate) trigger_names: HashMap<u32, String>,
     pub(crate) generic_names: HashMap<u32, String>,
-    pub(crate) clock_names: HashMap<u32, String>,
-    pub(crate) derived_clock_ids: HashMap<String, u32>,
 }
 
 impl IdGen {
@@ -51,30 +49,10 @@ impl IdGen {
         id
     }
 
-    pub(crate) fn fresh_clock_id(&mut self, name: impl Into<String>) -> u32 {
+    pub(crate) fn fresh_clock_id(&mut self) -> u32 {
         let id = self.next_clock_id;
         self.next_clock_id += 1;
-        self.clock_names.insert(id, name.into());
         id
-    }
-
-    pub(crate) fn clock_domain_for_id(&self, id: u32) -> ClockDomain {
-        let name = self
-            .clock_names
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("clk#{id}"));
-        ClockDomain::Signal { id, name }
-    }
-
-    pub(crate) fn derived_clock_id_for_path(&mut self, path: &AssignPath) -> u32 {
-        let key = format!("{path:?}");
-        if let Some(&cid) = self.derived_clock_ids.get(&key) {
-            return cid;
-        }
-        let cid = self.fresh_clock_id(path.display_name());
-        self.derived_clock_ids.insert(key, cid);
-        cid
     }
 }
 
@@ -134,6 +112,46 @@ pub(crate) struct ModuleCheckCtx {
     pub(crate) assigns: Option<AssignTracker>,
     pub(crate) sinks: Vec<ModuleSink>,
     pub(crate) comb_edges: Vec<ModuleCombEdge>,
+    pub(crate) ctrl: CtrlState,
+}
+
+/// What a control decision reads (§6.4): the tag of a matched union, or a whole value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionKind {
+    If,
+    Ternary,
+    Case,
+    Match,
+}
+
+impl DecisionKind {
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::If => "the `if` condition",
+            Self::Ternary => "the `?:` condition",
+            Self::Case => "the `case`",
+            Self::Match => "the `match`",
+        }
+    }
+}
+
+/// Registers, data flow, and control decisions of the module being checked, for the reset
+/// rules (§6.4 of the clocks spec).
+#[derive(Default)]
+pub(crate) struct CtrlState {
+    /// Registers keyed by their root signal id (including anonymous `Reg(...)` registers).
+    pub(crate) registers: HashMap<u32, RegisterInfo>,
+    /// `dst` takes its value from `reads` (each paired with whether the read was inside a union
+    /// payload constructor).
+    pub(crate) edges: Vec<(AssignRoot, Vec<(CtrlRead, bool)>)>,
+    /// Reads made by control decisions, with the decision's kind and span.
+    pub(crate) decisions: Vec<(Vec<CtrlRead>, DecisionKind, Span)>,
+    /// Active read collectors: `(payload depth when opened, reads with "inside a payload")`.
+    pub(crate) sinks: Vec<(u32, Vec<(CtrlRead, bool)>)>,
+    /// How many union-variant payload constructors are being evaluated.
+    pub(crate) payload_depth: u32,
+    /// Root signal ids of the module's output ports.
+    pub(crate) outputs: std::collections::HashSet<u32>,
 }
 
 /// Active evaluation state scoped to a `comb`/`seq` block or `logic fn` body.

@@ -3,7 +3,7 @@ use neo_diag::Span;
 use crate::checker::{
     Checker, CompletionItemInfo, CompletionKind, DotTargetInfo, InlayHintInfo,
 };
-use crate::timing::{ClockDomain, TimingVal};
+use crate::timing::TimingVal;
 use crate::types::{
     BoolMethodKind, BuiltinKind, DeclId, DeclKind, InterfaceInstInfo, InterfaceKind,
     InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal, ModuleInstInfo, UIntMethodKind,
@@ -51,6 +51,7 @@ impl Checker<'_> {
                 ": Timing".to_string(),
                 Some(format!("timing: {}", self.format_timing_hover(t))),
             ),
+            MetaVal::Clock(c) => (": Clock".to_string(), Some(format!("clock: {c}"))),
             MetaVal::LogicType(ty) if !matches!(ty, LogicTy::Invalid) => (
                 ": LogicType".to_string(),
                 Some(format!("type: {}", self.format_ty(ty))),
@@ -84,11 +85,7 @@ impl Checker<'_> {
     pub(crate) fn format_timing_hover(&self, timing: &TimingVal) -> String {
         match timing {
             TimingVal::Constant => "Constant".to_string(),
-            TimingVal::Dynamic { clock } => match clock {
-                ClockDomain::Default => "Dynamic (__defaultClock)".to_string(),
-                ClockDomain::Signal { name, .. } => format!("Dynamic ({name})"),
-                ClockDomain::Any => "Dynamic (*)".to_string(),
-            },
+            TimingVal::Dynamic { clock } => format!("Dynamic({clock})"),
             TimingVal::SingleCycle {
                 trigger,
                 offset,
@@ -101,11 +98,7 @@ impl Checker<'_> {
                     .cloned()
                     .unwrap_or_else(|| format!("t#{trigger}"));
                 let cycle = crate::timing::format_timing_offset(&base, offset);
-                match clock {
-                    ClockDomain::Default => format!("{cycle} (__defaultClock)"),
-                    ClockDomain::Signal { name, .. } => format!("{cycle} ({name})"),
-                    ClockDomain::Any => format!("{cycle} (*)"),
-                }
+                format!("{cycle} (on {clock})")
             }
             TimingVal::Invalid => "<invalid timing>".to_string(),
         }
@@ -313,6 +306,9 @@ impl Checker<'_> {
                 let timing_str = self.format_timing_hover(t);
                 self.record_hover(span, format!("{name}: Timing"), format!("timing: {timing_str}"));
             }
+            MetaVal::Clock(c) => {
+                self.record_hover(span, format!("{name}: Clock"), format!("clock `{c}`"));
+            }
             MetaVal::LogicType(ty) => match ty {
                 LogicTy::Enum(decl_id) => self.record_decl_hover(span, *decl_id),
                 LogicTy::Struct { decl, args } if args.is_empty() => {
@@ -391,6 +387,21 @@ impl Checker<'_> {
     fn collect_dot_members_inner(&mut self, val: &MetaVal) -> Vec<CompletionItemInfo> {
         match val {
             MetaVal::LogicVal(lv) => self.collect_logic_val_dot_members(lv),
+
+            MetaVal::Timing(t) => match t.clock_domain() {
+                Some(clock) => vec![CompletionItemInfo {
+                    label: "clock".to_string(),
+                    kind: CompletionKind::Field,
+                    detail: Some(format!("Clock ({clock})")),
+                }],
+                None => Vec::new(),
+            },
+
+            MetaVal::Clock(_) => vec![CompletionItemInfo {
+                label: "hasReset".to_string(),
+                kind: CompletionKind::Field,
+                detail: Some("Bool".to_string()),
+            }],
 
             MetaVal::ModuleInst(inst) => {
                 let mut members = Vec::new();
@@ -708,8 +719,8 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
             "built-in optional hardware type (Valid(T) | Invalid)".to_string(),
         ),
         BuiltinKind::Decoupled => (
-            "Decoupled(T: LogicType) -> Interface".to_string(),
-            "built-in ready/valid decoupled handshake interface".to_string(),
+            "Decoupled(T: LogicType, clk: Clock) -> Interface".to_string(),
+            "built-in ready/valid handshake interface; both fields are `Dynamic(clk)`".to_string(),
         ),
         BuiltinKind::Tuple => (
             "Tuple(T0, ...) -> LogicType".to_string(),
@@ -720,16 +731,16 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
             "ceiling base-2 logarithm".to_string(),
         ),
         BuiltinKind::Timing => (
-            "Timing([clk: Clock]) -> Timing".to_string(),
-            "fresh single-cycle timing domain".to_string(),
+            "Timing(clk: Clock) -> Timing".to_string(),
+            "fresh single-cycle trigger on `clk`".to_string(),
         ),
         BuiltinKind::Dynamic => (
             "Dynamic(clk: Clock) -> Timing".to_string(),
-            "dynamic timing bound to a specific clock domain".to_string(),
+            "a value that may change on any cycle of `clk`".to_string(),
         ),
         BuiltinKind::Reg => (
-            "Reg(x) -> LogicVal".to_string(),
-            "1-cycle register delay on __defaultClock".to_string(),
+            "Reg(x[, reset: v | noreset]) -> LogicVal".to_string(),
+            "1-cycle register delay on the clock of `x`".to_string(),
         ),
         BuiltinKind::Connect => (
             "connect(a, b)".to_string(),

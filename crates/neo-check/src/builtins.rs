@@ -10,7 +10,8 @@ use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 use crate::types::{
     AssignPath, BoolMethodKind, BuiltinKind, InterfaceFieldInfo, InterfaceKind, InterfaceRefInfo,
-    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind, interface_kind_eq,
+    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind,
+    failing_cond_assignable_to, failing_cond_interface_kind_eq, interface_kind_eq,
     is_assignable_to,
 };
 
@@ -21,7 +22,6 @@ impl Checker<'_> {
         scope.insert("Bits", MetaVal::BuiltinFn(BuiltinKind::Bits), None);
         scope.insert("Int", MetaVal::BuiltinFn(BuiltinKind::Int), None);
         scope.insert("Array", MetaVal::BuiltinFn(BuiltinKind::Array), None);
-        scope.insert("Clock", MetaVal::LogicType(LogicTy::Clock), None);
         scope.insert("Option", MetaVal::BuiltinFn(BuiltinKind::Option), None);
         scope.insert("Decoupled", MetaVal::BuiltinFn(BuiltinKind::Decoupled), None);
         scope.insert("Tuple", MetaVal::BuiltinFn(BuiltinKind::Tuple), None);
@@ -57,7 +57,9 @@ impl Checker<'_> {
                 union_ty,
                 variant_name,
                 payload_ty,
-            } => self.builtin_union_ctor(union_ty, &variant_name, payload_ty, args, call_span, scope),
+            } => self.with_union_payload(|this| {
+                this.builtin_union_ctor(union_ty, &variant_name, payload_ty, args, call_span, scope)
+            }),
             BuiltinKind::UIntMethod { value, method } => {
                 self.builtin_uint_method(value, method, args, call_span, scope)
             }
@@ -194,10 +196,20 @@ impl Checker<'_> {
     }
 
     fn builtin_decoupled(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
-        if !self.check_arg_count(1, args.len(), call_span) {
+        if args.len() == 1 {
+            self.emit_error(
+                "missing_clock",
+                call_span,
+                "`Decoupled` needs the clock its handshake runs on: write `Decoupled(T, clk)`.",
+            );
             return MetaVal::Invalid;
         }
-        let Some(inner) = self.expect_logic_type_arg(&args[0], scope) else {
+        if !self.check_arg_count(2, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let inner = self.expect_logic_type_arg(&args[0], scope);
+        let clock = self.expect_clock_arg(&args[1], scope);
+        let (Some(inner), Some(clock)) = (inner, clock) else {
             return MetaVal::Invalid;
         };
         let mut fields = HashMap::new();
@@ -208,7 +220,7 @@ impl Checker<'_> {
                 is_output: false,
                 ty: LogicTy::Bits(self.ctx.int_val(1)),
                 timing: TimingVal::Dynamic {
-                    clock: ClockDomain::Default,
+                    clock: clock.clone(),
                 },
                 span: call_span,
             },
@@ -220,14 +232,14 @@ impl Checker<'_> {
                 is_output: true,
                 ty: LogicTy::Option(Box::new(inner.clone())),
                 timing: TimingVal::Dynamic {
-                    clock: ClockDomain::Default,
+                    clock: clock.clone(),
                 },
                 span: call_span,
             },
         );
         MetaVal::InterfaceRef(InterfaceRefInfo {
             kind: InterfaceKind::Decoupled(Box::new(inner.clone())),
-            args: vec![TypeArg::LogicType(inner)],
+            args: vec![TypeArg::LogicType(inner), TypeArg::Clock(clock)],
             fields,
             field_order: vec!["ready".to_string(), "req".to_string()],
         })
@@ -267,22 +279,20 @@ impl Checker<'_> {
         MetaVal::UInt(self.clog2_with_axioms(&n))
     }
 
-    fn expect_clock_domain(&mut self, expr: &Expr, scope: &Scope) -> Option<ClockDomain> {
+    /// Evaluates `expr` as a compile-time `Clock` (`clk`, `t.clock`).
+    pub(crate) fn expect_clock_arg(&mut self, expr: &Expr, scope: &Scope) -> Option<ClockDomain> {
         match self.eval_expr(expr, scope, None) {
-            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Clock => {
-                if let Some(cid) = lv.clock_id {
-                    Some(self.clock_domain_for_id(cid))
-                } else {
-                    let fallback_name = match expr {
-                        Expr::Ident(id) => id.name.clone(),
-                        _ => "<clock>".to_string(),
-                    };
-                    let cid = self.fresh_clock_id(fallback_name);
-                    Some(self.clock_domain_for_id(cid))
-                }
-            }
-            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Invalid => None,
+            MetaVal::Clock(c) => Some(c),
             MetaVal::Invalid => None,
+            MetaVal::LogicVal(lv) if lv.ty == LogicTy::Invalid => None,
+            MetaVal::Timing(_) => {
+                self.emit_error(
+                    "invalid_clock",
+                    expr.span(),
+                    "Expected a `Clock`, but got a `Timing`. Use `.clock` to get a timing's clock (`t.clock`).",
+                );
+                None
+            }
             other => {
                 let got = match &other {
                     MetaVal::LogicVal(lv) => self.format_ty(&lv.ty),
@@ -291,7 +301,9 @@ impl Checker<'_> {
                 self.emit_error(
                     "invalid_clock",
                     expr.span(),
-                    format!("Expected a `Clock` signal, but got `{got}`."),
+                    format!(
+                        "Expected a `Clock`, but got `{got}`. Clocks are compile-time values: a `clk: Clock` parameter or a timing's clock (`t.clock`)."
+                    ),
                 );
                 None
             }
@@ -299,22 +311,19 @@ impl Checker<'_> {
     }
 
     fn builtin_timing(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
-        let clock = match args.len() {
-            0 => ClockDomain::Default,
-            1 => {
-                let Some(clk) = self.expect_clock_domain(&args[0], scope) else {
-                    return MetaVal::Invalid;
-                };
-                clk
-            }
-            actual => {
-                self.emit_error(
-                    "argument_count_mismatch",
-                    call_span,
-                    format!("`Timing` expects 0 or 1 argument(s), but got {actual}."),
-                );
-                return MetaVal::Invalid;
-            }
+        if args.is_empty() {
+            self.emit_error(
+                "missing_clock",
+                call_span,
+                "`Timing` needs the clock its trigger is on: write `Timing(clk)` or `Timing(t.clock)`.",
+            );
+            return MetaVal::Invalid;
+        }
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(clock) = self.expect_clock_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
         };
         let trigger = self.fresh_trigger();
         MetaVal::Timing(TimingVal::SingleCycle {
@@ -325,43 +334,108 @@ impl Checker<'_> {
     }
 
     fn builtin_dynamic(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if args.is_empty() {
+            self.emit_error(
+                "missing_clock",
+                call_span,
+                "`Dynamic` needs the clock the value changes on: write `Dynamic(clk)` or `Dynamic(t.clock)`.",
+            );
+            return MetaVal::Invalid;
+        }
         if !self.check_arg_count(1, args.len(), call_span) {
             return MetaVal::Invalid;
         }
-        let Some(clock) = self.expect_clock_domain(&args[0], scope) else {
+        let Some(clock) = self.expect_clock_arg(&args[0], scope) else {
             return MetaVal::Invalid;
         };
         MetaVal::Timing(TimingVal::Dynamic { clock })
     }
 
     fn builtin_reg(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
-        if !self.check_arg_count(1, args.len(), call_span) {
+        if args.is_empty() {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`Reg` expects a value: `Reg(x)`, `Reg(x, reset: v)`, or `Reg(x, noreset)`.",
+            );
             return MetaVal::Invalid;
+        }
+        let mut reset_expr: Option<&Expr> = None;
+        let mut noreset = false;
+        for a in &args[1..] {
+            match a {
+                Expr::NamedArg { name, value, .. } if name.name == "reset" && reset_expr.is_none() => {
+                    reset_expr = Some(value);
+                }
+                Expr::Ident(id) if id.name == "noreset" && !noreset => noreset = true,
+                other => {
+                    self.emit_error(
+                        "invalid_reg_argument",
+                        other.span(),
+                        "`Reg` takes a value, then optionally `reset: v` or `noreset`.",
+                    );
+                }
+            }
+        }
+        if noreset && reset_expr.is_some() {
+            self.emit_error(
+                "invalid_reg_argument",
+                call_span,
+                "A register can't have both a reset value and `noreset`.",
+            );
         }
         // `Reg(...)` introduces a clock-edge register, breaking combinational dependency paths.
         let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
-        let val_opt = self.expect_logic_val_arg(&args[0], scope, None);
+        let (val_opt, x_reads) =
+            self.collect_ctrl_reads(|this| this.expect_logic_val_arg(&args[0], scope, None));
         self.logic_ctx.comb_read_sink = prev_comb_sink;
         let Some(val) = val_opt else {
             return MetaVal::Invalid;
         };
-        let mut reg_timing = val.timing;
-        if let Some(sig_clk) = reg_timing.clock_domain() {
-            if !ClockDomain::compatible(&ClockDomain::Default, sig_clk) {
-                self.emit_error(
-                    "clock_domain_mismatch",
-                    call_span,
-                    format!(
-                        "`Reg(...)` is clocked by `__defaultClock`, which is incompatible with signal in clock domain `{sig_clk}`."
-                    ),
-                );
+        // The register is anonymous: track it as its own signal for the reset rules.
+        let sid = self.fresh_signal_id();
+        let reg_path = AssignPath::signal(sid, "Reg(...)");
+        self.record_ctrl_edge(&reg_path, &x_reads);
+        let decision = if noreset {
+            crate::types::RegResetDecision::NoReset
+        } else if let Some(v) = reset_expr {
+            self.check_reset_value(v, &val.ty, scope);
+            crate::types::RegResetDecision::Value
+        } else {
+            self.default_reset_decision(&val.ty)
+        };
+        self.declare_register(sid, "Reg(...)", call_span, val.ty.clone(), decision);
+        self.record_ctrl_read(crate::types::CtrlRead {
+            root: reg_path.root,
+            guarded: false,
+            is_union: crate::regs::ty_can_carry_tag(&val.ty),
+        });
+        // `Reg(x)` registers on `x`'s clock, so `x` must have one.
+        match val.timing.clock_domain() {
+            Some(ClockDomain::Clock { param, .. }) => {
+                if let Some(param) = param {
+                    self.hir.record_resolution(
+                        call_span,
+                        crate::hir::HirResolution::RegClock {
+                            param: param.clone(),
+                        },
+                    );
+                }
             }
-            if !matches!(sig_clk, ClockDomain::Default) {
-                reg_timing = reg_timing.with_clock(ClockDomain::Default);
+            Some(ClockDomain::Any) => {}
+            None => {
+                if !matches!(val.timing, TimingVal::Invalid) {
+                    self.emit_error(
+                        "reg_of_constant",
+                        call_span,
+                        "`Reg(...)` of a constant has no clock to register on. Give the value a timing on a clock first.",
+                    );
+                }
+                return MetaVal::Invalid;
             }
         }
         let one = self.ctx.int_val(1);
-        MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, reg_timing.add_cycles(&one)))
+        MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, val.timing.add_cycles(&one)))
     }
 
     fn builtin_connect(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
@@ -418,10 +492,18 @@ impl Checker<'_> {
         ) {
             Validity::Valid => {}
             Validity::Invalid => {
-                self.emit_error(
+                let cond = failing_cond_interface_kind_eq(
+                    &a_intf.kind,
+                    &a_intf.args,
+                    &b_intf.kind,
+                    &b_intf.args,
+                    &self.solver,
+                );
+                self.emit_error_with_opt_counterexample(
                     "connect_type_mismatch",
                     call_span,
                     "Cannot connect interfaces of different types or parameter arguments.",
+                    cond.as_ref(),
                 );
                 return MetaVal::Void;
             }
@@ -445,6 +527,32 @@ impl Checker<'_> {
                 ),
             );
             return MetaVal::Void;
+        }
+
+        // Each pair of connected fields must be in the same clock domain. Interface parameters
+        // don't capture this on their own: a field's timing may name a clock (`Dynamic(clk)`)
+        // that isn't an interface parameter.
+        for field_name in &a_intf.field_order {
+            let (Some(a_field), Some(b_field)) =
+                (a_intf.fields.get(field_name), b_intf.fields.get(field_name))
+            else {
+                continue;
+            };
+            if let (Some(ca), Some(cb)) =
+                (a_field.timing.clock_domain(), b_field.timing.clock_domain())
+                && !ClockDomain::compatible(ca, cb)
+            {
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    call_span,
+                    format!(
+                        "Cannot connect `{}.{field_name}` in clock domain `{ca}` to `{}.{field_name}` in clock domain `{cb}`.",
+                        a_intf.inst_name, b_intf.inst_name
+                    ),
+                );
+                // Still mark the fields as driven below to avoid cascading undriven warnings.
+                break;
+            }
         }
 
         // Mark all assignable fields on both sides as driven in the active module's assign tracker,
@@ -525,12 +633,14 @@ impl Checker<'_> {
             Validity::Invalid => {
                 let exp_str = self.format_ty(&payload_ty);
                 let act_str = self.format_ty(&val.ty);
-                self.emit_error(
+                let cond = failing_cond_assignable_to(&val.ty, &payload_ty, &self.solver);
+                self.emit_error_with_opt_counterexample(
                     "type_mismatch",
                     args[0].span(),
                     format!(
                         "Variant `{variant_name}` expects payload type `{exp_str}`, but got `{act_str}`."
                     ),
+                    cond.as_ref(),
                 );
             }
             Validity::Unknown => {
@@ -640,16 +750,7 @@ impl Checker<'_> {
                         )
                     });
                 }
-                let recv_path = receiver.effective_path().cloned();
-                let mut out = LogicValInfo::rvalue(target_ty, receiver.timing);
-                if out.ty == LogicTy::Clock {
-                    if let Some(cid) = receiver.clock_id {
-                        out.clock_id = Some(cid);
-                    } else if let Some(p) = recv_path {
-                        out.clock_id = Some(self.derived_clock_id_for_path(&p));
-                    }
-                }
-                MetaVal::LogicVal(out)
+                MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing))
             }
             ValueMethodKind::Repeat => {
                 if !self.check_arg_count(1, args.len(), call_span) {
@@ -861,6 +962,7 @@ impl Checker<'_> {
                 if !self.check_arg_count(1, args.len(), call_span) {
                     return MetaVal::Invalid;
                 }
+                let recv_root = receiver.effective_path().map(|p| p.root.clone());
                 let (elem_ty, len) = match receiver.ty {
                     LogicTy::Array { elem, len } => (*elem, len),
                     LogicTy::Invalid => return MetaVal::Invalid,
@@ -908,17 +1010,31 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 };
                 let in_param = &fn_val.inputs[0];
+                // The function's parameter takes each element's value (for the reset rules).
+                if let (Some(sid), Some(root)) = (in_param.sid, recv_root) {
+                    let read = crate::types::CtrlRead {
+                        root,
+                        guarded: false,
+                        is_union: false,
+                    };
+                    self.record_ctrl_edge(
+                        &AssignPath::signal(sid, in_param.name.clone()),
+                        &[(read, false)],
+                    );
+                }
                 match is_assignable_to(&elem_ty, &in_param.ty, &self.solver) {
                     Validity::Valid => {}
                     Validity::Invalid => {
                         let e_str = self.format_ty(&elem_ty);
                         let p_str = self.format_ty(&in_param.ty);
-                        self.emit_error(
+                        let cond = failing_cond_assignable_to(&elem_ty, &in_param.ty, &self.solver);
+                        self.emit_error_with_opt_counterexample(
                             "type_mismatch",
                             in_param.span,
                             format!(
                                 "`Array.map` function input expects `{p_str}`, incompatible with element type `{e_str}`."
                             ),
+                            cond.as_ref(),
                         );
                     }
                     Validity::Unknown => {
@@ -936,19 +1052,23 @@ impl Checker<'_> {
                             "clock_domain_mismatch",
                             in_param.span,
                             format!(
-                                "`Array.map` function input expects clock domain `{target}`, incompatible with array clock domain `{source}`."
+                                "`Array.map` function input expects {}, incompatible with array in {}.",
+                                target.describe_domain(),
+                                source.describe_domain()
                             ),
                         );
                     }
                     TimingAssign::TimingMismatch => {
                         let param_t = self.format_timing(&in_param.timing);
                         let recv_t = self.format_timing(&receiver.timing);
-                        self.emit_error(
+                        let cond = in_param.timing.failing_offset_cond(&receiver.timing);
+                        self.emit_error_with_opt_counterexample(
                             "timing_mismatch",
                             in_param.span,
                             format!(
                                 "`Array.map` function input timing `{param_t}` cannot accept array timing `{recv_t}`."
                             ),
+                            cond.as_ref(),
                         );
                     }
                     TimingAssign::Unknown => {
@@ -978,7 +1098,9 @@ impl Checker<'_> {
                     "clock_domain_mismatch",
                     span,
                     format!(
-                        "Clock domain mismatch: cannot combine signals from clock domains `{lhs}` and `{rhs}`."
+                        "Clock domain mismatch: cannot combine signals from {} and {}.",
+                        lhs.describe_domain(),
+                        rhs.describe_domain()
                     ),
                 );
                 TimingVal::Invalid
@@ -986,10 +1108,12 @@ impl Checker<'_> {
             TimingJoin::Mismatch => {
                 let sa = self.format_timing(a);
                 let sb = self.format_timing(b);
-                self.emit_error(
+                let cond = a.failing_offset_cond(b);
+                self.emit_error_with_opt_counterexample(
                     "timing_mismatch",
                     span,
                     format!("Incompatible timings `{sa}` and `{sb}`."),
+                    cond.as_ref(),
                 );
                 TimingVal::Invalid
             }
@@ -1022,16 +1146,18 @@ impl Checker<'_> {
             }
         } else {
             let req = self.ctx.int_val(req_bits);
-            match self.solver.check_validity(&w.ge(&req)) {
+            let cond = w.ge(&req);
+            match self.solver.check_validity(&cond) {
                 Validity::Valid => {}
                 Validity::Invalid => {
-                    self.diagnostics.push(Diagnostic::error(
+                    self.emit_error_with_counterexample(
                         "possible_truncated_constant",
                         span,
                         format!(
                             "Constant `{value}` requires {req_bits} bit(s) and may be truncated to symbolic width `{w}`."
                         ),
-                    ));
+                        &cond,
+                    );
                 }
                 Validity::Unknown => {
                     self.diagnostics.push(Diagnostic::error(

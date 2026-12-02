@@ -6,7 +6,7 @@ use neo_syntax::{Expr, Ident};
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
 
 use crate::scope::Scope;
-use crate::timing::TimingVal;
+use crate::timing::{ClockDomain, TimingVal};
 
 /// Opaque identifier for a top-level declaration in a checked program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -65,6 +65,7 @@ pub enum TypeArg {
     Bool(BoolExpr),
     LogicType(LogicTy),
     Timing(TimingVal),
+    Clock(ClockDomain),
     Invalid,
 }
 
@@ -73,7 +74,6 @@ pub enum TypeArg {
 pub enum LogicTy {
     Bits(IntExpr),
     Int(IntExpr),
-    Clock,
     Enum(DeclId),
     Struct { decl: DeclId, args: Vec<TypeArg> },
     Union { decl: DeclId, args: Vec<TypeArg> },
@@ -210,10 +210,44 @@ pub struct LogicValInfo {
     pub is_seq_local: bool,
     /// True when produced by accessing a payload-less union/option variant so `U.A()` is also accepted.
     pub is_zero_payload_variant_ctor: bool,
-    /// Unique identifier for `Clock`-typed ports and wires (used for clock-domain verification).
-    pub clock_id: Option<u32>,
     /// Known compile-time bit-pattern value (for enum variants, sized constants, bit-strings, etc.).
     pub const_val: Option<u128>,
+    /// For a `match` payload binding: the hardware reads of the matched value. Reading the
+    /// binding is a read of the matched payload, guarded by the match on its tag (§6.4).
+    pub payload_reads: Option<std::rc::Rc<Vec<CtrlRead>>>,
+}
+
+/// A hardware read tracked for the reset rules (§6.4 of the clocks spec): which root was read,
+/// whether it was read through a `match` payload binding, and whether the value read was a
+/// union (so a decision on its tag only depends on the tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtrlRead {
+    pub root: AssignRoot,
+    pub guarded: bool,
+    pub is_union: bool,
+}
+
+/// How a register is reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegResetDecision {
+    /// `= v` (or `Reg(x, reset: v)`).
+    Value,
+    /// `noreset`.
+    NoReset,
+    /// No annotation; the `@reset` variants of the type's unions are reset. `whole` is true when
+    /// the register's type itself is such a union, so its whole observable value is reset.
+    DefaultTags { whole: bool },
+    /// No annotation and no `@reset` variants: the register is not reset.
+    None,
+}
+
+/// A register declared in the module being checked.
+#[derive(Debug, Clone)]
+pub struct RegisterInfo {
+    pub name: String,
+    pub span: Span,
+    pub ty: LogicTy,
+    pub reset: RegResetDecision,
 }
 
 impl LogicValInfo {
@@ -225,8 +259,8 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -238,8 +272,8 @@ impl LogicValInfo {
             read_path: Some(path),
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -251,8 +285,8 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: Some(const_val),
+            payload_reads: None,
         }
     }
 
@@ -264,8 +298,8 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: false,
-            clock_id: None,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -277,8 +311,8 @@ impl LogicValInfo {
             read_path: None,
             is_seq_local: false,
             is_zero_payload_variant_ctor: true,
-            clock_id: None,
             const_val: None,
+            payload_reads: None,
         }
     }
 
@@ -415,7 +449,6 @@ pub struct PortInfo {
     pub is_output: bool,
     pub ty: LogicTy,
     pub timing: TimingVal,
-    pub clock_id: Option<u32>,
     pub def_span: Span,
 }
 
@@ -450,6 +483,8 @@ pub struct LogicFnParam {
     pub ty: LogicTy,
     pub timing: TimingVal,
     pub span: Span,
+    /// Signal id of an input parameter inside the function body.
+    pub sid: Option<u32>,
 }
 
 /// Recorded external assignment inside a `LogicFn` body, deferred to call sites so the
@@ -499,6 +534,8 @@ pub enum MetaVal {
     Bool(BoolExpr),
     LogicType(LogicTy),
     Timing(TimingVal),
+    /// A compile-time clock (`clk: Clock` parameter, `t.clock`).
+    Clock(ClockDomain),
     LogicVal(LogicValInfo),
     BuiltinFn(BuiltinKind),
     DeclRef(DeclId),
@@ -518,6 +555,7 @@ impl MetaVal {
             Self::Bool(_) => "Bool",
             Self::LogicType(_) => "LogicType",
             Self::Timing(_) => "Timing",
+            Self::Clock(_) => "Clock",
             Self::LogicVal(_) => "LogicVal",
             Self::BuiltinFn(_) => "Function",
             Self::DeclRef(_) => "Declaration",
@@ -549,6 +587,13 @@ pub fn type_arg_eq(a: &TypeArg, b: &TypeArg, solver: &Z3Solver) -> Validity {
         (TypeArg::Bool(x), TypeArg::Bool(y)) => solver.check_validity(&x.eq(y)),
         (TypeArg::LogicType(x), TypeArg::LogicType(y)) => logic_ty_eq(x, y, solver),
         (TypeArg::Timing(x), TypeArg::Timing(y)) => x.eq_with_solver(y, solver),
+        (TypeArg::Clock(x), TypeArg::Clock(y)) => {
+            if ClockDomain::compatible(x, y) {
+                Validity::Valid
+            } else {
+                Validity::Invalid
+            }
+        }
         _ => Validity::Invalid,
     }
 }
@@ -559,7 +604,6 @@ pub fn logic_ty_eq(a: &LogicTy, b: &LogicTy, solver: &Z3Solver) -> Validity {
         (LogicTy::Invalid, _) | (_, LogicTy::Invalid) => Validity::Valid,
         (LogicTy::Bits(w1), LogicTy::Bits(w2)) => solver.check_validity(&w1.eq(w2)),
         (LogicTy::Int(w1), LogicTy::Int(w2)) => solver.check_validity(&w1.eq(w2)),
-        (LogicTy::Clock, LogicTy::Clock) => Validity::Valid,
         (LogicTy::Enum(d1), LogicTy::Enum(d2)) => {
             if d1 == d2 {
                 Validity::Valid
@@ -708,6 +752,123 @@ pub fn interface_kind_eq(
     }
 }
 
+/// Returns the first Z3 condition that caused [`type_arg_eq`] to return `Invalid`, if any.
+pub fn failing_cond_type_arg_eq(
+    a: &TypeArg,
+    b: &TypeArg,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (a, b) {
+        (TypeArg::UInt(x), TypeArg::UInt(y)) => {
+            let cond = x.eq(y);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (TypeArg::Bool(x), TypeArg::Bool(y)) => {
+            let cond = x.eq(y);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (TypeArg::LogicType(x), TypeArg::LogicType(y)) => failing_cond_logic_ty_eq(x, y, solver),
+        (TypeArg::Timing(x), TypeArg::Timing(y)) => {
+            let cond = x.failing_offset_cond(y)?;
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the first Z3 condition that caused [`logic_ty_eq`] to return `Invalid`, if any.
+pub fn failing_cond_logic_ty_eq(
+    a: &LogicTy,
+    b: &LogicTy,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (a, b) {
+        (LogicTy::Bits(w1), LogicTy::Bits(w2)) | (LogicTy::Int(w1), LogicTy::Int(w2)) => {
+            let cond = w1.eq(w2);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (LogicTy::Option(t1), LogicTy::Option(t2)) => failing_cond_logic_ty_eq(t1, t2, solver),
+        (LogicTy::Tuple(v1), LogicTy::Tuple(v2)) if v1.len() == v2.len() => v1
+            .iter()
+            .zip(v2.iter())
+            .find_map(|(e1, e2)| failing_cond_logic_ty_eq(e1, e2, solver)),
+        (LogicTy::Array { elem: e1, len: l1 }, LogicTy::Array { elem: e2, len: l2 }) => {
+            failing_cond_logic_ty_eq(e1, e2, solver).or_else(|| {
+                let cond = l1.eq(l2);
+                (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+            })
+        }
+        (LogicTy::Struct { decl: d1, args: a1 }, LogicTy::Struct { decl: d2, args: a2 })
+        | (LogicTy::Union { decl: d1, args: a1 }, LogicTy::Union { decl: d2, args: a2 })
+            if d1 == d2 && a1.len() == a2.len() =>
+        {
+            a1.iter()
+                .zip(a2.iter())
+                .find_map(|(x, y)| failing_cond_type_arg_eq(x, y, solver))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the first Z3 condition that caused [`is_assignable_to`] to return `Invalid`, if any.
+pub fn failing_cond_assignable_to(
+    src: &LogicTy,
+    dst: &LogicTy,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (src, dst) {
+        (LogicTy::Int(w_src), LogicTy::Bits(w_dst))
+        | (LogicTy::Bits(w_src), LogicTy::Bits(w_dst))
+        | (LogicTy::Int(w_src), LogicTy::Int(w_dst)) => {
+            let cond = w_src.eq(w_dst);
+            (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+        }
+        (LogicTy::Option(t1), LogicTy::Option(t2)) => failing_cond_assignable_to(t1, t2, solver),
+        (LogicTy::Tuple(v1), LogicTy::Tuple(v2)) if v1.len() == v2.len() => v1
+            .iter()
+            .zip(v2.iter())
+            .find_map(|(e1, e2)| failing_cond_assignable_to(e1, e2, solver)),
+        (LogicTy::Array { elem: e1, len: l1 }, LogicTy::Array { elem: e2, len: l2 }) => {
+            failing_cond_assignable_to(e1, e2, solver).or_else(|| {
+                let cond = l1.eq(l2);
+                (solver.check_validity(&cond) == Validity::Invalid).then_some(cond)
+            })
+        }
+        _ => failing_cond_logic_ty_eq(src, dst, solver),
+    }
+}
+
+/// Returns the first Z3 condition that caused [`join_logic_ty`] to return `Err(Validity::Invalid)`.
+pub fn failing_cond_join_logic_ty(
+    a: &LogicTy,
+    b: &LogicTy,
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    failing_cond_assignable_to(a, b, solver)
+        .or_else(|| failing_cond_assignable_to(b, a, solver))
+}
+
+/// Returns the first Z3 condition that caused [`interface_kind_eq`] to return `Invalid`, if any.
+pub fn failing_cond_interface_kind_eq(
+    k1: &InterfaceKind,
+    a1: &[TypeArg],
+    k2: &InterfaceKind,
+    a2: &[TypeArg],
+    solver: &Z3Solver,
+) -> Option<BoolExpr> {
+    match (k1, k2) {
+        (InterfaceKind::Decoupled(t1), InterfaceKind::Decoupled(t2)) => {
+            failing_cond_logic_ty_eq(t1, t2, solver)
+        }
+        (InterfaceKind::User(d1), InterfaceKind::User(d2)) if d1 == d2 && a1.len() == a2.len() => {
+            a1.iter()
+                .zip(a2.iter())
+                .find_map(|(x, y)| failing_cond_type_arg_eq(x, y, solver))
+        }
+        _ => None,
+    }
+}
+
 /// Helper trait implemented by the checker to compute symbolic bit widths of nominal types.
 pub trait TypeWidthResolver {
     fn enum_bit_width(&self, decl: DeclId) -> i64;
@@ -749,7 +910,6 @@ fn bit_width_inner(
 ) -> Option<IntExpr> {
     match ty {
         LogicTy::Bits(w) | LogicTy::Int(w) => Some(w.clone()),
-        LogicTy::Clock => Some(ctx.int_val(1)),
         LogicTy::Enum(decl) => Some(ctx.int_val(resolver.enum_bit_width(*decl))),
         LogicTy::Struct { decl, args } => {
             if !visiting.insert(*decl) {
@@ -820,7 +980,6 @@ pub fn format_logic_ty_with_names(
     match ty {
         LogicTy::Bits(w) => format!("Bits({w})"),
         LogicTy::Int(w) => format!("Int({w})"),
-        LogicTy::Clock => "Clock".to_string(),
         LogicTy::Enum(d) => decls.get(*d).name.clone(),
         LogicTy::Struct { decl, args } | LogicTy::Union { decl, args } => {
             let name = &decls.get(*decl).name;
@@ -873,6 +1032,7 @@ pub fn format_type_arg_with_names(
         TypeArg::Bool(b) => b.to_string(),
         TypeArg::LogicType(t) => format_logic_ty_with_names(t, decls, generic_names, trigger_names),
         TypeArg::Timing(t) => t.format_with_names(trigger_names),
+        TypeArg::Clock(c) => c.name().to_string(),
         TypeArg::Invalid => "<invalid>".to_string(),
     }
 }
@@ -882,7 +1042,6 @@ impl fmt::Display for LogicTy {
         match self {
             Self::Bits(w) => write!(f, "Bits({w})"),
             Self::Int(w) => write!(f, "Int({w})"),
-            Self::Clock => write!(f, "Clock"),
             Self::Enum(d) => write!(f, "enum#{}", d.0),
             Self::Struct { decl, .. } => write!(f, "struct#{}", decl.0),
             Self::Union { decl, .. } => write!(f, "union#{}", decl.0),

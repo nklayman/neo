@@ -274,15 +274,14 @@ module SelBad(t: Timing) {
 fn seq_timing_plus_one_pass_and_fail_and_clock_validation() {
     let ok = check_single(
         r#"
-module SeqOk(t: Timing) {
-  input clk(*): Clock,
+module SeqOk(t: Timing, clk: Clock) {
   input en(t),
   input d(t): Int(16),
   input d_c(Dynamic(clk)): Int(16),
-  output q(t + 1): Int(16),
-  output q_c(Dynamic(clk)): Int(16),
+  output reg q(t + 1): Int(16),
+  output reg q_c(Dynamic(clk)): Int(16),
 } {
-  seq {
+  seq t.clock {
     logic tmp(t): Int(16) = d + 1#16;
     if en {
       q = tmp;
@@ -301,9 +300,9 @@ module SeqOk(t: Timing) {
         r#"
 module SeqBadTiming(t: Timing) {
   input d(t): Int(16),
-  output q(t): Int(16),
+  output reg q(t): Int(16),
 } {
-  seq {
+  seq t.clock {
     q = d;
   }
 }
@@ -321,7 +320,7 @@ module SeqBadTiming(t: Timing) {
 module SeqBadClk(t: Timing) {
   input not_clk(t): Bits(1),
   input d(t): Int(8),
-  output q(t + 1): Int(8),
+  output reg q(t + 1): Int(8),
 } {
   seq not_clk {
     q = d;
@@ -339,7 +338,7 @@ module SeqBadClk(t: Timing) {
     let dyn_into_sc = check_single(
         r#"
 module DynFail(t: Timing) {
-  input d(*): Int(8),
+  input d(Dynamic(t.clock)): Int(8),
   output o(t): Int(8),
 } {
   assign o = d;
@@ -381,9 +380,9 @@ module CombLatch(t: Timing) {
 module SeqHold(t: Timing) {
   input sel(t),
   input a(t): Int(8),
-  output out(t + 1): Int(8),
+  output reg out(t + 1): Int(8),
 } {
-  seq {
+  seq t.clock {
     if sel {
       out = a;
     }
@@ -503,13 +502,12 @@ struct Pair {
   hi: Bits(4),
 }
 
-module Builtins(t: Timing) {
-  input clk(*): Clock,
+module Builtins(t: Timing, clk: Clock) {
   input sel(t),
   input x(t): Int(8),
   input y(t): Int(8),
   input opt(t): Option(Int(8)),
-  provides bus: Decoupled(Int(8)),
+  provides bus: Decoupled(Int(8), t.clock),
   output out_ext(t): Int(16),
   output out_zext(t): Int(16),
   output out_cmp(t),
@@ -950,7 +948,6 @@ module WidthCheck(w: Pos) where w: w == 12 {
   output opt: Bits(Option(Rec).width),
   output tup: Bits(Tuple(Bits(3), Int(5)).width),
   output arr: Bits(Array(Rec, 2).width),
-  output clk: Bits(Clock.width),
 } {
   assign {
     e1 = 0#1;
@@ -961,7 +958,6 @@ module WidthCheck(w: Pos) where w: w == 12 {
     opt = 0#9;
     tup = 0#8;
     arr = 0#16;
-    clk = 0#1;
   }
 }
 "#,
@@ -1346,22 +1342,20 @@ module Pipe(t: Timing) {
 }
 
 @top
-module CdcOk() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module CdcOk(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input in_a(Dynamic(clk_a)): Int(8),
   input in_b(Dynamic(clk_b)): Int(8),
-  output out_a(Dynamic(clk_a)): Int(8),
-  output out_b(Dynamic(clk_b)): Int(8),
-  output out_def(*): Int(8),
+  output reg out_a(Dynamic(clk_a)): Int(8),
+  output reg out_b(Dynamic(clk_b)): Int(8),
+  output out_def(Dynamic(clk)): Int(8),
 } {
   let ta = Timing(clk_a);
-  let td = Timing();
+  let td = Timing(clk);
 
   logic a0(ta): Int(8) = 5#8;
-  logic a1(ta + 1): Int(8);
+  reg a1(ta + 1): Int(8);
   logic d0(td): Int(8) = 7#8;
-  logic d1(td + 1): Int(8);
+  reg d1(td + 1): Int(8);
 
   mod p = Pipe(ta);
   assign p.d = a0;
@@ -1375,11 +1369,11 @@ module CdcOk() {
     out_b = in_b + 3#8;
   }
 
-  seq {
+  seq clk {
     d1 = d0;
   }
 
-  assign out_def = Reg(d0) + Reg(9#8) + d1;
+  assign out_def = Reg(d0) + 9#8 + d1;
 }
 "#,
     );
@@ -1395,12 +1389,10 @@ fn cdc_cross_domain_reads_combines_writes_and_reg_emit_errors() {
     // 1. Combining signals from clk_a and clk_b -> `clock_domain_mismatch`
     let combine_bad = check_single(
         r#"
-module CombineBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module CombineBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   input y(Dynamic(clk_b)): Int(8),
-  output z(*): Int(8),
+  output z(Dynamic(clk)): Int(8),
 } {
   assign z = x + y;
 }
@@ -1415,9 +1407,7 @@ module CombineBad() {
     // 2. Assigning clk_a signal to clk_b output -> `clock_domain_mismatch`
     let assign_bad = check_single(
         r#"
-module AssignBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module AssignBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   output y(Dynamic(clk_b)): Int(8),
 } {
@@ -1434,11 +1424,9 @@ module AssignBad() {
     // 3. Reading clk_a signal inside `seq clk_b` -> `clock_domain_mismatch`
     let seq_read_bad = check_single(
         r#"
-module SeqReadBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module SeqReadBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_a)): Int(8),
-  output y(Dynamic(clk_b)): Int(8),
+  output reg y(Dynamic(clk_b)): Int(8),
 } {
   seq clk_b {
     y = x;
@@ -1460,11 +1448,9 @@ module SeqReadBad() {
     // 4. Writing clk_a target inside `seq clk_b` -> `seq_block_clock_mismatch`
     let seq_write_bad = check_single(
         r#"
-module SeqWriteBad() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module SeqWriteBad(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input x(Dynamic(clk_b)): Int(8),
-  output y(Dynamic(clk_a)): Int(8),
+  output reg y(Dynamic(clk_a)): Int(8),
 } {
   seq clk_b {
     y = x;
@@ -1481,15 +1467,14 @@ module SeqWriteBad() {
     // 5. Default `seq` vs custom clock (read & write)
     let default_vs_custom = check_single(
         r#"
-module DefaultVsCustom() {
-  input clk_a(*): Clock,
+module DefaultVsCustom(clk: Clock, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8),
-  output y(Dynamic(clk_a)): Int(8),
+  output reg y(Dynamic(clk_a)): Int(8),
 } {
-  let td = Timing();
+  let td = Timing(clk);
   logic d(td): Int(8) = 1#8;
-  logic dq(td + 1): Int(8);
-  seq {
+  reg dq(td + 1): Int(8);
+  seq clk {
     y = 0#8;
     dq = x;
   }
@@ -1511,10 +1496,9 @@ module DefaultVsCustom() {
     // 6. `Reg(clk_a_sig)` -> `clock_domain_mismatch`
     let reg_bad = check_single(
         r#"
-module RegBad() {
-  input clk_a(*): Clock,
+module RegBad(clk: Clock, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8),
-  output y(*): Int(8),
+  output y(Dynamic(clk)): Int(8),
 } {
   assign y = Reg(x);
 }
@@ -1531,28 +1515,31 @@ module RegBad() {
 fn clock_domain_and_timing_display() {
     use neo_check::{ClockDomain, TimingVal};
 
-    assert_eq!(ClockDomain::Default.to_string(), "__defaultClock");
-    assert_eq!(ClockDomain::Any.to_string(), "*");
-    assert_eq!(
-        ClockDomain::Signal {
-            id: 1,
-            name: "clk_a".to_string()
-        }
-        .to_string(),
-        "clk_a"
-    );
-
-    let dyn_any = TimingVal::Dynamic {
-        clock: ClockDomain::Any,
-    };
-    assert_eq!(dyn_any.display_with_clock(), "(*)");
-    let dyn_a = TimingVal::Dynamic {
-        clock: ClockDomain::Signal {
+    neo_z3::with_default_context(|ctx| {
+        let clk_a = ClockDomain::Clock {
             id: 1,
             name: "clk_a".to_string(),
-        },
-    };
-    assert_eq!(dyn_a.display_with_clock(), "Dynamic(clk_a)");
+            expr: ctx.fresh_int("clk_a"),
+            param: Some("clk_a".to_string()),
+            has_reset: ctx.bool_val(false),
+        };
+        let clk_b = ClockDomain::Clock {
+            id: 2,
+            name: "clk_b".to_string(),
+            expr: ctx.fresh_int("clk_b"),
+            param: Some("clk_b".to_string()),
+            has_reset: ctx.bool_val(false),
+        };
+        assert_eq!(clk_a.to_string(), "clk_a");
+        assert_eq!(clk_a.describe_domain(), "clock domain `clk_a`");
+        assert_eq!(clk_a.describe_clock(), "`clk_a`");
+        assert!(ClockDomain::compatible(&clk_a, &clk_a.clone()));
+        assert!(!ClockDomain::compatible(&clk_a, &clk_b));
+        assert!(ClockDomain::compatible(&clk_a, &ClockDomain::Any));
+
+        let dyn_a = TimingVal::Dynamic { clock: clk_a };
+        assert_eq!(dyn_a.display_with_clock(), "Dynamic(clk_a)");
+    });
 }
 
 // =============================================================================
@@ -1912,14 +1899,13 @@ module Sub(t: Timing) {
 }
 
 @top
-module Top(w: Pos) {
-  input clk_a: Clock,
+module Top(w: Pos, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8),
   input p: Pair,
   output y(Dynamic(clk_a)): Int(8),
 } {
   let t_a = Timing(clk_a);
-  logic reg_x(Dynamic(clk_a)): Int(8);
+  reg reg_x(Dynamic(clk_a)): Int(8);
   mod alu = Sub(Dynamic(clk_a));
 
   seq clk_a {
@@ -1952,12 +1938,12 @@ module Top(w: Pos) {
         "expected Int(8) in hover title, got: {x_hover:?}"
     );
     assert!(
-        x_hover.detail.contains("Dynamic (clk_a)") && x_hover.detail.contains("width: 8"),
-        "expected Dynamic (clk_a) and width: 8 in hover detail, got: {x_hover:?}"
+        x_hover.detail.contains("Dynamic(clk_a)") && x_hover.detail.contains("width: 8"),
+        "expected Dynamic(clk_a) and width: 8 in hover detail, got: {x_hover:?}"
     );
 
     // 2. Verify hover on `Pos` param `w`.
-    let w_decl_offset = src.find("module Top(w: Pos)").unwrap() + "module Top(".len();
+    let w_decl_offset = src.find("module Top(w: Pos").unwrap() + "module Top(".len();
     let w_hover = checked
         .hovers
         .iter()
@@ -2199,9 +2185,9 @@ module CombIfGuard(t: Timing) {
 module SeqIfGuard(t: Timing) {
   input sel(t + 1),
   input a(t): Int(8),
-  output out(t + 1): Int(8),
+  output reg out(t + 1): Int(8),
 } {
-  seq {
+  seq t.clock {
     if sel {
       out = a;
     }
@@ -2265,9 +2251,7 @@ module CombMatchGuard(t: Timing) {
     // 5. Clock domain mismatch on `if` condition in `comb` -> `clock_domain_mismatch`
     let comb_cdc = check_single(
         r#"
-module CombIfCdc() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module CombIfCdc(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input sel(Dynamic(clk_a)): Bits(1),
   input a(Dynamic(clk_b)): Int(8),
   input b(Dynamic(clk_b)): Int(8),
@@ -2297,12 +2281,12 @@ fn logic_fn_external_assign_in_seq_applies_plus_one_cycle_and_clock_check() {
         r#"
 module SeqLogicFnBad(t: Timing) {
   input inp(t): Int(8),
-  output out(t): Int(8),
+  output reg out(t): Int(8),
 } {
   let fn = #[out](input a(t): Int(8)) => {
     out = a;
   };
-  seq {
+  seq t.clock {
     fn#(inp);
   }
 }
@@ -2319,12 +2303,12 @@ module SeqLogicFnBad(t: Timing) {
         r#"
 module SeqLogicFnOk(t: Timing) {
   input inp(t): Int(8),
-  output out(t + 1): Int(8),
+  output reg out(t + 1): Int(8),
 } {
   let fn = #[out](input a(t): Int(8)) => {
     out = a;
   };
-  seq {
+  seq t.clock {
     fn#(inp);
   }
 }
@@ -2339,11 +2323,9 @@ module SeqLogicFnOk(t: Timing) {
     // 3. Calling `#[out]` LogicFn in `seq clk_b` when `out` is in `clk_a` -> `seq_block_clock_mismatch`
     let bad_clk = check_single(
         r#"
-module SeqLogicFnBadClk() {
-  input clk_a(*): Clock,
-  input clk_b(*): Clock,
+module SeqLogicFnBadClk(clk: Clock, clk_a: Clock, clk_b: Clock) {
   input inp(Dynamic(clk_b)): Int(8),
-  output out(Dynamic(clk_a)): Int(8),
+  output reg out(Dynamic(clk_a)): Int(8),
 } {
   let fn = #[out](input a(Dynamic(clk_b)): Int(8)) => {
     out = a;
@@ -2512,41 +2494,6 @@ fn empty_enum_and_duplicate_enum_value_emit_errors_with_related_location() {
         "Expected RelatedLocation pointing to first variant, got: {dup_diag:?}"
     );
 }
-
-#[test]
-fn reserved_default_clock_identifier_rejected() {
-    let checked = check_single(
-        r#"
-interface Bus {
-  input req: Bits(1),
-}
-module BadClock() {
-  input __defaultClock: Clock,
-} {
-  logic a: Bits(1) = 0;
-}
-module BadLogic() {
-  output out: Bits(1),
-} {
-  logic __defaultClock: Bits(1) = 0;
-  assign out = __defaultClock;
-}
-module BadIntf() {
-  provides __defaultClock: Bus,
-} {}
-"#,
-    );
-    let count = error_codes(&checked)
-        .iter()
-        .filter(|&&c| c == "reserved_identifier")
-        .count();
-    assert_eq!(
-        count, 3,
-        "Expected 3 reserved_identifier errors, got: {:?}",
-        checked.diagnostics
-    );
-}
-
 #[test]
 fn flat_1200_term_binary_expr_succeeds_and_deep_nesting_hits_depth_guard() {
     // 1. 1,200-term flat `x | x | ... | x` and `a + a + ... + a` check cleanly with 0 errors!
@@ -2624,7 +2571,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= raddr_pos && raddr_pos < h.span.end)
         .expect("hover on `raddr`");
     assert_eq!(raddr_hover.title, "raddr: Bits(clog2(len))");
-    assert_eq!(raddr_hover.detail, "timing: t (__defaultClock), width: clog2(len)");
+    assert_eq!(raddr_hover.detail, "timing: t (on t.clock), width: clog2(len)");
 
     let rdata_pos = ok_src.find("assign rdata =").unwrap() + "assign ".len();
     let rdata_hover = checked
@@ -2633,7 +2580,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|h| h.span.start <= rdata_pos && rdata_pos < h.span.end)
         .expect("hover on `rdata`");
     assert_eq!(rdata_hover.title, "rdata: T");
-    assert_eq!(rdata_hover.detail, "timing: t (__defaultClock), width: T.width");
+    assert_eq!(rdata_hover.detail, "timing: t (on t.clock), width: T.width");
 
     let mem_pos = ok_src.find("logic mem(").unwrap() + "logic ".len();
     let mem_hover = checked
@@ -2643,7 +2590,7 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .expect("hover on `mem`");
     assert_eq!(mem_hover.title, "logic mem: Array(T, len)");
     assert!(
-        mem_hover.detail.contains("timing: t (__defaultClock)")
+        mem_hover.detail.contains("timing: t (on t.clock)")
             && mem_hover.detail.contains("T.width")
             && mem_hover.detail.contains("len"),
         "expected clean symbolic array width in mem hover, got: {mem_hover:?}"
@@ -2665,9 +2612,9 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
     // 2. Compiler diagnostics: type mismatch, `where` invariant failure, and timing mismatch
     //    must all render clean symbolic expressions, generic names, and trigger names.
     let err_src = r#"
-module NeedsWide(w: Pos) where w: w >= 8 {
-  input x(*): Bits(w),
-  output y(*): Bits(w),
+module NeedsWide(w: Pos, clk: Clock) where w: w >= 8 {
+  input x(Dynamic(clk)): Bits(w),
+  output y(Dynamic(clk)): Bits(w),
 } {
   assign y = x;
 }
@@ -2679,7 +2626,7 @@ module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
   output bad_w(t): Bits(len + 1),
   output bad_t(t + 1): T,
 } {
-  mod sub = NeedsWide(len);
+  mod sub = NeedsWide(len, t.clock);
   assign sub.x = wide_in;
   assign bad_w = raddr;
   assign bad_t = a;
@@ -2725,9 +2672,10 @@ module BadDiag(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {
         .find(|d| d.code == "timing_mismatch")
         .expect("expected timing_mismatch");
     assert!(
-        timing_err.message.contains("`t + 1 @__defaultClock`")
-            && timing_err.message.contains("`t @__defaultClock`"),
-        "expected real trigger names `t + 1` and `t`, got: {}",
+        timing_err.message.contains("`t + 1`")
+            && timing_err.message.contains("`t`")
+            && !timing_err.message.contains("__defaultClock"),
+        "expected clean trigger names `t + 1` and `t` without `@__defaultClock`, got: {}",
         timing_err.message
     );
     assert!(
@@ -2792,33 +2740,6 @@ module FullStruct(t: Timing) {
         full.diagnostics
     );
 }
-
-#[test]
-fn reg_on_dynamic_any_binds_output_to_default_clock() {
-    let checked = check_single(
-        r#"
-module RegCdcCheck {
-  input clk_b: Clock,
-  input d(*): Int(8),
-  output q(Dynamic(clk_b)): Int(8),
-} {
-  let r = Reg(d);
-  seq clk_b {
-    q = r;
-  }
-}
-"#,
-    );
-    assert!(
-        checked
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "clock_domain_mismatch"),
-        "expected clock_domain_mismatch when reading Reg(...) inside seq clk_b, got: {:?}",
-        checked.diagnostics
-    );
-}
-
 #[test]
 fn logic_fn_capture_requires_containment_not_overlap() {
     let bad = check_single(
@@ -2983,26 +2904,23 @@ module DisjointLhs(t: Timing) {
 }
 
 #[test]
-fn module_instantiation_with_clock_port_referencing_earlier_clock_port() {
+fn submodule_clock_parameter_binds_port_clock_domains() {
     let checked = check_single(
         r#"
-module SubClk {
-  input clk: Clock,
+module SubClk(clk: Clock) {
   input d(Dynamic(clk)): Int(8),
-  output q(Dynamic(clk)): Int(8),
+  output reg q(Dynamic(clk)): Int(8),
 } {
   seq clk {
     q = d;
   }
 }
 
-module Parent {
-  input clk_a: Clock,
+module Parent(clk_a: Clock) {
   input d(Dynamic(clk_a)): Int(8),
   output q(Dynamic(clk_a)): Int(8),
 } {
-  mod u = SubClk();
-  assign u.clk = clk_a;
+  mod u = SubClk(clk_a);
   assign u.d = d;
   assign q = u.q;
 }
@@ -3010,31 +2928,27 @@ module Parent {
     );
     assert!(
         checked.diagnostics.is_empty(),
-        "expected no diagnostics when instantiating module whose ports reference an earlier Clock port, got: {:?}",
+        "expected no diagnostics when instantiating a module whose ports use its Clock parameter, got: {:?}",
         checked.diagnostics
     );
 
-    // Connecting a wrong-domain signal after `assign u.clk = clk_a;` must emit `clock_domain_mismatch`.
+    // Driving a `SubClk(clk_a)` port with `clk_b` data must emit `clock_domain_mismatch`.
     let bad = check_single(
         r#"
-module SubClk {
-  input clk: Clock,
+module SubClk(clk: Clock) {
   input d(Dynamic(clk)): Int(8),
-  output q(Dynamic(clk)): Int(8),
+  output reg q(Dynamic(clk)): Int(8),
 } {
   seq clk {
     q = d;
   }
 }
 
-module ParentBad {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module ParentBad(clk_a: Clock, clk_b: Clock) {
   input d_b(Dynamic(clk_b)): Int(8),
   output q(Dynamic(clk_a)): Int(8),
 } {
-  mod u = SubClk();
-  assign u.clk = clk_a;
+  mod u = SubClk(clk_a);
   assign u.d = d_b;
   assign q = u.q;
 }
@@ -3051,9 +2965,7 @@ module ParentBad {
 fn case_pattern_timing_and_clock_domain_checked() {
     let bad = check_single(
         r#"
-module CasePatternCdc {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module CasePatternCdc(clk_a: Clock, clk_b: Clock) {
   input s(Dynamic(clk_a)): Int(4),
   input p_other(Dynamic(clk_b)): Int(4),
   output y(Dynamic(clk_a)): Int(4),
@@ -3145,62 +3057,6 @@ module CollideTwoIntfs {
         dup_diags
     );
 }
-
-#[test]
-fn clock_id_propagates_through_assign_for_cdc() {
-    let ok = check_single(
-        r#"
-module ClkAssignOk {
-  input clk_a: Clock,
-  input d_a(Dynamic(clk_a)): Int(8),
-  output q1(Dynamic(clk_a)): Int(8),
-  output q2(Dynamic(clk_a)): Int(8),
-} {
-  logic c1: Clock;
-  assign c1 = clk_a;
-  seq c1 {
-    q1 = d_a;
-  }
-
-  logic c2: Clock;
-  assign {
-    c2 = clk_a;
-  }
-  seq c2 {
-    q2 = d_a;
-  }
-}
-"#,
-    );
-    assert!(
-        ok.diagnostics.is_empty(),
-        "expected clock_id propagated through assign to pass CDC, got: {:?}",
-        ok.diagnostics
-    );
-
-    let bad = check_single(
-        r#"
-module ClkAssignBad {
-  input clk_a: Clock,
-  input clk_b: Clock,
-  input d_b(Dynamic(clk_b)): Int(8),
-  output q(Dynamic(clk_a)): Int(8),
-} {
-  logic c2: Clock;
-  assign c2 = clk_a;
-  seq c2 {
-    q = d_b;
-  }
-}
-"#,
-    );
-    assert!(
-        error_codes(&bad).contains(&"clock_domain_mismatch"),
-        "expected clock_domain_mismatch when reading clk_b signal under assigned clk_a alias, got: {:?}",
-        bad.diagnostics
-    );
-}
-
 #[test]
 fn parametric_non_recursive_type_nesting_passes_while_divergent_recursion_fails() {
     let ok = check_single(
@@ -3254,45 +3110,15 @@ struct Grow(n: Pos) {
         bad.diagnostics
     );
 }
-
-#[test]
-fn dynamic_star_does_not_erase_clock_domains() {
-    let checked = check_single(
-        r#"
-module StarBridgeBad {
-  input clk_a: Clock,
-  input clk_b: Clock,
-  input d_a(Dynamic(clk_a)): Int(8),
-  output q_b(Dynamic(clk_b)): Int(8),
-} {
-  logic bridge(*): Int(8);
-  assign bridge = d_a;
-  assign q_b = bridge;
-}
-"#,
-    );
-    let cdc_count = error_codes(&checked)
-        .iter()
-        .filter(|&&c| c == "clock_domain_mismatch")
-        .count();
-    assert_eq!(
-        cdc_count, 2,
-        "expected (*) to bind to __defaultClock and reject both clk_a -> (*) and (*) -> clk_b, got: {:?}",
-        checked.diagnostics
-    );
-}
-
 #[test]
 fn logic_fn_external_reads_checked_for_cdc_and_comb_rbw() {
     // 1. LogicFn capturing and reading a clk_b input cannot be invoked inside `seq clk_a`.
     let cdc_bad = check_single(
         r#"
-module LogicFnReadCdc {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module LogicFnReadCdc(clk_a: Clock, clk_b: Clock) {
   input d_a(Dynamic(clk_a)): Int(8),
   input d_b(Dynamic(clk_b)): Int(8),
-  output q_a(Dynamic(clk_a)): Int(8),
+  output reg q_a(Dynamic(clk_a)): Int(8),
 } {
   let leak = #(input x(Dynamic(clk_b)): Int(8)) -> output y(Dynamic(clk_b)): Int(8) => x + d_b;
   seq clk_a {
@@ -3429,10 +3255,10 @@ struct Pair {
 }
 
 module SeqBuf(t: Timing) {
-  input d(*): Int(8),
-  output q(*): Int(8),
+  input d(Dynamic(t.clock)): Int(8),
+  output reg q(Dynamic(t.clock)): Int(8),
 } {
-  seq {
+  seq t.clock {
     q = d;
   }
 }
@@ -3441,8 +3267,8 @@ module AcyclicOk(t: Timing) {
   input a(t): Int(4),
   output pkt(t): Pair,
   output bits_out(t): Bits(8),
-  output reg_loop(*): Int(8),
-  output sub_reg(*): Int(8),
+  output reg_loop(Dynamic(t.clock)): Int(8),
+  output sub_reg(Dynamic(t.clock)): Int(8),
 } {
   assign pkt.lo = a;
   assign pkt.hi = pkt.lo + 1#4;
@@ -3450,7 +3276,7 @@ module AcyclicOk(t: Timing) {
   assign bits_out{3:0} = a;
   assign bits_out{7:4} = bits_out{3:0};
 
-  logic fb(*): Int(8);
+  logic fb(Dynamic(t.clock)): Int(8);
   assign fb = Reg(reg_loop);
   assign reg_loop = fb + 1#8;
 
@@ -3581,4 +3407,1126 @@ module Top(t: Timing) {
     );
 }
 
+#[test]
+fn diagnostics_include_sample_parameter_values_for_symbolic_failures() {
+    // 1. UInt underflow (`len - 1` when `len: UInt`): uniquely fails at `len = 0`, omitting unrelated `T`.
+    let underflow = check_single(
+        r#"
+module Last(T: LogicType, len: UInt, t: Timing) {
+  input data(t): Array(T, len),
+  output last(t): T,
+} {
+  assign last = data[len - 1];
+}
+"#,
+    );
+    let uf_diag = underflow
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "uint_underflow")
+        .expect("expected uint_underflow diagnostic");
+    assert_eq!(
+        uf_diag.notes,
+        vec!["for example, when `len = 0`".to_string()],
+        "unexpected notes: {:?}",
+        uf_diag.notes
+    );
 
+    // 2. Multi-parameter out-of-bounds bit-select with off-by-one `where` clause.
+    let slice = check_single(
+        r#"
+module SliceHigh(w: Pos, lo: UInt, t: Timing)
+where lo: lo <= w {
+  input x(t): Bits(w),
+  output y(t): Bits(w - lo),
+} {
+  assign y = x{w - 1 : lo};
+}
+"#,
+    );
+    let oob = slice
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "select_out_of_bounds")
+        .expect("expected select_out_of_bounds");
+    assert!(
+        oob.notes
+            .iter()
+            .any(|n| n.contains("for example, when") && n.contains("`w = ") && n.contains("`lo = ")),
+        "expected sample values for both `w` and `lo`, got: {:?}",
+        oob.notes
+    );
+
+    // 3. Generic `LogicType` `.width` mismatch on `castTo`.
+    let cast = check_single(
+        r#"
+module Pack(T: LogicType, w: Pos, t: Timing) {
+  input x(t): T,
+  output y(t): Bits(w),
+} {
+  assign y = x.castTo(Bits(w));
+}
+"#,
+    );
+    let cast_diag = cast
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "type_mismatch")
+        .expect("expected type_mismatch on castTo");
+    assert!(
+        cast_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("`T.width = ") && n.contains("`w = ")),
+        "expected sample values for `T.width` and `w`, got: {:?}",
+        cast_diag.notes
+    );
+
+    // 4. Symbolic timing mismatch (`t + stages` vs `t + 1`).
+    let timing = check_single(
+        r#"
+module Pipe(stages: UInt, t: Timing) {
+  input x(t): Int(32),
+  output y(t + stages): Int(32),
+} {
+  assign y = Reg(x);
+}
+"#,
+    );
+    let timing_diag = timing
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "timing_mismatch")
+        .expect("expected timing_mismatch");
+    assert!(
+        timing_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("for example, when `stages = ")),
+        "expected sample value for `stages`, got: {:?}",
+        timing_diag.notes
+    );
+
+    // 5. Symbolic `multi_assignment` overlap (`arr[i]` and `arr[j]`).
+    let multi = check_single(
+        r#"
+module WriteArr(n: Pos, i: UInt, j: UInt, t: Timing)
+where i: i < n, j: j < n {
+  input a(t): Bits(8),
+  input b(t): Bits(8),
+  output arr(t): Array(Bits(8), n),
+} {
+  assign arr[i] = a;
+  assign arr[j] = b;
+}
+"#,
+    );
+    let multi_diag = multi
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "multi_assignment")
+        .expect("expected multi_assignment");
+    assert!(
+        multi_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("`i = ") && n.contains("`j = ")),
+        "expected sample values for `i` and `j`, got: {:?}",
+        multi_diag.notes
+    );
+
+    // 6. Symbolic `where` invariant failure at instantiation site.
+    let inv = check_single(
+        r#"
+module Alu(w: Pos, t: Timing)
+where w: w >= 4 {
+  input x(t): Bits(w),
+  output y(t): Bits(w),
+} {
+  assign y = x;
+}
+
+module Caller(w: Pos, t: Timing) {
+  input x(t): Bits(w),
+  output y(t): Bits(w),
+} {
+  mod a = Alu(w, t);
+  assign a.x = x;
+  assign y = a.y;
+}
+"#,
+    );
+    let inv_diag = inv
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "argument_invariant_error")
+        .expect("expected argument_invariant_error");
+    assert!(
+        inv_diag
+            .notes
+            .iter()
+            .any(|n| n.contains("for example, when `w = ")),
+        "expected sample value for `w`, got: {:?}",
+        inv_diag.notes
+    );
+
+    // 7. Compile-time `Bool` parameter counterexample (`empty = true`).
+    let bool_ce = check_single(
+        r#"
+module Flagged(empty: Bool, t: Timing) {
+  input x(t): Bits(8),
+  output y(t): Bits(1),
+} {
+  let n = if empty { 0 } else { 8 };
+  assign y = x{n - 1 : 0};
+}
+"#,
+    );
+    let bool_diag = bool_ce
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "uint_underflow")
+        .expect("expected uint_underflow for Bool param");
+    assert_eq!(
+        bool_diag.notes,
+        vec!["for example, when `empty = true`".to_string()],
+        "unexpected notes: {:?}",
+        bool_diag.notes
+    );
+
+    // 8. Purely concrete failure inside a parameterized module must NOT emit unrelated parameter notes.
+    let concrete = check_single(
+        r#"
+module Concrete(w: Pos, t: Timing) {
+  input a(t): Bits(8),
+  output b(t): Bits(4),
+} {
+  assign b = a;
+}
+"#,
+    );
+    let concrete_diag = concrete
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "type_mismatch")
+        .expect("expected concrete type_mismatch");
+    assert!(
+        concrete_diag.notes.is_empty(),
+        "concrete mismatch must not attach unrelated parameter notes, got: {:?}",
+        concrete_diag.notes
+    );
+}
+#[test]
+fn connect_rejects_interfaces_in_different_clock_domains() {
+    // `Decoupled(T, c)` fields are `Dynamic(c)`, so an instance on `clk_b` can't be
+    // connected to the parent's `clk_a` interfaces.
+    let checked = check_single(
+        r#"
+module Inc(t: Timing) {
+  consumes in: Decoupled(Int(8), t.clock),
+  provides out: Decoupled(Int(8), t.clock),
+} {
+  assign in.ready = out.ready;
+  comb {
+    out.req = match in.req {
+      Valid(x) => .Valid(x + 1#8),
+      Invalid => .Invalid,
+    };
+  }
+}
+
+module Wrap(clk_a: Clock, clk_b: Clock) {
+  consumes in: Decoupled(Int(8), clk_a),
+  provides out: Decoupled(Int(8), clk_a),
+} {
+  mod i = Inc(Dynamic(clk_b));
+  connect(i.in, in);
+  connect(i.out, out);
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&checked),
+        vec!["clock_domain_mismatch", "clock_domain_mismatch"],
+        "got: {:?}",
+        checked.diagnostics
+    );
+    assert!(
+        warning_codes(&checked).is_empty(),
+        "a rejected connect should still mark fields as driven, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+// =============================================================================
+// Explicit clocks (design/clocks-and-resets.md, phase 1)
+// =============================================================================
+
+#[test]
+fn clock_diagnostics_name_the_clocks_involved() {
+    let checked = check_single(
+        r#"
+module Cross(slow: Clock, fast: Clock) {
+  input x(Dynamic(fast)): Bits(8),
+  input d(Dynamic(slow)): Bits(8),
+  output reg y(Dynamic(slow)): Bits(8),
+  output reg z(Dynamic(fast)): Bits(8),
+  output r(Dynamic(slow)): Bits(8),
+} {
+  seq slow {
+    y = x;
+  }
+  seq fast {
+    z = d;
+  }
+  assign r = Reg(x);
+}
+"#,
+    );
+    let msgs: Vec<&str> = checked.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    for expected in [
+        "Cannot read signal in clock domain `fast` inside `seq` block clocked by `slow`.",
+        "Cannot read signal in clock domain `slow` inside `seq` block clocked by `fast`.",
+        "Clock domain mismatch: target expects clock domain `slow`, but source is in clock domain `fast`.",
+    ] {
+        assert!(msgs.contains(&expected), "missing {expected:?} in {msgs:#?}");
+    }
+    assert!(
+        msgs.iter().all(|m| !m.contains("default")),
+        "no diagnostic may mention a default clock: {msgs:#?}"
+    );
+}
+
+#[test]
+fn timing_parameters_have_independent_clocks_unless_where_relates_them() {
+    // Without a `where` clause, two timing parameters are in different clock domains.
+    let unrelated = check_single(
+        r#"
+module Pair(ta: Timing, tb: Timing) {
+  input a(ta): Int(8),
+  output reg y(ta + 1): Int(8),
+} {
+  seq tb.clock { y = a; }
+}
+"#,
+    );
+    assert!(
+        error_codes(&unrelated).contains(&"seq_block_clock_mismatch"),
+        "got: {:?}",
+        unrelated.diagnostics
+    );
+    assert!(
+        error_codes(&unrelated).contains(&"clock_domain_mismatch"),
+        "got: {:?}",
+        unrelated.diagnostics
+    );
+
+    // `where tb: tb.clock == ta.clock` makes them one clock, checked at each instantiation.
+    let related = r#"
+module Pair(ta: Timing, tb: Timing)
+where tb: tb.clock == ta.clock {
+  input a(ta): Int(8),
+  input b(tb): Int(8),
+  output reg y(ta + 1): Int(8),
+  output z(Dynamic(ta.clock)): Int(8),
+} {
+  seq tb.clock { y = a; }
+  assign z = b;
+}
+"#;
+    let ok = check_single(&format!(
+        r#"{related}
+module Top(clk: Clock) {{
+  input a(Dynamic(clk)): Int(8),
+}} {{
+  mod p = Pair(Dynamic(clk), Dynamic(clk));
+  assign p.a = a;
+  assign p.b = a;
+}}
+"#
+    ));
+    assert!(ok.diagnostics.is_empty(), "got: {:?}", ok.diagnostics);
+
+    let bad = check_single(&format!(
+        r#"{related}
+module Top(clk_a: Clock, clk_b: Clock) {{
+  input a(Dynamic(clk_a)): Int(8),
+  input b(Dynamic(clk_b)): Int(8),
+}} {{
+  mod p = Pair(Dynamic(clk_a), Dynamic(clk_b));
+  assign p.a = a;
+  assign p.b = b;
+}}
+"#
+    ));
+    assert_eq!(
+        error_codes(&bad),
+        vec!["argument_invariant_error"],
+        "got: {:?}",
+        bad.diagnostics
+    );
+
+    // Timing arguments on different clocks are fine when the module doesn't relate them.
+    let split = check_single(
+        r#"
+module Pair(ta: Timing, tb: Timing) {
+  input a(ta): Bits(8),
+  input b(tb): Bits(8),
+} {}
+
+module Top(clk_a: Clock, clk_b: Clock) {} {
+  mod p = Pair(Dynamic(clk_a), Dynamic(clk_b));
+  assign p.a = "00000000";
+  assign p.b = "00000000";
+}
+"#,
+    );
+    assert!(split.diagnostics.is_empty(), "got: {:?}", split.diagnostics);
+}
+
+#[test]
+fn submodule_ports_take_the_clock_of_each_timing_argument() {
+    const SUB: &str = r#"
+module Sub(t: Timing) {
+  input x(t): Bits(8),
+  output y(t + 1): Bits(8),
+} {
+  assign y = Reg(x);
+}
+"#;
+    let ok = check_single(&format!(
+        r#"{SUB}
+module Top(clk_a: Clock) {{
+  input a(Dynamic(clk_a)): Bits(8),
+  output o(Dynamic(clk_a)): Bits(8),
+}} {{
+  mod s = Sub(Dynamic(clk_a));
+  assign s.x = a;
+  assign o = s.y;
+}}
+"#
+    ));
+    assert!(ok.diagnostics.is_empty(), "got: {:?}", ok.diagnostics);
+
+    let cross = check_single(&format!(
+        r#"{SUB}
+module Top(clk_a: Clock, clk_b: Clock) {{
+  input b(Dynamic(clk_b)): Bits(8),
+}} {{
+  mod s = Sub(Dynamic(clk_a));
+  assign s.x = b;
+}}
+"#
+    ));
+    assert!(
+        error_codes(&cross).contains(&"clock_domain_mismatch"),
+        "got: {:?}",
+        cross.diagnostics
+    );
+}
+
+#[test]
+fn removed_default_clock_forms_are_errors() {
+    let checked = check_single(
+        r#"
+module NoClocks(t: Timing) {
+  input clk: Clock,
+  input a(t): Bits(1),
+  output y(Dynamic(t.clock)): Bits(1),
+  provides p: Decoupled(Bits(1)),
+} {
+  let t2 = Timing();
+  let d = Dynamic();
+  assign y = Reg(0#1);
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert!(codes.contains(&"clock_not_logic_type"), "{codes:?}");
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "missing_clock").count(),
+        3,
+        "Timing(), Dynamic(), Decoupled(T) each need a clock: {:?}",
+        checked.diagnostics
+    );
+    assert!(codes.contains(&"reg_of_constant"), "{codes:?}");
+}
+
+#[test]
+fn clock_values_are_compile_time_only() {
+    let checked = check_single(
+        r#"
+module M(clk: Clock, t: Timing) {
+  input a(t): Bits(1),
+  output y(t): Bits(1),
+} {
+  seq a { }
+  assign y = clk;
+  let d = Dynamic(t);
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert!(
+        codes.iter().filter(|&&c| c == "invalid_clock").count() >= 2,
+        "`seq a` and `Dynamic(t)` need Clocks: {:?}",
+        checked.diagnostics
+    );
+    assert!(codes.contains(&"type_mismatch"), "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn generated_clock_port_names_must_not_collide_with_user_ports() {
+    let checked = check_single(
+        r#"
+module M(t: Timing, clk: Clock) {
+  input t_clk(t): Bits(1),
+  input clk_x(t): Bits(1),
+} {}
+"#,
+    );
+    let collisions: Vec<_> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "clock_port_collision")
+        .collect();
+    assert_eq!(collisions.len(), 1, "got: {:?}", checked.diagnostics);
+    assert!(
+        collisions[0].message.contains("generated clock port for `t.clock`"),
+        "{}",
+        collisions[0].message
+    );
+}
+
+#[test]
+fn hir_records_clock_ports_and_shared_where_clocks() {
+    let checked = check_single(
+        r#"
+module M(clk: Clock, ta: Timing, n: Pos, tb: Timing, tc: Timing)
+where tb: tb.clock == ta.clock, tc: tc.clock == clk {
+  input a(ta): Bits(1),
+} {}
+"#,
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let ports = checked
+        .hir
+        .module_clocks
+        .values()
+        .next()
+        .expect("module clocks recorded");
+    let summary: Vec<(&str, &str, &str)> = ports
+        .iter()
+        .map(|p| (p.param.as_str(), p.canonical_param.as_str(), p.port.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("clk", "clk", "clk"),
+            ("ta", "ta", "ta_clk"),
+            ("tb", "ta", "ta_clk"),
+            ("tc", "clk", "clk"),
+        ]
+    );
+}
+
+// =============================================================================
+// Registers and resets (design/clocks-and-resets.md, phase 2)
+// =============================================================================
+
+#[test]
+fn only_registers_are_assigned_in_seq_and_only_in_seq() {
+    let checked = check_single(
+        r#"
+module Sub(t: Timing) {
+  input x(t + 1): Bits(1),
+} {}
+
+module M(t: Timing) {
+  input a(t): Bits(1),
+  output y(t + 1): Bits(1),
+  output reg z(t + 1): Bits(1),
+} {
+  logic w(t + 1): Bits(1);
+  reg r(t + 1): Bits(1);
+  reg k: Bits(1);
+  mod s = Sub(t);
+  seq t.clock {
+    logic tmp(t): Bits(1) = a;
+    w = tmp;
+    y = a;
+    s.x = a;
+    r = a;
+  }
+  assign z = a;
+  comb {
+    reg inner(t): Bits(1);
+  }
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "seq_assigns_non_register").count(),
+        3,
+        "logic, plain output, and submodule port: {:?}",
+        checked.diagnostics
+    );
+    assert!(codes.contains(&"reg_assigned_outside_seq"), "{codes:?}");
+    assert!(codes.contains(&"reg_without_clock"), "{codes:?}");
+    assert!(codes.contains(&"reg_in_block"), "{codes:?}");
+    let msgs: Vec<&str> = checked.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("Declare it `reg w(...)`")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("Declare it `output reg y(...)`")),
+        "{msgs:#?}"
+    );
+}
+
+#[test]
+fn reset_values_and_reset_variants_are_validated() {
+    let checked = check_single(
+        r#"
+union Bad {
+  @reset A(Bits(2)),
+  @reset B,
+}
+
+struct Pair {
+  a: Bits(4),
+  b: Bits(4),
+}
+
+module M(clk: Clock) {
+  input x(Dynamic(clk)): Bits(4),
+} {
+  reg ok_zero(Dynamic(clk)): Pair = 0;
+  reg ok_lit(Dynamic(clk)): Bits(4) = "1010";
+  reg bad_ty(Dynamic(clk)): Bits(4) = 0#8;
+  reg bad_dyn(Dynamic(clk)): Bits(4) = x;
+  reg nr(Dynamic(clk)): Bits(4) noreset;
+  seq clk {
+    ok_zero = Pair.{a: x, b: x};
+    ok_lit = x;
+    bad_ty = x;
+    bad_dyn = x;
+    nr = x;
+  }
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert!(codes.contains(&"reset_variant_with_payload"), "{codes:?}");
+    assert!(codes.contains(&"duplicate_reset_variant"), "{codes:?}");
+    assert!(codes.contains(&"reset_value_not_constant"), "{codes:?}");
+    assert!(codes.contains(&"type_mismatch"), "{codes:?}");
+    assert_eq!(codes.len(), 4, "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn registers_holding_state_need_a_reset_decision() {
+    let checked = check_single(
+        r#"
+enum St { Idle = 0, Run = 1 }
+union NoDefault { A, B(Bits(2)) }
+union WithDefault { @reset Empty, Full(Bits(2)) }
+struct Holder { s: St, x: Bits(2) }
+union Nested { @reset None, Some(St) }
+
+module M(clk: Clock) {
+  input go(Dynamic(clk)): Bits(1),
+} {
+  reg st(Dynamic(clk)): St;
+  reg nd(Dynamic(clk)): NoDefault;
+  reg h(Dynamic(clk)): Holder;
+  reg ok_default(Dynamic(clk)): WithDefault;
+  reg ok_opt(Dynamic(clk)): Option(St);
+  reg ok_nested(Dynamic(clk)): Nested;
+  reg ok_value(Dynamic(clk)): St = .Idle;
+  reg ok_noreset(Dynamic(clk)): St noreset;
+  seq clk {
+    st = .Run;
+    nd = .A;
+    h = Holder.{s: .Run, x: "00"};
+    ok_default = .Empty;
+    ok_opt = .Invalid;
+    ok_nested = .None;
+    ok_value = .Run;
+    ok_noreset = .Run;
+  }
+}
+"#,
+    );
+    let flagged: Vec<&str> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unreset_state_register")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(flagged.len(), 3, "{:#?}", checked.diagnostics);
+    assert!(flagged.iter().any(|m| m.starts_with("`st` holds the enum `St`")), "{flagged:#?}");
+    assert!(flagged.iter().any(|m| m.starts_with("`nd` holds the union `NoDefault`")), "{flagged:#?}");
+    assert!(flagged.iter().any(|m| m.starts_with("`h` holds the enum `St`")), "{flagged:#?}");
+}
+
+#[test]
+fn registers_reaching_control_decisions_need_a_reset_decision() {
+    let checked = check_single(
+        r#"
+module M(clk: Clock) {
+  input d(Dynamic(clk)): Bits(4),
+  output o1(Dynamic(clk)): Bits(4),
+  output o2(Dynamic(clk)): Bits(4),
+  output o3(Dynamic(clk)): Bits(4),
+  output o4(Dynamic(clk)): Bits(4),
+} {
+  reg c_if(Dynamic(clk)): Bits(1);
+  reg c_tern(Dynamic(clk)): Bits(1);
+  reg c_case(Dynamic(clk)): Bits(2);
+  reg via_wire(Dynamic(clk)): Bits(1);
+  reg via_reg(Dynamic(clk)): Bits(1);
+  reg hop(Dynamic(clk)): Bits(1);
+  reg datapath(Dynamic(clk)): Bits(4);
+  reg ok_noreset(Dynamic(clk)): Bits(1) noreset;
+  reg ok_value(Dynamic(clk)): Bits(1) = 0;
+  logic w(Dynamic(clk)): Bits(1) = via_wire;
+  seq clk {
+    c_if = d{0};
+    c_tern = d{1};
+    c_case = d{1:0};
+    via_wire = d{2};
+    via_reg = d{3};
+    hop = via_reg;
+    datapath = d;
+    ok_noreset = d{0};
+    ok_value = d{0};
+  }
+  comb {
+    if c_if { o1 = datapath; } else { o1 = d; }
+    if w { o2 = d; } else { o2 = datapath; }
+    if hop && ok_noreset && ok_value { o3 = d; } else { o3 = d; }
+    o4 = case c_case { 0#2 => d, _ => datapath };
+  }
+  assign o4 = c_tern ? d : d;
+}
+"#,
+    );
+    let flagged: Vec<String> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unreset_control_register")
+        .map(|d| d.message.clone())
+        .collect();
+    for name in ["c_if", "c_tern", "c_case", "via_wire", "via_reg", "hop"] {
+        assert!(
+            flagged.iter().any(|m| m.starts_with(&format!("`{name}` controls"))),
+            "expected `{name}` to be flagged: {flagged:#?}"
+        );
+    }
+    assert_eq!(flagged.len(), 6, "{flagged:#?}");
+    assert!(
+        flagged
+            .iter()
+            .any(|m| m.starts_with("`c_tern` controls the `?:` condition on line")),
+        "{flagged:#?}"
+    );
+}
+
+#[test]
+fn match_payload_reads_are_guarded_but_payload_sources_are_followed() {
+    // `stage` resets to `.Invalid` by default, so reading `x.op` through the match is guarded
+    // (§6.4). But the payload was written from `raw`, which isn't reset: `raw` reaches the
+    // decision through `stage`'s payload.
+    let checked = check_single(
+        r#"
+struct Insn { op: Bits(2), arg: Bits(6) }
+
+module Decode(clk: Clock) {
+  input in(Dynamic(clk)): Option(Insn),
+  input raw_in(Dynamic(clk)): Insn,
+  output y(Dynamic(clk)): Bits(6),
+  output z(Dynamic(clk)): Bits(6),
+} {
+  reg stage(Dynamic(clk)): Option(Insn);
+  reg stage2(Dynamic(clk)): Option(Insn);
+  reg raw(Dynamic(clk)): Insn;
+  reg arg_only(Dynamic(clk)): Bits(6);
+  seq clk {
+    stage = in;
+    raw = raw_in;
+    arg_only = raw_in.arg;
+    stage2 = .Valid(Insn.{op: raw.op, arg: arg_only});
+  }
+  comb {
+    y = match stage {
+      Valid(x) => case x.op { 0#2 => x.arg, _ => "000000" },
+      Invalid => "000000",
+    };
+    z = match stage2 {
+      Valid(x) => case x.op { 0#2 => x.arg, _ => "000000" },
+      Invalid => "000000",
+    };
+  }
+}
+"#,
+    );
+    let flagged: Vec<&str> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unreset_control_register")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(flagged.len(), 2, "{:#?}", checked.diagnostics);
+    assert!(flagged.iter().any(|m| m.starts_with("`raw` controls the `case`")), "{flagged:#?}");
+    assert!(flagged.iter().any(|m| m.starts_with("`arg_only` controls the `case`")), "{flagged:#?}");
+}
+
+#[test]
+fn reg_builtin_takes_reset_arguments_and_follows_reset_rules() {
+    let checked = check_single(
+        r#"
+module M(t: Timing) {
+  input a(t): Bits(1),
+  output y(t + 1): Bits(1),
+  output z(t + 1): Bits(1),
+  output w(t + 1): Bits(1),
+} {
+  assign y = Reg(a, reset: 0) ? 1 : 0;
+  assign z = Reg(a, noreset) ? 1 : 0;
+  assign w = Reg(a) ? 1 : 0;
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert_eq!(codes, vec!["unreset_control_register"], "{:?}", checked.diagnostics);
+    assert!(
+        checked.diagnostics[0].message.starts_with("`Reg(...)` controls the `?:` condition"),
+        "{:?}",
+        checked.diagnostics
+    );
+
+    let bad_args = check_single(
+        r#"
+module M(t: Timing) {
+  input a(t): Bits(1),
+  output y(t + 1): Bits(1),
+} {
+  assign y = Reg(a, reset: 0, noreset);
+}
+"#,
+    );
+    assert!(error_codes(&bad_args).contains(&"invalid_reg_argument"), "{:?}", bad_args.diagnostics);
+}
+
+#[test]
+fn resets_are_declared_on_top_clocks_and_required_with_has_reset() {
+    let checked = check_single(
+        r#"
+module NeedsReset(clk: Clock)
+where clk: clk.hasReset {
+  input d(Dynamic(clk)): Bits(1),
+  output reg q(Dynamic(clk)): Bits(1) = 0,
+} {
+  seq clk { q = d; }
+}
+
+module NotTop(clk: Clock(reset: sync)) {} {}
+
+@top
+module Top(
+  a: Clock(reset: async, active: low),
+  b: Clock,
+  c: Clock(reset: maybe),
+) {
+  input da(Dynamic(a)): Bits(1),
+  input db(Dynamic(b)): Bits(1),
+} {
+  mod ok = NeedsReset(a);
+  mod bad = NeedsReset(b);
+  assign ok.d = da;
+  assign bad.d = db;
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert!(codes.contains(&"reset_on_non_top_clock"), "{codes:?}");
+    assert!(codes.contains(&"invalid_clock_argument"), "{codes:?}");
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "argument_invariant_error").count(),
+        1,
+        "only the instance on the reset-less clock fails `hasReset`: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn generated_reset_port_names_must_not_collide() {
+    let checked = check_single(
+        r#"
+module M(clk: Clock) {
+  input clk_rst: Bits(1),
+} {}
+
+@top
+module T(a: Clock(reset: sync, active: low), b: Clock) {
+  input a_rst_n: Bits(1),
+  input b_rst: Bits(1),
+} {}
+"#,
+    );
+    let n = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "clock_port_collision")
+        .count();
+    assert_eq!(n, 2, "`clk_rst` and `a_rst_n` collide; `b` has no reset: {:?}", checked.diagnostics);
+}
+
+#[test]
+fn clock_equality_propagates_has_reset_and_rejects_contradictions() {
+    let ok = check_single(
+        r#"
+module NeedsReset(clk: Clock)
+where clk: clk.hasReset {
+  input d(Dynamic(clk)): Bits(1),
+  output reg q(Dynamic(clk)): Bits(1) = 0,
+} {
+  seq clk { q = d; }
+}
+
+module Shared(a: Clock, b: Clock)
+where b: b == a && b.hasReset {
+  input da(Dynamic(a)): Bits(1),
+  input db(Dynamic(b)): Bits(1),
+  output qa(Dynamic(a)): Bits(1),
+  output qb(Dynamic(b)): Bits(1),
+} {
+  mod ma = NeedsReset(a);
+  mod mb = NeedsReset(b);
+  assign {
+    ma.d = da;
+    mb.d = db;
+    qa = ma.q;
+    qb = mb.q;
+  }
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected `b == a && b.hasReset` to imply `a.hasReset`, got: {:?}",
+        ok.diagnostics
+    );
+
+    let bad_contra = check_single(
+        r#"
+module Contra(a: Clock, b: Clock)
+where b: b == a && a.hasReset && !b.hasReset {} {}
+"#,
+    );
+    assert!(
+        error_codes(&bad_contra).contains(&"unsatisfiable_where_clause"),
+        "expected contradictory hasReset on equal clocks to be unsat, got: {:?}",
+        bad_contra.diagnostics
+    );
+
+    let bad_top = check_single(
+        r#"
+@top
+module BadTop(a: Clock(reset: async), b: Clock)
+where b: b == a {} {}
+"#,
+    );
+    assert!(
+        error_codes(&bad_top).contains(&"unsatisfiable_where_clause"),
+        "expected @top equating reset and non-reset clocks to be unsat, got: {:?}",
+        bad_top.diagnostics
+    );
+}
+
+#[test]
+fn generated_clock_and_reset_ports_collide_with_each_other() {
+    let bad = check_single(
+        r#"
+module CollideClock(t: Timing, t_clk: Clock) {} {}
+module CollideReset(clk: Clock, clk_rst: Clock) {} {}
+"#,
+    );
+    let n = bad
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "clock_port_collision")
+        .count();
+    assert_eq!(n, 2, "expected 2 clock_port_collision errors, got: {:?}", bad.diagnostics);
+
+    let ok = check_single(
+        r#"
+module SharedClocks(ta: Timing, tb: Timing)
+where tb: tb.clock == ta.clock {} {}
+"#,
+    );
+    assert!(ok.diagnostics.is_empty(), "shared clocks should not collide: {:?}", ok.diagnostics);
+}
+
+#[test]
+fn ctrl_flow_reset_rules_handle_let_select_and_pipelined_structs() {
+    // `let` bindings computing expressions from unreset regs / `Reg(...)` must still be flagged.
+    let bad_let = check_single(
+        r#"
+module LetBypass(t: Timing) {
+  input d(t): Int(8),
+  input b(t): Bits(1),
+  output y1(t + 1): Int(8),
+  output y2(t + 1): Int(8),
+} {
+  reg r(t + 1): Int(8);
+  seq t.clock { r = d; }
+  comb {
+    let is_zero = r == 0#8;
+    y1 = if is_zero { 1#8 } else { 2#8 };
+    let delayed = Reg(b);
+    y2 = if delayed { 3#8 } else { 4#8 };
+  }
+}
+"#,
+    );
+    let n_ctrl = bad_let
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unreset_control_register")
+        .count();
+    assert_eq!(
+        n_ctrl, 2,
+        "expected both `r` and `Reg(b)` through `let` to be flagged, got: {:?}",
+        bad_let.diagnostics
+    );
+
+    // `arr.select(idx)` on `Array(Option(...))` and pipelined/self-holding structs with `@reset`
+    // union fields must not produce false positives.
+    let ok = check_single(
+        r#"
+struct Entry {
+  req: Option(Bits(1)),
+  data: Bits(8),
+}
+
+module SafePatterns(t: Timing) {
+  input in_arr(t): Array(Option(Int(8)), 4),
+  input idx(t + 1): Bits(2),
+  input in_e(t): Entry,
+  input stall(Dynamic(t.clock)): Bits(1),
+  input in_dyn(Dynamic(t.clock)): Entry,
+  output y_arr(t + 1): Int(8),
+  output y_pipe(t + 2): Bits(8),
+  output y_hold(Dynamic(t.clock)): Bits(8),
+} {
+  reg arr(t + 1): Array(Option(Int(8)), 4);
+  reg s1(t + 1): Entry;
+  reg s2(t + 2): Entry;
+  reg held(Dynamic(t.clock)): Entry;
+  seq t.clock {
+    arr = in_arr;
+    s1 = in_e;
+    s2 = s1;
+    if !stall {
+      held = in_dyn;
+    } else {
+      held = held;
+    };
+  }
+  comb {
+    y_arr = match arr.select(idx) {
+      Valid(v) => v,
+      Invalid => 0#8,
+    };
+    y_pipe = match s2.req {
+      Valid(v) => if v { 1#8 } else { 2#8 },
+      Invalid => 0#8,
+    };
+    y_hold = match held.req {
+      Valid(v) => if v { 3#8 } else { 4#8 },
+      Invalid => 0#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected safe select/pipeline/self-hold patterns to pass, got: {:?}",
+        ok.diagnostics
+    );
+
+    // Packing an unreset struct field into `.Valid(...)` must still be flagged.
+    let bad_payload = check_single(
+        r#"
+struct Entry {
+  req: Option(Bits(1)),
+  flag: Bits(1),
+}
+
+module UnsafePayload(t: Timing) {
+  input in_e(t): Entry,
+  output y(t + 1): Bits(8),
+} {
+  reg s1(t + 1): Entry;
+  reg s2(t + 1): Option(Bits(1));
+  seq t.clock {
+    s1 = in_e;
+    s2 = .Valid(s1.flag);
+  }
+  comb {
+    y = match s2 {
+      Valid(v) => if v { 1#8 } else { 2#8 },
+      Invalid => 0#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_payload).contains(&"unreset_control_register"),
+        "expected unreset `s1.flag` packed into `.Valid` to be flagged, got: {:?}",
+        bad_payload.diagnostics
+    );
+}
+
+#[test]
+fn clock_dot_completion_and_register_implied_reset_hover() {
+    let checked = check_single(
+        r#"
+union Req {
+  @reset Idle,
+  Go(Int(8)),
+}
+
+module M(clk: Clock) {
+  input d(Dynamic(clk)): Req,
+  input opt_in(Dynamic(clk)): Option(Int(8)),
+  output reg req_out(Dynamic(clk)): Req,
+} {
+  reg opt_reg(Dynamic(clk)): Option(Int(8));
+  seq clk {
+    req_out = d;
+    opt_reg = opt_in;
+  }
+}
+"#,
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let has_clock_dot = checked.dot_targets.iter().any(|dt| {
+        dt.members.iter().any(|m| m.label == "hasReset")
+    });
+    assert!(has_clock_dot, "expected `hasReset` dot completion on Clock parameter");
+    let has_idle_hover = checked.hovers.iter().any(|h| {
+        h.title.contains("output reg req_out") && h.detail.contains("resets to `.Idle`")
+    });
+    assert!(has_idle_hover, "expected implied `.Idle` reset in output reg hover: {:?}", checked.hovers);
+    let has_invalid_hover = checked.hovers.iter().any(|h| {
+        h.title.contains("reg opt_reg") && h.detail.contains("resets to `.Invalid`")
+    });
+    assert!(has_invalid_hover, "expected implied `.Invalid` reset in reg hover: {:?}", checked.hovers);
+}

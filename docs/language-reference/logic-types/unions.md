@@ -27,6 +27,7 @@ For a union with `N >= 1` variants:
   - Payloads narrower than `data_width` are placed at the LSB of the data region (`[tag_width + pw - 1 : tag_width]`) and zero-padded in the upper bits.
 - **Total width**: `tag_width + data_width` (queryable via `Packet(T).width`).
 - Unions must declare at least one variant.
+- At most one payload-less variant may be marked `@reset`; it is the default reset value of registers of this type (only the tag bits are reset). `Option(T)` behaves as if `Invalid` were marked `@reset`. See [Registers & Resets](/language-reference/registers-and-resets).
 
 ### Built-In `Option(T)`
 

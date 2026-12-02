@@ -1,19 +1,21 @@
-// 4-entry synchronous circular-buffer FIFO with `Decoupled(T)` push/pop interfaces.
-pub module SyncFifo4(T: LogicType) {
-  input rst(*): Bits(1),
-  consumes enq: Decoupled(T),
-  provides deq: Decoupled(T),
-  output count(*): Int(3),
+// 4-entry synchronous circular-buffer FIFO with `Decoupled(T, clk)` push/pop interfaces.
+// The pointers and occupancy count are reset with `clk`'s reset. The storage is datapath
+// state: an entry is only read after it has been written, so it needs no reset.
+pub module SyncFifo4(T: LogicType, clk: Clock)
+where clk: clk.hasReset {
+  consumes enq: Decoupled(T, clk),
+  provides deq: Decoupled(T, clk),
+  output count(Dynamic(clk)): Int(3),
 } {
-  logic mem(*): Array(T, 4);
-  logic rd_ptr(*): Int(2);
-  logic wr_ptr(*): Int(2);
-  logic occ(*): Int(3);
+  reg mem(Dynamic(clk)): Array(T, 4);
+  reg rd_ptr(Dynamic(clk)): Int(2) = 0#2;
+  reg wr_ptr(Dynamic(clk)): Int(2) = 0#2;
+  reg occ(Dynamic(clk)): Int(3) = 0#3;
 
-  logic is_full(*): Bits(1) = occ == 4#3;
-  logic is_empty(*): Bits(1) = occ == 0#3;
-  logic do_deq(*): Bits(1) = (!is_empty) && deq.ready;
-  logic can_enq(*): Bits(1) = (!is_full) || do_deq;
+  logic is_full(Dynamic(clk)): Bits(1) = occ == 4#3;
+  logic is_empty(Dynamic(clk)): Bits(1) = occ == 0#3;
+  logic do_deq(Dynamic(clk)): Bits(1) = (!is_empty) && deq.ready;
+  logic can_enq(Dynamic(clk)): Bits(1) = (!is_full) || do_deq;
 
   assign count = occ;
   assign enq.ready = can_enq;
@@ -26,57 +28,47 @@ pub module SyncFifo4(T: LogicType) {
     }
   }
 
-  seq {
-    if rst {
-      rd_ptr = 0#2;
-      wr_ptr = 0#2;
-      occ = 0#3;
-    } else {
-      logic do_enq(*): Bits(1) = match enq.req {
-        Valid(_) => can_enq,
-        Invalid => 0,
-      };
+  seq clk {
+    logic do_enq(Dynamic(clk)): Bits(1) = match enq.req {
+      Valid(_) => can_enq,
+      Invalid => 0,
+    };
 
-      match enq.req {
-        Valid(data) => {
-          if can_enq {
-            case wr_ptr {
-              0#2 => { mem[0] = data; },
-              1#2 => { mem[1] = data; },
-              2#2 => { mem[2] = data; },
-              3#2 => { mem[3] = data; },
-            };
-            wr_ptr = wr_ptr + 1#2;
+    match enq.req {
+      Valid(data) => {
+        if can_enq {
+          case wr_ptr {
+            0#2 => { mem[0] = data; },
+            1#2 => { mem[1] = data; },
+            2#2 => { mem[2] = data; },
+            3#2 => { mem[3] = data; },
           };
-        },
-        Invalid => {},
-      };
+          wr_ptr = wr_ptr + 1#2;
+        };
+      },
+      Invalid => {},
+    };
 
-      if do_deq {
-        rd_ptr = rd_ptr + 1#2;
-      };
+    if do_deq {
+      rd_ptr = rd_ptr + 1#2;
+    };
 
-      if do_enq && (!do_deq) {
-        occ = occ + 1#3;
-      } else if (!do_enq) && do_deq {
-        occ = occ - 1#3;
-      };
-    }
+    if do_enq && (!do_deq) {
+      occ = occ + 1#3;
+    } else if (!do_enq) && do_deq {
+      occ = occ - 1#3;
+    };
   }
 }
 
 @top
-module Top {
-  input rst(*): Bits(1),
-  consumes enq: Decoupled(Int(16)),
-  provides deq: Decoupled(Int(16)),
-  output count(*): Int(3),
+module Top(clk: Clock(reset: sync)) {
+  consumes enq: Decoupled(Int(16), clk),
+  provides deq: Decoupled(Int(16), clk),
+  output count(Dynamic(clk)): Int(3),
 } {
-  mod fifo = SyncFifo4(Int(16));
-  assign {
-    fifo.rst = rst;
-    count = fifo.count;
-  }
+  mod fifo = SyncFifo4(Int(16), clk);
+  assign count = fifo.count;
   connect(enq, fifo.enq);
   connect(fifo.deq, deq);
 }

@@ -38,8 +38,8 @@ module Adder(width: Pos, t: Timing) {
 
 `neo build` emits every module marked `@top` in the entry file, plus every module they instantiate.
 
-- A `@top` module can only take `Timing` parameters (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(t_a: Timing, t_b: Timing)`), because the generated top-level module can't be specialized for widths or types.
-- Other modules can take any compile-time parameters (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`), optionally constrained with `where` clauses. See [Parameterization](/guide/parameterization).
+- A `@top` module can only take `Timing` and `Clock` parameters (e.g., `module Top`, `module Top(t: Timing)`, or `module Dual(clk_a: Clock, clk_b: Clock)`), because the generated top-level module can't be specialized for widths or types. Their clocks become top-level clock ports. A `@top` clock declares its reset: `clk: Clock(reset: sync)` or `clk: Clock(reset: async, active: low)` (see [Registers & Resets](/language-reference/registers-and-resets)).
+- Other modules can take any compile-time parameters (`UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, `Clock`), optionally constrained with `where` clauses. See [Parameterization](/guide/parameterization).
 
 ## Ports and Default Types
 
@@ -49,7 +49,7 @@ Ports inside the I/O block use `input` or `output` followed by a name, an option
 module Example(t: Timing) {
   input en(t),                 // Omitted type defaults to Bits(1)
   input data(t): Bits(16),
-  input mode(*): Bits(2),      // Dynamic (*) timing
+  input mode(Dynamic(t.clock)): Bits(2), // may change on any cycle of t.clock
   output valid(t),             // Bits(1)
   output result(t): Bits(16),
 } {
@@ -57,13 +57,15 @@ module Example(t: Timing) {
 }
 ```
 
-If `: Type` is omitted, the port type defaults to `Bits(1)`. If the timing annotation is omitted, the signal has `Constant` timing (it never changes). `(t)`, `(t + 1)`, and `(*)` are explained in [Timing & Clock Domains](/language-reference/timing).
+If `: Type` is omitted, the port type defaults to `Bits(1)`. If the timing annotation is omitted, the signal has `Constant` timing (it never changes). `(t)`, `(t + 1)`, and `(Dynamic(c))` are explained in [Timing & Clock Domains](/language-reference/timing).
 
-## Automatic Clock Wiring
+## Clocks
 
-You don't need to declare a clock for ordinary sequential logic. If a module uses `seq { ... }`, `Reg(...)`, or a submodule that does, Neo adds an `__defaultClock` input to the generated module and wires it through the hierarchy. Purely combinational modules get no clock port.
+Neo has no implicit clock. Sequential logic names its clock: `seq t.clock { ... }` for a module with a `t: Timing` parameter, or `seq clk { ... }` for a `clk: Clock` parameter. `Reg(x)` registers on `x`'s clock.
 
-For designs with several clocks, declare explicit `Clock` ports (e.g., `input fast_clk: Clock`) and use them with `seq fast_clk { ... }`. See [Timing & Clock Domains](/language-reference/timing).
+Each clock a module uses becomes a clock input port of the generated module (`t_clk` for `t.clock`, `clk` for `clk`), and Neo connects it at every instantiation. Purely combinational modules get no clock port.
+
+A submodule runs on the clocks its caller passes: `mod s = Adder(32, Timing(fast_clk))` clocks all of `s`'s registers with `fast_clk`. See [Timing & Clock Domains](/language-reference/timing#instantiating-modules-on-a-clock).
 
 ## Undriven Signal Warnings
 

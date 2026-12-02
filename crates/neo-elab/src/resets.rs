@@ -1,0 +1,259 @@
+//! Register reset values (design/clocks-and-resets.md §6.2–§6.3, §6.5).
+//!
+//! A register's reset is a list of constant slice assignments. An explicit `= v` resets the
+//! whole register, except that a payload-less union variant (such as `.Invalid`) resets only the
+//! union's tag, applied field by field through struct literals. With no reset value and no
+//! `noreset`, the tag of every union with a `@reset` variant (and of every `Option`) not inside
+//! another union's payload is reset to that variant.
+
+use neo_diag::Span;
+use neo_ir::{BitConst, Expr, LValue, SignalId, Stmt};
+use neo_syntax::{Expr as AstExpr, RegReset, TopLevelItem};
+
+use crate::builder::ModuleBuilder;
+use crate::value::{ElabType, Scope};
+use crate::Elaborator;
+
+impl Elaborator<'_> {
+    /// Reset statements for register `sig` of type `ty`, or none if its clock has no reset.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reg_reset_stmts(
+        &mut self,
+        sig: SignalId,
+        ty: &ElabType,
+        clock_port: &str,
+        reset: &RegReset,
+        span: Span,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) -> Vec<Stmt> {
+        if !builder.clock_has_reset(clock_port) || ty.width() == 0 {
+            return Vec::new();
+        }
+        let slices = match reset {
+            RegReset::NoReset(_) => return Vec::new(),
+            RegReset::Default => {
+                let mut out = Vec::new();
+                self.default_reset_slices(ty, 0, &mut out);
+                out
+            }
+            RegReset::Value(v) => {
+                let is_untyped_zero =
+                    matches!(v, AstExpr::Number { value: 0, width: None, .. });
+                let value = if is_untyped_zero {
+                    BitConst::zero(ty.width())
+                } else {
+                    let Some(hw) = self.eval_hw(v, scope, Some(ty), Some(builder)) else {
+                        return Vec::new();
+                    };
+                    let Some(bits) = builder.eval_const_expr(&hw.expr) else {
+                        self.emit_error(
+                            "elab_reset_not_constant",
+                            span,
+                            "Reset value did not evaluate to a constant.",
+                        );
+                        return Vec::new();
+                    };
+                    bits
+                };
+                let mut mask = Vec::new();
+                if is_untyped_zero {
+                    mask.push((0, ty.width()));
+                } else {
+                    self.reset_mask_for_value(&value, ty, 0, &mut mask);
+                    mask = merge_adjacent_ranges(mask);
+                }
+                mask.into_iter()
+                    .map(|(lo, w)| (lo, slice_bits(&value, lo, w)))
+                    .collect()
+            }
+        };
+        let total = ty.width();
+        slices
+            .into_iter()
+            .filter(|(_, bits)| bits.width > 0)
+            .map(|(lo, bits)| Stmt::Assign {
+                lhs: if lo == 0 && bits.width == total {
+                    LValue::Whole { signal: sig }
+                } else {
+                    LValue::Slice {
+                        signal: sig,
+                        lo,
+                        width: bits.width,
+                    }
+                },
+                rhs: Expr::Const(bits),
+            })
+            .collect()
+    }
+
+    /// Records the reset of an anonymous `Reg(x, reset: v)` / `Reg(x, noreset)` / `Reg(x)`
+    /// register given its arguments after `x`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_anon_reg_reset(
+        &mut self,
+        sig: SignalId,
+        ty: &ElabType,
+        clock_port: &str,
+        extra_args: &[AstExpr],
+        span: Span,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        let mut reset = RegReset::Default;
+        for a in extra_args {
+            match a {
+                AstExpr::NamedArg { name, value, .. } if name.name == "reset" => {
+                    reset = RegReset::Value((**value).clone());
+                }
+                AstExpr::Ident(id) if id.name == "noreset" => {
+                    reset = RegReset::NoReset(id.span);
+                }
+                _ => {}
+            }
+        }
+        let stmts = self.reg_reset_stmts(sig, ty, clock_port, &reset, span, scope, builder);
+        builder.set_reg_reset(sig, clock_port, stmts);
+    }
+
+    /// Name of the `@reset` variant of union type `ty`: `Invalid` for `Option`.
+    fn reset_variant(&self, ty: &ElabType) -> Option<String> {
+        let ElabType::Union { file_id, .. } = ty else {
+            return None;
+        };
+        match file_id {
+            None => Some("Invalid".to_string()),
+            Some((file, item)) => match self.get_item(*file, *item) {
+                TopLevelItem::Union(d) => d
+                    .variants
+                    .iter()
+                    .find(|v| v.reset_attr.is_some())
+                    .map(|v| v.name.name.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Default reset slices of `ty` placed at bit `lo` (§6.3).
+    fn default_reset_slices(&self, ty: &ElabType, lo: u32, out: &mut Vec<(u32, BitConst)>) {
+        match ty {
+            ElabType::Union {
+                tag_width,
+                variants,
+                ..
+            } => {
+                let Some(name) = self.reset_variant(ty) else {
+                    return;
+                };
+                if let Some((_, tag, _)) = variants.iter().find(|(n, _, _)| *n == name) {
+                    out.push((lo, BitConst::from_u64(*tag, *tag_width)));
+                }
+            }
+            ElabType::Struct { fields, .. } => {
+                let mut off = lo;
+                for (_, fty) in fields {
+                    self.default_reset_slices(fty, off, out);
+                    off += fty.width();
+                }
+            }
+            ElabType::Tuple(elems) => {
+                let mut off = lo;
+                for ety in elems {
+                    self.default_reset_slices(ety, off, out);
+                    off += ety.width();
+                }
+            }
+            ElabType::Array { element, length } => {
+                let ew = element.width();
+                for i in 0..*length {
+                    self.default_reset_slices(element, lo + i * ew, out);
+                }
+            }
+            ElabType::Bits(_) | ElabType::Int(_) | ElabType::Enum { .. } => {}
+        }
+    }
+
+    /// Bit ranges `(lo, width)` that an explicit reset value `value` of type `ty` resets (§6.2):
+    /// only the tag for a payload-less union variant, applied recursively through structs, tuples,
+    /// and arrays, and the whole value otherwise.
+    fn reset_mask_for_value(
+        &self,
+        value: &BitConst,
+        ty: &ElabType,
+        lo: u32,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        match ty {
+            ElabType::Union {
+                tag_width,
+                variants,
+                ..
+            } => {
+                let tag_bits = slice_bits(value, lo, *tag_width);
+                let is_payloadless = tag_bits.as_u128().is_some_and(|tag| {
+                    variants
+                        .iter()
+                        .any(|(_, vtag, payload)| u128::from(*vtag) == tag && payload.is_none())
+                });
+                if is_payloadless {
+                    out.push((lo, *tag_width));
+                } else {
+                    out.push((lo, ty.width()));
+                }
+            }
+            ElabType::Struct { fields, .. } => {
+                let mut off = lo;
+                for (_, fty) in fields {
+                    self.reset_mask_for_value(value, fty, off, out);
+                    off += fty.width();
+                }
+            }
+            ElabType::Tuple(elems) => {
+                let mut off = lo;
+                for ety in elems {
+                    self.reset_mask_for_value(value, ety, off, out);
+                    off += ety.width();
+                }
+            }
+            ElabType::Array { element, length } => {
+                let ew = element.width();
+                for i in 0..*length {
+                    self.reset_mask_for_value(value, element, lo + i * ew, out);
+                }
+            }
+            ElabType::Bits(_) | ElabType::Int(_) | ElabType::Enum { .. } => {
+                out.push((lo, ty.width()));
+            }
+        }
+    }
+}
+
+/// Coalesces adjacent `(lo, width)` ranges into contiguous intervals.
+fn merge_adjacent_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let mut sorted: Vec<(u32, u32)> = ranges.into_iter().filter(|&(_, w)| w > 0).collect();
+    sorted.sort_by_key(|&(lo, _)| lo);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+    for (lo, w) in sorted {
+        if let Some(last) = merged.last_mut()
+            && last.0 + last.1 >= lo
+        {
+            let hi = (last.0 + last.1).max(lo + w);
+            last.1 = hi - last.0;
+        } else {
+            merged.push((lo, w));
+        }
+    }
+    merged
+}
+
+/// Bits `[lo, lo + w)` of `c` (MSB-first string).
+fn slice_bits(c: &BitConst, lo: u32, w: u32) -> BitConst {
+    let n = c.bits.len() as u32;
+    let from = (n - (lo + w)) as usize;
+    let to = (n - lo) as usize;
+    BitConst {
+        width: w,
+        bits: c.bits[from..to].to_string(),
+    }
+}

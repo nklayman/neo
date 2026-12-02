@@ -1,7 +1,67 @@
+/* Hero: brand gradient on the "Neo" name */
+:root {
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, var(--vp-c-brand-1) 30%, var(--vp-c-brand-3));
+}
+
+/* Hero: the headline is long, so shrink it relative to the default size */
 div.VPHero span.text>div {
   display: inline-block;
   font-size: 0.6em;
   line-height: 1em;
   margin-top: 0.2em;
   max-width: 80%;
+}
+
+/* Home page: "Bugs Neo catches" section */
+.neo-catch-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 24px;
+  margin-top: 24px;
+}
+
+@media (min-width: 960px) {
+  .neo-catch-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.neo-catch {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 24px 20px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  background-color: var(--vp-c-bg-soft);
+}
+
+.vp-doc .neo-catch h3 {
+  margin-top: 16px;
+}
+
+.vp-doc .neo-catch div[class*='language-'] {
+  margin: 12px 0 0;
+}
+
+/* Push the error block to the bottom so paired cards line up */
+.neo-catch-error {
+  margin-top: auto;
+  padding-top: 12px;
+}
+
+.vp-doc .neo-catch-error div[class*='language-'] {
+  border-left: 3px solid var(--vp-c-danger-1);
+  background-color: var(--vp-c-danger-soft);
+}
+
+.vp-doc .neo-catch-error div[class*='language-'] code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.vp-doc .neo-catch-error div[class*='language-'] > span.lang {
+  display: none;
 }

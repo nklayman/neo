@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use neo_diag::{FileId, Span};
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, HwType, InterfaceFieldPort, InterfacePortMeta, LValue,
+    BitConst, CaseItem, ClockEdge, Expr, InterfaceFieldPort, InterfacePortMeta, LValue,
     ModuleId, PortDir, SignalId, SignalKind, Stmt,
 };
 use neo_syntax::{
@@ -15,7 +15,7 @@ use crate::eval::{
     emit_assign_target_to_builder, emit_assign_target_to_stmts, eval_const_bits, make_slice,
 };
 use crate::value::{
-    AssignTarget, Builtin, CallArg, ConcreteArg, ElabType, HwExpr, InterfaceFieldVal,
+    AssignTarget, Builtin, CallArg, ConcreteArg, ElabClock, ElabType, HwExpr, InterfaceFieldVal,
     InterfaceInstVal, ModuleInstVal, ModulePortInfo, Scope, Val,
 };
 use crate::{ElaboratedIfaceMeta, ElaboratedModMeta, Elaborator, MAX_ELAB_DEPTH, MAX_EVAL_DEPTH};
@@ -36,14 +36,20 @@ impl<'a> Elaborator<'a> {
         is_top: bool,
         span: Span,
     ) -> Option<ModuleId> {
+        let TopLevelItem::Module(decl) = self.get_item(file_id, item_idx) else {
+            self.emit_error("elab_not_a_module", span, "Expected a module declaration.");
+            return None;
+        };
         let non_timing_args: Vec<ConcreteArg> = args.iter().filter_map(CallArg::to_concrete).collect();
-        let cache_key = (file_id, item_idx, non_timing_args.clone());
+        let (arg_resets, reset_kinds) = if is_top || module_may_depend_on_reset(decl) {
+            arg_resets(args, is_top)
+        } else {
+            (vec![None; args.len()], vec![None; args.len()])
+        };
+        let cache_key = (file_id, item_idx, non_timing_args.clone(), reset_kinds.clone());
 
         if self.active_modules.contains(&cache_key) {
-            let name = match self.get_item(file_id, item_idx) {
-                TopLevelItem::Module(d) => d.name.name.as_str(),
-                _ => "<module>",
-            };
+            let name = decl.name.name.as_str();
             self.emit_error(
                 "elab_recursive_module",
                 span,
@@ -63,10 +69,7 @@ impl<'a> Elaborator<'a> {
         }
 
         if self.active_modules.len() >= MAX_ELAB_DEPTH {
-            let name = match self.get_item(file_id, item_idx) {
-                TopLevelItem::Module(d) => d.name.name.as_str(),
-                _ => "<module>",
-            };
+            let name = decl.name.name.as_str();
             self.emit_error(
                 "elab_max_depth",
                 span,
@@ -77,11 +80,6 @@ impl<'a> Elaborator<'a> {
             return None;
         }
 
-        let TopLevelItem::Module(decl) = self.get_item(file_id, item_idx) else {
-            self.emit_error("elab_not_a_module", span, "Expected a module declaration.");
-            return None;
-        };
-
         let source_name = decl.name.name.clone();
         let mangled_name = if non_timing_args.is_empty()
             && let Some(reserved) = self.reserved_top_names.remove(&(file_id, item_idx))
@@ -89,11 +87,8 @@ impl<'a> Elaborator<'a> {
             reserved
         } else if is_top {
             self.alloc_module_name(&source_name, true)
-        } else if non_timing_args.is_empty() {
-            self.alloc_module_name(&source_name, false)
         } else {
-            let suffix: Vec<String> = non_timing_args.iter().map(ConcreteArg::mangle).collect();
-            let raw = format!("{source_name}_{}", suffix.join("_"));
+            let raw = spec_name(&source_name, decl, &non_timing_args, &reset_kinds);
             self.alloc_module_name(&raw, false)
         };
 
@@ -118,14 +113,11 @@ impl<'a> Elaborator<'a> {
         let saved_eval_depth = self.eval_depth;
         self.eval_depth = 0;
 
-        let mut builder = Box::new(ModuleBuilder::new(mod_id, mangled_name, source_name, is_top));
+        let mut builder = ModuleBuilder::new(mod_id, mangled_name, source_name, is_top);
         let mut mod_scope = self.file_scopes[&file_id].child();
         mod_scope.insert("connect", Val::builtin(Builtin::Connect));
 
-        for (param, arg) in decl.params.params.iter().zip(args.iter()) {
-            self.validate_param_arg(&param.name.name, &param.ty.name, arg, span);
-            mod_scope.insert(param.name.name.clone(), arg.to_val());
-        }
+        self.bind_module_params(file_id, item_idx, decl, args, &arg_resets, span, &mut mod_scope, &mut builder);
 
         // 1. Elaborate module IO (scalar ports & flattened interfaces) in a separate stack frame.
         let mod_meta = self.elaborate_module_io(&decl.io, &mut mod_scope, &mut builder);
@@ -141,9 +133,18 @@ impl<'a> Elaborator<'a> {
         self.eval_depth = saved_eval_depth;
         self.active_modules.pop();
 
-        let ir_mod = builder.finalize();
-        self.modules.push(ir_mod);
+        self.finish_module(mod_id, builder);
         Some(mod_id)
+    }
+
+    #[inline(never)]
+    fn finish_module(&mut self, mod_id: ModuleId, builder: Box<ModuleBuilder>) {
+        let finalized = builder.finalize();
+        if let Some(meta) = self.module_meta.get_mut(&mod_id) {
+            meta.clock_ports = finalized.clock_ports;
+            meta.reset_ports = finalized.reset_ports;
+        }
+        self.modules.push(finalized.module);
     }
 
     #[inline(never)]
@@ -153,7 +154,7 @@ impl<'a> Elaborator<'a> {
         mod_scope: &mut Scope,
         builder: &mut ModuleBuilder,
     ) -> ElaboratedModMeta {
-        let mut meta_ports: Vec<(String, bool, ElabType)> = Vec::new();
+        let mut meta_ports: Vec<(String, bool, ElabType, Option<String>)> = Vec::new();
         let mut meta_ifaces: Vec<ElaboratedIfaceMeta> = Vec::new();
 
         for io in ios {
@@ -162,19 +163,25 @@ impl<'a> Elaborator<'a> {
                     is_output,
                     name,
                     ty,
-                    ..
+                    timing,
+                    reg,
+                    span: port_span,
                 } => {
                     let Some(lty) =
                         self.eval_logic_type_opt(ty.as_ref(), mod_scope, Some(builder))
                     else {
                         continue;
                     };
+                    let clock = self.eval_timing_clock(timing, mod_scope, Some(builder));
                     let dir = if *is_output {
                         PortDir::Output
                     } else {
                         PortDir::Input
                     };
                     let sig_id = builder.add_port(&name.name, dir, lty.to_hw_type());
+                    if let Some(ref c) = clock {
+                        builder.set_signal_clock(sig_id, &c.port);
+                    }
                     let sig_expr = Expr::Signal {
                         id: sig_id,
                         width: lty.width(),
@@ -185,7 +192,10 @@ impl<'a> Elaborator<'a> {
                         HwExpr::rvalue(sig_expr, lty.clone())
                     };
                     mod_scope.insert(name.name.clone(), Val::HwExpr(hw));
-                    meta_ports.push((name.name.clone(), *is_output, lty));
+                    if let Some(reset) = reg {
+                        self.plan_reg_reset(sig_id, &lty, timing, reset, *port_span, mod_scope, builder);
+                    }
+                    meta_ports.push((name.name.clone(), *is_output, lty, clock.map(|c| c.param)));
                 }
                 ModuleIo::Interface {
                     is_consumer,
@@ -218,6 +228,9 @@ impl<'a> Elaborator<'a> {
                         };
                         let flat_name = format!("{}_{}", name.name, f.name);
                         let sig_id = builder.add_port(&flat_name, dir, f.ty.to_hw_type());
+                        if let Some(ref c) = f.clock {
+                            builder.set_signal_clock(sig_id, &c.port);
+                        }
                         inst_fields.push(InterfaceFieldVal {
                             name: f.name.clone(),
                             is_output: f.is_output,
@@ -230,7 +243,13 @@ impl<'a> Elaborator<'a> {
                             signal: sig_id,
                             dir,
                         });
-                        meta_fields.push((f.name.clone(), f.is_output, f.ty.clone(), flat_name));
+                        meta_fields.push((
+                            f.name.clone(),
+                            f.is_output,
+                            f.ty.clone(),
+                            flat_name,
+                            f.clock.as_ref().map(|c| c.param.clone()),
+                        ));
                     }
 
                     builder.add_interface_meta(InterfacePortMeta {
@@ -259,6 +278,8 @@ impl<'a> Elaborator<'a> {
         ElaboratedModMeta {
             ports: meta_ports,
             interfaces: meta_ifaces,
+            clock_ports: Vec::new(),
+            reset_ports: Vec::new(),
         }
     }
 
@@ -269,13 +290,27 @@ impl<'a> Elaborator<'a> {
         builder: &mut ModuleBuilder,
     ) {
         match stmt {
+            AstStmt::RegDecl {
+                name,
+                timing,
+                ty,
+                reset,
+                span,
+            } => self.lower_reg_decl(name, timing, ty.as_ref(), reset, *span, scope, builder),
             AstStmt::LogicDecl {
-                name, ty, init, ..
+                name,
+                timing,
+                ty,
+                init,
+                ..
             } => {
                 let Some(lty) = self.eval_logic_type_opt(ty.as_ref(), scope, Some(builder)) else {
                     return;
                 };
                 let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+                if let Some(c) = self.eval_timing_clock(timing, scope, Some(builder)) {
+                    builder.set_signal_clock(sig_id, &c.port);
+                }
                 let sig_hw = HwExpr::assignable(
                     Expr::Signal {
                         id: sig_id,
@@ -320,30 +355,17 @@ impl<'a> Elaborator<'a> {
             }
 
             AstStmt::Seq { clock, body, span } => {
-                let clk_sig = match clock {
-                    None => builder.ensure_default_clock(),
-                    Some(clk_ident) => match scope.lookup(&clk_ident.name) {
-                        Some(Val::HwExpr(hw)) if hw.ty == ElabType::Clock => match hw.expr {
-                            Expr::Signal { id, .. }
-                                if matches!(builder.signal_hw_type(id), Some(HwType::Clock)) =>
-                            {
-                                id
-                            }
-                            _ => {
-                                let tmp = builder.add_temp_wire("_clk_", HwType::Clock);
-                                builder.push_assign(LValue::Whole { signal: tmp }, hw.expr.clone());
-                                tmp
-                            }
-                        },
-                        _ => {
-                            self.emit_error(
-                                "elab_invalid_clock",
-                                clk_ident.span,
-                                format!("Clock `{}` does not resolve to a clock signal.", clk_ident.name),
-                            );
-                            return;
-                        }
-                    },
+                let clk_port = match self.eval_expr(clock, scope, None, Some(builder)) {
+                    Val::Clock(c) => c.port,
+                    Val::Invalid => return,
+                    _ => {
+                        self.emit_error(
+                            "elab_invalid_clock",
+                            clock.span(),
+                            "`seq` clock does not evaluate to a `Clock`.",
+                        );
+                        return;
+                    }
                 };
                 let _ = span;
                 let mut seq_stmts = Vec::new();
@@ -359,14 +381,20 @@ impl<'a> Elaborator<'a> {
                     Some(&mut comb_stmts),
                 );
                 builder.push_comb_block(None, comb_stmts);
-                builder.push_seq_block(None, clk_sig, ClockEdge::Posedge, seq_stmts);
+                builder.push_seq_block(&clk_port, ClockEdge::Posedge, seq_stmts);
             }
 
             AstStmt::ModInst { name, expr, .. } => {
-                if let Val::ModuleSpec(child_id) =
+                if let Val::ModuleSpec(child_id, child_clocks) =
                     self.eval_expr(expr, scope, None, Some(builder))
                 {
-                    let inst_val = self.instantiate_child_module(&name.name, child_id, builder);
+                    let inst_val = self.instantiate_child_module(
+                        &name.name,
+                        child_id,
+                        &child_clocks,
+                        expr.span(),
+                        builder,
+                    );
                     scope.insert(name.name.clone(), Val::ModuleInst(Box::new(inst_val)));
                 }
             }
@@ -382,31 +410,190 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    /// Binds a module's parameters. Clock and timing parameters refer to this module's own
+    /// generated clock ports, never to the caller's signals (the caller connects them at
+    /// instantiation).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn bind_module_params(
+        &mut self,
+        file_id: FileId,
+        item_idx: usize,
+        decl: &neo_syntax::ModuleDecl,
+        args: &[CallArg],
+        arg_resets: &[Option<(neo_ir::IrResetKind, bool)>],
+        span: Span,
+        mod_scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        let hir_clocks = self.checked.hir.module_clocks.get(&(file_id, item_idx));
+        let param_resets: HashMap<&str, Option<(neo_ir::IrResetKind, bool)>> = decl
+            .params
+            .params
+            .iter()
+            .zip(arg_resets.iter())
+            .map(|(p, r)| (p.name.name.as_str(), *r))
+            .collect();
+        for ((param, arg), reset) in decl.params.params.iter().zip(args.iter()).zip(arg_resets) {
+            self.validate_param_arg(&param.name.name, &param.ty.name, arg, span);
+            let name = &param.name.name;
+            let own_clock = |is_timing: bool| -> ElabClock {
+                match hir_clocks.and_then(|cs| cs.iter().find(|c| &c.param == name)) {
+                    Some(c) => {
+                        let canon_reset = param_resets
+                            .get(c.canonical_param.as_str())
+                            .copied()
+                            .flatten()
+                            .or(*reset);
+                        ElabClock {
+                            port: c.port.clone(),
+                            param: c.canonical_param.clone(),
+                            reset: canon_reset,
+                        }
+                    }
+                    None => ElabClock {
+                        port: if is_timing { format!("{name}_clk") } else { name.clone() },
+                        param: name.clone(),
+                        reset: *reset,
+                    },
+                }
+            };
+            let val = match param.ty.name.as_str() {
+                "Clock" => {
+                    let c = own_clock(false);
+                    builder.declare_clock_port(&c.port, &c.param, c.reset);
+                    builder.bind_param_clock(name, &c.port);
+                    Val::Clock(c)
+                }
+                "Timing" => {
+                    let c = own_clock(true);
+                    builder.declare_clock_port(&c.port, &c.param, c.reset);
+                    builder.bind_param_clock(name, &c.port);
+                    Val::Timing(Some(c))
+                }
+                _ => arg.to_val(),
+            };
+            mod_scope.insert(name.clone(), val);
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lower_reg_decl(
+        &mut self,
+        name: &neo_syntax::Ident,
+        timing: &neo_syntax::TimingExpr,
+        ty: Option<&AstExpr>,
+        reset: &neo_syntax::RegReset,
+        span: Span,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        let Some(lty) = self.eval_logic_type_opt(ty, scope, Some(builder)) else {
+            return;
+        };
+        let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+        if let Some(c) = self.eval_timing_clock(timing, scope, Some(builder)) {
+            builder.set_signal_clock(sig_id, &c.port);
+        }
+        scope.insert(
+            name.name.clone(),
+            Val::HwExpr(HwExpr::assignable(
+                Expr::Signal {
+                    id: sig_id,
+                    width: lty.width(),
+                },
+                lty.clone(),
+                AssignTarget::whole(sig_id),
+            )),
+        );
+        self.plan_reg_reset(sig_id, &lty, timing, reset, span, scope, builder);
+    }
+
+    /// Evaluates a timing annotation and returns the clock it runs on, if any.
+    pub(crate) fn eval_timing_clock(
+        &mut self,
+        timing: &neo_syntax::TimingExpr,
+        scope: &Scope,
+        builder: Option<&mut ModuleBuilder>,
+    ) -> Option<ElabClock> {
+        let neo_syntax::TimingExpr::SingleCycle { expr, .. } = timing else {
+            return None;
+        };
+        match self.eval_expr(expr, scope, None, builder) {
+            Val::Timing(Some(clock)) => Some(clock),
+            _ => None,
+        }
+    }
+
+    /// Records the reset of a register declared with `timing` (§6.2–§6.3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_reg_reset(
+        &mut self,
+        sig: SignalId,
+        ty: &ElabType,
+        timing: &neo_syntax::TimingExpr,
+        reset: &neo_syntax::RegReset,
+        span: Span,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        let Some(clock) = self.eval_timing_clock(timing, scope, Some(builder)) else {
+            return;
+        };
+        let stmts = self.reg_reset_stmts(sig, ty, &clock.port, reset, span, scope, builder);
+        builder.set_reg_reset(sig, &clock.port, stmts);
+    }
+
     fn instantiate_child_module(
-        &self,
+        &mut self,
         inst_name: &str,
         child_id: ModuleId,
+        child_clocks: &HashMap<String, ElabClock>,
+        span: Span,
         builder: &mut ModuleBuilder,
     ) -> ModuleInstVal {
-        let meta = &self.module_meta[&child_id];
         let mut connections: Vec<(String, SignalId)> = Vec::new();
         let mut ports = HashMap::new();
         let mut interfaces = HashMap::new();
 
-        // Auto-connect `__defaultClock` only if the elaborated child module requires one.
-        let child_has_default_clock = self
-            .modules
-            .iter()
-            .find(|m| m.id == child_id)
-            .is_some_and(|m| m.ports.iter().any(|p| p.is_default_clock));
-        if child_has_default_clock {
-            let parent_clk = builder.ensure_default_clock();
-            connections.push(("__defaultClock".to_string(), parent_clk));
+        // Connect each clock port the child uses to the caller's clock for that parameter, and
+        // each reset port to that clock's (active-high) reset.
+        let child_clock_ports = self.module_meta[&child_id].clock_ports.clone();
+        for (port, param) in &child_clock_ports {
+            match child_clocks.get(param) {
+                Some(clk) => {
+                    let sig = builder.ensure_clock_port(&clk.port);
+                    connections.push((port.clone(), sig));
+                }
+                None => self.emit_error(
+                    "elab_invalid_clock",
+                    span,
+                    format!("No clock is bound to parameter `{param}` of instance `{inst_name}`."),
+                ),
+            }
         }
+        let child_reset_ports = self.module_meta[&child_id].reset_ports.clone();
+        for (port, param) in &child_reset_ports {
+            match child_clocks.get(param).and_then(|clk| builder.ensure_reset(&clk.port)) {
+                Some((sig, _)) => connections.push((port.clone(), sig)),
+                None => self.emit_error(
+                    "elab_invalid_clock",
+                    span,
+                    format!("No reset is bound to parameter `{param}` of instance `{inst_name}`."),
+                ),
+            }
+        }
+        let meta = &self.module_meta[&child_id];
 
-        for (pname, is_output, ty) in &meta.ports {
+        for (pname, is_output, ty, clk_param) in &meta.ports {
             let wire_name = format!("{inst_name}_{pname}");
             let wire_id = builder.add_signal(&wire_name, SignalKind::Wire, ty.to_hw_type());
+            if let Some(param) = clk_param
+                && let Some(clk) = child_clocks.get(param)
+            {
+                builder.set_signal_clock(wire_id, &clk.port);
+            }
             connections.push((pname.clone(), wire_id));
             ports.insert(
                 pname.clone(),
@@ -420,9 +607,14 @@ impl<'a> Elaborator<'a> {
 
         for iface in &meta.interfaces {
             let mut fields = Vec::with_capacity(iface.fields.len());
-            for (fname, f_is_output, fty, flat_port_name) in &iface.fields {
+            for (fname, f_is_output, fty, flat_port_name, clk_param) in &iface.fields {
                 let wire_name = format!("{inst_name}_{flat_port_name}");
                 let wire_id = builder.add_signal(&wire_name, SignalKind::Wire, fty.to_hw_type());
+                if let Some(param) = clk_param
+                    && let Some(clk) = child_clocks.get(param)
+                {
+                    builder.set_signal_clock(wire_id, &clk.port);
+                }
                 connections.push((flat_port_name.clone(), wire_id));
                 fields.push(InterfaceFieldVal {
                     name: fname.clone(),
@@ -486,12 +678,19 @@ impl<'a> Elaborator<'a> {
                     child.insert(name.name.clone(), v);
                 }
                 AstStmt::LogicDecl {
-                    name, ty, init, ..
+                    name,
+                    timing,
+                    ty,
+                    init,
+                    ..
                 } => {
                     if let Some(lty) = self.eval_logic_type_opt(ty.as_ref(), &child, Some(builder))
                     {
                         let sig_id =
                             builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+                        if let Some(c) = self.eval_timing_clock(timing, &child, Some(builder)) {
+                            builder.set_signal_clock(sig_id, &c.port);
+                        }
                         let sig_hw = HwExpr::assignable(
                             Expr::Signal {
                                 id: sig_id,
@@ -638,7 +837,11 @@ impl<'a> Elaborator<'a> {
                             child.insert(name.name.clone(), v);
                         }
                         AstStmt::LogicDecl {
-                            name, ty, init, ..
+                            name,
+                            timing,
+                            ty,
+                            init,
+                            ..
                         } => {
                             let Some(lty) =
                                 self.eval_logic_type_opt(ty.as_ref(), &child, Some(builder))
@@ -647,6 +850,9 @@ impl<'a> Elaborator<'a> {
                             };
                             let sig_id =
                                 builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+                            if let Some(c) = self.eval_timing_clock(timing, &child, Some(builder)) {
+                                builder.set_signal_clock(sig_id, &c.port);
+                            }
                             if mode == LogicMode::Seq {
                                 builder.mark_seq_local(sig_id);
                             }
@@ -1121,5 +1327,181 @@ impl<'a> Elaborator<'a> {
                 }
             }
         }
+    }
+}
+
+/// Conservatively reports whether `decl` may depend on a clock parameter's reset (so purely
+/// combinational modules aren't duplicated per reset kind).
+#[inline(never)]
+fn module_may_depend_on_reset(decl: &neo_syntax::ModuleDecl) -> bool {
+    if decl.io.iter().any(|io| {
+        matches!(
+            io,
+            ModuleIo::Port {
+                reg: Some(_),
+                ..
+            }
+        )
+    }) {
+        return true;
+    }
+    decl.body.stmts.iter().any(stmt_may_depend_on_reset)
+}
+
+fn stmt_may_depend_on_reset(stmt: &AstStmt) -> bool {
+    match stmt {
+        AstStmt::RegDecl { .. } | AstStmt::Seq { .. } | AstStmt::ModInst { .. } => true,
+        AstStmt::LogicDecl { init, .. } => init.as_ref().is_some_and(expr_may_depend_on_reset),
+        AstStmt::Assign { body, .. } => match body {
+            AssignBody::Expr(e) => expr_may_depend_on_reset(e),
+            AssignBody::Block(b) => block_may_depend_on_reset(b),
+        },
+        AstStmt::Comb { body, .. }
+        | AstStmt::Let { expr: body, .. }
+        | AstStmt::ExprStmt { expr: body, .. } => expr_may_depend_on_reset(body),
+    }
+}
+
+fn block_may_depend_on_reset(block: &neo_syntax::BlockExpr) -> bool {
+    block.stmts.iter().any(stmt_may_depend_on_reset)
+        || block.tail.as_deref().is_some_and(expr_may_depend_on_reset)
+}
+
+fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
+    match expr {
+        AstExpr::Ident(id) => id.name == "Reg",
+        AstExpr::FieldAccess { base, field, .. } => {
+            matches!(field, neo_syntax::FieldName::Named(id) if id.name == "hasReset")
+                || base.as_deref().is_some_and(expr_may_depend_on_reset)
+        }
+        AstExpr::Call { callee, args, .. } => {
+            let is_pure_builtin = matches!(
+                callee.as_ref(),
+                AstExpr::Ident(id)
+                    if matches!(
+                        id.name.as_str(),
+                        "Bits" | "Int" | "Array" | "Tuple" | "Option" | "Decoupled" | "Timing" | "Dynamic" | "clog2" | "connect"
+                    )
+            );
+            !is_pure_builtin
+                || expr_may_depend_on_reset(callee)
+                || args.iter().any(expr_may_depend_on_reset)
+        }
+        AstExpr::LogicCall { callee, args, .. } => {
+            expr_may_depend_on_reset(callee) || args.iter().any(expr_may_depend_on_reset)
+        }
+        AstExpr::Paren { expr, .. }
+        | AstExpr::Unary { operand: expr, .. }
+        | AstExpr::NamedArg { value: expr, .. } => expr_may_depend_on_reset(expr),
+        AstExpr::Binary { lhs, rhs, .. } | AstExpr::Assign { lhs, rhs, .. } => {
+            expr_may_depend_on_reset(lhs) || expr_may_depend_on_reset(rhs)
+        }
+        AstExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_may_depend_on_reset(cond)
+                || expr_may_depend_on_reset(then_expr)
+                || expr_may_depend_on_reset(else_expr)
+        }
+        AstExpr::Index { base, index, .. } => {
+            expr_may_depend_on_reset(base) || expr_may_depend_on_reset(index)
+        }
+        AstExpr::BitSelect { base, ranges, .. } => {
+            expr_may_depend_on_reset(base)
+                || ranges.iter().any(|r| {
+                    expr_may_depend_on_reset(&r.msb)
+                        || r.lsb.as_ref().is_some_and(expr_may_depend_on_reset)
+                })
+        }
+        AstExpr::Tuple { elements, .. } => elements.iter().any(expr_may_depend_on_reset),
+        AstExpr::StructLit { target, fields, .. } => {
+            target.as_deref().is_some_and(expr_may_depend_on_reset)
+                || fields
+                    .iter()
+                    .any(|f| f.value.as_ref().is_some_and(expr_may_depend_on_reset))
+        }
+        AstExpr::Block(b) => block_may_depend_on_reset(b),
+        AstExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_may_depend_on_reset(cond)
+                || expr_may_depend_on_reset(then_branch)
+                || else_branch.as_deref().is_some_and(expr_may_depend_on_reset)
+        }
+        AstExpr::Case {
+            scrutinee, arms, ..
+        } => {
+            expr_may_depend_on_reset(scrutinee)
+                || arms.iter().any(|a| expr_may_depend_on_reset(&a.body))
+        }
+        AstExpr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_may_depend_on_reset(scrutinee)
+                || arms.iter().any(|a| expr_may_depend_on_reset(&a.body))
+        }
+        AstExpr::Lambda { body, .. } | AstExpr::LogicFn { body, .. } => {
+            expr_may_depend_on_reset(body)
+        }
+        AstExpr::Number { .. } | AstExpr::BitString { .. } | AstExpr::Error(_) => false,
+    }
+}
+
+/// The reset of each clock argument, and just their kinds (part of the specialization key).
+/// Below `@top`, resets are active high.
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn arg_resets(
+    args: &[CallArg],
+    is_top: bool,
+) -> (Vec<Option<(neo_ir::IrResetKind, bool)>>, Vec<Option<neo_ir::IrResetKind>>) {
+    let resets: Vec<Option<(neo_ir::IrResetKind, bool)>> = args
+        .iter()
+        .map(|a| match a {
+            CallArg::Clock(c) | CallArg::Timing(Some(c)) => {
+                c.reset.map(|(kind, low)| (kind, low && is_top))
+            }
+            _ => None,
+        })
+        .collect();
+    let kinds = resets.iter().map(|r| r.map(|(k, _)| k)).collect();
+    (resets, kinds)
+}
+
+/// Name of a module specialization: concrete arguments, then the reset kind of each clock
+/// parameter if any clock has a reset.
+#[inline(never)]
+fn spec_name(
+    source_name: &str,
+    decl: &neo_syntax::ModuleDecl,
+    non_timing_args: &[ConcreteArg],
+    reset_kinds: &[Option<neo_ir::IrResetKind>],
+) -> String {
+    let mut suffix: Vec<String> = non_timing_args.iter().map(ConcreteArg::mangle).collect();
+    if reset_kinds.iter().any(Option::is_some) {
+        suffix.extend(decl.params.params.iter().zip(reset_kinds).filter_map(|(p, r)| {
+            match p.ty.name.as_str() {
+                "Clock" | "Timing" => Some(
+                    match r {
+                        Some(neo_ir::IrResetKind::Sync) => "sync",
+                        Some(neo_ir::IrResetKind::Async) => "async",
+                        None => "noreset",
+                    }
+                    .to_string(),
+                ),
+                _ => None,
+            }
+        }));
+    }
+    if suffix.is_empty() {
+        source_name.to_string()
+    } else {
+        format!("{source_name}_{}", suffix.join("_"))
     }
 }

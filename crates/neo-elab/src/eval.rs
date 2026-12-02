@@ -491,7 +491,7 @@ impl<'a> Elaborator<'a> {
         mut builder: Option<&mut ModuleBuilder>,
     ) -> Val {
         match expr {
-            AstExpr::Error(_) => Val::Invalid,
+            AstExpr::Error(_) | AstExpr::NamedArg { .. } => Val::Invalid,
             AstExpr::Paren { expr, .. } => self.eval_expr(expr, scope, expected_ty, builder),
 
             AstExpr::Ident(ident) => {
@@ -904,6 +904,30 @@ impl<'a> Elaborator<'a> {
         let base_val = self.eval_expr(base_expr, scope, None, builder.as_deref_mut());
         match base_val {
             Val::Invalid => Val::Invalid,
+
+            Val::Clock(c) => match field {
+                FieldName::Named(ident) if ident.name == "hasReset" => Val::Bool(c.reset.is_some()),
+                _ => {
+                    self.emit_error(
+                        "elab_type_error",
+                        field.span(),
+                        "Only `.hasReset` can be read from a `Clock`.",
+                    );
+                    Val::Invalid
+                }
+            },
+
+            Val::Timing(clk) => match (field, clk) {
+                (FieldName::Named(ident), Some(c)) if ident.name == "clock" => Val::Clock(c),
+                _ => {
+                    self.emit_error(
+                        "elab_type_error",
+                        field.span(),
+                        "Only `.clock` can be read from a `Timing`.",
+                    );
+                    Val::Invalid
+                }
+            },
 
             Val::LogicType(ty) => {
                 let FieldName::Named(ident) = field else {
@@ -1540,7 +1564,8 @@ impl<'a> Elaborator<'a> {
                 Val::UInt(n) => eval_args.push(CallArg::UInt(n)),
                 Val::Bool(b) => eval_args.push(CallArg::Bool(b)),
                 Val::LogicType(t) => eval_args.push(CallArg::LogicType(t)),
-                Val::Timing => eval_args.push(CallArg::Timing),
+                Val::Timing(clk) => eval_args.push(CallArg::Timing(clk)),
+                Val::Clock(clk) => eval_args.push(CallArg::Clock(clk)),
                 Val::Invalid => return Val::Invalid,
                 _ => {
                     self.emit_error(
@@ -1574,7 +1599,24 @@ impl<'a> Elaborator<'a> {
             }
             TopLevelItem::Module(_) => {
                 match self.elaborate_module(file_id, item_idx, &eval_args, false, span) {
-                    Some(mod_id) => Val::ModuleSpec(mod_id),
+                    Some(mod_id) => {
+                        let TopLevelItem::Module(decl) = self.get_item(file_id, item_idx) else {
+                            return Val::Invalid;
+                        };
+                        let clocks = decl
+                            .params
+                            .params
+                            .iter()
+                            .zip(eval_args.iter())
+                            .filter_map(|(p, a)| match a {
+                                CallArg::Timing(Some(c)) | CallArg::Clock(c) => {
+                                    Some((p.name.name.clone(), c.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        Val::ModuleSpec(mod_id, clocks)
+                    }
                     None => Val::Invalid,
                 }
             }
@@ -1592,7 +1634,10 @@ impl<'a> Elaborator<'a> {
         let mut non_timing_iter = concrete_args.iter();
         for p in &decl.params.params {
             if p.ty.name == "Timing" {
-                scope.insert(p.name.name.clone(), Val::Timing);
+                scope.insert(p.name.name.clone(), Val::Timing(None));
+            } else if p.ty.name == "Clock" {
+                // Struct and union layouts never depend on a clock.
+                continue;
             } else if let Some(arg) = non_timing_iter.next() {
                 let v = match arg {
                     ConcreteArg::UInt(n) => Val::UInt(*n),
@@ -1707,10 +1752,12 @@ impl<'a> Elaborator<'a> {
         let mut fields = Vec::with_capacity(decl.fields.len());
         for f in &decl.fields {
             let ty = self.eval_logic_type_opt(f.ty.as_ref(), &scope, None)?;
+            let clock = self.eval_timing_clock(&f.timing, &scope, None);
             fields.push(InterfaceRefField {
                 name: f.name.name.clone(),
                 is_output: f.is_output,
                 ty,
+                clock,
             });
         }
         Some(InterfaceRefVal {
@@ -1791,10 +1838,16 @@ impl<'a> Elaborator<'a> {
             Builtin::Decoupled => {
                 let Some(inner) = args
                     .first()
-                    .and_then(|a| self.eval_logic_type(a, scope, builder))
+                    .and_then(|a| self.eval_logic_type(a, scope, builder.as_deref_mut()))
                 else {
                     return Val::Invalid;
                 };
+                let clock = args.get(1).and_then(|a| {
+                    match self.eval_expr(a, scope, None, builder) {
+                        Val::Clock(c) => Some(c),
+                        _ => None,
+                    }
+                });
                 let req_ty = ElabType::option(inner);
                 if !self.check_type_width(&req_ty, span, "Decoupled") {
                     return Val::Invalid;
@@ -1806,11 +1859,13 @@ impl<'a> Elaborator<'a> {
                             name: "ready".to_string(),
                             is_output: false,
                             ty: ElabType::Bits(1),
+                            clock: clock.clone(),
                         },
                         InterfaceRefField {
                             name: "req".to_string(),
                             is_output: true,
                             ty: req_ty,
+                            clock,
                         },
                     ],
                 }))
@@ -1846,7 +1901,16 @@ impl<'a> Elaborator<'a> {
                 };
                 Val::UInt(clog2_u128(n) as i128)
             }
-            Builtin::Timing | Builtin::Dynamic => Val::Timing,
+            Builtin::Timing | Builtin::Dynamic => {
+                // `Timing(clk)` / `Dynamic(clk)` are on `clk`.
+                let Some(clk_arg) = args.first() else {
+                    return Val::Invalid;
+                };
+                match self.eval_expr(clk_arg, scope, None, builder) {
+                    Val::Clock(c) => Val::Timing(Some(c)),
+                    _ => Val::Invalid,
+                }
+            }
             Builtin::Reg => {
                 let Some(v) = args
                     .first()
@@ -1866,11 +1930,30 @@ impl<'a> Elaborator<'a> {
                 if w == 0 {
                     return Val::HwExpr(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), v.ty));
                 }
+                // Infer the clock directly from the expression's signals so multi-clock lambdas
+                // and local shadowing of parameter names work reliably; fall back to the HIR
+                // parameter resolution (looked up on the builder, not lexical scope).
+                let clock_port = b.expr_clock_port(&v.expr).or_else(|| {
+                    match self.checked.hir.resolutions.get(&span) {
+                        Some(neo_check::HirResolution::RegClock { param }) => {
+                            b.clock_port_for_param(param).map(str::to_string)
+                        }
+                        _ => None,
+                    }
+                });
+                let Some(clock_port) = clock_port else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        span,
+                        "Could not determine the clock of `Reg(...)`.",
+                    );
+                    return Val::Invalid;
+                };
                 let reg_id = b.add_temp_reg("_reg_", v.ty.to_hw_type());
-                let clk = b.ensure_default_clock();
+                b.set_signal_clock(reg_id, &clock_port);
+                self.plan_anon_reg_reset(reg_id, &v.ty, &clock_port, &args[1..], span, scope, b);
                 b.push_seq_block(
-                    None,
-                    clk,
+                    &clock_port,
                     ClockEdge::Posedge,
                     vec![Stmt::Assign {
                         lhs: LValue::Whole { signal: reg_id },
@@ -2467,7 +2550,10 @@ impl<'a> Elaborator<'a> {
                 _ => Val::Invalid,
             },
 
-            (Val::Timing, Val::UInt(_)) if op == Operator::Plus => Val::Timing,
+            (Val::Timing(clk), Val::UInt(_)) if op == Operator::Plus => Val::Timing(clk),
+
+            (Val::Clock(a), Val::Clock(b)) if op == Operator::Eq => Val::Bool(a.port == b.port),
+            (Val::Clock(a), Val::Clock(b)) if op == Operator::Ne => Val::Bool(a.port != b.port),
 
             (Val::HwExpr(a), Val::HwExpr(b)) => self.eval_hw_binary(op, a, b, span),
 
@@ -2654,16 +2740,24 @@ impl<'a> Elaborator<'a> {
                     child.insert(name.name.clone(), v);
                 }
                 AstStmt::LogicDecl {
-                    name, ty, init, ..
+                    name,
+                    timing,
+                    ty,
+                    init,
+                    ..
                 } => {
                     let Some(lty) =
                         self.eval_logic_type_opt(ty.as_ref(), &child, builder.as_deref_mut())
                     else {
                         return Val::Invalid;
                     };
+                    let clk = self.eval_timing_clock(timing, &child, builder.as_deref_mut());
                     if let Some(ref mut b) = builder {
                         let sig_id =
                             b.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+                        if let Some(c) = clk {
+                            b.set_signal_clock(sig_id, &c.port);
+                        }
                         let sig_hw = HwExpr::assignable(
                             Expr::Signal {
                                 id: sig_id,

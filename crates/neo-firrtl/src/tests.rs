@@ -13,12 +13,11 @@ fn sig(id: u32, name: &str, kind: SignalKind, hw_type: HwType) -> IrSignal {
     }
 }
 
-fn port(id: u32, name: &str, dir: PortDir, is_default_clock: bool) -> IrPort {
+fn port(id: u32, name: &str, dir: PortDir) -> IrPort {
     IrPort {
         signal: SignalId(id),
         name: name.to_string(),
         dir,
-        is_default_clock,
     }
 }
 
@@ -30,20 +29,20 @@ fn firrtl_primops_signed_shl_guard_comb_seq() {
         source_name: "AluTop".into(),
         is_top: true,
         ports: vec![
-            port(0, "__defaultClock", PortDir::Input, true),
-            port(1, "a", PortDir::Input, false),
-            port(2, "b", PortDir::Input, false),
-            port(3, "en", PortDir::Input, false),
-            port(4, "add_o", PortDir::Output, false),
-            port(5, "sub_o", PortDir::Output, false),
-            port(6, "mul_o", PortDir::Output, false),
-            port(7, "shl_o", PortDir::Output, false),
-            port(8, "ashr_o", PortDir::Output, false),
-            port(9, "slt_o", PortDir::Output, false),
-            port(10, "sext_o", PortDir::Output, false),
-            port(11, "comb_o", PortDir::Output, false),
-            port(12, "reg_o", PortDir::Output, false),
-            port(13, "zero_o", PortDir::Output, false),
+            port(0, "__defaultClock", PortDir::Input),
+            port(1, "a", PortDir::Input),
+            port(2, "b", PortDir::Input),
+            port(3, "en", PortDir::Input),
+            port(4, "add_o", PortDir::Output),
+            port(5, "sub_o", PortDir::Output),
+            port(6, "mul_o", PortDir::Output),
+            port(7, "shl_o", PortDir::Output),
+            port(8, "ashr_o", PortDir::Output),
+            port(9, "slt_o", PortDir::Output),
+            port(10, "sext_o", PortDir::Output),
+            port(11, "comb_o", PortDir::Output),
+            port(12, "reg_o", PortDir::Output),
+            port(13, "zero_o", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -166,6 +165,7 @@ fn firrtl_primops_signed_shl_guard_comb_seq() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::If {
                 cond: Expr::Signal {
                     id: SignalId(3),
@@ -226,12 +226,12 @@ fn firrtl_partial_lvalue_splitting_wire_port_and_reg() {
         source_name: "PartialSplit".into(),
         is_top: true,
         ports: vec![
-            port(0, "__defaultClock", PortDir::Input, true),
-            port(1, "lo_in", PortDir::Input, false),
-            port(2, "hi_in", PortDir::Input, false),
-            port(3, "sel", PortDir::Input, false),
-            port(4, "out_pkt", PortDir::Output, false),
-            port(5, "reg_pkt", PortDir::Output, false),
+            port(0, "__defaultClock", PortDir::Input),
+            port(1, "lo_in", PortDir::Input),
+            port(2, "hi_in", PortDir::Input),
+            port(3, "sel", PortDir::Input),
+            port(4, "out_pkt", PortDir::Output),
+            port(5, "reg_pkt", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -280,6 +280,7 @@ fn firrtl_partial_lvalue_splitting_wire_port_and_reg() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::If {
                 cond: Expr::Signal {
                     id: SignalId(3),
@@ -355,10 +356,10 @@ fn firrtl_comb_only_instances_and_select_without_clock() {
         source_name: "Mux2".into(),
         is_top: false,
         ports: vec![
-            port(1, "s", PortDir::Input, false),
-            port(2, "d0", PortDir::Input, false),
-            port(3, "d1", PortDir::Input, false),
-            port(4, "y", PortDir::Output, false),
+            port(1, "s", PortDir::Input),
+            port(2, "d0", PortDir::Input),
+            port(3, "d1", PortDir::Input),
+            port(4, "y", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -389,10 +390,10 @@ fn firrtl_comb_only_instances_and_select_without_clock() {
         source_name: "Top".into(),
         is_top: true,
         ports: vec![
-            port(1, "s", PortDir::Input, false),
-            port(2, "a", PortDir::Input, false),
-            port(3, "b", PortDir::Input, false),
-            port(4, "out", PortDir::Output, false),
+            port(1, "s", PortDir::Input),
+            port(2, "a", PortDir::Input),
+            port(3, "b", PortDir::Input),
+            port(4, "out", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -441,11 +442,11 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
         source_name: "WideCaseNeg".into(),
         is_top: true,
         ports: vec![
-            port(0, "clk", PortDir::Input, false),
-            port(1, "sel", PortDir::Input, false),
-            port(2, "wide_o", PortDir::Output, false),
-            port(3, "case_o", PortDir::Output, false),
-            port(4, "neg_o", PortDir::Output, false),
+            port(0, "clk", PortDir::Input),
+            port(1, "sel", PortDir::Input),
+            port(2, "wide_o", PortDir::Output),
+            port(3, "case_o", PortDir::Output),
+            port(4, "neg_o", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -491,6 +492,7 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Negedge,
+            reset: None,
             stmts: vec![Stmt::Assign {
                 lhs: LValue::Whole { signal: SignalId(5) },
                 rhs: Expr::ZeroExtend {
@@ -524,8 +526,8 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
         source_name: "Buf".into(),
         is_top: false,
         ports: vec![
-            port(0, "reg", PortDir::Input, false),
-            port(1, "reg_", PortDir::Output, false),
+            port(0, "reg", PortDir::Input),
+            port(1, "reg_", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -546,10 +548,10 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
         source_name: "CaseZeroTop".into(),
         is_top: true,
         ports: vec![
-            port(0, "tag", PortDir::Input, false),
-            port(1, "x", PortDir::Input, false),
-            port(2, "case_out", PortDir::Output, false),
-            port(3, "inst_out", PortDir::Output, false),
+            port(0, "tag", PortDir::Input),
+            port(1, "x", PortDir::Input),
+            port(2, "case_out", PortDir::Output),
+            port(3, "inst_out", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -642,19 +644,16 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
                 signal: SignalId(0),
                 name: "clk_in".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(1),
                 name: "d".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(2),
                 name: "q".to_string(),
                 dir: PortDir::Output,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],
@@ -718,6 +717,7 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
             name: None,
             clock: SignalId(4),
             edge: ClockEdge::Negedge,
+            reset: None,
             stmts: vec![Stmt::Assign {
                 lhs: LValue::Whole { signal: SignalId(3) },
                 rhs: Expr::Signal {
@@ -778,10 +778,10 @@ fn firrtl_balanced_select_cat_hoisting_and_source_locators() {
         source_name: "BalancedTop".into(),
         is_top: true,
         ports: vec![
-            port(0, "sel", PortDir::Input, false),
-            port(1, "x", PortDir::Input, false),
-            port(2, "y_deep", PortDir::Output, false),
-            port(3, "y_sel", PortDir::Output, false),
+            port(0, "sel", PortDir::Input),
+            port(1, "x", PortDir::Input),
+            port(2, "y_deep", PortDir::Output),
+            port(3, "y_sel", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![

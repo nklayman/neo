@@ -597,6 +597,42 @@ pub enum Validity {
     Unknown,
 }
 
+/// Concrete value assigned to a symbolic variable in a Z3 counterexample model.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ModelValue {
+    Int(String),
+    Bool(bool),
+}
+
+impl std_fmt::Display for ModelValue {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
+        match self {
+            Self::Int(s) => f.write_str(s),
+            Self::Bool(b) => write!(f, "{b}"),
+        }
+    }
+}
+
+/// A named symbolic constant tracked for counterexample extraction.
+#[derive(Debug, Clone)]
+pub enum SymbolicVar {
+    Int { name: String, expr: IntExpr },
+    Bool { name: String, expr: BoolExpr },
+}
+
+impl SymbolicVar {
+    fn raw_const_name(&self) -> Option<String> {
+        let dyn_ast = match self {
+            Self::Int { expr, .. } => Dynamic::from_ast(&expr.0),
+            Self::Bool { expr, .. } => Dynamic::from_ast(&expr.0),
+        };
+        if dyn_ast.kind() != z3::AstKind::App || dyn_ast.num_children() != 0 {
+            return None;
+        }
+        Some(dyn_ast.safe_decl().ok()?.name())
+    }
+}
+
 /// Incremental SMT solver bound to a [`Z3Context`].
 pub struct Z3Solver {
     solver: z3::Solver,
@@ -755,6 +791,100 @@ impl Z3Solver {
     pub fn check_implies(&self, premise: &BoolExpr, conclusion: &BoolExpr) -> Validity {
         self.check_validity(&premise.implies(conclusion))
     }
+
+    /// Attempts to extract concrete counterexample values for the tracked `vars` that appear in
+    /// `expr` and violate `expr` under the current solver assertions.
+    ///
+    /// - Returns `None` if no tracked variable appears in `expr` (e.g. a purely concrete failure),
+    ///   if `expr` is actually valid, if the solver is cancelled/returns `Unknown`, or if a
+    ///   symbolic `clog2` application in `expr` cannot be validated against exact `ceil(log2)`.
+    /// - Returned `(name, value)` pairs preserve the order of `vars`.
+    pub fn counterexample(
+        &self,
+        expr: &BoolExpr,
+        vars: &[SymbolicVar],
+    ) -> Option<Vec<(String, ModelValue)>> {
+        if vars.is_empty() || self.is_cancelled() {
+            return None;
+        }
+        let (free_consts, clog2_apps) =
+            fmt::collect_free_consts_and_clog2(&Dynamic::from_ast(&expr.0));
+        let relevant: Vec<&SymbolicVar> = vars
+            .iter()
+            .filter(|v| {
+                v.raw_const_name()
+                    .is_some_and(|raw| free_consts.contains(&raw))
+            })
+            .collect();
+        if relevant.is_empty() {
+            return None;
+        }
+
+        let negated = expr.not();
+        self.with_scope(|s| {
+            s.assert(&negated);
+            if s.check() != CheckResult::Sat {
+                return None;
+            }
+            let mut model = s.solver.get_model()?;
+            if !clog2_apps.is_empty() && !model_is_clog2_sound(&model, &clog2_apps) {
+                // Retry within the exact axiomatized `clog2` range `[1, 64]` so a spurious
+                // uninterpreted-function model above 64 never masks a genuine small counterexample.
+                let one = z3::ast::Int::from_i64(1);
+                let max_exact = z3::ast::Int::from_i64(64);
+                for (_, arg_int) in &clog2_apps {
+                    s.solver.assert(arg_int.ge(&one));
+                    s.solver.assert(arg_int.le(&max_exact));
+                }
+                if s.check() != CheckResult::Sat {
+                    return None;
+                }
+                model = s.solver.get_model()?;
+                if !model_is_clog2_sound(&model, &clog2_apps) {
+                    return None;
+                }
+            }
+
+            let mut out = Vec::with_capacity(relevant.len());
+            for var in relevant {
+                match var {
+                    SymbolicVar::Int { name, expr } => {
+                        let val = model.eval(&expr.0, true)?;
+                        let (is_neg, mag) = fmt::numeral_parts(&Dynamic::from_ast(&val))?;
+                        let formatted = if is_neg { format!("-{mag}") } else { mag };
+                        out.push((name.clone(), ModelValue::Int(formatted)));
+                    }
+                    SymbolicVar::Bool { name, expr } => {
+                        let val = model.eval(&expr.0, true)?;
+                        let b = val.as_bool()?;
+                        out.push((name.clone(), ModelValue::Bool(b)));
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        })
+    }
+}
+
+fn model_is_clog2_sound(
+    model: &z3::Model,
+    clog2_apps: &[(z3::ast::Int, z3::ast::Int)],
+) -> bool {
+    for (app_int, arg_int) in clog2_apps {
+        let Some(eval_arg) = model.eval(arg_int, true) else {
+            return false;
+        };
+        let Some(eval_app) = model.eval(app_int, true) else {
+            return false;
+        };
+        let Some(v) = eval_arg.as_i64() else {
+            return false;
+        };
+        if v < 1 || eval_app.as_i64() != Some(concrete_clog2(v)) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1288,5 +1418,95 @@ mod tests {
             solver.check_validity(&x.eq(&ctx.int_val(0)))
         });
         assert_eq!(res, Validity::Unknown);
+    }
+
+    #[test]
+    fn counterexample_extracts_only_relevant_params_in_order() {
+        with_default_context(|ctx| {
+            let solver = ctx.solver();
+            let t_w = ctx.int_const("T.width!0");
+            let len = ctx.fresh_int("len");
+            let flag = ctx.fresh_bool("flag");
+            let zero = ctx.int_val(0);
+            let one = ctx.int_val(1);
+            solver.assert(&t_w.ge(&zero));
+            solver.assert(&len.ge(&zero));
+
+            let vars = vec![
+                SymbolicVar::Int {
+                    name: "T.width".to_string(),
+                    expr: t_w.clone(),
+                },
+                SymbolicVar::Int {
+                    name: "len".to_string(),
+                    expr: len.clone(),
+                },
+                SymbolicVar::Bool {
+                    name: "flag".to_string(),
+                    expr: flag.clone(),
+                },
+            ];
+
+            // `len >= 1` fails ONLY for `len = 0`; unrelated `T.width` and `flag` must be omitted.
+            let ce = solver.counterexample(&len.ge(&one), &vars);
+            assert_eq!(
+                ce,
+                Some(vec![("len".to_string(), ModelValue::Int("0".to_string()))])
+            );
+
+            // Concrete failing condition `0 >= 1` mentions no tracked params -> None.
+            assert_eq!(solver.counterexample(&zero.ge(&one), &vars), None);
+
+            // Valid condition `len >= 0` -> None.
+            assert_eq!(solver.counterexample(&len.ge(&zero), &vars), None);
+
+            // Bool condition `ite(flag, 0, 8) >= 1` fails when `flag = true`.
+            let ite_cond = flag.ite_int(&zero, &ctx.int_val(8)).ge(&one);
+            assert_eq!(
+                solver.counterexample(&ite_cond, &vars),
+                Some(vec![("flag".to_string(), ModelValue::Bool(true))])
+            );
+
+            // Multiple relevant params preserve declaration order (`T.width`, then `len`).
+            let both_cond = t_w.gt(&zero).and(&len.gt(&zero));
+            let ce_both = solver
+                .counterexample(&both_cond, &vars)
+                .expect("expected counterexample");
+            assert_eq!(ce_both.len(), 2);
+            assert_eq!(ce_both[0].0, "T.width");
+            assert_eq!(ce_both[1].0, "len");
+        });
+    }
+
+    #[test]
+    fn counterexample_validates_clog2_soundness() {
+        with_default_context(|ctx| {
+            let solver = ctx.solver();
+            let w = ctx.fresh_int("w");
+            let one = ctx.int_val(1);
+            solver.assert(&w.ge(&one));
+            let (cw, axioms) = ctx.clog2(&w);
+            for ax in &axioms {
+                solver.assert(ax);
+            }
+            let vars = vec![SymbolicVar::Int {
+                name: "w".to_string(),
+                expr: w.clone(),
+            }];
+
+            // `clog2(w) >= 1` fails uniquely for `w = 1` (since clog2(1) = 0).
+            let ce = solver.counterexample(&cw.ge(&one), &vars);
+            assert_eq!(
+                ce,
+                Some(vec![("w".to_string(), ModelValue::Int("1".to_string()))])
+            );
+
+            // With `w >= 65`, `clog2(w) >= 7` is mathematically true, so Z3's incomplete UF axioms
+            // only have spurious counterexamples; `counterexample` must suppress them.
+            solver.with_scope(|s| {
+                s.assert(&w.ge(&ctx.int_val(65)));
+                assert_eq!(s.counterexample(&cw.ge(&ctx.int_val(7)), &vars), None);
+            });
+        });
     }
 }

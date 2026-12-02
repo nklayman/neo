@@ -51,7 +51,7 @@
 				},
 				{
 					"name": "storage.type.neo",
-					"match": "\\b(input|output|logic|mod|provides|consumes|get|let)\\b"
+					"match": "\\b(input|output|logic|reg|noreset|mod|provides|consumes|get|let)\\b"
 				},
 				{
 					"name": "keyword.cast.neo",

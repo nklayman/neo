@@ -1,6 +1,6 @@
 # Interfaces & Decoupled
 
-An interface bundles related signals that flow in both directions, such as a request and its response, into one port. One module *provides* the interface and another *consumes* it. You can declare your own interfaces or use the built-in `Decoupled(T)` ready/valid interface.
+An interface bundles related signals that flow in both directions, such as a request and its response, into one port. One module *provides* the interface and another *consumes* it. You can declare your own interfaces or use the built-in `Decoupled(T, clk)` ready/valid interface.
 
 ## Defining Custom Interfaces
 
@@ -36,7 +36,7 @@ module Producer(t: Timing) {
 module Consumer(t: Timing) {
   consumes bus: MemBus(16, 32, t),
 } {
-  seq {
+  seq t.clock {
     bus.rdata = bus.wdata;
   }
 }
@@ -66,25 +66,25 @@ module System(t: Timing) {
 
 Neo checks that both sides are the same interface with the same parameters, that their directions are compatible, and that none of the fields are already driven. Interface fields that are never assigned or connected produce a warning.
 
-## Built-In `Decoupled(T)` Interface
+## Built-In `Decoupled(T, clk)` Interface
 
-For ready/valid handshakes, Neo provides the built-in `Decoupled(T)` interface. The provider sends data and the consumer signals when it can accept it. It is equivalent to:
+For ready/valid handshakes, Neo provides the built-in `Decoupled(T, clk)` interface. The provider sends data and the consumer signals when it can accept it. It is equivalent to:
 
 ```neo
-interface Decoupled(T: LogicType) {
-  input ready(*): Bits(1),    // Driven by consumer; dynamic (*) timing
-  output req(*): Option(T),   // Driven by provider; Valid(data) or Invalid
+interface Decoupled(T: LogicType, clk: Clock) {
+  input ready(Dynamic(clk)): Bits(1),    // Driven by consumer
+  output req(Dynamic(clk)): Option(T),   // Driven by provider; Valid(data) or Invalid
 }
 ```
 
-Because `req` is an [`Option(T)`](/guide/unions#built-in-option-t), the valid bit and data travel together, and a consumer has to `match` on `req` before it can read the data. Both fields use `(*)` dynamic timing because a handshake can complete on any cycle.
+Because `req` is an [`Option(T)`](/guide/unions#built-in-option-t), the valid bit and data travel together, and a consumer has to `match` on `req` before it can read the data. Both fields are `Dynamic(clk)` because a handshake can complete on any cycle of `clk`. Modules that only exchange handshakes usually take a `clk: Clock` parameter for this.
 
 ### Example: Combinational Pass-Through Stage
 
 ```neo
-module IncrementStage {
-  consumes in: Decoupled(Int(32)),
-  provides out: Decoupled(Int(32)),
+module IncrementStage(clk: Clock) {
+  consumes in: Decoupled(Int(32), clk),
+  provides out: Decoupled(Int(32), clk),
 } {
   assign in.ready = out.ready;
 
@@ -100,10 +100,10 @@ module IncrementStage {
 ### Example: Priority Arbiter
 
 ```neo
-module Arbiter(T: LogicType) {
-  consumes a: Decoupled(T),
-  consumes b: Decoupled(T),
-  provides out: Decoupled(T),
+module Arbiter(T: LogicType, clk: Clock) {
+  consumes a: Decoupled(T, clk),
+  consumes b: Decoupled(T, clk),
+  provides out: Decoupled(T, clk),
 } {
   comb {
     match a.req {

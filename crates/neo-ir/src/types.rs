@@ -110,7 +110,6 @@ pub struct IrPort {
     pub signal: SignalId,
     pub name: String,
     pub dir: PortDir,
-    pub is_default_clock: bool,
 }
 
 /// Metadata recording how a Neo interface port was flattened into scalar ports.
@@ -339,6 +338,28 @@ pub struct IrSeqBlock {
     pub name: Option<String>,
     pub clock: SignalId,
     pub edge: ClockEdge,
+    /// The reset of this block's registers, if their clock has one. While the reset is active,
+    /// the block runs `reset.stmts` instead of `stmts`.
+    #[serde(default)]
+    pub reset: Option<IrReset>,
+    pub stmts: Vec<Stmt>,
+}
+
+/// Kind of a register reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IrResetKind {
+    /// Sampled on the clock edge.
+    Sync,
+    /// Takes effect as soon as the reset asserts.
+    Async,
+}
+
+/// Reset of a sequential block: an active-high 1-bit signal and the constant assignments
+/// (whole registers or slices, such as a union's tag) made while it is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrReset {
+    pub signal: SignalId,
+    pub kind: IrResetKind,
     pub stmts: Vec<Stmt>,
 }
 

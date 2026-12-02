@@ -30,7 +30,7 @@ pub(crate) struct InlayHintRequestParams {
 
 /// Returns whether `name` is a valid non-keyword Neo identifier suitable for rename or imports.
 pub(crate) fn is_valid_neo_ident(name: &str) -> bool {
-    if name.is_empty() || name == "__defaultClock" {
+    if name.is_empty() {
         return false;
     }
     let mut chars = name.chars();

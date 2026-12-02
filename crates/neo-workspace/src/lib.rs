@@ -12,7 +12,7 @@ use std::sync::Arc;
 use neo_diag::{Diagnostic, FileId, SourceDb, Span};
 use neo_syntax::{
     AssignBody, BitRange, BlockExpr, CaseArm, CasePattern, Expr, FieldName, MatchArm, MatchPattern,
-    ModuleIo, ParamBlock, SourceFileAst, Stmt, StructLitField, TimingExpr, TopLevelItem,
+    ModuleIo, ParamBlock, RegReset, SourceFileAst, Stmt, StructLitField, TimingExpr, TopLevelItem,
     parse_file,
 };
 
@@ -571,6 +571,7 @@ pub fn compute_interface_hash(ast: &SourceFileAst) -> u64 {
                 d.variants.len().hash(&mut h);
                 for v in &d.variants {
                     v.name.name.hash(&mut h);
+                    v.reset_attr.is_some().hash(&mut h);
                     hash_expr_opt(v.payload.as_ref(), &mut h);
                 }
             }
@@ -610,6 +611,10 @@ fn hash_param_block(pb: &ParamBlock, h: &mut impl Hasher) {
     for p in &pb.params {
         p.name.name.hash(h);
         p.ty.name.hash(h);
+        p.ty_args.len().hash(h);
+        for a in &p.ty_args {
+            hash_expr(a, h);
+        }
     }
     pb.invariants.len().hash(h);
     for inv in &pb.invariants {
@@ -624,7 +629,6 @@ fn hash_param_block(pb: &ParamBlock, h: &mut impl Hasher) {
 fn hash_timing_expr(timing: &TimingExpr, h: &mut impl Hasher) {
     match timing {
         TimingExpr::Constant(_) => 0u8.hash(h),
-        TimingExpr::Dynamic(_) => 1u8.hash(h),
         TimingExpr::SingleCycle { expr, .. } => {
             2u8.hash(h);
             hash_expr(expr, h);
@@ -639,6 +643,7 @@ fn hash_module_io(io: &ModuleIo, h: &mut impl Hasher) {
             name,
             timing,
             ty,
+            reg,
             ..
         } => {
             0u8.hash(h);
@@ -646,6 +651,13 @@ fn hash_module_io(io: &ModuleIo, h: &mut impl Hasher) {
             name.name.hash(h);
             hash_timing_expr(timing, h);
             hash_expr_opt(ty.as_ref(), h);
+            match reg {
+                None => 0u8.hash(h),
+                Some(r) => {
+                    1u8.hash(h);
+                    hash_reg_reset(r, h);
+                }
+            }
         }
         ModuleIo::Interface {
             is_consumer,
@@ -658,6 +670,17 @@ fn hash_module_io(io: &ModuleIo, h: &mut impl Hasher) {
             name.name.hash(h);
             hash_expr(ty, h);
         }
+    }
+}
+
+fn hash_reg_reset(reset: &RegReset, h: &mut impl Hasher) {
+    match reset {
+        RegReset::Default => 0u8.hash(h),
+        RegReset::Value(v) => {
+            1u8.hash(h);
+            hash_expr(v, h);
+        }
+        RegReset::NoReset(_) => 2u8.hash(h),
     }
 }
 
@@ -694,6 +717,19 @@ fn hash_stmt(stmt: &Stmt, h: &mut impl Hasher) {
             hash_expr_opt(ty.as_ref(), h);
             hash_expr_opt(init.as_ref(), h);
         }
+        Stmt::RegDecl {
+            name,
+            timing,
+            ty,
+            reset,
+            ..
+        } => {
+            7u8.hash(h);
+            name.name.hash(h);
+            hash_timing_expr(timing, h);
+            hash_expr_opt(ty.as_ref(), h);
+            hash_reg_reset(reset, h);
+        }
         Stmt::Assign { body, .. } => {
             1u8.hash(h);
             match body {
@@ -713,7 +749,7 @@ fn hash_stmt(stmt: &Stmt, h: &mut impl Hasher) {
         }
         Stmt::Seq { clock, body, .. } => {
             3u8.hash(h);
-            clock.as_ref().map(|c| c.name.as_str()).hash(h);
+            hash_expr(clock, h);
             hash_expr(body, h);
         }
         Stmt::ModInst { name, expr, .. } => {
@@ -910,6 +946,11 @@ fn hash_expr(expr: &Expr, h: &mut impl Hasher) {
             19u8.hash(h);
             hash_expr(lhs, h);
             hash_expr(rhs, h);
+        }
+        Expr::NamedArg { name, value, .. } => {
+            41u8.hash(h);
+            name.name.hash(h);
+            hash_expr(value, h);
         }
         Expr::Ternary {
             cond,

@@ -115,8 +115,8 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     assert_eq!(code, 0, "sv build failed:\n{stderr}");
     assert!(sv_out.contains("module Top"), "missing module Top:\n{sv_out}");
     assert!(
-        !sv_out.contains("__defaultClock"),
-        "comb-only imports example should not emit __defaultClock:\n{sv_out}"
+        !sv_out.contains("_clk"),
+        "comb-only imports example should not emit a clock port:\n{sv_out}"
     );
 
     // 2. FIRRTL to stdout
@@ -132,8 +132,8 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
         "missing circuit Top:\n{fir_out}"
     );
     assert!(
-        !fir_out.contains("__defaultClock"),
-        "comb-only imports example should not emit __defaultClock in FIRRTL:\n{fir_out}"
+        !fir_out.contains(": Clock"),
+        "comb-only imports example should not emit a clock port in FIRRTL:\n{fir_out}"
     );
 
     // 3. IR JSON to stdout and roundtrip via IrDesign::from_json
@@ -225,7 +225,7 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
         "expected formatted diagnostic error, got:\n{stderr}"
     );
 
-    // 2. Comb-only module emits zero `__defaultClock` ports across SV, FIRRTL, and ROHD stubs.
+    // 2. Comb-only module emits no clock ports across SV, FIRRTL, and ROHD stubs.
     let comb_src = tmp.write_file(
         "comb.neo",
         "@top\nmodule CombAdd {\n  input a: Int(8),\n  input b: Int(8),\n  output out: Int(8),\n} {\n  assign out = a + b;\n}\n",
@@ -235,43 +235,43 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
     let (code, comb_sv, stderr) = run_cli_capture(&["neo", "build", comb_str, "--format", "sv"]);
     assert_eq!(code, 0, "comb sv build failed:\n{stderr}");
     assert!(
-        !comb_sv.contains("__defaultClock"),
-        "comb-only SV must not contain __defaultClock:\n{comb_sv}"
+        !comb_sv.contains("clk"),
+        "comb-only SV must not contain a clock port:\n{comb_sv}"
     );
 
     let (code, comb_fir, stderr) =
         run_cli_capture(&["neo", "build", comb_str, "--format", "firrtl"]);
     assert_eq!(code, 0, "comb firrtl build failed:\n{stderr}");
     assert!(
-        !comb_fir.contains("__defaultClock"),
-        "comb-only FIRRTL must not contain __defaultClock:\n{comb_fir}"
+        !comb_fir.contains(": Clock"),
+        "comb-only FIRRTL must not contain a clock port:\n{comb_fir}"
     );
 
     let (code, comb_rohd, stderr) =
         run_cli_capture(&["neo", "build", comb_str, "--format", "rohd-stub"]);
     assert_eq!(code, 0, "comb rohd-stub build failed:\n{stderr}");
     assert!(
-        !comb_rohd.contains("defaultClock"),
-        "comb-only ROHD stub must not contain defaultClock:\n{comb_rohd}"
+        !comb_rohd.contains("clk"),
+        "comb-only ROHD stub must not contain a clock port:\n{comb_rohd}"
     );
 
-    // 3. Default-clocked `seq.neo` emits `__defaultClock` across SV and FIRRTL.
+    // 3. `seq t.clock` in `seq.neo` emits a `t_clk` port across SV and FIRRTL.
     let seq_neo = examples_seq_neo();
     let seq_str = seq_neo.to_str().unwrap();
 
     let (code, seq_sv, stderr) = run_cli_capture(&["neo", "build", seq_str, "--format", "sv"]);
     assert_eq!(code, 0, "seq sv build failed:\n{stderr}");
     assert!(
-        seq_sv.contains("input logic __defaultClock"),
-        "seq.neo SV must contain __defaultClock input:\n{seq_sv}"
+        seq_sv.contains("input logic t_clk"),
+        "seq.neo SV must contain t_clk input:\n{seq_sv}"
     );
 
     let (code, seq_fir, stderr) =
         run_cli_capture(&["neo", "build", seq_str, "--format", "firrtl"]);
     assert_eq!(code, 0, "seq firrtl build failed:\n{stderr}");
     assert!(
-        seq_fir.contains("input __defaultClock : Clock"),
-        "seq.neo FIRRTL must contain __defaultClock input:\n{seq_fir}"
+        seq_fir.contains("input t_clk : Clock"),
+        "seq.neo FIRRTL must contain t_clk input:\n{seq_fir}"
     );
 }
 

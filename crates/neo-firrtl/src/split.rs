@@ -66,6 +66,17 @@ impl SplitPlan {
                 Some((seq.clock, seq.edge)),
                 &mut reg_bit_clocks,
             );
+            // Reset statements may reset only part of a register (e.g. a union's tag), so they
+            // split it into reset and unreset leaves.
+            if let Some(reset) = &seq.reset {
+                collect_stmt_cuts(
+                    &reset.stmts,
+                    &sig_map,
+                    &mut cuts,
+                    Some((seq.clock, seq.edge)),
+                    &mut reg_bit_clocks,
+                );
+            }
         }
 
         let mut splits = HashMap::new();

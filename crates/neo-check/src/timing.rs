@@ -1,27 +1,52 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use neo_z3::{IntExpr, Validity, Z3Solver};
+use neo_z3::{BoolExpr, IntExpr, Validity, Z3Solver};
 
-/// Clock domain associated with a signal's timing.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Clock domain associated with a signal's timing, or a compile-time `Clock` value.
+///
+/// Every clock in Phase 1 is a *root*: a `clk: Clock` parameter or the clock of a `t: Timing`
+/// parameter. Two clocks are the same domain iff they have the same `id`. Parameters whose
+/// clocks a `where` clause proves equal are canonicalized to a single id when the module is
+/// bound, so `id` equality is exactly provable equality.
+#[derive(Debug, Clone)]
 pub enum ClockDomain {
-    /// The module's implicit `__defaultClock`.
-    Default,
-    /// A specific `Clock`-typed port or wire in the current module.
-    Signal { id: u32, name: String },
-    /// Unclocked or domain-polymorphic timing (`(*)` dynamic signals or symbolic `t: Timing` params).
+    Clock {
+        /// Identity of the clock within the current check.
+        id: u32,
+        /// Display name (`clk`, `t.clock`).
+        name: String,
+        /// Z3 identity used when clocks are compared in `where` clauses (`ta.clock == tb.clock`).
+        expr: IntExpr,
+        /// Parameter of the enclosing module that provides this clock (`clk` or `t`).
+        param: Option<String>,
+        /// Whether the clock carries a reset (`c.hasReset`): concrete for `@top` clocks,
+        /// symbolic for clock parameters of other modules.
+        has_reset: BoolExpr,
+    },
+    /// Error-recovery wildcard used after a clock-domain error has been reported, so the same
+    /// crossing isn't reported again downstream. Never produced by user code.
     Any,
 }
+
+impl PartialEq for ClockDomain {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Clock { id: a, .. }, Self::Clock { id: b, .. }) => a == b,
+            (Self::Any, Self::Any) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ClockDomain {}
 
 impl ClockDomain {
     /// Returns `true` if two clock domains are compatible (`Any` matches any domain; otherwise identical).
     pub fn compatible(a: &Self, b: &Self) -> bool {
         match (a, b) {
             (Self::Any, _) | (_, Self::Any) => true,
-            (Self::Default, Self::Default) => true,
-            (Self::Signal { id: id1, .. }, Self::Signal { id: id2, .. }) => id1 == id2,
-            _ => false,
+            (Self::Clock { id: id1, .. }, Self::Clock { id: id2, .. }) => id1 == id2,
         }
     }
 
@@ -30,25 +55,39 @@ impl ClockDomain {
     pub fn merge(a: &Self, b: &Self) -> Option<Self> {
         match (a, b) {
             (Self::Any, other) | (other, Self::Any) => Some(other.clone()),
-            (Self::Default, Self::Default) => Some(Self::Default),
-            (Self::Signal { id: id1, name }, Self::Signal { id: id2, .. }) if id1 == id2 => {
-                Some(Self::Signal {
-                    id: *id1,
-                    name: name.clone(),
-                })
-            }
+            _ if Self::compatible(a, b) => Some(a.clone()),
             _ => None,
+        }
+    }
+
+    /// Display name of the clock (`clk`, `t.clock`).
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Clock { name, .. } => name,
+            Self::Any => "<unknown clock>",
+        }
+    }
+
+    /// Human-readable clock-domain phrase for diagnostics (``clock domain `fast` ``).
+    pub fn describe_domain(&self) -> String {
+        match self {
+            Self::Clock { name, .. } => format!("clock domain `{name}`"),
+            Self::Any => "an unknown clock domain".to_string(),
+        }
+    }
+
+    /// Human-readable clock name phrase for diagnostics (`` `fast` ``).
+    pub fn describe_clock(&self) -> String {
+        match self {
+            Self::Clock { name, .. } => format!("`{name}`"),
+            Self::Any => "an unknown clock".to_string(),
         }
     }
 }
 
 impl fmt::Display for ClockDomain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Default => write!(f, "__defaultClock"),
-            Self::Signal { name, .. } => write!(f, "{name}"),
-            Self::Any => write!(f, "*"),
-        }
+        f.write_str(self.name())
     }
 }
 
@@ -126,10 +165,7 @@ impl TimingVal {
     pub fn format_with_names(&self, trigger_names: &HashMap<u32, String>) -> String {
         match self {
             Self::Constant => "const".to_string(),
-            Self::Dynamic { clock } => match clock {
-                ClockDomain::Any => "(*)".to_string(),
-                _ => format!("Dynamic({clock})"),
-            },
+            Self::Dynamic { clock } => format!("Dynamic({clock})"),
             Self::SingleCycle {
                 trigger,
                 offset,
@@ -140,9 +176,12 @@ impl TimingVal {
                     .cloned()
                     .unwrap_or_else(|| format!("t#{trigger}"));
                 let cycle = format_timing_offset(&base, offset);
+                // A timing parameter's own clock is implied by its name (`t + 1` is on `t.clock`).
                 match clock {
-                    ClockDomain::Any => cycle,
-                    _ => format!("{cycle} @{clock}"),
+                    ClockDomain::Clock { name, .. } if *name != format!("{base}.clock") => {
+                        format!("{cycle} @{name}")
+                    }
+                    _ => cycle,
                 }
             }
             Self::Invalid => "<invalid timing>".to_string(),
@@ -299,6 +338,26 @@ impl TimingVal {
         }
     }
 
+    /// Returns the symbolic cycle-offset equality condition `o1 == o2` when both timings are
+    /// `SingleCycle` sharing the same trigger (used to extract counterexamples on mismatch).
+    pub fn failing_offset_cond(&self, other: &Self) -> Option<BoolExpr> {
+        match (self, other) {
+            (
+                Self::SingleCycle {
+                    trigger: t1,
+                    offset: o1,
+                    ..
+                },
+                Self::SingleCycle {
+                    trigger: t2,
+                    offset: o2,
+                    ..
+                },
+            ) if t1 == t2 => Some(o1.eq(o2)),
+            _ => None,
+        }
+    }
+
     /// Advances timing by `n` cycles (`Constant -> Constant`, `Dynamic -> Dynamic`,
     /// `SingleCycle(t, o, c) -> SingleCycle(t, o + n, c)`).
     pub fn add_cycles(&self, n: &IntExpr) -> Self {
@@ -345,21 +404,14 @@ impl fmt::Display for TimingVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Constant => write!(f, "const"),
-            Self::Dynamic { clock } => match clock {
-                ClockDomain::Any => write!(f, "(*)"),
-                _ => write!(f, "Dynamic({clock})"),
-            },
+            Self::Dynamic { clock } => write!(f, "Dynamic({clock})"),
             Self::SingleCycle {
                 trigger,
                 offset,
                 clock,
             } => {
                 let cycle = format_timing_offset(&format!("t#{trigger}"), offset);
-                f.write_str(&cycle)?;
-                match clock {
-                    ClockDomain::Any => Ok(()),
-                    _ => write!(f, " @{clock}"),
-                }
+                write!(f, "{cycle} @{clock}")
             }
             Self::Invalid => write!(f, "<invalid timing>"),
         }

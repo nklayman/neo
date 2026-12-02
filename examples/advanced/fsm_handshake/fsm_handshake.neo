@@ -5,19 +5,21 @@ pub enum AccumState {
 }
 
 // Ready/valid FSM that accumulates 4 incoming `Int(w)` beats into a single sum
-// and emits the accumulated result over a `Decoupled(Int(w))` interface.
-pub module PacketAccumulator(w: Pos) {
-  input rst(*): Bits(1),
-  consumes req: Decoupled(Int(w)),
-  provides resp: Decoupled(Int(w)),
+// and emits the accumulated result over a `Decoupled(Int(w), clk)` interface.
+// The state machine and beat counter are reset with `clk`'s reset; the accumulator
+// is datapath state, loaded on the first beat, so it needs no reset.
+pub module PacketAccumulator(w: Pos, clk: Clock)
+where clk: clk.hasReset {
+  consumes req: Decoupled(Int(w), clk),
+  provides resp: Decoupled(Int(w), clk),
 } {
-  logic state(*): AccumState;
-  logic acc(*): Int(w);
-  logic count(*): Int(2);
+  reg state(Dynamic(clk)): AccumState = .Idle;
+  reg acc(Dynamic(clk)): Int(w);
+  reg count(Dynamic(clk)): Int(2) = 0#2;
 
-  logic next_state(*): AccumState;
-  logic next_acc(*): Int(w);
-  logic next_count(*): Int(2);
+  logic next_state(Dynamic(clk)): AccumState;
+  logic next_acc(Dynamic(clk)): Int(w);
+  logic next_count(Dynamic(clk)): Int(2);
 
   comb {
     case state {
@@ -72,27 +74,19 @@ pub module PacketAccumulator(w: Pos) {
     }
   }
 
-  seq {
-    if rst {
-      state = .Idle;
-      acc = 0#w;
-      count = 0#2;
-    } else {
-      state = next_state;
-      acc = next_acc;
-      count = next_count;
-    }
+  seq clk {
+    state = next_state;
+    acc = next_acc;
+    count = next_count;
   }
 }
 
 @top
-module Top {
-  input rst(*): Bits(1),
-  consumes req: Decoupled(Int(16)),
-  provides resp: Decoupled(Int(16)),
+module Top(clk: Clock(reset: sync)) {
+  consumes req: Decoupled(Int(16), clk),
+  provides resp: Decoupled(Int(16), clk),
 } {
-  mod dut = PacketAccumulator(16);
-  assign dut.rst = rst;
+  mod dut = PacketAccumulator(16, clk);
   connect(req, dut.req);
   connect(dut.resp, resp);
 }

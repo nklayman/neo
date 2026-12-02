@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use neo_ir::{
     BinaryOp, BitConst, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrLoc, IrModule,
-    IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
+    IrResetKind, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
     alloc_unique_ident, module_port_names, sanitize_ident,
 };
 
@@ -78,6 +78,7 @@ struct ModuleEmitter<'a> {
     temp_counter: u32,
     hoisted_decls: Vec<(String, u32)>,
     hoisted_assigns: Vec<String>,
+    hoisted_module_exprs: HashMap<(u32, String), String>,
     hoisted_selects: Vec<String>,
     expr_depth: usize,
 }
@@ -132,6 +133,7 @@ impl<'a> ModuleEmitter<'a> {
             temp_counter: 0,
             hoisted_decls: Vec::new(),
             hoisted_assigns: Vec::new(),
+            hoisted_module_exprs: HashMap::new(),
             hoisted_selects: Vec::new(),
             expr_depth: 0,
         }
@@ -460,20 +462,51 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     fn emit_seq_block(&mut self, block: &IrSeqBlock, out: &mut String) {
-        let mut stmts_buf = String::new();
-        for stmt in &block.stmts {
-            self.emit_seq_stmt(stmt, 2, &mut stmts_buf);
-        }
-        if stmts_buf.is_empty() {
-            return;
-        }
-        let clk_name = self.sig_name(block.clock);
+        let clk_name = self.sig_name(block.clock).to_string();
         let edge = match block.edge {
             ClockEdge::Posedge => "posedge",
             ClockEdge::Negedge => "negedge",
         };
-        let _ = writeln!(out, "  always_ff @({edge} {clk_name}) begin");
-        out.push_str(&stmts_buf);
+        let Some(reset) = &block.reset else {
+            let mut stmts_buf = String::new();
+            for stmt in &block.stmts {
+                self.emit_seq_stmt(stmt, 2, &mut stmts_buf);
+            }
+            if stmts_buf.is_empty() {
+                return;
+            }
+            let _ = writeln!(out, "  always_ff @({edge} {clk_name}) begin");
+            out.push_str(&stmts_buf);
+            let _ = writeln!(out, "  end");
+            return;
+        };
+        let mut reset_buf = String::new();
+        for stmt in &reset.stmts {
+            self.emit_seq_stmt(stmt, 3, &mut reset_buf);
+        }
+        let mut stmts_buf = String::new();
+        for stmt in &block.stmts {
+            self.emit_seq_stmt(stmt, 3, &mut stmts_buf);
+        }
+        if reset_buf.is_empty() && stmts_buf.is_empty() {
+            return;
+        }
+        let rst_name = self.sig_name(reset.signal).to_string();
+        match reset.kind {
+            IrResetKind::Sync => {
+                let _ = writeln!(out, "  always_ff @({edge} {clk_name}) begin");
+            }
+            IrResetKind::Async => {
+                let _ = writeln!(out, "  always_ff @({edge} {clk_name} or posedge {rst_name}) begin");
+            }
+        }
+        let _ = writeln!(out, "    if ({rst_name}) begin");
+        out.push_str(&reset_buf);
+        if !stmts_buf.is_empty() {
+            let _ = writeln!(out, "    end else begin");
+            out.push_str(&stmts_buf);
+        }
+        let _ = writeln!(out, "    end");
         let _ = writeln!(out, "  end");
     }
 
@@ -628,11 +661,18 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     fn hoist_wire(&mut self, width: u32, rhs: String, sink: &mut HoistTarget<'_>) -> String {
+        if matches!(sink, HoistTarget::Module)
+            && let Some(existing) = self.hoisted_module_exprs.get(&(width, rhs.clone()))
+        {
+            return existing.clone();
+        }
         let tname = self.fresh_temp("_t", width);
         match sink {
             HoistTarget::Module => {
                 self.hoisted_assigns
                     .push(format!("  assign {tname} = {rhs};\n"));
+                self.hoisted_module_exprs
+                    .insert((width, rhs), tname.clone());
             }
             HoistTarget::Comb {
                 init_temps,

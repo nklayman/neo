@@ -5,6 +5,16 @@ use crate::types::{
     Stmt, UnaryOp,
 };
 
+/// Folds a standalone IR expression into a [`BitConst`] if it is purely constant.
+pub fn fold_const_expr(expr: &Expr) -> Option<BitConst> {
+    let mut folded = expr.clone();
+    fold_expr(&mut folded);
+    match folded {
+        Expr::Const(c) => Some(c),
+        _ => None,
+    }
+}
+
 /// Runs sound, behavior-preserving IR optimization passes across every module in `design`:
 /// 1. Constant folding (expressions and constant-condition `Stmt::If`),
 /// 2. Pure alias wire copy propagation,
@@ -38,6 +48,9 @@ fn fold_constants_module(m: &mut IrModule) -> bool {
     }
     for block in &mut m.seq_blocks {
         changed |= fold_stmts(&mut block.stmts);
+        if let Some(reset) = &mut block.reset {
+            changed |= fold_stmts(&mut reset.stmts);
+        }
     }
     changed
 }
@@ -287,6 +300,85 @@ fn fold_expr(expr: &mut Expr) -> bool {
                     width: *hi - *lo + 1,
                     bits: c.bits[start..end].to_string(),
                 }))
+            } else if let Expr::Slice {
+                operand: inner,
+                lo: inner_lo,
+                ..
+            } = operand.as_ref()
+                && *lo <= *hi
+                && *hi < ow
+            {
+                Some(Expr::Slice {
+                    operand: inner.clone(),
+                    hi: inner_lo + *hi,
+                    lo: inner_lo + *lo,
+                })
+            } else if let Expr::Concat { parts, .. } = operand.as_ref()
+                && ow > 0
+                && *lo <= *hi
+                && *hi < ow
+            {
+                let req_lo = *lo;
+                let req_hi_excl = *hi + 1;
+                let mut cursor_hi = ow;
+                let mut sub_parts = Vec::new();
+                for p in parts {
+                    let pw = p.width();
+                    if pw == 0 {
+                        continue;
+                    }
+                    let Some(part_lo) = cursor_hi.checked_sub(pw) else {
+                        break;
+                    };
+                    let part_hi_excl = cursor_hi;
+                    cursor_hi = part_lo;
+                    let ov_lo = req_lo.max(part_lo);
+                    let ov_hi_excl = req_hi_excl.min(part_hi_excl);
+                    if ov_lo < ov_hi_excl {
+                        let rel_lo = ov_lo - part_lo;
+                        let rel_hi = ov_hi_excl - 1 - part_lo;
+                        if rel_lo == 0 && rel_hi + 1 == pw {
+                            sub_parts.push(p.clone());
+                        } else {
+                            sub_parts.push(Expr::Slice {
+                                operand: Box::new(p.clone()),
+                                hi: rel_hi,
+                                lo: rel_lo,
+                            });
+                        }
+                    }
+                }
+                match sub_parts.len() {
+                    0 => None,
+                    1 => sub_parts.pop(),
+                    _ => Some(Expr::Concat {
+                        parts: sub_parts,
+                        width: *hi - *lo + 1,
+                    }),
+                }
+            } else if let Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } = operand.as_ref()
+                && *lo <= *hi
+                && *hi < ow
+            {
+                Some(Expr::Mux {
+                    cond: cond.clone(),
+                    then_val: Box::new(Expr::Slice {
+                        operand: then_val.clone(),
+                        hi: *hi,
+                        lo: *lo,
+                    }),
+                    else_val: Box::new(Expr::Slice {
+                        operand: else_val.clone(),
+                        hi: *hi,
+                        lo: *lo,
+                    }),
+                    width: *hi - *lo + 1,
+                })
             } else {
                 None
             }
@@ -414,7 +506,8 @@ fn fold_expr(expr: &mut Expr) -> bool {
         Expr::Const(_) | Expr::Signal { .. } => None,
     };
 
-    if let Some(rep) = replacement {
+    if let Some(mut rep) = replacement {
+        fold_expr(&mut rep);
         *expr = rep;
         changed = true;
     }
@@ -446,6 +539,10 @@ fn copy_propagate_module(m: &mut IrModule) -> bool {
     for block in &m.seq_blocks {
         pinned.insert(block.clock);
         collect_stmt_lhs_signals(&block.stmts, &mut pinned);
+        if let Some(reset) = &block.reset {
+            pinned.insert(reset.signal);
+            collect_stmt_lhs_signals(&reset.stmts, &mut pinned);
+        }
     }
 
     // Count continuous assign drivers per signal and record whole-signal alias candidates.
@@ -525,6 +622,9 @@ fn copy_propagate_module(m: &mut IrModule) -> bool {
     }
     for block in &mut m.seq_blocks {
         changed |= substitute_stmts(&mut block.stmts, &resolved);
+        if let Some(reset) = &mut block.reset {
+            changed |= substitute_stmts(&mut reset.stmts, &resolved);
+        }
     }
     changed
 }
@@ -638,6 +738,10 @@ fn eliminate_dead_wires_module(m: &mut IrModule) -> bool {
     for block in &m.seq_blocks {
         live.insert(block.clock);
         collect_stmt_all_signals(&block.stmts, &mut live);
+        if let Some(reset) = &block.reset {
+            live.insert(reset.signal);
+            collect_stmt_all_signals(&reset.stmts, &mut live);
+        }
     }
 
     // Fixed-point backward liveness over continuous assigns.

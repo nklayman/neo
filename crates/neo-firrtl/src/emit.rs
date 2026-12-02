@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use neo_ir::{
     BinaryOp, BitConst, ClockEdge, Expr, HwType, IrAssign, IrCombBlock, IrDesign, IrInstance,
-    IrModule, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
+    IrModule, IrResetKind, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
     alloc_unique_ident, module_port_names, sanitize_ident,
 };
 
@@ -248,13 +248,10 @@ impl<'a> ModuleEmitter<'a> {
         self.module
             .ports
             .iter()
-            .find(|p| p.is_default_clock)
-            .or_else(|| {
-                self.module.ports.iter().find(|p| {
-                    self.sig_map
-                        .get(&p.signal)
-                        .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
-                })
+            .find(|p| {
+                self.sig_map
+                    .get(&p.signal)
+                    .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
             })
             .map(|p| p.signal)
     }
@@ -360,11 +357,15 @@ impl<'a> ModuleEmitter<'a> {
                             .or_else(|| self.fallback_clock().map(|c| (c, ClockEdge::Posedge)));
                         if let Some((clk_id, edge)) = clk_pair {
                             let clk_expr = self.clock_expr_for(clk_id, edge, &mut clk_nodes_buf);
-                            let _ = writeln!(
-                                reg_decls_buf,
-                                "    reg {} : UInt<{lw}>, {clk_expr}",
-                                leaf.name
+                            let line = self.reg_decl_line(
+                                &leaf.name,
+                                &format!("UInt<{lw}>"),
+                                &clk_expr,
+                                sig.id,
+                                leaf.lo,
+                                leaf.hi_excl,
                             );
+                            let _ = writeln!(reg_decls_buf, "{line}");
                         } else {
                             let _ = writeln!(wire_decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
                             let _ = writeln!(wire_decls_buf, "    invalidate {}", leaf.name);
@@ -403,7 +404,9 @@ impl<'a> ModuleEmitter<'a> {
                         .or_else(|| self.fallback_clock().map(|c| (c, ClockEdge::Posedge)));
                     if let Some((clk_id, edge)) = clk_pair {
                         let clk_expr = self.clock_expr_for(clk_id, edge, &mut clk_nodes_buf);
-                        let _ = writeln!(reg_decls_buf, "    reg {sname} : {fty}, {clk_expr}");
+                        let line =
+                            self.reg_decl_line(&sname, &fty, &clk_expr, sig.id, 0, sig.width);
+                        let _ = writeln!(reg_decls_buf, "{line}");
                     } else {
                         let _ = writeln!(wire_decls_buf, "    wire {sname} : {fty}");
                         let _ = writeln!(wire_decls_buf, "    invalidate {sname}");
@@ -553,10 +556,82 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     fn emit_seq_block(&mut self, block: &IrSeqBlock, out: &mut String) -> Result<(), FirrtlError> {
-        for stmt in &block.stmts {
-            self.emit_stmt(stmt, 2, out)?;
+        match &block.reset {
+            // A synchronous reset is ordinary logic sampled on the clock edge.
+            Some(reset) if reset.kind == IrResetKind::Sync => {
+                let width = self.sig_map.get(&reset.signal).map_or(1, |s| s.width);
+                let stmt = Stmt::If {
+                    cond: Expr::Signal {
+                        id: reset.signal,
+                        width,
+                    },
+                    then_stmts: reset.stmts.clone(),
+                    else_stmts: block.stmts.clone(),
+                };
+                self.emit_stmt(&stmt, 2, out)
+            }
+            // Asynchronous resets are declared on the registers (`regreset`).
+            _ => {
+                for stmt in &block.stmts {
+                    self.emit_stmt(stmt, 2, out)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    /// For a register (or split leaf) covering bits `[lo, hi)` of `sig`, returns the async reset
+    /// signal and init value if an async reset assigns all of those bits.
+    fn async_reset_init(&self, sig: SignalId, lo: u32, hi: u32) -> Option<(SignalId, BitConst)> {
+        for block in &self.module.seq_blocks {
+            let Some(reset) = &block.reset else { continue };
+            if reset.kind != IrResetKind::Async {
+                continue;
+            }
+            for stmt in &reset.stmts {
+                let Stmt::Assign {
+                    lhs,
+                    rhs: Expr::Const(c),
+                } = stmt
+                else {
+                    continue;
+                };
+                if lhs.signal() != sig {
+                    continue;
+                }
+                let (rlo, rw) = match lhs {
+                    LValue::Whole { .. } => (0, c.width),
+                    LValue::Slice { lo, width, .. } => (*lo, *width),
+                };
+                if rlo <= lo && hi <= rlo + rw {
+                    // `bits` is MSB-first; take bits [lo - rlo, hi - rlo) of the constant.
+                    let n = c.bits.len() as u32;
+                    let from = (n - (hi - rlo)) as usize;
+                    let to = (n - (lo - rlo)) as usize;
+                    return Some((
+                        reset.signal,
+                        BitConst {
+                            width: hi - lo,
+                            bits: c.bits[from..to].to_string(),
+                        },
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn reg_decl_line(&self, name: &str, fty: &str, clk_expr: &str, sig: SignalId, lo: u32, hi: u32) -> String {
+        match self.async_reset_init(sig, lo, hi) {
+            Some((rst, init)) => {
+                let rst_name = self.sig_name(rst);
+                let init_s = self
+                    .format_bit_const(&init)
+                    .unwrap_or_else(|_| format!("UInt<{}>(0)", init.width));
+                format!("    regreset {name} : {fty}, {clk_expr}, asAsyncReset({rst_name}), {init_s}")
+            }
+            None => format!("    reg {name} : {fty}, {clk_expr}"),
+        }
     }
 
     fn collect_comb_targets(

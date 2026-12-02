@@ -22,7 +22,6 @@ If a declaration passes `neo check` with no errors, **every** valid instantiatio
 - `.castTo(T)` requires both types to have the exact same total bit width.
 - Direct or mutual recursion in struct getters, types, or modules is rejected.
 - Enums must be non-empty, have unique variant values, and fit in a 64-bit unsigned integer.
-- User declarations cannot shadow the reserved `__defaultClock` identifier.
 
 ### 3. Array & Bit-Select Bounds
 
@@ -43,6 +42,17 @@ If a declaration passes `neo check` with no errors, **every** valid instantiatio
 - Assignments must follow Neo's timing rules (`Constant <= SingleCycle <= Dynamic`).
 - Assigning a `Dynamic` value to a `SingleCycle` target is rejected.
 - Cross-domain reads and writes between incompatible clocks are rejected. See [Timing & Clock Domains](/language-reference/timing).
+- Every register runs on a named clock: `seq c { ... }` names it, and `Reg(x)` uses `x`'s clock (`Reg` of a constant is rejected).
+- Different timing and clock parameters are different clocks unless a `where` clause relates them (`where tb: tb.clock == ta.clock`). These clauses are checked at every instantiation.
+- Generated clock and reset port names (`clk`, `t_clk`, `clk_rst`) must not collide with the module's ports.
+
+### 5a. Registers & Resets
+
+- Only registers (`reg`, `output reg`) are assigned in `seq`, and registers are only assigned in `seq` on their own clock.
+- A register whose type holds state (an enum, or a union with no `@reset` variant) or whose value reaches an `if`/`?:`/`case`/`match` decision in its module must have a reset value or `noreset`.
+- Reset values must be constants of the register's type; resets are only declared on `@top` clocks, and `where clk: clk.hasReset` is checked at every instantiation.
+
+See [Registers & Resets](/language-reference/registers-and-resets) for the exact rules and their known gaps.
 
 ### 6. `match` and `case` Exhaustiveness
 
@@ -61,7 +71,7 @@ Neo warns if any of the following are never driven:
 
 ### 8. Interfaces & Visibility
 
-- `connect(a, b)` checks that both sides are the same interface with the same parameter values, have compatible directions, and haven't already been driven.
+- `connect(a, b)` checks that both sides are the same interface with the same parameter values, have compatible directions, are in the same clock domain, and haven't already been driven.
 - Imports enforce `pub` visibility, check that imported names exist, reject duplicate declarations, and forbid circular file imports.
 
 ## Solver Limits

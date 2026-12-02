@@ -288,91 +288,6 @@ impl Parser {
         false
     }
 
-    /// Look ahead when parsing `seq <ident> { ... }` to distinguish a bit-select
-    /// expression (e.g. `seq q{0} = d;` or `seq q{7:0} = d;`) from a clocked block
-    /// (`seq clk { stmt; }`).
-    ///
-    /// Assumes `self.current()` is `Ident` and `self.peek_kind(1)` is `{`.
-    fn is_seq_ident_bit_select(&self) -> bool {
-        let mut idx = self.pos + 2;
-        let mut brace_depth = 1usize;
-        let mut inner_delim_depth = 0usize;
-        let mut ternary_depth = 0usize;
-        let mut has_bit_select_punct = false;
-
-        while let Some(tok) = self.tokens.get(idx) {
-            match &tok.kind {
-                TokenKind::Eof => return false,
-                TokenKind::Symbol(Symbol::LBrace) => {
-                    brace_depth += 1;
-                }
-                TokenKind::Symbol(Symbol::RBrace) => {
-                    brace_depth -= 1;
-                    if brace_depth == 0 {
-                        let next_kind = self
-                            .tokens
-                            .get(idx + 1)
-                            .map(|t| &t.kind)
-                            .unwrap_or(&TokenKind::Eof);
-                        let continues_expr = match next_kind {
-                            TokenKind::Operator(op) => !op.is_unary_only(),
-                            TokenKind::Symbol(
-                                Symbol::Dot
-                                | Symbol::LBracket
-                                | Symbol::LParen
-                                | Symbol::LBrace
-                                | Symbol::Hash
-                                | Symbol::Question,
-                            ) => true,
-                            _ => false,
-                        };
-                        return continues_expr || has_bit_select_punct;
-                    }
-                }
-                TokenKind::Symbol(Symbol::LParen | Symbol::LBracket) => {
-                    if brace_depth == 1 {
-                        inner_delim_depth += 1;
-                    }
-                }
-                TokenKind::Symbol(Symbol::RParen | Symbol::RBracket) => {
-                    if brace_depth == 1 {
-                        inner_delim_depth = inner_delim_depth.saturating_sub(1);
-                    }
-                }
-                _ if brace_depth == 1 && inner_delim_depth == 0 => match tok.kind {
-                    // Block-only constructs cannot appear at top level of a bit-select.
-                    TokenKind::Symbol(Symbol::Semicolon)
-                    | TokenKind::Operator(Operator::Assign)
-                    | TokenKind::Keyword(
-                        Keyword::Logic
-                            | Keyword::Assign
-                            | Keyword::Comb
-                            | Keyword::Seq
-                            | Keyword::Mod
-                            | Keyword::Let,
-                    ) => return false,
-                    TokenKind::Symbol(Symbol::Question) => {
-                        ternary_depth += 1;
-                    }
-                    TokenKind::Symbol(Symbol::Colon) => {
-                        if ternary_depth > 0 {
-                            ternary_depth -= 1;
-                        } else {
-                            has_bit_select_punct = true;
-                        }
-                    }
-                    TokenKind::Symbol(Symbol::Comma) => {
-                        has_bit_select_punct = true;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-            idx += 1;
-        }
-        false
-    }
-
     /// Emit `max_nesting_depth_exceeded` and iteratively skip over the deeply nested
     /// construct so unwinding finishes cleanly without cascading errors or stack overflow.
     fn handle_depth_exceeded(&mut self) -> Expr {
@@ -864,6 +779,22 @@ impl Parser {
 
         if self.require_symbol(Symbol::LBrace) {
             self.comma_separate_until(Symbol::RBrace, true, |p| {
+                let mut reset_attr = None;
+                if p.take_if_symbol(Symbol::At) {
+                    let at = p.prev_span();
+                    if let Some(attr) = p.take_ident() {
+                        let span = at.merge(attr.span);
+                        if attr.name == "reset" {
+                            reset_attr = Some(span);
+                        } else {
+                            p.diagnostics.push(Diagnostic::error(
+                                "unknown_annotation",
+                                span,
+                                format!("The annotation `@{}` is not recognized on a union variant.", attr.name),
+                            ));
+                        }
+                    }
+                }
                 let Some(vname) = p.take_ident() else {
                     return;
                 };
@@ -892,6 +823,7 @@ impl Parser {
                     variants.push(UnionVariant {
                         name: vname,
                         payload,
+                        reset_attr,
                         span: vspan,
                     });
                 }
@@ -1125,12 +1057,25 @@ impl Parser {
             Some(Keyword::Input | Keyword::Output) => {
                 let is_output = self.peek_keyword() == Some(Keyword::Output);
                 self.advance();
+                let is_reg = self.take_if_keyword(Keyword::Reg);
+                if is_reg && !is_output {
+                    self.diagnostics.push(Diagnostic::error(
+                        "input_reg",
+                        self.prev_span(),
+                        "Only outputs can be registers: `output reg`.",
+                    ));
+                }
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
                 let ty = if self.take_if_symbol(Symbol::Colon) {
-                    let ty = self.parse_expression();
+                    let ty = self.parse_expression_opts(false, true, None);
                     self.check_type_expr_completion(&ty);
                     Some(ty)
+                } else {
+                    None
+                };
+                let reg = if is_reg {
+                    Some(self.parse_reg_reset())
                 } else {
                     None
                 };
@@ -1139,6 +1084,7 @@ impl Parser {
                     name,
                     timing,
                     ty,
+                    reg: if is_output { reg } else { None },
                     span: self.span_from(io_start),
                 })
             }
@@ -1169,7 +1115,16 @@ impl Parser {
         if self.take_if_symbol(Symbol::LParen) {
             if self.take_if_operator(Operator::Mul) {
                 self.require_symbol(Symbol::RParen);
-                TimingExpr::Dynamic(self.span_from(start))
+                let span = self.span_from(start);
+                self.diagnostics.push(Diagnostic::error(
+                    "removed_dynamic_star",
+                    span,
+                    "`(*)` has been removed: write `(Dynamic(c))`, where `c` is the clock the value changes on.",
+                ));
+                TimingExpr::SingleCycle {
+                    expr: Box::new(Expr::Error(span)),
+                    span,
+                }
             } else {
                 let expr = self.parse_expression();
                 self.require_symbol(Symbol::RParen);
@@ -1199,10 +1154,17 @@ impl Parser {
                         if p.is_cursor_ident(&param_ty) {
                             p.record_completion(CompletionContext::TypeAnnotation);
                         }
-                        let span = param_name.span.merge(param_ty.span);
+                        let mut ty_args = Vec::new();
+                        if p.take_if_symbol(Symbol::LParen) {
+                            p.comma_separate_until(Symbol::RParen, true, |p2| {
+                                ty_args.push(p2.parse_call_arg());
+                            });
+                        }
+                        let span = param_name.span.merge(p.prev_span());
                         params.push(ParamDecl {
                             name: param_name,
                             ty: param_ty,
+                            ty_args,
                             span,
                         });
                     }
@@ -1282,6 +1244,27 @@ impl Parser {
                     span: self.span_from(start),
                 })
             }
+            Keyword::Reg => {
+                self.advance();
+                let name = self.take_ident()?;
+                let timing = self.parse_timing_expr();
+                let ty = if self.take_if_symbol(Symbol::Colon) {
+                    let ty = self.parse_expression_opts(false, true, None);
+                    self.check_type_expr_completion(&ty);
+                    Some(ty)
+                } else {
+                    None
+                };
+                let reset = self.parse_reg_reset();
+                self.require_symbol(Symbol::Semicolon);
+                Some(Stmt::RegDecl {
+                    name,
+                    timing,
+                    ty,
+                    reset,
+                    span: self.span_from(start),
+                })
+            }
             Keyword::Assign => {
                 self.advance();
                 let expr = self.parse_expression();
@@ -1310,24 +1293,16 @@ impl Parser {
             }
             Keyword::Seq => {
                 self.advance();
-                let clock = if matches!(self.current().kind, TokenKind::Ident(_))
-                    && match self.peek_kind(1) {
-                        TokenKind::Operator(_)
-                        | TokenKind::Symbol(
-                            Symbol::Dot
-                                | Symbol::LBracket
-                                | Symbol::LParen
-                                | Symbol::Hash
-                                | Symbol::Semicolon
-                                | Symbol::RBrace
-                                | Symbol::Question,
-                        ) => false,
-                        TokenKind::Symbol(Symbol::LBrace) => !self.is_seq_ident_bit_select(),
-                        _ => true,
-                    } {
-                    self.take_if_ident()
+                let clock = if matches!(self.current().kind, TokenKind::Symbol(Symbol::LBrace)) {
+                    let span = Span::point(self.file, self.prev_span().end);
+                    self.diagnostics.push(Diagnostic::error(
+                        "seq_missing_clock",
+                        self.prev_span(),
+                        "`seq` needs a clock: write `seq t.clock { ... }` or `seq clk { ... }`.",
+                    ));
+                    Expr::Error(span)
                 } else {
-                    None
+                    self.parse_expression_opts(true, true, None)
                 };
                 let body = self.parse_expression();
                 if !matches!(body, Expr::Block(_)) {
@@ -1379,6 +1354,7 @@ impl Parser {
             self.peek_keyword(),
             Some(
                 Keyword::Logic
+                    | Keyword::Reg
                     | Keyword::Assign
                     | Keyword::Comb
                     | Keyword::Seq
@@ -1386,6 +1362,35 @@ impl Parser {
                     | Keyword::Let
             )
         )
+    }
+
+    /// Parses the optional reset part of a register declaration: `= v`, `noreset`, or nothing.
+    fn parse_reg_reset(&mut self) -> RegReset {
+        if self.take_if_operator(Operator::Assign) {
+            RegReset::Value(self.parse_expression())
+        } else if matches!(&self.current().kind, TokenKind::Ident(n) if n == "noreset") {
+            RegReset::NoReset(self.advance().span)
+        } else {
+            RegReset::Default
+        }
+    }
+
+    /// Parses one call argument: `expr` or a named `name: expr`.
+    fn parse_call_arg(&mut self) -> Expr {
+        if matches!(self.current().kind, TokenKind::Ident(_))
+            && matches!(self.peek_kind(1), TokenKind::Symbol(Symbol::Colon))
+            && let Some(name) = self.take_if_ident()
+        {
+            self.advance();
+            let value = self.parse_expression();
+            let span = name.span.merge(value.span());
+            return Expr::NamedArg {
+                name,
+                value: Box::new(value),
+                span,
+            };
+        }
+        self.parse_expression()
     }
 
     fn parse_block(&mut self, start_span: Span) -> BlockExpr {
@@ -1650,7 +1655,7 @@ impl Parser {
         } else if self.take_if_symbol(Symbol::LParen) {
             let mut args = Vec::new();
             self.comma_separate_until(Symbol::RParen, true, |p| {
-                args.push(p.parse_expression());
+                args.push(p.parse_call_arg());
             });
             let span = ret.span().merge(self.prev_span());
             Expr::Call {

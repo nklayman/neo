@@ -15,25 +15,21 @@ fn make_simple_module(id: u32, name: &str) -> IrModule {
                 signal: clk,
                 name: "__defaultClock".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: true,
             },
             IrPort {
                 signal: a,
                 name: "a".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: b,
                 name: "b".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: out,
                 name: "out".to_string(),
                 dir: PortDir::Output,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],
@@ -202,19 +198,16 @@ fn verifier_allows_comb_only_module_without_clock_port() {
                 signal: a,
                 name: "a".into(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: b,
                 name: "b".into(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: out,
                 name: "out".into(),
                 dir: PortDir::Output,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],
@@ -277,7 +270,6 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         signal: SignalId(20),
         name: "bit_in".into(),
         dir: PortDir::Input,
-        is_default_clock: false,
     });
     m.signals.push(IrSignal {
         id: SignalId(21),
@@ -334,6 +326,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         name: Some("bad_clk_type".into()),
         clock: SignalId(20),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(22),
@@ -349,6 +342,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         name: Some("missing_clk".into()),
         clock: SignalId(999),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(23),
@@ -452,19 +446,16 @@ fn module_port_names_uniquifies_sanitized_collisions() {
                 signal: SignalId(0),
                 name: "reg".into(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(1),
                 name: "reg_".into(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(2),
                 name: "class".into(),
                 dir: PortDir::Output,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],
@@ -662,13 +653,11 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
                 signal: SignalId(0),
                 name: "i".into(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(1),
                 name: "o".into(),
                 dir: PortDir::Output,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],
@@ -787,7 +776,6 @@ fn verifier_checks_select_index_width_bounds() {
         signal: SignalId(10),
         name: "idx_wide".into(),
         dir: PortDir::Input,
-        is_default_clock: false,
     });
     m.signals.push(IrSignal {
         id: SignalId(11),
@@ -800,7 +788,6 @@ fn verifier_checks_select_index_width_bounds() {
         signal: SignalId(11),
         name: "idx_narrow".into(),
         dir: PortDir::Input,
-        is_default_clock: false,
     });
     m.signals.push(IrSignal {
         id: SignalId(12),
@@ -985,7 +972,6 @@ fn verifier_catches_errors() {
         signal: SignalId(12),
         name: "clk2".into(),
         dir: PortDir::Input,
-        is_default_clock: false,
     });
 
     // Overlapping assigns to out (SignalId(3))
@@ -1052,6 +1038,7 @@ fn verifier_catches_errors() {
         name: Some("s0".into()),
         clock: SignalId(0),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(11),
@@ -1066,6 +1053,7 @@ fn verifier_catches_errors() {
         name: Some("s1".into()),
         clock: SignalId(12),
         edge: ClockEdge::Posedge,
+        reset: None,
         stmts: vec![Stmt::Assign {
             lhs: LValue::Whole {
                 signal: SignalId(11),
@@ -1123,13 +1111,11 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
                 signal: SignalId(0),
                 name: "p0".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(0),
                 name: "p1".to_string(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],
@@ -1290,13 +1276,11 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
                 signal: SignalId(0),
                 name: "x".into(),
                 dir: PortDir::Input,
-                is_default_clock: false,
             },
             IrPort {
                 signal: SignalId(1),
                 name: "y".into(),
                 dir: PortDir::Output,
-                is_default_clock: false,
             },
         ],
         interfaces: vec![],

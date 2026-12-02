@@ -222,10 +222,15 @@ fn build_compile_response(
             } else {
                 (1, 1, 1, 1)
             };
+            let mut message = d.message.clone();
+            for note in &d.notes {
+                message.push_str("\nnote: ");
+                message.push_str(note);
+            }
             CompileDiagnostic {
                 severity: d.severity.label().to_string(),
                 code: d.code.to_string(),
-                message: d.message.clone(),
+                message,
                 line,
                 col,
                 end_line,
@@ -933,5 +938,62 @@ mod tests {
         let after_remove: Value =
             serde_json::from_str(&pg.compile("file:///main.neo", main_src, "sv")).unwrap();
         assert_eq!(after_remove["ok"], false);
+    }
+
+    #[test]
+    fn sample_parameter_values_appear_in_lsp_and_formatted_compile_diagnostics() {
+        let mut pg = Playground::new();
+        init_lsp(&mut pg);
+
+        let src = concat!(
+            "module Last(T: LogicType, len: UInt, t: Timing) {\n",
+            "  input data(t): Array(T, len),\n",
+            "  output last(t): T,\n",
+            "} {\n",
+            "  assign last = data[len - 1];\n",
+            "}\n",
+        );
+        let uri = "file:///last.neo";
+
+        let open_msgs = send_lsp(
+            &mut pg,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "neo",
+                        "version": 1,
+                        "text": src
+                    }
+                }
+            }),
+        );
+        let pub_diag = open_msgs
+            .iter()
+            .find(|m| m["method"] == "textDocument/publishDiagnostics")
+            .expect("expected publishDiagnostics");
+        let lsp_diags = pub_diag["params"]["diagnostics"].as_array().unwrap();
+        assert!(
+            lsp_diags.iter().any(|d| {
+                d["code"] == "uint_underflow"
+                    && d["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("note: for example, when `len = 0`"))
+            }),
+            "expected sample parameter note in LSP diagnostic, got: {lsp_diags:?}"
+        );
+
+        let compiled: Value = serde_json::from_str(&pg.compile(uri, src, "sv")).unwrap();
+        assert_eq!(compiled["ok"], false);
+        assert!(
+            compiled["formattedDiagnostics"]
+                .as_str()
+                .unwrap()
+                .contains("= note: for example, when `len = 0`"),
+            "expected sample parameter note in formattedDiagnostics, got:\n{}",
+            compiled["formattedDiagnostics"]
+        );
     }
 }

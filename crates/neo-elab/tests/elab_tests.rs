@@ -5,9 +5,22 @@ use neo_check::{CheckedProgram, check_program};
 use neo_diag::{DiagnosticFormatter, Severity};
 use neo_elab::{ElabResult, elaborate};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
-use neo_ir::{Expr, HwType, IrDesign, PortDir, SignalKind, Stmt, verify_design};
+use neo_ir::{Expr, HwType, IrDesign, IrModule, PortDir, SignalKind, Stmt, verify_design};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv};
 use neo_workspace::{LoadedProgram, MemorySourceProvider, PhysicalSourceProvider, Workspace};
+
+/// Names of a module's clock input ports.
+fn clock_ports(m: &IrModule) -> Vec<&str> {
+    m.ports
+        .iter()
+        .filter(|p| {
+            m.signals
+                .iter()
+                .any(|s| s.id == p.signal && matches!(s.hw_type, HwType::Clock))
+        })
+        .map(|p| p.name.as_str())
+        .collect()
+}
 
 fn load_and_check_single(src: &str) -> (Workspace, LoadedProgram, CheckedProgram) {
     let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
@@ -142,27 +155,15 @@ fn all_simple_examples_elaborate_verify_and_emit_sv_firrtl_rohd() {
         let parsed = IrDesign::from_json(&json).expect("deserialize IrDesign");
         assert_eq!(design, parsed, "JSON roundtrip mismatch for {rel}");
 
-        // Q8: Purely combinational examples must have ZERO `__defaultClock` ports across
-        // IR, SV, FIRRTL, and ROHD stubs.
+        // Q8: Purely combinational modules have no clock ports, even with `Timing` parameters.
         if comb_only_examples.contains(&rel) {
             assert!(
-                design
-                    .modules
-                    .iter()
-                    .all(|m| !m.ports.iter().any(|p| p.is_default_clock)),
-                "Comb-only example {rel} unexpectedly emitted a default clock port in IR"
+                design.modules.iter().all(|m| clock_ports(m).is_empty()),
+                "Comb-only example {rel} unexpectedly emitted a clock port in IR"
             );
             assert!(
-                !sv.contains("__defaultClock"),
-                "Comb-only example {rel} unexpectedly emitted __defaultClock in SV:\n{sv}"
-            );
-            assert!(
-                !firrtl.contains("__defaultClock"),
-                "Comb-only example {rel} unexpectedly emitted __defaultClock in FIRRTL:\n{firrtl}"
-            );
-            assert!(
-                !stubs.contains("defaultClock"),
-                "Comb-only example {rel} unexpectedly emitted defaultClock in ROHD stubs:\n{stubs}"
+                !sv.contains("_clk") && !firrtl.contains("_clk") && !stubs.contains("_clk"),
+                "Comb-only example {rel} unexpectedly emitted a clock port:\n{sv}"
             );
         }
 
@@ -181,33 +182,25 @@ fn all_simple_examples_elaborate_verify_and_emit_sv_firrtl_rohd() {
         if rel == "module/module.neo" {
             assert!(sv.contains("module Adder_32"), "Expected mangled child name:\n{sv}");
             assert!(
-                design
-                    .modules
-                    .iter()
-                    .all(|m| m.ports.iter().any(|p| p.is_default_clock)),
-                "module.neo: both Adder_32 (Reg) and TopMod (parent) must have __defaultClock"
+                design.modules.iter().all(|m| clock_ports(m) == ["t_clk"]),
+                "module.neo: both Adder_32 (Reg) and TopMod (parent) must have a `t_clk` port"
             );
-            assert!(sv.contains(".__defaultClock(__defaultClock)"), "SV:\n{sv}");
+            assert!(sv.contains(".t_clk(t_clk)"), "SV:\n{sv}");
         }
         if rel == "array/array.neo" {
             let arr_mod = design.modules.iter().find(|m| m.name == "Arr_32").unwrap();
             let top_mod = design.modules.iter().find(|m| m.name == "Top").unwrap();
             let map_mod = design.modules.iter().find(|m| m.name == "Map").unwrap();
-            assert!(arr_mod.ports.iter().any(|p| p.is_default_clock));
-            assert!(top_mod.ports.iter().any(|p| p.is_default_clock));
+            assert_eq!(clock_ports(arr_mod), ["t_clk"]);
+            assert_eq!(clock_ports(top_mod), ["t_clk"]);
             assert!(
-                !map_mod.ports.iter().any(|p| p.is_default_clock),
-                "Comb-only @top Map in array.neo must not have __defaultClock"
+                clock_ports(map_mod).is_empty(),
+                "Comb-only @top Map in array.neo must not have a clock port"
             );
         }
         if rel == "seq/seq.neo" {
-            assert!(
-                design
-                    .modules
-                    .iter()
-                    .all(|m| m.ports.iter().any(|p| p.is_default_clock))
-            );
-            assert!(sv.contains("always_ff @(posedge __defaultClock)"));
+            assert!(design.modules.iter().all(|m| clock_ports(m) == ["t_clk"]));
+            assert!(sv.contains("always_ff @(posedge t_clk)"));
             assert!(sv.contains("out_q"), "Expected PortOutput seq promotion:\n{sv}");
         }
     }
@@ -455,14 +448,14 @@ fn arithmetic_signed_seq_hold_seq_local_and_decoupled_passthrough() {
         r#"
 module Producer(t: Timing) {
   input d(t): Int(8),
-  provides bus: Decoupled(Int(8)),
+  provides bus: Decoupled(Int(8), t.clock),
 } {
   assign bus.req = Option(Int(8)).Valid(d);
 }
 
 module Passthrough(t: Timing) {
   input d(t): Int(8),
-  provides bus: Decoupled(Int(8)),
+  provides bus: Decoupled(Int(8), t.clock),
 } {
   mod prod = Producer(t);
   assign prod.d = d;
@@ -476,12 +469,12 @@ module MixedFeatures(t: Timing) {
   input x(t): Int(8),
   input y(t): Int(8),
   input en(t),
-  provides bus: Decoupled(Int(8)),
+  provides bus: Decoupled(Int(8), t.clock),
   output sum1(t): Int(1),
   output lt_signed(t),
   output ext(t): Int(16),
-  output held(t + 1): Int(8),
-  output local_sum(t + 1): Int(8),
+  output reg held(t + 1): Int(8),
+  output reg local_sum(t + 1): Int(8),
 } {
   mod pass = Passthrough(t);
   assign pass.d = x;
@@ -491,7 +484,7 @@ module MixedFeatures(t: Timing) {
   assign lt_signed = x.slt(y);
   assign ext = x.sextend(16);
 
-  seq {
+  seq t.clock {
     logic tmp(t): Int(8) = x + y;
     local_sum = tmp;
     if en {
@@ -705,7 +698,7 @@ module ParamTop(t: Timing, w: Pos) {
 }
 
 // =============================================================================
-// 11. Custom clock (no __defaultClock), chained parameterized getters,
+// 11. Custom clock (only used clocks become ports), chained parameterized getters,
 //     compile-time `if`, shorthand struct literal, pure-expr `LogicCall`/`match`,
 //     `assign {}` block, tuple partial writes, and 2-state bitstrings
 // =============================================================================
@@ -729,8 +722,7 @@ module CondAdd(t: Timing, w: Pos, add_one: Bool) {
 }
 
 @top
-module Advanced(t: Timing) {
-  input clk(*): Clock,
+module Advanced(t: Timing, clk: Clock) {
   input a(t): Int(8),
   input b(t): Int(8),
   input c(Dynamic(clk)): Int(8),
@@ -741,7 +733,7 @@ module Advanced(t: Timing) {
   output out_pure_match(t): Int(8),
   output out_pure_fn(t): Int(8),
   output out_tup(t): Tuple(Int(8), Int(8)),
-  output out_clk(Dynamic(clk)): Int(8),
+  output reg out_clk(Dynamic(clk)): Int(8),
   output out_bits(t): Bits(4),
 } {
   let inc = #(input v(t): Int(8)) -> output r(t): Int(8) => v + 1#8;
@@ -775,23 +767,17 @@ module Advanced(t: Timing) {
 "#,
     );
 
-    // Custom-clock-only module and comb-only children must NOT emit `__defaultClock`!
-    assert!(
-        design
-            .modules
-            .iter()
-            .all(|m| !m.ports.iter().any(|p| p.is_default_clock)),
-        "Custom-clock-only module must not have __defaultClock port"
-    );
+    // Only the module with a `seq clk` block gets a clock port; comb-only children get none.
+    for m in &design.modules {
+        let clocks = clock_ports(m);
+        assert!(clocks.is_empty() || clocks == ["clk"], "{}: {clocks:?}", m.name);
+    }
 
-    let (sv, firrtl, stubs) = assert_full_pipeline(&design);
+    let (sv, _, _) = assert_full_pipeline(&design);
     assert!(sv.contains("always_ff @(posedge clk)"), "SV:\n{sv}");
     assert!(sv.contains("4'b0101"), "SV:\n{sv}");
     assert!(sv.contains("module CondAdd_8_true"), "SV:\n{sv}");
     assert!(sv.contains("module CondAdd_8_false"), "SV:\n{sv}");
-    assert!(!sv.contains("__defaultClock"), "SV:\n{sv}");
-    assert!(!firrtl.contains("__defaultClock"), "FIRRTL:\n{firrtl}");
-    assert!(!stubs.contains("defaultClock"), "ROHD stubs:\n{stubs}");
 }
 
 // =============================================================================
@@ -828,16 +814,8 @@ module Top(t: Timing) {
     let names: Vec<&str> = design.modules.iter().map(|m| m.name.as_str()).collect();
     assert!(names.contains(&"ZeroOrMore_0_8"), "{names:?}");
     assert!(names.contains(&"ZeroOrMore_4_8"), "{names:?}");
-    assert!(
-        design
-            .modules
-            .iter()
-            .all(|m| !m.ports.iter().any(|p| p.is_default_clock))
-    );
-    let (sv, firrtl, stubs) = assert_full_pipeline(&design);
-    assert!(!sv.contains("__defaultClock"));
-    assert!(!firrtl.contains("__defaultClock"));
-    assert!(!stubs.contains("defaultClock"));
+    assert!(design.modules.iter().all(|m| clock_ports(m).is_empty()));
+    assert_full_pipeline(&design);
 }
 
 #[test]
@@ -1198,10 +1176,10 @@ module SeqLocalBranch(t: Timing) {
   input c(t),
   input a(t): Int(8),
   input b(t): Int(8),
-  output o1(t + 1): Int(8),
-  output o2(t + 1): Int(8),
+  output reg o1(t + 1): Int(8),
+  output reg o2(t + 1): Int(8),
 } {
-  seq {
+  seq t.clock {
     logic tmp1(t): Int(8);
     if c {
       tmp1 = a + 1#8;
@@ -1368,3 +1346,190 @@ module InPlaceComb(t: Timing) {
     assert_full_pipeline(&design);
 }
 
+
+#[test]
+fn submodule_clock_ports_are_wired_to_timing_argument_clocks() {
+    let design = elaborate_ok(
+        r#"
+module Stage(t: Timing) {
+  input x(t): Int(8),
+  output y(t + 1): Int(8),
+} {
+  assign y = Reg(x);
+}
+
+@top
+module Top(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Int(8),
+  input b(Dynamic(clk_b)): Int(8),
+  output oa(Dynamic(clk_a)): Int(8),
+  output ob(Dynamic(clk_b)): Int(8),
+} {
+  mod sa = Stage(Timing(clk_a));
+  mod sb = Stage(Timing(clk_b));
+  assign {
+    sa.x = 0#8;
+    sb.x = 0#8;
+    oa = sa.y;
+    ob = sb.y;
+  }
+}
+"#,
+    );
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+    assert!(sv.contains(".t_clk(clk_a)"), "sa should be clocked by clk_a:\n{sv}");
+    assert!(sv.contains(".t_clk(clk_b)"), "sb should be clocked by clk_b:\n{sv}");
+    assert!(
+        firrtl.contains("connect sa.t_clk, clk_a") && firrtl.contains("connect sb.t_clk, clk_b"),
+        "FIRRTL clock wiring:\n{firrtl}"
+    );
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "Top")
+        .expect("Top module");
+    assert_eq!(clock_ports(top), ["clk_a", "clk_b"]);
+}
+
+#[test]
+fn reset_fixes_multi_seq_const_exprs_active_low_collision_and_comb_dedup() {
+    let design = elaborate_ok(
+        r#"
+struct Pair {
+  a: Int(8),
+  b: Int(8),
+}
+
+module CombAdd(t: Timing) {
+  input x(t): Int(8),
+  input y(t): Int(8),
+  output sum(t): Int(8),
+} {
+  assign sum = x + y;
+}
+
+module DeadBranchReg(clk: Clock) {
+  output reg r(Dynamic(clk)): Int(8) = 5#8,
+} {
+  seq clk {
+    if !clk.hasReset {
+      r = 5#8;
+    };
+  }
+}
+
+@top
+module Top(clk: Clock(reset: async, active: low), aux: Clock) {
+  input x(Dynamic(clk)): Int(8),
+  input y(Dynamic(clk)): Int(8),
+  input ax(Dynamic(aux)): Int(8),
+  input ay(Dynamic(aux)): Int(8),
+  output clk_rst(Dynamic(clk)): Bits(1),
+  output out_pair(Dynamic(clk)): Pair,
+  output reg out_sub(Dynamic(clk)): Int(8) = 0#8 - 1#8,
+  output reg out_not(Dynamic(clk)): Bits(8) = ~0#8,
+  output reg out_sum_const(Dynamic(clk)): Int(8) = 1#8 + 2#8,
+  output out_wire_const(Dynamic(clk)): Int(8),
+  output add_a(Dynamic(clk)): Int(8),
+  output add_b(Dynamic(aux)): Int(8),
+  output dead_r(Dynamic(clk)): Int(8),
+} {
+  logic INIT: Int(8) = 42#8;
+  reg wire_const_r(Dynamic(clk)): Int(8) = INIT;
+  reg p(Dynamic(clk)): Pair = Pair.{ a: 1#8, b: 2#8 };
+  seq clk {
+    p.a = x;
+    out_sub = x;
+    out_not = x.castTo(Bits(8));
+    out_sum_const = y;
+    wire_const_r = y;
+  }
+  seq clk {
+    p.b = y;
+  }
+  mod ca = CombAdd(Dynamic(clk));
+  mod cb = CombAdd(Dynamic(aux));
+  mod dr = DeadBranchReg(clk);
+  assign {
+    clk_rst = 1;
+    out_pair = p;
+    out_wire_const = wire_const_r;
+    ca.x = x;
+    ca.y = y;
+    add_a = ca.sum;
+    cb.x = ax;
+    cb.y = ay;
+    add_b = cb.sum;
+    dead_r = dr.r;
+  }
+}
+"#,
+    );
+
+    let (sv, _, _) = assert_full_pipeline(&design);
+    let comb_add_mods: Vec<_> = design
+        .modules
+        .iter()
+        .filter(|m| m.source_name == "CombAdd")
+        .collect();
+    assert_eq!(
+        comb_add_mods.len(),
+        1,
+        "purely combinational CombAdd should not be duplicated per reset kind: {:?}",
+        comb_add_mods.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
+    let top = design.modules.iter().find(|m| m.name == "Top").unwrap();
+    let unique_sig_names: std::collections::HashSet<_> =
+        top.signals.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        unique_sig_names.len(),
+        top.signals.len(),
+        "user port `clk_rst` must not share a signal name with internal inverted reset wire: {:?}",
+        top.signals.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert!(sv.contains("DeadBranchReg_async"), "expected DeadBranchReg_async in SV:\n{sv}");
+}
+
+#[test]
+fn reg_builtin_works_across_multi_clock_lambdas_and_shadowed_params() {
+    let design = elaborate_ok(
+        r#"
+@top
+module Top(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Int(8),
+  input b(Dynamic(clk_b)): Int(8),
+  input opt_a(Dynamic(clk_a)): Option(Int(8)),
+  output qa(Dynamic(clk_a)): Int(8),
+  output qb(Dynamic(clk_b)): Int(8),
+  output q_shadow(Dynamic(clk_a)): Int(8),
+} {
+  let pipe = (x) => Reg(x);
+  assign qa = pipe(a);
+  assign qb = pipe(b);
+  assign q_shadow = match opt_a {
+    Valid(clk_a) => Reg(clk_a),
+    Invalid => 0#8,
+  };
+}
+"#,
+    );
+
+    let (sv, _, _) = assert_full_pipeline(&design);
+    assert!(sv.contains("always_ff @(posedge clk_a)"), "expected clk_a always_ff:\n{sv}");
+    assert!(sv.contains("always_ff @(posedge clk_b)"), "expected clk_b always_ff:\n{sv}");
+    let top = design.modules.iter().find(|m| m.name == "Top").unwrap();
+    let clk_a_id = top.port_by_name("clk_a").unwrap().signal;
+    let clk_b_id = top.port_by_name("clk_b").unwrap().signal;
+    let qa_reg = top.assigns.iter().find(|a| a.lhs.signal() == top.port_by_name("qa").unwrap().signal).unwrap();
+    let qb_reg = top.assigns.iter().find(|a| a.lhs.signal() == top.port_by_name("qb").unwrap().signal).unwrap();
+    let neo_ir::Expr::Signal { id: qa_reg_id, .. } = qa_reg.rhs else { panic!("expected signal") };
+    let neo_ir::Expr::Signal { id: qb_reg_id, .. } = qb_reg.rhs else { panic!("expected signal") };
+    let clock_of = |sig: neo_ir::SignalId| {
+        top.seq_blocks
+            .iter()
+            .find(|b| b.stmts.iter().any(|s| matches!(s, neo_ir::Stmt::Assign { lhs, .. } if lhs.signal() == sig)))
+            .map(|b| b.clock)
+    };
+    assert_eq!(clock_of(qa_reg_id), Some(clk_a_id), "pipe(a) must be clocked by clk_a");
+    assert_eq!(clock_of(qb_reg_id), Some(clk_b_id), "pipe(b) must be clocked by clk_b");
+}

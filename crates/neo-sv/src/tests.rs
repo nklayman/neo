@@ -13,12 +13,11 @@ fn sig(id: u32, name: &str, kind: SignalKind, hw_type: HwType) -> IrSignal {
     }
 }
 
-fn port(id: u32, name: &str, dir: PortDir, is_default_clock: bool) -> IrPort {
+fn port(id: u32, name: &str, dir: PortDir) -> IrPort {
     IrPort {
         signal: SignalId(id),
         name: name.to_string(),
         dir,
-        is_default_clock,
     }
 }
 
@@ -30,11 +29,11 @@ fn sv_comb_only_no_clock_and_zero_width_elision() {
         source_name: "ZeroElide".into(),
         is_top: true,
         ports: vec![
-            port(1, "empty_in", PortDir::Input, false),
-            port(2, "a", PortDir::Input, false),
-            port(3, "empty_out", PortDir::Output, false),
-            port(4, "y", PortDir::Output, false),
-            port(6, "wide_c", PortDir::Output, false),
+            port(1, "empty_in", PortDir::Input),
+            port(2, "a", PortDir::Input),
+            port(3, "empty_out", PortDir::Output),
+            port(4, "y", PortDir::Output),
+            port(6, "wide_c", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -110,18 +109,18 @@ fn sv_hoisting_signed_ops_extends_select_and_blocks() {
         source_name: "AluSeq".into(),
         is_top: true,
         ports: vec![
-            port(0, "__defaultClock", PortDir::Input, true),
-            port(1, "a", PortDir::Input, false),
-            port(2, "b", PortDir::Input, false),
-            port(3, "sel", PortDir::Input, false),
-            port(4, "slice_add", PortDir::Output, false),
-            port(5, "ashr_out", PortDir::Output, false),
-            port(6, "slt_out", PortDir::Output, false),
-            port(7, "sext_out", PortDir::Output, false),
-            port(8, "sext1_out", PortDir::Output, false),
-            port(9, "sel_out", PortDir::Output, false),
-            port(10, "comb_out", PortDir::Output, false),
-            port(11, "reg_out", PortDir::Output, false),
+            port(0, "__defaultClock", PortDir::Input),
+            port(1, "a", PortDir::Input),
+            port(2, "b", PortDir::Input),
+            port(3, "sel", PortDir::Input),
+            port(4, "slice_add", PortDir::Output),
+            port(5, "ashr_out", PortDir::Output),
+            port(6, "slt_out", PortDir::Output),
+            port(7, "sext_out", PortDir::Output),
+            port(8, "sext1_out", PortDir::Output),
+            port(9, "sel_out", PortDir::Output),
+            port(10, "comb_out", PortDir::Output),
+            port(11, "reg_out", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -248,6 +247,7 @@ fn sv_hoisting_signed_ops_extends_select_and_blocks() {
             name: Some("s0".into()),
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::If {
                 cond: Expr::Slice {
                     operand: Box::new(Expr::Signal {
@@ -313,9 +313,9 @@ fn sv_custom_clock_sequential_and_rohd_stub() {
         source_name: "CustomClkReg".into(),
         is_top: true,
         ports: vec![
-            port(0, "clk", PortDir::Input, false),
-            port(1, "d", PortDir::Input, false),
-            port(2, "q", PortDir::Output, false),
+            port(0, "clk", PortDir::Input),
+            port(1, "d", PortDir::Input),
+            port(2, "q", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -337,6 +337,7 @@ fn sv_custom_clock_sequential_and_rohd_stub() {
             name: None,
             clock: SignalId(0),
             edge: ClockEdge::Posedge,
+            reset: None,
             stmts: vec![Stmt::Assign {
                 lhs: LValue::Whole { signal: SignalId(3) },
                 rhs: Expr::Signal {
@@ -387,8 +388,8 @@ fn sv_comb_instances_and_rohd_stubs_without_clock() {
         source_name: "Leaf".into(),
         is_top: false,
         ports: vec![
-            port(1, "x", PortDir::Input, false),
-            port(2, "y", PortDir::Output, false),
+            port(1, "x", PortDir::Input),
+            port(2, "y", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -412,8 +413,8 @@ fn sv_comb_instances_and_rohd_stubs_without_clock() {
         source_name: "Top".into(),
         is_top: true,
         ports: vec![
-            port(1, "pkt_in", PortDir::Input, false),
-            port(2, "pkt_out", PortDir::Output, false),
+            port(1, "pkt_in", PortDir::Input),
+            port(2, "pkt_out", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -489,11 +490,11 @@ fn sv_unions_arrays_ternary_repeat_and_comb_hoist() {
         source_name: "AggTest".into(),
         is_top: true,
         ports: vec![
-            port(0, "opt_in", PortDir::Input, false),
-            port(1, "arr_in", PortDir::Input, false),
-            port(2, "out_mux", PortDir::Output, false),
-            port(3, "out_comb", PortDir::Output, false),
-            port(4, "out_rep", PortDir::Output, false),
+            port(0, "opt_in", PortDir::Input),
+            port(1, "arr_in", PortDir::Input),
+            port(2, "out_mux", PortDir::Output),
+            port(3, "out_comb", PortDir::Output),
+            port(4, "out_rep", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -597,12 +598,12 @@ fn sv_nested_ashr_always_hoisted_and_select_default_zero_honored() {
         source_name: "AshrNested".into(),
         is_top: true,
         ports: vec![
-            port(0, "x", PortDir::Input, false),
-            port(1, "y", PortDir::Input, false),
-            port(2, "s", PortDir::Input, false),
-            port(3, "out_add", PortDir::Output, false),
-            port(4, "out_comb", PortDir::Output, false),
-            port(5, "out_sel_last", PortDir::Output, false),
+            port(0, "x", PortDir::Input),
+            port(1, "y", PortDir::Input),
+            port(2, "s", PortDir::Input),
+            port(3, "out_add", PortDir::Output),
+            port(4, "out_comb", PortDir::Output),
+            port(5, "out_sel_last", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -703,8 +704,8 @@ fn sv_instance_temp_collision_and_child_port_uniquification() {
         source_name: "Child".into(),
         is_top: false,
         ports: vec![
-            port(0, "reg", PortDir::Input, false),
-            port(1, "reg_", PortDir::Output, false),
+            port(0, "reg", PortDir::Input),
+            port(1, "reg_", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -725,10 +726,10 @@ fn sv_instance_temp_collision_and_child_port_uniquification() {
         source_name: "TopCollide".into(),
         is_top: true,
         ports: vec![
-            port(0, "a", PortDir::Input, false),
-            port(1, "b", PortDir::Input, false),
-            port(2, "y", PortDir::Output, false),
-            port(3, "z", PortDir::Output, false),
+            port(0, "a", PortDir::Input),
+            port(1, "b", PortDir::Input),
+            port(2, "y", PortDir::Output),
+            port(3, "z", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -803,13 +804,13 @@ fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
         source_name: "TopOne".into(),
         is_top: true,
         ports: vec![
-            port(0, "__defaultClock", PortDir::Input, true),
-            port(1, "reg", PortDir::Input, false),
-            port(2, "reg_", PortDir::Input, false),
-            port(3, "default_clock", PortDir::Input, false),
-            port(4, "extends", PortDir::Input, false),
-            port(5, "name", PortDir::Input, false),
-            port(6, "pkt", PortDir::Output, false),
+            port(0, "__defaultClock", PortDir::Input),
+            port(1, "reg", PortDir::Input),
+            port(2, "reg_", PortDir::Input),
+            port(3, "default_clock", PortDir::Input),
+            port(4, "extends", PortDir::Input),
+            port(5, "name", PortDir::Input),
+            port(6, "pkt", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -835,8 +836,8 @@ fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
         source_name: "TopTwo".into(),
         is_top: true,
         ports: vec![
-            port(0, "pkt_in", PortDir::Input, false),
-            port(1, "pkt_out", PortDir::Output, false),
+            port(0, "pkt_in", PortDir::Input),
+            port(1, "pkt_out", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -923,10 +924,10 @@ fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
         source_name: "reg_".to_string(),
         is_top: true,
         ports: vec![
-            port(0, "build", PortDir::Input, false),
-            port(1, "signals", PortDir::Input, false),
-            port(2, "Logic", PortDir::Input, false),
-            port(3, "p8", PortDir::Output, false),
+            port(0, "build", PortDir::Input),
+            port(1, "signals", PortDir::Input),
+            port(2, "Logic", PortDir::Input),
+            port(3, "p8", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![
@@ -949,8 +950,8 @@ fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
         source_name: "reg".to_string(),
         is_top: true,
         ports: vec![
-            port(0, "p16_in", PortDir::Input, false),
-            port(1, "p16_out", PortDir::Output, false),
+            port(0, "p16_in", PortDir::Input),
+            port(1, "p16_out", PortDir::Output),
         ],
         interfaces: vec![],
         signals: vec![

@@ -53,21 +53,21 @@ const EXAMPLES = [
     id: 'fsm-handshake',
     title: 'Ready/Valid FSM',
     description:
-      'Decoupled(T) handshakes, Option pattern matching, and comb/seq blocks.',
+      'Decoupled(T, clk) handshakes, Option pattern matching, comb/seq blocks, and register resets.',
     path: 'examples/advanced/fsm_handshake/fsm_handshake.neo',
   },
   {
     id: 'sync-fifo',
     title: 'Sync FIFO',
     description:
-      'Generic T: LogicType 4-entry circular buffer with Decoupled(T) interfaces.',
+      'Generic T: LogicType 4-entry circular buffer with Decoupled(T, clk) interfaces.',
     path: 'examples/advanced/sync_fifo/sync_fifo.neo',
   },
   {
     id: 'multi-clock',
     title: 'Multi-Clock Domains',
     description:
-      'Static clock-domain crossing safety with explicit Clock ports and Dynamic(clk).',
+      'Static clock-domain crossing safety with Clock parameters and Dynamic(clk).',
     path: 'examples/advanced/multi_clock/multi_clock.neo',
   },
   {

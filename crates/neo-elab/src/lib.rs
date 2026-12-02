@@ -3,6 +3,7 @@
 mod builder;
 mod eval;
 mod lower;
+mod resets;
 mod value;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,7 +16,7 @@ use neo_ir::{
 use neo_syntax::TopLevelItem;
 use neo_workspace::LoadedProgram;
 
-use crate::value::{Builtin, CallArg, ConcreteArg, ElabType, Scope, Val};
+use crate::value::{Builtin, CallArg, ConcreteArg, ElabClock, ElabType, Scope, Val};
 
 /// Output of monomorphizing elaboration.
 #[derive(Debug, Clone)]
@@ -48,7 +49,9 @@ pub fn elaborate_with_top(
     elab.run(top_override)
 }
 
-pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>);
+/// `(file, item, concrete args, reset of each clock parameter)`. A clock's reset kind changes
+/// the generated registers, so it is part of the specialization.
+pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>, Vec<Option<neo_ir::IrResetKind>>);
 
 pub(crate) const MAX_ELAB_DEPTH: usize = 128;
 pub(crate) const MAX_EVAL_DEPTH: usize = 256;
@@ -56,14 +59,18 @@ pub(crate) const MAX_EVAL_DEPTH: usize = 256;
 pub(crate) struct ElaboratedIfaceMeta {
     pub(crate) name: String,
     pub(crate) is_consumer: bool,
-    /// `(field_name, field_is_output, field_ty, flattened_port_name)`
-    pub(crate) fields: Vec<(String, bool, ElabType, String)>,
+    /// `(field_name, field_is_output, field_ty, flattened_port_name, clock_param)`
+    pub(crate) fields: Vec<(String, bool, ElabType, String, Option<String>)>,
 }
 
 pub(crate) struct ElaboratedModMeta {
-    /// `(port_name, is_output, port_ty)`
-    pub(crate) ports: Vec<(String, bool, ElabType)>,
+    /// `(port_name, is_output, port_ty, clock_param)`
+    pub(crate) ports: Vec<(String, bool, ElabType, Option<String>)>,
     pub(crate) interfaces: Vec<ElaboratedIfaceMeta>,
+    /// Generated clock input ports the module uses, as `(port name, providing parameter)`.
+    pub(crate) clock_ports: Vec<(String, String)>,
+    /// Generated reset input ports the module uses, as `(port name, providing parameter)`.
+    pub(crate) reset_ports: Vec<(String, String)>,
 }
 
 pub(crate) struct Elaborator<'a> {
@@ -141,7 +148,6 @@ impl<'a> Elaborator<'a> {
         scope.insert("Bits", Val::builtin(Builtin::Bits));
         scope.insert("Int", Val::builtin(Builtin::Int));
         scope.insert("Array", Val::builtin(Builtin::Array));
-        scope.insert("Clock", Val::LogicType(ElabType::Clock));
         scope.insert("Option", Val::builtin(Builtin::Option));
         scope.insert("Decoupled", Val::builtin(Builtin::Decoupled));
         scope.insert("Tuple", Val::builtin(Builtin::Tuple));
@@ -300,15 +306,38 @@ impl<'a> Elaborator<'a> {
                 continue;
             };
             let params = &m.params.params;
-            if params.iter().all(|p| p.ty.name == "Timing") {
-                let args: Vec<CallArg> = vec![CallArg::Timing; params.len()];
+            if params.iter().all(|p| matches!(p.ty.name.as_str(), "Timing" | "Clock")) {
+                // A `@top` module's clocks become its own ports; the arguments are placeholders.
+                let args: Vec<CallArg> = params
+                    .iter()
+                    .map(|p| {
+                        let (spec, _) = neo_check::parse_clock_reset_args(&p.ty_args);
+                        let reset = spec.map(|s| {
+                            let kind = match s.kind {
+                                neo_check::ResetKind::Sync => neo_ir::IrResetKind::Sync,
+                                neo_check::ResetKind::Async => neo_ir::IrResetKind::Async,
+                            };
+                            (kind, s.active_low)
+                        });
+                        let clk = ElabClock {
+                            port: p.name.name.clone(),
+                            param: p.name.name.clone(),
+                            reset: if p.ty.name == "Clock" { reset } else { None },
+                        };
+                        if p.ty.name == "Clock" {
+                            CallArg::Clock(clk)
+                        } else {
+                            CallArg::Timing(Some(clk))
+                        }
+                    })
+                    .collect();
                 self.elaborate_module(entry_file, idx, &args, true, m.span);
             } else {
                 self.emit_error(
                     "invalid_top_module_params",
                     m.params.span,
                     format!(
-                        "`@top` module `{}` may only take zero or more `Timing` parameters.",
+                        "`@top` module `{}` may only take `Timing` and `Clock` parameters.",
                         m.name.name
                     ),
                 );

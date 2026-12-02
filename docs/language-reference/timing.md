@@ -1,8 +1,25 @@
 # Timing & Clock Domains
 
-Inspired by [Filament](https://filamenthdl.com/), every logic value in Neo has a **cycle timing** (the cycle when it is valid) and a **clock domain**. This lets Neo catch pipeline misalignment (such as adding a cycle-`t` signal to a cycle-`t + 1` signal) and accidental clock-domain crossings (CDC) at compile time.
+Inspired by [Filament](https://filamenthdl.com/), every logic value in Neo has a **cycle timing** (the cycle when it is valid) and a **clock**. This lets Neo catch pipeline misalignment (such as adding a cycle-`t` signal to a cycle-`t + 1` signal) and accidental clock-domain crossings (CDC) at compile time.
 
-In a port or `logic` declaration, the timing goes in parentheses after the name: `input a(t)`, `output y(t + 2)`, `input ready(*)`. Leaving it out means `Constant`.
+In a port or `logic` declaration, the timing goes in parentheses after the name: `input a(t)`, `output y(t + 2)`, `input ready(Dynamic(clk))`. Leaving it out means `Constant`.
+
+Neo has no implicit clock. Every register names the clock it runs on, and a purely combinational module has no clock at all.
+
+## Clocks
+
+`Clock` is a compile-time type, like `UInt`, `Pos`, `Bool`, `LogicType`, and `Timing`. A `Clock` value identifies a clock domain. It is not a logic type: it can't be used in expressions, stored in a `logic`, or read as data.
+
+A clock comes from:
+
+| Source | Example |
+| --- | --- |
+| A `Clock` parameter | `module M(clk: Clock)` |
+| A timing's clock | `t.clock` |
+
+Input clocks are always parameters. Writing `input clk: Clock` is an error.
+
+Clocks support `==` and `!=`, which produce a compile-time `Bool`, so they can appear in `where` clauses.
 
 ## Kinds of Timing
 
@@ -15,25 +32,24 @@ Constant  <=  SingleCycle(trigger, offset, clock)  <=  Dynamic(clock)
 ### 1. `Constant` (Bottom)
 
 - Written by omitting the timing annotation (e.g., `logic mask: Bits(4) = "1010";`). Literals (`42#32`, `"0101"`, `0`, `1`), enum variants, payload-less union variants, and `b.toBits()` are also `Constant`.
-- Can be used with **any** timing and in **any** clock domain, because the value never changes.
+- Can be used with **any** timing and on **any** clock, because the value never changes.
 - A `Constant` target can only be assigned a `Constant` value.
 
 ### 2. `SingleCycle(trigger, offset, clock)`
 
-- A value that is valid on one particular cycle: `offset` cycles after the cycle `trigger`, on `clock`. In source code this is written `t`, `t + 1`, etc.
+- A value that is valid on one particular cycle: `offset` cycles of `clock` after the cycle `trigger`. In source code this is written `t`, `t + 1`, etc.
 - Created by:
-  - A `t: Timing` module or interface parameter (in whatever clock domain the caller uses).
-  - `Timing()` — creates a fresh single-cycle trigger on the default clock.
-  - `Timing(clk)` — creates a fresh single-cycle trigger bound to an explicit `Clock` signal `clk`.
-  - Arithmetic `t + n` where `t: Timing` and `n: UInt`.
-- A target with timing `t + n` accepts a `Constant`, or a value with exactly the same timing `t + n` in a compatible clock domain. To get from `t` to `t + 1`, go through a register (see [below](#cycle-advancement-seq-and-reg)).
+  - A `t: Timing` module or interface parameter. It has its own trigger and its own clock, `t.clock`.
+  - `Timing(c)`, which creates a fresh trigger on clock `c`.
+  - Arithmetic `t + n` where `t: Timing` and `n: UInt`: `n` cycles of `t.clock` after `t`.
+- A target with timing `t + n` accepts a `Constant`, or a value with exactly the same timing `t + n` on the same clock. To get from `t` to `t + 1`, go through a register (see [below](#cycle-advancement-seq-and-reg)).
 - A `Dynamic` value can never be assigned to a `SingleCycle` target, because it isn't known to be valid on that cycle.
 
-### 3. `Dynamic(clock)` (Top within a clock domain)
+### 3. `Dynamic(c)` (Top on clock `c`)
 
-- A value that may change on any cycle. Written `(*)` (works in any one clock domain) or `(Dynamic(clk))` (tied to the `Clock` signal `clk`).
-- Used for handshakes (such as `Decoupled(T)`'s `ready` and `req`), state machines, and control signals that aren't tied to a fixed pipeline cycle.
-- Accepts a value of any timing in a compatible clock domain.
+- A value that may change on any cycle of clock `c`. Written `(Dynamic(c))`, for example `input ready(Dynamic(clk))` or `input ready(Dynamic(t.clock))`.
+- Used for handshakes (such as `Decoupled(T, c)`'s `ready` and `req`), state machines, and control signals that aren't tied to a fixed pipeline cycle.
+- Accepts a value of any timing on the same clock.
 
 ## Combining Timings
 
@@ -42,15 +58,15 @@ When an expression combines several values (operators like `a + b` or `a ## b`, 
 - A `Constant` combined with anything takes the other value's timing.
 - Two `SingleCycle` values must have exactly the same timing (e.g., both `t + 1`); otherwise it's a timing mismatch error.
 - If either value is `Dynamic`, the result is `Dynamic`.
-- Combining non-constant values from incompatible clock domains is an error.
+- Combining non-constant values on different clocks is an error.
 
 ## Cycle Advancement (`seq` and `Reg`)
 
 Registers are the only way to move a value to a later cycle:
 
-- Inside a `seq` or `seq clk` block, assigning to a register adds one cycle: a `t` value drives a `t + 1` target. (`Constant` and `Dynamic` values stay `Constant` and `Dynamic`.)
+- `seq c { ... }` is a block of registers clocked by `c`, where `c` is any `Clock` expression, such as `seq clk { ... }` or `seq t.clock { ... }`. Only registers (declared with `reg` or `output reg`, see [Registers & Resets](/language-reference/registers-and-resets)) can be assigned in it. Assigning to a register adds one cycle: a `t` value drives a `t + 1` target. (`Constant` and `Dynamic` values stay `Constant` and `Dynamic`.) Every value read or written inside the block must be on `c`.
 - A `logic` declared *inside* a `seq` block is a combinational temporary and does **not** add a cycle.
-- `Reg(expr)` registers `expr` on the default clock, so its result is one cycle later than `expr`.
+- `Reg(x)` registers `x` on `x`'s own clock, so its result is one cycle later than `x`. `Reg` of a constant is an error, because a constant has no clock. `Reg(x, reset: v)` and `Reg(x, noreset)` set its reset.
 
 ```neo
 @top
@@ -58,43 +74,103 @@ module Pipeline(t: Timing) {
   input x(t): Int(32),
   output y(t + 2): Int(32),
 } {
-  logic s1(t + 1): Int(32);
+  reg s1(t + 1): Int(32);
 
-  seq {
+  seq t.clock {
     logic doubled(t): Int(32) = x + x; // seq-local combinational temp
     s1 = doubled;                      // t -> t + 1
   }
 
-  assign y = Reg(s1);                  // t + 1 -> t + 2
+  assign y = Reg(s1);                  // t + 1 -> t + 2, on t.clock
 }
 ```
 
-## Clock Domains & CDC Verification
+## Timing Parameters Assume Nothing
 
-Every non-constant value is in one of three kinds of clock domain:
+Inside a module, values on two different timing parameters are on different clocks, even if a caller happens to pass the same clock to both. A module that needs two parameters to share a clock declares it, and Neo checks it at every instantiation:
 
-- **Default clock**: The module's implicit clock, used by `Timing()`, `seq { ... }`, and `Reg(...)`.
-- **Explicit clock**: A specific `Clock` port or wire, used by `Timing(clk)`, `Dynamic(clk)`, and `seq clk { ... }`.
-- **Polymorphic**: `(*)` or a `t: Timing` parameter. These work with any single clock domain, and take on a specific clock once combined with a value that has one.
+```neo
+module Dual(ta: Timing, tb: Timing)
+where tb: tb.clock == ta.clock {
+  input a(ta): Int(8),
+  input b(tb): Int(8),
+  output reg y(ta + 1): Int(8),
+} {
+  seq tb.clock {
+    y = a; // OK: `tb.clock` is `ta.clock`
+  }
+}
+```
 
-Two clock domains are compatible if either is polymorphic or both are the same clock.
+Without the `where` clause, `seq tb.clock { y = a; }` is a clock-domain error. Instantiating `Dual(Timing(clk_a), Timing(clk_b))` fails the `where` check.
 
-### Catching Clock-Domain Crossings
+A `clk: Clock` parameter provides a clock with no trigger, for modules that only need a clock, such as handshake stages:
+
+```neo
+module Inc(clk: Clock) {
+  consumes in: Decoupled(Int(8), clk),
+  provides out: Decoupled(Int(8), clk),
+} {
+  assign in.ready = out.ready;
+  comb {
+    out.req = match in.req {
+      Valid(x) => .Valid(x + 1#8),
+      Invalid => .Invalid,
+    };
+  }
+}
+```
+
+## Instantiating Modules on a Clock
+
+A module's clocks are whatever its caller passes. Each instance's ports are on the clocks of its `Timing` and `Clock` arguments:
+
+```neo
+module Stage(t: Timing) {
+  input x(t): Int(8),
+  output y(t + 1): Int(8),
+} {
+  assign y = Reg(x);
+}
+
+@top
+module Top(clk_a: Clock, clk_b: Clock) {
+  // ...
+} {
+  mod sa = Stage(Timing(clk_a)); // sa's registers run on clk_a
+  mod sb = Stage(Timing(clk_b)); // sb's registers run on clk_b
+}
+```
+
+`sa`'s ports are on `clk_a` and `sb`'s are on `clk_b`, so connecting one to the other is a clock-domain crossing error. A module can have cycle-timed ports on any number of clocks, one per timing parameter.
+
+## Generated Clock Ports
+
+Each clock a module actually uses becomes an input port of the generated hardware:
+
+- A `clk: Clock` parameter becomes port `clk`.
+- The clock of timing parameter `t` becomes port `t_clk`.
+- Parameters whose clocks a `where` clause makes equal share one port, named after the first of them.
+- A clock becomes a port only if the module uses it: in a `seq` block, in a `Reg`, or by passing it to a submodule that uses it. A purely combinational module has no clock ports.
+- A generated name that collides with a port of the module is a compile-time error (`clock_port_collision`), whether or not the clock is used.
+
+At each instantiation, Neo connects each clock port to the caller's clock. `@top` modules may take `Timing` and `Clock` parameters; their clocks become top-level ports the same way.
+
+## Catching Clock-Domain Crossings
 
 Neo reports an error for:
 
-1. **Cross-domain reads**: Reading a `clk_a` signal inside `seq clk_b { ... }` (or in the default-clocked `seq { ... }` or `Reg(...)`), or combining signals from different clock domains in one expression.
+1. **Cross-domain reads**: Reading a `clk_a` signal inside `seq clk_b { ... }` or in `Reg(...)` on another clock, or combining signals from different clocks in one expression.
 2. **Cross-domain writes**: Assigning a `clk_a` register inside `seq clk_b { ... }`.
+3. **Cross-domain connections**: Driving a submodule port, or `connect`ing an interface, with a value on another clock.
 
 ```neo
 @top
-module DualClock {
-  input clk_a: Clock,
-  input clk_b: Clock,
+module DualClock(clk_a: Clock, clk_b: Clock) {
   input in_a(Dynamic(clk_a)): Bits(8),
-  output out_a(Dynamic(clk_a)): Bits(8),
+  output reg out_a(Dynamic(clk_a)): Bits(8),
   input in_b(Dynamic(clk_b)): Bits(8),
-  output out_b(Dynamic(clk_b)): Bits(8),
+  output reg out_b(Dynamic(clk_b)): Bits(8),
 } {
   seq clk_a {
     out_a = in_a; // OK: clk_a -> clk_a
@@ -108,4 +184,4 @@ module DualClock {
 }
 ```
 
-Because `DualClock` only uses its explicit clocks, its generated module has no `__defaultClock` port.
+Every crossing between different clocks is currently rejected. Synchronizers for legitimate crossings are planned (see `design/clocks-and-resets.md`).

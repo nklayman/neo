@@ -432,8 +432,8 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
         "import adder::Adder;\n",
         "\n",
         "@top\n",
-        "module Top {\n",
-        "  input clk_a: Clock,\n",
+        "module Top(clk_a: Clock) {\n",
+        "  // `clk_a` is a clock parameter\n",
         "  input pair: Pair,\n",
         "  input dyn_in(Dynamic(clk_a)): Int(8),\n",
         "  output res: Int(8),\n",
@@ -659,7 +659,7 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
     );
     assert!(hover_val.contains("Int(8)"), "hover missing type: {hover_val}");
     assert!(
-        hover_val.contains("Dynamic (clk_a)"),
+        hover_val.contains("Dynamic(clk_a)"),
         "hover missing timing & clock domain: {hover_val}"
     );
     assert!(hover_val.contains("width: 8"), "hover missing width: {hover_val}");
@@ -1691,7 +1691,7 @@ fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
         "expected clean type in raddr hover, got:\n{raddr_val}"
     );
     assert!(
-        raddr_val.contains("timing: t (__defaultClock), width: clog2(len)"),
+        raddr_val.contains("timing: t (on t.clock), width: clog2(len)"),
         "expected clean width in raddr hover, got:\n{raddr_val}"
     );
     assert!(
@@ -1710,7 +1710,7 @@ fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
         "expected generic parameter name `T` in rdata hover, got:\n{rdata_val}"
     );
     assert!(
-        rdata_val.contains("timing: t (__defaultClock), width: T.width"),
+        rdata_val.contains("timing: t (on t.clock), width: T.width"),
         "expected clean `T.width` in rdata hover, got:\n{rdata_val}"
     );
     assert!(

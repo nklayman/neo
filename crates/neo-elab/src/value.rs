@@ -16,7 +16,6 @@ pub(crate) const MAX_HW_WIDTH: u32 = 1 << 20;
 pub enum ElabType {
     Bits(u32),
     Int(u32),
-    Clock,
     Enum {
         file_id: FileId,
         item_idx: usize,
@@ -51,7 +50,6 @@ impl ElabType {
     pub fn checked_width(&self) -> Option<u32> {
         let w = match self {
             Self::Bits(w) | Self::Int(w) | Self::Enum { width: w, .. } => *w,
-            Self::Clock => 1,
             Self::Struct { fields, .. } => {
                 let mut acc = 0u32;
                 for (_, t) in fields {
@@ -80,7 +78,6 @@ impl ElabType {
     pub fn width(&self) -> u32 {
         match self {
             Self::Bits(w) | Self::Int(w) | Self::Enum { width: w, .. } => *w,
-            Self::Clock => 1,
             Self::Struct { fields, .. } => fields
                 .iter()
                 .fold(0u32, |acc, (_, t)| acc.saturating_add(t.width())),
@@ -101,7 +98,6 @@ impl ElabType {
         match self {
             Self::Bits(width) => HwType::Bits { width: *width },
             Self::Int(width) => HwType::Int { width: *width },
-            Self::Clock => HwType::Clock,
             Self::Enum {
                 name,
                 width,
@@ -247,7 +243,6 @@ impl ElabType {
         match self {
             Self::Bits(w) => format!("Bits{w}"),
             Self::Int(w) => format!("Int{w}"),
-            Self::Clock => "Clock".to_string(),
             Self::Enum { name, .. } => name.clone(),
             Self::Struct { name, args, .. } => {
                 if args.is_empty() {
@@ -305,13 +300,27 @@ impl ConcreteArg {
     }
 }
 
-/// Full concrete argument including `Timing` (for binding module/struct/union/interface params).
+/// A clock of the module being elaborated: the generated input port that carries it
+/// (`clk`, `t_clk`) and the module parameter that provides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElabClock {
+    pub port: String,
+    pub param: String,
+    /// The clock's reset: `(kind, active low)`. Only `@top` clocks have active-low resets;
+    /// inside other modules resets are active high.
+    pub reset: Option<(neo_ir::IrResetKind, bool)>,
+}
+
+/// Full concrete argument including `Timing` and `Clock` (for binding module/struct/union/interface params).
 #[derive(Debug, Clone)]
 pub enum CallArg {
     UInt(i128),
     Bool(bool),
     LogicType(ElabType),
-    Timing,
+    /// A timing argument and the caller-side clock it is on.
+    Timing(Option<ElabClock>),
+    /// A caller-side clock argument.
+    Clock(ElabClock),
 }
 
 impl CallArg {
@@ -320,7 +329,7 @@ impl CallArg {
             Self::UInt(n) => Some(ConcreteArg::UInt(*n)),
             Self::Bool(b) => Some(ConcreteArg::Bool(*b)),
             Self::LogicType(t) => Some(ConcreteArg::LogicType(t.clone())),
-            Self::Timing => None,
+            Self::Timing(_) | Self::Clock(_) => None,
         }
     }
 
@@ -329,7 +338,8 @@ impl CallArg {
             Self::UInt(n) => Val::UInt(*n),
             Self::Bool(b) => Val::Bool(*b),
             Self::LogicType(t) => Val::LogicType(t.clone()),
-            Self::Timing => Val::Timing,
+            Self::Timing(c) => Val::Timing(c.clone()),
+            Self::Clock(c) => Val::Clock(c.clone()),
         }
     }
 }
@@ -519,6 +529,7 @@ pub struct InterfaceRefField {
     pub name: String,
     pub is_output: bool,
     pub ty: ElabType,
+    pub clock: Option<ElabClock>,
 }
 
 #[derive(Debug, Clone)]
@@ -586,13 +597,18 @@ pub struct LogicFnVal {
 pub enum Val {
     UInt(i128),
     Bool(bool),
-    Timing,
+    /// A timing value and the clock it is on.
+    Timing(Option<ElabClock>),
+    /// A compile-time clock of the current module.
+    Clock(ElabClock),
     LogicType(ElabType),
     HwExpr(HwExpr),
     DeclRef(FileId, usize),
     Builtin(Box<Builtin>),
     Lambda(Box<LambdaVal>),
-    ModuleSpec(ModuleId),
+    /// A module specialization plus the caller-side clock passed to each of its `Clock` and
+    /// `Timing` parameters (keyed by parameter name).
+    ModuleSpec(ModuleId, HashMap<String, ElabClock>),
     ModuleInst(Box<ModuleInstVal>),
     InterfaceRef(Box<InterfaceRefVal>),
     InterfaceInst(Box<InterfaceInstVal>),
