@@ -47,34 +47,46 @@ features:
 
 ## Bugs Neo catches before you simulate
 
-Parameter limits, handshakes, resets, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
+State machine coverage, handshakes, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
 
 <div class="neo-catch-grid">
 <div class="neo-catch">
 
-### A counter that can't count to full
+### A state with no way out
 
-At `depth = 32`, `count` is 5 bits and stops at 31, so it can never represent a full FIFO. Neo checks every valid `depth` before anything instantiates the module, and reports one that fails. The fix is `clog2(depth + 1)`.
+When a job fails it moves to `Error`, but no arm handles `Error`, so one failure would hang the state machine until reset. A `case` must cover every state, so Neo names the one that's missing.
 
 ```neo
-module FullFlag(depth: Pos, t: Timing)
-where depth: depth >= 2 {
-  input count(t): Int(clog2(depth)),
-  output full(t): Bits(1),
+enum State {
+  Idle = 0,
+  Busy = 1,
+  Done = 2,
+  Error = 3,
+}
+
+module Job(clk: Clock) {
+  input start(Dynamic(clk)): Bits(1),
+  input fail(Dynamic(clk)): Bits(1),
+  output reg state(Dynamic(clk)): State = .Idle,
 } {
-  assign full = count == depth.toInt(clog2(depth));
+  seq clk {
+    case state {
+      .Idle => { if start { state = .Busy; }; },
+      .Busy => { state = if fail { .Error } else { .Done }; },
+      .Done => { state = .Idle; },
+    };
+  }
 }
 ```
 
 <div class="neo-catch-error">
 
 ```text
-error[possible_truncated_constant]: Value `depth` may not fit in `clog2(depth)` bits.
- --> main.neo:6:26
-  |
-6 |   assign full = count == depth.toInt(clog2(depth));
-  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^
-  = note: for example, when `depth = 32`
+error[non_exhaustive_case]: Non-exhaustive `case` on enum `State`: missing variant(s) Error.
+  --> main.neo:14:5
+   |
+14 |     case state {
+   |     ^^^^^^^^^^^^
 ```
 
 </div>
@@ -115,40 +127,6 @@ error[inconsistent_conditional_assignments]: All branches of a conditional insid
    |
 12 |       Invalid => {
    |                  ^
-```
-
-</div>
-</div>
-<div class="neo-catch">
-
-### A register that powers up anywhere
-
-`armed` decides whether a button press toggles the light, but nothing resets it, so after power-up the first press may or may not count. Neo follows every register into the decisions it controls and asks for a reset value, or an explicit `noreset`.
-
-```neo
-module Toggle(clk: Clock) {
-  input press(Dynamic(clk)): Bits(1),
-  output reg light(Dynamic(clk)): Bits(1) = 0,
-} {
-  reg armed(Dynamic(clk)): Bits(1);
-  seq clk {
-    if armed && press {
-      light = !light;
-    };
-    armed = !press;
-  }
-}
-```
-
-<div class="neo-catch-error">
-
-```text
-error[unreset_control_register]: `armed` controls the `if` condition on line 7, but has no reset value.
- --> main.neo:5:3
-  |
-5 |   reg armed(Dynamic(clk)): Bits(1);
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = note: give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read
 ```
 
 </div>

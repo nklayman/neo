@@ -1,51 +1,115 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { data } from './heroCode.data.mts'
 
-// The diagnostic below is real `neo check` output for the rejected variant.
-const fixed = ref(false)
+const CHAR_MS = 35
+
+const active = ref(0)
+const phase = ref<'bug' | 'typing' | 'fixed'>('bug')
+const tabs = ref<HTMLButtonElement[]>([])
+let timer: ReturnType<typeof setTimeout> | undefined
+
+function reset() {
+  clearTimeout(timer)
+  phase.value = 'bug'
+}
+
+function select(i: number) {
+  if (i === active.value) return
+  reset()
+  active.value = i
+}
+
+function onKey(e: KeyboardEvent) {
+  const n = data.length
+  const targets: Record<string, number> = {
+    ArrowRight: (active.value + 1) % n,
+    ArrowLeft: (active.value + n - 1) % n,
+    Home: 0,
+    End: n - 1,
+  }
+  const next = targets[e.key]
+  if (next === undefined) return
+  e.preventDefault()
+  select(next)
+  tabs.value[next]?.focus()
+}
+
+function toggle() {
+  if (phase.value !== 'bug') return reset()
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    phase.value = 'fixed'
+    return
+  }
+  phase.value = 'typing'
+  timer = setTimeout(
+    () => (phase.value = 'fixed'),
+    data[active.value].typed * CHAR_MS + 150,
+  )
+}
+
+onBeforeUnmount(() => clearTimeout(timer))
 </script>
 
 <template>
-  <div class="hero-code" :class="{ 'is-fixed': fixed }">
-    <div class="choice" role="group" aria-label="Choose the delay of user">
-      <button type="button" :aria-pressed="!fixed" @click="fixed = false">
-        Reg(user)
-      </button>
-      <button type="button" :aria-pressed="fixed" @click="fixed = true">
-        Reg(user, cycles: 2)
+  <div class="hero-code" :class="`is-${phase}`" :style="{ '--char': `${CHAR_MS}ms` }">
+    <div class="tabs" role="tablist" aria-label="What Neo checks" @keydown="onKey">
+      <button
+        v-for="(ex, i) in data"
+        :id="`hero-tab-${i}`"
+        :key="ex.tab"
+        ref="tabs"
+        type="button"
+        role="tab"
+        :aria-selected="i === active"
+        :aria-controls="`hero-panel-${i}`"
+        :tabindex="i === active ? 0 : -1"
+        @click="select(i)"
+      >
+        {{ ex.tab }}
       </button>
     </div>
 
-    <div class="source" tabindex="0" role="region" aria-label="Neo source code">
-      <div class="source-inner">
-        <div v-html="fixed ? data.accepted : data.rejected" />
-        <span v-if="!fixed" class="underline" aria-hidden="true" />
+    <!-- Panels share one grid cell, so switching never moves the page -->
+    <div class="stack">
+      <div
+        v-for="(ex, i) in data"
+        :id="`hero-panel-${i}`"
+        :key="ex.tab"
+        class="panel"
+        :class="{ hidden: i !== active }"
+        role="tabpanel"
+        :aria-labelledby="`hero-tab-${i}`"
+      >
+        <div class="source" tabindex="0" role="region" aria-label="Neo source code">
+          <div class="source-inner" v-html="ex.html" />
+        </div>
+
+        <div class="diagnostic">
+          <div class="stack">
+            <div :class="{ hidden: phase === 'fixed' }">
+              <p class="diagnostic-title">{{ ex.error }}</p>
+              <p v-for="line in ex.message" :key="line">{{ line }}</p>
+            </div>
+            <div :class="{ hidden: phase !== 'fixed' }">
+              <p class="diagnostic-title">No errors</p>
+            </div>
+          </div>
+          <button type="button" class="fix" @click="toggle">
+            {{ phase === 'bug' ? 'Fix it' : 'Undo' }}
+          </button>
+        </div>
+
+        <div class="stack explanation">
+          <p :class="{ hidden: phase === 'fixed' }">{{ ex.bug }}</p>
+          <p :class="{ hidden: phase !== 'fixed' }">{{ ex.fix }}</p>
+        </div>
       </div>
     </div>
 
-    <!-- Both results share one grid cell so switching never moves the page -->
-    <div class="results" aria-live="polite">
-      <div class="result" :class="{ hidden: fixed }">
-        <div class="diagnostic">
-          <p class="diagnostic-title">error[timing_mismatch]</p>
-          <p>Expected timing `t + 2`, but got `t + 1`.</p>
-        </div>
-        <p class="explanation">
-          You added a pipeline stage to the multiplier, but not to
-          the user ID. It passes tests that send one request at a time. Under
-          back-to-back traffic, every user gets someone else's result.
-        </p>
-      </div>
-      <div class="result" :class="{ hidden: !fixed }">
-        <div class="diagnostic">
-          <p class="diagnostic-title">No errors</p>
-        </div>
-        <p class="explanation">
-          The user ID is now delayed by the same two cycles as the product, so each result stays with the user who asked for it.
-        </p>
-      </div>
-    </div>
+    <p class="visually-hidden" role="status">
+      {{ phase === 'fixed' ? 'No errors' : '' }}
+    </p>
   </div>
 </template>
 
@@ -53,6 +117,7 @@ const fixed = ref(false)
 .hero-code {
   --state: var(--vp-c-danger-1);
   --state-soft: var(--vp-c-danger-soft);
+  position: relative;
   width: 100%;
   overflow: hidden;
   border: 1px solid var(--vp-c-divider);
@@ -66,44 +131,65 @@ const fixed = ref(false)
   --state-soft: var(--vp-c-green-soft);
 }
 
-.choice {
+.tabs {
   display: flex;
   gap: 24px;
   padding: 0 20px;
+  overflow-x: auto;
   border-bottom: 1px solid var(--vp-c-divider);
 }
 
-.choice button {
-  margin-bottom: -1px;
+.tabs button {
+  flex: none;
   padding: 10px 0;
   border-bottom: 2px solid transparent;
-  font-family: var(--vp-font-family-mono);
-  font-size: 13px;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--vp-c-text-2);
 }
 
-.choice button:hover {
+.tabs button:hover {
   color: var(--vp-c-text-1);
 }
 
-.choice button[aria-pressed='true'] {
-  border-bottom-color: var(--state);
+.tabs button[aria-selected='true'] {
+  border-bottom-color: var(--vp-c-brand-1);
   color: var(--vp-c-text-1);
 }
 
-.choice button:focus-visible,
-.source:focus-visible {
+.tabs button:focus-visible,
+.source:focus-visible,
+.fix:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: -2px;
 }
 
+.stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.stack > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.hidden {
+  visibility: hidden;
+}
+
 .source {
+  flex-grow: 1;
   overflow-x: auto;
   padding: 18px 20px;
 }
 
 .source-inner {
-  position: relative;
   width: max-content;
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
@@ -127,34 +213,42 @@ const fixed = ref(false)
   color: var(--shiki-dark);
 }
 
-/* Sits under `Reg(user)`: line 9, column 24, 9 characters */
-.underline {
-  position: absolute;
-  top: calc(9 * 24px - 3px);
-  left: 23ch;
-  width: 9ch;
-  border-bottom: 2px solid var(--state);
+/* Span the compiler reports */
+.source-inner :deep(.err) {
+  border-bottom: 2px solid var(--vp-c-danger-1);
 }
 
-.results {
-  display: grid;
-  border-top: 1px solid var(--vp-c-divider);
+.is-fixed .source-inner :deep(.err) {
+  border-bottom-color: transparent;
 }
 
-.result {
-  grid-area: 1 / 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+/* Text the fix inserts, revealed one character at a time */
+.is-bug .source-inner :deep(.ins) {
+  display: none;
 }
 
-.result.hidden {
-  visibility: hidden;
+.is-typing .source-inner :deep(.ins) {
+  animation: hero-type 1ms step-end calc(var(--i) * var(--char)) backwards;
+}
+
+.is-fixed .source-inner :deep(.ins) {
+  background: var(--vp-c-green-soft);
+}
+
+@keyframes hero-type {
+  from {
+    font-size: 0;
+  }
 }
 
 /* Compiler output: monospace on the result color */
 .diagnostic {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
   padding: 14px 20px;
+  border-top: 1px solid var(--vp-c-divider);
   background: var(--state-soft);
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
@@ -163,14 +257,35 @@ const fixed = ref(false)
   color: var(--vp-c-text-1);
 }
 
+.diagnostic .stack {
+  flex: 1;
+  min-width: 0;
+}
+
 .diagnostic-title {
   font-weight: 600;
   color: var(--state);
 }
 
+.fix {
+  flex: none;
+  min-width: 72px;
+  padding: 4px 12px;
+  border: 1px solid var(--state);
+  border-radius: 6px;
+  background: var(--vp-c-bg);
+  font-family: var(--vp-font-family-base);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--vp-c-text-1);
+}
+
+.fix:hover {
+  color: var(--state);
+}
+
 /* Our commentary: body text on the page color */
 .explanation {
-  flex-grow: 1;
   padding: 14px 20px 16px;
   border-top: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg);
