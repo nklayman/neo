@@ -1,8 +1,10 @@
-# Static Verification
+# Static Validation
 
 Neo checks every `enum`, `struct`, `union`, `interface`, and `module` at compile time, using the [Z3](https://github.com/Z3Prover/z3) SMT solver to reason about parameters.
 
 If a declaration passes `neo check` with no errors, **every** valid instantiation of it is well-typed, in bounds, latch-free, driven at most once per signal, and correct with respect to timing and clock domains.
+
+Neo does not check that a module computes the right result. Use simulation or formal verification for that.
 
 ## What Neo Checks
 

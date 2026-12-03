@@ -1,6 +1,6 @@
 # Code Generation
 
-When verification passes with no errors, `neo build` specializes your parameterized design and emits the chosen output format. See [`neo build`](/guide/installation#neo-build) for command-line options.
+When validation passes with no errors, `neo build` specializes your parameterized design and emits the chosen output format. See [`neo build`](/guide/installation#neo-build) for command-line options.
 
 ## Specialization & Lowering
 

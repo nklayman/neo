@@ -1,6 +1,6 @@
 # neo
 
-`neo` is a statically-checked hardware description language with symbolic Z3 parameter, bit-width, and pipeline-timing verification. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), or **ROHD** `ExternalSystemVerilogModule` interop stubs, and ships an integrated **LSP server**.
+`neo` is a statically-checked hardware description language with symbolic Z3 parameter, bit-width, and pipeline-timing validation. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), or **ROHD** `ExternalSystemVerilogModule` interop stubs, and ships an integrated **LSP server**.
 
 ## Prerequisites
 - Rust toolchain (`cargo` / `rustc`)

@@ -427,7 +427,7 @@ onBeforeUnmount(() => {
       <p class="neo-pg-subheading">
         Explore examples and inspect generated SystemVerilog, FIRRTL, or HW-IR
         side by side. Enable the live compiler &amp; LSP to edit code with
-        real-time verification, hover types, and autocomplete.
+        real-time validation, hover types, and autocomplete.
       </p>
     </div>
 
@@ -550,7 +550,7 @@ onBeforeUnmount(() => {
       >
         <span>
           Showing pre-compiled output for the unmodified example. Click
-          <strong>Enable Live Compiler &amp; LSP</strong> above to verify and
+          <strong>Enable Live Compiler &amp; LSP</strong> above to check and
           compile your edits.
         </span>
       </div>
@@ -635,7 +635,7 @@ onBeforeUnmount(() => {
             />
             <div v-if="compileErrorText" class="neo-pg-diagnostics-panel">
               <div class="neo-pg-diagnostics-title">
-                Compiler &amp; Verification Diagnostics
+                Compiler &amp; Validation Diagnostics
               </div>
               <pre class="neo-pg-diagnostics-pre">{{ compileErrorText }}</pre>
             </div>

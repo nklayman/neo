@@ -55,7 +55,7 @@ neo init [path] [--force]
 
 ### `neo check`
 
-Verify a file or project without generating hardware output. See [Static Verification](/language-reference/verification) for the full list of checks.
+Validate a file or project without generating hardware output. See [Static Validation](/language-reference/verification) for the full list of checks.
 
 ```bash
 neo check [path] [options]
@@ -76,7 +76,7 @@ Options shared by `neo check` and `neo build`:
 
 ### `neo build`
 
-Verify a design and, if there are no errors, compile it to hardware output:
+Validate a design and, if there are no errors, compile it to hardware output:
 
 ```bash
 neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-files] [options]

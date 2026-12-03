@@ -23,7 +23,7 @@ const examples = [
     fix: 'The user ID is now delayed by the same two cycles as the product, so each result stays with the user who asked for it.',
   },
   {
-    tab: 'Symbolic verification',
+    tab: 'Symbolic validation',
     source: `module FullFlag(depth: Pos, t: Timing)
 where depth: depth >= 2 {
   input count(t): Int(clog2(depth[[ + 1]])),

@@ -54,7 +54,7 @@ export default defineConfig({
             { text: 'Introduction', link: '/language-reference/' },
             { text: 'Compilation Overview', link: '/language-reference/compilation' },
             { text: 'Type System', link: '/language-reference/type-system' },
-            { text: 'Static Verification', link: '/language-reference/verification' },
+            { text: 'Static Validation', link: '/language-reference/verification' },
             { text: 'Code Generation', link: '/language-reference/code-generation' },
             { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
             { text: 'Registers & Resets', link: '/language-reference/registers-and-resets' },
