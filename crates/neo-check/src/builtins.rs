@@ -674,11 +674,28 @@ impl Checker<'_> {
         }) {
             return MetaVal::Invalid;
         }
-        if let Some(v) = value.as_i64()
-            && v > 0
-        {
-            let req = (64 - (v as u64).leading_zeros()) as i64;
-            self.warn_if_truncated(v as u128, req, &w, call_span);
+        // Literals can exceed `i64`, so read the numeral itself rather than `as_i64`.
+        if let Ok(v) = value.to_smtlib().parse::<u128>() {
+            let req = (128 - v.leading_zeros()) as i64;
+            self.warn_if_truncated(v, req, &w, call_span);
+        } else {
+            let fits = match w.as_i64() {
+                // Exact linear bound for a concrete width.
+                Some(cw) if (0..128).contains(&cw) => {
+                    value.lt(&self.ctx.int_val_u128(1u128 << cw))
+                }
+                // `value < 2^w` is exactly `clog2(value + 1) <= w`, which stays within the
+                // axiomatized `clog2` rather than introducing a symbolic power of two.
+                _ => self
+                    .clog2_with_axioms(&value.add(&self.ctx.int_val(1)))
+                    .le(&w),
+            };
+            self.require_valid(
+                &fits,
+                call_span,
+                "possible_truncated_constant",
+                || format!("Value `{value}` may not fit in `{w}` bits."),
+            );
         }
         let const_val = value.as_i64().filter(|&v| v >= 0).map(|v| {
             let u = v as u128;

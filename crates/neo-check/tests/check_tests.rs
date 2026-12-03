@@ -635,6 +635,47 @@ module SymTruncOk(w: Pos) where w: w >= 8 {
         sym_trunc_ok.diagnostics
     );
 
+    // `toInt` / `toBits` of a symbolic value must be proven to fit for every parameter value.
+    let conversion = |params: &str, value: &str, method: &str, ty: &str, width: &str| {
+        check_single(&format!(
+            "module M({params}) {{\n  output out: {ty}({width}),\n}} {{\n  assign out = {value}.{method}({width});\n}}\n"
+        ))
+    };
+    for (method, ty) in [("toInt", "Int"), ("toBits", "Bits")] {
+        for (params, value, width) in [
+            ("n: UInt, w: Pos", "n", "w"),
+            ("n: Pos", "n", "clog2(n)"),
+            ("n: UInt", "n", "8"),
+        ] {
+            let res = conversion(params, value, method, ty, width);
+            assert_eq!(
+                error_codes(&res),
+                vec!["possible_truncated_constant"],
+                "{value}.{method}({width}): {:?}",
+                res.diagnostics
+            );
+        }
+        for (params, value, width) in [
+            ("n: UInt", "n", "clog2(n + 1)"),
+            ("n: Pos", "(n - 1)", "clog2(n)"),
+            ("n: UInt", "n", "n"),
+            ("w: Pos", "1", "w"),
+        ] {
+            let res = conversion(params, value, method, ty, width);
+            assert!(
+                error_codes(&res).is_empty(),
+                "{value}.{method}({width}): {:?}",
+                res.diagnostics
+            );
+        }
+    }
+    for (bound, fits) in [(255, true), (256, false)] {
+        let res = check_single(&format!(
+            "module M(n: UInt) where n: n <= {bound} {{\n  output out: Int(8),\n}} {{\n  assign out = n.toInt(8);\n}}\n"
+        ));
+        assert_eq!(error_codes(&res).is_empty(), fits, "{:?}", res.diagnostics);
+    }
+
     // Hardware division / modulo by constant zero is rejected; non-zero and runtime divisors pass.
     let hw_div_zero = check_single(
         r#"
