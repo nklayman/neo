@@ -4,8 +4,7 @@ layout: home
 
 hero:
   name: "Neo"
-  text: "<div>A modern HDL for building hardware you can trust</div>"
-  tagline: Neo checks every parameter value, pipeline stage, and clock domain at compile time, then emits clean SystemVerilog.
+  tagline: A modern HDL for building hardware you can trust
   actions:
     - theme: brand
       text: Get Started
@@ -16,6 +15,8 @@ hero:
     - theme: alt
       text: View on GitHub
       link: https://github.com/nklayman/neo
+
+heroDetails: Neo checks pipeline timing, clock domains, and register resets as you write, and uses symbolic verification to check parameterized modules for every valid parameter value. Verified designs compile to readable SystemVerilog or FIRRTL for the tools you already use.
 
 features:
   - title: Verified for every parameter
@@ -46,37 +47,9 @@ features:
 
 ## Bugs Neo catches before you simulate
 
-Parameterized hardware hides bugs that only some configurations trigger, and pipeline timing usually lives in comments. Neo makes both part of the language. Every error below is real compiler output.
+Pipeline timing, handshakes, resets, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
 
 <div class="neo-catch-grid">
-<div class="neo-catch">
-
-### A configuration nobody tested
-
-`len` is a `UInt`, so it can be `0`, and then `len - 1` underflows. Neo reports this in the module itself, even if every current instance uses a nonzero length. Declaring `len: Pos` fixes it.
-
-```neo
-module Last(T: LogicType, len: UInt, t: Timing) {
-  input data(t): Array(T, len),
-  output last(t): T,
-} {
-  assign last = data[len - 1];
-}
-```
-
-<div class="neo-catch-error">
-
-```text
-error[uint_underflow]: `UInt` subtraction `len - 1` may underflow below 0.
- --> main.neo:5:22
-  |
-5 |   assign last = data[len - 1];
-  |                      ^^^^^^^
-  = note: for example, when `len = 0`
-```
-
-</div>
-</div>
 <div class="neo-catch">
 
 ### Values from different pipeline stages
@@ -219,8 +192,28 @@ error[clock_domain_mismatch]: Clock domain mismatch: target expects clock domain
 </div>
 </div>
 
-## Learn More
+## Learn more
 
-- **[Guide](/guide/)**: install Neo and learn the language one feature at a time.
-- **[Comparison With Other HDLs](/guide/comparison)**: how Neo relates to SystemVerilog, Chisel, ROHD, and Filament.
-- **[Language Reference](/language-reference/)**: exact rules, bit layouts, and the complete list of checks.
+<div class="neo-learn-grid">
+<div>
+
+[Guide](/guide/)
+
+Install Neo and learn the language one feature at a time.
+
+</div>
+<div>
+
+[Comparison with other HDLs](/guide/comparison)
+
+How Neo relates to SystemVerilog, Chisel, ROHD, and Filament.
+
+</div>
+<div>
+
+[Language reference](/language-reference/)
+
+Exact rules, bit layouts, and the complete list of checks.
+
+</div>
+</div>

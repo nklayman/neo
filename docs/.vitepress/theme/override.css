@@ -1,54 +1,165 @@
-/* Hero: brand gradient on the "Neo" name */
+/* Brand: teal, kept clear of the red/green used for check results */
 :root {
+  --vp-c-brand-1: #0b6670;
+  --vp-c-brand-2: #0d7782;
+  --vp-c-brand-3: #0b6670;
+  --vp-c-brand-soft: rgba(11, 102, 112, 0.12);
   --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, var(--vp-c-brand-1) 30%, var(--vp-c-brand-3));
+  --vp-home-hero-name-background: linear-gradient(120deg, #0b6670, #1a8d99);
 }
 
-/* Hero: the headline is long, so shrink it relative to the default size */
-div.VPHero span.text>div {
-  display: inline-block;
-  font-size: 0.6em;
-  line-height: 1em;
-  margin-top: 0.2em;
-  max-width: 80%;
+.dark {
+  --vp-c-brand-1: #6cc9d2;
+  --vp-c-brand-2: #4eb3bd;
+  --vp-button-brand-hover-bg: #0b6670;
+  --vp-c-brand-3: #0d7782;
+  --vp-c-brand-soft: rgba(108, 201, 210, 0.16);
+  --vp-home-hero-name-background: linear-gradient(120deg, #6cc9d2, #a9e2e7);
 }
 
-/* Home page: "Bugs Neo catches" section */
-.neo-catch-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 24px;
-  margin-top: 24px;
+/* Hero: text beside the code panel; stacked, text first, on small screens */
+.Layout .VPHome .VPHero.has-image .container {
+  gap: 48px;
+  text-align: left;
+}
+
+.Layout .VPHome .VPHero.has-image .main {
+  order: 1;
+  min-width: 0;
+}
+
+.Layout .VPHome .VPHero.has-image .name,
+.Layout .VPHome .VPHero.has-image .tagline {
+  margin: 0;
+}
+
+.Layout .VPHome .VPHero.has-image .actions {
+  justify-content: flex-start;
+}
+
+.Layout .VPHome .VPHero.has-image .image {
+  order: 2;
+  min-width: 0;
+  margin: 0;
+}
+
+.Layout .VPHome .VPHero.has-image .image-container {
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+  margin: 0;
+  transform: none;
+}
+
+.Layout .VPHome .VPHero .image-bg {
+  display: none;
+}
+
+.Layout .VPHome .VPHero .main .tagline {
+  max-width: 20em;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--vp-c-text-1);
+  text-wrap: balance;
 }
 
 @media (min-width: 960px) {
-  .neo-catch-grid {
-    grid-template-columns: 1fr 1fr;
+  .Layout .VPHome .VPHero.has-image .container {
+    align-items: center;
+  }
+
+  .Layout .VPHome .VPHero.has-image .main,
+  .Layout .VPHome .VPHero.has-image .image {
+    flex: 1 1 0;
+    width: auto;
+    min-height: 0;
+  }
+
+  .Layout .VPHome .VPHero .main .tagline {
+    font-size: 28px;
+    letter-spacing: -0.01em;
   }
 }
 
+.neo-hero-details {
+  margin: 24px 0 0;
+  max-width: 62ch;
+  font-size: 16px;
+  line-height: 1.65;
+  color: var(--vp-c-text-2);
+}
+
+/* Home page: features as an open list; the default cards are all one weight */
+.Layout .VPHome .VPFeature.VPLink,
+.Layout .VPHome .VPFeature.VPLink:hover {
+  border-color: transparent;
+  background-color: transparent;
+}
+
+.Layout .VPHome .VPFeature .box {
+  padding: 16px 0;
+}
+
+.Layout .VPHome .VPFeature.VPLink:hover .title {
+  color: var(--vp-c-brand-1);
+}
+
+.Layout .VPHome .VPFeature.VPLink:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 8px;
+}
+
+/* Home page: "Bugs Neo catches", one row per bug: explanation, then evidence */
 .neo-catch {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 4px 24px 20px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
-  background-color: var(--vp-c-bg-soft);
+  padding: 32px 0;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+.neo-catch-grid {
+  margin-top: 32px;
 }
 
 .vp-doc .neo-catch h3 {
-  margin-top: 16px;
+  margin-top: 0;
 }
 
 .vp-doc .neo-catch div[class*='language-'] {
   margin: 12px 0 0;
 }
 
-/* Push the error block to the bottom so paired cards line up */
-.neo-catch-error {
-  margin-top: auto;
-  padding-top: 12px;
+@media (max-width: 639px) {
+  .vp-doc .neo-catch div[class*='language-'] {
+    border-radius: 8px;
+  }
+}
+
+@media (min-width: 960px) {
+  .neo-catch {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 7fr);
+    grid-template-rows: auto auto 1fr;
+    column-gap: 48px;
+  }
+
+  .vp-doc .neo-catch > h3,
+  .vp-doc .neo-catch > p {
+    grid-column: 1;
+  }
+
+  .vp-doc .neo-catch > div {
+    grid-column: 2;
+  }
+
+  .vp-doc .neo-catch > div[class*='language-'] {
+    grid-row: 1 / span 3;
+    margin-top: 0;
+  }
+
+  .neo-catch > .neo-catch-error {
+    grid-row: 4;
+  }
 }
 
 .vp-doc .neo-catch-error div[class*='language-'] {
@@ -64,4 +175,26 @@ div.VPHero span.text>div {
 
 .vp-doc .neo-catch-error div[class*='language-'] > span.lang {
   display: none;
+}
+
+/* Home page: "Learn more" links */
+.neo-learn-grid {
+  display: grid;
+  gap: 24px 48px;
+  margin-top: 24px;
+}
+
+.neo-learn-grid a {
+  font-size: 18px;
+}
+
+.vp-doc .neo-learn-grid p {
+  margin: 4px 0 0;
+  color: var(--vp-c-text-2);
+}
+
+@media (min-width: 768px) {
+  .neo-learn-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
 }

@@ -1,13 +1,27 @@
-import { h } from 'vue'
+import { defineComponent, h } from 'vue'
+import { useData } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import NeoPlayground from '../playground/NeoPlayground.vue'
+import HeroCode from './HeroCode.vue'
 import './override.css'
+
+const Layout = defineComponent({
+  name: 'NeoLayout',
+  setup() {
+    const { frontmatter } = useData()
+    return () =>
+      h(DefaultTheme.Layout, null, {
+        'home-hero-actions-after': () =>
+          frontmatter.value.heroDetails
+            ? h('p', { class: 'neo-hero-details' }, frontmatter.value.heroDetails)
+            : null,
+        'home-hero-image': () => h(HeroCode),
+        'home-features-after': () => h(NeoPlayground),
+      })
+  },
+})
 
 export default {
   extends: DefaultTheme,
-  Layout() {
-    return h(DefaultTheme.Layout, null, {
-      'home-features-after': () => h(NeoPlayground),
-    })
-  },
+  Layout,
 }
