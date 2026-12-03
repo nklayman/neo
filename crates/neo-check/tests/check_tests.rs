@@ -4571,3 +4571,41 @@ module M(clk: Clock) {
     });
     assert!(has_invalid_hover, "expected implied `.Invalid` reset in reg hover: {:?}", checked.hovers);
 }
+
+#[test]
+fn reg_cycles_advances_timing_by_cycles() {
+    let ok = check_single(
+        r#"
+module M(n: Pos, t: Timing, clk: Clock) {
+  input a(t): Int(8),
+  input d(Dynamic(clk)): Int(8),
+  output two(t + 2): Int(8),
+  output many(t + n): Int(8),
+  output more(t + n + 1): Int(8),
+  output rst(t + 3): Int(8),
+  output dy(Dynamic(clk)): Int(8),
+} {
+  assign two = Reg(a, cycles: 2);
+  assign many = Reg(a, cycles: n);
+  assign more = Reg(Reg(a, cycles: n));
+  assign rst = Reg(a, reset: 0#8, cycles: 3);
+  assign dy = Reg(d, cycles: 2);
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    for (arg, code) in [
+        ("cycles: 2", "timing_mismatch"),
+        ("cycles: 0", "argument_invariant_error"),
+        ("cycles: n", "argument_invariant_error"),
+        ("cycles: a", "type_mismatch"),
+        ("cycles: 1, cycles: 1", "invalid_reg_argument"),
+        ("2", "invalid_reg_argument"),
+    ] {
+        let bad = check_single(&format!(
+            "module M(n: UInt, t: Timing) {{ input a(t): Int(8), output y(t + 1): Int(8), }} {{ assign y = Reg(a, {arg}); }}"
+        ));
+        assert_eq!(error_codes(&bad), vec![code], "{arg}: {:?}", bad.diagnostics);
+    }
+}

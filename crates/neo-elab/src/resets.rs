@@ -14,6 +14,9 @@ use crate::builder::ModuleBuilder;
 use crate::value::{ElabType, Scope};
 use crate::Elaborator;
 
+/// Longest register chain one `Reg(x, cycles: n)` can create.
+const MAX_REG_CYCLES: u32 = 4096;
+
 impl Elaborator<'_> {
     /// Reset statements for register `sig` of type `ty`, or none if its clock has no reset.
     #[allow(clippy::too_many_arguments)]
@@ -85,6 +88,35 @@ impl Elaborator<'_> {
                 rhs: Expr::Const(bits),
             })
             .collect()
+    }
+
+    /// Number of registers in a `Reg(x, cycles: n)` chain, given its arguments after `x`.
+    #[inline(never)]
+    pub(crate) fn reg_cycles(
+        &mut self,
+        extra_args: &[AstExpr],
+        span: Span,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) -> Option<u32> {
+        let Some(expr) = extra_args.iter().find_map(|a| match a {
+            AstExpr::NamedArg { name, value, .. } if name.name == "cycles" => Some(value),
+            _ => None,
+        }) else {
+            return Some(1);
+        };
+        let n = self.eval_uint(expr, scope, Some(builder))?;
+        match u32::try_from(n) {
+            Ok(n) if (1..=MAX_REG_CYCLES).contains(&n) => Some(n),
+            _ => {
+                self.emit_error(
+                    "elab_invalid_reg_cycles",
+                    span,
+                    format!("`Reg` cycles must be between 1 and {MAX_REG_CYCLES}, got `{n}`."),
+                );
+                None
+            }
+        }
     }
 
     /// Records the reset of an anonymous `Reg(x, reset: v)` / `Reg(x, noreset)` / `Reg(x)`

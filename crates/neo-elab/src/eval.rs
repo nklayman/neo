@@ -1949,24 +1949,31 @@ impl<'a> Elaborator<'a> {
                     );
                     return Val::Invalid;
                 };
-                let reg_id = b.add_temp_reg("_reg_", v.ty.to_hw_type());
-                b.set_signal_clock(reg_id, &clock_port);
-                self.plan_anon_reg_reset(reg_id, &v.ty, &clock_port, &args[1..], span, scope, b);
-                b.push_seq_block(
-                    &clock_port,
-                    ClockEdge::Posedge,
-                    vec![Stmt::Assign {
-                        lhs: LValue::Whole { signal: reg_id },
-                        rhs: v.expr,
-                    }],
-                );
-                Val::HwExpr(HwExpr::rvalue(
-                    Expr::Signal {
+                let Some(cycles) = self.reg_cycles(&args[1..], span, scope, b) else {
+                    return Val::Invalid;
+                };
+                // One register per cycle, each fed by the previous one and reset the same way.
+                let mut out = v.expr;
+                for _ in 0..cycles {
+                    let reg_id = b.add_temp_reg("_reg_", v.ty.to_hw_type());
+                    b.set_signal_clock(reg_id, &clock_port);
+                    self.plan_anon_reg_reset(
+                        reg_id, &v.ty, &clock_port, &args[1..], span, scope, b,
+                    );
+                    b.push_seq_block(
+                        &clock_port,
+                        ClockEdge::Posedge,
+                        vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: reg_id },
+                            rhs: out,
+                        }],
+                    );
+                    out = Expr::Signal {
                         id: reg_id,
                         width: w,
-                    },
-                    v.ty,
-                ))
+                    };
+                }
+                Val::HwExpr(HwExpr::rvalue(out, v.ty))
             }
             Builtin::Connect => {
                 if args.len() != 2 {

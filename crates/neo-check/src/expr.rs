@@ -87,7 +87,7 @@ impl Checker<'_> {
                 self.emit_error(
                     "unexpected_named_argument",
                     *span,
-                    "Named arguments are only allowed in `Reg(x, reset: v)` and `@top` clock parameters.",
+                    "Named arguments are only allowed in `Reg(x, cycles: n, reset: v)` and `@top` clock parameters.",
                 );
                 MetaVal::Invalid
             }

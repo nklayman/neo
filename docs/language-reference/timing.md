@@ -66,7 +66,7 @@ Registers are the only way to move a value to a later cycle:
 
 - `seq c { ... }` is a block of registers clocked by `c`, where `c` is any `Clock` expression, such as `seq clk { ... }` or `seq t.clock { ... }`. Only registers (declared with `reg` or `output reg`, see [Registers & Resets](/language-reference/registers-and-resets)) can be assigned in it. Assigning to a register adds one cycle: a `t` value drives a `t + 1` target. (`Constant` and `Dynamic` values stay `Constant` and `Dynamic`.) Every value read or written inside the block must be on `c`.
 - A `logic` declared *inside* a `seq` block is a combinational temporary and does **not** add a cycle.
-- `Reg(x)` registers `x` on `x`'s own clock, so its result is one cycle later than `x`. `Reg` of a constant is an error, because a constant has no clock. `Reg(x, reset: v)` and `Reg(x, noreset)` set its reset.
+- `Reg(x)` registers `x` on `x`'s own clock, so its result is one cycle later than `x`. `Reg` of a constant is an error, because a constant has no clock. `Reg(x, cycles: n)` delays it by `n` cycles instead. `Reg(x, reset: v)` and `Reg(x, noreset)` set its reset.
 
 ```neo
 @top

@@ -739,8 +739,8 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
             "a value that may change on any cycle of `clk`".to_string(),
         ),
         BuiltinKind::Reg => (
-            "Reg(x[, reset: v | noreset]) -> LogicVal".to_string(),
-            "1-cycle register delay on the clock of `x`".to_string(),
+            "Reg(x[, cycles: n][, reset: v | noreset]) -> LogicVal".to_string(),
+            "`cycles` (default 1) register delay on the clock of `x`".to_string(),
         ),
         BuiltinKind::Connect => (
             "connect(a, b)".to_string(),

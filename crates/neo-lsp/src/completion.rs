@@ -36,7 +36,7 @@ const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
     ("Timing", CompletionKind::Type, "Timing(clk: Clock)"),
     ("Dynamic", CompletionKind::Function, "Dynamic(clk: Clock) -> Timing"),
     ("clog2", CompletionKind::Function, "clog2(n: Pos) -> UInt"),
-    ("Reg", CompletionKind::Function, "Reg(x) -> 1-cycle register"),
+    ("Reg", CompletionKind::Function, "Reg(x, cycles: n) -> register delay (1 cycle by default)"),
     ("connect", CompletionKind::Function, "connect(a, b)"),
     ("true", CompletionKind::Keyword, "Bool literal"),
     ("false", CompletionKind::Keyword, "Bool literal"),

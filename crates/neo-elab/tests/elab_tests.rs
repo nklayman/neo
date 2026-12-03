@@ -1533,3 +1533,43 @@ module Top(clk_a: Clock, clk_b: Clock) {
     assert_eq!(clock_of(qa_reg_id), Some(clk_a_id), "pipe(a) must be clocked by clk_a");
     assert_eq!(clock_of(qb_reg_id), Some(clk_b_id), "pipe(b) must be clocked by clk_b");
 }
+
+#[test]
+fn reg_cycles_elaborates_one_register_per_cycle() {
+    let design = elaborate_ok(
+        r#"
+module Delay(n: Pos, t: Timing) {
+  input a(t): Int(8),
+  output y(t + n): Int(8),
+} {
+  assign y = Reg(a, cycles: n, reset: 5#8);
+}
+
+@top
+module Top(clk: Clock(reset: sync)) {
+  input a(Dynamic(clk)): Int(8),
+  output y1(Dynamic(clk)): Int(8),
+  output y3(Dynamic(clk)): Int(8),
+  output d(Dynamic(clk)): Int(8),
+} {
+  mod d1 = Delay(1, Timing(clk));
+  mod d3 = Delay(3, Timing(clk));
+  assign {
+    d1.a = 1#8;
+    d3.a = 2#8;
+    y1 = d1.y;
+    y3 = d3.y;
+    d = Reg(a, cycles: 2);
+  }
+}
+"#,
+    );
+    let (sv, _, _) = assert_full_pipeline(&design);
+    // Every stage is reset: 1 + 3 registers in the two `Delay`s, none in `Top`.
+    assert_eq!(sv.matches("<= 8'b00000101;").count(), 4, "{sv}");
+    let count = |m: &str| {
+        let m = design.modules.iter().find(|x| x.name == m).unwrap();
+        m.signals.iter().filter(|s| s.kind == neo_ir::SignalKind::Reg).count()
+    };
+    assert_eq!(count("Top"), 2, "{sv}");
+}

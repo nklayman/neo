@@ -356,14 +356,20 @@ impl Checker<'_> {
             self.emit_error(
                 "argument_count_mismatch",
                 call_span,
-                "`Reg` expects a value: `Reg(x)`, `Reg(x, reset: v)`, or `Reg(x, noreset)`.",
+                "`Reg` expects a value: `Reg(x)`, optionally with `cycles: n` and `reset: v` or `noreset`.",
             );
             return MetaVal::Invalid;
         }
         let mut reset_expr: Option<&Expr> = None;
         let mut noreset = false;
+        let mut cycles_expr: Option<&Expr> = None;
         for a in &args[1..] {
             match a {
+                Expr::NamedArg { name, value, .. }
+                    if name.name == "cycles" && cycles_expr.is_none() =>
+                {
+                    cycles_expr = Some(value);
+                }
                 Expr::NamedArg { name, value, .. } if name.name == "reset" && reset_expr.is_none() => {
                     reset_expr = Some(value);
                 }
@@ -372,7 +378,7 @@ impl Checker<'_> {
                     self.emit_error(
                         "invalid_reg_argument",
                         other.span(),
-                        "`Reg` takes a value, then optionally `reset: v` or `noreset`.",
+                        "`Reg` takes a value, then optionally `cycles: n` and `reset: v` or `noreset`.",
                     );
                 }
             }
@@ -384,6 +390,20 @@ impl Checker<'_> {
                 "A register can't have both a reset value and `noreset`.",
             );
         }
+        let one = self.ctx.int_val(1);
+        // With an invalid `cycles`, keep checking the rest of the call but poison the result's
+        // timing so that the caller doesn't see a follow-up timing error.
+        let cycles = match cycles_expr {
+            None => Some(one),
+            Some(e) => self.expect_uint_arg(e, scope).filter(|n| {
+                self.require_valid(
+                    &n.ge(&one),
+                    e.span(),
+                    "argument_invariant_error",
+                    || format!("`Reg` requires `cycles` to be at least 1, got `{n}`."),
+                )
+            }),
+        };
         // `Reg(...)` introduces a clock-edge register, breaking combinational dependency paths.
         let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
         let (val_opt, x_reads) =
@@ -434,8 +454,11 @@ impl Checker<'_> {
                 return MetaVal::Invalid;
             }
         }
-        let one = self.ctx.int_val(1);
-        MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, val.timing.add_cycles(&one)))
+        let timing = match cycles {
+            Some(n) => val.timing.add_cycles(&n),
+            None => TimingVal::Invalid,
+        };
+        MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, timing))
     }
 
     fn builtin_connect(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {

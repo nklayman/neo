@@ -20,6 +20,7 @@ logic sum(t): Int(8) = a + b;                // always a wire
 - Registered outputs are declared `output reg`: `output reg count(t + 1): Int(8) = 0#8`.
 - Registers are declared at module level, not inside blocks.
 - `Reg(x)` is an anonymous register on `x`'s clock and follows the same rules: `Reg(x)`, `Reg(x, reset: v)`, or `Reg(x, noreset)`. `Reg` of a constant is an error.
+- `Reg(x, cycles: n)` delays `x` by `n` cycles with a chain of `n` registers, so a `t` value becomes a `t + n` value. `n` is a compile-time value that must be at least 1 for every valid parameter value, and defaults to 1. A reset value or `noreset` applies to every register in the chain: `Reg(x, cycles: 3, reset: v)`. A chain can have at most 4096 registers.
 
 ```neo
 module Counter(clk: Clock) {
