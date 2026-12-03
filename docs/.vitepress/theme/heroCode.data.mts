@@ -2,12 +2,15 @@ import { createMarkdownRenderer, type SiteConfig } from 'vitepress'
 
 // Highlights the hero example at build time, with the same Shiki setup as the
 // docs' own code blocks.
-const source = (width: string) => `module FullFlag(depth: Pos, t: Timing)
-where depth: depth >= 2 {
-  input count(t): Int(${width}),
-  output full(t): Bits(1),
+const source = (user: string) => `module Multiply(t: Timing) {
+  input a(t): Int(32),
+  input b(t): Int(32),
+  input user(t): Bits(4),
+  output result(t + 2): Int(32),
+  output result_user(t + 2): Bits(4),
 } {
-  assign full = count == depth.toInt(${width});
+  assign result = Reg(a * b, cycles: 2);
+  assign result_user = ${user};
 }`
 
 interface HeroCode {
@@ -27,10 +30,13 @@ export default {
       config.site.base,
       config.logger,
     )
-    const render = (width: string) =>
-      md.render('```neo\n' + source(width) + '\n```').match(
+    const render = (user: string) =>
+      md.render('```neo\n' + source(user) + '\n```').match(
         /<pre[\s\S]*<\/pre>/,
       )![0]
-    return { rejected: render('clog2(depth)'), accepted: render('clog2(depth + 1)') }
+    return {
+      rejected: render('Reg(user)'),
+      accepted: render('Reg(user, cycles: 2)'),
+    }
   },
 }

@@ -8,12 +8,12 @@ const fixed = ref(false)
 
 <template>
   <div class="hero-code" :class="{ 'is-fixed': fixed }">
-    <div class="choice" role="group" aria-label="Choose the width of count">
+    <div class="choice" role="group" aria-label="Choose the delay of user">
       <button type="button" :aria-pressed="!fixed" @click="fixed = false">
-        clog2(depth)
+        Reg(user)
       </button>
       <button type="button" :aria-pressed="fixed" @click="fixed = true">
-        clog2(depth + 1)
+        Reg(user, cycles: 2)
       </button>
     </div>
 
@@ -28,13 +28,13 @@ const fixed = ref(false)
     <div class="results" aria-live="polite">
       <div class="result" :class="{ hidden: fixed }">
         <div class="diagnostic">
-          <p class="diagnostic-title">error[possible_truncated_constant]</p>
-          <p>Value `depth` may not fit in `clog2(depth)` bits.</p>
-          <p>note: for example, when `depth = 32`</p>
+          <p class="diagnostic-title">error[timing_mismatch]</p>
+          <p>Expected timing `t + 2`, but got `t + 1`.</p>
         </div>
         <p class="explanation">
-          At <code>depth = 32</code>, <code>count</code> is 5 bits and stops at
-          31, so it can never represent a full FIFO.
+          You added a pipeline stage to the multiplier, but not to
+          the user ID. It passes tests that send one request at a time. Under
+          back-to-back traffic, every user gets someone else's result.
         </p>
       </div>
       <div class="result" :class="{ hidden: !fixed }">
@@ -42,8 +42,7 @@ const fixed = ref(false)
           <p class="diagnostic-title">No errors</p>
         </div>
         <p class="explanation">
-          <code>count</code> can now hold every value from 0 to
-          <code>depth</code>, for every valid <code>depth</code>.
+          The user ID is now delayed by the same two cycles as the product, so each result stays with the user who asked for it.
         </p>
       </div>
     </div>
@@ -128,12 +127,12 @@ const fixed = ref(false)
   color: var(--shiki-dark);
 }
 
-/* Sits under the `depth.toInt(...)` call: line 6, column 26, 25 characters */
+/* Sits under `Reg(user)`: line 9, column 24, 9 characters */
 .underline {
   position: absolute;
-  top: calc(6 * 24px - 3px);
-  left: 25ch;
-  width: 25ch;
+  top: calc(9 * 24px - 3px);
+  left: 23ch;
+  width: 9ch;
   border-bottom: 2px solid var(--state);
 }
 
@@ -178,10 +177,5 @@ const fixed = ref(false)
   font-size: 15px;
   line-height: 1.6;
   color: var(--vp-c-text-1);
-}
-
-.explanation code {
-  font-family: var(--vp-font-family-mono);
-  font-size: 0.9em;
 }
 </style>

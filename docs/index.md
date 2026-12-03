@@ -47,35 +47,34 @@ features:
 
 ## Bugs Neo catches before you simulate
 
-Pipeline timing, handshakes, resets, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
+Parameter limits, handshakes, resets, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
 
 <div class="neo-catch-grid">
 <div class="neo-catch">
 
-### Values from different pipeline stages
+### A counter that can't count to full
 
-`product` is registered, so it's ready one cycle after `acc`. Adding them would combine data from two different inputs. Neo tracks the cycle of every signal and rejects the mismatch.
+At `depth = 32`, `count` is 5 bits and stops at 31, so it can never represent a full FIFO. Neo checks every valid `depth` before anything instantiates the module, and reports one that fails. The fix is `clog2(depth + 1)`.
 
 ```neo
-module MacStage(t: Timing) {
-  input a(t): Int(32),
-  input b(t): Int(32),
-  input acc(t): Int(32),
-  output out(t + 1): Int(32),
+module FullFlag(depth: Pos, t: Timing)
+where depth: depth >= 2 {
+  input count(t): Int(clog2(depth)),
+  output full(t): Bits(1),
 } {
-  logic product(t + 1): Int(32) = Reg(a * b);
-  assign out = product + acc;
+  assign full = count == depth.toInt(clog2(depth));
 }
 ```
 
 <div class="neo-catch-error">
 
 ```text
-error[timing_mismatch]: Incompatible timings `t + 1` and `t`.
- --> main.neo:8:16
+error[possible_truncated_constant]: Value `depth` may not fit in `clog2(depth)` bits.
+ --> main.neo:6:26
   |
-8 |   assign out = product + acc;
-  |                ^^^^^^^^^^^^^
+6 |   assign full = count == depth.toInt(clog2(depth));
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: for example, when `depth = 32`
 ```
 
 </div>
