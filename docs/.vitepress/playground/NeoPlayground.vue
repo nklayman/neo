@@ -357,6 +357,7 @@ onMounted(async () => {
     scrollbar: {
       verticalScrollbarSize: 10,
       horizontalScrollbarSize: 10,
+      alwaysConsumeMouseWheel: false,
     },
   }
 
@@ -418,6 +419,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="neo-playground-section" aria-labelledby="neo-playground-heading">
+    <div class="neo-pg-container">
     <div class="neo-pg-intro">
       <h2 id="neo-playground-heading" class="neo-pg-heading">
         Try Neo in Your Browser
@@ -647,14 +649,19 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .neo-playground-section {
-  max-width: 1152px;
-  margin: 48px auto 64px;
+  margin: 48px 0 64px;
   padding: 0 24px;
+}
+
+.neo-pg-container {
+  margin: 0 auto;
+  max-width: 1152px;
 }
 
 .neo-pg-intro {
@@ -819,7 +826,7 @@ onBeforeUnmount(() => {
 }
 
 .neo-pg-btn-brand:hover {
-  background: var(--vp-c-brand-2);
+  background: var(--vp-button-brand-hover-bg);
 }
 
 .neo-pg-btn-subtle {
