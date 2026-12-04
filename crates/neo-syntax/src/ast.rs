@@ -242,7 +242,7 @@ pub struct ModuleDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamBlock {
     pub params: Vec<ParamDecl>,
-    pub invariants: Vec<InvariantDecl>,
+    pub invariants: Vec<Expr>,
     pub span: Span,
 }
 
@@ -252,13 +252,6 @@ pub struct ParamDecl {
     pub ty: Ident,
     /// Arguments of the parameter type, e.g. `Clock(reset: async, active: low)`.
     pub ty_args: Vec<Expr>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvariantDecl {
-    pub target: Ident,
-    pub conditions: Vec<Expr>,
     pub span: Span,
 }
 

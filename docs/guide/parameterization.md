@@ -51,7 +51,7 @@ For constraints beyond `UInt` and `Pos`, add a `where` clause to a `module`, `st
 
 ```neo
 module SliceHigh(w: Pos, lo: UInt, t: Timing)
-where lo: lo < w {
+where lo < w {
   input x(t): Bits(w);
   output y(t): Bits(w - lo);
 } {
@@ -61,7 +61,7 @@ where lo: lo < w {
 
 - Inside `SliceHigh`, Neo assumes `lo < w`, so `w - lo` can't underflow and `x{w - 1 : lo}` is in bounds.
 - At every instantiation (e.g., `SliceHigh(16, 8, t)`), Neo checks that the constraint holds, and the error points back to the `where` clause if it doesn't.
-- Group several constraints on one parameter with brackets: `where lo: [lo < w, lo % 2 == 0]`.
+- List multiple constraints separated by commas: `where lo < w, lo % 2 == 0`.
 
 ## `LogicType` Parameters and `.width`
 

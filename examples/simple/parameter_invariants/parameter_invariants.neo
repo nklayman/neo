@@ -20,7 +20,7 @@ module Top(t: Timing) {
 }
 
 module Inv(a_width: Pos, b_width: Pos, total_width: Pos, t: Timing)
-  where total_width: total_width == a_width + b_width {
+  where total_width == a_width + b_width {
   input a(t): Bits(a_width);
   input b(t): Bits(b_width);
   output out(t): Bits(total_width);
@@ -35,7 +35,7 @@ module Inv2(a_width: Pos, b_width: Pos, t: Timing) {
 }
 
 interface Intf(a_width: Pos, b_width: Pos, total_width: Pos, t: Timing)
-  where total_width: total_width == a_width + b_width {
+  where total_width == a_width + b_width {
   input a(t): Bits(a_width);
   input b(t): Bits(b_width);
   output out(t): Bits(total_width);

@@ -51,7 +51,7 @@ A clock domain is a clock plus an optional reset. Modules never take separate re
   ```
 
   `reset: sync` or `reset: async` sets the kind; `active: high` (the default) or `active: low` sets polarity. Declaring a reset on a clock parameter of a non-`@top` module is an error.
-- `c.hasReset` is a compile-time `Bool`. A module that requires a reset says so with `where clk: clk.hasReset`, which is checked at every instantiation. A module can also branch on it (`if clk.hasReset { ... } else { ... }`); both branches are checked.
+- `c.hasReset` is a compile-time `Bool`. A module that requires a reset says so with `where clk.hasReset`, which is checked at every instantiation. A module can also branch on it (`if clk.hasReset { ... } else { ... }`); both branches are checked.
 - The kind and polarity only affect code generation and port names. Module bodies never see them, so a module works with any kind of reset.
 - Whoever drives the chip's reset pins is responsible for releasing an `@top` async reset in step with its clock.
 

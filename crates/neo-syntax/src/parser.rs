@@ -1278,24 +1278,7 @@ impl Parser {
         if self.take_if_keyword(Keyword::Where) {
             consumed = true;
             self.comma_separate_until(Symbol::LBrace, false, |p| {
-                let Some(target) = p.take_ident() else {
-                    return;
-                };
-                p.require_symbol(Symbol::Colon);
-                let mut conditions = Vec::new();
-                if p.take_if_symbol(Symbol::LBracket) {
-                    p.comma_separate_until(Symbol::RBracket, true, |p2| {
-                        conditions.push(p2.parse_expression());
-                    });
-                } else {
-                    conditions.push(p.parse_expression_opts(true, false, None));
-                }
-                let span = p.span_from(target.span);
-                invariants.push(InvariantDecl {
-                    target,
-                    conditions,
-                    span,
-                });
+                invariants.push(p.parse_expression_opts(true, false, None));
             });
         }
 

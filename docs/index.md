@@ -58,7 +58,7 @@ Strided bank swizzling works for every power of two (`2, 4, 8, 16, 32, …`), so
 
 ```neo
 module BankSwizzle(T: LogicType, n: Pos, t: Timing)
-where n: n >= 2 {
+where n >= 2 {
   input inp(t): Array(T, n);
   output out(t): Array(T, n);
 } {

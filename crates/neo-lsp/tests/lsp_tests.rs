@@ -1609,7 +1609,7 @@ fn lsp_skips_identical_did_change_and_coalesces_burst_and_handles_cancel() {
 fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
     let tmp = TempDir::new("lsp_symbolic_hover");
     let src = concat!(
-        "module ArrayEx(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {\n",
+        "module ArrayEx(T: LogicType, len: Pos, t: Timing) where len >= 2 {\n",
         "  input raddr(t): Bits(clog2(len));\n",
         "  output rdata(t): T;\n",
         "} {\n",

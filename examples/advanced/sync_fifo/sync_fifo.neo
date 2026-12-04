@@ -2,7 +2,7 @@
 // The pointers and occupancy count are reset with `clk`'s reset. The storage is datapath
 // state: an entry is only read after it has been written, so it needs no reset.
 pub module SyncFifo4(T: LogicType, clk: Clock)
-where clk: clk.hasReset {
+where clk.hasReset {
   consumes enq: Decoupled(T, clk);
   provides deq: Decoupled(T, clk);
   output count(Dynamic(clk)): Int(3);

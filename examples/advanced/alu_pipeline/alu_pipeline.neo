@@ -10,7 +10,7 @@ pub enum AluOp {
 }
 
 pub struct AluReq(w: Pos)
-  where w: w >= 4 {
+  where w >= 4 {
   op: AluOp,
   a: Int(w),
   b: Int(w),
@@ -27,7 +27,7 @@ pub struct AluResp(w: Pos) {
 // - Stage 1 (t -> t + 1): compute arithmetic/logic result and signed comparison.
 // - Stage 2 (t + 1 -> t + 2): compute zero flag and register final response.
 pub module PipelinedAlu(w: Pos, t: Timing)
-  where w: w >= 4 {
+  where w >= 4 {
   input req(t): AluReq(w);
   output resp(t + 2): AluResp(w);
 } {

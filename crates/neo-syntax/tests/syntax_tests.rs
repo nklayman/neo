@@ -528,7 +528,7 @@ interface Bus(t: Timing) {
 #[test]
 fn expressions_statements_and_spans() {
     let src = r#"
-module M(w: Pos) where w: [w > 0, w <= 64] {
+module M(w: Pos) where w > 0, w <= 64 {
   input dyn_in(Dynamic(clk)): Bits(w);
   input c_in;
   output out(t+1): Bits(w);
@@ -570,8 +570,7 @@ module M(w: Pos) where w: [w > 0, w <= 64] {
     let TopLevelItem::Module(m) = &parsed.ast.items[0] else {
         panic!()
     };
-    assert_eq!(m.params.invariants.len(), 1);
-    assert_eq!(m.params.invariants[0].conditions.len(), 2);
+    assert_eq!(m.params.invariants.len(), 2);
 
     // Dynamic & constant timing spans
     assert!(matches!(
@@ -1179,4 +1178,30 @@ module M(fast: Bool, t: Timing) {
         panic!("expected recovery to still produce module");
     };
     assert_eq!(bm.io.len(), 2);
+}
+
+#[test]
+fn where_clause_comma_separated_and_trailing_comma() {
+    let src = r#"
+module M(a: UInt, b: UInt)
+where
+  a >= 4,
+  a % 2 == 0,
+  b >= a,
+{} {}
+"#;
+    let parsed = parse_file(FileId(0), src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    let Some(TopLevelItem::Module(m)) = parsed.ast.find_item("M") else {
+        panic!("expected module M");
+    };
+    assert_eq!(m.params.invariants.len(), 3);
+
+    // Old `param: cond` syntax is rejected.
+    let old = parse_file(FileId(1), "module Old(w: UInt) where w: w >= 4 {} {}");
+    assert!(
+        !old.diagnostics.is_empty(),
+        "expected parse error for old `where param: cond` syntax"
+    );
 }

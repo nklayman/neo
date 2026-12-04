@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use neo_diag::{Diagnostic, Span};
 use neo_syntax::{
-    AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, InterfaceItem, ModuleIo,
-    ParamBlock, Stmt, TimingExpr,
+    AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, InterfaceItem, MatchPattern,
+    ModuleIo, ParamBlock, ParamDecl, Stmt, TimingExpr,
 };
 use neo_z3::{CheckResult, SymbolicVar, Validity};
 
@@ -946,10 +946,10 @@ impl Checker<'_> {
     ) -> (Scope, Vec<TypeArg>, Vec<HirClockPort>) {
         let mut scope = parent_scope.child();
         let mut args = Vec::with_capacity(param_block.params.len());
-        let mut param_names: HashMap<String, Span> = HashMap::new();
+        let mut param_names: HashSet<String> = HashSet::new();
 
         for param in &param_block.params {
-            if param_names.contains_key(&param.name.name) {
+            if !param_names.insert(param.name.name.clone()) {
                 self.emit_error(
                     "duplicate_declaration",
                     param.name.span,
@@ -958,7 +958,6 @@ impl Checker<'_> {
                 args.push(TypeArg::Invalid);
                 continue;
             }
-            param_names.insert(param.name.name.clone(), param.name.span);
             if param.ty.name != "Clock" && !param.ty_args.is_empty() {
                 self.emit_error(
                     "unexpected_type_arguments",
@@ -1067,7 +1066,7 @@ impl Checker<'_> {
                             "reset_on_non_top_clock",
                             param.span,
                             format!(
-                                "Resets are declared only on `@top` clock parameters. To require a reset here, write `where {0}: {0}.hasReset`.",
+                                "Resets are declared only on `@top` clock parameters. To require a reset here, write `where {0}.hasReset`.",
                                 param.name.name
                             ),
                         );
@@ -1120,7 +1119,7 @@ impl Checker<'_> {
             }
         }
 
-        // Congruence: equal clocks must agree on `hasReset` (so `where b: b == a && b.hasReset`
+        // Congruence: equal clocks must agree on `hasReset` (so `where b == a && b.hasReset`
         // propagates to `a`, and contradictory resets on equal clocks are unsatisfiable).
         let clock_vars: Vec<(&neo_z3::IntExpr, &neo_z3::BoolExpr)> = args
             .iter()
@@ -1140,39 +1139,21 @@ impl Checker<'_> {
         }
 
         // Evaluate and assume `where` invariants inside the current solver scope.
-        for inv in &param_block.invariants {
-            if let Some(&param_span) = param_names.get(&inv.target.name) {
-                self.record_ref(inv.target.span, param_span);
-                if let Some(binding) = scope.lookup(&inv.target.name) {
-                    let val = binding.val.clone();
-                    self.record_meta_val_hover(inv.target.span, &inv.target.name, &val);
+        for cond_expr in &param_block.invariants {
+            match self.eval_expr(cond_expr, &scope, None) {
+                MetaVal::Bool(b) => {
+                    self.solver.assert(&b);
                 }
-            } else {
-                self.emit_error(
-                    "unknown_identifier",
-                    inv.target.span,
-                    format!(
-                        "`where` invariant target `{}` is not a declared parameter.",
-                        inv.target.name
-                    ),
-                );
-            }
-            for cond_expr in &inv.conditions {
-                match self.eval_expr(cond_expr, &scope, None) {
-                    MetaVal::Bool(b) => {
-                        self.solver.assert(&b);
-                    }
-                    MetaVal::Invalid => {}
-                    other => {
-                        self.emit_error(
-                            "type_mismatch",
-                            cond_expr.span(),
-                            format!(
-                                "`where` invariant must evaluate to `Bool`, got `{}`.",
-                                other.kind_name()
-                            ),
-                        );
-                    }
+                MetaVal::Invalid => {}
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        cond_expr.span(),
+                        format!(
+                            "`where` invariant must evaluate to `Bool`, got `{}`.",
+                            other.kind_name()
+                        ),
+                    );
                 }
             }
         }
@@ -1183,7 +1164,7 @@ impl Checker<'_> {
             let span = param_block
                 .invariants
                 .last()
-                .map_or(param_block.span, |inv| inv.span);
+                .map_or(param_block.span, |inv| inv.span());
             self.emit_error(
                 "unsatisfiable_where_clause",
                 span,
@@ -1197,7 +1178,7 @@ impl Checker<'_> {
     }
 
     /// Merges parameter clocks that the `where` clauses prove equal
-    /// (`where tb: tb.clock == ta.clock`), so later parameters use the first parameter's clock,
+    /// (`where tb.clock == ta.clock`), so later parameters use the first parameter's clock,
     /// and returns the generated clock port of each clock parameter (§2.5).
     fn canonicalize_param_clocks(
         &mut self,
@@ -1498,39 +1479,39 @@ impl Checker<'_> {
 
         // Verify `where` invariants at the instantiation site using Z3.
         if args_valid {
-            for inv in &params.invariants {
-                for cond_expr in &inv.conditions {
-                    if let MetaVal::Bool(b) =
-                        self.with_suppressed_ide_info(|this| this.eval_expr(cond_expr, &subst_scope, None))
-                    {
-                        match self.solver.check_validity(&b) {
-                            Validity::Valid => {}
-                            Validity::Invalid => {
-                                let mut diag = Diagnostic::error(
-                                    "argument_invariant_error",
-                                    call_span,
+            for cond_expr in &params.invariants {
+                if let MetaVal::Bool(b) = self.with_suppressed_ide_info(|this| {
+                    this.eval_expr(cond_expr, &subst_scope, None)
+                }) {
+                    let diag_span = sole_referenced_param(cond_expr, &params.params)
+                        .map_or(call_span, |idx| arg_exprs[idx].span());
+                    match self.solver.check_validity(&b) {
+                        Validity::Valid => {}
+                        Validity::Invalid => {
+                            let mut diag = Diagnostic::error(
+                                "argument_invariant_error",
+                                diag_span,
+                                format!(
+                                    "Parameter invariant `{b}` on `{}` is not satisfied.",
+                                    entry.name
+                                ),
+                            )
+                            .with_related(cond_expr.span(), "invariant declared here");
+                            self.attach_counterexample(&mut diag, &b);
+                            self.diagnostics.push(diag);
+                        }
+                        Validity::Unknown => {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "solver_unknown",
+                                    diag_span,
                                     format!(
-                                        "Parameter invariant `{b}` for `{}` on `{}` is not satisfied.",
-                                        inv.target.name, entry.name
+                                        "Z3 solver could not verify parameter invariant `{b}` for `{}`.",
+                                        entry.name
                                     ),
                                 )
-                                .with_related(cond_expr.span(), "invariant declared here");
-                                self.attach_counterexample(&mut diag, &b);
-                                self.diagnostics.push(diag);
-                            }
-                            Validity::Unknown => {
-                                self.diagnostics.push(
-                                    Diagnostic::error(
-                                        "solver_unknown",
-                                        call_span,
-                                        format!(
-                                            "Z3 solver could not verify parameter invariant `{b}` for `{}`.",
-                                            entry.name
-                                        ),
-                                    )
-                                    .with_related(cond_expr.span(), "invariant declared here"),
-                                );
-                            }
+                                .with_related(cond_expr.span(), "invariant declared here"),
+                            );
                         }
                     }
                 }
@@ -4895,4 +4876,191 @@ fn subgraph_has_cycle<T>(nodes: &[usize], edges: &[(usize, usize, T)]) -> bool {
         }
     }
     false
+}
+
+/// Returns the sole parameter index referenced by `expr`, or `None` if `expr`
+/// references zero or multiple declared parameters.
+fn sole_referenced_param(expr: &Expr, params: &[ParamDecl]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut multiple = false;
+    let mut shadowed: Vec<String> = Vec::new();
+    collect_referenced_params(expr, params, &mut shadowed, &mut found, &mut multiple);
+    if multiple { None } else { found }
+}
+
+fn collect_referenced_params(
+    expr: &Expr,
+    params: &[ParamDecl],
+    shadowed: &mut Vec<String>,
+    found: &mut Option<usize>,
+    multiple: &mut bool,
+) {
+    if *multiple {
+        return;
+    }
+    let record_name = |name: &str, shadowed: &[String], found: &mut Option<usize>, multiple: &mut bool| {
+        if shadowed.iter().any(|s| s == name) {
+            return;
+        }
+        if let Some(idx) = params.iter().position(|p| p.name.name == name) {
+            match *found {
+                None => *found = Some(idx),
+                Some(prev) if prev != idx => *multiple = true,
+                Some(_) => {}
+            }
+        }
+    };
+    match expr {
+        Expr::Ident(id) => record_name(&id.name, shadowed, found, multiple),
+        Expr::Number { width, .. } => {
+            if let Some(w) = width {
+                collect_referenced_params(w, params, shadowed, found, multiple);
+            }
+        }
+        Expr::BitString { .. } | Expr::Error(_) => {}
+        Expr::Tuple { elements, .. } => {
+            for e in elements {
+                collect_referenced_params(e, params, shadowed, found, multiple);
+            }
+        }
+        Expr::Paren { expr, .. } => {
+            collect_referenced_params(expr, params, shadowed, found, multiple);
+        }
+        Expr::Lambda {
+            params: lparams,
+            body,
+            ..
+        } => {
+            let base_len = shadowed.len();
+            for p in lparams {
+                shadowed.push(p.name.clone());
+            }
+            collect_referenced_params(body, params, shadowed, found, multiple);
+            shadowed.truncate(base_len);
+        }
+        Expr::LogicFn { assigns, body, .. } => {
+            for a in assigns {
+                collect_referenced_params(a, params, shadowed, found, multiple);
+            }
+            collect_referenced_params(body, params, shadowed, found, multiple);
+        }
+        Expr::Block(block) => {
+            let base_len = shadowed.len();
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Let { name, expr, .. } => {
+                        collect_referenced_params(expr, params, shadowed, found, multiple);
+                        shadowed.push(name.name.clone());
+                    }
+                    Stmt::ExprStmt { expr, .. } => {
+                        collect_referenced_params(expr, params, shadowed, found, multiple);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(tail) = &block.tail {
+                collect_referenced_params(tail, params, shadowed, found, multiple);
+            }
+            shadowed.truncate(base_len);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_referenced_params(cond, params, shadowed, found, multiple);
+            collect_referenced_params(then_branch, params, shadowed, found, multiple);
+            if let Some(e) = else_branch {
+                collect_referenced_params(e, params, shadowed, found, multiple);
+            }
+        }
+        Expr::Case {
+            scrutinee, arms, ..
+        } => {
+            collect_referenced_params(scrutinee, params, shadowed, found, multiple);
+            for arm in arms {
+                if let CasePattern::Expr(pe) = &arm.pattern {
+                    collect_referenced_params(pe, params, shadowed, found, multiple);
+                }
+                collect_referenced_params(&arm.body, params, shadowed, found, multiple);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_referenced_params(scrutinee, params, shadowed, found, multiple);
+            for arm in arms {
+                let base_len = shadowed.len();
+                if let MatchPattern::Variant {
+                    binding: Some(b), ..
+                } = &arm.pattern
+                {
+                    shadowed.push(b.name.clone());
+                }
+                collect_referenced_params(&arm.body, params, shadowed, found, multiple);
+                shadowed.truncate(base_len);
+            }
+        }
+        Expr::StructLit { target, fields, .. } => {
+            if let Some(t) = target {
+                collect_referenced_params(t, params, shadowed, found, multiple);
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    collect_referenced_params(v, params, shadowed, found, multiple);
+                } else {
+                    record_name(&f.name.name, shadowed, found, multiple);
+                }
+            }
+        }
+        Expr::FieldAccess { base, .. } => {
+            if let Some(b) = base {
+                collect_referenced_params(b, params, shadowed, found, multiple);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_referenced_params(base, params, shadowed, found, multiple);
+            collect_referenced_params(index, params, shadowed, found, multiple);
+        }
+        Expr::Call { callee, args, .. } | Expr::LogicCall { callee, args, .. } => {
+            collect_referenced_params(callee, params, shadowed, found, multiple);
+            for a in args {
+                collect_referenced_params(a, params, shadowed, found, multiple);
+            }
+        }
+        Expr::BitSelect { base, ranges, .. } => {
+            collect_referenced_params(base, params, shadowed, found, multiple);
+            for r in ranges {
+                collect_referenced_params(&r.msb, params, shadowed, found, multiple);
+                if let Some(lsb) = &r.lsb {
+                    collect_referenced_params(lsb, params, shadowed, found, multiple);
+                }
+            }
+        }
+        Expr::Unary { operand, .. } => {
+            collect_referenced_params(operand, params, shadowed, found, multiple);
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs, .. } => {
+            collect_referenced_params(lhs, params, shadowed, found, multiple);
+            collect_referenced_params(rhs, params, shadowed, found, multiple);
+        }
+        Expr::Range { start, end, .. } => {
+            collect_referenced_params(start, params, shadowed, found, multiple);
+            collect_referenced_params(end, params, shadowed, found, multiple);
+        }
+        Expr::NamedArg { value, .. } => {
+            collect_referenced_params(value, params, shadowed, found, multiple);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_referenced_params(cond, params, shadowed, found, multiple);
+            collect_referenced_params(then_expr, params, shadowed, found, multiple);
+            collect_referenced_params(else_expr, params, shadowed, found, multiple);
+        }
+    }
 }

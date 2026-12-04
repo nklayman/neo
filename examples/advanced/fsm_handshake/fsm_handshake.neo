@@ -9,7 +9,7 @@ pub enum AccumState {
 // The state machine and beat counter are reset with `clk`'s reset; the accumulator
 // is datapath state, loaded on the first beat, so it needs no reset.
 pub module PacketAccumulator(w: Pos, clk: Clock)
-where clk: clk.hasReset {
+where clk.hasReset {
   consumes req: Decoupled(Int(w), clk);
   provides resp: Decoupled(Int(w), clk);
 } {

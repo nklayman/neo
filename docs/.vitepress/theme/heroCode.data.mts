@@ -38,7 +38,7 @@ module MultiplyAdd(fast: Bool, t: Timing) {
   {
     tab: 'Symbolic validation',
     source: `module BankedRead(T: LogicType, n: Pos, t: Timing)
-where n: {+[+}n >= 4{+, n % 2 == 0]+} {
+where n >= 4{+, n % 2 == 0+} {
   input table(t): Array(T, n);
   input addr(t): Bits(clog2(n));
   output out(t): T;

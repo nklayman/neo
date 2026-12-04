@@ -91,7 +91,7 @@ Inside a module, values on two different timing parameters are on different cloc
 
 ```neo
 module Dual(ta: Timing, tb: Timing)
-where tb: tb.clock == ta.clock {
+where tb.clock == ta.clock {
   input a(ta): Int(8);
   input b(tb): Int(8);
   output reg y(ta + 1): Int(8);

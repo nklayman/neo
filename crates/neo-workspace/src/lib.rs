@@ -628,12 +628,8 @@ fn hash_param_block(pb: &ParamBlock, h: &mut impl Hasher) {
         }
     }
     pb.invariants.len().hash(h);
-    for inv in &pb.invariants {
-        inv.target.name.hash(h);
-        inv.conditions.len().hash(h);
-        for cond in &inv.conditions {
-            hash_expr(cond, h);
-        }
+    for cond in &pb.invariants {
+        hash_expr(cond, h);
     }
 }
 
