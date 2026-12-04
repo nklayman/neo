@@ -240,8 +240,7 @@ impl Checker<'_> {
                 let d = self.get_interface_decl(decl_id);
                 let title = format_decl_header("interface", &d.name.name, &d.params);
                 let fields: Vec<String> = d
-                    .fields
-                    .iter()
+                    .fields()
                     .map(|f| {
                         let dir = if f.is_output { "output" } else { "input" };
                         format!("{dir} {}", f.name.name)
@@ -255,12 +254,12 @@ impl Checker<'_> {
                 let ios: Vec<String> = d
                     .io
                     .iter()
-                    .map(|io| match io {
+                    .filter_map(|io| match io {
                         neo_syntax::ModuleIo::Port {
                             is_output, name, ..
                         } => {
                             let dir = if *is_output { "output" } else { "input" };
-                            format!("{dir} {}", name.name)
+                            Some(format!("{dir} {}", name.name))
                         }
                         neo_syntax::ModuleIo::Interface {
                             is_consumer, name, ..
@@ -270,8 +269,9 @@ impl Checker<'_> {
                             } else {
                                 "provides"
                             };
-                            format!("{dir} {}", name.name)
+                            Some(format!("{dir} {}", name.name))
                         }
+                        neo_syntax::ModuleIo::Let { .. } => None,
                     })
                     .collect();
                 let detail = if ios.is_empty() {

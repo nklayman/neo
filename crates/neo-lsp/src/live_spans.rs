@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use neo_diag::{FileId, Span};
-use neo_syntax::{Ident, ModuleIo, SourceFileAst, Stmt, TopLevelItem};
+use neo_syntax::{Ident, SourceFileAst, Stmt, TopLevelItem};
 
 /// Canonical cross-edit identifier for a declaration or member inside a `.neo` file.
 ///
@@ -108,8 +108,8 @@ impl LiveSpanRegistry {
                 for p in &i.params.params {
                     self.register_member_ident(path, version, parent, &p.name);
                 }
-                for f in &i.fields {
-                    self.register_member_ident(path, version, parent, &f.name);
+                for item in &i.items {
+                    self.register_member_ident(path, version, parent, item.name());
                 }
             }
             TopLevelItem::Module(m) => {
@@ -117,10 +117,7 @@ impl LiveSpanRegistry {
                     self.register_member_ident(path, version, parent, &p.name);
                 }
                 for io in &m.io {
-                    let ident = match io {
-                        ModuleIo::Port { name, .. } | ModuleIo::Interface { name, .. } => name,
-                    };
-                    self.register_member_ident(path, version, parent, ident);
+                    self.register_member_ident(path, version, parent, io.name());
                 }
                 for stmt in &m.body.stmts {
                     if let Stmt::LogicDecl { name, .. }

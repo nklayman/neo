@@ -942,33 +942,89 @@ impl Parser {
         let name = self.take_ident()?;
         let params = self.parse_param_block();
 
-        let mut fields = Vec::new();
+        let mut items = Vec::new();
         let mut seen: HashMap<String, Span> = HashMap::new();
 
         if !self.require_symbol(Symbol::LBrace) {
             return None;
         }
 
-        self.comma_separate_until(Symbol::RBrace, true, |p| {
-            let field_start = p.current().span;
-            let is_output = p.take_if_keyword(Keyword::Output);
-            if !is_output && !p.take_if_keyword(Keyword::Input) {
-                p.unexpected("`input` or `output`");
+        while !self.is_eof() && !self.is_symbol(Symbol::RBrace) {
+            if self.take_if_symbol(Symbol::Semicolon) {
+                continue;
             }
-            let Some(fname) = p.take_ident() else {
-                return;
+            let item_start = self.current().span;
+            let start_pos = self.pos;
+
+            if self.take_if_keyword(Keyword::Let) {
+                if let Some(lname) = self.take_ident() {
+                    let expr = if self.require_operator(Operator::Assign) {
+                        Some(self.parse_expression())
+                    } else {
+                        None
+                    };
+                    let lspan = self.span_from(item_start);
+                    if !self.require_symbol(Symbol::Semicolon) {
+                        self.take_if_symbol(Symbol::Comma);
+                    }
+                    if let Some(expr) = expr {
+                        if let Some(&first_span) = seen.get(&lname.name) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "duplicate_member",
+                                    lname.span,
+                                    format!(
+                                        "The interface member `{}` has already been declared.",
+                                        lname.name
+                                    ),
+                                )
+                                .with_related(first_span, "first declared here"),
+                            );
+                        } else {
+                            seen.insert(lname.name.clone(), lname.span);
+                            items.push(InterfaceItem::Let {
+                                name: lname,
+                                expr,
+                                span: lspan,
+                            });
+                        }
+                    }
+                } else {
+                    self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
+                    self.take_if_symbol(Symbol::Semicolon);
+                }
+                continue;
+            }
+
+            let is_output = self.take_if_keyword(Keyword::Output);
+            if !is_output && !self.take_if_keyword(Keyword::Input) {
+                self.unexpected("`input`, `output`, or `let`");
+                self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
+                self.take_if_symbol(Symbol::Semicolon);
+                if self.pos == start_pos {
+                    self.advance();
+                }
+                continue;
+            }
+            let Some(fname) = self.take_ident() else {
+                self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
+                self.take_if_symbol(Symbol::Semicolon);
+                continue;
             };
-            let timing = p.parse_timing_expr();
-            let ty = if p.take_if_symbol(Symbol::Colon) {
-                let ty = p.parse_expression();
-                p.check_type_expr_completion(&ty);
+            let timing = self.parse_timing_expr();
+            let ty = if self.take_if_symbol(Symbol::Colon) {
+                let ty = self.parse_expression();
+                self.check_type_expr_completion(&ty);
                 Some(ty)
             } else {
                 None
             };
-            let fspan = p.span_from(field_start);
+            let fspan = self.span_from(item_start);
+            if !self.require_symbol(Symbol::Semicolon) {
+                self.take_if_symbol(Symbol::Comma);
+            }
             if let Some(&first_span) = seen.get(&fname.name) {
-                p.diagnostics.push(
+                self.diagnostics.push(
                     Diagnostic::error(
                         "duplicate_member",
                         fname.span,
@@ -981,21 +1037,22 @@ impl Parser {
                 );
             } else {
                 seen.insert(fname.name.clone(), fname.span);
-                fields.push(InterfaceField {
+                items.push(InterfaceItem::Field(InterfaceField {
                     is_output,
                     name: fname,
                     timing,
                     ty,
                     span: fspan,
-                });
+                }));
             }
-        });
+        }
+        self.require_symbol(Symbol::RBrace);
 
         Some(InterfaceDecl {
             is_public,
             name,
             params,
-            fields,
+            items,
             span: self.span_from(start),
         })
     }
@@ -1010,11 +1067,25 @@ impl Parser {
 
         let mut io = Vec::new();
         if self.require_symbol(Symbol::LBrace) {
-            self.comma_separate_until(Symbol::RBrace, true, |p| {
-                if let Some(entry) = p.parse_module_io() {
-                    io.push(entry);
+            while !self.is_eof() && !self.is_symbol(Symbol::RBrace) {
+                if self.take_if_symbol(Symbol::Semicolon) {
+                    continue;
                 }
-            });
+                let start_pos = self.pos;
+                if let Some(entry) = self.parse_module_io(true) {
+                    io.push(entry);
+                    if !self.require_symbol(Symbol::Semicolon) {
+                        self.take_if_symbol(Symbol::Comma);
+                    }
+                } else {
+                    self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
+                    self.take_if_symbol(Symbol::Semicolon);
+                    if self.pos == start_pos {
+                        self.advance();
+                    }
+                }
+            }
+            self.require_symbol(Symbol::RBrace);
         } else {
             return None;
         }
@@ -1056,9 +1127,24 @@ impl Parser {
         }
     }
 
-    fn parse_module_io(&mut self) -> Option<ModuleIo> {
+    fn parse_module_io(&mut self, allow_let: bool) -> Option<ModuleIo> {
         let io_start = self.current().span;
         match self.peek_keyword() {
+            Some(Keyword::Let) if allow_let => {
+                self.advance();
+                let name = self.take_ident()?;
+                let expr = if self.require_operator(Operator::Assign) {
+                    Some(self.parse_expression())
+                } else {
+                    None
+                };
+                let expr = expr?;
+                Some(ModuleIo::Let {
+                    name,
+                    expr,
+                    span: self.span_from(io_start),
+                })
+            }
             Some(Keyword::Input | Keyword::Output) => {
                 let is_output = self.peek_keyword() == Some(Keyword::Output);
                 self.advance();
@@ -1108,7 +1194,12 @@ impl Parser {
                 })
             }
             _ => {
-                self.unexpected("IO declaration (`input`, `output`, `provides`, or `consumes`)");
+                let expected = if allow_let {
+                    "IO declaration (`input`, `output`, `provides`, `consumes`, or `let`)"
+                } else {
+                    "IO declaration (`input`, `output`, `provides`, or `consumes`)"
+                };
+                self.unexpected(expected);
                 self.advance();
                 None
             }
@@ -1844,12 +1935,12 @@ impl Parser {
         self.require_symbol(Symbol::LParen);
         let mut inputs = Vec::new();
         self.comma_separate_until(Symbol::RParen, true, |p| {
-            if let Some(io) = p.parse_module_io() {
+            if let Some(io) = p.parse_module_io(false) {
                 inputs.push(io);
             }
         });
         let output = if self.take_if_symbol(Symbol::Arrow) {
-            self.parse_module_io().map(Box::new)
+            self.parse_module_io(false).map(Box::new)
         } else {
             None
         };

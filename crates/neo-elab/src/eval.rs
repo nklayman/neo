@@ -4,7 +4,8 @@ use neo_ir::{
 };
 use neo_syntax::{
     BitRange, BlockExpr, CasePattern, EnumDecl, Expr as AstExpr, FieldName, InterfaceDecl,
-    MatchPattern, ModuleIo, Operator, Stmt as AstStmt, StructDecl, TopLevelItem, UnionDecl,
+    InterfaceItem, MatchPattern, ModuleIo, Operator, Stmt as AstStmt, StructDecl, TopLevelItem,
+    UnionDecl,
 };
 
 use crate::builder::ModuleBuilder;
@@ -849,7 +850,7 @@ impl<'a> Elaborator<'a> {
                 };
                 Some((name.name.clone(), lty))
             }
-            Some(ModuleIo::Interface { .. }) => None,
+            Some(ModuleIo::Interface { .. } | ModuleIo::Let { .. }) => None,
         };
         Val::LogicFn(Box::new(LogicFnVal {
             inputs: resolved_inputs,
@@ -1806,16 +1807,24 @@ impl<'a> Elaborator<'a> {
             self.validate_param_arg(&p.name.name, &p.ty.name, a, span);
             scope.insert(p.name.name.clone(), a.to_val());
         }
-        let mut fields = Vec::with_capacity(decl.fields.len());
-        for f in &decl.fields {
-            let ty = self.eval_logic_type_opt(f.ty.as_ref(), &scope, None)?;
-            let clock = self.eval_timing_clock(&f.timing, &scope, None);
-            fields.push(InterfaceRefField {
-                name: f.name.name.clone(),
-                is_output: f.is_output,
-                ty,
-                clock,
-            });
+        let mut fields = Vec::new();
+        for item in &decl.items {
+            match item {
+                InterfaceItem::Let { name, expr, .. } => {
+                    let val = self.eval_expr(expr, &scope, None, None);
+                    scope.insert(name.name.clone(), val);
+                }
+                InterfaceItem::Field(f) => {
+                    let ty = self.eval_logic_type_opt(f.ty.as_ref(), &scope, None)?;
+                    let clock = self.eval_timing_clock(&f.timing, &scope, None);
+                    fields.push(InterfaceRefField {
+                        name: f.name.name.clone(),
+                        is_output: f.is_output,
+                        ty,
+                        clock,
+                    });
+                }
+            }
         }
         Some(InterfaceRefVal {
             iface_type: decl.name.name.clone(),

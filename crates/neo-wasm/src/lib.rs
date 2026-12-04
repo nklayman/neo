@@ -611,9 +611,9 @@ mod tests {
         let hint_src = concat!(
             "@top\n",
             "module Top(t: Timing) {\n",
-            "  input a(t): Int(8),\n",
-            "  input b(t): Int(8),\n",
-            "  output sum(t): Int(8),\n",
+            "  input a(t): Int(8);\n",
+            "  input b(t): Int(8);\n",
+            "  output sum(t): Int(8);\n",
             "} {\n",
             "  logic s = a + b;\n",
             "  assign sum = s;\n",
@@ -689,7 +689,7 @@ mod tests {
                         "uri": broken_uri,
                         "languageId": "neo",
                         "version": 1,
-                        "text": "@top\nmodule Broken(t: Timing) {\n  input a(t): Bits(8),\n  output b(t): Bits(4),\n} {\n  assign b = a;\n}\n"
+                        "text": "@top\nmodule Broken(t: Timing) {\n  input a(t): Bits(8);\n  output b(t): Bits(4);\n} {\n  assign b = a;\n}\n"
                     }
                 }
             }),
@@ -875,15 +875,15 @@ mod tests {
 
         pg.set_file(
             "/helper.neo",
-            "pub module Pass(w: Pos, t: Timing) {\n  input x(t): Bits(w),\n  output y(t): Bits(w),\n} {\n  assign y = x;\n}\n",
+            "pub module Pass(w: Pos, t: Timing) {\n  input x(t): Bits(w);\n  output y(t): Bits(w);\n} {\n  assign y = x;\n}\n",
         );
 
         let main_src = concat!(
             "import helper::{Pass};\n",
             "@top\n",
             "module Top(t: Timing) {\n",
-            "  input a(t): Bits(8),\n",
-            "  output b(t): Bits(8),\n",
+            "  input a(t): Bits(8);\n",
+            "  output b(t): Bits(8);\n",
             "} {\n",
             "  mod p = Pass(8, t);\n",
             "  assign { p.x = a; b = p.y; }\n",
@@ -947,8 +947,8 @@ mod tests {
 
         let src = concat!(
             "module Last(T: LogicType, len: UInt, t: Timing) {\n",
-            "  input data(t): Array(T, len),\n",
-            "  output last(t): T,\n",
+            "  input data(t): Array(T, len);\n",
+            "  output last(t): T;\n",
             "} {\n",
             "  assign last = data[len - 1];\n",
             "}\n",

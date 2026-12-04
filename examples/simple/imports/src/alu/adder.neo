@@ -1,9 +1,9 @@
 import super::types::{Pair, Op};
 
 pub module Alu(t: Timing) {
-  input pair(t): Pair,
-  input op(t): Op,
-  output out(t): Int(32),
+  input pair(t): Pair;
+  input op(t): Op;
+  output out(t): Int(32);
 } {
   comb {
     out = case op {

@@ -6,8 +6,8 @@ union MyUnion(T: LogicType) {
 
 @top
 module Union(t: Timing) {
-  input in(t): MyUnion(Bits(1)),
-  output out(t): Int(32)
+  input in(t): MyUnion(Bits(1));
+  output out(t): Int(32);
 } {
   logic a: MyUnion(Bits(1)) = MyUnion(Bits(1)).A();
   logic b: MyUnion(Bits(1)) = .B(42#32);

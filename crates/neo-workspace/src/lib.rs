@@ -12,7 +12,8 @@ use std::sync::Arc;
 use neo_diag::{Diagnostic, FileId, SourceDb, Span};
 use neo_syntax::{
     AssignBody, BitRange, BlockExpr, CaseArm, CasePattern, Expr, FieldName, MatchArm, MatchPattern,
-    ModuleIo, ParamBlock, RegReset, SourceFileAst, Stmt, StructLitField, TimingExpr, TopLevelItem,
+    InterfaceItem, ModuleIo, ParamBlock, RegReset, SourceFileAst, Stmt, StructLitField, TimingExpr,
+    TopLevelItem,
     parse_file,
 };
 
@@ -580,12 +581,22 @@ pub fn compute_interface_hash(ast: &SourceFileAst) -> u64 {
                 d.is_public.hash(&mut h);
                 d.name.name.hash(&mut h);
                 hash_param_block(&d.params, &mut h);
-                d.fields.len().hash(&mut h);
-                for f in &d.fields {
-                    f.is_output.hash(&mut h);
-                    f.name.name.hash(&mut h);
-                    hash_timing_expr(&f.timing, &mut h);
-                    hash_expr_opt(f.ty.as_ref(), &mut h);
+                d.items.len().hash(&mut h);
+                for item in &d.items {
+                    match item {
+                        InterfaceItem::Field(f) => {
+                            0u8.hash(&mut h);
+                            f.is_output.hash(&mut h);
+                            f.name.name.hash(&mut h);
+                            hash_timing_expr(&f.timing, &mut h);
+                            hash_expr_opt(f.ty.as_ref(), &mut h);
+                        }
+                        InterfaceItem::Let { name, expr, .. } => {
+                            1u8.hash(&mut h);
+                            name.name.hash(&mut h);
+                            hash_expr(expr, &mut h);
+                        }
+                    }
                 }
             }
             TopLevelItem::Module(d) => {
@@ -669,6 +680,11 @@ fn hash_module_io(io: &ModuleIo, h: &mut impl Hasher) {
             is_consumer.hash(h);
             name.name.hash(h);
             hash_expr(ty, h);
+        }
+        ModuleIo::Let { name, expr, .. } => {
+            2u8.hash(h);
+            name.name.hash(h);
+            hash_expr(expr, h);
         }
     }
 }

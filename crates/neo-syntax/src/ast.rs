@@ -169,14 +169,51 @@ pub struct UnionVariant {
     pub span: Span,
 }
 
-/// `pub? interface Name ParamBlock { (input|output) name Timing [: Type], ... }`
+/// `pub? interface Name ParamBlock { (let ...; | (input|output) name Timing [: Type];)* }`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceDecl {
     pub is_public: bool,
     pub name: Ident,
     pub params: ParamBlock,
-    pub fields: Vec<InterfaceField>,
+    pub items: Vec<InterfaceItem>,
     pub span: Span,
+}
+
+impl InterfaceDecl {
+    /// Iterates over the directional fields declared on this interface (excluding `let` bindings).
+    pub fn fields(&self) -> impl Iterator<Item = &InterfaceField> {
+        self.items.iter().filter_map(|item| match item {
+            InterfaceItem::Field(f) => Some(f),
+            InterfaceItem::Let { .. } => None,
+        })
+    }
+}
+
+/// An item in an `interface` block: either a directional field or a compile-time `let` binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterfaceItem {
+    Field(InterfaceField),
+    Let {
+        name: Ident,
+        expr: Expr,
+        span: Span,
+    },
+}
+
+impl InterfaceItem {
+    pub fn name(&self) -> &Ident {
+        match self {
+            Self::Field(f) => &f.name,
+            Self::Let { name, .. } => name,
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Field(f) => f.span,
+            Self::Let { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,7 +226,7 @@ pub struct InterfaceField {
     pub span: Span,
 }
 
-/// `(@top|pub)* module Name ParamBlock { ModuleIo, ... } BlockExpr`
+/// `(@top|pub)* module Name ParamBlock { ModuleIo; ... } BlockExpr`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleDecl {
     pub is_top: bool,
@@ -254,7 +291,7 @@ pub enum RegReset {
     NoReset(Span),
 }
 
-/// A port or interface declaration in a module IO block or logic function signature.
+/// A port, interface, or compile-time `let` declaration in a module IO block (or logic function signature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleIo {
     Port {
@@ -273,18 +310,25 @@ pub enum ModuleIo {
         ty: Expr,
         span: Span,
     },
+    Let {
+        name: Ident,
+        expr: Expr,
+        span: Span,
+    },
 }
 
 impl ModuleIo {
     pub fn name(&self) -> &Ident {
         match self {
-            Self::Port { name, .. } | Self::Interface { name, .. } => name,
+            Self::Port { name, .. } | Self::Interface { name, .. } | Self::Let { name, .. } => name,
         }
     }
 
     pub fn span(&self) -> Span {
         match self {
-            Self::Port { span, .. } | Self::Interface { span, .. } => *span,
+            Self::Port { span, .. } | Self::Interface { span, .. } | Self::Let { span, .. } => {
+                *span
+            }
         }
     }
 }

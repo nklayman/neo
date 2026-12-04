@@ -1,9 +1,9 @@
 @top
 module Seq(t: Timing) {
-  input sel(t),
-  input a(t): Int(32),
-  input b(t): Int(32),
-  output reg out(t+1): Int(32),
+  input sel(t);
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output reg out(t+1): Int(32);
 } {
   seq t.clock {
     if sel {

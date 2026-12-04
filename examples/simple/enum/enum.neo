@@ -6,8 +6,8 @@ enum MyEnum {
 
 @top
 module Enum(t: Timing) {
-    input in(t): MyEnum,
-    output out(t): Int(32),
+    input in(t): MyEnum;
+    output out(t): Int(32);
 } {
   comb {
     case in {

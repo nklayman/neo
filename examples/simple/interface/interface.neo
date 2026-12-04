@@ -1,11 +1,11 @@
 interface Intf(t: Timing) {
-  input asd(t): Int(32),
-  output b(t): Int(32),
+  input asd(t): Int(32);
+  output b(t): Int(32);
 }
 
 @top
 module Top(t: Timing) {
-  output out(t): Int(32),
+  output out(t): Int(32);
 } {
   mod prov = Provider(t);
   mod cons = Consumer(t);
@@ -14,7 +14,7 @@ module Top(t: Timing) {
 }
 
 module Provider(t: Timing) {
-  provides a: Intf(t),
+  provides a: Intf(t);
 } {
   // assign a.b = a.asd + 1#32;
   mod sub = SubProvider(t);
@@ -22,14 +22,14 @@ module Provider(t: Timing) {
 }
 
 module SubProvider(t: Timing) {
-  provides a: Intf(t),
+  provides a: Intf(t);
 } {
   assign a.b = a.asd + 1#32;
 }
 
 module Consumer(t: Timing) {
-  consumes a: Intf(t),
-  output out(t): Int(32),
+  consumes a: Intf(t);
+  output out(t): Int(32);
 } {
   assign a.asd = 0#32;
   assign out = a.b;

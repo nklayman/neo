@@ -1,8 +1,8 @@
 @top
 module Add(t: Timing) {
-  input a(t): Int(32),
-  input b(t): Int(32),
-  output out(t): Int(32),
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out(t): Int(32);
 } {
   assign out = a + b;
 }

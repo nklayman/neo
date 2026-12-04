@@ -3,9 +3,9 @@
 // state: an entry is only read after it has been written, so it needs no reset.
 pub module SyncFifo4(T: LogicType, clk: Clock)
 where clk: clk.hasReset {
-  consumes enq: Decoupled(T, clk),
-  provides deq: Decoupled(T, clk),
-  output count(Dynamic(clk)): Int(3),
+  consumes enq: Decoupled(T, clk);
+  provides deq: Decoupled(T, clk);
+  output count(Dynamic(clk)): Int(3);
 } {
   reg mem(Dynamic(clk)): Array(T, 4);
   reg rd_ptr(Dynamic(clk)): Int(2) = 0#2;
@@ -63,9 +63,9 @@ where clk: clk.hasReset {
 
 @top
 module Top(clk: Clock(reset: sync)) {
-  consumes enq: Decoupled(Int(16), clk),
-  provides deq: Decoupled(Int(16), clk),
-  output count(Dynamic(clk)): Int(3),
+  consumes enq: Decoupled(Int(16), clk);
+  provides deq: Decoupled(Int(16), clk);
+  output count(Dynamic(clk)): Int(3);
 } {
   mod fifo = SyncFifo4(Int(16), clk);
   assign count = fifo.count;

@@ -80,7 +80,7 @@ fn cli_check_passes_on_valid_example_and_fails_on_invalid_file() {
     let tmp = TempDir::new("check_invalid");
     let bad = tmp.write_file(
         "bad.neo",
-        "@top\nmodule Bad {\n  input a: Int(8),\n  output b: Int(16),\n} {\n  assign b = a;\n}\n",
+        "@top\nmodule Bad {\n  input a: Int(8);\n  output b: Int(16);\n} {\n  assign b = a;\n}\n",
     );
     let bad_str = bad.to_str().unwrap();
 
@@ -213,7 +213,7 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
     let tmp = TempDir::new("build_two_state");
     let src = tmp.write_file(
         "top.neo",
-        "@top\nmodule Top {\n  output y: Bits(4),\n} {\n  assign y = \"01xz\";\n}\n",
+        "@top\nmodule Top {\n  output y: Bits(4);\n} {\n  assign y = \"01xz\";\n}\n",
     );
     let src_str = src.to_str().unwrap();
 
@@ -228,7 +228,7 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
     // 2. Comb-only module emits no clock ports across SV, FIRRTL, and ROHD stubs.
     let comb_src = tmp.write_file(
         "comb.neo",
-        "@top\nmodule CombAdd {\n  input a: Int(8),\n  input b: Int(8),\n  output out: Int(8),\n} {\n  assign out = a + b;\n}\n",
+        "@top\nmodule CombAdd {\n  input a: Int(8);\n  input b: Int(8);\n  output out: Int(8);\n} {\n  assign out = a + b;\n}\n",
     );
     let comb_str = comb_src.to_str().unwrap();
 
@@ -278,7 +278,7 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
 #[test]
 fn cli_build_refuses_to_overwrite_input_source_file() {
     let tmp = TempDir::new("build_no_overwrite");
-    let src = "@top\nmodule Safe {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
+    let src = "@top\nmodule Safe {\n  input a: Int(8);\n  output b: Int(8);\n} {\n  assign b = a;\n}\n";
     let src_path = tmp.write_file("safe.neo", src);
     let src_str = src_path.to_str().unwrap();
 
@@ -329,8 +329,8 @@ fn cli_build_out_trailing_slash_creates_directory_and_writes_top_file() {
         r#"
 @top
 module TrailingDirTop(t: Timing) {
-  input a(t): Bits(4),
-  output b(t): Bits(4),
+  input a(t): Bits(4);
+  output b(t): Bits(4);
 } {
   assign b = a;
 }
@@ -422,9 +422,9 @@ fn cli_check_json_diagnostics_deny_warnings_and_z3_limits() {
         r#"
 @top
 module WarnMod(t: Timing) {
-  input a(t): Bits(4),
-  output b(t): Bits(4),
-  output unused_out(t): Bits(4),
+  input a(t): Bits(4);
+  output b(t): Bits(4);
+  output unused_out(t): Bits(4);
 } {
   assign b = a;
 }
@@ -472,15 +472,15 @@ fn cli_build_top_override_and_split_files() {
         &src_path,
         r#"
 module Leaf(t: Timing) {
-  input x(t): Int(8),
-  output y(t): Int(8),
+  input x(t): Int(8);
+  output y(t): Int(8);
 } {
   assign y = x + 1#8;
 }
 
 module AltTop(t: Timing) {
-  input a(t): Int(8),
-  output b(t): Int(8),
+  input a(t): Int(8);
+  output b(t): Int(8);
 } {
   mod u = Leaf(t);
   assign u.x = a;

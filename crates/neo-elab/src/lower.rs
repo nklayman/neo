@@ -159,6 +159,10 @@ impl<'a> Elaborator<'a> {
 
         for io in ios {
             match io {
+                ModuleIo::Let { name, expr, .. } => {
+                    let val = self.eval_expr(expr, mod_scope, None, Some(builder));
+                    mod_scope.insert(name.name.clone(), val);
+                }
                 ModuleIo::Port {
                     is_output,
                     name,
@@ -1534,14 +1538,10 @@ impl<'a> Elaborator<'a> {
 /// combinational modules aren't duplicated per reset kind).
 #[inline(never)]
 fn module_may_depend_on_reset(decl: &neo_syntax::ModuleDecl) -> bool {
-    if decl.io.iter().any(|io| {
-        matches!(
-            io,
-            ModuleIo::Port {
-                reg: Some(_),
-                ..
-            }
-        )
+    if decl.io.iter().any(|io| match io {
+        ModuleIo::Port { reg: Some(_), .. } => true,
+        ModuleIo::Let { expr, .. } => expr_may_depend_on_reset(expr),
+        _ => false,
     }) {
         return true;
     }

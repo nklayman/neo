@@ -356,9 +356,9 @@ fn run_init<W1: Write, W2: Write>(args: &InitArgs, stdout: &mut W1, stderr: &mut
     let main_content = concat!(
         "@top\n",
         "module Top(t: Timing) {\n",
-        "  input a(t): Int(8),\n",
-        "  input b(t): Int(8),\n",
-        "  output sum(t): Int(8),\n",
+        "  input a(t): Int(8);\n",
+        "  input b(t): Int(8);\n",
+        "  output sum(t): Int(8);\n",
         "} {\n",
         "  assign sum = a + b;\n",
         "}\n",

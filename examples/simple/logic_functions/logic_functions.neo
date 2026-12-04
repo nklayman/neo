@@ -1,7 +1,7 @@
 @top
 module Return(t: Timing) {
-  input in(t): Int(32),
-  output out(t): Int(32),
+  input in(t): Int(32);
+  output out(t): Int(32);
 } {
   let fn = #(input a(t): Int(32)) -> output out(t): Int(32) => {
     logic temp: Int(32) = 42#32;
@@ -14,8 +14,8 @@ module Return(t: Timing) {
 
 @top
 module ExternalAssignments(t: Timing) {
-  input in(t): Int(32),
-  output out(t): Int(32),
+  input in(t): Int(32);
+  output out(t): Int(32);
 } {
   let fn = #[out](input a(t): Int(32)) => {
     logic temp: Int(32) = 42#32;

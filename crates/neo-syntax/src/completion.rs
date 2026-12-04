@@ -218,26 +218,26 @@ mod tests {
     #[test]
     fn dot_and_type_annotation_contexts_follow_grammar() {
         assert_eq!(
-            ctx_at_marker("module Top { input p: Int(8), } { assign x = p.|; }"),
+            ctx_at_marker("module Top { input p: Int(8); } { assign x = p.|; }"),
             Ctx::Dot { receiver_end: 46 }
         );
         assert_eq!(
-            ctx_at_marker("module Top { input p: Int(8), } { assign x = p.su|; }"),
+            ctx_at_marker("module Top { input p: Int(8); } { assign x = p.su|; }"),
             Ctx::Dot { receiver_end: 46 }
         );
         // Double dot is not a valid dot completion receiver.
         assert_eq!(
-            ctx_at_marker("module Top { input p: Int(8), } { assign x = p..|; }"),
+            ctx_at_marker("module Top { input p: Int(8); } { assign x = p..|; }"),
             Ctx::General
         );
 
         // True type annotation positions:
         assert_eq!(
-            ctx_at_marker("module Top { input x: | } {}"),
+            ctx_at_marker("module Top { input x: |; } {}"),
             Ctx::TypeAnnotation
         );
         assert_eq!(
-            ctx_at_marker("module Top { output x(t): Bi| } {}"),
+            ctx_at_marker("module Top { output x(t): Bi|; } {}"),
             Ctx::TypeAnnotation
         );
         assert_eq!(
@@ -249,7 +249,7 @@ mod tests {
             Ctx::TypeAnnotation
         );
         assert_eq!(
-            ctx_at_marker("interface I { input v: | }"),
+            ctx_at_marker("interface I { input v: |; }"),
             Ctx::TypeAnnotation
         );
         assert_eq!(
@@ -271,7 +271,7 @@ mod tests {
             Ctx::General
         );
         assert_eq!(
-            ctx_at_marker("module Top { input x: Bits(|) } {}"),
+            ctx_at_marker("module Top { input x: Bits(|); } {}"),
             Ctx::General
         );
         // Inside string literal -> suppressed.

@@ -28,8 +28,8 @@ pub struct AluResp(w: Pos) {
 // - Stage 2 (t + 1 -> t + 2): compute zero flag and register final response.
 pub module PipelinedAlu(w: Pos, t: Timing)
   where w: w >= 4 {
-  input req(t): AluReq(w),
-  output resp(t + 2): AluResp(w),
+  input req(t): AluReq(w);
+  output resp(t + 2): AluResp(w);
 } {
   reg s1_result(t + 1): Int(w);
   reg s1_lt(t + 1): Bits(1);
@@ -59,8 +59,8 @@ pub module PipelinedAlu(w: Pos, t: Timing)
 
 @top
 module Top(t: Timing) {
-  input req(t): AluReq(16),
-  output resp(t + 2): AluResp(16),
+  input req(t): AluReq(16);
+  output resp(t + 2): AluResp(16);
 } {
   mod alu = PipelinedAlu(16, t);
   assign {

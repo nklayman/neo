@@ -351,10 +351,10 @@ union Light {
 
 @top
 module UnionEdge(t: Timing) {
-  input s(t): Single,
-  input light(t): Light,
-  output out_s(t): Int(8),
-  output out_l(t): Int(4),
+  input s(t): Single;
+  input light(t): Light;
+  output out_s(t): Int(8);
+  output out_l(t): Int(4);
 } {
   comb {
     out_s = match s {
@@ -423,10 +423,10 @@ struct Wrap {
 
 @top
 module EnumAndSingleSelect(t: Timing) {
-  input arr_wrap(t): Array(Wrap, 2),
-  input arr1(t): Array(Bits(8), 1),
-  output out_wrap(t): Wrap,
-  output out_sel(t): Bits(8),
+  input arr_wrap(t): Array(Wrap, 2);
+  input arr1(t): Array(Bits(8), 1);
+  output out_wrap(t): Wrap;
+  output out_sel(t): Bits(8);
 } {
   assign out_wrap = Wrap.{ e: ZeroOnly.Z, x: arr_wrap[0].x + arr_wrap[1].x + (arr_wrap[0].e == ZeroOnly.Z ? 1#8 : 0#8) + (arr_wrap[1].e == ZeroOnly.Z ? 0#8 : 1#8) };
   assign out_sel = arr1.select(0#0);
@@ -481,9 +481,9 @@ fn sim_multi_element_array_select_with_oob_zero() {
     let src = r#"
 @top
 module ArraySelectOob(t: Timing) {
-  input arr(t): Array(Int(8), 3),
-  input idx(t): Bits(2),
-  output out(t): Int(8),
+  input arr(t): Array(Int(8), 3);
+  input idx(t): Bits(2);
+  output out(t): Int(8);
 } {
   assign out = arr.select(idx);
 }
@@ -540,12 +540,12 @@ struct Pair {
 
 @top
 module TupleOptionTernary(t: Timing) {
-  input cond(t),
-  input x(t): Int(8),
-  input arr(t): Array(Int(8), 2),
-  input p(t): Pair,
-  output out(t): Int(8),
-  output out_tern(t): Int(8),
+  input cond(t);
+  input x(t): Int(8);
+  input arr(t): Array(Int(8), 2);
+  input p(t): Pair;
+  output out(t): Int(8);
+  output out_tern(t): Int(8);
 } {
   logic tup(t): Tuple(Int(8), Int(8)) = (x, x);
   logic opt(t): Option(Int(8)) = Option(Int(8)).Valid(arr[0]);
@@ -626,9 +626,9 @@ struct Pair {
 
 @top
 module MapAndCopyPairs(t: Timing) {
-  input inArr(t): Array(Int(8), 2),
-  output out0(t): Int(8),
-  output out1(t): Int(8),
+  input inArr(t): Array(Int(8), 2);
+  output out0(t): Int(8);
+  output out1(t): Int(8);
 } {
   logic mapped(t): Array(Pair, 2) = inArr.map(
     #(input el(t): Int(8)) -> output p(t): Pair => Pair.{ a: el, b: el + 1#8 }
@@ -680,23 +680,23 @@ fn sim_arithmetic_signed_shifts_swizzle_and_repeat() {
     let src = r#"
 @top
 module ArithShiftsConcatRepeat(t: Timing) {
-  input a1(t): Int(1),
-  input b1(t): Int(1),
-  input x(t): Int(8),
-  input y(t): Int(8),
-  input sh(t): Int(4),
-  input nib(t): Bits(4),
-  output sum1(t): Int(1),
-  output o_slt(t),
-  output o_slte(t),
-  output o_sgt(t),
-  output o_sgte(t),
-  output o_sext(t): Int(16),
-  output o_lshr(t): Int(8),
-  output o_ashr(t): Int(8),
-  output o_shl(t): Int(8),
-  output o_cat(t): Bits(8),
-  output o_rep(t): Bits(8),
+  input a1(t): Int(1);
+  input b1(t): Int(1);
+  input x(t): Int(8);
+  input y(t): Int(8);
+  input sh(t): Int(4);
+  input nib(t): Bits(4);
+  output sum1(t): Int(1);
+  output o_slt(t);
+  output o_slte(t);
+  output o_sgt(t);
+  output o_sgte(t);
+  output o_sext(t): Int(16);
+  output o_lshr(t): Int(8);
+  output o_ashr(t): Int(8);
+  output o_shl(t): Int(8);
+  output o_cat(t): Bits(8);
+  output o_rep(t): Bits(8);
 } {
   assign sum1   = a1 + b1;
   assign o_slt  = x.slt(y);
@@ -793,8 +793,8 @@ endmodule
     let rev_src = r#"
 @top
 module RevBits(t: Timing) {
-  input x(t): Bits(4),
-  output y(t): Bits(4),
+  input x(t): Bits(4);
+  output y(t): Bits(4);
 } {
   assign y = x{0:3};
 }
@@ -834,11 +834,11 @@ fn sim_sequential_hold_seq_local_reg_and_custom_clock() {
     let src_default_clk = r#"
 @top
 module SeqDefaultClk(t: Timing) {
-  input en(t),
-  input d(t): Int(8),
-  output reg q_hold(t + 1): Int(8),
-  output reg q_local(t + 1): Int(8),
-  output q_reg(t + 1): Int(8),
+  input en(t);
+  input d(t): Int(8);
+  output reg q_hold(t + 1): Int(8);
+  output reg q_local(t + 1): Int(8);
+  output q_reg(t + 1): Int(8);
 } {
   assign q_reg = Reg(d);
   seq t.clock {
@@ -913,8 +913,8 @@ endmodule
     let src_custom_clk = r#"
 @top
 module SeqCustomClk(my_clk: Clock) {
-  input d(Dynamic(my_clk)): Int(8),
-  output reg q(Dynamic(my_clk)): Int(8),
+  input d(Dynamic(my_clk)): Int(8);
+  output reg q(Dynamic(my_clk)): Int(8);
 } {
   seq my_clk {
     q = d + 5#8;
@@ -1033,13 +1033,13 @@ fn sim_randomized_nested_ashr() {
     let src = r#"
 @top
 module NestedAshr(t: Timing) {
-  input x(t): Int(8),
-  input s(t): Int(4),
-  input y(t): Int(8),
-  output o_add(t): Int(8),
-  output o_and(t): Int(8),
-  output o_xor(t): Int(8),
-  output o_sub(t): Int(8),
+  input x(t): Int(8);
+  input s(t): Int(4);
+  input y(t): Int(8);
+  output o_add(t): Int(8);
+  output o_and(t): Int(8);
+  output o_xor(t): Int(8);
+  output o_sub(t): Int(8);
 } {
   assign o_add = (x >>> s) + y;
   assign o_and = (x >>> s) & y;
@@ -1117,14 +1117,14 @@ fn sim_randomized_seq_local_conditional_writes() {
     let src = r#"
 @top
 module SeqLocalCond(t: Timing) {
-  input c(t),
-  input sel(t): Bits(2),
-  input a(t): Int(8),
-  input b(t): Int(8),
-  output reg o_ifelse(t + 1): Int(8),
-  output reg o_single(t + 1): Int(8),
-  output reg o_init(t + 1): Int(8),
-  output reg o_case(t + 1): Int(8),
+  input c(t);
+  input sel(t): Bits(2);
+  input a(t): Int(8);
+  input b(t): Int(8);
+  output reg o_ifelse(t + 1): Int(8);
+  output reg o_single(t + 1): Int(8);
+  output reg o_init(t + 1): Int(8);
+  output reg o_case(t + 1): Int(8);
 } {
   seq t.clock {
     logic tmp(t): Int(8);
@@ -1246,10 +1246,10 @@ union TriUnion {
 
 @top
 module InvalidEncodings(t: Timing) {
-  input e(t): TriEnum,
-  input u(t): TriUnion,
-  output o_enum(t): Int(8),
-  output o_union(t): Int(8),
+  input e(t): TriEnum;
+  input u(t): TriUnion;
+  output o_enum(t): Int(8);
+  output o_union(t): Int(8);
 } {
   comb {
     o_enum = case e {
@@ -1334,18 +1334,18 @@ endmodule
 fn sim_sv_keyword_ports_and_t0_instance() {
     let src = r#"
 module SubMod(t: Timing) {
-  input class(t): Int(8),
-  input event(t): Int(8),
-  output fork(t): Int(8),
+  input class(t): Int(8);
+  input event(t): Int(8);
+  output fork(t): Int(8);
 } {
   assign fork = class + event;
 }
 
 @top
 module KeywordPorts(t: Timing) {
-  input class(t): Int(8),
-  input event(t): Int(8),
-  output fork(t): Int(8),
+  input class(t): Int(8);
+  input event(t): Int(8);
+  output fork(t): Int(8);
 } {
   mod _t0 = SubMod(t);
   assign _t0.class = class;
@@ -1405,12 +1405,12 @@ fn sim_branch_locals_and_wildcard_priority() {
     let src = r#"
 @top
 module HardeningCombo(clk_in: Clock) {
-  input en(Dynamic(clk_in)): Bits(1),
-  input sel(Dynamic(clk_in)): Bits(2),
-  input x(Dynamic(clk_in)): Int(8),
-  input x_w(Dynamic(clk_in)): Int(8),
-  output reg branch_out(Dynamic(clk_in)): Int(8),
-  output wild_out(Dynamic(clk_in)): Int(8),
+  input en(Dynamic(clk_in)): Bits(1);
+  input sel(Dynamic(clk_in)): Bits(2);
+  input x(Dynamic(clk_in)): Int(8);
+  input x_w(Dynamic(clk_in)): Int(8);
+  output reg branch_out(Dynamic(clk_in)): Int(8);
+  output wild_out(Dynamic(clk_in)): Int(8);
 } {
   // 1. Asymmetric branch-local logic wires inside seq (used to infer Verilator LATCH).
   seq clk_in {
@@ -1501,8 +1501,8 @@ struct Pair {
 
 @top
 module SplitSliceRead(t: Timing) {
-  input a(t): Int(4),
-  output pkt(t): Pair,
+  input a(t): Int(4);
+  output pkt(t): Pair;
 } {
   assign pkt.lo = a;
   assign pkt.hi = pkt.lo + 4#4;
@@ -1547,12 +1547,12 @@ fn sim_chained_multi_bit_select_lhs_and_multi_timing_top() {
     let src = r#"
 @top
 module ChainedLhs(t1: Timing, t2: Timing) {
-  input val(t1): Bits(4),
-  input hi(t1): Bits(2),
-  input mid(t2): Bits(2),
-  output out(t1): Bits(8),
-  output rev_out(t1): Bits(8),
-  output passthru(t2): Bits(2),
+  input val(t1): Bits(4);
+  input hi(t1): Bits(2);
+  input mid(t2): Bits(2);
+  output out(t1): Bits(8);
+  output rev_out(t1): Bits(8);
+  output passthru(t2): Bits(2);
 } {
   // Chained bit-select on a multi-range bit-select LHS:
   // `out{7:4, 1:0}` is 6 bits: virtual [5:2] = out[7:4], virtual [1:0] = out[1:0].
@@ -1675,14 +1675,14 @@ fn sim_mixed_comb_seq_overlapping_slices_and_single_pass_case_reg() {
     let src = r#"
 @top
 module MixedSliceRegs(t: Timing) {
-  input en(t): Bits(1),
-  input sel(t + 1): Bits(1),
-  input lo(t + 1): Bits(4),
-  input a(t): Bits(4),
-  input b(t): Bits(2),
-  output out(t + 1): Bits(8),
-  output reg obs(t + 2): Bits(4),
-  output case_out(t + 1): Bits(4),
+  input en(t): Bits(1);
+  input sel(t + 1): Bits(1);
+  input lo(t + 1): Bits(4);
+  input a(t): Bits(4);
+  input b(t): Bits(2);
+  output out(t + 1): Bits(8);
+  output reg obs(t + 2): Bits(4);
+  output case_out(t + 1): Bits(4);
 } {
   // Upper nibble is a register; lower nibble is combinational.
   reg hi(t + 1): Bits(4);
@@ -1800,13 +1800,13 @@ union Maybe8 {
 
 @top
 module InPlaceCombSim(t: Timing) {
-  input a(t): Int(8),
-  input b(t): Int(8),
-  input c(t): Bits(1),
-  input sel(t): Bits(1),
-  input u(t): Maybe8,
-  output out1(t): Int(8),
-  output out2(t): Int(8),
+  input a(t): Int(8);
+  input b(t): Int(8);
+  input c(t): Bits(1);
+  input sel(t): Bits(1);
+  input u(t): Maybe8;
+  output out1(t): Int(8);
+  output out2(t): Int(8);
 } {
   let bump = #(input v(t): Int(8)) -> output r(t): Int(8) => {
     if sel {
@@ -1906,11 +1906,11 @@ union Slot {
 }
 
 module Stage(clk: Clock) {
-  input en(Dynamic(clk)): Bits(1),
-  input d(Dynamic(clk)): Bits(8),
-  output reg count(Dynamic(clk)): Int(8) = 0#8,
-  output reg slot(Dynamic(clk)): Slot,
-  output reg data(Dynamic(clk)): Bits(8),
+  input en(Dynamic(clk)): Bits(1);
+  input d(Dynamic(clk)): Bits(8);
+  output reg count(Dynamic(clk)): Int(8) = 0#8;
+  output reg slot(Dynamic(clk)): Slot;
+  output reg data(Dynamic(clk)): Bits(8);
 } {
   seq clk {
     if en {
@@ -1923,18 +1923,18 @@ module Stage(clk: Clock) {
 
 @top
 module ResetTop(a: Clock(reset: async, active: low), s: Clock(reset: sync)) {
-  input en_a(Dynamic(a)): Bits(1),
-  input d_a(Dynamic(a)): Bits(8),
-  input en_s(Dynamic(s)): Bits(1),
-  input d_s(Dynamic(s)): Bits(8),
-  output count_a(Dynamic(a)): Int(8),
-  output tag_a(Dynamic(a)): Bits(1),
-  output count_s(Dynamic(s)): Int(8),
-  output tag_s(Dynamic(s)): Bits(1),
-  output pay_a(Dynamic(a)): Bits(8),
-  output pay_s(Dynamic(s)): Bits(8),
-  output data_a(Dynamic(a)): Bits(8),
-  output data_s(Dynamic(s)): Bits(8),
+  input en_a(Dynamic(a)): Bits(1);
+  input d_a(Dynamic(a)): Bits(8);
+  input en_s(Dynamic(s)): Bits(1);
+  input d_s(Dynamic(s)): Bits(8);
+  output count_a(Dynamic(a)): Int(8);
+  output tag_a(Dynamic(a)): Bits(1);
+  output count_s(Dynamic(s)): Int(8);
+  output tag_s(Dynamic(s)): Bits(1);
+  output pay_a(Dynamic(a)): Bits(8);
+  output pay_s(Dynamic(s)): Bits(8);
+  output data_a(Dynamic(a)): Bits(8);
+  output data_s(Dynamic(s)): Bits(8);
 } {
   mod ka = Stage(a);
   mod ks = Stage(s);
@@ -2047,14 +2047,14 @@ struct Cfg {
 
 @top
 module ResetEdgeTop(clk: Clock(reset: async)) {
-  input en(Dynamic(clk)): Bits(1),
-  input d(Dynamic(clk)): Int(8),
-  output reg slot(Dynamic(clk)): MyOpt,
-  output from_cfg(Dynamic(clk)): MyOpt,
-  output reg neg_r(Dynamic(clk)): Int(8) = 0#8 - 1#8,
-  output slot_tag(Dynamic(clk)): Bits(1),
-  output slot_raw(Dynamic(clk)): Bits(9),
-  output cfg_val(Dynamic(clk)): Int(8),
+  input en(Dynamic(clk)): Bits(1);
+  input d(Dynamic(clk)): Int(8);
+  output reg slot(Dynamic(clk)): MyOpt;
+  output from_cfg(Dynamic(clk)): MyOpt;
+  output reg neg_r(Dynamic(clk)): Int(8) = 0#8 - 1#8;
+  output slot_tag(Dynamic(clk)): Bits(1);
+  output slot_raw(Dynamic(clk)): Bits(9);
+  output cfg_val(Dynamic(clk)): Int(8);
 } {
   let cfg = Cfg.{ Invalid: MyOpt.Valid(42#8) };
   reg cfg_reg(Dynamic(clk)): MyOpt = cfg.Invalid;
@@ -2137,22 +2137,22 @@ endmodule
 fn sim_for_loop_ripple_adder_and_module_if() {
     let src = r#"
 module FullAdder(t: Timing) {
-  input a(t): Bits(1),
-  input b(t): Bits(1),
-  input cin(t): Bits(1),
-  output sum(t): Bits(1),
-  output cout(t): Bits(1),
+  input a(t): Bits(1);
+  input b(t): Bits(1);
+  input cin(t): Bits(1);
+  output sum(t): Bits(1);
+  output cout(t): Bits(1);
 } {
   assign sum = (a ^ b) ^ cin;
   assign cout = (a & b) | (cin & (a ^ b));
 }
 
 module RippleAdder(w: Pos, negate: Bool, t: Timing) {
-  input a(t): Bits(w),
-  input b(t): Bits(w),
-  input cin(t): Bits(1),
-  output sum(t): Bits(w),
-  output cout(t): Bits(1),
+  input a(t): Bits(w);
+  input b(t): Bits(w);
+  input cin(t): Bits(1);
+  output sum(t): Bits(w);
+  output cout(t): Bits(1);
 } {
   logic carry(t): Array(Bits(1), w + 1);
   logic raw_sum(t): Bits(w);
@@ -2175,14 +2175,14 @@ module RippleAdder(w: Pos, negate: Bool, t: Timing) {
 
 @top
 module ForSimTop(t: Timing) {
-  input a(t): Bits(4),
-  input b(t): Bits(4),
-  input cin(t): Bits(1),
-  output sum(t): Bits(4),
-  output nsum(t): Bits(4),
-  output cout(t): Bits(1),
-  output ncout(t): Bits(1),
-  output rev_bits(t): Bits(4),
+  input a(t): Bits(4);
+  input b(t): Bits(4);
+  input cin(t): Bits(1);
+  output sum(t): Bits(4);
+  output nsum(t): Bits(4);
+  output cout(t): Bits(1);
+  output ncout(t): Bits(1);
+  output rev_bits(t): Bits(4);
 } {
   mod add_p = RippleAdder(4, false, t);
   mod add_n = RippleAdder(4, true, t);

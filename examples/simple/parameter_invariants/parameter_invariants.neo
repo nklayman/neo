@@ -1,10 +1,10 @@
 @top
 module Top(t: Timing) {
-  input a(t): Bits(4),
-  input b(t): Bits(4),
-  input c(t): Bits(2),
-  output out1(t): Bits(8),
-  output out2(t): Bits(6),
+  input a(t): Bits(4);
+  input b(t): Bits(4);
+  input c(t): Bits(2);
+  output out1(t): Bits(8);
+  output out2(t): Bits(6);
 } {
   mod inv = Inv(4, 4, 8, t);
   mod inv2 = Inv2(2, 4, t);
@@ -21,22 +21,22 @@ module Top(t: Timing) {
 
 module Inv(a_width: Pos, b_width: Pos, total_width: Pos, t: Timing)
   where total_width: total_width == a_width + b_width {
-  input a(t): Bits(a_width),
-  input b(t): Bits(b_width),
-  output out(t): Bits(total_width),
+  input a(t): Bits(a_width);
+  input b(t): Bits(b_width);
+  output out(t): Bits(total_width);
 } {
   assign out = a ## b;
 }
 
 module Inv2(a_width: Pos, b_width: Pos, t: Timing) {
-  provides intf: Intf(a_width, b_width, a_width + b_width, t),
+  provides intf: Intf(a_width, b_width, a_width + b_width, t);
 } {
   assign intf.out = intf.a ## intf.b;
 }
 
 interface Intf(a_width: Pos, b_width: Pos, total_width: Pos, t: Timing)
   where total_width: total_width == a_width + b_width {
-  input a(t): Bits(a_width),
-  input b(t): Bits(b_width),
-  output out(t): Bits(total_width),
+  input a(t): Bits(a_width);
+  input b(t): Bits(b_width);
+  output out(t): Bits(total_width);
 }

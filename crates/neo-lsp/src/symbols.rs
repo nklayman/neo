@@ -5,7 +5,7 @@ use lsp_types::{
     WorkspaceSymbolParams,
 };
 use neo_diag::{SourceFile, Span};
-use neo_syntax::{ModuleIo, ParamBlock, SourceFileAst, Stmt, TopLevelItem};
+use neo_syntax::{InterfaceItem, ModuleIo, ParamBlock, SourceFileAst, Stmt, TopLevelItem};
 use neo_workspace::SourceProvider;
 
 use crate::convert::{location, range_from_span};
@@ -120,6 +120,13 @@ fn item_detail_and_children(item: &TopLevelItem) -> (Option<String>, Vec<ChildSy
                         *span,
                         name.span,
                     ),
+                    ModuleIo::Let { name, span, .. } => push(
+                        &name.name,
+                        Some("let".into()),
+                        SymbolKind::CONSTANT,
+                        *span,
+                        name.span,
+                    ),
                 }
             }
             for stmt in &m.body.stmts {
@@ -188,14 +195,23 @@ fn item_detail_and_children(item: &TopLevelItem) -> (Option<String>, Vec<ChildSy
             (!p.is_empty()).then_some(p)
         }
         TopLevelItem::Interface(i) => {
-            for f in &i.fields {
-                push(
-                    &f.name.name,
-                    Some(if f.is_output { "output" } else { "input" }.to_string()),
-                    SymbolKind::FIELD,
-                    f.span,
-                    f.name.span,
-                );
+            for item in &i.items {
+                match item {
+                    InterfaceItem::Field(f) => push(
+                        &f.name.name,
+                        Some(if f.is_output { "output" } else { "input" }.to_string()),
+                        SymbolKind::FIELD,
+                        f.span,
+                        f.name.span,
+                    ),
+                    InterfaceItem::Let { name, span, .. } => push(
+                        &name.name,
+                        Some("let".into()),
+                        SymbolKind::CONSTANT,
+                        *span,
+                        name.span,
+                    ),
+                }
             }
             let p = format_param_list(&i.params);
             (!p.is_empty()).then_some(p)

@@ -3012,11 +3012,11 @@ impl Checker<'_> {
                         sid: Some(param_sid),
                     });
                 }
-                ModuleIo::Interface { span: io_span, .. } => {
+                ModuleIo::Interface { span: io_span, .. } | ModuleIo::Let { span: io_span, .. } => {
                     self.emit_error(
                         "invalid_logic_fn_io",
                         *io_span,
-                        "Interfaces are not supported as logic function parameters.",
+                        "Interfaces and `let` bindings are not supported as logic function parameters.",
                     );
                 }
             }
@@ -3051,11 +3051,13 @@ impl Checker<'_> {
                     sid: None,
                 })
             }
-            Some(ModuleIo::Interface { span: io_span, .. }) => {
+            Some(
+                ModuleIo::Interface { span: io_span, .. } | ModuleIo::Let { span: io_span, .. },
+            ) => {
                 self.emit_error(
                     "invalid_logic_fn_io",
                     *io_span,
-                    "Interfaces are not supported as logic function outputs.",
+                    "Interfaces and `let` bindings are not supported as logic function outputs.",
                 );
                 None
             }

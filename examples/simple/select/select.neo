@@ -1,7 +1,7 @@
 @top
 module Select(t: Timing) {
-  input in(t): Int(32),
-  output out(t): Int(10),
+  input in(t): Int(32);
+  output out(t): Int(10);
 } {
   assign out = in{31:23, 4};
 }

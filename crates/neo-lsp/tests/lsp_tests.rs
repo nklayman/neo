@@ -93,8 +93,8 @@ fn lsp_end_to_end_session_diagnostics_symbols_definition_and_lifecycle() {
         "\n",
         "@top\n",
         "module Top {\n",
-        "  input p: Pair,\n",
-        "  output out: Int(32),\n",
+        "  input p: Pair;\n",
+        "  output out: Int(32);\n",
         "} {\n",
         "  assign out = p.a;\n",
         "}\n",
@@ -394,9 +394,9 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
         "import types::Pair;\n",
         "\n",
         "pub module Adder {\n",
-        "  input pair: Pair,\n",
-        "  input op: Bits(1),\n",
-        "  output out: Int(8),\n",
+        "  input pair: Pair;\n",
+        "  input op: Bits(1);\n",
+        "  output out: Int(8);\n",
         "} {\n",
         "  assign out = pair.sum;\n",
         "}\n",
@@ -406,9 +406,9 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
         "import types::Pair;\n",
         "\n",
         "pub module Adder {\n",
-        "  input pair: Pair,\n",
-        "  input op: Bits(1),\n",
-        "  output out: Int(8),\n",
+        "  input pair: Pair;\n",
+        "  input op: Bits(1);\n",
+        "  output out: Int(8);\n",
         "} {\n",
         "  // Changed implementation body only\n",
         "  logic tmp: Int(8) = pair.a + pair.b;\n",
@@ -420,9 +420,9 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
         "import types::Pair;\n",
         "\n",
         "pub module Adder {\n",
-        "  input pair: Pair,\n",
-        "  input op: Bits(1),\n",
-        "  output out: Int(16),\n",
+        "  input pair: Pair;\n",
+        "  input op: Bits(1);\n",
+        "  output out: Int(16);\n",
         "} {\n",
         "  assign out = pair.sum.zextend(16);\n",
         "}\n",
@@ -434,10 +434,10 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
         "@top\n",
         "module Top(clk_a: Clock) {\n",
         "  // `clk_a` is a clock parameter\n",
-        "  input pair: Pair,\n",
-        "  input dyn_in(Dynamic(clk_a)): Int(8),\n",
-        "  output res: Int(8),\n",
-        "  output dyn_out(Dynamic(clk_a)): Int(8),\n",
+        "  input pair: Pair;\n",
+        "  input dyn_in(Dynamic(clk_a)): Int(8);\n",
+        "  output res: Int(8);\n",
+        "  output dyn_out(Dynamic(clk_a)): Int(8);\n",
         "} {\n",
         "  mod alu = Adder();\n",
         "  assign alu.pair = pair;\n",
@@ -805,7 +805,7 @@ fn lsp_non_ascii_uri_roundtrip_and_did_open_never_panic() {
 
     // End-to-end `didOpen` with an actual non-ASCII filename on disk.
     let tmp = TempDir::new("non_ascii_uri");
-    let src = "@top\nmodule Cafe {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
+    let src = "@top\nmodule Cafe {\n  input a: Int(8);\n  output b: Int(8);\n} {\n  assign b = a;\n}\n";
     let file_path = tmp.write_file("café_🚀.neo", src).canonicalize().unwrap();
     let raw_utf8_uri = format!("file://{}", file_path.display());
 
@@ -1050,16 +1050,16 @@ fn lsp_surfaces_closed_imported_file_errors_and_clears_when_fixed() {
     // Closed dependency has a width-mismatch error inside its module body.
     let helper_broken = concat!(
         "pub module Helper {\n",
-        "  input a: Int(8),\n",
-        "  output b: Int(16),\n",
+        "  input a: Int(8);\n",
+        "  output b: Int(16);\n",
         "} {\n",
         "  assign b = a;\n",
         "}\n",
     );
     let helper_fixed = concat!(
         "pub module Helper {\n",
-        "  input a: Int(8),\n",
-        "  output b: Int(16),\n",
+        "  input a: Int(8);\n",
+        "  output b: Int(16);\n",
         "} {\n",
         "  assign b = a.zextend(16);\n",
         "}\n",
@@ -1069,8 +1069,8 @@ fn lsp_surfaces_closed_imported_file_errors_and_clears_when_fixed() {
         "\n",
         "@top\n",
         "module Top {\n",
-        "  input x: Int(8),\n",
-        "  output y: Int(16),\n",
+        "  input x: Int(8);\n",
+        "  output y: Int(16);\n",
         "} {\n",
         "  mod h = Helper();\n",
         "  assign h.a = x;\n",
@@ -1363,8 +1363,8 @@ fn lsp_clears_import_not_found_when_missing_file_is_created() {
         "\n",
         "@top\n",
         "module Top {\n",
-        "  input a: Foo,\n",
-        "  output b: Foo,\n",
+        "  input a: Foo;\n",
+        "  output b: Foo;\n",
         "} {\n",
         "  assign b = a;\n",
         "}\n",
@@ -1481,11 +1481,11 @@ fn lsp_clears_import_not_found_when_missing_file_is_created() {
 #[test]
 fn lsp_skips_identical_did_change_and_coalesces_burst_and_handles_cancel() {
     let tmp = TempDir::new("lsp_coalesce");
-    let v1 = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(8),\n} {\n  assign b = a;\n}\n";
-    let v2_bad = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(16),\n} {\n  assign b = a;\n}\n";
-    let v3_bad = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(32),\n} {\n  assign b = a;\n}\n";
-    let v4_bad = "@top\nmodule Top {\n  input a: Int(8),\n  output b: Int(64),\n} {\n  assign b = a;\n}\n";
-    let v5_good = "@top\nmodule Top {\n  input a: Int(16),\n  output b: Int(16),\n} {\n  assign b = a;\n}\n";
+    let v1 = "@top\nmodule Top {\n  input a: Int(8);\n  output b: Int(8);\n} {\n  assign b = a;\n}\n";
+    let v2_bad = "@top\nmodule Top {\n  input a: Int(8);\n  output b: Int(16);\n} {\n  assign b = a;\n}\n";
+    let v3_bad = "@top\nmodule Top {\n  input a: Int(8);\n  output b: Int(32);\n} {\n  assign b = a;\n}\n";
+    let v4_bad = "@top\nmodule Top {\n  input a: Int(8);\n  output b: Int(64);\n} {\n  assign b = a;\n}\n";
+    let v5_good = "@top\nmodule Top {\n  input a: Int(16);\n  output b: Int(16);\n} {\n  assign b = a;\n}\n";
 
     let main_path = tmp.write_file("top.neo", v1).canonicalize().unwrap();
     let main_uri = path_to_uri(&main_path);
@@ -1610,8 +1610,8 @@ fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
     let tmp = TempDir::new("lsp_symbolic_hover");
     let src = concat!(
         "module ArrayEx(T: LogicType, len: Pos, t: Timing) where len: len >= 2 {\n",
-        "  input raddr(t): Bits(clog2(len)),\n",
-        "  output rdata(t): T,\n",
+        "  input raddr(t): Bits(clog2(len));\n",
+        "  output rdata(t): T;\n",
         "} {\n",
         "  logic mem(t): Array(T, len);\n",
         "  assign rdata = mem.select(raddr);\n",
@@ -1724,9 +1724,9 @@ fn lsp_untitled_document_diagnostics_hover_and_inlay_hints() {
     let untitled_uri = "untitled:Untitled-1";
     let src = concat!(
         "module Scratch(t: Timing) {\n",
-        "  input a(t): Int(8),\n",
-        "  input opt(t): Option(Int(8)),\n",
-        "  output y(t): Int(8),\n",
+        "  input a(t): Int(8);\n",
+        "  input opt(t): Option(Int(8));\n",
+        "  output y(t): Int(8);\n",
         "} {\n",
         "  let doubled = a + a;\n",
         "  assign y = match opt {\n",
@@ -1880,9 +1880,9 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
         "\n",
         "@top\n",
         "module Top(w: Pos, t: Timing) {\n",
-        "  input p(t): Pair(w),\n",
-        "  input op(t): Op,\n",
-        "  output out(t): Int(w),\n",
+        "  input p(t): Pair(w);\n",
+        "  input op(t): Op;\n",
+        "  output out(t): Int(w);\n",
         "} {\n",
         "  logic acc(t): Int(w) = p.lo + p.hi;\n",
         "  assign out = (op == Op.Add) ? acc : p.sum;\n",
@@ -1890,8 +1890,8 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
     );
     let extra_src = concat!(
         "pub module ExtraUnopenedModule(t: Timing) {\n",
-        "  input x(t): Bits(4),\n",
-        "  output y(t): Bits(4),\n",
+        "  input x(t): Bits(4);\n",
+        "  output y(t): Bits(4);\n",
         "} {\n",
         "  assign y = x;\n",
         "}\n",
@@ -1899,8 +1899,8 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
     let sig_src = concat!(
         "import types::Pair;\n",
         "module SigTest(w: Pos, t: Timing) {\n",
-        "  input x(t): Int(8),\n",
-        "  output y(t): Int(16),\n",
+        "  input x(t): Int(8);\n",
+        "  output y(t): Int(16);\n",
         "} {\n",
         "  logic p(t): Pair(8);\n",
         "  assign p = .{ lo: x, hi: x };\n",
@@ -2176,15 +2176,15 @@ fn lsp_scoped_completion_type_colon_and_import_double_colon() {
         "import types::PublicPair;\n",
         "\n",
         "module ModA(t: Timing) {\n",
-        "  input only_in_a(t): Int(8),\n",
-        "  output out_a(t): Int(8),\n",
+        "  input only_in_a(t): Int(8);\n",
+        "  output out_a(t): Int(8);\n",
         "} {\n",
         "  assign out_a = only_in_a;\n",
         "}\n",
         "\n",
         "module ModB(w_param: Pos, t: Timing) {\n",
-        "  input in_b(t): Int(w_param),\n",
-        "  output out_b(t): Int(w_param),\n",
+        "  input in_b(t): Int(w_param);\n",
+        "  output out_b(t): Int(w_param);\n",
         "} {\n",
         "  let local_let = in_b + 1#w_param;\n",
         "  assign out_b = local_let;\n",
@@ -2198,7 +2198,7 @@ fn lsp_scoped_completion_type_colon_and_import_double_colon() {
     let main_import_trigger = main_src.replace("import types::PublicPair;", "import types::");
     // Variant 2: edit line 11 to `  output out_b(t): `
     let main_type_trigger =
-        main_src.replace("output out_b(t): Int(w_param),", "output out_b(t): ");
+        main_src.replace("output out_b(t): Int(w_param);", "output out_b(t): ");
 
     let mut input = Vec::new();
     input.extend(encode_lsp_message(&json!({
@@ -2324,16 +2324,16 @@ fn lsp_watched_closed_dep_body_error_surfaces_with_unchanged_interface() {
     );
     let alu_ok = concat!(
         "pub module Alu(t: Timing) {\n",
-        "  input a(t): Int(8),\n",
-        "  output y(t): Int(8),\n",
+        "  input a(t): Int(8);\n",
+        "  output y(t): Int(8);\n",
         "} {\n",
         "  assign y = a;\n",
         "}\n",
     );
     let alu_bad_body = concat!(
         "pub module Alu(t: Timing) {\n",
-        "  input a(t): Int(8),\n",
-        "  output y(t): Int(8),\n",
+        "  input a(t): Int(8);\n",
+        "  output y(t): Int(8);\n",
         "} {\n",
         "  assign y = a.zextend(16);\n",
         "}\n",
@@ -2342,8 +2342,8 @@ fn lsp_watched_closed_dep_body_error_surfaces_with_unchanged_interface() {
         "import alu::Alu;\n",
         "@top\n",
         "module Top(t: Timing) {\n",
-        "  input a(t): Int(8),\n",
-        "  output y(t): Int(8),\n",
+        "  input a(t): Int(8);\n",
+        "  output y(t): Int(8);\n",
         "} {\n",
         "  mod u = Alu(t);\n",
         "  assign u.a = a;\n",
@@ -2501,8 +2501,8 @@ fn lsp_remaps_stale_cross_file_def_spans_after_interface_preserving_edit() {
     let helper_v1 = concat!(
         "pub enum Mode { Off = 0, On = 1 }\n",
         "pub module Buf(t: Timing) {\n",
-        "  input a(t): Mode,\n",
-        "  output y(t): Mode,\n",
+        "  input a(t): Mode;\n",
+        "  output y(t): Mode;\n",
         "} {\n",
         "  assign y = a;\n",
         "}\n",
@@ -2515,8 +2515,8 @@ fn lsp_remaps_stale_cross_file_def_spans_after_interface_preserving_edit() {
         "import helper::{ Mode, Buf };\n",
         "@top\n",
         "module Top(t: Timing) {\n",
-        "  input x(t): Mode,\n",
-        "  output y(t): Mode,\n",
+        "  input x(t): Mode;\n",
+        "  output y(t): Mode;\n",
         "} {\n",
         "  mod u = Buf(t);\n",
         "  assign u.a = x;\n",
@@ -2628,8 +2628,8 @@ fn lsp_workspace_index_finds_closed_file_symbols_references_and_rename() {
         "import defs::SharedType;\n",
         "@top\n",
         "module ClosedTop(t: Timing) {\n",
-        "  input x(t): SharedType,\n",
-        "  output y(t): SharedType,\n",
+        "  input x(t): SharedType;\n",
+        "  output y(t): SharedType;\n",
         "} {\n",
         "  assign y = x;\n",
         "}\n",
@@ -2738,11 +2738,11 @@ fn lsp_import_completion_suggests_accessible_paths_subdirs_relative_and_groups()
         "pub struct Pair { a: Int(8), }\npub enum Op { Add = 0, Sub = 1, }\nstruct Hidden { x: Bits(1), }\n",
     );
     tmp.write_file("src/reexport.neo", "pub import types::Pair as AliasPair;\n");
-    let adder_src = "import \n\npub module Adder { input a: Int(8), output y: Int(8), } { assign y = a; }\n";
+    let adder_src = "import \n\npub module Adder { input a: Int(8); output y: Int(8); } { assign y = a; }\n";
     let adder_path = tmp.write_file("src/alu/adder.neo", adder_src).canonicalize().unwrap();
     let leaf_src = "import super::\n\npub struct Leaf { v: Bits(4), }\n";
     let leaf_path = tmp.write_file("src/alu/deep/leaf.neo", leaf_src).canonicalize().unwrap();
-    let main_base = "import \nimport reexport::AliasPair;\n\n@top\nmodule Top { input x: Int(8), output y: Int(8), } { assign y = x; }\n";
+    let main_base = "import \nimport reexport::AliasPair;\n\n@top\nmodule Top { input x: Int(8); output y: Int(8); } { assign y = x; }\n";
     let main_path = tmp.write_file("src/main.neo", main_base).canonicalize().unwrap();
 
     let main_uri = path_to_uri(&main_path);

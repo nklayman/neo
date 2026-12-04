@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use neo_diag::{Diagnostic, Span};
 use neo_syntax::{
-    AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, ModuleIo, ParamBlock, Stmt,
-    TimingExpr,
+    AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, InterfaceItem, ModuleIo,
+    ParamBlock, Stmt, TimingExpr,
 };
 use neo_z3::{CheckResult, SymbolicVar, Validity};
 
@@ -396,21 +396,62 @@ impl Checker<'_> {
     pub(crate) fn check_interface(&mut self, decl_id: DeclId, file_scope: &Scope) {
         let decl = self.get_interface_decl(decl_id);
         self.with_solver_scope(|this| {
-            let (param_scope, param_args, _) = this.bind_symbolic_params(file_scope, &decl.params, false);
+            let (mut param_scope, param_args, _) =
+                this.bind_symbolic_params(file_scope, &decl.params, false);
             this.visiting_decls.push((decl_id, param_args));
             let mut field_summaries = Vec::new();
-            for field in &decl.fields {
-                let timing = this.resolve_timing_expr(&field.timing, &param_scope);
-                let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
-                let dir = if field.is_output { "output" } else { "input" };
-                let fty_str = this.format_ty(&fty);
-                let detail = this.format_logic_val_detail(&fty, &timing);
-                this.record_hover(
-                    field.name.span,
-                    format!("{dir} {}: {fty_str}", field.name.name),
-                    detail,
-                );
-                field_summaries.push(format!("{dir} {}: {fty_str}", field.name.name));
+            for item in &decl.items {
+                match item {
+                    InterfaceItem::Let { name, expr, .. } => {
+                        if let Some(prev) = param_scope.get_local(&name.name) {
+                            let mut diag = Diagnostic::error(
+                                "duplicate_declaration",
+                                name.span,
+                                format!("`{}` has already been declared in this scope.", name.name),
+                            );
+                            if let Some(ps) = prev.def_span {
+                                diag = diag.with_related(ps, "first declared here");
+                            }
+                            this.diagnostics.push(diag);
+                        }
+                        let val = this.eval_expr(expr, &param_scope, None);
+                        let val = if matches!(
+                            val,
+                            MetaVal::LogicVal(_)
+                                | MetaVal::InterfaceInst(_)
+                                | MetaVal::ModuleInst(_)
+                        ) {
+                            this.emit_error(
+                                "invalid_io_let",
+                                expr.span(),
+                                "Interface `let` bindings must be compile-time values, not hardware signals.",
+                            );
+                            MetaVal::Invalid
+                        } else {
+                            val
+                        };
+                        if let MetaVal::Timing(ref tv) = val {
+                            this.record_trigger_name(tv, &name.name);
+                        }
+                        this.record_meta_val_hover(name.span, &name.name, &val);
+                        this.record_type_inlay_hint(name.span, &val);
+                        this.record_dot_target(name.span, &val);
+                        param_scope.insert(name.name.clone(), val, Some(name.span));
+                    }
+                    InterfaceItem::Field(field) => {
+                        let timing = this.resolve_timing_expr(&field.timing, &param_scope);
+                        let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
+                        let dir = if field.is_output { "output" } else { "input" };
+                        let fty_str = this.format_ty(&fty);
+                        let detail = this.format_logic_val_detail(&fty, &timing);
+                        this.record_hover(
+                            field.name.span,
+                            format!("{dir} {}: {fty_str}", field.name.name),
+                            detail,
+                        );
+                        field_summaries.push(format!("{dir} {}: {fty_str}", field.name.name));
+                    }
+                }
             }
             this.visiting_decls.pop();
             let (title, _) = this.format_decl_hover(decl_id);
@@ -515,6 +556,45 @@ impl Checker<'_> {
                     let mut io_summaries: Vec<String> = Vec::new();
 
             for io in &decl.io {
+                if let ModuleIo::Let { name, expr, .. } = io {
+                    if let Some(prev) = mod_scope.get_local(&name.name) {
+                        let mut diag = Diagnostic::error(
+                            "duplicate_declaration",
+                            name.span,
+                            format!("`{}` has already been declared in this scope.", name.name),
+                        );
+                        if let Some(ps) = prev.def_span {
+                            diag = diag.with_related(ps, "first declared here");
+                        }
+                        this.diagnostics.push(diag);
+                    }
+                    let val = this.eval_expr(expr, &mod_scope, None);
+                    let val = if matches!(
+                        val,
+                        MetaVal::LogicVal(_)
+                            | MetaVal::InterfaceInst(_)
+                            | MetaVal::ModuleInst(_)
+                    ) {
+                        this.emit_error(
+                            "invalid_io_let",
+                            expr.span(),
+                            "IO-block `let` bindings must be compile-time values, not hardware signals.",
+                        );
+                        MetaVal::Invalid
+                    } else {
+                        val
+                    };
+                    if let MetaVal::Timing(ref tv) = val {
+                        this.record_trigger_name(tv, &name.name);
+                    }
+                    this.record_meta_val_hover(name.span, &name.name, &val);
+                    this.record_type_inlay_hint(name.span, &val);
+                    this.record_dot_target(name.span, &val);
+                    seen_io.insert(name.name.clone(), name.span);
+                    mod_scope.insert(name.name.clone(), val, Some(name.span));
+                    continue;
+                }
+
                 let io_ident = io.name();
                 if let Some(&prev_span) = seen_io.get(&io_ident.name) {
                     this.diagnostics.push(
@@ -533,6 +613,7 @@ impl Checker<'_> {
                 seen_io.insert(io_ident.name.clone(), io_ident.span);
 
                 match io {
+                    ModuleIo::Let { .. } => unreachable!(),
                     ModuleIo::Port {
                         is_output,
                         name,
@@ -1780,27 +1861,35 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         }
         let decl = self.get_interface_decl(decl_id);
-        let Some(scope) = self.build_subst_scope(decl_id, &decl.params, args) else {
+        let Some(mut scope) = self.build_subst_scope(decl_id, &decl.params, args) else {
             return MetaVal::Invalid;
         };
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mut fields = HashMap::new();
-            let mut field_order = Vec::with_capacity(decl.fields.len());
-            for field in &decl.fields {
-                let timing = this.resolve_timing_expr(&field.timing, &scope);
-                let ty = this.resolve_logic_type_opt(field.ty.as_ref(), &scope);
-                field_order.push(field.name.name.clone());
-                fields.insert(
-                    field.name.name.clone(),
-                    InterfaceFieldInfo {
-                        name: field.name.name.clone(),
-                        is_output: field.is_output,
-                        ty,
-                        timing,
-                        span: field.name.span,
-                    },
-                );
+            let mut field_order = Vec::new();
+            for item in &decl.items {
+                match item {
+                    InterfaceItem::Let { name, expr, .. } => {
+                        let val = this.eval_expr(expr, &scope, None);
+                        scope.insert(name.name.clone(), val, Some(name.span));
+                    }
+                    InterfaceItem::Field(field) => {
+                        let timing = this.resolve_timing_expr(&field.timing, &scope);
+                        let ty = this.resolve_logic_type_opt(field.ty.as_ref(), &scope);
+                        field_order.push(field.name.name.clone());
+                        fields.insert(
+                            field.name.name.clone(),
+                            InterfaceFieldInfo {
+                                name: field.name.name.clone(),
+                                is_output: field.is_output,
+                                ty,
+                                timing,
+                                span: field.name.span,
+                            },
+                        );
+                    }
+                }
             }
             MetaVal::InterfaceRef(InterfaceRefInfo {
                 kind: InterfaceKind::User(decl_id),
@@ -1862,6 +1951,10 @@ impl Checker<'_> {
             let mut io_scope = subst_scope.child();
             for io in &decl.io {
                 match io {
+                    ModuleIo::Let { name, expr, .. } => {
+                        let val = this.eval_expr(expr, &io_scope, None);
+                        io_scope.insert(name.name.clone(), val, Some(name.span));
+                    }
                     ModuleIo::Port {
                         is_output,
                         name,

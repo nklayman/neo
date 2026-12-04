@@ -10,8 +10,8 @@ pub enum AccumState {
 // is datapath state, loaded on the first beat, so it needs no reset.
 pub module PacketAccumulator(w: Pos, clk: Clock)
 where clk: clk.hasReset {
-  consumes req: Decoupled(Int(w), clk),
-  provides resp: Decoupled(Int(w), clk),
+  consumes req: Decoupled(Int(w), clk);
+  provides resp: Decoupled(Int(w), clk);
 } {
   reg state(Dynamic(clk)): AccumState = .Idle;
   reg acc(Dynamic(clk)): Int(w);
@@ -83,8 +83,8 @@ where clk: clk.hasReset {
 
 @top
 module Top(clk: Clock(reset: sync)) {
-  consumes req: Decoupled(Int(16), clk),
-  provides resp: Decoupled(Int(16), clk),
+  consumes req: Decoupled(Int(16), clk);
+  provides resp: Decoupled(Int(16), clk);
 } {
   mod dut = PacketAccumulator(16, clk);
   connect(req, dut.req);

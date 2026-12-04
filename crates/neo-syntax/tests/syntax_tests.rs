@@ -370,7 +370,7 @@ fn top_level_modifiers_annotations_and_duplicate_diagnostics() {
 pub pub enum A { X = 0 }
 @top
 @top
-module M(t: Timing) { input a(t): Int(32) } {}
+module M(t: Timing) { input a(t): Int(32); } {}
 @top
 pub struct NotAModule { a: Int(32) }
 @bogus
@@ -485,8 +485,8 @@ union Msg {
 }
 
 interface Bus(t: Timing) {
-  input req(t): Bits(1),
-  output req(t): Bits(1),
+  input req(t): Bits(1);
+  output req(t): Bits(1);
 }
 "#;
     let parsed = parse_file(FileId(0), src);
@@ -519,18 +519,19 @@ interface Bus(t: Timing) {
     let Some(TopLevelItem::Interface(b)) = parsed.ast.find_item("Bus") else {
         panic!()
     };
-    assert_eq!(b.fields.len(), 1);
-    assert!(!b.fields[0].is_output);
-    assert_eq!(slice(src, b.fields[0].span), "input req(t): Bits(1)");
+    let b_fields: Vec<_> = b.fields().collect();
+    assert_eq!(b_fields.len(), 1);
+    assert!(!b_fields[0].is_output);
+    assert_eq!(slice(src, b_fields[0].span), "input req(t): Bits(1)");
 }
 
 #[test]
 fn expressions_statements_and_spans() {
     let src = r#"
 module M(w: Pos) where w: [w > 0, w <= 64] {
-  input dyn_in(Dynamic(clk)): Bits(w),
-  input c_in,
-  output out(t+1): Bits(w),
+  input dyn_in(Dynamic(clk)): Bits(w);
+  input c_in;
+  output out(t+1): Bits(w);
 } {
   assign {
     out = c_in ? 0#(w + 1) : 42#32;
@@ -855,7 +856,7 @@ module M() {} {
 fn seq_without_clock_and_dynamic_star_are_errors() {
     let src = r#"
 module M() {
-  input a(*): Bits(1),
+  input a(*): Bits(1);
 } {
   seq { q = d; }
 }
@@ -996,11 +997,11 @@ fn invalid_unary_plus_minus_emits_single_error_and_bitnot_is_not_mis_parsed_as_u
 fn sized_literal_postfix_attaches_to_literal_not_width() {
     let src = r#"
 module M(w: Pos) {
-  output a: Bits(16),
-  output b: Bits(8),
-  output c: Bits(4),
-  output d: Bits(w),
-  output e: Bits(16),
+  output a: Bits(16);
+  output b: Bits(8);
+  output c: Bits(4);
+  output d: Bits(w);
+  output e: Bits(16);
 } {
   assign a = 0#8.zextend(16);
   assign b = 1#4.repeat(2);
@@ -1069,8 +1070,8 @@ module M(w: Pos) {
 fn for_loops_ranges_and_module_if_parse_cleanly() {
     let src = r#"
 module LoopSyntax(n: Pos, flag: Bool, t: Timing) {
-  input in(t): Array(Bits(8), n),
-  output out(t): Array(Bits(8), n),
+  input in(t): Array(Bits(8), n);
+  output out(t): Array(Bits(8), n);
 } {
   let r = 0..n - 1;
   let r_inc = 0..=n - 1;
@@ -1133,4 +1134,49 @@ module LoopSyntax(n: Pos, flag: Bool, t: Timing) {
         "expected ambiguous precedence on `0..1..2`: {:?}",
         bad.diagnostics
     );
+}
+
+#[test]
+fn parses_let_and_semicolons_in_module_io_and_interface() {
+    let src = r#"
+interface Bus(w: Pos, t: Timing) {
+  let strb_w = (w + 7) / 8;
+  output data(t): Bits(w);
+  output strb(t): Bits(strb_w);
+}
+
+module M(fast: Bool, t: Timing) {
+  let latency = if fast { 2 } else { 5 };
+  input a(t): Int(32);
+  output out(t + latency): Int(32);
+} {
+  assign out = Reg(a, cycles: latency);
+}
+"#;
+    let parsed = parse_file(FileId(0), src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    let Some(TopLevelItem::Interface(bus)) = parsed.ast.find_item("Bus") else {
+        panic!("expected Bus interface");
+    };
+    assert_eq!(bus.items.len(), 3);
+    assert!(matches!(&bus.items[0], InterfaceItem::Let { name, .. } if name.name == "strb_w"));
+    assert_eq!(bus.fields().count(), 2);
+
+    let Some(TopLevelItem::Module(m)) = parsed.ast.find_item("M") else {
+        panic!("expected M module");
+    };
+    assert_eq!(m.io.len(), 3);
+    assert!(matches!(&m.io[0], ModuleIo::Let { name, .. } if name.name == "latency"));
+
+    // Commas in module IO or interface blocks are rejected with clean recovery.
+    let bad = parse_file(
+        FileId(1),
+        "module Bad(t: Timing) { input a(t): Bits(1), output y(t): Bits(1), } { assign y = a; }",
+    );
+    assert_eq!(bad.diagnostics.len(), 2, "{:?}", bad.diagnostics);
+    let Some(TopLevelItem::Module(bm)) = bad.ast.find_item("Bad") else {
+        panic!("expected recovery to still produce module");
+    };
+    assert_eq!(bm.io.len(), 2);
 }

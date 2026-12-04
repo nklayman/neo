@@ -1,8 +1,8 @@
 @top
 module TopMod(t: Timing) {
-  input a(t): Int(32),
-  input b(t): Int(32),
-  output out(t+1): Int(32),
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out(t+1): Int(32);
 } {
   mod adder = Adder(t, 32);
   assign adder.a = a;
@@ -11,9 +11,9 @@ module TopMod(t: Timing) {
 }
 
 module Adder(t: Timing, width: Pos) {
-  input a(t): Int(width),
-  input b(t): Int(width),
-  output out(t+1): Int(width),
+  input a(t): Int(width);
+  input b(t): Int(width);
+  output out(t+1): Int(width);
 } {
   assign out = Reg(a + b);
 }

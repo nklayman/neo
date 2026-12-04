@@ -6,8 +6,8 @@ module Top(t: Timing) {} {
 }
 
 module Arr(t: Timing, len: Pos) {
-  input raddr(t): Bits(clog2(len)),
-  output rdata(t+1): Bits(8),
+  input raddr(t): Bits(clog2(len));
+  output rdata(t+1): Bits(8);
 } {
   logic data(t): Array(Bits(8), len);
   assign rdata = Reg(data.select(raddr));
@@ -17,8 +17,8 @@ module Arr(t: Timing, len: Pos) {
 
 @top
 module Map(t: Timing) {
-  input in(t): Array(Int(32), 4),
-  output out(t): Array(Int(32), 4),
+  input in(t): Array(Int(32), 4);
+  output out(t): Array(Int(32), 4);
 } {
   assign out = in.map(#(input el(t): Int(32)) -> output out(t): Int(32) => el + 1#32);
 }

@@ -5,8 +5,8 @@ struct MyStruct {
 
 @top
 module Struct(t: Timing) {
-  input in(t): MyStruct,
-  output out(t): MyStruct,
+  input in(t): MyStruct;
+  output out(t): MyStruct;
 } {
   assign out.a = in.a;
   assign out.b = in.b;
@@ -14,15 +14,15 @@ module Struct(t: Timing) {
 
 @top
 module FullAssignment(t: Timing) {
-  input in(t): MyStruct,
-  output out(t): MyStruct,
+  input in(t): MyStruct;
+  output out(t): MyStruct;
 } {
   assign out = in;
 }
 
 @top
 module StructLiteral(t: Timing) {
-  output out(t): MyStruct,
+  output out(t): MyStruct;
 } {
   assign out = MyStruct.{a: 1#32, b: 2#32};
 }
