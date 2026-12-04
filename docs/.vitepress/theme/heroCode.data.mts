@@ -2,63 +2,63 @@ import { createMarkdownRenderer, type SiteConfig } from 'vitepress'
 
 // Hero examples, highlighted at build time with the same Shiki setup as the
 // docs' own code blocks. Each source holds both the rejected and the fixed
-// program: `[[...]]` is text the fix inserts, and `<<...>>` is the span the
-// compiler reports in the rejected one. Errors come from `neo check`.
+// program using inline markers:
+//   `{+...+}` text the fix inserts
+//   `{-...-}` text the fix removes
+//   `<<...>>` span the compiler reports in the rejected program
+// Errors come verbatim from `neo check`.
 const examples = [
   {
     tab: 'Pipeline timing',
-    source: `module Multiply(t: Timing) {
-  input a(t): Int(32),
-  input b(t): Int(32),
-  input user(t): Bits(4),
-  output result(t + 2): Int(32),
-  output result_user(t + 2): Bits(4),
+    source: `// Mult: 2 cycles when fast, 5 otherwise; Adder: 1 cycle
+module MultiplyAdd(fast: Bool, t: Timing) {
+  let latency = if fast { 2 } else { 5 };
+  input a(t): Int(32);
+  input b(t): Int(32);
+  input c(t): Int(32);
+  output out(t + latency + 1): Int(32);
 } {
-  assign result = Reg(a * b, cycles: 2);
-  assign result_user = <<Reg(user[[, cycles: 2]])>>;
+  mod mult = Mult(fast, t);
+  mod add = Adder(t + latency);
+  assign {
+    mult.a = a; mult.b = b;
+    add.a = mult.out;
+    add.b = <<Reg(c, cycles: {-2-}{+latency+})>>;
+    out = add.out;
+  }
 }`,
     error: 'error[timing_mismatch]',
-    message: ['Expected timing `t + 2`, but got `t + 1`.'],
-    bug: "You added a pipeline stage to the multiplier, but not to the user ID. It passes tests that send one request at a time. Under back-to-back traffic, every user gets someone else's result.",
-    fix: 'The user ID is now delayed by the same two cycles as the product, so each result stays with the user who asked for it.',
+    message: [
+      'Expected timing `t + fast ? 2 : 5`, but got `t + 2`.',
+      'note: for example, when `fast = false`',
+    ],
+    bug: 'You added a smaller 5-cycle multiplier option to save area, but left c delayed by 2 cycles. It passes tests on the fast build, then silently mixes operands from different cycles when fast is false.',
+    fix: 'c is now delayed by latency cycles in both configurations, so it always arrives at Adder alongside the multiplier output.',
   },
   {
     tab: 'Symbolic validation',
-    source: `module FullFlag(depth: Pos, t: Timing)
-where depth: depth >= 2 {
-  input count(t): Int(clog2(depth[[ + 1]])),
-  output full(t): Bits(1),
+    source: `module BankedRead(T: LogicType, n: Pos, t: Timing)
+where n: {+[+}n >= 4{+, n % 2 == 0]+} {
+  input table(t): Array(T, n);
+  input addr(t): Bits(clog2(n));
+  output out(t): T;
 } {
-  assign full = count == <<depth.toInt(clog2(depth[[ + 1]]))>>;
-}`,
-    error: 'error[possible_truncated_constant]',
-    message: [
-      'Value `depth` may not fit in `clog2(depth)` bits.',
-      'note: for example, when `depth = 32`',
-    ],
-    bug: 'At a depth of 32, the count is 5 bits wide and stops at 31, so it can never represent a full FIFO.',
-    fix: 'The count can now hold every value from 0 to the full depth, for every valid depth.',
-  },
-  {
-    tab: 'Register resets',
-    source: `module Toggle(clk: Clock) {
-  input press(Dynamic(clk)): Bits(1),
-  output reg light(Dynamic(clk)): Bits(1) = 0,
-} {
-  <<reg armed(Dynamic(clk)): Bits(1)[[ = 0]];>>
-  seq clk {
-    if armed && press {
-      light = !light;
-    };
-    armed = !press;
+  logic banks(t): Array(Array(T, n / 2), 2);
+  for i in 0..n / 2 {
+    assign banks[0][i] = table[2 * i];
+    assign banks[1][i] = table[2 * i + 1];
   }
+  logic bank(t): Bits(1) = addr{0:0};
+  logic row(t): Bits(clog2(n) - 1) = addr{clog2(n) - 1 : 1};
+  assign out = banks.select(bank).select(<<row>>);
 }`,
-    error: 'error[unreset_control_register]',
+    error: 'error[type_mismatch]',
     message: [
-      '`armed` controls the `if` condition on line 7, but has no reset value.',
+      '`select` index must have width `clog2(n / 2)`, got `clog2(n) - 1`.',
+      'note: for example, when `n = 33`',
     ],
-    bug: 'Nothing resets the armed flag, so it can power up as 0 or 1, and the first press may or may not count.',
-    fix: "The armed flag now becomes 0 whenever the clock's reset is active, so it starts in a known state.",
+    bug: 'Splitting a table into two banks works for every power of two — and even odd sizes like 7 — so tests rarely catch it. At n = 33, the upper address slice is 5 bits wide while each 16-entry bank expects 4.',
+    fix: 'With n constrained to even sizes, Neo proves clog2(n) - 1 == clog2(n / 2) for every valid n and rejects odd instantiations at the call site.',
   },
 ]
 
@@ -77,48 +77,129 @@ declare const data: HeroExample[]
 export { data }
 
 interface Mark {
+  kind: 'same' | 'ins' | 'del'
   error: boolean
-  /** Position within an insertion, or -1. */
+  /** Position within an insertion (1-based), or -1. */
   index: number
 }
 
 function parse(marked: string) {
-  let text = ''
-  let index = -1
+  let bugText = ''
+  let fixText = ''
+  let insIndex = -1
+  let mode: 'same' | 'ins' | 'del' = 'same'
   let error = false
   let typed = 0
   const marks: Mark[] = []
-  for (const part of marked.split(/(\[\[|\]\]|<<|>>)/)) {
-    if (part === '[[') index = 0
-    else if (part === ']]') index = -1
-    else if (part === '<<') error = true
-    else if (part === '>>') error = false
-    else {
+
+  for (const part of marked.split(/(\{\+|\+\}|\{-|-\}|<<|>>)/)) {
+    if (part === '{+') {
+      mode = 'ins'
+      insIndex = 0
+    } else if (part === '+}') {
+      mode = 'same'
+      insIndex = -1
+    } else if (part === '{-') {
+      mode = 'del'
+    } else if (part === '-}') {
+      mode = 'same'
+    } else if (part === '<<') {
+      error = true
+    } else if (part === '>>') {
+      error = false
+    } else {
       for (const c of part) {
-        text += c
-        marks.push({ error, index })
-        if (index >= 0) typed = Math.max(typed, ++index)
+        if (mode === 'same') {
+          bugText += c
+          fixText += c
+          marks.push({ kind: 'same', error, index: -1 })
+        } else if (mode === 'ins') {
+          fixText += c
+          typed = Math.max(typed, ++insIndex)
+          marks.push({ kind: 'ins', error, index: insIndex })
+        } else {
+          bugText += c
+          marks.push({ kind: 'del', error, index: -1 })
+        }
       }
     }
   }
-  return { text, marks, typed }
+  return { bugText, fixText, marks, typed }
 }
 
-/** Wraps each marked character of Shiki's output, skipping over its tags. */
-function annotate(html: string, marks: Mark[]) {
-  let pos = 0
-  const out = html.replace(/<[^>]*>|&[^;]+;|[^]/g, (token) => {
-    if (token.startsWith('<')) return token
-    const mark = marks[pos++]
-    if (!mark || (!mark.error && mark.index < 0)) return token
-    const cls = [mark.error && 'err', mark.index >= 0 && 'ins'].filter(Boolean)
-    const style = mark.index >= 0 ? ` style="--i:${mark.index}"` : ''
-    return `<span class="${cls.join(' ')}"${style}>${token}</span>`
-  })
-  if (pos !== marks.length) {
-    throw new Error(`Hero example: ${marks.length} characters, but HTML has ${pos}`)
+interface StyledChar {
+  /** Leading HTML tags (e.g. `<span ...>`, `<span class="line">`, closing tags). */
+  prefix: string
+  /** The rendered character or HTML entity. */
+  char: string
+  /** Active Shiki span opening tag for this character, if any. */
+  openSpan: string
+}
+
+/** Splits a Shiki `<pre>...</pre>` block into per-character tokens and trailing tags. */
+function tokenizeShiki(html: string) {
+  const tokens: StyledChar[] = []
+  let prefix = ''
+  let openSpan = ''
+  const re = /<[^>]*>|&[^;]+;|[^]/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(html)) !== null) {
+    const tok = m[0]
+    if (tok.startsWith('<')) {
+      prefix += tok
+      if (tok.startsWith('<span style=')) openSpan = tok
+      else if (tok === '</span>') openSpan = ''
+    } else {
+      tokens.push({ prefix, char: tok, openSpan })
+      prefix = ''
+    }
   }
-  return out
+  return { tokens, suffix: prefix }
+}
+
+/**
+ * Merges Shiki-highlighted `bugHtml` and `fixHtml` according to `marks`,
+ * preserving accurate syntax coloring for both removed and inserted spans.
+ */
+function mergeHighlighted(bugHtml: string, fixHtml: string, marks: Mark[]) {
+  const bug = tokenizeShiki(bugHtml)
+  const fix = tokenizeShiki(fixHtml)
+  let bi = 0
+  let fi = 0
+  let out = ''
+
+  for (const mark of marks) {
+    if (mark.kind === 'del') {
+      const bt = bug.tokens[bi++]
+      if (!bt) throw new Error('Hero example: bug token underflow')
+      // Render deleted char with its own Shiki color inside a `.del` span.
+      const cls = ['del', mark.error && 'err'].filter(Boolean).join(' ')
+      const colored = bt.openSpan ? `${bt.openSpan}${bt.char}</span>` : bt.char
+      out += `<span class="${cls}">${colored}</span>`
+    } else {
+      const ft = fix.tokens[fi++]
+      if (!ft) throw new Error('Hero example: fix token underflow')
+      if (mark.kind === 'same') bi++
+      out += ft.prefix
+      if (!mark.error && mark.kind === 'same') {
+        out += ft.char
+      } else {
+        const cls = [mark.error && 'err', mark.kind === 'ins' && 'ins']
+          .filter(Boolean)
+          .join(' ')
+        const style = mark.index >= 0 ? ` style="--i:${mark.index}"` : ''
+        out += `<span class="${cls}"${style}>${ft.char}</span>`
+      }
+    }
+  }
+
+  if (bi !== bug.tokens.length || fi !== fix.tokens.length) {
+    throw new Error(
+      `Hero example token mismatch: bug ${bi}/${bug.tokens.length}, fix ${fi}/${fix.tokens.length}`,
+    )
+  }
+
+  return out + fix.suffix
 }
 
 export default {
@@ -130,12 +211,13 @@ export default {
       config.site.base,
       config.logger,
     )
+    const highlight = (src: string) =>
+      md.render('```neo\n' + src + '\n```').match(/<pre[^]*<\/pre>/)![0]
+
     return examples.map(({ source, ...rest }) => {
-      const { text, marks, typed } = parse(source)
-      const pre = md
-        .render('```neo\n' + text + '\n```')
-        .match(/<pre[^]*<\/pre>/)![0]
-      return { ...rest, typed, html: annotate(pre, marks) }
+      const { bugText, fixText, marks, typed } = parse(source)
+      const html = mergeHighlighted(highlight(bugText), highlight(fixText), marks)
+      return { ...rest, typed, html }
     })
   },
 }

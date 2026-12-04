@@ -47,33 +47,63 @@ features:
 
 ## Bugs Neo catches before you simulate
 
-State machine coverage, handshakes, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
+Generate-loop collisions, reset discipline, handshakes, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
 
 <div class="neo-catch-grid">
 <div class="neo-catch">
 
-### A state with no way out
+### A multi-driver bug in a generate loop
 
-When a job fails it moves to `Error`, but no arm handles `Error`, so one failure would hang the state machine until reset. A `case` must cover every state, so Neo names the one that's missing.
+Strided bank swizzling works for every power of two (`2, 4, 8, 16, 32, …`), so typical tests never trip it. Whenever `n` is a multiple of 3, two different iterations short-circuit onto the same output slot. Neo checks the loop symbolically across all `n` and hands back the colliding iterations.
 
 ```neo
-enum State {
-  Idle = 0,
-  Busy = 1,
-  Done = 2,
-  Error = 3,
-}
-
-module Job(clk: Clock) {
-  input start(Dynamic(clk)): Bits(1),
-  input fail(Dynamic(clk)): Bits(1),
-  output reg state(Dynamic(clk)): State = .Idle,
+module BankSwizzle(T: LogicType, n: Pos, t: Timing)
+where n: n >= 2 {
+  input inp(t): Array(T, n);
+  output out(t): Array(T, n);
 } {
+  for i in 0..n {
+    assign out[(i * 3) % n] = inp[i];
+  }
+}
+```
+
+<div class="neo-catch-error">
+
+```text
+error[multi_assignment]: Signal `out[3 * i % n]` may be assigned by multiple iterations of `for` loop.
+ --> main.neo:6:3
+  |
+6 |   for i in 0..n {
+  |   ^^^^^^^^^^^^^^^
+  = note: for example, when `n = 3`, `i = 1`, `i' = 2`
+```
+
+</div>
+</div>
+<div class="neo-catch">
+
+### An unreset control register
+
+If `full` powers up as `1`, this skid buffer immediately emits garbage `data` downstream. Neo flags `full` because it controls the `if` mux — while leaving the datapath register `data` alone so you don't pay reset fanout on wide buses.
+
+```neo
+module SkidBuf(T: LogicType, clk: Clock) {
+  consumes inp: Decoupled(T, clk);
+  provides out: Decoupled(T, clk);
+} {
+  reg full(Dynamic(clk)): Bits(1);
+  reg data(Dynamic(clk)): T;
+  assign inp.ready = !full || out.ready;
+  comb {
+    out.req = if full { .Valid(data) } else { inp.req };
+  }
   seq clk {
-    case state {
-      .Idle => { if start { state = .Busy; }; },
-      .Busy => { state = if fail { .Error } else { .Done }; },
-      .Done => { state = .Idle; },
+    if inp.ready {
+      match inp.req {
+        Valid(x) => { full = !out.ready; data = x; },
+        Invalid => { if out.ready { full = 0; }; },
+      };
     };
   }
 }
@@ -82,11 +112,12 @@ module Job(clk: Clock) {
 <div class="neo-catch-error">
 
 ```text
-error[non_exhaustive_case]: Non-exhaustive `case` on enum `State`: missing variant(s) Error.
-  --> main.neo:14:5
-   |
-14 |     case state {
-   |     ^^^^^^^^^^^^
+error[unreset_control_register]: `full` controls the `if` condition on line 9, but has no reset value.
+ --> main.neo:5:3
+  |
+5 |   reg full(Dynamic(clk)): Bits(1);
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read
 ```
 
 </div>
@@ -99,9 +130,9 @@ When `a` has data, this arbiter never drives `b.ready`, so `b` can't tell whethe
 
 ```neo
 module Arbiter(T: LogicType, clk: Clock) {
-  consumes a: Decoupled(T, clk),
-  consumes b: Decoupled(T, clk),
-  provides out: Decoupled(T, clk),
+  consumes a: Decoupled(T, clk);
+  consumes b: Decoupled(T, clk);
+  provides out: Decoupled(T, clk);
 } {
   comb {
     match a.req {
@@ -135,34 +166,33 @@ error[inconsistent_conditional_assignments]: All branches of a conditional insid
 
 ### An accidental clock-domain crossing
 
-`a` runs on `t.clock` and `b` runs on `slow`, so wiring `a`'s output straight into `b` crosses clock domains without a synchronizer, and the value can go metastable. Neo tracks which clock drives every instance and rejects the connection.
+`count` is incremented on `fast` and read straight into `snapshot` on `slow` without a synchronizer, which causes metastability and torn multi-bit reads. Neo tracks which clock domain owns every register and rejects the cross-domain read.
 
 ```neo
-module Stage(t: Timing) {
-  input x(t): Bits(8),
-  output y(t + 1): Bits(8),
+module EventCounter(fast: Clock, slow: Clock) {
+  input event(Dynamic(fast)): Bits(1);
+  output reg snapshot(Dynamic(slow)): Int(16) = 0#16;
 } {
-  assign y = Reg(x);
-}
-
-module Bridge(t: Timing, slow: Clock) {
-  input x(t): Bits(8),
-} {
-  mod a = Stage(t);
-  mod b = Stage(Timing(slow));
-  assign a.x = x;
-  assign b.x = a.y;
+  reg count(Dynamic(fast)): Int(16) = 0#16;
+  seq fast {
+    if event {
+      count = count + 1#16;
+    };
+  }
+  seq slow {
+    snapshot = count;
+  }
 }
 ```
 
 <div class="neo-catch-error">
 
 ```text
-error[clock_domain_mismatch]: Clock domain mismatch: target expects clock domain `slow`, but source is in clock domain `t.clock`.
-  --> main.neo:14:16
+error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `seq` block clocked by `slow`.
+  --> main.neo:12:16
    |
-14 |   assign b.x = a.y;
-   |                ^^^
+12 |     snapshot = count;
+   |                ^^^^^
 ```
 
 </div>

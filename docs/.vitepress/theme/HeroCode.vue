@@ -222,6 +222,12 @@ onBeforeUnmount(() => clearTimeout(timer))
   border-bottom-color: transparent;
 }
 
+/* Text the fix removes, hidden once the fix starts */
+.is-typing .source-inner :deep(.del),
+.is-fixed .source-inner :deep(.del) {
+  display: none;
+}
+
 /* Text the fix inserts, revealed one character at a time */
 .is-bug .source-inner :deep(.ins) {
   display: none;
