@@ -21,9 +21,9 @@ Declarations accept the following compile-time parameter types:
 
 ```neo
 module HeadTail(T: LogicType, len: Pos, t: Timing) {
-  input data(t): Array(T, len),
-  output head(t): T,
-  output tail(t): T,
+  input data(t): Array(T, len);
+  output head(t): T;
+  output tail(t): T;
 } {
   assign head = data[0];
   assign tail = data[len - 1]; // OK: len >= 1. With `len: UInt` this is an error.
@@ -38,8 +38,8 @@ An `if` on a compile-time `Bool` chooses which hardware to generate; only the se
 
 ```neo
 module OptionalInvert(invert: Bool, w: Pos, t: Timing) {
-  input x(t): Bits(w),
-  output y(t): Bits(w),
+  input x(t): Bits(w);
+  output y(t): Bits(w);
 } {
   assign y = if invert { ~x } else { x };
 }
@@ -52,8 +52,8 @@ For constraints beyond `UInt` and `Pos`, add a `where` clause to a `module`, `st
 ```neo
 module SliceHigh(w: Pos, lo: UInt, t: Timing)
 where lo: lo < w {
-  input x(t): Bits(w),
-  output y(t): Bits(w - lo),
+  input x(t): Bits(w);
+  output y(t): Bits(w - lo);
 } {
   assign y = x{w - 1 : lo};
 }
@@ -74,8 +74,8 @@ struct Tagged(T: LogicType, tag_w: Pos) {
 }
 
 module Serializer(T: LogicType, t: Timing) {
-  input in(t): T,
-  output raw(t): Bits(T.width),
+  input in(t): T;
+  output raw(t): Bits(T.width);
 } {
   assign raw = in.castTo(Bits(T.width));
 }

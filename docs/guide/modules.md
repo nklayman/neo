@@ -9,9 +9,9 @@ Modules are the basic building blocks of a Neo design. Each module can take opti
 @top
 module MyModule(t: Timing) {
   // Inputs and outputs declare a timing annotation and a logic type
-  input a(t): Int(32),
-  input b(t): Int(32),
-  output out(t + 1): Int(32),
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out(t + 1): Int(32);
 } {
   // Instantiate parameterized submodules with `mod`
   mod adder = Adder(32, t);
@@ -26,9 +26,9 @@ module MyModule(t: Timing) {
 
 // Parameterized module using Pos (positive integer >= 1) and Timing
 module Adder(width: Pos, t: Timing) {
-  input a(t): Int(width),
-  input b(t): Int(width),
-  output out(t + 1): Int(width),
+  input a(t): Int(width);
+  input b(t): Int(width);
+  output out(t + 1): Int(width);
 } {
   assign out = Reg(a + b);
 }
@@ -47,17 +47,19 @@ Ports inside the I/O block use `input` or `output` followed by a name, an option
 
 ```neo
 module Example(t: Timing) {
-  input en(t),                 // Omitted type defaults to Bits(1)
-  input data(t): Bits(16),
-  input mode(Dynamic(t.clock)): Bits(2), // may change on any cycle of t.clock
-  output valid(t),             // Bits(1)
-  output result(t): Bits(16),
+  input en(t);                 // Omitted type defaults to Bits(1)
+  input data(t): Bits(16);
+  input mode(Dynamic(t.clock)): Bits(2); // may change on any cycle of t.clock
+  output valid(t);             // Bits(1)
+  output result(t): Bits(16);
 } {
   // ...
 }
 ```
 
 If `: Type` is omitted, the port type defaults to `Bits(1)`. If the timing annotation is omitted, the signal has `Constant` timing (it never changes). `(t)`, `(t + 1)`, and `(Dynamic(c))` are explained in [Timing & Clock Domains](/language-reference/timing).
+
+You can also place compile-time `let` bindings inside the I/O block (for example `let latency = if fast { 2 } else { 5 };`) to derive widths or timings once and reuse them across both the ports and the module body.
 
 ## Clocks
 

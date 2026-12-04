@@ -48,8 +48,8 @@ struct Pair {
 
 @top
 module PassPair(t: Timing) {
-  input in(t): Pair,
-  output out(t): Pair,
+  input in(t): Pair;
+  output out(t): Pair;
 } {
   assign out = .{ a: in.a, b: in.b };
 }

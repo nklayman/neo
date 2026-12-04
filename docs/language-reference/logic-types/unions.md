@@ -68,8 +68,8 @@ union MyUnion(T: LogicType) {
 
 @top
 module UnionMux(t: Timing) {
-  input in(t): MyUnion(Bits(1)),
-  output out(t): Int(32),
+  input in(t): MyUnion(Bits(1));
+  output out(t): Int(32);
 } {
   comb {
     out = match in {

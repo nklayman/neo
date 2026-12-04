@@ -12,8 +12,8 @@
 
 ```neo
 module LastElement(T: LogicType, len: Pos, t: Timing) {
-  input data(t): Array(T, len),
-  output last(t): T,
+  input data(t): Array(T, len);
+  output last(t): T;
 } {
   // Because `len` is `Pos` (>= 1), Neo proves `len - 1` cannot underflow
   // and `0 <= len - 1 < len`.
@@ -29,9 +29,9 @@ To pick an element using a hardware signal, use `.select(idx)`, which builds a m
 
 ```neo
 module Mux(T: LogicType, len: Pos, t: Timing) {
-  input table(t): Array(T, len),
-  input idx(t): Bits(clog2(len)),
-  output out(t): T,
+  input table(t): Array(T, len);
+  input idx(t): Bits(clog2(len));
+  output out(t): T;
 } {
   assign out = table.select(idx);
 }
@@ -46,8 +46,8 @@ module Mux(T: LogicType, len: Pos, t: Timing) {
 
 ```neo
 module IncrementAll(len: Pos, t: Timing) {
-  input xs(t): Array(Int(16), len),
-  output ys(t): Array(Int(16), len),
+  input xs(t): Array(Int(16), len);
+  output ys(t): Array(Int(16), len);
 } {
   let inc = #(input x(t): Int(16)) -> output y(t): Int(16) => x + 1#16;
   assign ys = xs.map(inc);
@@ -62,8 +62,8 @@ A tuple groups values without declaring a struct. Elements are accessed by posit
 
 ```neo
 module Swap(A: LogicType, B: LogicType, t: Timing) {
-  input pair(t): Tuple(A, B),
-  output swapped(t): Tuple(B, A),
+  input pair(t): Tuple(A, B);
+  output swapped(t): Tuple(B, A);
 } {
   assign swapped = (pair.1, pair.0);
 }

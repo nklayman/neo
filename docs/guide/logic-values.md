@@ -22,7 +22,7 @@ Registers are declared with `reg` (or `output reg` for a registered output), and
 ```neo
 reg count(t + 1): Int(8) = 0#8;   // reset to 0 when the clock's reset is active
 reg data(t + 1): Bits(64);        // datapath value: not reset
-output reg valid(t + 1),          // in a module's I/O block
+output reg valid(t + 1);          // in a module's I/O block
 ```
 
 A register's clock is the clock of its timing. Registers that hold state or control decisions must say how they are reset; see [Registers & Resets](/language-reference/registers-and-resets).

@@ -31,8 +31,8 @@ This page covers arrays, tuples, interfaces, and the operations every logic type
 
 ```neo
 pub interface Stream(T: LogicType, t: Timing) {
-  output data(t): T,
-  input ack(t): Bits(1),
+  output data(t): T;
+  input ack(t): Bits(1);
 }
 ```
 
@@ -53,8 +53,8 @@ pub interface Stream(T: LogicType, t: Timing) {
 
 ```neo
 interface Decoupled(T: LogicType, clk: Clock) {
-  input ready(Dynamic(clk)): Bits(1),
-  output req(Dynamic(clk)): Option(T),
+  input ready(Dynamic(clk)): Bits(1);
+  output req(Dynamic(clk)): Option(T);
 }
 ```
 

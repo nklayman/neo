@@ -21,10 +21,10 @@ An enum name can be used directly as a type, and its variants are accessed with 
 
 ```neo
 module Alu(t: Timing) {
-  input op(t): AluOp,
-  input a(t): Int(32),
-  input b(t): Int(32),
-  output out(t): Int(32),
+  input op(t): AluOp;
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out(t): Int(32);
 } {
   comb {
     out = case op {

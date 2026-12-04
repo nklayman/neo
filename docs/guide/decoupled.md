@@ -8,12 +8,14 @@ An `interface` lists `input` and `output` fields from the **provider's** point o
 
 ```neo
 pub interface MemBus(addr_w: Pos, data_w: Pos, t: Timing) {
-  output req_valid(t),               // Defaults to Bits(1)
-  output addr(t): Bits(addr_w),
-  output wdata(t): Bits(data_w),
-  input rdata(t + 1): Bits(data_w),
+  output req_valid(t);               // Defaults to Bits(1)
+  output addr(t): Bits(addr_w);
+  output wdata(t): Bits(data_w);
+  input rdata(t + 1): Bits(data_w);
 }
 ```
+
+Compile-time `let` bindings (such as `let strb_w = (data_w + 7) / 8;`) are also allowed inside an `interface` block to derive field widths or timings from parameters.
 
 ## `provides` and `consumes`
 
@@ -24,7 +26,7 @@ A module exposes an interface in its I/O block using `provides` or `consumes`:
 
 ```neo
 module Producer(t: Timing) {
-  provides bus: MemBus(16, 32, t),
+  provides bus: MemBus(16, 32, t);
 } {
   assign {
     bus.req_valid = 1;
@@ -34,7 +36,7 @@ module Producer(t: Timing) {
 }
 
 module Consumer(t: Timing) {
-  consumes bus: MemBus(16, 32, t),
+  consumes bus: MemBus(16, 32, t);
 } {
   seq t.clock {
     bus.rdata = bus.wdata;
@@ -52,7 +54,7 @@ module Consumer(t: Timing) {
 ```neo
 @top
 module System(t: Timing) {
-  provides ext_bus: MemBus(16, 32, t),
+  provides ext_bus: MemBus(16, 32, t);
 } {
   mod prod = Producer(t);
   mod cons = Consumer(t);
@@ -72,8 +74,8 @@ For ready/valid handshakes, Neo provides the built-in `Decoupled(T, clk)` interf
 
 ```neo
 interface Decoupled(T: LogicType, clk: Clock) {
-  input ready(Dynamic(clk)): Bits(1),    // Driven by consumer
-  output req(Dynamic(clk)): Option(T),   // Driven by provider; Valid(data) or Invalid
+  input ready(Dynamic(clk)): Bits(1);    // Driven by consumer
+  output req(Dynamic(clk)): Option(T);   // Driven by provider; Valid(data) or Invalid
 }
 ```
 
@@ -83,8 +85,8 @@ Because `req` is an [`Option(T)`](/guide/unions#built-in-option-t), the valid bi
 
 ```neo
 module IncrementStage(clk: Clock) {
-  consumes in: Decoupled(Int(32), clk),
-  provides out: Decoupled(Int(32), clk),
+  consumes in: Decoupled(Int(32), clk);
+  provides out: Decoupled(Int(32), clk);
 } {
   assign in.ready = out.ready;
 
@@ -101,9 +103,9 @@ module IncrementStage(clk: Clock) {
 
 ```neo
 module Arbiter(T: LogicType, clk: Clock) {
-  consumes a: Decoupled(T, clk),
-  consumes b: Decoupled(T, clk),
-  provides out: Decoupled(T, clk),
+  consumes a: Decoupled(T, clk);
+  consumes b: Decoupled(T, clk);
+  provides out: Decoupled(T, clk);
 } {
   comb {
     match a.req {

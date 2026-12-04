@@ -24,8 +24,8 @@ logic sum(t): Int(8) = a + b;                // always a wire
 
 ```neo
 module Counter(clk: Clock) {
-  input en(Dynamic(clk)): Bits(1),
-  output reg count(Dynamic(clk)): Int(8) = 0#8,
+  input en(Dynamic(clk)): Bits(1);
+  output reg count(Dynamic(clk)): Int(8) = 0#8;
 } {
   seq clk {
     if en {
@@ -93,8 +93,8 @@ Reads of a `match` payload binding are guarded by the match on the tag, so they 
 struct Insn { op: Bits(2), arg: Bits(6) }
 
 module Decode(clk: Clock) {
-  input in(Dynamic(clk)): Option(Insn),
-  output y(Dynamic(clk)): Bits(6),
+  input in(Dynamic(clk)): Option(Insn);
+  output y(Dynamic(clk)): Bits(6);
 } {
   reg stage(Dynamic(clk)): Option(Insn);   // resets to .Invalid by default
   seq clk {

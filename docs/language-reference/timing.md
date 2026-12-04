@@ -71,8 +71,8 @@ Registers are the only way to move a value to a later cycle:
 ```neo
 @top
 module Pipeline(t: Timing) {
-  input x(t): Int(32),
-  output y(t + 2): Int(32),
+  input x(t): Int(32);
+  output y(t + 2): Int(32);
 } {
   reg s1(t + 1): Int(32);
 
@@ -92,9 +92,9 @@ Inside a module, values on two different timing parameters are on different cloc
 ```neo
 module Dual(ta: Timing, tb: Timing)
 where tb: tb.clock == ta.clock {
-  input a(ta): Int(8),
-  input b(tb): Int(8),
-  output reg y(ta + 1): Int(8),
+  input a(ta): Int(8);
+  input b(tb): Int(8);
+  output reg y(ta + 1): Int(8);
 } {
   seq tb.clock {
     y = a; // OK: `tb.clock` is `ta.clock`
@@ -108,8 +108,8 @@ A `clk: Clock` parameter provides a clock with no trigger, for modules that only
 
 ```neo
 module Inc(clk: Clock) {
-  consumes in: Decoupled(Int(8), clk),
-  provides out: Decoupled(Int(8), clk),
+  consumes in: Decoupled(Int(8), clk);
+  provides out: Decoupled(Int(8), clk);
 } {
   assign in.ready = out.ready;
   comb {
@@ -127,8 +127,8 @@ A module's clocks are whatever its caller passes. Each instance's ports are on t
 
 ```neo
 module Stage(t: Timing) {
-  input x(t): Int(8),
-  output y(t + 1): Int(8),
+  input x(t): Int(8);
+  output y(t + 1): Int(8);
 } {
   assign y = Reg(x);
 }
@@ -167,10 +167,10 @@ Neo reports an error for:
 ```neo
 @top
 module DualClock(clk_a: Clock, clk_b: Clock) {
-  input in_a(Dynamic(clk_a)): Bits(8),
-  output reg out_a(Dynamic(clk_a)): Bits(8),
-  input in_b(Dynamic(clk_b)): Bits(8),
-  output reg out_b(Dynamic(clk_b)): Bits(8),
+  input in_a(Dynamic(clk_a)): Bits(8);
+  output reg out_a(Dynamic(clk_a)): Bits(8);
+  input in_b(Dynamic(clk_b)): Bits(8);
+  output reg out_b(Dynamic(clk_b)): Bits(8);
 } {
   seq clk_a {
     out_a = in_a; // OK: clk_a -> clk_a
