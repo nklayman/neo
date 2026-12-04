@@ -1,0 +1,85 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "neo-diag",
+  "scopeName": "source.neo-diag",
+  "patterns": [
+    {
+      "comment": "Error/warning header line: error[code]: message",
+      "match": "^(error(?:\\[[^\\]]+\\])?)(:)(.*)$",
+      "captures": {
+        "1": { "name": "keyword.control.error.neo-diag" },
+        "2": { "name": "punctuation.separator.neo-diag" },
+        "3": { "patterns": [{ "include": "#inline-code" }] }
+      }
+    },
+    {
+      "comment": "Warning header line: warning[code]: message",
+      "match": "^(warning(?:\\[[^\\]]+\\])?)(:)(.*)$",
+      "captures": {
+        "1": { "name": "entity.name.class.warning.neo-diag" },
+        "2": { "name": "punctuation.separator.neo-diag" },
+        "3": { "patterns": [{ "include": "#inline-code" }] }
+      }
+    },
+    {
+      "comment": "Note line: = note: ... or note: ...",
+      "match": "^(\\s*=\\s*)?(note)(:)(.*)$",
+      "captures": {
+        "1": { "name": "comment.gutter.neo-diag" },
+        "2": { "name": "constant.language.note.neo-diag" },
+        "3": { "name": "punctuation.separator.neo-diag" },
+        "4": { "patterns": [{ "include": "#inline-code" }] }
+      }
+    },
+    {
+      "comment": "Location line: --> main.neo:6:3",
+      "match": "^(\\s*-->\\s*)(.+)$",
+      "captures": {
+        "1": { "name": "comment.gutter.neo-diag" },
+        "2": { "name": "comment.location.neo-diag" }
+      }
+    },
+    {
+      "comment": "Underline / caret line: |   ^^^^^ or |   -----",
+      "match": "^(\\s*\\|)(\\s*)(?:(\\^+)|(-+))(.*)$",
+      "captures": {
+        "1": { "name": "comment.gutter.neo-diag" },
+        "3": { "name": "keyword.control.caret.neo-diag" },
+        "4": { "name": "constant.language.caret.neo-diag" },
+        "5": { "patterns": [{ "include": "#inline-code" }] }
+      }
+    },
+    {
+      "comment": "Empty gutter line: |",
+      "match": "^(\\s*\\|)\\s*$",
+      "captures": {
+        "1": { "name": "comment.gutter.neo-diag" }
+      }
+    },
+    {
+      "comment": "Source snippet line: 6 |   for i in 0..n {",
+      "match": "^(\\s*\\d+\\s*\\|)(.*)$",
+      "captures": {
+        "1": { "name": "comment.gutter.neo-diag" },
+        "2": { "patterns": [{ "include": "source.neo" }] }
+      }
+    },
+    {
+      "include": "#inline-code"
+    }
+  ],
+  "repository": {
+    "inline-code": {
+      "patterns": [
+        {
+          "match": "(`)([^`]+)(`)",
+          "captures": {
+            "1": { "name": "comment.backtick.neo-diag" },
+            "2": { "name": "markup.inline.raw.neo-diag" },
+            "3": { "name": "comment.backtick.neo-diag" }
+          }
+        }
+      ]
+    }
+  }
+}

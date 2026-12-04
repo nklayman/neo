@@ -173,7 +173,8 @@
   line-height: 1.4;
 }
 
-.vp-doc .neo-catch-error div[class*='language-'] > span.lang {
+.vp-doc .neo-catch-error div[class*='language-'] > span.lang,
+.vp-doc div.language-neo-diag > span.lang {
   display: none;
 }
 

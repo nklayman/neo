@@ -113,7 +113,7 @@ If `stage` were instead written from an unreset register (`stage = .Valid(raw)`)
 
 The error names the decision:
 
-```text
+```neo-diag
 error[unreset_control_register]: `state` controls the `case` on line 12, but has no reset value.
   = note: give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read
 ```

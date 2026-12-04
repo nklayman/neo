@@ -70,7 +70,7 @@ where n: n >= 2 {
 
 <div class="neo-catch-error">
 
-```text
+```neo-diag
 error[multi_assignment]: Signal `out[3 * i % n]` may be assigned by multiple iterations of `for` loop.
  --> main.neo:6:3
   |
@@ -111,7 +111,7 @@ module SkidBuf(T: LogicType, clk: Clock) {
 
 <div class="neo-catch-error">
 
-```text
+```neo-diag
 error[unreset_control_register]: `full` controls the `if` condition on line 9, but has no reset value.
  --> main.neo:5:3
   |
@@ -152,7 +152,7 @@ module Arbiter(T: LogicType, clk: Clock) {
 
 <div class="neo-catch-error">
 
-```text
+```neo-diag
 error[inconsistent_conditional_assignments]: All branches of a conditional inside `comb` must assign the exact same set of signals.
   --> main.neo:12:18
    |
@@ -187,7 +187,7 @@ module EventCounter(fast: Clock, slow: Clock) {
 
 <div class="neo-catch-error">
 
-```text
+```neo-diag
 error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `seq` block clocked by `slow`.
   --> main.neo:12:16
    |

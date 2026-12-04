@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitepress'
 import neoSyntax from "../../vscode-extension/syntaxes/neo.tmLanguage.json"
+import neoDiagSyntax from "./theme/neoDiag.tmLanguage.json"
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
@@ -11,7 +12,7 @@ export default defineConfig({
     }
   },
   markdown: {
-    languages: [neoSyntax]
+    languages: [neoSyntax, neoDiagSyntax]
   },
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config

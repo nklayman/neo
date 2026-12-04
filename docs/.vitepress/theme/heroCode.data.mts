@@ -32,8 +32,8 @@ module MultiplyAdd(fast: Bool, t: Timing) {
       'Expected timing `t + fast ? 2 : 5`, but got `t + 2`.',
       'note: for example, when `fast = false`',
     ],
-    bug: 'You added a smaller 5-cycle multiplier option to save area, but left c delayed by 2 cycles. It passes tests on the fast build, then silently mixes operands from different cycles when fast is false.',
-    fix: 'c is now delayed by latency cycles in both configurations, so it always arrives at Adder alongside the multiplier output.',
+    bug: 'You added a smaller 5-cycle multiplier option to save area, but left `c` delayed by 2 cycles. It passes tests on the fast build, then silently mixes operands from different cycles when `fast` is `false`.',
+    fix: '`c` is now delayed by `latency` cycles in both configurations, so it always arrives at `Adder` alongside the multiplier output.',
   },
   {
     tab: 'Symbolic validation',
@@ -57,8 +57,8 @@ where n: {+[+}n >= 4{+, n % 2 == 0]+} {
       '`select` index must have width `clog2(n / 2)`, got `clog2(n) - 1`.',
       'note: for example, when `n = 33`',
     ],
-    bug: 'Splitting a table into two banks works for every power of two — and even odd sizes like 7 — so tests rarely catch it. At n = 33, the upper address slice is 5 bits wide while each 16-entry bank expects 4.',
-    fix: 'With n constrained to even sizes, Neo proves clog2(n) - 1 == clog2(n / 2) for every valid n and rejects odd instantiations at the call site.',
+    bug: 'Splitting a table into two banks works for every power of two — and even odd sizes like 7 — so tests rarely catch it. At `n = 33`, the upper address slice is 5 bits wide while each 16-entry bank expects 4.',
+    fix: 'With `n` constrained to even sizes, Neo proves `clog2(n) - 1 == clog2(n / 2)` for every valid `n` and rejects odd instantiations at the call site.',
   },
 ]
 
@@ -202,6 +202,25 @@ function mergeHighlighted(bugHtml: string, fixHtml: string, marks: Mark[]) {
   return out + fix.suffix
 }
 
+function escapeHtml(text: string) {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+/** Converts backtick spans to `<code>` tags, escaping everything else. */
+function formatInlineCode(text: string) {
+  return escapeHtml(text).replace(/`([^`]+)`/g, '<code>$1</code>')
+}
+
+function formatDiagnosticLine(line: string) {
+  return formatInlineCode(line).replace(
+    /^(note:)/,
+    '<span class="diag-note">$1</span>',
+  )
+}
+
 export default {
   async load(): Promise<HeroExample[]> {
     const config = (globalThis as any).VITEPRESS_CONFIG as SiteConfig
@@ -214,10 +233,17 @@ export default {
     const highlight = (src: string) =>
       md.render('```neo\n' + src + '\n```').match(/<pre[^]*<\/pre>/)![0]
 
-    return examples.map(({ source, ...rest }) => {
+    return examples.map(({ source, message, bug, fix, ...rest }) => {
       const { bugText, fixText, marks, typed } = parse(source)
       const html = mergeHighlighted(highlight(bugText), highlight(fixText), marks)
-      return { ...rest, typed, html }
+      return {
+        ...rest,
+        typed,
+        html,
+        message: message.map(formatDiagnosticLine),
+        bug: formatInlineCode(bug),
+        fix: formatInlineCode(fix),
+      }
     })
   },
 }

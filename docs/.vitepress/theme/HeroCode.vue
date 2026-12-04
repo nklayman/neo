@@ -89,7 +89,7 @@ onBeforeUnmount(() => clearTimeout(timer))
           <div class="stack">
             <div :class="{ hidden: phase === 'fixed' }">
               <p class="diagnostic-title">{{ ex.error }}</p>
-              <p v-for="line in ex.message" :key="line">{{ line }}</p>
+              <p v-for="line in ex.message" :key="line" v-html="line" />
             </div>
             <div :class="{ hidden: phase !== 'fixed' }">
               <p class="diagnostic-title">No errors</p>
@@ -101,8 +101,8 @@ onBeforeUnmount(() => clearTimeout(timer))
         </div>
 
         <div class="stack explanation">
-          <p :class="{ hidden: phase === 'fixed' }">{{ ex.bug }}</p>
-          <p :class="{ hidden: phase !== 'fixed' }">{{ ex.fix }}</p>
+          <p :class="{ hidden: phase === 'fixed' }" v-html="ex.bug" />
+          <p :class="{ hidden: phase !== 'fixed' }" v-html="ex.fix" />
         </div>
       </div>
     </div>
@@ -273,6 +273,20 @@ onBeforeUnmount(() => clearTimeout(timer))
   color: var(--state);
 }
 
+.diagnostic :deep(.diag-note) {
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+}
+
+.diagnostic :deep(code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--vp-c-default-soft);
+  font-family: inherit;
+  font-size: 0.95em;
+  color: var(--vp-c-text-1);
+}
+
 .fix {
   flex: none;
   min-width: 72px;
@@ -298,5 +312,14 @@ onBeforeUnmount(() => clearTimeout(timer))
   font-size: 15px;
   line-height: 1.6;
   color: var(--vp-c-text-1);
+}
+
+.explanation :deep(code) {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--vp-code-bg);
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.875em;
+  color: var(--vp-code-color);
 }
 </style>
