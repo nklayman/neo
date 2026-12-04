@@ -111,7 +111,14 @@ pub(crate) struct ModuleCheckCtx {
     pub(crate) current_module: Option<DeclId>,
     pub(crate) assigns: Option<AssignTracker>,
     pub(crate) sinks: Vec<ModuleSink>,
+    /// Roots declared in the current module or inner scoped blocks (`for`, `if`), drained at
+    /// scope exit to remove block-local targets from `AssignTracker`.
+    pub(crate) local_roots: Vec<AssignRoot>,
     pub(crate) comb_edges: Vec<ModuleCombEdge>,
+    /// Enclosing `for` loop variables at the declaration point of loop-local roots (signals,
+    /// registers, submodule ports/interfaces), so cycle analysis knows distinct iterations own
+    /// distinct hardware instances/wires.
+    pub(crate) root_loop_vars: HashMap<AssignRoot, Vec<neo_z3::IntExpr>>,
     pub(crate) ctrl: CtrlState,
 }
 

@@ -189,6 +189,54 @@ impl Checker<'_> {
                 );
                 MetaVal::Invalid
             }
+
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => self.eval_range_expr(start, end, *inclusive, scope),
+        }
+    }
+
+    fn eval_range_expr(
+        &mut self,
+        start: &Expr,
+        end: &Expr,
+        inclusive: bool,
+        scope: &Scope,
+    ) -> MetaVal {
+        let start_val = match self.eval_expr(start, scope, None) {
+            MetaVal::UInt(n) => Some(n),
+            MetaVal::Invalid => None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    start.span(),
+                    format!("Range start must be `UInt`, got `{}`.", other.kind_name()),
+                );
+                None
+            }
+        };
+        let end_val = match self.eval_expr(end, scope, None) {
+            MetaVal::UInt(n) => Some(n),
+            MetaVal::Invalid => None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    end.span(),
+                    format!("Range end must be `UInt`, got `{}`.", other.kind_name()),
+                );
+                None
+            }
+        };
+        match (start_val, end_val) {
+            (Some(s), Some(e)) => MetaVal::Range(crate::types::RangeInfo {
+                start: s,
+                end: e,
+                inclusive,
+            }),
+            _ => MetaVal::Invalid,
         }
     }
 
@@ -2140,6 +2188,13 @@ impl Checker<'_> {
                         "Module instantiation is only valid at module top level.",
                     );
                 }
+                Stmt::For { span, .. } => {
+                    self.emit_error(
+                        "for_in_value_block",
+                        *span,
+                        "`for` loops are only allowed at module level or inside `assign`, `comb`, or `seq` blocks.",
+                    );
+                }
                 Stmt::ExprStmt { expr, .. } => {
                     self.eval_expr(expr, &child, None);
                 }
@@ -2152,10 +2207,7 @@ impl Checker<'_> {
             };
             if !self.is_output_driven(
                 &lty,
-                &AssignPath {
-                    root,
-                    steps: Vec::new(),
-                },
+                &AssignPath::unconditional(root, Vec::new()),
                 &local_assigns,
             ) {
                 self.emit_warning(
@@ -2345,6 +2397,21 @@ impl Checker<'_> {
                     }
                     (MetaVal::Bool(t), MetaVal::Bool(e)) => {
                         MetaVal::Bool(b.ite_bool(&t, &e).simplify())
+                    }
+                    (MetaVal::Range(t), MetaVal::Range(e)) => {
+                        let one = self.ctx.int_val(1);
+                        let (t_end, e_end, inclusive) = if t.inclusive == e.inclusive {
+                            (t.end, e.end, t.inclusive)
+                        } else {
+                            let te = if t.inclusive { t.end.add(&one) } else { t.end };
+                            let ee = if e.inclusive { e.end.add(&one) } else { e.end };
+                            (te, ee, false)
+                        };
+                        MetaVal::Range(crate::types::RangeInfo {
+                            start: b.ite_int(&t.start, &e.start).simplify(),
+                            end: b.ite_int(&t_end, &e_end).simplify(),
+                            inclusive,
+                        })
                     }
                     (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
                     (a, c) => {

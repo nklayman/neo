@@ -243,7 +243,17 @@ impl<'a> Lexer<'a> {
             b'{' => TokenKind::Symbol(Symbol::LBrace),
             b'}' => TokenKind::Symbol(Symbol::RBrace),
             b',' => TokenKind::Symbol(Symbol::Comma),
-            b'.' => TokenKind::Symbol(Symbol::Dot),
+            b'.' => {
+                if self.eat_byte(b'.') {
+                    if self.eat_byte(b'=') {
+                        TokenKind::Operator(Operator::RangeInclusive)
+                    } else {
+                        TokenKind::Operator(Operator::Range)
+                    }
+                } else {
+                    TokenKind::Symbol(Symbol::Dot)
+                }
+            }
             b';' => TokenKind::Symbol(Symbol::Semicolon),
             b'?' => TokenKind::Symbol(Symbol::Question),
             b'@' => TokenKind::Symbol(Symbol::At),

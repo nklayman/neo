@@ -14,6 +14,7 @@ pub enum Precedence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Assign,
+    Range,
     Add,
     Mul,
     Cmp,
@@ -30,6 +31,7 @@ enum Level {
 const fn level_of(op: Operator) -> Level {
     match op {
         Operator::Assign => Level::Assign,
+        Operator::Range | Operator::RangeInclusive => Level::Range,
         Operator::Plus | Operator::Minus => Level::Add,
         Operator::Mul | Operator::Div | Operator::Mod => Level::Mul,
         Operator::Eq | Operator::Ne | Operator::Lt | Operator::Le | Operator::Gt | Operator::Ge => {
@@ -68,16 +70,20 @@ pub const fn compare_precedence(left: Operator, right: Operator) -> Precedence {
             UnaryOnly => Precedence::Ambiguous,
             _ => Precedence::Right,
         },
+        Range => match rp {
+            Add | Mul => Precedence::Right,
+            _ => Precedence::Ambiguous,
+        },
         Cat => match rp {
             Cat => Precedence::Left,
             _ => Precedence::Ambiguous,
         },
         Mul => match rp {
-            Add | Mul | Cmp | And | Or => Precedence::Left,
+            Range | Add | Mul | Cmp | And | Or => Precedence::Left,
             _ => Precedence::Ambiguous,
         },
         Add => match rp {
-            Add | Cmp | And | Or => Precedence::Left,
+            Range | Add | Cmp | And | Or => Precedence::Left,
             Mul => Precedence::Right,
             _ => Precedence::Ambiguous,
         },

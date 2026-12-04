@@ -4609,3 +4609,473 @@ module M(n: Pos, t: Timing, clk: Clock) {
         assert_eq!(error_codes(&bad), vec![code], "{arg}: {:?}", bad.diagnostics);
     }
 }
+
+#[test]
+fn for_loop_valid_patterns_and_range_values() {
+    let ok = check_single(
+        r#"
+module ForValid(n: Pos, m: Pos, k: UInt, flag: Bool, clk: Clock, t: Timing) {
+  input inp(t): Array(Bits(8), n),
+  input mat(t): Array(Array(Bits(8), n), m),
+  input dyn_in(Dynamic(clk)): Array(Int(8), n),
+  output out1(t): Array(Bits(8), n),
+  output out2(t): Array(Bits(8), n),
+  output out3(t): Array(Bits(8), n),
+  output flat(t): Array(Bits(8), m * n),
+  output packed(t): Bits(8 * n),
+  output first(t): Bits(8),
+  output rest(t): Array(Bits(8), n),
+  output empty_ok(t): Bits(8),
+  output reg regs(Dynamic(clk)): Array(Int(8), n),
+} {
+  let r = 0..n;
+  for i in r {
+    assign out1[i] = inp[i];
+  }
+
+  // Post-loop disjointness: `0..n-1` followed by `n - 1`.
+  for i in 0..n - 1 {
+    assign out2[i] = inp[i];
+  }
+  assign out2[n - 1] = inp[n - 1];
+
+  // Inclusive range + conditional Range value joined via `if`.
+  let cond_range = if flag { 0..=n - 1 } else { 0..n };
+  assign {
+    for i in cond_range {
+      out3[i] = inp[i];
+    }
+  }
+
+  // Nested 2D loops.
+  for i in 0..m {
+    for j in 0..n {
+      assign flat[i * n + j] = mat[i][j];
+    }
+  }
+
+  // Symbolic bit-slice loop.
+  for i in 0..n {
+    assign packed{8 * i + 7 : 8 * i} = inp[i];
+  }
+
+  // Guarded conditional assignment inside a loop (`first` only assigned when `i == 0`).
+  for i in 0..n {
+    if i == 0 {
+      assign first = inp[0];
+    } else {
+      assign rest[i] = inp[i];
+    }
+  }
+  assign rest[0] = inp[0];
+
+  // Empty loops (0..0 and 0..k where k can be 0) must not conflict or collapse Z3.
+  for i in 0..0 {
+    assign empty_ok = inp[0];
+  }
+  assign empty_ok = inp[0];
+
+  // `for` inside `seq`.
+  seq clk {
+    for i in 0..n {
+      regs[i] = dyn_in[i];
+    }
+  }
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+}
+
+#[test]
+fn for_loop_cross_iteration_and_post_loop_conflicts_rejected() {
+    // 1. Scalar assigned in loop with N >= 2 -> multi_assignment with counterexample `i`, `i'`.
+    let scalar_dup = check_single(
+        r#"
+module BadScalar(n: Pos, t: Timing) where n: n >= 2 {
+  input inp(t): Array(Bits(8), n),
+  output x(t): Bits(8),
+} {
+  for i in 0..n {
+    assign x = inp[i];
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&scalar_dup), vec!["multi_assignment"]);
+    assert!(
+        scalar_dup.diagnostics[0]
+            .notes
+            .iter()
+            .any(|note| note.contains("i =") && note.contains("i' =")),
+        "expected counterexample with `i` and `i'`: {:?}",
+        scalar_dup.diagnostics
+    );
+
+    // 2. Adjacent indices `arr[i]` and `arr[i + 1]` overlap across iterations.
+    let adj_dup = check_single(
+        r#"
+module BadAdj(n: Pos, t: Timing) where n: n >= 2 {
+  input inp(t): Array(Bits(8), n),
+  output arr(t): Array(Bits(8), n + 1),
+} {
+  for i in 0..n {
+    assign arr[i] = inp[i];
+    assign arr[i + 1] = inp[i];
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&adj_dup), vec!["multi_assignment"]);
+
+    // 3. Nested loop collision when stride `k` can be < `n`.
+    let nested_dup = check_single(
+        r#"
+module BadNested(m: Pos, n: Pos, k: Pos, t: Timing) where m: m >= 2, n: n >= 2 {
+  input inp(t): Bits(8),
+  output arr(t): Array(Bits(8), m * k + n),
+} {
+  for i in 0..m {
+    for j in 0..n {
+      assign arr[i * k + j] = inp;
+    }
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&nested_dup), vec!["multi_assignment"]);
+
+    // 4. Overlapping bit-slice loop `packed{i + 1 : i}`.
+    let bit_dup = check_single(
+        r#"
+module BadBits(n: Pos, t: Timing) where n: n >= 2 {
+  input inp(t): Bits(2),
+  output packed(t): Bits(n + 1),
+} {
+  for i in 0..n {
+    assign packed{i + 1 : i} = inp;
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&bit_dup), vec!["multi_assignment"]);
+
+    // 5. Inclusive `0..=n` out of bounds on array of length `n`.
+    let oob = check_single(
+        r#"
+module BadOob(n: Pos, t: Timing) {
+  input inp(t): Array(Bits(8), n),
+  output out(t): Array(Bits(8), n),
+} {
+  for i in 0..=n {
+    assign out[i] = inp[i];
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&oob).contains(&"index_out_of_bounds"),
+        "{:?}",
+        oob.diagnostics
+    );
+
+    // 6. Post-loop conflict against earlier loop assignment.
+    let post_dup = check_single(
+        r#"
+module BadPost(n: Pos, t: Timing) {
+  input inp(t): Array(Bits(8), n),
+  output out(t): Array(Bits(8), n),
+} {
+  for i in 0..n {
+    assign out[i] = inp[i];
+  }
+  assign out[0] = inp[0];
+}
+"#,
+    );
+    assert_eq!(error_codes(&post_dup), vec!["multi_assignment"]);
+
+    // 7. Empty `0..0` loop must not make solver UNSAT (subsequent OOB still caught) and
+    //    must not suppress `undriven_output` warning.
+    let empty_sound = check_single(
+        r#"
+module EmptySound(n: UInt, t: Timing) {
+  input inp(t): Array(Bits(8), n),
+  output a(t): Bits(8),
+  output b(t): Bits(8),
+} {
+  for i in 0..0 {
+    assign a = 0#8;
+  }
+  assign b = inp[0];
+}
+"#,
+    );
+    assert_eq!(error_codes(&empty_sound), vec!["index_out_of_bounds"]);
+    assert!(
+        warning_codes(&empty_sound).contains(&"undriven_output"),
+        "empty 0..0 loop must not mark `a` as driven: {:?}",
+        empty_sound.diagnostics
+    );
+}
+
+#[test]
+fn for_loop_comb_rbw_and_branch_consistency() {
+    // Forward ripple chain + matching branches + split range + compile-time `if` in `comb`.
+    let ok = check_single(
+        r#"
+module CombForOk(n: Pos, t: Timing) {
+  input sel(t): Bits(1),
+  input cin(t): Bits(1),
+  input p(t): Array(Bits(1), n),
+  input a(t): Array(Bits(8), n),
+  input b(t): Array(Bits(8), n),
+  output cout(t): Bits(1),
+  output out_same(t): Array(Bits(8), n),
+  output out_split(t): Array(Bits(8), n),
+  output stage_out(t): Array(Bits(8), n),
+  output first_only(t): Bits(8),
+} {
+  logic carry(t): Array(Bits(1), n + 1);
+  comb {
+    carry[0] = cin;
+    for i in 0..n {
+      carry[i + 1] = carry[i] & p[i];
+    }
+    cout = carry[n];
+
+    if sel {
+      for i in 0..n {
+        out_same[i] = a[i];
+      }
+    } else {
+      for j in 0..n {
+        out_same[j] = b[j];
+      }
+    }
+
+    if sel {
+      for i in 0..n - 1 {
+        out_split[i] = a[i];
+      }
+      out_split[n - 1] = a[n - 1];
+    } else {
+      for j in 0..n {
+        out_split[j] = b[j];
+      }
+    }
+
+    for i in 0..n {
+      if i == 0 {
+        first_only = a[0];
+        stage_out[0] = a[0];
+      } else {
+        stage_out[i] = stage_out[i - 1] ^ a[i];
+      }
+    }
+  }
+}
+"#,
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+
+    // Backward chain in `comb` violates read-before-write across iterations.
+    let bad_rbw = check_single(
+        r#"
+module CombForBack(n: Pos, t: Timing) where n: n >= 2 {
+  input cin(t): Bits(1),
+  output arr(t): Array(Bits(1), n + 1),
+} {
+  comb {
+    arr[n] = cin;
+    for i in 0..n {
+      arr[i] = arr[i + 1];
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_rbw).contains(&"comb_read_before_write"),
+        "{:?}",
+        bad_rbw.diagnostics
+    );
+
+    // Mismatched loop ranges across hardware `if`/`else` in `comb`.
+    let bad_branch = check_single(
+        r#"
+module CombForMismatch(n: Pos, t: Timing) {
+  input sel(t): Bits(1),
+  input a(t): Array(Bits(8), n),
+  input b(t): Array(Bits(8), n),
+  output out(t): Array(Bits(8), n),
+} {
+  comb {
+    if sel {
+      for i in 0..n - 1 {
+        out[i] = a[i];
+      }
+    } else {
+      for j in 0..n {
+        out[j] = b[j];
+      }
+    }
+  }
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&bad_branch),
+        vec!["inconsistent_conditional_assignments"]
+    );
+}
+
+#[test]
+fn for_loop_module_level_if_mod_inst_and_comb_cycles() {
+    // Valid module-level `if`, submodule ripple chain, local logic chain, reverse assign chain, binary tree.
+    let ok = check_single(
+        r#"
+module HalfAdder(t: Timing) {
+  input a(t): Bits(1),
+  input b(t): Bits(1),
+  output sum(t): Bits(1),
+  output cout(t): Bits(1),
+} {
+  assign sum = a ^ b;
+  assign cout = a & b;
+}
+
+module ModLevelOk(n: Pos, flag: Bool, t: Timing) {
+  input a(t): Array(Bits(1), n),
+  input cin(t): Bits(1),
+  output sum(t): Array(Bits(1), n),
+  output cout(t): Bits(1),
+  output rev_out(t): Bits(1),
+  output tree_root(t): Bits(1),
+  output sel_out(t): Bits(1),
+} {
+  // Submodule chain inside module-level `for` loop (no false comb cycle, no undriven warnings).
+  logic carry(t): Array(Bits(1), n + 1);
+  assign carry[0] = cin;
+  for i in 0..n {
+    mod ha = HalfAdder(t);
+    logic local_a(t): Bits(1) = a[i];
+    assign ha.a = local_a;
+    assign ha.b = carry[i];
+    assign sum[i] = ha.sum;
+    assign carry[i + 1] = ha.cout;
+  }
+  assign cout = carry[n];
+
+  // Reverse concurrent assign chain (`a[i] = a[i + 1]` is acyclic).
+  logic rev(t): Array(Bits(1), n + 1);
+  assign rev[n] = cin;
+  for i in 0..n {
+    assign rev[i] = rev[i + 1] ^ a[i];
+  }
+  assign rev_out = rev[0];
+
+  // Binary reduction tree (`node[i]` depends on `node[2*i]` and `node[2*i + 1]`).
+  logic node(t): Array(Bits(1), 2 * n);
+  for i in n..2 * n {
+    assign node[i] = a[i - n];
+  }
+  for i in 1..n {
+    assign node[i] = node[2 * i] ^ node[2 * i + 1];
+  }
+  assign tree_root = node[1];
+
+  // Module-level compile-time `if`/`else`.
+  if flag {
+    assign sel_out = cout;
+  } else {
+    assign sel_out = rev_out;
+  }
+}
+"#,
+    );
+    assert!(ok.diagnostics.is_empty(), "{:?}", ok.diagnostics);
+
+    // Module-level `if` with hardware condition is rejected.
+    let bad_if_hw = check_single(
+        r#"
+module BadModIf(t: Timing) {
+  input sel(t): Bits(1),
+  output y(t): Bits(1),
+} {
+  if sel {
+    assign y = 1#1;
+  } else {
+    assign y = 0#1;
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&bad_if_hw), vec!["type_mismatch"]);
+
+    // Module-level `if` without `else` warns `undriven_output`.
+    let partial_if = check_single(
+        r#"
+module PartialModIf(flag: Bool, t: Timing) {
+  output y(t): Bits(1),
+} {
+  if flag {
+    assign y = 1#1;
+  }
+}
+"#,
+    );
+    assert!(error_codes(&partial_if).is_empty());
+    assert!(warning_codes(&partial_if).contains(&"undriven_output"));
+
+    // Cross-iteration ring cycle: `a[i] = a[(i + 1) % n]`.
+    let ring = check_single(
+        r#"
+module RingCycle(n: Pos, t: Timing) where n: n >= 2 {
+  output a(t): Array(Bits(1), n),
+} {
+  for i in 0..n {
+    assign a[i] = a[(i + 1) % n];
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&ring), vec!["combinational_loop"]);
+
+    // Cross-iteration swap cycle: `a[i] = a[1 - i]`.
+    let swap_cycle = check_single(
+        r#"
+module SwapCycle(t: Timing) {
+  output a(t): Array(Bits(1), 2),
+} {
+  for i in 0..2 {
+    assign a[i] = a[1 - i];
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&swap_cycle), vec!["combinational_loop"]);
+
+    // Submodule self-loop inside a `for` loop.
+    let sub_cycle = check_single(
+        r#"
+module Pass(t: Timing) {
+  input a(t): Bits(1),
+  output y(t): Bits(1),
+} {
+  assign y = a;
+}
+
+module SubCycle(n: Pos, t: Timing) {
+  output out(t): Array(Bits(1), n),
+} {
+  for i in 0..n {
+    mod p = Pass(t);
+    assign p.a = p.y;
+    assign out[i] = p.y;
+  }
+}
+"#,
+    );
+    assert_eq!(error_codes(&sub_cycle), vec!["combinational_loop"]);
+}

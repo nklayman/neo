@@ -756,63 +756,66 @@ impl Checker<'_> {
             let final_assigns = finished_mod.assigns.unwrap_or_default();
             let final_sinks = finished_mod.sinks;
             let final_comb_edges = finished_mod.comb_edges;
+            let final_root_loop_vars = finished_mod.root_loop_vars;
 
             this.check_module_comb_cycles(
                 decl_id,
                 &final_comb_edges,
+                &final_root_loop_vars,
                 &port_inputs,
                 &port_outputs,
             );
 
             // Q13: Warn (not error) for undriven outputs, interface fields, submodule inputs, and logic signals.
-            for sink in final_sinks {
-                if !this.is_output_driven(
-                    &sink.ty,
-                    &AssignPath {
-                        root: sink.root,
-                        steps: Vec::new(),
-                    },
-                    &final_assigns,
-                ) {
-                    let (code, msg) = match sink.kind {
-                        SinkKind::Output => (
-                            "undriven_output",
-                            format!("Output `{}` is never assigned.", sink.display_name),
-                        ),
-                        SinkKind::InterfaceField => (
-                            "undriven_interface_field",
-                            format!(
-                                "Interface field `{}` is never assigned or connected.",
-                                sink.display_name
-                            ),
-                        ),
-                        SinkKind::SubmoduleInput => (
-                            "undriven_submodule_input",
-                            format!("Submodule input `{}` is never assigned.", sink.display_name),
-                        ),
-                        SinkKind::SubmoduleInterfaceField => (
-                            "undriven_submodule_input",
-                            format!(
-                                "Submodule interface field `{}` is never assigned or connected.",
-                                sink.display_name
-                            ),
-                        ),
-                        SinkKind::Register => (
-                            "undriven_register",
-                            format!("Register `{}` is never assigned.", sink.display_name),
-                        ),
-                        SinkKind::Logic => (
-                            "undriven_logic",
-                            format!(
-                                "Logic signal `{}` is declared without an initializer and never assigned.",
-                                sink.display_name
-                            ),
-                        ),
-                    };
-                    this.emit_warning(code, sink.span, msg);
-                }
-            }
+            this.check_sinks_driven(final_sinks, &final_assigns);
         });
+    }
+
+    fn check_sinks_driven(&mut self, sinks: Vec<ModuleSink>, tracker: &AssignTracker) {
+        for sink in sinks {
+            if !self.is_output_driven(
+                &sink.ty,
+                &AssignPath::unconditional(sink.root, Vec::new()),
+                tracker,
+            ) {
+                let (code, msg) = match sink.kind {
+                    SinkKind::Output => (
+                        "undriven_output",
+                        format!("Output `{}` is never assigned.", sink.display_name),
+                    ),
+                    SinkKind::InterfaceField => (
+                        "undriven_interface_field",
+                        format!(
+                            "Interface field `{}` is never assigned or connected.",
+                            sink.display_name
+                        ),
+                    ),
+                    SinkKind::SubmoduleInput => (
+                        "undriven_submodule_input",
+                        format!("Submodule input `{}` is never assigned.", sink.display_name),
+                    ),
+                    SinkKind::SubmoduleInterfaceField => (
+                        "undriven_submodule_input",
+                        format!(
+                            "Submodule interface field `{}` is never assigned or connected.",
+                            sink.display_name
+                        ),
+                    ),
+                    SinkKind::Register => (
+                        "undriven_register",
+                        format!("Register `{}` is never assigned.", sink.display_name),
+                    ),
+                    SinkKind::Logic => (
+                        "undriven_logic",
+                        format!(
+                            "Logic signal `{}` is declared without an initializer and never assigned.",
+                            sink.display_name
+                        ),
+                    ),
+                };
+                self.emit_warning(code, sink.span, msg);
+            }
+        }
     }
 
     pub(crate) fn is_output_driven(
@@ -821,7 +824,7 @@ impl Checker<'_> {
         prefix: &AssignPath,
         tracker: &AssignTracker,
     ) -> bool {
-        if tracker.is_path_covered(prefix) {
+        if tracker.is_path_covered(prefix, &self.solver) {
             return true;
         }
         match ty {
@@ -846,7 +849,7 @@ impl Checker<'_> {
             }
             // For arrays / bit-selected vectors, consider driven if any element/slice under
             // this path prefix was written.
-            _ => tracker.has_any_with_prefix(prefix),
+            _ => tracker.has_any_strict_subpath(prefix, &self.solver),
         }
     }
 
@@ -1934,6 +1937,18 @@ impl Checker<'_> {
     // Module statements & logic blocks (`assign`, `comb`, `seq`)
     // =========================================================================
 
+    /// Records a newly declared hardware root (`logic`, `reg`, submodule port, or submodule
+    /// interface field) so enclosing scoped blocks (`for`, `if`) can clean it up on exit and
+    /// cycle analysis knows which `for` loops own distinct instances of it.
+    fn register_local_root(&mut self, root: &AssignRoot) {
+        self.mod_ctx.local_roots.push(root.clone());
+        if !self.active_loop_vars.is_empty() {
+            self.mod_ctx
+                .root_loop_vars
+                .insert(root.clone(), self.active_loop_vars.clone());
+        }
+    }
+
     fn check_module_stmt(&mut self, stmt: &Stmt, scope: &mut Scope) {
         match stmt {
             Stmt::RegDecl {
@@ -1959,6 +1974,7 @@ impl Checker<'_> {
                 let lty = self.resolve_logic_type_opt(ty.as_ref(), scope);
                 let sid = self.fresh_signal_id();
                 let path = AssignPath::signal(sid, name.name.clone());
+                self.register_local_root(&path.root);
                 let val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path);
                 let ty_str = self.format_ty(&lty);
                 let mut detail = self.format_logic_val_detail(&lty, &t);
@@ -2072,35 +2088,39 @@ impl Checker<'_> {
                         }
                         // Track all submodule inputs & assignable interface fields as sinks.
                         for pname in &inst.port_order {
-                            if let Some(port) = inst.ports.get(pname)
-                                && !port.is_output
-                            {
-                                self.mod_ctx.sinks.push(ModuleSink {
-                                    display_name: format!("{}.{}", name.name, port.name),
-                                    ty: port.ty.clone(),
-                                    root: AssignRoot::SubmodulePort {
-                                        inst_id: inst.inst_id,
-                                        inst_name: name.name.clone(),
-                                        port: port.name.clone(),
-                                    },
-                                    span: name.span,
-                                    kind: SinkKind::SubmoduleInput,
-                                });
+                            if let Some(port) = inst.ports.get(pname) {
+                                let port_root = AssignRoot::SubmodulePort {
+                                    inst_id: inst.inst_id,
+                                    inst_name: name.name.clone(),
+                                    port: port.name.clone(),
+                                };
+                                self.register_local_root(&port_root);
+                                if !port.is_output {
+                                    self.mod_ctx.sinks.push(ModuleSink {
+                                        display_name: format!("{}.{}", name.name, port.name),
+                                        ty: port.ty.clone(),
+                                        root: port_root,
+                                        span: name.span,
+                                        kind: SinkKind::SubmoduleInput,
+                                    });
+                                }
                             }
                         }
                         for iname in &inst.interface_order {
                             if let Some(intf) = inst.interfaces.get(iname) {
                                 for fname in &intf.field_order {
                                     let finfo = &intf.fields[fname];
+                                    let field_root = AssignRoot::InterfaceField {
+                                        inst_id: intf.inst_id,
+                                        inst_name: intf.inst_name.clone(),
+                                        field: finfo.name.clone(),
+                                    };
+                                    self.register_local_root(&field_root);
                                     if intf.field_is_assignable(finfo) {
                                         self.mod_ctx.sinks.push(ModuleSink {
                                             display_name: format!("{}.{}", intf.inst_name, finfo.name),
                                             ty: finfo.ty.clone(),
-                                            root: AssignRoot::InterfaceField {
-                                                inst_id: intf.inst_id,
-                                                inst_name: intf.inst_name.clone(),
-                                                field: finfo.name.clone(),
-                                            },
+                                            root: field_root,
                                             span: name.span,
                                             kind: SinkKind::SubmoduleInterfaceField,
                                         });
@@ -2136,6 +2156,8 @@ impl Checker<'_> {
                                 if let (Some(dst), Some(src)) =
                                     (resolve_key(&out_key), resolve_key(&in_key))
                                 {
+                                    let dst = self.stamp_path(&dst);
+                                    let src = self.stamp_path(&src);
                                     self.mod_ctx.comb_edges.push(ModuleCombEdge {
                                         dst,
                                         srcs: vec![src],
@@ -2188,18 +2210,341 @@ impl Checker<'_> {
                 scope.insert(name.name.clone(), val, Some(name.span));
             }
 
-            Stmt::ExprStmt { expr, span } => {
-                if matches!(expr, Expr::Call { .. }) {
+            Stmt::For {
+                var,
+                iter,
+                body,
+                span,
+            } => {
+                self.check_module_for(var, iter, body, *span, scope);
+            }
+
+            Stmt::ExprStmt { expr, span } => match expr {
+                Expr::Call { .. } => {
                     self.eval_expr(expr, scope, None);
-                } else {
+                }
+                Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    span: if_span,
+                } => {
+                    self.check_module_if(
+                        cond,
+                        then_branch,
+                        else_branch.as_deref(),
+                        *if_span,
+                        scope,
+                    );
+                }
+                _ => {
                     self.emit_error(
                         "invalid_top_level_expression",
                         *span,
-                        "Only function calls (such as `connect(...)`) are allowed as top-level expressions in a module.",
+                        "Only function calls (such as `connect(...)`) and compile-time `if` are allowed as top-level expressions in a module.",
+                    );
+                }
+            },
+        }
+    }
+
+    fn eval_for_range_header(
+        &mut self,
+        var: &Ident,
+        iter: &Expr,
+        scope: &Scope,
+    ) -> Option<(neo_z3::IntExpr, neo_z3::BoolExpr)> {
+        let range = match self.eval_expr(iter, scope, None) {
+            MetaVal::Range(r) => r,
+            MetaVal::Invalid => return None,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    iter.span(),
+                    format!(
+                        "`for` loop iterator must be a `Range` (e.g. `0..N`), got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return None;
+            }
+        };
+        let i_sym = self.ctx.fresh_int(&var.name);
+        let lo = i_sym.ge(&range.start);
+        let hi = if range.inclusive {
+            i_sym.le(&range.end)
+        } else {
+            i_sym.lt(&range.end)
+        };
+        let guard = lo.and(&hi);
+        let op = if range.inclusive { "..=" } else { ".." };
+        self.record_hover(
+            var.span,
+            format!("{}: UInt", var.name),
+            format!("loop variable in {}{op}{}", range.start, range.end),
+        );
+        self.record_dot_target(var.span, &MetaVal::UInt(i_sym.clone()));
+        Some((i_sym, guard))
+    }
+
+    fn check_module_block_body(&mut self, block: &BlockExpr, scope: &mut Scope) {
+        for stmt in &block.stmts {
+            self.check_module_stmt(stmt, scope);
+        }
+        if let Some(ref tail) = block.tail {
+            match tail.as_ref() {
+                Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    span,
+                } => {
+                    self.check_module_if(cond, then_branch, else_branch.as_deref(), *span, scope);
+                }
+                _ => {
+                    self.emit_error(
+                        "trailing_expression_in_module_body",
+                        tail.span(),
+                        "A module-level block cannot have a trailing (return) expression.",
                     );
                 }
             }
         }
+    }
+
+    fn check_module_branch_expr(&mut self, branch: &Expr, scope: &Scope) {
+        let mut child = scope.child();
+        let sinks_start = self.mod_ctx.sinks.len();
+        let roots_start = self.mod_ctx.local_roots.len();
+        match branch {
+            Expr::Block(block) => self.check_module_block_body(block, &mut child),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                self.check_module_if(cond, then_branch, else_branch.as_deref(), *span, &mut child);
+            }
+            other => {
+                self.emit_error(
+                    "invalid_top_level_expression",
+                    other.span(),
+                    "Module-level `if` branch must be a `{ ... }` block or `else if`.",
+                );
+            }
+        }
+        let local_sinks = self.mod_ctx.sinks.split_off(sinks_start);
+        let local_roots: HashSet<AssignRoot> = self
+            .mod_ctx
+            .local_roots
+            .split_off(roots_start)
+            .into_iter()
+            .collect();
+        if let Some(mut tracker) = self.mod_ctx.assigns.take() {
+            self.check_sinks_driven(local_sinks, &tracker);
+            tracker.remove_roots(&local_roots);
+            self.mod_ctx.assigns = Some(tracker);
+        }
+    }
+
+    fn check_module_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        _span: Span,
+        scope: &mut Scope,
+    ) {
+        let cond_bool = match self.eval_expr(cond, scope, None) {
+            MetaVal::Bool(b) => b,
+            MetaVal::Invalid => return,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    cond.span(),
+                    format!(
+                        "Module-level `if` condition must be a compile-time `Bool`, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return;
+            }
+        };
+        if let Some(v) = cond_bool.as_bool() {
+            if v {
+                self.check_module_branch_expr(then_branch, scope);
+            } else if let Some(eb) = else_branch {
+                self.check_module_branch_expr(eb, scope);
+            }
+            return;
+        }
+        self.with_path_guard(cond_bool.clone(), |this| {
+            this.check_module_branch_expr(then_branch, scope);
+        });
+        if let Some(eb) = else_branch {
+            self.with_path_guard(cond_bool.not(), |this| {
+                this.check_module_branch_expr(eb, scope);
+            });
+        }
+    }
+
+    fn collect_loop_inner_vars(
+        &self,
+        i_sym: &neo_z3::IntExpr,
+        paths: &[AssignPath],
+    ) -> Vec<neo_z3::IntExpr> {
+        let mut vars = vec![i_sym.clone()];
+        for p in paths {
+            for v in &p.bound_vars {
+                if !self.active_loop_vars.contains(v) && !vars.contains(v) {
+                    vars.push(v.clone());
+                }
+            }
+        }
+        vars
+    }
+
+    fn check_loop_self_conflicts(
+        &mut self,
+        var_name: &str,
+        i1: &neo_z3::IntExpr,
+        loop_assigns: &AssignTracker,
+        loop_clog2_args: &[neo_z3::IntExpr],
+        span: Span,
+    ) {
+        if loop_assigns.is_empty() {
+            return;
+        }
+        let vars1 = self.collect_loop_inner_vars(i1, loop_assigns.assigned_paths());
+        let vars2: Vec<neo_z3::IntExpr> = vars1
+            .iter()
+            .enumerate()
+            .map(|(k, _)| {
+                if k == 0 {
+                    self.ctx.fresh_int(&format!("{var_name}'"))
+                } else {
+                    self.ctx.fresh_int(&format!("__loop_inner_{k}'"))
+                }
+            })
+            .collect();
+        let subs: Vec<(&neo_z3::IntExpr, &neo_z3::IntExpr)> =
+            vars1.iter().zip(vars2.iter()).collect();
+        let i2 = vars2[0].clone();
+
+        let paths1: Vec<AssignPath> = loop_assigns.assigned_paths().to_vec();
+        let paths2: Vec<AssignPath> = paths1.iter().map(|p| p.substitute(&subs)).collect();
+
+        self.with_solver_scope(|this| {
+            for arg in loop_clog2_args {
+                this.clog2_with_axioms(arg);
+                let arg2 = arg.substitute(&subs);
+                this.clog2_with_axioms(&arg2);
+            }
+            this.solver.assert(&i1.lt(&i2));
+            this.active_symbolic_params.push(SymbolicVar::Int {
+                name: var_name.to_string(),
+                expr: i1.clone(),
+            });
+            this.active_symbolic_params.push(SymbolicVar::Int {
+                name: format!("{var_name}'"),
+                expr: i2.clone(),
+            });
+
+            for (idx_b, b) in paths2.iter().enumerate() {
+                let mut saw_unknown = false;
+                let mut conflicted = false;
+                for a in &paths1 {
+                    match crate::assign::paths_disjoint(a, b, &this.solver) {
+                        Validity::Valid => {}
+                        Validity::Invalid => {
+                            let cond =
+                                crate::assign::paths_disjoint_failing_cond(a, b, &this.solver);
+                            this.emit_error_with_opt_counterexample(
+                                "multi_assignment",
+                                span,
+                                format!(
+                                    "Signal `{}` may be assigned by multiple iterations of `for` loop.",
+                                    paths1[idx_b].display_name()
+                                ),
+                                cond.as_ref(),
+                            );
+                            conflicted = true;
+                            break;
+                        }
+                        Validity::Unknown => saw_unknown = true,
+                    }
+                }
+                if !conflicted && saw_unknown {
+                    this.emit_error(
+                        "solver_unknown",
+                        span,
+                        format!(
+                            "Z3 solver could not prove `{}` is disjoint across iterations of `for` loop.",
+                            paths1[idx_b].display_name()
+                        ),
+                    );
+                }
+            }
+        });
+    }
+
+    fn check_module_for(
+        &mut self,
+        var: &Ident,
+        iter: &Expr,
+        body: &BlockExpr,
+        span: Span,
+        scope: &Scope,
+    ) {
+        let Some((i1, iter_guard)) = self.eval_for_range_header(var, iter, scope) else {
+            return;
+        };
+        let outer_assigns = self.mod_ctx.assigns.take().unwrap_or_default();
+        self.mod_ctx.assigns = Some(AssignTracker::new());
+
+        let (mut loop_assigns, loop_clog2_args) = self.with_solver_scope(|this| {
+            let clog2_start = this.seen_clog2_args.len();
+            this.solver.assert(&iter_guard);
+            this.active_path_guards.push(iter_guard);
+            this.active_loop_vars.push(i1.clone());
+            this.active_symbolic_params.push(SymbolicVar::Int {
+                name: var.name.clone(),
+                expr: i1.clone(),
+            });
+
+            let mut child = scope.child();
+            child.insert(var.name.clone(), MetaVal::UInt(i1.clone()), Some(var.span));
+
+            let sinks_start = this.mod_ctx.sinks.len();
+            let roots_start = this.mod_ctx.local_roots.len();
+
+            this.check_module_block_body(body, &mut child);
+
+            let local_sinks = this.mod_ctx.sinks.split_off(sinks_start);
+            let local_roots: HashSet<AssignRoot> = this
+                .mod_ctx
+                .local_roots
+                .split_off(roots_start)
+                .into_iter()
+                .collect();
+            let mut tracker = this.mod_ctx.assigns.take().unwrap_or_default();
+            this.check_sinks_driven(local_sinks, &tracker);
+            tracker.remove_roots(&local_roots);
+
+            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
+            this.active_loop_vars.pop();
+            this.active_path_guards.pop();
+            (tracker, clog2_args)
+        });
+
+        self.check_loop_self_conflicts(&var.name, &i1, &loop_assigns, &loop_clog2_args, span);
+
+        let mut merged = outer_assigns;
+        self.merge_block_assigns(&loop_assigns, span, &mut merged);
+        // Clear so compiler knows it's consumed
+        let _ = &mut loop_assigns;
+        self.mod_ctx.assigns = Some(merged);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2231,6 +2576,7 @@ impl Checker<'_> {
         let lty = self.resolve_logic_type_opt(ty, scope);
         let sid = self.fresh_signal_id();
         let path = AssignPath::signal(sid, name.name.clone());
+        self.register_local_root(&path.root);
 
         let mut val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path.clone());
         val_info.is_seq_local = is_seq_local;
@@ -2385,8 +2731,31 @@ impl Checker<'_> {
         let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
         for stmt in &block.stmts {
             match stmt {
-                Stmt::ExprStmt { expr, .. } => {
-                    self.check_single_assign(expr, scope, tracker);
+                Stmt::ExprStmt { expr, .. } => match expr {
+                    Expr::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                        span,
+                    } => {
+                        self.check_assign_if(
+                            cond,
+                            then_branch,
+                            else_branch.as_deref(),
+                            *span,
+                            scope,
+                            tracker,
+                        );
+                    }
+                    _ => self.check_single_assign(expr, scope, tracker),
+                },
+                Stmt::For {
+                    var,
+                    iter,
+                    body,
+                    span,
+                } => {
+                    self.check_assign_for(var, iter, body, *span, scope, tracker);
                 }
                 Stmt::Let { name, expr, .. } => {
                     let v = self.eval_let_binding(expr, name, scope);
@@ -2445,7 +2814,24 @@ impl Checker<'_> {
             }
         }
         if let Some(ref tail) = block.tail {
-            self.check_single_assign(tail, scope, tracker);
+            match tail.as_ref() {
+                Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    span,
+                } => {
+                    self.check_assign_if(
+                        cond,
+                        then_branch,
+                        else_branch.as_deref(),
+                        *span,
+                        scope,
+                        tracker,
+                    );
+                }
+                _ => self.check_single_assign(tail, scope, tracker),
+            }
         }
         for (lname, lty, sid, lspan) in uninit_locals {
             let root = AssignRoot::Signal {
@@ -2454,10 +2840,7 @@ impl Checker<'_> {
             };
             if !self.is_output_driven(
                 &lty,
-                &AssignPath {
-                    root,
-                    steps: Vec::new(),
-                },
+                &AssignPath::unconditional(root, Vec::new()),
                 tracker,
             ) {
                 self.emit_warning(
@@ -2473,12 +2856,120 @@ impl Checker<'_> {
         scope.pop_frame();
     }
 
+    fn check_assign_branch_expr(
+        &mut self,
+        branch: &Expr,
+        scope: &Scope,
+        tracker: &mut AssignTracker,
+    ) {
+        let mut child = scope.child();
+        match branch {
+            Expr::Block(block) => self.check_assign_block(block, &mut child, tracker),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                self.check_assign_if(
+                    cond,
+                    then_branch,
+                    else_branch.as_deref(),
+                    *span,
+                    &child,
+                    tracker,
+                );
+            }
+            other => self.check_single_assign(other, &mut child, tracker),
+        }
+    }
+
+    fn check_assign_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        _span: Span,
+        scope: &Scope,
+        tracker: &mut AssignTracker,
+    ) {
+        let cond_bool = match self.eval_expr(cond, scope, None) {
+            MetaVal::Bool(b) => b,
+            MetaVal::Invalid => return,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    cond.span(),
+                    format!(
+                        "`if` inside an `assign` block requires a compile-time `Bool`, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return;
+            }
+        };
+        if let Some(v) = cond_bool.as_bool() {
+            if v {
+                self.check_assign_branch_expr(then_branch, scope, tracker);
+            } else if let Some(eb) = else_branch {
+                self.check_assign_branch_expr(eb, scope, tracker);
+            }
+            return;
+        }
+        self.with_path_guard(cond_bool.clone(), |this| {
+            this.check_assign_branch_expr(then_branch, scope, tracker);
+        });
+        if let Some(eb) = else_branch {
+            self.with_path_guard(cond_bool.not(), |this| {
+                this.check_assign_branch_expr(eb, scope, tracker);
+            });
+        }
+    }
+
+    fn check_assign_for(
+        &mut self,
+        var: &Ident,
+        iter: &Expr,
+        body: &BlockExpr,
+        span: Span,
+        scope: &Scope,
+        outer_tracker: &mut AssignTracker,
+    ) {
+        let Some((i1, iter_guard)) = self.eval_for_range_header(var, iter, scope) else {
+            return;
+        };
+        let (loop_assigns, loop_clog2_args) = self.with_solver_scope(|this| {
+            let clog2_start = this.seen_clog2_args.len();
+            this.solver.assert(&iter_guard);
+            this.active_path_guards.push(iter_guard);
+            this.active_loop_vars.push(i1.clone());
+            this.active_symbolic_params.push(SymbolicVar::Int {
+                name: var.name.clone(),
+                expr: i1.clone(),
+            });
+
+            let mut child = scope.child();
+            child.insert(var.name.clone(), MetaVal::UInt(i1.clone()), Some(var.span));
+            let mut local_tracker = AssignTracker::new();
+            this.check_assign_block(body, &mut child, &mut local_tracker);
+
+            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
+            this.active_loop_vars.pop();
+            this.active_path_guards.pop();
+            (local_tracker, clog2_args)
+        });
+
+        self.check_loop_self_conflicts(&var.name, &i1, &loop_assigns, &loop_clog2_args, span);
+        self.merge_block_assigns(&loop_assigns, span, outer_tracker);
+    }
+
     fn record_module_assign(
         &mut self,
         path: AssignPath,
         span: Span,
         tracker: &mut AssignTracker,
     ) {
+        let path = self.stamp_path(&path);
         match tracker.record(path.clone(), &self.solver) {
             AssignOutcome::Ok => {}
             AssignOutcome::Conflict => {
@@ -2582,6 +3073,8 @@ impl Checker<'_> {
             srcs.extend(gr.iter().cloned());
         }
         if !srcs.is_empty() {
+            let dst = self.stamp_path(&dst);
+            let srcs = srcs.into_iter().map(|s| self.stamp_path(&s)).collect();
             self.mod_ctx.comb_edges.push(ModuleCombEdge { dst, srcs, span });
         }
     }
@@ -2590,6 +3083,7 @@ impl Checker<'_> {
         &mut self,
         decl_id: DeclId,
         edges: &[ModuleCombEdge],
+        root_loop_vars: &HashMap<AssignRoot, Vec<neo_z3::IntExpr>>,
         port_inputs: &[(String, AssignRoot)],
         port_outputs: &[(String, AssignRoot)],
     ) {
@@ -2603,79 +3097,177 @@ impl Checker<'_> {
             root_to_edges.entry(&edge.dst.root).or_default().push(idx);
         }
 
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
+        // Each directed dependency edge `i -> j` optionally carries per-shared-loop-level
+        // `(can_lt, can_eq, can_gt)` relations between consumer `i`'s loop var and producer `j`'s.
+        type LoopRels = Vec<(bool, bool, bool)>;
+        type EdgeRel = Option<LoopRels>;
+        let mut adj: Vec<Vec<(usize, EdgeRel)>> = vec![Vec::new(); edges.len()];
+
         for (i, edge) in edges.iter().enumerate() {
             for src in &edge.srcs {
                 let Some(cand_dsts) = root_to_edges.get(&src.root) else {
                     continue;
                 };
                 for &j in cand_dsts {
-                    let overlaps = src.steps.is_empty()
-                        || edges[j].dst.steps.is_empty()
-                        || crate::assign::paths_disjoint(src, &edges[j].dst, &self.solver)
+                    let shared_len = edge
+                        .dst
+                        .bound_vars
+                        .iter()
+                        .zip(edges[j].dst.bound_vars.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+
+                    let (overlaps, rel): (bool, EdgeRel) = if shared_len == 0 {
+                        let ov = crate::assign::paths_disjoint(src, &edges[j].dst, &self.solver)
                             != Validity::Valid;
-                    if overlaps && !adj[i].contains(&j) {
-                        adj[i].push(j);
+                        (ov, None)
+                    } else {
+                        let shared_vars = &edge.dst.bound_vars[..shared_len];
+                        let fresh_vars: Vec<neo_z3::IntExpr> = (0..shared_len)
+                            .map(|k| self.ctx.fresh_int(&format!("__cyc_{k}")))
+                            .collect();
+                        let subs: Vec<(&neo_z3::IntExpr, &neo_z3::IntExpr)> =
+                            shared_vars.iter().zip(fresh_vars.iter()).collect();
+                        let mut dst2 = edges[j].dst.substitute(&subs);
+                        // If `src.root` was declared inside a shared `for` loop, each iteration
+                        // owns a distinct hardware signal/instance, so `src` and `dst2` can only
+                        // refer to the same wire when those owning loop indices are equal.
+                        let mut owner_eq: Option<neo_z3::BoolExpr> = None;
+                        if let Some(owner_vars) = root_loop_vars.get(&src.root) {
+                            for k in 0..shared_len {
+                                if owner_vars.contains(&shared_vars[k]) {
+                                    let eq = shared_vars[k].eq(&fresh_vars[k]);
+                                    owner_eq = Some(match owner_eq {
+                                        Some(acc) => acc.and(&eq),
+                                        None => eq,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(ref eq) = owner_eq {
+                            dst2.guard = Some(match dst2.guard {
+                                Some(g) => g.and(eq),
+                                None => eq.clone(),
+                            });
+                        }
+                        let ov = crate::assign::paths_disjoint(src, &dst2, &self.solver)
+                            != Validity::Valid;
+                        if !ov {
+                            (false, None)
+                        } else {
+                            let ov_cond = paths_overlap_cond(src, &dst2, &self.ctx);
+                            let mut level_rels = Vec::with_capacity(shared_len);
+                            for k in 0..shared_len {
+                                let v1 = &shared_vars[k];
+                                let v2 = &fresh_vars[k];
+                                let can_lt = self.solver.check_implies(&ov_cond, &v1.ge(v2))
+                                    != Validity::Valid;
+                                let can_eq = self.solver.check_implies(&ov_cond, &v1.neq(v2))
+                                    != Validity::Valid;
+                                let can_gt = self.solver.check_implies(&ov_cond, &v1.le(v2))
+                                    != Validity::Valid;
+                                level_rels.push((can_lt, can_eq, can_gt));
+                            }
+                            (true, Some(level_rels))
+                        }
+                    };
+
+                    if overlaps {
+                        if let Some(existing) = adj[i].iter_mut().find(|(v, _)| *v == j) {
+                            // Merge relations if multiple `srcs` of edge `i` hit `j`.
+                            existing.1 = match (existing.1.take(), rel) {
+                                (Some(mut r1), Some(r2)) if r1.len() == r2.len() => {
+                                    for (a, b) in r1.iter_mut().zip(r2.iter()) {
+                                        a.0 |= b.0;
+                                        a.1 |= b.1;
+                                        a.2 |= b.2;
+                                    }
+                                    Some(r1)
+                                }
+                                _ => None,
+                            };
+                        } else {
+                            adj[i].push((j, rel));
+                        }
                     }
                 }
             }
         }
 
-        // Iterative 3-color DFS for combinational cycle detection.
-        let mut color = vec![0u8; edges.len()];
-        let mut path: Vec<usize> = Vec::new();
-        let mut frames: Vec<(usize, usize)> = Vec::new();
+        // Compute Tarjan SCCs on `adj` and check each non-trivial SCC for lexicographic
+        // loop-index monotonicity; any SCC that cannot be ranked is a combinational cycle.
+        let sccs = tarjan_sccs(edges.len(), &adj);
         let mut found_cycle = false;
-
-        'outer: for start in 0..edges.len() {
-            if color[start] != 0 {
+        for scc in &sccs {
+            let scc_set: HashSet<usize> = scc.iter().copied().collect();
+            let mut intra_edges: Vec<(usize, usize, &EdgeRel)> = Vec::new();
+            for &u in scc {
+                for (v, rel) in &adj[u] {
+                    if scc_set.contains(v) {
+                        intra_edges.push((u, *v, rel));
+                    }
+                }
+            }
+            if intra_edges.is_empty() {
                 continue;
             }
-            color[start] = 1;
-            path.push(start);
-            frames.push((start, 0));
-            while let Some((u, idx)) = frames.last_mut() {
-                let u = *u;
-                if *idx < adj[u].len() {
-                    let v = adj[u][*idx];
-                    *idx += 1;
-                    match color[v] {
-                        0 => {
-                            color[v] = 1;
-                            path.push(v);
-                            frames.push((v, 0));
-                        }
-                        1 => {
-                            if let Some(pos) = path.iter().position(|&n| n == v) {
-                                let mut names: Vec<String> = Vec::new();
-                                for &n in &path[pos..] {
-                                    let name = edges[n].dst.display_name();
-                                    if names.last().map(String::as_str) != Some(name.as_str()) {
-                                        names.push(name);
-                                    }
-                                }
-                                if let Some(first) = names.first().cloned() {
-                                    names.push(first);
-                                }
-                                self.emit_error(
-                                    "combinational_loop",
-                                    edges[path[pos]].span,
-                                    format!(
-                                        "Combinational loop detected involving signal(s): {}.",
-                                        names.join(" -> ")
-                                    ),
-                                );
-                                found_cycle = true;
-                                break 'outer;
-                            }
-                        }
-                        _ => {}
+
+            // Determine common loop-var prefix length across all nodes in the SCC.
+            let first_vars = &edges[scc[0]].dst.bound_vars;
+            let common_depth = scc.iter().skip(1).fold(first_vars.len(), |acc, &n| {
+                first_vars[..acc]
+                    .iter()
+                    .zip(edges[n].dst.bound_vars.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+
+            let all_have_rel = common_depth > 0
+                && intra_edges
+                    .iter()
+                    .all(|(_, _, r)| r.as_ref().is_some_and(|v| v.len() >= common_depth));
+
+            let mut proven_acyclic = false;
+            if all_have_rel {
+                let mut active: Vec<(usize, usize, &LoopRels)> = intra_edges
+                    .iter()
+                    .map(|(u, v, r)| (*u, *v, r.as_ref().unwrap()))
+                    .collect();
+                for level in 0..common_depth {
+                    let all_le = active.iter().all(|(_, _, r)| !r[level].2);
+                    let all_ge = active.iter().all(|(_, _, r)| !r[level].0);
+                    if !all_le && !all_ge {
+                        break;
                     }
-                } else {
-                    frames.pop();
-                    path.pop();
-                    color[u] = 2;
+                    active.retain(|(_, _, r)| r[level].1);
+                    if !subgraph_has_cycle(scc, &active) {
+                        proven_acyclic = true;
+                        break;
+                    }
                 }
+            }
+
+            if !proven_acyclic {
+                let mut names: Vec<String> = Vec::new();
+                for &n in scc {
+                    let name = edges[n].dst.display_name();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                if let Some(first) = names.first().cloned() {
+                    names.push(first);
+                }
+                self.emit_error(
+                    "combinational_loop",
+                    edges[scc[0]].span,
+                    format!(
+                        "Combinational loop detected involving signal(s): {}.",
+                        names.join(" -> ")
+                    ),
+                );
+                found_cycle = true;
+                break;
             }
         }
 
@@ -2708,7 +3300,7 @@ impl Checker<'_> {
                         reached_inputs.insert(in_key);
                     }
                 }
-                for &v in &adj[u] {
+                for &(v, _) in &adj[u] {
                     if !visited[v] {
                         visited[v] = true;
                         queue.push_back(v);
@@ -2811,43 +3403,50 @@ impl Checker<'_> {
     /// Records a read of an assignable hardware location inside an active `comb` block
     /// unless that location was already written earlier along the current execution path.
     pub(crate) fn record_comb_read(&mut self, path: &AssignPath) {
+        if self.logic_ctx.active_comb_reads.is_none() {
+            return;
+        }
+        let stamped = self.stamp_path(path);
         let Some(ref mut state) = self.logic_ctx.active_comb_reads else {
             return;
         };
-        if state.written.covers_path(path, &self.solver) {
+        if state.written.covers_path(&stamped, &self.ctx, &self.solver) {
             return;
         }
-        if !state
-            .read_before_write
-            .iter()
-            .any(|p| crate::assign::paths_equal(p, path, &self.solver) == Validity::Valid)
-        {
-            state.read_before_write.push(path.clone());
+        if !state.read_before_write.iter().any(|p| {
+            crate::assign::paths_equal(p, &stamped, &self.solver) == Validity::Valid
+                && p.guard == stamped.guard
+        }) {
+            state.read_before_write.push(stamped);
         }
     }
 
     /// Checks whether writing `path` in an active `comb` block violates read-before-write
     /// ordering, and records `path` as written along the current execution path.
     pub(crate) fn check_and_record_comb_write(&mut self, path: &AssignPath, span: Span) {
+        if self.logic_ctx.active_comb_reads.is_none() {
+            return;
+        }
+        let stamped = self.stamp_path(path);
         let Some(ref state) = self.logic_ctx.active_comb_reads else {
             return;
         };
         let conflict = state
             .read_before_write
             .iter()
-            .any(|r| crate::assign::paths_disjoint(r, path, &self.solver) != Validity::Valid);
+            .any(|r| crate::assign::paths_disjoint(r, &stamped, &self.solver) != Validity::Valid);
         if conflict {
             self.emit_error(
                 "comb_read_before_write",
                 span,
                 format!(
                     "Signal `{}` is read before being written in the same `comb` block.",
-                    path.display_name()
+                    stamped.display_name()
                 ),
             );
         }
         if let Some(ref mut state) = self.logic_ctx.active_comb_reads {
-            state.written.insert_unchecked(path.clone(), &self.solver);
+            state.written.insert_unchecked(stamped, &self.solver);
         }
     }
 
@@ -2860,10 +3459,10 @@ impl Checker<'_> {
         let mut merged_reads = base.read_before_write;
         for br in &branches {
             for r in &br.read_before_write {
-                if !merged_reads
-                    .iter()
-                    .any(|p| crate::assign::paths_equal(p, r, &self.solver) == Validity::Valid)
-                {
+                if !merged_reads.iter().any(|p| {
+                    crate::assign::paths_equal(p, r, &self.solver) == Validity::Valid
+                        && p.guard == r.guard
+                }) {
                     merged_reads.push(r.clone());
                 }
             }
@@ -2874,10 +3473,38 @@ impl Checker<'_> {
                 if branches
                     .iter()
                     .skip(1)
-                    .all(|other| other.written.contains_exact(p, &self.solver))
+                    .all(|other| other.written.covers_path(p, &self.ctx, &self.solver))
                 {
                     merged_written.insert_unchecked(p.clone(), &self.solver);
                 }
+            }
+        }
+        CombReadState {
+            written: merged_written,
+            read_before_write: merged_reads,
+        }
+    }
+
+    /// Merges `CombReadState`s from compile-time (`SymbolicBool`) `if`/`else` branches whose
+    /// written paths already carry mutually-exclusive guards (`b` and `!b`).
+    fn merge_symbolic_comb_read_states(
+        &self,
+        base: CombReadState,
+        branches: Vec<CombReadState>,
+    ) -> CombReadState {
+        let mut merged_reads = base.read_before_write;
+        let mut merged_written = base.written;
+        for br in branches {
+            for r in br.read_before_write {
+                if !merged_reads.iter().any(|p| {
+                    crate::assign::paths_equal(p, &r, &self.solver) == Validity::Valid
+                        && p.guard == r.guard
+                }) {
+                    merged_reads.push(r);
+                }
+            }
+            for w in br.written.assigned_paths() {
+                merged_written.insert_unchecked(w.clone(), &self.solver);
             }
         }
         CombReadState {
@@ -3067,13 +3694,32 @@ impl Checker<'_> {
                             ) {
                                 local_ids.push(sid);
                                 if init.is_some() {
-                                    combined_prior.insert_unchecked(
-                                        AssignPath::signal(sid, name.name.clone()),
-                                        &self.solver,
-                                    );
+                                    let sig_path =
+                                        self.stamp_path(&AssignPath::signal(sid, name.name.clone()));
+                                    combined_prior.insert_unchecked(sig_path, &self.solver);
                                 } else {
                                     uninit_locals.push((name.name.clone(), lty, sid, name.span));
                                 }
+                            }
+                        }
+                        Stmt::For {
+                            var,
+                            iter,
+                            body,
+                            span,
+                        } => {
+                            let loop_assigns = self.check_logic_for(
+                                var,
+                                iter,
+                                body,
+                                *span,
+                                &child,
+                                mode,
+                                &combined_prior,
+                            );
+                            self.merge_block_assigns(&loop_assigns, *span, &mut block_tracker);
+                            for path in loop_assigns.assigned_paths() {
+                                combined_prior.insert_unchecked(path.clone(), &self.solver);
                             }
                         }
                         Stmt::ExprStmt { expr, span } => {
@@ -3105,10 +3751,7 @@ impl Checker<'_> {
                     };
                     if !self.is_output_driven(
                         &lty,
-                        &AssignPath {
-                            root,
-                            steps: Vec::new(),
-                        },
+                        &AssignPath::unconditional(root, Vec::new()),
                         &block_tracker,
                     ) {
                         self.emit_warning(
@@ -3171,8 +3814,7 @@ impl Checker<'_> {
                         this.logic_ctx.active_comb_reads = Some(br.clone());
                     }
                     let then_assigns = if let Some(ref b) = symbolic_bool_cond {
-                        this.with_solver_scope(|this| {
-                            this.solver.assert(b);
+                        this.with_path_guard(b.clone(), |this| {
                             this.check_logic_block_expr(
                                 then_branch,
                                 scope,
@@ -3191,8 +3833,7 @@ impl Checker<'_> {
                             this.logic_ctx.active_comb_reads = Some(br.clone());
                         }
                         let else_assigns = if let Some(ref b) = symbolic_bool_cond {
-                            this.with_solver_scope(|this| {
-                                this.solver.assert(&b.not());
+                            this.with_path_guard(b.not(), |this| {
                                 this.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
                             })
                         } else {
@@ -3202,20 +3843,39 @@ impl Checker<'_> {
                         if let (Some(base), Some(tr), Some(er)) =
                             (base_reads, then_reads, else_reads)
                         {
-                            this.logic_ctx.active_comb_reads =
-                                Some(this.merge_comb_read_states(base, vec![tr, er], true));
+                            this.logic_ctx.active_comb_reads = Some(if symbolic_bool_cond.is_some() {
+                                this.merge_symbolic_comb_read_states(base, vec![tr, er])
+                            } else {
+                                this.merge_comb_read_states(base, vec![tr, er], true)
+                            });
                         }
-                        this.merge_branch_assignments(
-                            mode,
-                            vec![
-                                (then_branch.span(), then_assigns),
-                                (else_e.span(), else_assigns),
-                            ],
-                        )
+                        if symbolic_bool_cond.is_some() {
+                            // Compile-time `if` elaborates away (not a hardware mux): union the
+                            // mutually-exclusive guarded assignments without requiring identical targets.
+                            let mut union = AssignTracker::new();
+                            for p in then_assigns.assigned_paths() {
+                                union.insert_unchecked(p.clone(), &this.solver);
+                            }
+                            for p in else_assigns.assigned_paths() {
+                                union.insert_unchecked(p.clone(), &this.solver);
+                            }
+                            union
+                        } else {
+                            this.merge_branch_assignments(
+                                mode,
+                                vec![
+                                    (then_branch.span(), then_assigns),
+                                    (else_e.span(), else_assigns),
+                                ],
+                            )
+                        }
                     } else {
                         if let (Some(base), Some(tr)) = (base_reads, then_reads) {
-                            this.logic_ctx.active_comb_reads =
-                                Some(this.merge_comb_read_states(base, vec![tr], false));
+                            this.logic_ctx.active_comb_reads = Some(if symbolic_bool_cond.is_some() {
+                                this.merge_symbolic_comb_read_states(base, vec![tr])
+                            } else {
+                                this.merge_comb_read_states(base, vec![tr], false)
+                            });
                         }
                         if ret.is_some() {
                             this.emit_error(
@@ -3223,15 +3883,18 @@ impl Checker<'_> {
                                 *span,
                                 "`if` returning a value must include an `else` branch.",
                             );
-                        } else if mode == LogicMode::Comb && !then_assigns.is_empty() {
-                            // Q5: `comb` requires `else` when `then` makes any assignment (no latches).
+                        } else if symbolic_bool_cond.is_none()
+                            && mode == LogicMode::Comb
+                            && then_assigns.has_any_satisfiable(&this.solver)
+                        {
+                            // Q5: hardware `if` in `comb` requires `else` when `then` makes any assignment.
                             this.emit_error(
                                 "inconsistent_conditional_assignments",
                                 *span,
                                 "`if` inside a `comb` block makes assignments without an `else` branch (would infer a latch).",
                             );
                         }
-                        // In `seq`, partial/missing `else` is allowed (flip-flop holds previous value).
+                        // In `seq` (or compile-time `if`), partial/missing `else` is allowed.
                         then_assigns
                     }
                 })
@@ -3365,7 +4028,7 @@ impl Checker<'_> {
                         && let Some(ref p) = r.assign_path
                     {
                         self.check_and_record_comb_write(p, *span);
-                        tracker.insert_unchecked(p.clone(), &self.solver);
+                        tracker.insert_unchecked(self.stamp_path(p), &self.solver);
                     }
                     return tracker;
                 };
@@ -3399,24 +4062,26 @@ impl Checker<'_> {
                     );
                 }
                 for ext_path in &info.external_assigns {
+                    let stamped_ext = self.stamp_path(ext_path);
                     if mode == LogicMode::Comb {
-                        self.record_comb_dep(ext_path.clone(), call_reads.clone(), *span);
+                        self.record_comb_dep(stamped_ext.clone(), call_reads.clone(), *span);
                     }
-                    self.check_and_record_comb_write(ext_path, *span);
-                    if outer_assigns.check_conflict(ext_path, &self.solver) == AssignOutcome::Conflict
+                    self.check_and_record_comb_write(&stamped_ext, *span);
+                    if outer_assigns.check_conflict(&stamped_ext, &self.solver)
+                        == AssignOutcome::Conflict
                     {
-                        let cond = outer_assigns.conflict_condition(ext_path, &self.solver);
+                        let cond = outer_assigns.conflict_condition(&stamped_ext, &self.solver);
                         self.emit_error_with_opt_counterexample(
                             "multi_assignment",
                             *span,
                             format!(
                                 "Signal `{}` assigned by logic function may have already been assigned.",
-                                ext_path.display_name()
+                                stamped_ext.display_name()
                             ),
                             cond.as_ref(),
                         );
                     }
-                    tracker.insert_unchecked(ext_path.clone(), &self.solver);
+                    tracker.insert_unchecked(stamped_ext, &self.solver);
                 }
 
                 // Check timing & clock domain of every external assignment performed by the
@@ -3545,7 +4210,7 @@ impl Checker<'_> {
                                 self.record_comb_dep(p.clone(), call_reads.clone(), *span);
                             }
                             self.check_and_record_comb_write(p, *span);
-                            tracker.insert_unchecked(p.clone(), &self.solver);
+                            tracker.insert_unchecked(self.stamp_path(p), &self.solver);
                         } else {
                             let effective_src_timing =
                                 self.effective_source_timing(&out.timing, mode, target);
@@ -3668,11 +4333,129 @@ impl Checker<'_> {
                 let mut tracker = AssignTracker::new();
                 if let Some(ref path) = target.assign_path {
                     self.check_and_record_comb_write(path, expr.span());
-                    tracker.insert_unchecked(path.clone(), &self.solver);
+                    tracker.insert_unchecked(self.stamp_path(path), &self.solver);
                 }
                 tracker
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_logic_for(
+        &mut self,
+        var: &Ident,
+        iter: &Expr,
+        body: &BlockExpr,
+        span: Span,
+        scope: &Scope,
+        mode: LogicMode,
+        outer_assigns: &AssignTracker,
+    ) -> AssignTracker {
+        let Some((i1, iter_guard)) = self.eval_for_range_header(var, iter, scope) else {
+            return AssignTracker::new();
+        };
+
+        let rbw_start_len = self
+            .logic_ctx
+            .active_comb_reads
+            .as_ref()
+            .map_or(0, |s| s.read_before_write.len());
+
+        let (loop_assigns, loop_rbw, loop_clog2_args) = self.with_solver_scope(|this| {
+            let clog2_start = this.seen_clog2_args.len();
+            this.solver.assert(&iter_guard);
+            this.active_path_guards.push(iter_guard);
+            this.active_loop_vars.push(i1.clone());
+            this.active_symbolic_params.push(SymbolicVar::Int {
+                name: var.name.clone(),
+                expr: i1.clone(),
+            });
+
+            let mut child = scope.child();
+            child.insert(var.name.clone(), MetaVal::UInt(i1.clone()), Some(var.span));
+
+            let body_expr = Expr::Block(body.clone());
+            let assigns =
+                this.check_logic_block_expr(&body_expr, &child, mode, None, outer_assigns);
+
+            let loop_rbw: Vec<AssignPath> = this
+                .logic_ctx
+                .active_comb_reads
+                .as_ref()
+                .map(|s| s.read_before_write[rbw_start_len..].to_vec())
+                .unwrap_or_default();
+
+            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
+            this.active_loop_vars.pop();
+            this.active_path_guards.pop();
+            (assigns, loop_rbw, clog2_args)
+        });
+
+        self.check_loop_self_conflicts(&var.name, &i1, &loop_assigns, &loop_clog2_args, span);
+
+        // Directional cross-iteration `comb` read-before-write check: an earlier iteration `i1`
+        // must not read a signal before a later iteration `i2 > i1` writes it.
+        if mode == LogicMode::Comb && !loop_rbw.is_empty() && !loop_assigns.is_empty() {
+            let mut all_paths = loop_assigns.assigned_paths().to_vec();
+            all_paths.extend(loop_rbw.iter().cloned());
+            let vars1 = self.collect_loop_inner_vars(&i1, &all_paths);
+            let vars2: Vec<neo_z3::IntExpr> = vars1
+                .iter()
+                .enumerate()
+                .map(|(k, _)| {
+                    if k == 0 {
+                        self.ctx.fresh_int(&format!("{}'", var.name))
+                    } else {
+                        self.ctx.fresh_int(&format!("__rbw_inner_{k}'"))
+                    }
+                })
+                .collect();
+            let subs: Vec<(&neo_z3::IntExpr, &neo_z3::IntExpr)> =
+                vars1.iter().zip(vars2.iter()).collect();
+            let i2 = vars2[0].clone();
+            let writes2: Vec<AssignPath> = loop_assigns
+                .assigned_paths()
+                .iter()
+                .map(|w| w.substitute(&subs))
+                .collect();
+
+            self.with_solver_scope(|this| {
+                for arg in &loop_clog2_args {
+                    this.clog2_with_axioms(arg);
+                    let arg2 = arg.substitute(&subs);
+                    this.clog2_with_axioms(&arg2);
+                }
+                this.solver.assert(&i1.lt(&i2));
+                this.active_symbolic_params.push(SymbolicVar::Int {
+                    name: var.name.clone(),
+                    expr: i1.clone(),
+                });
+                this.active_symbolic_params.push(SymbolicVar::Int {
+                    name: format!("{}'", var.name),
+                    expr: i2.clone(),
+                });
+                for (w_idx, w2) in writes2.iter().enumerate() {
+                    for r1 in &loop_rbw {
+                        if crate::assign::paths_disjoint(r1, w2, &this.solver) != Validity::Valid {
+                            let cond =
+                                crate::assign::paths_disjoint_failing_cond(r1, w2, &this.solver);
+                            this.emit_error_with_opt_counterexample(
+                                "comb_read_before_write",
+                                span,
+                                format!(
+                                    "Signal `{}` is read in an earlier iteration before being written in a later iteration of `for` loop.",
+                                    loop_assigns.assigned_paths()[w_idx].display_name()
+                                ),
+                                cond.as_ref(),
+                            );
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        loop_assigns
     }
 
     /// Q5 & Q9: In `seq`, assigning to a non-local register advances source timing by `+1` cycle.
@@ -3701,7 +4484,7 @@ impl Checker<'_> {
         match mode {
             LogicMode::Comb => {
                 for (span, other) in branches.iter().skip(1) {
-                    if !first.same_target_set(other, &self.solver) {
+                    if !first.same_target_set(other, &self.ctx, &self.solver) {
                         self.emit_error(
                             "inconsistent_conditional_assignments",
                             *span,
@@ -3853,6 +4636,10 @@ fn collect_getter_refs<'a>(
                     Stmt::LogicDecl { init: Some(e), .. } => {
                         collect_getter_refs(e, getter_names, out);
                     }
+                    Stmt::For { iter, body, .. } => {
+                        collect_getter_refs(iter, getter_names, out);
+                        collect_getter_refs(&Expr::Block(body.clone()), getter_names, out);
+                    }
                     _ => {}
                 }
             }
@@ -3860,9 +4647,159 @@ fn collect_getter_refs<'a>(
                 collect_getter_refs(t, getter_names, out);
             }
         }
+        Expr::Range { start, end, .. } => {
+            collect_getter_refs(start, getter_names, out);
+            collect_getter_refs(end, getter_names, out);
+        }
         Expr::Lambda { body, .. } | Expr::LogicFn { body, .. } => {
             collect_getter_refs(body, getter_names, out);
         }
         Expr::Number { .. } | Expr::BitString { .. } | Expr::Error(_) => {}
     }
+}
+
+/// Builds a symbolic Boolean condition that holds whenever `a` and `b` access overlapping locations.
+fn paths_overlap_cond(
+    a: &AssignPath,
+    b: &AssignPath,
+    ctx: &neo_z3::Z3Context,
+) -> neo_z3::BoolExpr {
+    let mut conjuncts: Vec<neo_z3::BoolExpr> = Vec::new();
+    if let Some(ref ga) = a.guard {
+        conjuncts.push(ga.clone());
+    }
+    if let Some(ref gb) = b.guard {
+        conjuncts.push(gb.clone());
+    }
+    for (s1, s2) in a.steps.iter().zip(b.steps.iter()) {
+        match (s1, s2) {
+            (AssignStep::Field(f1), AssignStep::Field(f2)) => {
+                if f1 != f2 {
+                    return ctx.bool_val(false);
+                }
+            }
+            (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => {
+                if i1 != i2 {
+                    return ctx.bool_val(false);
+                }
+            }
+            (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                conjuncts.push(i1.eq(i2));
+            }
+            (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => {
+                let mut pair_ov = Vec::new();
+                for (m1, l1) in r1 {
+                    for (m2, l2) in r2 {
+                        pair_ov.push(m1.ge(l2).and(&m2.ge(l1)));
+                    }
+                }
+                if let Some(any_ov) = pair_ov.into_iter().reduce(|acc, c| acc.or(&c)) {
+                    conjuncts.push(any_ov);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    conjuncts
+        .into_iter()
+        .reduce(|acc, c| acc.and(&c))
+        .unwrap_or_else(|| ctx.bool_val(true))
+}
+
+/// Iterative Tarjan's strongly connected components algorithm.
+fn tarjan_sccs<T>(n: usize, adj: &[Vec<(usize, T)>]) -> Vec<Vec<usize>> {
+    let mut index = 0usize;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        // Frame: (node, next neighbor index)
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        indices[start] = Some(index);
+        lowlink[start] = index;
+        index += 1;
+        stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((v, next_idx)) = call_stack.last_mut() {
+            let v = *v;
+            if *next_idx < adj[v].len() {
+                let w = adj[v][*next_idx].0;
+                *next_idx += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(index);
+                    lowlink[w] = index;
+                    index += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w].unwrap());
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v].unwrap() {
+                    let mut scc = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(scc);
+                }
+            }
+        }
+    }
+    sccs
+}
+
+/// Returns true if the directed subgraph defined by `nodes` and `edges` contains a cycle.
+fn subgraph_has_cycle<T>(nodes: &[usize], edges: &[(usize, usize, T)]) -> bool {
+    if edges.is_empty() {
+        return false;
+    }
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(u, v, _) in edges {
+        adj.entry(u).or_default().push(v);
+    }
+    let mut color: HashMap<usize, u8> = HashMap::with_capacity(nodes.len());
+    for &start in nodes {
+        if color.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start, 1);
+        let mut frames: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some((u, idx)) = frames.last_mut() {
+            let u = *u;
+            let neighbors = adj.get(&u).map_or(&[][..], Vec::as_slice);
+            if *idx < neighbors.len() {
+                let v = neighbors[*idx];
+                *idx += 1;
+                match color.get(&v).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(v, 1);
+                        frames.push((v, 0));
+                    }
+                    1 => return true,
+                    _ => {}
+                }
+            } else {
+                frames.pop();
+                color.insert(u, 2);
+            }
+        }
+    }
+    false
 }

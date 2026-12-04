@@ -404,9 +404,104 @@ impl<'a> Elaborator<'a> {
                 scope.insert(name.name.clone(), val);
             }
 
-            AstStmt::ExprStmt { expr, .. } => {
-                self.eval_expr(expr, scope, None, Some(builder));
+            AstStmt::For {
+                var, iter, body, ..
+            } => {
+                if let Some(values) = self.eval_for_range_values(iter, scope, Some(builder)) {
+                    for val in values {
+                        let mut child = scope.child();
+                        child.insert(var.name.clone(), Val::UInt(val));
+                        self.lower_module_block(body, &mut child, builder);
+                    }
+                }
             }
+
+            AstStmt::ExprStmt { expr, .. } => match expr {
+                AstExpr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.lower_module_if(
+                        cond,
+                        then_branch,
+                        else_branch.as_deref(),
+                        scope,
+                        builder,
+                    );
+                }
+                _ => {
+                    self.eval_expr(expr, scope, None, Some(builder));
+                }
+            },
+        }
+    }
+
+    fn lower_module_block(
+        &mut self,
+        block: &BlockExpr,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        for stmt in &block.stmts {
+            self.lower_module_stmt(stmt, scope, builder);
+        }
+        if let Some(ref tail) = block.tail
+            && let AstExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } = tail.as_ref()
+        {
+            self.lower_module_if(cond, then_branch, else_branch.as_deref(), scope, builder);
+        }
+    }
+
+    fn lower_module_branch_expr(
+        &mut self,
+        branch: &AstExpr,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        let mut child = scope.child();
+        match branch {
+            AstExpr::Block(block) => self.lower_module_block(block, &mut child, builder),
+            AstExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.lower_module_if(
+                    cond,
+                    then_branch,
+                    else_branch.as_deref(),
+                    &mut child,
+                    builder,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_module_if(
+        &mut self,
+        cond: &AstExpr,
+        then_branch: &AstExpr,
+        else_branch: Option<&AstExpr>,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        match self.eval_expr(cond, scope, None, Some(builder)) {
+            Val::Bool(true) => self.lower_module_branch_expr(then_branch, scope, builder),
+            Val::Bool(false) => {
+                if let Some(eb) = else_branch {
+                    self.lower_module_branch_expr(eb, scope, builder);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -553,6 +648,8 @@ impl<'a> Elaborator<'a> {
         span: Span,
         builder: &mut ModuleBuilder,
     ) -> ModuleInstVal {
+        let inst_name = builder.alloc_unique_name(inst_name);
+        let inst_name = inst_name.as_str();
         let mut connections: Vec<(String, SignalId)> = Vec::new();
         let mut ports = HashMap::new();
         let mut interfaces = HashMap::new();
@@ -672,7 +769,34 @@ impl<'a> Elaborator<'a> {
         let mut child = scope.child();
         for stmt in &block.stmts {
             match stmt {
-                AstStmt::ExprStmt { expr, .. } => self.lower_assign_expr(expr, &child, builder),
+                AstStmt::ExprStmt { expr, .. } => match expr {
+                    AstExpr::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        self.lower_assign_if(
+                            cond,
+                            then_branch,
+                            else_branch.as_deref(),
+                            &child,
+                            builder,
+                        );
+                    }
+                    _ => self.lower_assign_expr(expr, &child, builder),
+                },
+                AstStmt::For {
+                    var, iter, body, ..
+                } => {
+                    if let Some(values) = self.eval_for_range_values(iter, &child, Some(builder)) {
+                        for val in values {
+                            let mut iter_scope = child.child();
+                            iter_scope.insert(var.name.clone(), Val::UInt(val));
+                            self.lower_assign_block(body, &iter_scope, builder);
+                        }
+                    }
+                }
                 AstStmt::Let { name, expr, .. } => {
                     let v = self.eval_expr(expr, &child, None, Some(builder));
                     child.insert(name.name.clone(), v);
@@ -712,7 +836,60 @@ impl<'a> Elaborator<'a> {
             }
         }
         if let Some(ref tail) = block.tail {
-            self.lower_assign_expr(tail, &child, builder);
+            match tail.as_ref() {
+                AstExpr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.lower_assign_if(
+                        cond,
+                        then_branch,
+                        else_branch.as_deref(),
+                        &child,
+                        builder,
+                    );
+                }
+                _ => self.lower_assign_expr(tail, &child, builder),
+            }
+        }
+    }
+
+    fn lower_assign_branch_expr(
+        &mut self,
+        branch: &AstExpr,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        match branch {
+            AstExpr::Block(block) => self.lower_assign_block(block, scope, builder),
+            AstExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => self.lower_assign_if(cond, then_branch, else_branch.as_deref(), scope, builder),
+            other => self.lower_assign_expr(other, scope, builder),
+        }
+    }
+
+    fn lower_assign_if(
+        &mut self,
+        cond: &AstExpr,
+        then_branch: &AstExpr,
+        else_branch: Option<&AstExpr>,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        match self.eval_expr(cond, scope, None, Some(builder)) {
+            Val::Bool(true) => self.lower_assign_branch_expr(then_branch, scope, builder),
+            Val::Bool(false) => {
+                if let Some(eb) = else_branch {
+                    self.lower_assign_branch_expr(eb, scope, builder);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -924,6 +1101,29 @@ impl<'a> Elaborator<'a> {
                                         builder,
                                         out_stmts,
                                         None,
+                                    );
+                                }
+                            }
+                        }
+                        AstStmt::For {
+                            var, iter, body, ..
+                        } => {
+                            if let Some(values) =
+                                self.eval_for_range_values(iter, &child, Some(builder))
+                            {
+                                let body_expr = AstExpr::Block(body.clone());
+                                for val in values {
+                                    let mut iter_scope = child.child();
+                                    iter_scope.insert(var.name.clone(), Val::UInt(val));
+                                    self.lower_logic_stmt_expr(
+                                        &body_expr,
+                                        &iter_scope,
+                                        mode,
+                                        None,
+                                        branch_depth,
+                                        builder,
+                                        out_stmts,
+                                        seq_comb.as_deref_mut(),
                                     );
                                 }
                             }
@@ -1359,6 +1559,9 @@ fn stmt_may_depend_on_reset(stmt: &AstStmt) -> bool {
         AstStmt::Comb { body, .. }
         | AstStmt::Let { expr: body, .. }
         | AstStmt::ExprStmt { expr: body, .. } => expr_may_depend_on_reset(body),
+        AstStmt::For { iter, body, .. } => {
+            expr_may_depend_on_reset(iter) || block_may_depend_on_reset(body)
+        }
     }
 }
 
@@ -1395,6 +1598,9 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
         | AstExpr::NamedArg { value: expr, .. } => expr_may_depend_on_reset(expr),
         AstExpr::Binary { lhs, rhs, .. } | AstExpr::Assign { lhs, rhs, .. } => {
             expr_may_depend_on_reset(lhs) || expr_may_depend_on_reset(rhs)
+        }
+        AstExpr::Range { start, end, .. } => {
+            expr_may_depend_on_reset(start) || expr_may_depend_on_reset(end)
         }
         AstExpr::Ternary {
             cond,

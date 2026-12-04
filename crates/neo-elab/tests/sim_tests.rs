@@ -2132,3 +2132,120 @@ endmodule
 
     diff_sim(src, "ResetEdgeTop", tb);
 }
+
+#[test]
+fn sim_for_loop_ripple_adder_and_module_if() {
+    let src = r#"
+module FullAdder(t: Timing) {
+  input a(t): Bits(1),
+  input b(t): Bits(1),
+  input cin(t): Bits(1),
+  output sum(t): Bits(1),
+  output cout(t): Bits(1),
+} {
+  assign sum = (a ^ b) ^ cin;
+  assign cout = (a & b) | (cin & (a ^ b));
+}
+
+module RippleAdder(w: Pos, negate: Bool, t: Timing) {
+  input a(t): Bits(w),
+  input b(t): Bits(w),
+  input cin(t): Bits(1),
+  output sum(t): Bits(w),
+  output cout(t): Bits(1),
+} {
+  logic carry(t): Array(Bits(1), w + 1);
+  logic raw_sum(t): Bits(w);
+  assign carry[0] = cin;
+  for i in 0..w {
+    mod fa = FullAdder(t);
+    assign fa.a = a{i};
+    assign fa.b = b{i};
+    assign fa.cin = carry[i];
+    assign raw_sum{i} = fa.sum;
+    assign carry[i + 1] = fa.cout;
+  }
+  assign cout = carry[w];
+  if negate {
+    assign sum = ~raw_sum;
+  } else {
+    assign sum = raw_sum;
+  }
+}
+
+@top
+module ForSimTop(t: Timing) {
+  input a(t): Bits(4),
+  input b(t): Bits(4),
+  input cin(t): Bits(1),
+  output sum(t): Bits(4),
+  output nsum(t): Bits(4),
+  output cout(t): Bits(1),
+  output ncout(t): Bits(1),
+  output rev_bits(t): Bits(4),
+} {
+  mod add_p = RippleAdder(4, false, t);
+  mod add_n = RippleAdder(4, true, t);
+  assign {
+    add_p.a = a;
+    add_p.b = b;
+    add_p.cin = cin;
+    sum = add_p.sum;
+    cout = add_p.cout;
+    add_n.a = a;
+    add_n.b = b;
+    add_n.cin = cin;
+    nsum = add_n.sum;
+    ncout = add_n.cout;
+  }
+  comb {
+    for i in 0..4 {
+      rev_bits{i} = a{3 - i};
+    }
+  }
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic [3:0] a, b, sum, nsum, rev_bits;
+  logic cin, cout, ncout;
+  logic [4:0] exp;
+  logic [3:0] exp_rev;
+  integer i;
+
+  ForSimTop dut (
+    .a(a),
+    .b(b),
+    .cin(cin),
+    .sum(sum),
+    .nsum(nsum),
+    .cout(cout),
+    .ncout(ncout),
+    .rev_bits(rev_bits)
+  );
+
+  initial begin
+    for (i = 0; i < 32; i = i + 1) begin
+      a = i[3:0];
+      b = (i[3:0] * 3) & 4'hF;
+      cin = i[4];
+      #1;
+      exp = {1'b0, a} + {1'b0, b} + {4'b0, cin};
+      exp_rev = {a[0], a[1], a[2], a[3]};
+      if ({cout, sum} !== exp)
+        $display("FAIL sum i=%0d a=%h b=%h cin=%b got=%b exp=%b", i, a, b, cin, {cout, sum}, exp);
+      if (nsum !== ~exp[3:0] || ncout !== exp[4])
+        $display("FAIL nsum i=%0d got=%h/%b exp=%h/%b", i, nsum, ncout, ~exp[3:0], exp[4]);
+      if (rev_bits !== exp_rev)
+        $display("FAIL rev i=%0d got=%h exp=%h", i, rev_bits, exp_rev);
+      $display("R %0d %h %h %b %b %h", i, sum, nsum, cout, ncout, rev_bits);
+    end
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "ForSimTop", tb);
+}

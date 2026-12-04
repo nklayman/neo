@@ -762,6 +762,14 @@ fn hash_stmt(stmt: &Stmt, h: &mut impl Hasher) {
             name.name.hash(h);
             hash_expr(expr, h);
         }
+        Stmt::For {
+            var, iter, body, ..
+        } => {
+            8u8.hash(h);
+            var.name.hash(h);
+            hash_expr(iter, h);
+            hash_block(body, h);
+        }
         Stmt::ExprStmt { expr, .. } => {
             6u8.hash(h);
             hash_expr(expr, h);
@@ -946,6 +954,17 @@ fn hash_expr(expr: &Expr, h: &mut impl Hasher) {
             19u8.hash(h);
             hash_expr(lhs, h);
             hash_expr(rhs, h);
+        }
+        Expr::Range {
+            start,
+            end,
+            inclusive,
+            ..
+        } => {
+            42u8.hash(h);
+            hash_expr(start, h);
+            hash_expr(end, h);
+            inclusive.hash(h);
         }
         Expr::NamedArg { name, value, .. } => {
             41u8.hash(h);

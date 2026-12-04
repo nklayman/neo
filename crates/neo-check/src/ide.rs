@@ -47,6 +47,13 @@ impl Checker<'_> {
             }
             MetaVal::UInt(n) => (": UInt".to_string(), Some(format!("value: {n}"))),
             MetaVal::Bool(b) => (": Bool".to_string(), Some(format!("value: {b}"))),
+            MetaVal::Range(r) => {
+                let op = if r.inclusive { "..=" } else { ".." };
+                (
+                    ": Range".to_string(),
+                    Some(format!("range: {}{op}{}", r.start, r.end)),
+                )
+            }
             MetaVal::Timing(t) => (
                 ": Timing".to_string(),
                 Some(format!("timing: {}", self.format_timing_hover(t))),
@@ -301,6 +308,14 @@ impl Checker<'_> {
             }
             MetaVal::Bool(b) => {
                 self.record_hover(span, format!("{name}: Bool"), format!("value: {b}"));
+            }
+            MetaVal::Range(r) => {
+                let op = if r.inclusive { "..=" } else { ".." };
+                self.record_hover(
+                    span,
+                    format!("{name}: Range"),
+                    format!("range: {}{op}{}", r.start, r.end),
+                );
             }
             MetaVal::Timing(t) => {
                 let timing_str = self.format_timing_hover(t);

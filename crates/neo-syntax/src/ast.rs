@@ -349,6 +349,13 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
+    /// Compile-time loop: `for <var> in <iter> { ... }`.
+    For {
+        var: Ident,
+        iter: Expr,
+        body: BlockExpr,
+        span: Span,
+    },
     ExprStmt {
         expr: Expr,
         span: Span,
@@ -365,6 +372,7 @@ impl Stmt {
             | Self::Seq { span, .. }
             | Self::ModInst { span, .. }
             | Self::Let { span, .. }
+            | Self::For { span, .. }
             | Self::ExprStmt { span, .. } => *span,
         }
     }
@@ -551,6 +559,13 @@ pub enum Expr {
         rhs: Box<Expr>,
         span: Span,
     },
+    /// Compile-time range expression: `start..end` or `start..=end`.
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+        span: Span,
+    },
     /// A named call argument `name: value` (e.g. `Reg(x, reset: 0#8)`).
     NamedArg {
         name: Ident,
@@ -590,6 +605,7 @@ impl Expr {
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
             | Self::Assign { span, .. }
+            | Self::Range { span, .. }
             | Self::NamedArg { span, .. }
             | Self::Ternary { span, .. } => *span,
         }

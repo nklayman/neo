@@ -648,7 +648,64 @@ impl<'a> Elaborator<'a> {
                 );
                 Val::Invalid
             }
+
+            AstExpr::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                let sv = self.eval_expr(start, scope, None, builder.as_deref_mut());
+                let ev = self.eval_expr(end, scope, None, builder);
+                match (sv, ev) {
+                    (Val::UInt(s), Val::UInt(e)) => Val::Range {
+                        start: s,
+                        end: e,
+                        inclusive: *inclusive,
+                    },
+                    _ => Val::Invalid,
+                }
+            }
         }
+    }
+
+    /// Evaluates a `for` loop's iterator expression and returns the concrete iteration values.
+    pub(crate) fn eval_for_range_values(
+        &mut self,
+        iter: &AstExpr,
+        scope: &Scope,
+        builder: Option<&mut ModuleBuilder>,
+    ) -> Option<Vec<i128>> {
+        const MAX_FOR_ITERS: u128 = 65_536;
+        let Val::Range {
+            start,
+            end,
+            inclusive,
+        } = self.eval_expr(iter, scope, None, builder)
+        else {
+            return None;
+        };
+        let empty = if inclusive { start > end } else { start >= end };
+        if empty {
+            return Some(Vec::new());
+        }
+        let span_len = (end - start) as u128;
+        let count = if inclusive {
+            span_len.saturating_add(1)
+        } else {
+            span_len
+        };
+        if count > MAX_FOR_ITERS {
+            self.emit_error(
+                "elab_for_limit_exceeded",
+                iter.span(),
+                format!(
+                    "`for` loop iteration count ({count}) exceeds elaboration limit ({MAX_FOR_ITERS})."
+                ),
+            );
+            return None;
+        }
+        Some((start..).take(count as usize).collect())
     }
 
     #[inline(never)]

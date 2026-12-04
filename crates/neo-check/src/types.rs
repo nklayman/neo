@@ -117,6 +117,11 @@ pub enum AssignStep {
 pub struct AssignPath {
     pub root: AssignRoot,
     pub steps: Vec<AssignStep>,
+    /// Optional compile-time path condition under which this location is accessed
+    /// (enclosing `for` loop bounds and symbolic `if` conditions). `None` means unconditional.
+    pub guard: Option<BoolExpr>,
+    /// Symbolic loop variables bound by enclosing `for` loops for this path.
+    pub bound_vars: Vec<IntExpr>,
 }
 
 impl AssignPath {
@@ -127,6 +132,8 @@ impl AssignPath {
                 name: name.into(),
             },
             steps: Vec::new(),
+            guard: None,
+            bound_vars: Vec::new(),
         }
     }
 
@@ -138,6 +145,8 @@ impl AssignPath {
                 port: port.into(),
             },
             steps: Vec::new(),
+            guard: None,
+            bound_vars: Vec::new(),
         }
     }
 
@@ -153,6 +162,17 @@ impl AssignPath {
                 field: field.into(),
             },
             steps: Vec::new(),
+            guard: None,
+            bound_vars: Vec::new(),
+        }
+    }
+
+    pub fn unconditional(root: AssignRoot, steps: Vec<AssignStep>) -> Self {
+        Self {
+            root,
+            steps,
+            guard: None,
+            bound_vars: Vec::new(),
         }
     }
 
@@ -160,6 +180,62 @@ impl AssignPath {
         let mut next = self.clone();
         next.steps.push(step);
         next
+    }
+
+    /// Returns a copy of `self` with `extra_guard` conjoined and `extra_bound_vars` attached.
+    pub fn with_context(&self, extra_guard: Option<&BoolExpr>, extra_bound_vars: &[IntExpr]) -> Self {
+        let mut next = self.clone();
+        if let Some(eg) = extra_guard {
+            next.guard = Some(match next.guard {
+                Some(ref existing) => eg.and(existing),
+                None => eg.clone(),
+            });
+        }
+        if !extra_bound_vars.is_empty() {
+            let mut merged = Vec::with_capacity(extra_bound_vars.len() + next.bound_vars.len());
+            for v in extra_bound_vars {
+                if !merged.contains(v) {
+                    merged.push(v.clone());
+                }
+            }
+            for v in next.bound_vars {
+                if !merged.contains(&v) {
+                    merged.push(v);
+                }
+            }
+            next.bound_vars = merged;
+        }
+        next
+    }
+
+    /// Simultaneously substitutes symbolic integer variables in all steps, guard, and bound vars.
+    pub fn substitute(&self, subs: &[(&IntExpr, &IntExpr)]) -> Self {
+        if subs.is_empty() {
+            return self.clone();
+        }
+        let steps = self
+            .steps
+            .iter()
+            .map(|step| match step {
+                AssignStep::Field(f) => AssignStep::Field(f.clone()),
+                AssignStep::TupleIndex(i) => AssignStep::TupleIndex(*i),
+                AssignStep::ArrayIndex(idx) => AssignStep::ArrayIndex(idx.substitute(subs)),
+                AssignStep::BitSelect(ranges) => AssignStep::BitSelect(
+                    ranges
+                        .iter()
+                        .map(|(m, l)| (m.substitute(subs), l.substitute(subs)))
+                        .collect(),
+                ),
+            })
+            .collect();
+        let guard = self.guard.as_ref().map(|g| g.substitute(subs));
+        let bound_vars = self.bound_vars.iter().map(|v| v.substitute(subs)).collect();
+        Self {
+            root: self.root.clone(),
+            steps,
+            guard,
+            bound_vars,
+        }
     }
 
     pub fn display_name(&self) -> String {
@@ -527,11 +603,20 @@ pub struct LogicFnInfo {
     pub def_span: Span,
 }
 
+/// Compile-time integer range (`start..end` or `start..=end`).
+#[derive(Debug, Clone)]
+pub struct RangeInfo {
+    pub start: IntExpr,
+    pub end: IntExpr,
+    pub inclusive: bool,
+}
+
 /// Compile-time value in Neo's two-level type system.
 #[derive(Debug, Clone)]
 pub enum MetaVal {
     UInt(IntExpr),
     Bool(BoolExpr),
+    Range(RangeInfo),
     LogicType(LogicTy),
     Timing(TimingVal),
     /// A compile-time clock (`clk: Clock` parameter, `t.clock`).
@@ -553,6 +638,7 @@ impl MetaVal {
         match self {
             Self::UInt(_) => "UInt",
             Self::Bool(_) => "Bool",
+            Self::Range(_) => "Range",
             Self::LogicType(_) => "LogicType",
             Self::Timing(_) => "Timing",
             Self::Clock(_) => "Clock",

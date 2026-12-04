@@ -351,6 +351,17 @@ impl Z3Context {
             .is_some_and(CancelToken::is_cancelled)
     }
 
+    /// Creates an existentially quantified Boolean formula: `exists vars. body`.
+    ///
+    /// If `vars` is empty, returns `body.clone()` unchanged.
+    pub fn exists_ints(&self, vars: &[&IntExpr], body: &BoolExpr) -> BoolExpr {
+        if vars.is_empty() {
+            return body.clone();
+        }
+        let bounds: Vec<&dyn Ast> = vars.iter().map(|v| &v.0 as &dyn Ast).collect();
+        BoolExpr(z3::ast::exists_const(&bounds, &[], &body.0))
+    }
+
     /// Creates a new incremental `Z3Solver` associated with this context.
     pub fn solver(&self) -> Z3Solver {
         Z3Solver::new(
@@ -475,6 +486,16 @@ impl IntExpr {
         IntExpr(self.0.simplify())
     }
 
+    /// Substitutes integer subexpressions (`from -> to`) simultaneously in this expression.
+    pub fn substitute(&self, subs: &[(&IntExpr, &IntExpr)]) -> IntExpr {
+        if subs.is_empty() {
+            return self.clone();
+        }
+        let pairs: Vec<(&z3::ast::Int, &z3::ast::Int)> =
+            subs.iter().map(|(a, b)| (&a.0, &b.0)).collect();
+        IntExpr(self.0.substitute(&pairs))
+    }
+
     /// Attempts to extract a concrete `i64` value (simplifying first if needed).
     pub fn as_i64(&self) -> Option<i64> {
         Self::try_numeral_i64(&self.0).or_else(|| Self::try_numeral_i64(&self.0.simplify()))
@@ -557,6 +578,16 @@ impl BoolExpr {
     /// Returns a simplified version of this Boolean expression via `Z3_simplify`.
     pub fn simplify(&self) -> BoolExpr {
         BoolExpr(self.0.simplify())
+    }
+
+    /// Substitutes integer subexpressions (`from -> to`) simultaneously in this Boolean expression.
+    pub fn substitute(&self, subs: &[(&IntExpr, &IntExpr)]) -> BoolExpr {
+        if subs.is_empty() {
+            return self.clone();
+        }
+        let pairs: Vec<(&z3::ast::Int, &z3::ast::Int)> =
+            subs.iter().map(|(a, b)| (&a.0, &b.0)).collect();
+        BoolExpr(self.0.substitute(&pairs))
     }
 
     /// Attempts to extract a concrete `bool` value (simplifying first if needed).
@@ -1507,6 +1538,45 @@ mod tests {
                 s.assert(&w.ge(&ctx.int_val(65)));
                 assert_eq!(s.counterexample(&cw.ge(&ctx.int_val(7)), &vars), None);
             });
+        });
+    }
+
+    #[test]
+    fn substitute_and_exists_ints_work_for_loop_reasoning() {
+        with_default_context(|ctx| {
+            let solver = ctx.solver();
+            let n = ctx.fresh_int("N");
+            let i1 = ctx.fresh_int("i1");
+            let i2 = ctx.fresh_int("i2");
+            let zero = ctx.int_val(0);
+            let one = ctx.int_val(1);
+            let two = ctx.int_val(2);
+
+            let expr1 = two.mul(&i1).add(&one);
+            let expr2 = expr1.substitute(&[(&i1, &i2)]);
+            let g1 = i1.ge(&zero).and(&i1.lt(&n));
+            let g2 = g1.substitute(&[(&i1, &i2)]);
+
+            // Distinct iterations writing `2*i + 1` are provably disjoint.
+            let disj = g1.and(&g2).and(&i1.lt(&i2)).implies(&expr1.neq(&expr2));
+            assert_eq!(solver.check_validity(&disj), Validity::Valid);
+
+            // Split range `(0..N-1) U {N-1}` covers `0..N` via `exists_ints`.
+            solver.assert(&n.ge(&one));
+            let n_minus_1 = n.sub(&one);
+            let in_first = i1.ge(&zero).and(&i1.lt(&n_minus_1)).and(&i1.eq(&i2));
+            let covered = ctx.exists_ints(&[&i1], &in_first).or(&i2.eq(&n_minus_1));
+            assert_eq!(
+                solver.check_validity(&g2.implies(&covered)),
+                Validity::Valid
+            );
+
+            // Missing the last element is rejected.
+            let missing_last = ctx.exists_ints(&[&i1], &in_first);
+            assert_eq!(
+                solver.check_validity(&g2.implies(&missing_last)),
+                Validity::Invalid
+            );
         });
     }
 }

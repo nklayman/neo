@@ -353,7 +353,7 @@ impl ModuleBuilder {
         id
     }
 
-    fn alloc_unique_name(&mut self, base: &str) -> String {
+    pub(crate) fn alloc_unique_name(&mut self, base: &str) -> String {
         if self.used_names.insert(base.to_string()) {
             return base.to_string();
         }

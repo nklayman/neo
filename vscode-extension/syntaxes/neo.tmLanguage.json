@@ -43,7 +43,7 @@
 			"patterns": [
 				{
 					"name": "keyword.control.neo",
-					"match": "\\b(if|else|assign|comb|seq|case|match)\\b"
+					"match": "\\b(if|else|for|assign|comb|seq|case|match)\\b"
 				},
 				{
 					"name": "keyword.declaration.neo",
@@ -171,6 +171,10 @@
 				{
 					"name": "punctuation.terminator.neo",
 					"match": ";"
+				},
+				{
+					"name": "keyword.operator.range.neo",
+					"match": "\\.\\.=|\\.\\."
 				},
 				{
 					"name": "punctuation.dot.neo",

@@ -176,6 +176,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
     pub(crate) seen_clog2_args: Vec<IntExpr>,
     pub(crate) active_symbolic_params: Vec<SymbolicVar>,
+    pub(crate) active_path_guards: Vec<BoolExpr>,
+    pub(crate) active_loop_vars: Vec<IntExpr>,
     pub(crate) struct_fields_cache: HashMap<String, Vec<(String, LogicTy, Span)>>,
     pub(crate) union_variants_cache: HashMap<String, Vec<(String, Option<LogicTy>, Span)>>,
 }
@@ -206,6 +208,8 @@ impl<'a> Checker<'a> {
             module_inst_edges: HashMap::new(),
             seen_clog2_args: Vec::new(),
             active_symbolic_params: Vec::new(),
+            active_path_guards: Vec::new(),
+            active_loop_vars: Vec::new(),
             struct_fields_cache: HashMap::new(),
             union_variants_cache: HashMap::new(),
         }
@@ -441,6 +445,40 @@ impl<'a> Checker<'a> {
         self.seen_clog2_args.truncate(prev_clog2_len);
         self.active_symbolic_params.truncate(prev_params_len);
         res
+    }
+
+    /// Returns the conjunction of all active compile-time path guards (enclosing `for` loop
+    /// bounds and symbolic `if` conditions), or `None` if unconditional.
+    pub(crate) fn current_path_guard(&self) -> Option<BoolExpr> {
+        self.active_path_guards
+            .iter()
+            .cloned()
+            .reduce(|acc, g| acc.and(&g))
+    }
+
+    /// Stamps `path` with the currently active compile-time path guards and enclosing loop vars.
+    pub(crate) fn stamp_path(&self, path: &AssignPath) -> AssignPath {
+        let guard = self.current_path_guard();
+        if guard.is_none() && self.active_loop_vars.is_empty() {
+            path.clone()
+        } else {
+            path.with_context(guard.as_ref(), &self.active_loop_vars)
+        }
+    }
+
+    /// Runs `f` inside a pushed solver scope with `guard` asserted and added to `active_path_guards`.
+    pub(crate) fn with_path_guard<R>(
+        &mut self,
+        guard: BoolExpr,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_solver_scope(|this| {
+            this.solver.assert(&guard);
+            this.active_path_guards.push(guard);
+            let res = f(this);
+            this.active_path_guards.pop();
+            res
+        })
     }
 
     /// Checks a Boolean condition in Z3; emits `invalid_code` on `Invalid` or `solver_unknown` on `Unknown`.

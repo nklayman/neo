@@ -1021,13 +1021,18 @@ impl Parser {
 
         let body_expr = self.parse_expression();
         match body_expr {
-            Expr::Block(block) => {
-                if let Some(ref tail) = block.tail {
-                    self.diagnostics.push(Diagnostic::error(
-                        "trailing_expression_in_module_body",
-                        tail.span(),
-                        "A module body cannot have a trailing (return) expression.",
-                    ));
+            Expr::Block(mut block) => {
+                if let Some(tail) = block.tail.take() {
+                    if matches!(tail.as_ref(), Expr::If { .. }) {
+                        let span = tail.span();
+                        block.stmts.push(Stmt::ExprStmt { expr: *tail, span });
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "trailing_expression_in_module_body",
+                            tail.span(),
+                            "A module body cannot have a trailing (return) expression.",
+                        ));
+                    }
                 }
                 let name = name?;
                 Some(ModuleDecl {
@@ -1345,6 +1350,35 @@ impl Parser {
                     span: self.span_from(start),
                 })
             }
+            Keyword::For => {
+                self.advance();
+                let Some(var) = self.take_ident() else {
+                    self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
+                    return None;
+                };
+                if matches!(&self.current().kind, TokenKind::Ident(s) if s == "in") {
+                    self.advance();
+                } else {
+                    self.unexpected("`in`");
+                }
+                let iter = self.parse_expression_opts(true, true, None);
+                let body = if self.require_symbol(Symbol::LBrace) {
+                    let lbrace = self.prev_span();
+                    self.parse_block(lbrace)
+                } else {
+                    BlockExpr {
+                        stmts: Vec::new(),
+                        tail: None,
+                        span: self.prev_span(),
+                    }
+                };
+                Some(Stmt::For {
+                    var,
+                    iter,
+                    body,
+                    span: self.span_from(start),
+                })
+            }
             _ => None,
         }
     }
@@ -1360,6 +1394,7 @@ impl Parser {
                     | Keyword::Seq
                     | Keyword::Mod
                     | Keyword::Let
+                    | Keyword::For
             )
         )
     }
@@ -1418,8 +1453,16 @@ impl Parser {
                         span: self.span_from(start_span),
                     };
                 }
-                self.require_symbol(Symbol::Semicolon);
-                let stmt_span = expr.span().merge(self.prev_span());
+                let stmt_span = if is_block_ended_if(&expr) {
+                    if self.take_if_symbol(Symbol::Semicolon) {
+                        expr.span().merge(self.prev_span())
+                    } else {
+                        expr.span()
+                    }
+                } else {
+                    self.require_symbol(Symbol::Semicolon);
+                    expr.span().merge(self.prev_span())
+                };
                 stmts.push(Stmt::ExprStmt {
                     expr,
                     span: stmt_span,
@@ -1501,6 +1544,13 @@ impl Parser {
             Expr::Assign {
                 lhs: Box::new(left),
                 rhs: Box::new(right),
+                span,
+            }
+        } else if matches!(op, Operator::Range | Operator::RangeInclusive) {
+            Expr::Range {
+                start: Box::new(left),
+                end: Box::new(right),
+                inclusive: op == Operator::RangeInclusive,
                 span,
             }
         } else {
@@ -2026,5 +2076,21 @@ impl Parser {
             self.unexpected("field name or tuple index");
             Expr::Error(self.span_from(start_span))
         }
+    }
+}
+
+/// Returns true when an `if` expression ends with a `{ ... }` block (including `else if` chains),
+/// allowing an optional trailing semicolon in statement position.
+fn is_block_ended_if(expr: &Expr) -> bool {
+    match expr {
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => match else_branch {
+            Some(eb) => matches!(eb.as_ref(), Expr::Block(_)) || is_block_ended_if(eb),
+            None => matches!(then_branch.as_ref(), Expr::Block(_)),
+        },
+        _ => false,
     }
 }

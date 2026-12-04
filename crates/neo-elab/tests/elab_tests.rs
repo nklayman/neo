@@ -1573,3 +1573,94 @@ module Top(clk: Clock(reset: sync)) {
     };
     assert_eq!(count("Top"), 2, "{sv}");
 }
+
+#[test]
+fn for_loops_ranges_and_module_if_elaborate_with_unique_instances() {
+    let design = elaborate_ok(
+        r#"
+module FullAdder(t: Timing) {
+  input a(t): Bits(1),
+  input b(t): Bits(1),
+  input cin(t): Bits(1),
+  output sum(t): Bits(1),
+  output cout(t): Bits(1),
+} {
+  assign sum = (a ^ b) ^ cin;
+  assign cout = (a & b) | (cin & (a ^ b));
+}
+
+module RippleAdder(w: Pos, invert_out: Bool, t: Timing) {
+  input a(t): Bits(w),
+  input b(t): Bits(w),
+  input cin(t): Bits(1),
+  output sum(t): Bits(w),
+  output cout(t): Bits(1),
+} {
+  logic carry(t): Array(Bits(1), w + 1);
+  logic raw_sum(t): Bits(w);
+  assign carry[0] = cin;
+  let bits = 0..w;
+  for i in bits {
+    mod fa = FullAdder(t);
+    assign fa.a = a{i};
+    assign fa.b = b{i};
+    assign fa.cin = carry[i];
+    assign raw_sum{i} = fa.sum;
+    assign carry[i + 1] = fa.cout;
+  }
+  assign cout = carry[w];
+  if invert_out {
+    assign sum = ~raw_sum;
+  } else {
+    assign sum = raw_sum;
+  }
+}
+
+@top
+module Top(clk: Clock) {
+  input a(Dynamic(clk)): Bits(4),
+  input b(Dynamic(clk)): Bits(4),
+  input cin(Dynamic(clk)): Bits(1),
+  output sum(Dynamic(clk)): Bits(4),
+  output inv_sum(Dynamic(clk)): Bits(4),
+  output cout(Dynamic(clk)): Bits(1),
+  output reg pipe(Dynamic(clk)): Array(Bits(1), 4),
+} {
+  mod add_norm = RippleAdder(4, false, Dynamic(clk));
+  mod add_inv = RippleAdder(4, true, Dynamic(clk));
+  assign {
+    add_norm.a = a;
+    add_norm.b = b;
+    add_norm.cin = cin;
+    sum = add_norm.sum;
+    cout = add_norm.cout;
+    add_inv.a = a;
+    add_inv.b = b;
+    add_inv.cin = cin;
+    inv_sum = add_inv.sum;
+  }
+  seq clk {
+    for i in 0..4 {
+      pipe[i] = add_norm.sum{i};
+    }
+  }
+}
+"#,
+    );
+    let (sv, _, _) = assert_full_pipeline(&design);
+    let adder = design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "RippleAdder")
+        .expect("RippleAdder module");
+    assert_eq!(adder.instances.len(), 4, "expected 4 FullAdder instances");
+    let unique_inst_names: std::collections::HashSet<_> =
+        adder.instances.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        unique_inst_names.len(),
+        4,
+        "FullAdder instances in loop must have unique names: {:?}",
+        adder.instances.iter().map(|i| &i.name).collect::<Vec<_>>()
+    );
+    assert!(sv.contains("FullAdder"), "{sv}");
+}

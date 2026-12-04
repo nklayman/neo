@@ -594,13 +594,17 @@ impl Checker<'_> {
                 a_field.name.clone(),
             );
             if a_intf.field_is_assignable(a_field) {
-                paths.push(a_path.clone());
-                self.record_comb_dep(a_path, vec![b_path], call_span);
+                let stamped_a = self.stamp_path(&a_path);
+                let stamped_b = self.stamp_path(&b_path);
+                paths.push(stamped_a.clone());
+                self.record_comb_dep(stamped_a, vec![stamped_b], call_span);
             } else if let Some(b_field) = b_intf.fields.get(field_name)
                 && b_intf.field_is_assignable(b_field)
             {
-                paths.push(b_path.clone());
-                self.record_comb_dep(b_path, vec![a_path], call_span);
+                let stamped_a = self.stamp_path(&a_path);
+                let stamped_b = self.stamp_path(&b_path);
+                paths.push(stamped_b.clone());
+                self.record_comb_dep(stamped_b, vec![stamped_a], call_span);
             }
         }
 

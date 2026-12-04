@@ -43,11 +43,12 @@ impl fmt::Display for TokenKind {
     }
 }
 
-/// The 24 reserved keywords of Neo.
+/// The reserved keywords of Neo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Keyword {
     If,
     Else,
+    For,
     Module,
     Input,
     Output,
@@ -78,6 +79,7 @@ impl Keyword {
     pub const ALL: &'static [Self] = &[
         Self::If,
         Self::Else,
+        Self::For,
         Self::Module,
         Self::Input,
         Self::Output,
@@ -107,6 +109,7 @@ impl Keyword {
         match s {
             "if" => Some(Self::If),
             "else" => Some(Self::Else),
+            "for" => Some(Self::For),
             "module" => Some(Self::Module),
             "input" => Some(Self::Input),
             "output" => Some(Self::Output),
@@ -138,6 +141,7 @@ impl Keyword {
         match self {
             Self::If => "if",
             Self::Else => "else",
+            Self::For => "for",
             Self::Module => "module",
             Self::Input => "input",
             Self::Output => "output",
@@ -171,10 +175,12 @@ impl fmt::Display for Keyword {
     }
 }
 
-/// The 23 operators of Neo.
+/// The binary and unary operators of Neo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operator {
     Assign,
+    Range,
+    RangeInclusive,
     Plus,
     Minus,
     Mul,
@@ -203,6 +209,8 @@ impl Operator {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Assign => "=",
+            Self::Range => "..",
+            Self::RangeInclusive => "..=",
             Self::Plus => "+",
             Self::Minus => "-",
             Self::Mul => "*",

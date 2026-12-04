@@ -597,6 +597,11 @@ pub struct LogicFnVal {
 pub enum Val {
     UInt(i128),
     Bool(bool),
+    Range {
+        start: i128,
+        end: i128,
+        inclusive: bool,
+    },
     /// A timing value and the clock it is on.
     Timing(Option<ElabClock>),
     /// A compile-time clock of the current module.

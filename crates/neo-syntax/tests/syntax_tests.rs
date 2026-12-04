@@ -1064,3 +1064,73 @@ module M(w: Pos) {
                 if id.name == "zextend" && matches!(b.as_ref(), Expr::Number { value: 0, width: Some(_), .. }))
     ));
 }
+
+#[test]
+fn for_loops_ranges_and_module_if_parse_cleanly() {
+    let src = r#"
+module LoopSyntax(n: Pos, flag: Bool, t: Timing) {
+  input in(t): Array(Bits(8), n),
+  output out(t): Array(Bits(8), n),
+} {
+  let r = 0..n - 1;
+  let r_inc = 0..=n - 1;
+  if flag {
+    for i in 0..n {
+      assign out[i] = in[i];
+    }
+  } else if n > 1 {
+    for i in r {
+      assign out[i] = in[i];
+    }
+    assign out[n - 1] = in[n - 1];
+  } else {
+    assign {
+      for i in r_inc {
+        out[i] = in[i];
+      }
+    }
+  }
+}
+"#;
+    let parsed = parse_file(FileId(1), src);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let TopLevelItem::Module(m) = &parsed.ast.items[0] else {
+        panic!("expected module");
+    };
+    assert_eq!(m.body.stmts.len(), 3);
+    assert!(matches!(
+        &m.body.stmts[0],
+        Stmt::Let {
+            expr: Expr::Range { inclusive: false, .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &m.body.stmts[1],
+        Stmt::Let {
+            expr: Expr::Range { inclusive: true, .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &m.body.stmts[2],
+        Stmt::ExprStmt {
+            expr: Expr::If { .. },
+            ..
+        }
+    ));
+
+    // Chained or comparison-mixed ranges require explicit parentheses.
+    let bad = parse_file(FileId(2), "module B() {} { let x = 0..1..2; }");
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|d| d.code == "ambiguous_operator_precedence"),
+        "expected ambiguous precedence on `0..1..2`: {:?}",
+        bad.diagnostics
+    );
+}
