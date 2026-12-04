@@ -5,7 +5,7 @@ A `union` (tagged union) holds exactly one of several named variants, each of wh
 ## Defining a Union
 
 ```neo
-union MemReq(addr_w: Pos, data_w: Pos) {
+union MemReq(addr_w: UInt, data_w: UInt) {
   Read(Bits(addr_w)),
   Write(Tuple(Bits(addr_w), Bits(data_w))),
   Fence, // Payload-less variant

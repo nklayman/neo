@@ -57,7 +57,7 @@ Generate-loop collisions, reset discipline, handshakes, and clock domains usuall
 Strided bank swizzling works for every power of two (`2, 4, 8, 16, 32, …`), so typical tests never trip it. Whenever `n` is a multiple of 3, two different iterations short-circuit onto the same output slot. Neo checks the loop symbolically across all `n` and hands back the colliding iterations.
 
 ```neo
-module BankSwizzle(T: LogicType, n: Pos, t: Timing)
+module BankSwizzle(T: LogicType, n: UInt, t: Timing)
 where n >= 2 {
   input inp(t): Array(T, n);
   output out(t): Array(T, n);

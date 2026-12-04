@@ -10,7 +10,7 @@ Neo does not check that a module computes the right result. Use simulation or fo
 
 ### 1. Parameter Constraints & Arithmetic
 
-- `UInt` parameters are assumed `>= 0`; `Pos` parameters are assumed `>= 1` inside the declaration and checked `>= 1` at every call site.
+- `UInt` parameters are assumed `>= 0` inside the declaration and checked `>= 0` at every call site.
 - `where` clauses are assumed inside the declaration and checked at every instantiation. A `where` clause that no parameter values can satisfy is an error.
 - `UInt` subtraction checks `a >= b` (no underflow); `/` and `%` check `b >= 1` (no division by zero).
 - `clog2(n)` requires `n >= 1` and automatically proves standard width properties (such as `n <= 2^clog2(n)`).

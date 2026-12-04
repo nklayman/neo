@@ -9,7 +9,7 @@ pub enum AluOp {
   Sar = 7,
 }
 
-pub struct AluReq(w: Pos)
+pub struct AluReq(w: UInt)
   where w >= 4 {
   op: AluOp,
   a: Int(w),
@@ -17,7 +17,7 @@ pub struct AluReq(w: Pos)
   shamt: Bits(clog2(w)),
 }
 
-pub struct AluResp(w: Pos) {
+pub struct AluResp(w: UInt) {
   result: Int(w),
   zero: Bits(1),
   lt_signed: Bits(1),
@@ -26,7 +26,7 @@ pub struct AluResp(w: Pos) {
 // 2-stage cycle-accurate pipelined ALU:
 // - Stage 1 (t -> t + 1): compute arithmetic/logic result and signed comparison.
 // - Stage 2 (t + 1 -> t + 2): compute zero flag and register final response.
-pub module PipelinedAlu(w: Pos, t: Timing)
+pub module PipelinedAlu(w: UInt, t: Timing)
   where w >= 4 {
   input req(t): AluReq(w);
   output resp(t + 2): AluResp(w);

@@ -8,7 +8,7 @@ Neo has no implicit clock. Every register names the clock it runs on, and a pure
 
 ## Clocks
 
-`Clock` is a compile-time type, like `UInt`, `Pos`, `Bool`, `LogicType`, and `Timing`. A `Clock` value identifies a clock domain. It is not a logic type: it can't be used in expressions, stored in a `logic`, or read as data.
+`Clock` is a compile-time type, like `UInt`, `Bool`, `LogicType`, and `Timing`. A `Clock` value identifies a clock domain. It is not a logic type: it can't be used in expressions, stored in a `logic`, or read as data.
 
 A clock comes from:
 

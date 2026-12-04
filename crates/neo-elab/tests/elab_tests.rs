@@ -581,7 +581,7 @@ module RevBits(t: Timing) {
 fn specialization_deduplication_and_mangling() {
     let design = elaborate_ok(
         r#"
-module Inc(t: Timing, w: Pos) {
+module Inc(t: Timing, w: UInt) where w >= 1 {
   input x(t): Int(w);
   output y(t): Int(w);
 } {
@@ -677,7 +677,7 @@ module Helper(t: Timing) {
     let (_ws, prog, checked) = load_and_check_single(
         r#"
 @top
-module ParamTop(t: Timing, w: Pos) {
+module ParamTop(t: Timing, w: UInt) {
   input a(t): Int(w);
   output out(t): Int(w);
 } {
@@ -707,14 +707,14 @@ module ParamTop(t: Timing, w: Pos) {
 fn advanced_features_custom_clock_getters_compile_time_if_and_bitstrings() {
     let design = elaborate_ok(
         r#"
-struct Word(w: Pos) {
+struct Word(w: UInt) where w >= 1 {
   lo: Int(w),
   hi: Int(w),
   get sum: Int(w) => lo + hi,
   get sum_plus_one: Int(w) => sum + (1).toInt(w),
 }
 
-module CondAdd(t: Timing, w: Pos, add_one: Bool) {
+module CondAdd(t: Timing, w: UInt, add_one: Bool) where w >= 1 {
   input x(t): Int(w);
   output y(t): Int(w);
 } {
@@ -781,14 +781,14 @@ module Advanced(t: Timing, clk: Clock) {
 }
 
 // =============================================================================
-// 12. Q1 (`UInt` >= 0 and `Pos` >= 1) and Q3 (strict 2-state bit-string rejection)
+// 12. Q1 (`UInt` >= 0 + `where`) and Q3 (strict 2-state bit-string rejection)
 // =============================================================================
 
 #[test]
 fn uint_and_pos_parameter_specialization() {
     let design = elaborate_ok(
         r#"
-module ZeroOrMore(t: Timing, pad: UInt, w: Pos) {
+module ZeroOrMore(t: Timing, pad: UInt, w: UInt) where w >= 1 {
   input x(t): Bits(w);
   output y(t): Bits(w + pad);
 } {
@@ -867,7 +867,7 @@ module BadBits(t: Timing) {
 fn top_module_name_reserved_against_specialized_child() {
     let design = elaborate_ok(
         r#"
-module Adder(t: Timing, w: Pos) {
+module Adder(t: Timing, w: UInt) {
   input a(t): Int(w);
   input b(t): Int(w);
   output s(t): Int(w);
@@ -1064,7 +1064,7 @@ module Rec(t: Timing) {
 #[test]
 fn max_elab_depth_detected_cleanly() {
     let inf_src = r#"
-module Inf(t: Timing, n: Pos) {
+module Inf(t: Timing, n: UInt) {
   input x(t): Int(8);
   output y(t): Int(8);
 } {
@@ -1538,7 +1538,7 @@ module Top(clk_a: Clock, clk_b: Clock) {
 fn reg_cycles_elaborates_one_register_per_cycle() {
     let design = elaborate_ok(
         r#"
-module Delay(n: Pos, t: Timing) {
+module Delay(n: UInt, t: Timing) where n >= 1 {
   input a(t): Int(8);
   output y(t + n): Int(8);
 } {
@@ -1589,7 +1589,7 @@ module FullAdder(t: Timing) {
   assign cout = (a & b) | (cin & (a ^ b));
 }
 
-module RippleAdder(w: Pos, invert_out: Bool, t: Timing) {
+module RippleAdder(w: UInt, invert_out: Bool, t: Timing) {
   input a(t): Bits(w);
   input b(t): Bits(w);
   input cin(t): Bits(1);
@@ -1669,7 +1669,7 @@ module Top(clk: Clock) {
 fn elaborate_module_and_interface_io_let_bindings() {
     let design = elaborate_ok(
         r#"
-interface StrbBus(w: Pos, t: Timing) {
+interface StrbBus(w: UInt, t: Timing) {
   let strb_w = (w + 7) / 8;
   output data(t): Bits(w);
   output strb(t): Bits(strb_w);

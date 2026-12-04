@@ -11,12 +11,13 @@
 `arr[i]` takes a compile-time index. Neo proves `i < len` for every valid parameter value:
 
 ```neo
-module LastElement(T: LogicType, len: Pos, t: Timing) {
+module LastElement(T: LogicType, len: UInt, t: Timing)
+where len >= 1 {
   input data(t): Array(T, len);
   output last(t): T;
 } {
-  // Because `len` is `Pos` (>= 1), Neo proves `len - 1` cannot underflow
-  // and `0 <= len - 1 < len`.
+  // Because `where len >= 1` guarantees `len` is non-zero, Neo proves `len - 1`
+  // cannot underflow and `0 <= len - 1 < len`.
   assign last = data[len - 1];
 }
 ```
@@ -28,7 +29,8 @@ You can also assign individual elements with `arr[i] = ...`, as long as no eleme
 To pick an element using a hardware signal, use `.select(idx)`, which builds a multiplexer:
 
 ```neo
-module Mux(T: LogicType, len: Pos, t: Timing) {
+module Mux(T: LogicType, len: UInt, t: Timing)
+where len >= 1 {
   input table(t): Array(T, len);
   input idx(t): Bits(clog2(len));
   output out(t): T;
@@ -45,7 +47,7 @@ module Mux(T: LogicType, len: Pos, t: Timing) {
 `.map(fn)` applies a [logic function](/guide/parameterization#logic-functions) to every element and returns a new array:
 
 ```neo
-module IncrementAll(len: Pos, t: Timing) {
+module IncrementAll(len: UInt, t: Timing) {
   input xs(t): Array(Int(16), len);
   output ys(t): Array(Int(16), len);
 } {

@@ -875,7 +875,7 @@ mod tests {
 
         pg.set_file(
             "/helper.neo",
-            "pub module Pass(w: Pos, t: Timing) {\n  input x(t): Bits(w);\n  output y(t): Bits(w);\n} {\n  assign y = x;\n}\n",
+            "pub module Pass(w: UInt, t: Timing) {\n  input x(t): Bits(w);\n  output y(t): Bits(w);\n} {\n  assign y = x;\n}\n",
         );
 
         let main_src = concat!(

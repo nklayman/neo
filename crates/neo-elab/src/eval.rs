@@ -354,15 +354,6 @@ impl<'a> Elaborator<'a> {
                     ),
                 );
             }
-            ("Pos", CallArg::UInt(n)) if *n < 1 => {
-                self.emit_error(
-                    "elab_invalid_param",
-                    span,
-                    format!(
-                        "Parameter `{param_name}` of type `Pos` must be >= 1, got `{n}`."
-                    ),
-                );
-            }
             _ => {}
         }
     }

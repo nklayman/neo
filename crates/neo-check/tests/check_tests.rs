@@ -122,7 +122,7 @@ fn collect_neo_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn where_invariant_pass_and_fail() {
     let ok = check_single(
         r#"
-module AddWidths(a: Pos, b: Pos, total: Pos)
+module AddWidths(a: UInt, b: UInt, total: UInt)
   where total == a + b {
   input x: Bits(a);
   input y: Bits(b);
@@ -141,7 +141,7 @@ module Top() {} {
 
     let fail = check_single(
         r#"
-module AddWidths(a: Pos, b: Pos, total: Pos)
+module AddWidths(a: UInt, b: UInt, total: UInt)
   where total == a + b {
   input x: Bits(a);
   input y: Bits(b);
@@ -167,14 +167,14 @@ module Top() {} {
 fn where_assumptions_do_not_leak_between_declarations() {
     let checked = check_single(
         r#"
-module First(n: Pos) where n >= 16 {
+module First(n: UInt) where n >= 16 {
   input a: Bits(n);
   output b: Bits(16);
 } {
   assign b = a{15:0};
 }
 
-module Second(n: Pos) {
+module Second(n: UInt) {
   input a: Bits(n);
   output b: Bits(16);
 } {
@@ -197,7 +197,7 @@ module Second(n: Pos) {
 fn array_bounds_pass_and_fail() {
     let ok = check_single(
         r#"
-module ArrOk(len: Pos) where len >= 4 {
+module ArrOk(len: UInt) where len >= 4 {
   input x: Int(8);
   output y: Int(8);
 } {
@@ -607,7 +607,7 @@ module Trunc() {
 
     let sym_trunc = check_single(
         r#"
-module SymTrunc(w: Pos) {
+module SymTrunc(w: UInt) {
   output out: Int(w);
 } {
   assign out = 255#w;
@@ -622,7 +622,7 @@ module SymTrunc(w: Pos) {
 
     let sym_trunc_ok = check_single(
         r#"
-module SymTruncOk(w: Pos) where w >= 8 {
+module SymTruncOk(w: UInt) where w >= 8 {
   output out: Int(w);
 } {
   assign out = 255#w;
@@ -636,18 +636,18 @@ module SymTruncOk(w: Pos) where w >= 8 {
     );
 
     // `toInt` / `toBits` of a symbolic value must be proven to fit for every parameter value.
-    let conversion = |params: &str, value: &str, method: &str, ty: &str, width: &str| {
+    let conversion = |sig: &str, value: &str, method: &str, ty: &str, width: &str| {
         check_single(&format!(
-            "module M({params}) {{\n  output out: {ty}({width});\n}} {{\n  assign out = {value}.{method}({width});\n}}\n"
+            "module M{sig} {{\n  output out: {ty}({width});\n}} {{\n  assign out = {value}.{method}({width});\n}}\n"
         ))
     };
     for (method, ty) in [("toInt", "Int"), ("toBits", "Bits")] {
-        for (params, value, width) in [
-            ("n: UInt, w: Pos", "n", "w"),
-            ("n: Pos", "n", "clog2(n)"),
-            ("n: UInt", "n", "8"),
+        for (sig, value, width) in [
+            ("(n: UInt, w: UInt) where w >= 1", "n", "w"),
+            ("(n: UInt) where n >= 1", "n", "clog2(n)"),
+            ("(n: UInt)", "n", "8"),
         ] {
-            let res = conversion(params, value, method, ty, width);
+            let res = conversion(sig, value, method, ty, width);
             assert_eq!(
                 error_codes(&res),
                 vec!["possible_truncated_constant"],
@@ -655,13 +655,13 @@ module SymTruncOk(w: Pos) where w >= 8 {
                 res.diagnostics
             );
         }
-        for (params, value, width) in [
-            ("n: UInt", "n", "clog2(n + 1)"),
-            ("n: Pos", "(n - 1)", "clog2(n)"),
-            ("n: UInt", "n", "n"),
-            ("w: Pos", "1", "w"),
+        for (sig, value, width) in [
+            ("(n: UInt)", "n", "clog2(n + 1)"),
+            ("(n: UInt) where n >= 1", "(n - 1)", "clog2(n)"),
+            ("(n: UInt)", "n", "n"),
+            ("(w: UInt) where w >= 1", "1", "w"),
         ] {
-            let res = conversion(params, value, method, ty, width);
+            let res = conversion(sig, value, method, ty, width);
             assert!(
                 error_codes(&res).is_empty(),
                 "{value}.{method}({width}): {:?}",
@@ -903,14 +903,14 @@ struct Bad {
 fn solver_unknown_emits_error_on_tiny_rlimit() {
     // Non-linear Fermat-style invariant with rlimit=1 triggers Z3 Unknown.
     let src = r#"
-module Hard(a: Pos, b: Pos, c: Pos)
-  where a * a * a + b * b * b != c * c * c {
+module Hard(a: UInt, b: UInt, c: UInt)
+  where a >= 1, b >= 1, c >= 1, a * a * a + b * b * b != c * c * c {
   output out: Bits(1);
 } {
   assign out = 0;
 }
 
-module Caller(x: Pos, y: Pos, z: Pos) {} {
+module Caller(x: UInt, y: UInt, z: UInt) where x >= 1, y >= 1, z >= 1 {} {
   mod h = Hard(x, y, z);
 }
 "#;
@@ -980,7 +980,7 @@ union TagOnly { X, Y, Z }
 union Mixed(w: UInt) { A, B(Bits(w)), C(Int(8)) }
 struct Rec { a: Bits(3), b: Int(5) }
 
-module WidthCheck(w: Pos) where w == 12 {
+module WidthCheck(w: UInt) where w == 12 {
   output e1: Bits(SingleZero.width);
   output e2: Bits(ThreeVals.width);
   output u1: Bits(SingleVariant.width);
@@ -1059,11 +1059,11 @@ module M(t: Timing) {
 }
 
 // =============================================================================
-// 13. Q1 (`UInt` >= 0, `Pos` >= 1, checked arithmetic, consumer bounds) & Q3 (2-state)
+// 13. Q1 (`UInt` >= 0 + `where`, checked arithmetic, consumer bounds) & Q3 (2-state)
 // =============================================================================
 
 #[test]
-fn uint_allows_zero_pos_rejects_zero_and_nat_is_unknown_parameter_type() {
+fn uint_allows_zero_where_rejects_zero_and_legacy_int_types_are_unknown() {
     // `UInt` allows 0, zero-based array indexing with `where x < n`, `0#0`, `Bits(0)`, `Array(T, 0)`
     let ok = check_single(
         r#"
@@ -1082,7 +1082,7 @@ module Indexed(n: UInt, x: UInt) where x < n {
   assign out = arr[x];
 }
 
-module PosTarget(p: Pos) {
+module PosTarget(p: UInt) where p >= 1 {
   output out: Bits(p);
 } {
   assign out = 0#p;
@@ -1098,10 +1098,10 @@ module Top() {} {
     );
     assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
 
-    // `Pos` rejects 0 at call sites
+    // `where p >= 1` rejects 0 at call sites
     let pos_zero = check_single(
         r#"
-module PosTarget(p: Pos) {
+module PosTarget(p: UInt) where p >= 1 {
   output out: Bits(p);
 } {
   assign out = 0#p;
@@ -1119,10 +1119,10 @@ module Top() {} {
         pos_zero.diagnostics
     );
 
-    // Passing unconstrained `UInt` to `Pos` is rejected
+    // Passing unconstrained `UInt` to `where p >= 1` is rejected
     let uint_to_pos = check_single(
         r#"
-module PosTarget(p: Pos) {
+module PosTarget(p: UInt) where p >= 1 {
   output out: Bits(p);
 } {
   assign out = 0#p;
@@ -1139,21 +1139,17 @@ module Caller(u: UInt) {} {
         uint_to_pos.diagnostics
     );
 
-    // `Nat` is no longer a valid parameter type
-    let nat_rejected = check_single(
-        r#"
-module Legacy(w: Nat) {
-  output out: Bits(w);
-} {
-  assign out = 0#w;
-}
-"#,
-    );
-    assert!(
-        error_codes(&nat_rejected).contains(&"unknown_parameter_type"),
-        "{:?}",
-        nat_rejected.diagnostics
-    );
+    // `Nat` and `Pos` are no longer valid parameter types
+    for legacy in ["Nat", "Pos"] {
+        let rejected = check_single(&format!(
+            "module Legacy(w: {legacy}) {{\n  output out: Bits(w);\n}} {{\n  assign out = 0#w;\n}}\n"
+        ));
+        assert!(
+            error_codes(&rejected).contains(&"unknown_parameter_type"),
+            "{legacy}: {:?}",
+            rejected.diagnostics
+        );
+    }
 }
 
 #[test]
@@ -1176,17 +1172,9 @@ module Foo(n: UInt) {
         underflow.diagnostics
     );
 
-    // `n: Pos` (and `n: UInt` with `where n >= 1`) allows `n - 1`
+    // `n: UInt` with `where n >= 1` allows `n - 1`
     let pos_sub_ok = check_single(
         r#"
-module FooPos(n: Pos) {
-  output dummy: Bits(1);
-} {
-  logic a: Array(Int(8), n);
-  assign a[n - 1] = 0#8;
-  assign dummy = 0;
-}
-
 module FooWhere(n: UInt) where n >= 1 {
   output dummy: Bits(1);
 } {
@@ -1220,10 +1208,10 @@ module DivBad(a: UInt, b: UInt) {
         .count();
     assert!(div_zero_count >= 2, "{:?}", div_zero.diagnostics);
 
-    // Division and modulo by `Pos` succeed
+    // Division and modulo by `b >= 1` succeed
     let div_pos_ok = check_single(
         r#"
-module DivOk(a: UInt, b: Pos) {
+module DivOk(a: UInt, b: UInt) where b >= 1 {
   output x: Bits(a / b);
   output y: Bits(a % b);
 } {
@@ -1241,7 +1229,7 @@ module DivOk(a: UInt, b: Pos) {
 
 #[test]
 fn clog2_repeat_and_array_select_consumer_bounds() {
-    // `clog2(0)` and `clog2(unconstrained UInt)` are rejected; `clog2(Pos)` succeeds
+    // `clog2(0)` and `clog2(unconstrained UInt)` are rejected; `clog2` with `where n >= 1` succeeds
     let clog2_zero = check_single(
         r#"
 module ClogZero() {
@@ -1274,7 +1262,7 @@ module ClogUInt(n: UInt) {
 
     let clog2_pos_ok = check_single(
         r#"
-module ClogPos(n: Pos) {
+module ClogPos(n: UInt) where n >= 1 {
   output x: Bits(clog2(n));
 } {
   assign x = 0#(clog2(n));
@@ -1940,7 +1928,7 @@ module Sub(t: Timing) {
 }
 
 @top
-module Top(w: Pos, clk_a: Clock) {
+module Top(w: UInt, clk_a: Clock) {
   input x(Dynamic(clk_a)): Int(8);
   input p: Pair;
   output y(Dynamic(clk_a)): Int(8);
@@ -1983,16 +1971,16 @@ module Top(w: Pos, clk_a: Clock) {
         "expected Dynamic(clk_a) and width: 8 in hover detail, got: {x_hover:?}"
     );
 
-    // 2. Verify hover on `Pos` param `w`.
-    let w_decl_offset = src.find("module Top(w: Pos").unwrap() + "module Top(".len();
+    // 2. Verify hover on `UInt` param `w`.
+    let w_decl_offset = src.find("module Top(w: UInt").unwrap() + "module Top(".len();
     let w_hover = checked
         .hovers
         .iter()
         .find(|h| h.span.start <= w_decl_offset && w_decl_offset < h.span.end)
         .expect("hover on `w`");
     assert!(
-        w_hover.title.contains("w: Pos"),
-        "expected `w: Pos`, got: {w_hover:?}"
+        w_hover.title.contains("w: UInt"),
+        "expected `w: UInt`, got: {w_hover:?}"
     );
 
     // 3. Verify hover on `t_a` includes `clk_a`.
@@ -2056,7 +2044,7 @@ fn reversed_bit_select_passes_and_out_of_bounds_fails() {
     // plus reversed LHS bit-selects and symbolic bounds.
     let ok = check_single(
         r#"
-module RevSelectOk(t: Timing, w: Pos) where w >= 8 {
+module RevSelectOk(t: Timing, w: UInt) where w >= 8 {
   input xi(t): Int(8);
   input xb(t): Bits(8);
   input xs(t): Int(w);
@@ -2458,7 +2446,7 @@ module Top() {} {
     // 5. Parameterized recursive module (`G(w) -> G(w + 1)`)
     let param_mod = check_single(
         r#"
-module G(w: Pos) {
+module G(w: UInt) {
   output out: Bits(w);
 } {
   mod sub = G(w + 1);
@@ -2494,7 +2482,7 @@ module B() {} {
 fn contradictory_where_clause_emits_unsatisfiable_where_clause() {
     let checked = check_single(
         r#"
-module Impossible(w: Pos)
+module Impossible(w: UInt)
   where w > 10, w < 5 {
   input a: Bits(w);
   output b: Bits(16);
@@ -2589,7 +2577,7 @@ fn symbolic_hovers_and_diagnostics_use_clean_neo_formatting() {
     // 1. Parameterized array module: hovers must display clean Neo syntax without Z3 `!0`
     //    suffixes, SMT-LIB2 s-expressions, `T#0`, or `__generic_width_0`.
     let ok_src = r#"
-module RegFile(T: LogicType, len: Pos, t: Timing) where len >= 2 {
+module RegFile(T: LogicType, len: UInt, t: Timing) where len >= 2 {
   input raddr(t): Bits(clog2(len));
   output rdata(t): T;
 } {
@@ -2653,14 +2641,14 @@ module RegFile(T: LogicType, len: Pos, t: Timing) where len >= 2 {
     // 2. Compiler diagnostics: type mismatch, `where` invariant failure, and timing mismatch
     //    must all render clean symbolic expressions, generic names, and trigger names.
     let err_src = r#"
-module NeedsWide(w: Pos, clk: Clock) where w >= 8 {
+module NeedsWide(w: UInt, clk: Clock) where w >= 8 {
   input x(Dynamic(clk)): Bits(w);
   output y(Dynamic(clk)): Bits(w);
 } {
   assign y = x;
 }
 
-module BadDiag(T: LogicType, len: Pos, t: Timing) where len >= 2 {
+module BadDiag(T: LogicType, len: UInt, t: Timing) where len >= 2 {
   input raddr(t): Bits(clog2(len));
   input wide_in(t): Bits(len);
   input a(t): T;
@@ -2843,7 +2831,7 @@ module CaptureContainmentOk(t: Timing) {
 fn sized_literal_postfix_methods_typecheck() {
     let checked = check_single(
         r#"
-module LitPostfix(w: Pos, t: Timing) {
+module LitPostfix(w: UInt, t: Timing) {
   output a(t): Int(16);
   output b(t): Int(8);
   output c(t): Bits(4);
@@ -3029,7 +3017,7 @@ module CasePatternCdc(clk_a: Clock, clk_b: Clock) {
 fn clog2_symbolic_bounds_and_doubling_proven() {
     let checked = check_single(
         r#"
-module Clog2Proofs(n: Pos, m: Pos)
+module Clog2Proofs(n: UInt, m: UInt)
   where n >= 4, m >= n {
   input idx: Bits(clog2(n));
   input wide_in: Bits(clog2(n) + 1);
@@ -3139,7 +3127,7 @@ module NestedGeneric(t: Timing) {
 
     let bad = check_single(
         r#"
-struct Grow(n: Pos) {
+struct Grow(n: UInt) {
   x: Bits(n),
   next: Grow(n + 1),
 }
@@ -3476,8 +3464,8 @@ module Last(T: LogicType, len: UInt, t: Timing) {
     // 2. Multi-parameter out-of-bounds bit-select with off-by-one `where` clause.
     let slice = check_single(
         r#"
-module SliceHigh(w: Pos, lo: UInt, t: Timing)
-where lo <= w {
+module SliceHigh(w: UInt, lo: UInt, t: Timing)
+where w >= 1, lo <= w {
   input x(t): Bits(w);
   output y(t): Bits(w - lo);
 } {
@@ -3501,7 +3489,7 @@ where lo <= w {
     // 3. Generic `LogicType` `.width` mismatch on `castTo`.
     let cast = check_single(
         r#"
-module Pack(T: LogicType, w: Pos, t: Timing) {
+module Pack(T: LogicType, w: UInt, t: Timing) {
   input x(t): T;
   output y(t): Bits(w);
 } {
@@ -3551,7 +3539,7 @@ module Pipe(stages: UInt, t: Timing) {
     // 5. Symbolic `multi_assignment` overlap (`arr[i]` and `arr[j]`).
     let multi = check_single(
         r#"
-module WriteArr(n: Pos, i: UInt, j: UInt, t: Timing)
+module WriteArr(n: UInt, i: UInt, j: UInt, t: Timing)
 where i < n, j < n {
   input a(t): Bits(8);
   input b(t): Bits(8);
@@ -3579,7 +3567,7 @@ where i < n, j < n {
     // 6. Symbolic `where` invariant failure at instantiation site.
     let inv = check_single(
         r#"
-module Alu(w: Pos, t: Timing)
+module Alu(w: UInt, t: Timing)
 where w >= 4 {
   input x(t): Bits(w);
   output y(t): Bits(w);
@@ -3587,7 +3575,7 @@ where w >= 4 {
   assign y = x;
 }
 
-module Caller(w: Pos, t: Timing) {
+module Caller(w: UInt, t: Timing) {
   input x(t): Bits(w);
   output y(t): Bits(w);
 } {
@@ -3638,7 +3626,7 @@ module Flagged(empty: Bool, t: Timing) {
     // 8. Purely concrete failure inside a parameterized module must NOT emit unrelated parameter notes.
     let concrete = check_single(
         r#"
-module Concrete(w: Pos, t: Timing) {
+module Concrete(w: UInt, t: Timing) {
   input a(t): Bits(8);
   output b(t): Bits(4);
 } {
@@ -3943,7 +3931,7 @@ module M(t: Timing, clk: Clock) {
 fn hir_records_clock_ports_and_shared_where_clocks() {
     let checked = check_single(
         r#"
-module M(clk: Clock, ta: Timing, n: Pos, tb: Timing, tc: Timing)
+module M(clk: Clock, ta: Timing, n: UInt, tb: Timing, tc: Timing)
 where tb.clock == ta.clock, tc.clock == clk {
   input a(ta): Bits(1);
 } {}
@@ -4576,7 +4564,7 @@ module M(clk: Clock) {
 fn reg_cycles_advances_timing_by_cycles() {
     let ok = check_single(
         r#"
-module M(n: Pos, t: Timing, clk: Clock) {
+module M(n: UInt, t: Timing, clk: Clock) where n >= 1 {
   input a(t): Int(8);
   input d(Dynamic(clk)): Int(8);
   output two(t + 2): Int(8);
@@ -4614,7 +4602,8 @@ module M(n: Pos, t: Timing, clk: Clock) {
 fn for_loop_valid_patterns_and_range_values() {
     let ok = check_single(
         r#"
-module ForValid(n: Pos, m: Pos, k: UInt, flag: Bool, clk: Clock, t: Timing) {
+module ForValid(n: UInt, m: UInt, k: UInt, flag: Bool, clk: Clock, t: Timing)
+where n >= 1, m >= 1 {
   input inp(t): Array(Bits(8), n);
   input mat(t): Array(Array(Bits(8), n), m);
   input dyn_in(Dynamic(clk)): Array(Int(8), n);
@@ -4692,7 +4681,7 @@ fn for_loop_cross_iteration_and_post_loop_conflicts_rejected() {
     // 1. Scalar assigned in loop with N >= 2 -> multi_assignment with counterexample `i`, `i'`.
     let scalar_dup = check_single(
         r#"
-module BadScalar(n: Pos, t: Timing) where n >= 2 {
+module BadScalar(n: UInt, t: Timing) where n >= 2 {
   input inp(t): Array(Bits(8), n);
   output x(t): Bits(8);
 } {
@@ -4715,7 +4704,7 @@ module BadScalar(n: Pos, t: Timing) where n >= 2 {
     // 2. Adjacent indices `arr[i]` and `arr[i + 1]` overlap across iterations.
     let adj_dup = check_single(
         r#"
-module BadAdj(n: Pos, t: Timing) where n >= 2 {
+module BadAdj(n: UInt, t: Timing) where n >= 2 {
   input inp(t): Array(Bits(8), n);
   output arr(t): Array(Bits(8), n + 1);
 } {
@@ -4731,7 +4720,7 @@ module BadAdj(n: Pos, t: Timing) where n >= 2 {
     // 3. Nested loop collision when stride `k` can be < `n`.
     let nested_dup = check_single(
         r#"
-module BadNested(m: Pos, n: Pos, k: Pos, t: Timing) where m >= 2, n >= 2 {
+module BadNested(m: UInt, n: UInt, k: UInt, t: Timing) where m >= 2, n >= 2, k >= 1 {
   input inp(t): Bits(8);
   output arr(t): Array(Bits(8), m * k + n);
 } {
@@ -4748,7 +4737,7 @@ module BadNested(m: Pos, n: Pos, k: Pos, t: Timing) where m >= 2, n >= 2 {
     // 4. Overlapping bit-slice loop `packed{i + 1 : i}`.
     let bit_dup = check_single(
         r#"
-module BadBits(n: Pos, t: Timing) where n >= 2 {
+module BadBits(n: UInt, t: Timing) where n >= 2 {
   input inp(t): Bits(2);
   output packed(t): Bits(n + 1);
 } {
@@ -4763,7 +4752,7 @@ module BadBits(n: Pos, t: Timing) where n >= 2 {
     // 5. Inclusive `0..=n` out of bounds on array of length `n`.
     let oob = check_single(
         r#"
-module BadOob(n: Pos, t: Timing) {
+module BadOob(n: UInt, t: Timing) where n >= 1 {
   input inp(t): Array(Bits(8), n);
   output out(t): Array(Bits(8), n);
 } {
@@ -4782,7 +4771,7 @@ module BadOob(n: Pos, t: Timing) {
     // 6. Post-loop conflict against earlier loop assignment.
     let post_dup = check_single(
         r#"
-module BadPost(n: Pos, t: Timing) {
+module BadPost(n: UInt, t: Timing) where n >= 1 {
   input inp(t): Array(Bits(8), n);
   output out(t): Array(Bits(8), n);
 } {
@@ -4824,7 +4813,7 @@ fn for_loop_comb_rbw_and_branch_consistency() {
     // Forward ripple chain + matching branches + split range + compile-time `if` in `comb`.
     let ok = check_single(
         r#"
-module CombForOk(n: Pos, t: Timing) {
+module CombForOk(n: UInt, t: Timing) where n >= 1 {
   input sel(t): Bits(1);
   input cin(t): Bits(1);
   input p(t): Array(Bits(1), n);
@@ -4882,7 +4871,7 @@ module CombForOk(n: Pos, t: Timing) {
     // Backward chain in `comb` violates read-before-write across iterations.
     let bad_rbw = check_single(
         r#"
-module CombForBack(n: Pos, t: Timing) where n >= 2 {
+module CombForBack(n: UInt, t: Timing) where n >= 2 {
   input cin(t): Bits(1);
   output arr(t): Array(Bits(1), n + 1);
 } {
@@ -4904,7 +4893,7 @@ module CombForBack(n: Pos, t: Timing) where n >= 2 {
     // Mismatched loop ranges across hardware `if`/`else` in `comb`.
     let bad_branch = check_single(
         r#"
-module CombForMismatch(n: Pos, t: Timing) {
+module CombForMismatch(n: UInt, t: Timing) where n >= 1 {
   input sel(t): Bits(1);
   input a(t): Array(Bits(8), n);
   input b(t): Array(Bits(8), n);
@@ -4945,7 +4934,7 @@ module HalfAdder(t: Timing) {
   assign cout = a & b;
 }
 
-module ModLevelOk(n: Pos, flag: Bool, t: Timing) {
+module ModLevelOk(n: UInt, flag: Bool, t: Timing) where n >= 1 {
   input a(t): Array(Bits(1), n);
   input cin(t): Bits(1);
   output sum(t): Array(Bits(1), n);
@@ -5031,7 +5020,7 @@ module PartialModIf(flag: Bool, t: Timing) {
     // Cross-iteration ring cycle: `a[i] = a[(i + 1) % n]`.
     let ring = check_single(
         r#"
-module RingCycle(n: Pos, t: Timing) where n >= 2 {
+module RingCycle(n: UInt, t: Timing) where n >= 2 {
   output a(t): Array(Bits(1), n);
 } {
   for i in 0..n {
@@ -5066,7 +5055,7 @@ module Pass(t: Timing) {
   assign y = a;
 }
 
-module SubCycle(n: Pos, t: Timing) {
+module SubCycle(n: UInt, t: Timing) where n >= 1 {
   output out(t): Array(Bits(1), n);
 } {
   for i in 0..n {
@@ -5084,7 +5073,7 @@ module SubCycle(n: Pos, t: Timing) {
 fn io_and_interface_let_bindings_work_symbolically_and_reject_hw_signals() {
     let ok = check_single(
         r#"
-interface StrbBus(w: Pos, t: Timing) {
+interface StrbBus(w: UInt, t: Timing) {
   let strb_w = (w + 7) / 8;
   output data(t): Bits(w);
   output strb(t): Bits(strb_w);
@@ -5137,7 +5126,7 @@ module Bad(t: Timing) {
     // Redeclaring an IO `let` in the module body is rejected.
     let dup = check_single(
         r#"
-module Dup(w: Pos, t: Timing) {
+module Dup(w: UInt, t: Timing) {
   let half = w / 2;
   input a(t): Bits(w);
   output y(t): Bits(w);
@@ -5156,8 +5145,8 @@ fn where_invariant_span_targets_sole_argument_or_full_call() {
 module Single(w: UInt, clk: Clock)
 where w >= 4, clk.hasReset {} {}
 
-module Multi(x: Pos, y: UInt)
-where y % x == 0 {} {}
+module Multi(x: UInt, y: UInt)
+where x >= 1, y % x == 0 {} {}
 
 @top
 module Top(no_rst: Clock) {} {

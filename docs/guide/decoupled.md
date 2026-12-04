@@ -7,7 +7,7 @@ An interface bundles related signals that flow in both directions, such as a req
 An `interface` lists `input` and `output` fields from the **provider's** point of view. Interfaces can be [parameterized](/guide/parameterization) like modules and structs:
 
 ```neo
-pub interface MemBus(addr_w: Pos, data_w: Pos, t: Timing) {
+pub interface MemBus(addr_w: UInt, data_w: UInt, t: Timing) {
   output req_valid(t);               // Defaults to Bits(1)
   output addr(t): Bits(addr_w);
   output wdata(t): Bits(data_w);

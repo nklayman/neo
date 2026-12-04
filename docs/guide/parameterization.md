@@ -8,25 +8,24 @@ Declarations accept the following compile-time parameter types:
 
 | Parameter Type | Meaning | Typical Uses |
 | --- | --- | --- |
-| `UInt` | Non-negative integer (`>= 0`) | Zero-based indices, `Bits(w)`, `Array(T, n)`, `0#0` |
-| `Pos` | Strictly positive integer (`>= 1`) | Non-empty widths/lengths (`data[len - 1]`, `clog2(n)`, `.repeat(n)`) |
+| `UInt` | Non-negative integer (`>= 0`) | Widths, lengths, zero-based indices (`Bits(w)`, `Array(T, n)`, `0#0`) |
 | `Bool` | Compile-time boolean (`true` / `false`) | Conditional hardware generation (`if use_reg { ... } else { ... }`) |
 | `LogicType` | First-class hardware type value | Generic data containers, FIFOs, arbiters, pipelines |
 | `Timing` | A cycle timing chosen by the caller (see [Timing](/language-reference/timing)) | Reusable cycle-accurate pipeline stages |
 
-### `UInt` vs `Pos`
+### `UInt` and `where` Constraints
 
-- **`UInt`** can be `0`. Neo checks that every subtraction `a - b` can't go below zero and that every `/` and `%` can't divide by zero.
-- **`Pos`** is at least `1`. Neo checks this at every instantiation, and inside the declaration it lets expressions like `len - 1`, `clog2(len)`, and `x.repeat(n)` pass without extra `where` clauses.
+`UInt` can be `0`. Neo checks that every subtraction `a - b` can't go below zero and that every `/` and `%` can't divide by zero. When a declaration needs a non-zero width or length (for `len - 1`, `clog2(len)`, `.select`, or `.repeat(n)`), constrain it with a `where` clause:
 
 ```neo
-module HeadTail(T: LogicType, len: Pos, t: Timing) {
+module HeadTail(T: LogicType, len: UInt, t: Timing)
+where len >= 1 {
   input data(t): Array(T, len);
   output head(t): T;
   output tail(t): T;
 } {
   assign head = data[0];
-  assign tail = data[len - 1]; // OK: len >= 1. With `len: UInt` this is an error.
+  assign tail = data[len - 1]; // OK: len >= 1. Without `where len >= 1`, this is an error.
 }
 ```
 
@@ -37,7 +36,7 @@ module HeadTail(T: LogicType, len: Pos, t: Timing) {
 An `if` on a compile-time `Bool` chooses which hardware to generate; only the selected branch is emitted. Neo still checks both branches, and inside each one it knows whether the condition is true or false:
 
 ```neo
-module OptionalInvert(invert: Bool, w: Pos, t: Timing) {
+module OptionalInvert(invert: Bool, w: UInt, t: Timing) {
   input x(t): Bits(w);
   output y(t): Bits(w);
 } {
@@ -47,10 +46,10 @@ module OptionalInvert(invert: Bool, w: Pos, t: Timing) {
 
 ## `where` Invariants
 
-For constraints beyond `UInt` and `Pos`, add a `where` clause to a `module`, `struct`, `union`, or `interface`:
+Add a `where` clause to a `module`, `struct`, `union`, or `interface` to constrain its parameters:
 
 ```neo
-module SliceHigh(w: Pos, lo: UInt, t: Timing)
+module SliceHigh(w: UInt, lo: UInt, t: Timing)
 where lo < w {
   input x(t): Bits(w);
   output y(t): Bits(w - lo);
@@ -68,7 +67,7 @@ where lo < w {
 Types are compile-time values, so a declaration can take a type as a parameter (`T: LogicType`) and you can pass `Bits(32)`, `Int(w)`, `MyStruct`, or `Option(T)` like any other argument. `T.width` gives a type's width in bits:
 
 ```neo
-struct Tagged(T: LogicType, tag_w: Pos) {
+struct Tagged(T: LogicType, tag_w: UInt) {
   tag: Bits(tag_w),
   payload: T,
 }

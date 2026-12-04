@@ -1628,7 +1628,7 @@ mod tests {
     fn interface_hash_ignores_module_body_edits_and_detects_surface_changes() {
         let base_src = concat!(
             "pub enum Op { Add = 0, Sub = 1 }\n",
-            "pub struct Pair(w: Pos) {\n",
+            "pub struct Pair(w: UInt) {\n",
             "  a: Int(w),\n",
             "  b: Int(w),\n",
             "}\n",
@@ -1636,7 +1636,7 @@ mod tests {
             "pub interface Bus(t: Timing) {\n",
             "  output data(t): Int(8),\n",
             "}\n",
-            "pub module Adder(w: Pos) {\n",
+            "pub module Adder(w: UInt) {\n",
             "  input a: Int(w),\n",
             "  input b: Int(w),\n",
             "  output out: Int(w),\n",
@@ -1649,7 +1649,7 @@ mod tests {
         // must keep `interface_hash` identical while changing `content_hash`.
         let body_edited_src = concat!(
             "pub enum Op { Add = 0, Sub = 1 }\n",
-            "pub struct Pair(w: Pos) {\n",
+            "pub struct Pair(w: UInt) {\n",
             "  a: Int(w),\n",
             "  b: Int(w),\n",
             "}\n",
@@ -1657,7 +1657,7 @@ mod tests {
             "pub interface Bus(t: Timing) {\n",
             "  output data(t): Int(8),\n",
             "}\n",
-            "pub module Adder(w: Pos) {\n",
+            "pub module Adder(w: UInt) {\n",
             "  input a: Int(w),\n",
             "  input b: Int(w),\n",
             "  output out: Int(w),\n",
@@ -1698,7 +1698,7 @@ mod tests {
         let mutated_cases = [
             ("port name", base_src.replace("output out: Int(w),", "output sum: Int(w),")),
             ("port type", base_src.replace("output out: Int(w),", "output out: Bits(w),")),
-            ("module param", base_src.replace("module Adder(w: Pos)", "module Adder(w: UInt)")),
+            ("module param", base_src.replace("module Adder(w: UInt)", "module Adder(width: UInt)")),
             ("module pub", base_src.replace("pub module Adder", "module Adder")),
             ("struct field", base_src.replace("b: Int(w),", "c: Int(w),")),
             ("enum variant", base_src.replace("Sub = 1", "Sub = 2")),

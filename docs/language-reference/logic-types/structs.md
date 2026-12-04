@@ -5,7 +5,7 @@ A `struct` is a named, optionally parameterized type that packs its fields **LSB
 ## Syntax
 
 ```neo
-pub struct Word(w: Pos) {
+pub struct Word(w: UInt) {
   lo: Int(w),
   hi: Int(w),
   get sum: Int(w) => lo + hi,
@@ -30,7 +30,7 @@ Fields are packed tightly in declaration order from **LSB to MSB**:
   - Inside a getter body, `this` (of the struct type), all fields, and sibling getters are in scope.
   - Getters are read-only and inherit the receiver's timing.
   - Direct and mutual recursion between getters is rejected.
-- **Parameterization**: Structs may take `UInt`, `Pos`, `Bool`, `LogicType`, and `Timing` parameters with `where` invariants. Two struct types match when they come from the same declaration with equal parameter arguments.
+- **Parameterization**: Structs may take `UInt`, `Bool`, `LogicType`, `Timing`, and `Clock` parameters with `where` invariants. Two struct types match when they come from the same declaration with equal parameter arguments.
 
 ## Hardware Output
 

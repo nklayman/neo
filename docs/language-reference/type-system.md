@@ -2,24 +2,20 @@
 
 Neo has a two-level type system:
 
-1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Pos`, `Bool`, `LogicType`, `Timing`, `Clock`, lambdas, and logic functions.
+1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Bool`, `LogicType`, `Timing`, `Clock`, lambdas, and logic functions.
 2. **Logic types** describe the signals in your circuit: `Bits(w)`, `Int(w)`, enums, structs, unions, `Option(T)`, `Tuple(...)`, and `Array(T, len)`. A logic type is itself a compile-time value of type `LogicType`.
 
 ## Compile-Time Types
 
-### `UInt` and `Pos`
+### `UInt`
 
-Neo has two compile-time integer types, both unbounded:
+Unbounded non-negative compile-time integer (`>= 0`):
 
-- **`UInt`** (`>= 0`):
-  - Supports `+`, `-`, `*`, `/`, `%`, and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=` returning `Bool`).
-  - Subtraction `a - b` is checked at compile time to ensure `a >= b` (no underflow).
-  - Division `a / b` and modulo `a % b` are checked to ensure `b >= 1` (no division by zero).
-  - Can be `0`, so it can describe zero-width types (`Bits(0)`, `Array(T, 0)`) and constants (`0#0`).
-  - Methods: `.toBits(w: UInt)` -> `Bits(w)` constant, `.toInt(w: UInt)` -> `Int(w)` constant.
-- **`Pos`** (`>= 1`):
-  - Assumed `>= 1` inside the declaration and checked at every instantiation.
-  - Useful for non-empty widths and lengths: `Array(T, len)` with `data[len - 1]`, `clog2(n)`, `.repeat(n)`, and `.sextend(w2)`.
+- Supports `+`, `-`, `*`, `/`, `%`, and comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=` returning `Bool`).
+- Subtraction `a - b` is checked at compile time to ensure `a >= b` (no underflow).
+- Division `a / b` and modulo `a % b` are checked to ensure `b >= 1` (no division by zero).
+- Can be `0`, so it can describe zero-width types (`Bits(0)`, `Array(T, 0)`) and constants (`0#0`). Use `where n >= 1` when a declaration requires a strictly positive width or length (for `n - 1`, `clog2(n)`, `.repeat(n)`, `.select`, or `.sextend(w2)`).
+- Methods: `.toBits(w: UInt)` -> `Bits(w)` constant, `.toInt(w: UInt)` -> `Int(w)` constant.
 
 ### `Bool`
 

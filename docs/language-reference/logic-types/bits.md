@@ -50,5 +50,5 @@ All binary operators combine their operand timings (see [Timing & Clock Domains]
 
 - `x.asInt()` -> `Int(w)`: Reinterprets `Bits(w)` as `Int(w)`.
 - `x.zextend(w2: UInt)` -> `Bits(w2)`: Zero-extends to `w2` (requires `w2 >= w`).
-- `x.repeat(n: Pos)` -> `Bits(w * n)`: Concatenates `n` copies of `x` (requires `w >= 1` and `n >= 1`).
+- `x.repeat(n: UInt)` -> `Bits(w * n)`: Concatenates `n` copies of `x` (requires `w >= 1` and `n >= 1`).
 - `x.castTo(T: LogicType)` -> `T`: Reinterprets bits as `T` (requires `w == T.width`).

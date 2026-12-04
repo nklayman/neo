@@ -528,7 +528,7 @@ interface Bus(t: Timing) {
 #[test]
 fn expressions_statements_and_spans() {
     let src = r#"
-module M(w: Pos) where w > 0, w <= 64 {
+module M(w: UInt) where w > 0, w <= 64 {
   input dyn_in(Dynamic(clk)): Bits(w);
   input c_in;
   output out(t+1): Bits(w);
@@ -995,7 +995,7 @@ fn invalid_unary_plus_minus_emits_single_error_and_bitnot_is_not_mis_parsed_as_u
 #[test]
 fn sized_literal_postfix_attaches_to_literal_not_width() {
     let src = r#"
-module M(w: Pos) {
+module M(w: UInt) {
   output a: Bits(16);
   output b: Bits(8);
   output c: Bits(4);
@@ -1068,7 +1068,7 @@ module M(w: Pos) {
 #[test]
 fn for_loops_ranges_and_module_if_parse_cleanly() {
     let src = r#"
-module LoopSyntax(n: Pos, flag: Bool, t: Timing) {
+module LoopSyntax(n: UInt, flag: Bool, t: Timing) {
   input in(t): Array(Bits(8), n);
   output out(t): Array(Bits(8), n);
 } {
@@ -1138,7 +1138,7 @@ module LoopSyntax(n: Pos, flag: Bool, t: Timing) {
 #[test]
 fn parses_let_and_semicolons_in_module_io_and_interface() {
     let src = r#"
-interface Bus(w: Pos, t: Timing) {
+interface Bus(w: UInt, t: Timing) {
   let strb_w = (w + 7) / 8;
   output data(t): Bits(w);
   output strb(t): Bits(strb_w);

@@ -1,5 +1,6 @@
 // Combinational datapath stage parameterized over width and clock-domain timing.
-pub module DomainAlu(w: Pos, t: Timing) {
+pub module DomainAlu(w: UInt, t: Timing)
+where w >= 1 {
   input d(t): Int(w);
   output y(t): Int(w);
 } {

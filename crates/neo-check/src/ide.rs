@@ -604,7 +604,7 @@ impl Checker<'_> {
                     CompletionItemInfo {
                         label: "repeat".to_string(),
                         kind: CompletionKind::Function,
-                        detail: Some("repeat(n: Pos) -> Bits(w * n)".to_string()),
+                        detail: Some("repeat(n: UInt) -> Bits(w * n)".to_string()),
                     },
                     CompletionItemInfo {
                         label: "asInt".to_string(),
@@ -630,7 +630,7 @@ impl Checker<'_> {
                     CompletionItemInfo {
                         label: "repeat".to_string(),
                         kind: CompletionKind::Function,
-                        detail: Some("repeat(n: Pos) -> Int(w * n)".to_string()),
+                        detail: Some("repeat(n: UInt) -> Int(w * n)".to_string()),
                     },
                     CompletionItemInfo {
                         label: "asInt".to_string(),
@@ -742,8 +742,8 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
             "built-in hardware tuple type".to_string(),
         ),
         BuiltinKind::Clog2 => (
-            "clog2(n: Pos) -> UInt".to_string(),
-            "ceiling base-2 logarithm".to_string(),
+            "clog2(n: UInt) -> UInt".to_string(),
+            "ceiling base-2 logarithm (requires `n >= 1`)".to_string(),
         ),
         BuiltinKind::Timing => (
             "Timing(clk: Clock) -> Timing".to_string(),
@@ -764,7 +764,7 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
         BuiltinKind::LogicValMethod { method, .. } => {
             let sig = match method {
                 ValueMethodKind::CastTo => "castTo(T: LogicType) -> T",
-                ValueMethodKind::Repeat => "repeat(n: Pos)",
+                ValueMethodKind::Repeat => "repeat(n: UInt)",
                 ValueMethodKind::ZExtend => "zextend(w: UInt)",
                 ValueMethodKind::SExtend => "sextend(w: UInt)",
                 ValueMethodKind::AsInt => "asInt() -> Int(w)",

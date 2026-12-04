@@ -707,7 +707,7 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
         .iter()
         .filter_map(|item| item.get("label").and_then(Value::as_str))
         .collect();
-    for expected in ["Top", "Pair", "Adder", "Int", "Bits", "Pos", "Dynamic", "assign", "module"] {
+    for expected in ["Top", "Pair", "Adder", "Int", "Bits", "UInt", "Dynamic", "assign", "module"] {
         assert!(
             scope_labels.contains(&expected),
             "expected `{expected}` in scope completions, got: {scope_labels:?}"
@@ -1609,7 +1609,7 @@ fn lsp_skips_identical_did_change_and_coalesces_burst_and_handles_cancel() {
 fn lsp_hover_formats_symbolic_widths_and_generics_cleanly() {
     let tmp = TempDir::new("lsp_symbolic_hover");
     let src = concat!(
-        "module ArrayEx(T: LogicType, len: Pos, t: Timing) where len >= 2 {\n",
+        "module ArrayEx(T: LogicType, len: UInt, t: Timing) where len >= 2 {\n",
         "  input raddr(t): Bits(clog2(len));\n",
         "  output rdata(t): T;\n",
         "} {\n",
@@ -1864,7 +1864,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
         "[project]\nroot = \"src\"\nentry = \"src/main.neo\"\n",
     );
     let types_src = concat!(
-        "pub struct Pair(w: Pos) {\n",
+        "pub struct Pair(w: UInt) {\n",
         "  lo: Int(w),\n",
         "  hi: Int(w),\n",
         "  get sum: Int(w) => lo + hi,\n",
@@ -1879,7 +1879,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
         "import types::{ Pair, Op };\n",
         "\n",
         "@top\n",
-        "module Top(w: Pos, t: Timing) {\n",
+        "module Top(w: UInt, t: Timing) {\n",
         "  input p(t): Pair(w);\n",
         "  input op(t): Op;\n",
         "  output out(t): Int(w);\n",
@@ -1898,7 +1898,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
     );
     let sig_src = concat!(
         "import types::Pair;\n",
-        "module SigTest(w: Pos, t: Timing) {\n",
+        "module SigTest(w: UInt, t: Timing) {\n",
         "  input x(t): Int(8);\n",
         "  output y(t): Int(16);\n",
         "} {\n",
@@ -2068,7 +2068,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
         .and_then(Value::as_array)
         .unwrap();
     let pair_sym = type_syms.iter().find(|s| s.get("name") == Some(&json!("Pair"))).unwrap();
-    assert_eq!(pair_sym.get("detail"), Some(&json!("(w: Pos)")));
+    assert_eq!(pair_sym.get("detail"), Some(&json!("(w: UInt)")));
     let pair_children: Vec<&str> = pair_sym
         .get("children")
         .and_then(Value::as_array)
@@ -2078,7 +2078,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
         .collect();
     assert_eq!(pair_children, vec!["lo", "hi", "sum"]);
 
-    // Hierarchical documentSymbol on main.neo: Top has `@top (w: Pos, t: Timing)` and children p, op, out, acc.
+    // Hierarchical documentSymbol on main.neo: Top has `@top (w: UInt, t: Timing)` and children p, op, out, acc.
     let main_syms = msgs
         .iter()
         .find(|m| m.get("id") == Some(&json!(3)))
@@ -2086,7 +2086,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
         .and_then(Value::as_array)
         .unwrap();
     let top_sym = main_syms.iter().find(|s| s.get("name") == Some(&json!("Top"))).unwrap();
-    assert_eq!(top_sym.get("detail"), Some(&json!("@top (w: Pos, t: Timing)")));
+    assert_eq!(top_sym.get("detail"), Some(&json!("@top (w: UInt, t: Timing)")));
     let top_children: Vec<&str> = top_sym
         .get("children")
         .and_then(Value::as_array)
@@ -2144,7 +2144,7 @@ fn lsp_hierarchical_symbols_highlight_rename_workspace_symbols_and_signature_hel
     let sig_mod = msgs.iter().find(|m| m.get("id") == Some(&json!(9))).unwrap();
     assert_eq!(
         sig_mod.pointer("/result/signatures/0/label"),
-        Some(&json!("SigTest(w: Pos, t: Timing)"))
+        Some(&json!("SigTest(w: UInt, t: Timing)"))
     );
     assert_eq!(sig_mod.pointer("/result/activeParameter"), Some(&json!(1)));
 
@@ -2182,7 +2182,7 @@ fn lsp_scoped_completion_type_colon_and_import_double_colon() {
         "  assign out_a = only_in_a;\n",
         "}\n",
         "\n",
-        "module ModB(w_param: Pos, t: Timing) {\n",
+        "module ModB(w_param: UInt, t: Timing) {\n",
         "  input in_b(t): Int(w_param);\n",
         "  output out_b(t): Int(w_param);\n",
         "} {\n",

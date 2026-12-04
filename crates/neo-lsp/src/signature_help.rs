@@ -197,10 +197,10 @@ fn builtin_fn_signature(name: &str) -> Option<CallableSignature> {
         "Option" => ("Option(T: LogicType) -> LogicType", &["T: LogicType"], "Optional hardware value (Valid(T) | Invalid)"),
         "Decoupled" => ("Decoupled(T: LogicType, clk: Clock) -> Interface", &["T: LogicType", "clk: Clock"], "Ready/valid handshake interface; both fields are `Dynamic(clk)`"),
         "Tuple" => ("Tuple(T0: LogicType, ...) -> LogicType", &["T0: LogicType"], "Packed hardware tuple type"),
-        "clog2" => ("clog2(n: Pos) -> UInt", &["n: Pos"], "Ceiling base-2 logarithm"),
+        "clog2" => ("clog2(n: UInt) -> UInt", &["n: UInt"], "Ceiling base-2 logarithm (requires `n >= 1`)"),
         "Timing" => ("Timing(clk: Clock) -> Timing", &["clk: Clock"], "Fresh single-cycle trigger on `clk`"),
         "Dynamic" => ("Dynamic(clk: Clock) -> Timing", &["clk: Clock"], "A value that may change on any cycle of `clk`"),
-        "Reg" => ("Reg(x: LogicVal, cycles: Pos, reset: v | noreset) -> LogicVal", &["x: LogicVal", "cycles: Pos", "reset: v | noreset"], "Register delay of `cycles` (default 1) on the clock of `x`, with an optional reset value or `noreset`"),
+        "Reg" => ("Reg(x: LogicVal, cycles: UInt, reset: v | noreset) -> LogicVal", &["x: LogicVal", "cycles: UInt", "reset: v | noreset"], "Register delay of `cycles` (default 1, >= 1) on the clock of `x`, with an optional reset value or `noreset`"),
         "connect" => ("connect(a: Interface, b: Interface)", &["a: Interface", "b: Interface"], "Connects matching provider and consumer interfaces"),
         _ => return None,
     };
@@ -211,7 +211,7 @@ fn builtin_method_signature(name: &str) -> Option<CallableSignature> {
     let (label, params, doc): (&str, &[&str], &str) = match name {
         "zextend" => ("zextend(w: UInt)", &["w: UInt"], "Zero-extend to width `w`"),
         "sextend" => ("sextend(w: UInt)", &["w: UInt"], "Sign-extend `Int` to width `w`"),
-        "repeat" => ("repeat(n: Pos)", &["n: Pos"], "Repeat bit-vector `n` times"),
+        "repeat" => ("repeat(n: UInt)", &["n: UInt"], "Repeat bit-vector `n` times (requires `n >= 1`)"),
         "asInt" => ("asInt() -> Int(w)", &[], "Reinterpret bit-vector as `Int(w)`"),
         "castTo" => ("castTo(T: LogicType) -> T", &["T: LogicType"], "Bit-preserving cast to same-width type `T`"),
         "slt" => ("slt(rhs) -> Bits(1)", &["rhs"], "Signed less-than comparison"),

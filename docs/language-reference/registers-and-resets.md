@@ -66,7 +66,7 @@ A clock domain is a clock plus an optional reset. Modules never take separate re
 A union may mark one payload-less variant as its default reset value:
 
 ```neo
-union MemReq(addr_w: Pos) {
+union MemReq(addr_w: UInt) {
   @reset Idle,
   Read(Bits(addr_w)),
   Write(Tuple(Bits(addr_w), Bits(32))),

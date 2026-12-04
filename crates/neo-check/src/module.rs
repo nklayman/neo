@@ -966,7 +966,7 @@ impl Checker<'_> {
                 );
             }
             match param.ty.name.as_str() {
-                // Q1: `UInt` is assumed >= 0; `Pos` is assumed >= 1.
+                // Q1: `UInt` is assumed >= 0.
                 "UInt" => {
                     let sym = self.ctx.fresh_int(&param.name.name);
                     let zero = self.ctx.int_val(0);
@@ -980,24 +980,6 @@ impl Checker<'_> {
                         param.name.span,
                         format!("{}: UInt", param.name.name),
                         "non-negative compile-time integer (>= 0)",
-                    );
-                    self.record_dot_target(param.name.span, &meta);
-                    scope.insert(param.name.name.clone(), meta, Some(param.name.span));
-                    args.push(TypeArg::UInt(sym));
-                }
-                "Pos" => {
-                    let sym = self.ctx.fresh_int(&param.name.name);
-                    let one = self.ctx.int_val(1);
-                    self.solver.assert(&sym.ge(&one));
-                    self.active_symbolic_params.push(SymbolicVar::Int {
-                        name: param.name.name.clone(),
-                        expr: sym.clone(),
-                    });
-                    let meta = MetaVal::UInt(sym.clone());
-                    self.record_hover(
-                        param.name.span,
-                        format!("{}: Pos", param.name.name),
-                        "positive compile-time integer (>= 1)",
                     );
                     self.record_dot_target(param.name.span, &meta);
                     scope.insert(param.name.name.clone(), meta, Some(param.name.span));
@@ -1330,41 +1312,6 @@ impl Checker<'_> {
                             arg_expr.span(),
                             format!(
                                 "Parameter `{}` expects `UInt`, got `{}`.",
-                                param.name.name,
-                                other.kind_name()
-                            ),
-                        );
-                        args_valid = false;
-                        type_args.push(TypeArg::Invalid);
-                    }
-                },
-                "Pos" => match val {
-                    MetaVal::UInt(n) => {
-                        let one = self.ctx.int_val(1);
-                        self.require_valid(
-                            &n.ge(&one),
-                            arg_expr.span(),
-                            "argument_invariant_error",
-                            || {
-                                format!(
-                                    "Parameter `{}` of `{}` requires `Pos` (>= 1), got `{n}`.",
-                                    param.name.name, entry.name
-                                )
-                            },
-                        );
-                        subst_scope.insert(
-                            param.name.name.clone(),
-                            MetaVal::UInt(n.clone()),
-                            Some(param.name.span),
-                        );
-                        type_args.push(TypeArg::UInt(n));
-                    }
-                    other => {
-                        self.emit_error(
-                            "type_mismatch",
-                            arg_expr.span(),
-                            format!(
-                                "Parameter `{}` expects `Pos`, got `{}`.",
                                 param.name.name,
                                 other.kind_name()
                             ),

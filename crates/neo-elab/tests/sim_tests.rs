@@ -2147,7 +2147,7 @@ module FullAdder(t: Timing) {
   assign cout = (a & b) | (cin & (a ^ b));
 }
 
-module RippleAdder(w: Pos, negate: Bool, t: Timing) {
+module RippleAdder(w: UInt, negate: Bool, t: Timing) {
   input a(t): Bits(w);
   input b(t): Bits(w);
   input cin(t): Bits(1);

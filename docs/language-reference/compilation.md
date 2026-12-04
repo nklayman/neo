@@ -17,7 +17,7 @@ Neo checks your entire design, for every valid parameter value, before it genera
 
 In traditional hardware generators, a bug inside a parameterized module might stay hidden until someone happens to instantiate it with the right combination of parameters.
 
-Neo instead checks each declaration against its parameter types (`UInt`, `Pos`) and `where` constraints, treating parameters as unknowns rather than trying specific values:
+Neo instead checks each declaration against its parameter types and `where` constraints, treating parameters as unknowns rather than trying specific values:
 
 - **Errors appear where the bug is**: If a width calculation can underflow or a bit slice can go out of bounds for *any* allowed parameter value, Neo reports it in the declaration, even if nothing instantiates it yet.
 - **Checking cost doesn't grow with instantiations**: A parameterized module is checked once, no matter how many configurations use it.

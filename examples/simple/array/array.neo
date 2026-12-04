@@ -5,7 +5,8 @@ module Top(t: Timing) {} {
   logic data(t+1): Bits(8) = arr.rdata;
 }
 
-module Arr(t: Timing, len: Pos) {
+module Arr(t: Timing, len: UInt)
+where len >= 1 {
   input raddr(t): Bits(clog2(len));
   output rdata(t+1): Bits(8);
 } {
