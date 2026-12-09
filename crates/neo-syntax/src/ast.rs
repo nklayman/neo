@@ -538,6 +538,7 @@ pub enum Expr {
         cond: Box<Expr>,
         then_branch: Box<Expr>,
         else_branch: Option<Box<Expr>>,
+        else_span: Option<Span>,
         span: Span,
     },
     Case {

@@ -610,6 +610,7 @@ impl<'a> Elaborator<'a> {
                 then_branch,
                 else_branch,
                 span,
+                ..
             } => self.eval_if_rvalue(
                 cond,
                 then_branch,

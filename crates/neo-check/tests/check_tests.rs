@@ -5167,3 +5167,152 @@ module Top(no_rst: Clock) {} {
     assert_eq!(slice(inv_diags[1]), "no_rst");
     assert_eq!(slice(inv_diags[2]), "Multi(3, 8)");
 }
+
+#[test]
+fn comb_branch_mismatch_highlights_missing_branch_and_names_signals() {
+    // 1. Homepage Arbiter `match`: first arm forgets `b.ready`.
+    let arbiter_src = r#"
+module Arbiter(T: LogicType, clk: Clock) {
+  consumes a: Decoupled(T, clk);
+  consumes b: Decoupled(T, clk);
+  provides out: Decoupled(T, clk);
+} {
+  comb {
+    match a.req {
+      Valid(x) => {
+        out.req = .Valid(x);
+        a.ready = out.ready;
+      },
+      Invalid => {
+        out.req = b.req;
+        a.ready = 0;
+        b.ready = out.ready;
+      },
+    }
+  }
+}
+"#;
+    let arbiter = check_single(arbiter_src);
+    assert_eq!(arbiter.diagnostics.len(), 1, "{:?}", arbiter.diagnostics);
+    let d = &arbiter.diagnostics[0];
+    assert_eq!(d.code, "inconsistent_conditional_assignments");
+    assert_eq!(&arbiter_src[d.span.start..d.span.end], "Valid(x)");
+    assert_eq!(d.message, "`match` arm inside `comb` does not assign `b.ready`.");
+    assert_eq!(d.related.len(), 1);
+    assert_eq!(
+        &arbiter_src[d.related[0].span.start..d.related[0].span.end],
+        "b.ready"
+    );
+    assert_eq!(
+        d.related[0].message,
+        "`b.ready` is assigned in another arm here"
+    );
+
+    // 2. Multi-arm `case` where one arm misses two signals.
+    let case_src = r#"
+module CaseMulti(t: Timing) {
+  input sel(t): Bits(2);
+  output a(t): Bits(1);
+  output b(t): Bits(1);
+  output c(t): Bits(1);
+} {
+  comb {
+    case sel {
+      0#2 => { a = 1; b = 1; c = 1; },
+      1#2 => { a = 0; },
+      _ => { a = 0; b = 0; c = 0; },
+    }
+  }
+}
+"#;
+    let case_res = check_single(case_src);
+    assert_eq!(case_res.diagnostics.len(), 1, "{:?}", case_res.diagnostics);
+    let d = &case_res.diagnostics[0];
+    assert_eq!(d.code, "inconsistent_conditional_assignments");
+    assert_eq!(&case_src[d.span.start..d.span.end], "1#2");
+    assert_eq!(
+        d.message,
+        "`case` arm inside `comb` does not assign `b` and `c`."
+    );
+    assert_eq!(d.related.len(), 2);
+    assert_eq!(&case_src[d.related[0].span.start..d.related[0].span.end], "b");
+    assert_eq!(&case_src[d.related[1].span.start..d.related[1].span.end], "c");
+
+    // 3. `if / else if / else`: missing signal in middle branch produces one error with no cascade.
+    let elseif_src = r#"
+module ElseIf(t: Timing) {
+  input c1(t): Bits(1);
+  input c2(t): Bits(1);
+  output x(t): Bits(1);
+  output y(t): Bits(1);
+} {
+  comb {
+    if c1 {
+      x = 1;
+      y = 1;
+    } else if c2 {
+      x = 0;
+    } else {
+      x = 1;
+      y = 0;
+    }
+  }
+}
+"#;
+    let elseif_res = check_single(elseif_src);
+    assert_eq!(elseif_res.diagnostics.len(), 1, "{:?}", elseif_res.diagnostics);
+    let d = &elseif_res.diagnostics[0];
+    assert_eq!(d.code, "inconsistent_conditional_assignments");
+    assert_eq!(&elseif_src[d.span.start..d.span.end], "if c2");
+    assert_eq!(d.message, "`if` branch inside `comb` does not assign `y`.");
+    assert_eq!(d.related.len(), 1);
+    assert_eq!(&elseif_src[d.related[0].span.start..d.related[0].span.end], "y");
+
+    // 4. Both `if` and `else` miss each other's signals.
+    let both_src = r#"
+module BothMissing(t: Timing) {
+  input sel(t): Bits(1);
+  output a(t): Bits(1);
+  output b(t): Bits(1);
+} {
+  comb {
+    if sel {
+      a = 1;
+    } else {
+      b = 0;
+    }
+  }
+}
+"#;
+    let both_res = check_single(both_src);
+    assert_eq!(both_res.diagnostics.len(), 2, "{:?}", both_res.diagnostics);
+    assert_eq!(&both_src[both_res.diagnostics[0].span.start..both_res.diagnostics[0].span.end], "if sel");
+    assert_eq!(both_res.diagnostics[0].message, "`if` branch inside `comb` does not assign `b`.");
+    assert_eq!(&both_src[both_res.diagnostics[1].span.start..both_res.diagnostics[1].span.end], "else");
+    assert_eq!(both_res.diagnostics[1].message, "`else` branch inside `comb` does not assign `a`.");
+
+    // 5. `if` without `else` names the assigned signal and points to `if <cond>`.
+    let latch_src = r#"
+module Latch(t: Timing) {
+  input sel(t): Bits(1);
+  output out(t): Bits(1);
+} {
+  comb {
+    if sel {
+      out = 1;
+    }
+  }
+}
+"#;
+    let latch_res = check_single(latch_src);
+    assert_eq!(latch_res.diagnostics.len(), 1, "{:?}", latch_res.diagnostics);
+    let d = &latch_res.diagnostics[0];
+    assert_eq!(d.code, "inconsistent_conditional_assignments");
+    assert_eq!(&latch_src[d.span.start..d.span.end], "if sel");
+    assert_eq!(
+        d.message,
+        "`if` inside `comb` assigns `out` without an `else` branch (would infer a latch)."
+    );
+    assert_eq!(d.related.len(), 1);
+    assert_eq!(&latch_src[d.related[0].span.start..d.related[0].span.end], "out");
+}

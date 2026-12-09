@@ -1676,24 +1676,26 @@ impl Parser {
     fn parse_if_expression(&mut self, first_if_span: Span) -> Expr {
         // Parse `else if` chains iteratively so deeply chained decoders do not
         // exhaust the call stack or hit `MAX_PARSE_DEPTH`.
-        let mut branches: Vec<(Span, Expr, Expr)> = Vec::new();
+        let mut branches: Vec<(Span, Expr, Expr, Option<Span>)> = Vec::new();
         let mut current_if_span = first_if_span;
         let final_else = loop {
             let cond = self.parse_expression_opts(true, false, None);
             let then_branch = self.parse_expression();
-            branches.push((current_if_span, cond, then_branch));
             if self.take_if_keyword(Keyword::Else) {
+                let else_kw_span = self.prev_span();
+                branches.push((current_if_span, cond, then_branch, Some(else_kw_span)));
                 if self.take_if_keyword(Keyword::If) {
                     current_if_span = self.prev_span();
                     continue;
                 }
                 break Some(Box::new(self.parse_expression()));
             }
+            branches.push((current_if_span, cond, then_branch, None));
             break None;
         };
 
         let mut current: Option<Box<Expr>> = final_else;
-        while let Some((if_span, cond, then_branch)) = branches.pop() {
+        while let Some((if_span, cond, then_branch, else_span)) = branches.pop() {
             let tail_span = current
                 .as_ref()
                 .map(|e| e.span())
@@ -1703,6 +1705,7 @@ impl Parser {
                 cond: Box::new(cond),
                 then_branch: Box::new(then_branch),
                 else_branch: current,
+                else_span,
                 span,
             }));
         }

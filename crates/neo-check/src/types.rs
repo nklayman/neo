@@ -113,7 +113,7 @@ pub enum AssignStep {
 }
 
 /// Hierarchical path identifying a target hardware location for assignability tracking.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AssignPath {
     pub root: AssignRoot,
     pub steps: Vec<AssignStep>,
@@ -122,7 +122,20 @@ pub struct AssignPath {
     pub guard: Option<BoolExpr>,
     /// Symbolic loop variables bound by enclosing `for` loops for this path.
     pub bound_vars: Vec<IntExpr>,
+    /// Optional source span where this target was assigned (used for diagnostics).
+    pub span: Option<Span>,
 }
+
+impl PartialEq for AssignPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.steps == other.steps
+            && self.guard == other.guard
+            && self.bound_vars == other.bound_vars
+    }
+}
+
+impl Eq for AssignPath {}
 
 impl AssignPath {
     pub fn signal(id: u32, name: impl Into<String>) -> Self {
@@ -134,6 +147,7 @@ impl AssignPath {
             steps: Vec::new(),
             guard: None,
             bound_vars: Vec::new(),
+            span: None,
         }
     }
 
@@ -147,6 +161,7 @@ impl AssignPath {
             steps: Vec::new(),
             guard: None,
             bound_vars: Vec::new(),
+            span: None,
         }
     }
 
@@ -164,6 +179,7 @@ impl AssignPath {
             steps: Vec::new(),
             guard: None,
             bound_vars: Vec::new(),
+            span: None,
         }
     }
 
@@ -173,7 +189,13 @@ impl AssignPath {
             steps,
             guard: None,
             bound_vars: Vec::new(),
+            span: None,
         }
+    }
+
+    pub fn with_span(mut self, span: Span) -> Self {
+        self.span = Some(span);
+        self
     }
 
     pub fn push(&self, step: AssignStep) -> Self {
@@ -235,6 +257,7 @@ impl AssignPath {
             steps,
             guard,
             bound_vars,
+            span: self.span,
         }
     }
 

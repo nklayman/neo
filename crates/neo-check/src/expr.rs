@@ -160,6 +160,7 @@ impl Checker<'_> {
                 then_branch,
                 else_branch,
                 span,
+                ..
             } => self.eval_if_expr(
                 cond,
                 then_branch,

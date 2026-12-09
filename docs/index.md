@@ -153,11 +153,16 @@ module Arbiter(T: LogicType, clk: Clock) {
 <div class="neo-catch-error">
 
 ```neo-diag
-error[inconsistent_conditional_assignments]: All branches of a conditional inside `comb` must assign the exact same set of signals.
-  --> main.neo:12:18
+error[inconsistent_conditional_assignments]: `match` arm inside `comb` does not assign `b.ready`.
+ --> main.neo:8:7
+  |
+8 |       Valid(x) => {
+  |       ^^^^^^^^
+note: `b.ready` is assigned in another arm here
+  --> main.neo:15:9
    |
-12 |       Invalid => {
-   |                  ^
+15 |         b.ready = out.ready;
+   |         -------
 ```
 
 </div>

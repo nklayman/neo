@@ -2249,6 +2249,7 @@ impl Checker<'_> {
                     then_branch,
                     else_branch,
                     span: if_span,
+                    ..
                 } => {
                     self.check_module_if(
                         cond,
@@ -2319,6 +2320,7 @@ impl Checker<'_> {
                     then_branch,
                     else_branch,
                     span,
+                    ..
                 } => {
                     self.check_module_if(cond, then_branch, else_branch.as_deref(), *span, scope);
                 }
@@ -2344,6 +2346,7 @@ impl Checker<'_> {
                 then_branch,
                 else_branch,
                 span,
+                ..
             } => {
                 self.check_module_if(cond, then_branch, else_branch.as_deref(), *span, &mut child);
             }
@@ -2758,6 +2761,7 @@ impl Checker<'_> {
                         then_branch,
                         else_branch,
                         span,
+                        ..
                     } => {
                         self.check_assign_if(
                             cond,
@@ -2841,6 +2845,7 @@ impl Checker<'_> {
                     then_branch,
                     else_branch,
                     span,
+                    ..
                 } => {
                     self.check_assign_if(
                         cond,
@@ -2891,6 +2896,7 @@ impl Checker<'_> {
                 then_branch,
                 else_branch,
                 span,
+                ..
             } => {
                 self.check_assign_if(
                     cond,
@@ -3650,6 +3656,9 @@ impl Checker<'_> {
                     );
                     target.timing = target.timing.with_clock(ClockDomain::Any);
                 }
+                if let Some(ref mut p) = target.assign_path {
+                    p.span = Some(lhs.span());
+                }
                 self.check_logic_block_expr(rhs, scope, mode, Some(&target), outer_assigns)
             }
 
@@ -3801,8 +3810,10 @@ impl Checker<'_> {
                 cond,
                 then_branch,
                 else_branch,
+                else_span,
                 span,
             } => {
+                let if_head_span = Span::new(span.file, span.start, cond.span().end);
                 let (guard_timing, guard_reads, symbolic_bool_cond) =
                     match self.resolve_if_condition(cond, scope, true) {
                         crate::expr::ResolvedIfCond::ConstBool(true) => {
@@ -3882,11 +3893,22 @@ impl Checker<'_> {
                             }
                             union
                         } else {
+                            let else_head_span = else_span.unwrap_or_else(|| else_e.span());
                             this.merge_branch_assignments(
                                 mode,
                                 vec![
-                                    (then_branch.span(), then_assigns),
-                                    (else_e.span(), else_assigns),
+                                    BranchAssigns {
+                                        kind_label: "`if` branch",
+                                        other_noun: "branch",
+                                        span: if_head_span,
+                                        assigns: then_assigns,
+                                    },
+                                    BranchAssigns {
+                                        kind_label: "`else` branch",
+                                        other_noun: "branch",
+                                        span: else_head_span,
+                                        assigns: else_assigns,
+                                    },
                                 ],
                             )
                         }
@@ -3909,11 +3931,40 @@ impl Checker<'_> {
                             && then_assigns.has_any_satisfiable(&this.solver)
                         {
                             // Q5: hardware `if` in `comb` requires `else` when `then` makes any assignment.
-                            this.emit_error(
+                            let mut names: Vec<String> = Vec::new();
+                            let mut related_spans: Vec<(Span, String)> = Vec::new();
+                            let mut seen_related = HashSet::new();
+                            for p in then_assigns.assigned_paths() {
+                                let satisfiable = p.guard.as_ref().is_none_or(|g| {
+                                    this.solver.check_validity(&g.not()) != Validity::Valid
+                                });
+                                if satisfiable {
+                                    let name = p.display_name();
+                                    if !names.contains(&name) {
+                                        names.push(name.clone());
+                                    }
+                                    if let Some(assign_span) = p.span
+                                        && seen_related.insert(assign_span)
+                                    {
+                                        related_spans.push((assign_span, name));
+                                    }
+                                }
+                            }
+                            let formatted = format_backtick_list(&names);
+                            let mut diag = Diagnostic::error(
                                 "inconsistent_conditional_assignments",
-                                *span,
-                                "`if` inside a `comb` block makes assignments without an `else` branch (would infer a latch).",
+                                if_head_span,
+                                format!(
+                                    "`if` inside `comb` assigns {formatted} without an `else` branch (would infer a latch)."
+                                ),
                             );
+                            for (assign_span, name) in related_spans {
+                                diag = diag.with_related(
+                                    assign_span,
+                                    format!("`{name}` is assigned here"),
+                                );
+                            }
+                            this.diagnostics.push(diag);
                         }
                         // In `seq` (or compile-time `if`), partial/missing `else` is allowed.
                         then_assigns
@@ -3957,7 +4008,12 @@ impl Checker<'_> {
                         let arm_assigns = this.with_guard(pat_guard, None, |this| {
                             this.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns)
                         });
-                        groups.push((arm.body.span(), arm_assigns));
+                        groups.push(BranchAssigns {
+                            kind_label: "`case` arm",
+                            other_noun: "arm",
+                            span: arm.pattern.span(),
+                            assigns: arm_assigns,
+                        });
                         if let Some(ar) = this.logic_ctx.active_comb_reads.take() {
                             branch_reads.push(ar);
                         }
@@ -4018,7 +4074,12 @@ impl Checker<'_> {
                                 ret,
                                 outer_assigns,
                             );
-                            groups.push((arm.body.span(), arm_assigns));
+                            groups.push(BranchAssigns {
+                                kind_label: "`match` arm",
+                                other_noun: "arm",
+                                span: arm.pattern.span(),
+                                assigns: arm_assigns,
+                            });
                             if let Some(ar) = this.logic_ctx.active_comb_reads.take() {
                                 branch_reads.push(ar);
                             }
@@ -4083,7 +4144,7 @@ impl Checker<'_> {
                     );
                 }
                 for ext_path in &info.external_assigns {
-                    let stamped_ext = self.stamp_path(ext_path);
+                    let stamped_ext = self.stamp_path(ext_path).with_span(*span);
                     if mode == LogicMode::Comb {
                         self.record_comb_dep(stamped_ext.clone(), call_reads.clone(), *span);
                     }
@@ -4497,33 +4558,97 @@ impl Checker<'_> {
     fn merge_branch_assignments(
         &mut self,
         mode: LogicMode,
-        branches: Vec<(Span, AssignTracker)>,
+        branches: Vec<BranchAssigns>,
     ) -> AssignTracker {
-        let Some((_, first)) = branches.first() else {
+        if branches.is_empty() {
             return AssignTracker::new();
-        };
+        }
         match mode {
             LogicMode::Comb => {
-                for (span, other) in branches.iter().skip(1) {
-                    if !first.same_target_set(other, &self.ctx, &self.solver) {
-                        self.emit_error(
-                            "inconsistent_conditional_assignments",
-                            *span,
-                            "All branches of a conditional inside `comb` must assign the exact same set of signals.",
-                        );
+                // Build a covering union of all paths assigned across all branches.
+                let mut union = AssignTracker::new();
+                for branch in &branches {
+                    for p in branch.assigns.assigned_paths() {
+                        if !union.covers_path(p, &self.ctx, &self.solver) {
+                            union.insert_unchecked(p.clone(), &self.solver);
+                        }
                     }
                 }
-                first.clone()
+
+                // Report each branch that fails to assign signals driven by other branches.
+                for branch in &branches {
+                    let mut missing: Vec<&AssignPath> = Vec::new();
+                    for p in union.assigned_paths() {
+                        if !branch.assigns.covers_path(p, &self.ctx, &self.solver) {
+                            if missing.iter().any(|m| {
+                                m.display_name() == p.display_name()
+                                    || crate::assign::path_covers(m, p, &self.solver)
+                            }) {
+                                continue;
+                            }
+                            missing.retain(|m| !crate::assign::path_covers(p, m, &self.solver));
+                            missing.push(p);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let names: Vec<String> = missing.iter().map(|p| p.display_name()).collect();
+                        let formatted = format_backtick_list(&names);
+                        let mut diag = Diagnostic::error(
+                            "inconsistent_conditional_assignments",
+                            branch.span,
+                            format!(
+                                "{} inside `comb` does not assign {formatted}.",
+                                branch.kind_label
+                            ),
+                        );
+                        let mut seen_related = HashSet::new();
+                        for p in &missing {
+                            if let Some(assign_span) = p.span
+                                && seen_related.insert(assign_span)
+                            {
+                                diag = diag.with_related(
+                                    assign_span,
+                                    format!(
+                                        "`{}` is assigned in another {} here",
+                                        p.display_name(),
+                                        branch.other_noun
+                                    ),
+                                );
+                            }
+                        }
+                        self.diagnostics.push(diag);
+                    }
+                }
+                union
             }
             LogicMode::Seq => {
                 let mut union = AssignTracker::new();
-                for (_, branch) in branches {
-                    for p in branch.assigned_paths() {
+                for branch in branches {
+                    for p in branch.assigns.assigned_paths() {
                         union.insert_unchecked(p.clone(), &self.solver);
                     }
                 }
                 union
             }
+        }
+    }
+}
+
+struct BranchAssigns {
+    kind_label: &'static str,
+    other_noun: &'static str,
+    span: Span,
+    assigns: AssignTracker,
+}
+
+fn format_backtick_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [first, second] => format!("`{first}` and `{second}`"),
+        [init @ .., last] => {
+            let head: Vec<String> = init.iter().map(|s| format!("`{s}`")).collect();
+            format!("{}, and `{last}`", head.join(", "))
         }
     }
 }
