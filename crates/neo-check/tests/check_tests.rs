@@ -5316,3 +5316,64 @@ module Latch(t: Timing) {
     assert_eq!(d.related.len(), 1);
     assert_eq!(&latch_src[d.related[0].span.start..d.related[0].span.end], "out");
 }
+
+#[test]
+fn banked_read_homepage_example_rejects_untrimmed_row_and_accepts_slice_fix() {
+    let buggy = r#"
+module BankedRead(T: LogicType, n: UInt, t: Timing)
+where n >= 4 {
+  input table(t): Array(T, n);
+  input addr(t): Bits(clog2(n));
+  output out(t): T;
+} {
+  logic even(t): Array(T, (n + 1) / 2);
+  logic odd(t): Array(T, n / 2);
+  for i in 0..(n + 1) / 2 { assign even[i] = table[2 * i]; }
+  for i in 0..n / 2 { assign odd[i] = table[2 * i + 1]; }
+  logic bank(t): Bits(1) = addr{0:0};
+  logic row(t): Bits(clog2(n) - 1) = addr{clog2(n) - 1 : 1};
+  assign out = if bank {
+    odd.select(row)
+  } else {
+    even.select(row)
+  };
+}
+"#;
+    let bug_res = check_single(buggy);
+    assert_eq!(bug_res.diagnostics.len(), 1, "{:?}", bug_res.diagnostics);
+    let d = &bug_res.diagnostics[0];
+    assert_eq!(d.code, "type_mismatch");
+    assert_eq!(&buggy[d.span.start..d.span.end], "row");
+    assert_eq!(
+        d.message,
+        "`select` index must have width `clog2(n / 2)`, got `clog2(n) - 1`."
+    );
+    assert!(
+        d.notes.iter().any(|n| n.contains("n = 33")),
+        "expected counterexample note mentioning n = 33, got {:?}",
+        d.notes
+    );
+
+    let fixed = r#"
+module BankedRead(T: LogicType, n: UInt, t: Timing)
+where n >= 4 {
+  input table(t): Array(T, n);
+  input addr(t): Bits(clog2(n));
+  output out(t): T;
+} {
+  logic even(t): Array(T, (n + 1) / 2);
+  logic odd(t): Array(T, n / 2);
+  for i in 0..(n + 1) / 2 { assign even[i] = table[2 * i]; }
+  for i in 0..n / 2 { assign odd[i] = table[2 * i + 1]; }
+  logic bank(t): Bits(1) = addr{0:0};
+  logic row(t): Bits(clog2(n) - 1) = addr{clog2(n) - 1 : 1};
+  assign out = if bank {
+    odd.select(row{clog2(n / 2) - 1 : 0})
+  } else {
+    even.select(row)
+  };
+}
+"#;
+    let fix_res = check_single(fixed);
+    assert!(fix_res.diagnostics.is_empty(), "{:?}", fix_res.diagnostics);
+}

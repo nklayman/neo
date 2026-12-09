@@ -38,27 +38,30 @@ module MultiplyAdd(fast: Bool, t: Timing) {
   {
     tab: 'Symbolic validation',
     source: `module BankedRead(T: LogicType, n: UInt, t: Timing)
-where n >= 4{+, n % 2 == 0+} {
+where n >= 4 {
   input table(t): Array(T, n);
   input addr(t): Bits(clog2(n));
   output out(t): T;
 } {
-  logic banks(t): Array(Array(T, n / 2), 2);
-  for i in 0..n / 2 {
-    assign banks[0][i] = table[2 * i];
-    assign banks[1][i] = table[2 * i + 1];
-  }
+  logic even(t): Array(T, (n + 1) / 2);
+  logic odd(t): Array(T, n / 2);
+  for i in 0..(n + 1) / 2 { assign even[i] = table[2 * i]; }
+  for i in 0..n / 2 { assign odd[i] = table[2 * i + 1]; }
   logic bank(t): Bits(1) = addr{0:0};
   logic row(t): Bits(clog2(n) - 1) = addr{clog2(n) - 1 : 1};
-  assign out = banks.select(bank).select(<<row>>);
+  assign out = if bank {
+    odd.select(<<row>>{+{clog2(n / 2) - 1 : 0}+})
+  } else {
+    even.select(row)
+  };
 }`,
     error: 'error[type_mismatch]',
     message: [
       '`select` index must have width `clog2(n / 2)`, got `clog2(n) - 1`.',
       'note: for example, when `n = 33`',
     ],
-    bug: 'Splitting a table into two banks works for every power of two — and even odd sizes like 7 — so tests rarely catch it. At `n = 33`, the upper address slice is 5 bits wide while each 16-entry bank expects 4.',
-    fix: 'With `n` constrained to even sizes, Neo proves `clog2(n) - 1 == clog2(n / 2)` for every valid `n` and rejects odd instantiations at the call site.',
+    bug: 'Splitting a table into even and odd banks works for every power of two — and even odd sizes like 7 — so tests rarely catch it. At `n = 33`, `row` is 5 bits wide while the 16-entry odd bank expects 4.',
+    fix: 'Slicing `row` to `clog2(n / 2)` bits matches the odd bank’s width. Neo proves the slice is in bounds and both `select` calls type-check for every `n >= 4`.',
   },
 ]
 

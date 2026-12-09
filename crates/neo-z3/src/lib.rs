@@ -332,14 +332,36 @@ impl Z3Context {
 
         let two_a = two.mul(a);
         let two_b = two.mul(b);
+        let two_a_minus_1 = two_a.sub(&one);
+        let two_b_minus_1 = two_b.sub(&one);
 
         vec![
             // Monotonicity in both directions.
             a.ge(&one).and(&a.le(b)).implies(&ca.le(&cb)),
             b.ge(&one).and(&b.le(a)).implies(&cb.le(&ca)),
-            // Doubling identities: clog2(2 * x) == clog2(x) + 1 for x >= 1.
-            a.ge(&one).and(&b.eq(&two_a)).implies(&cb.eq(&ca.add(&one))),
-            b.ge(&one).and(&a.eq(&two_b)).implies(&ca.eq(&cb.add(&one))),
+            // Doubling upper bounds: 1 <= y <= 2 * x ==> clog2(y) <= clog2(x) + 1 (for x >= 1).
+            a.ge(&one)
+                .and(&b.ge(&one))
+                .and(&b.le(&two_a))
+                .implies(&cb.le(&ca.add(&one))),
+            b.ge(&one)
+                .and(&a.ge(&one))
+                .and(&a.le(&two_b))
+                .implies(&ca.le(&cb.add(&one))),
+            // Doubling lower bounds:
+            //   x >= 1 && y >= 2 * x     ==> clog2(y) >= clog2(x) + 1
+            //   x >= 2 && y >= 2 * x - 1 ==> clog2(y) >= clog2(x) + 1
+            // Together with the upper bound, these yield exact identities for both
+            // `clog2(2 * x)` (x >= 1) and `clog2(2 * x - 1)` (x >= 2), i.e.,
+            // `clog2((n + 1) / 2) == clog2(n) - 1` for `n >= 3`.
+            a.ge(&one).and(&b.ge(&two_a)).implies(&cb.ge(&ca.add(&one))),
+            b.ge(&one).and(&a.ge(&two_b)).implies(&ca.ge(&cb.add(&one))),
+            a.ge(&two)
+                .and(&b.ge(&two_a_minus_1))
+                .implies(&cb.ge(&ca.add(&one))),
+            b.ge(&two)
+                .and(&a.ge(&two_b_minus_1))
+                .implies(&ca.ge(&cb.add(&one))),
         ]
     }
 
@@ -1341,6 +1363,48 @@ mod tests {
                     &cn.le(&cm),
                 ),
                 Validity::Valid
+            );
+
+            // Ceiling-half and floor-half identities:
+            //   n >= 3 => clog2((n + 1) / 2) == clog2(n) - 1
+            //   n >= 2 => clog2(n / 2) <= clog2(n) - 1
+            let ceil_half = n.add(&ctx.int_val(1)).div(&ctx.int_val(2));
+            let floor_half = n.div(&ctx.int_val(2));
+            for ax in ctx.clog2_axioms(&ceil_half) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_axioms(&floor_half) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_pair_axioms(&n, &ceil_half) {
+                solver.assert(&ax);
+            }
+            for ax in ctx.clog2_pair_axioms(&n, &floor_half) {
+                solver.assert(&ax);
+            }
+            let c_ceil_half = ctx.clog2_expr(&ceil_half);
+            let c_floor_half = ctx.clog2_expr(&floor_half);
+
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(3)),
+                    &c_ceil_half.eq(&cn.sub(&ctx.int_val(1))),
+                ),
+                Validity::Valid
+            );
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(2)),
+                    &c_floor_half.le(&cn.sub(&ctx.int_val(1))),
+                ),
+                Validity::Valid
+            );
+            assert_eq!(
+                solver.check_implies(
+                    &n.ge(&ctx.int_val(4)),
+                    &c_floor_half.eq(&cn.sub(&ctx.int_val(1))),
+                ),
+                Validity::Invalid
             );
         });
     }
