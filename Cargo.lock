@@ -223,6 +223,7 @@ dependencies = [
  "clap",
  "neo-check",
  "neo-diag",
+ "neo-dyno",
  "neo-elab",
  "neo-firrtl",
  "neo-ir",
@@ -235,6 +236,13 @@ dependencies = [
 [[package]]
 name = "neo-diag"
 version = "0.1.0"
+
+[[package]]
+name = "neo-dyno"
+version = "0.1.0"
+dependencies = [
+ "neo-ir",
+]
 
 [[package]]
 name = "neo-elab"
@@ -298,6 +306,7 @@ version = "0.1.0"
 dependencies = [
  "neo-check",
  "neo-diag",
+ "neo-dyno",
  "neo-elab",
  "neo-firrtl",
  "neo-ir",

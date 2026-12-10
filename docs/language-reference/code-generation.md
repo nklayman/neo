@@ -31,6 +31,14 @@ Emits FIRRTL (`.fir`) ready for CIRCT (`firtool`):
 - Assignments to parts of a signal (struct fields, array elements, bit slices) are combined into whole-signal connections, since FIRRTL requires them.
 - Clocks become FIRRTL `Clock`s, `seq` blocks become registers, and `comb` blocks become `when`/`else` logic.
 
+### Dyno-IR (`--format dyno`)
+
+Emits textual [Dyno-IR](https://github.com/dyno-ir/dyno) (`.dyno`) targeting Dyno's `core`, `op`, and `hw` dialects:
+
+- Emits modules in topological order (`MODULE_DEF`, `INPUT_REGISTER_DEF`, `OUTPUT_REGISTER_DEF`, `REGISTER_DEF`, `TRIGGER_DEF`, `INSTANCE`).
+- Lowers continuous assigns and `comb` blocks to `COMB_PROCESS_DEF` with `STORE`, `IF`, and `SWITCH`/`CASE`, and lowers `seq` blocks (with sync or async resets) to `SEQ_PROCESS_DEF` with `STORE_DEFER`.
+- Preserves structured control flow, bit-slice `LOAD`/`STORE` offsets, and exact operand width invariants expected by Dyno's `CheckPass` and synthesis pipeline (`dyno-opt`).
+
 ### Hardware IR (`--format ir`)
 
 Writes the fully specialized hardware as JSON (`.neo.ir.json`), for custom analysis scripts and other tooling.

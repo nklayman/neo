@@ -136,7 +136,20 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
         "comb-only imports example should not emit a clock port in FIRRTL:\n{fir_out}"
     );
 
-    // 3. IR JSON to stdout and roundtrip via IrDesign::from_json
+    // 3. Dyno-IR to stdout
+    let (code, dyno_out, stderr) =
+        run_cli_capture(&["neo", "build", main_str, "--format", "dyno"]);
+    assert_eq!(code, 0, "dyno build failed:\n{stderr}");
+    assert!(
+        dyno_out.contains("MODULE_DEF %Top:module(\"Top\")"),
+        "missing Dyno MODULE_DEF for Top:\n{dyno_out}"
+    );
+    assert!(
+        !dyno_out.contains("TRIGGER_DEF"),
+        "comb-only imports example should not emit a trigger in Dyno-IR:\n{dyno_out}"
+    );
+
+    // 4. IR JSON to stdout and roundtrip via IrDesign::from_json
     let (code, ir_out, stderr) =
         run_cli_capture(&["neo", "build", main_str, "--format", "ir"]);
     assert_eq!(code, 0, "ir build failed:\n{stderr}");
@@ -178,6 +191,7 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     for (fmt, expected_name) in [
         ("sv", "Top.sv"),
         ("firrtl", "Top.fir"),
+        ("dyno", "Top.dyno"),
         ("ir", "Top.neo.ir.json"),
         ("rohd-stub", "Top.rohd.dart"),
     ] {
@@ -247,6 +261,18 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
         "comb-only FIRRTL must not contain a clock port:\n{comb_fir}"
     );
 
+    let (code, comb_dyno, stderr) =
+        run_cli_capture(&["neo", "build", comb_str, "--format", "dyno"]);
+    assert_eq!(code, 0, "comb dyno build failed:\n{stderr}");
+    assert!(
+        !comb_dyno.contains("TRIGGER_DEF"),
+        "comb-only Dyno-IR must not contain a trigger:\n{comb_dyno}"
+    );
+    assert!(
+        comb_dyno.contains("MODULE_DEF %CombAdd:module(\"CombAdd\")"),
+        "missing CombAdd module in Dyno-IR:\n{comb_dyno}"
+    );
+
     let (code, comb_rohd, stderr) =
         run_cli_capture(&["neo", "build", comb_str, "--format", "rohd-stub"]);
     assert_eq!(code, 0, "comb rohd-stub build failed:\n{stderr}");
@@ -272,6 +298,14 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
     assert!(
         seq_fir.contains("input t_clk : Clock"),
         "seq.neo FIRRTL must contain t_clk input:\n{seq_fir}"
+    );
+
+    let (code, seq_dyno, stderr) =
+        run_cli_capture(&["neo", "build", seq_str, "--format", "dyno"]);
+    assert_eq!(code, 0, "seq dyno build failed:\n{stderr}");
+    assert!(
+        seq_dyno.contains("\"t_clk\"") && seq_dyno.contains("SEQ_PROCESS_DEF"),
+        "seq.neo Dyno-IR must contain t_clk port and SEQ_PROCESS_DEF:\n{seq_dyno}"
     );
 }
 

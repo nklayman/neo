@@ -1,6 +1,6 @@
 # neo
 
-`neo` is a statically-checked hardware description language with symbolic Z3 parameter, bit-width, and pipeline-timing validation. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), or **ROHD** `ExternalSystemVerilogModule` interop stubs, and ships an integrated **LSP server**.
+`neo` is a statically-checked hardware description language with symbolic Z3 parameter, bit-width, and pipeline-timing validation. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), **Dyno-IR** (for [Dyno](https://github.com/dyno-ir/dyno)), or **ROHD** `ExternalSystemVerilogModule` interop stubs, and ships an integrated **LSP server**.
 
 ## Prerequisites
 - Rust toolchain (`cargo` / `rustc`)
@@ -21,10 +21,11 @@ cargo run --bin neo -- init my-project
 cargo run --bin neo -- check examples/simple/imports/src/main.neo
 cargo run --bin neo -- check examples/advanced/alu_pipeline/alu_pipeline.neo --deny-warnings --message-format json
 
-# Build SystemVerilog (default), FIRRTL 3.3.0, Concrete HW-IR JSON, or ROHD Dart stubs
+# Build SystemVerilog (default), FIRRTL 3.3.0, Dyno-IR, Concrete HW-IR JSON, or ROHD Dart stubs
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv --split-files --out build/
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format firrtl
+cargo run --bin neo -- build examples/simple/imports/src/main.neo --format dyno
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format ir
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format rohd-stub
 
@@ -45,5 +46,6 @@ cargo run --bin neo -- lsp
 - `neo-elab`: Compile-time evaluator and monomorphizer lowering to `neo-ir`
 - `neo-sv`: IEEE 1800-2012/2017 SystemVerilog emitter + ROHD `ExternalSystemVerilogModule` stub generator
 - `neo-firrtl`: FIRRTL 3.3.0 emitter with partial-LValue bit splitting
+- `neo-dyno`: Textual Dyno-IR (`.dyno`) emitter for [Dyno](https://github.com/dyno-ir/dyno)
 - `neo-lsp`: JSON-RPC 2.0 Language Server Protocol implementation
 - `neo-cli`: Unified `neo` CLI driver

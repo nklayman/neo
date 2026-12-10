@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use neo_check::CheckOptions;
 use neo_diag::{Diagnostic, DiagnosticFormatter, SourceDb};
+use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::IrDesign;
 use neo_lsp::LspSession;
@@ -107,7 +108,7 @@ impl Playground {
     }
 
     /// Checks, elaborates, and emits `source` (identified by `uri`) into the requested `format`
-    /// (`"sv"`, `"firrtl"`, `"rohd-stub"`, or `"ir"`), returning a JSON response string.
+    /// (`"sv"`, `"firrtl"`, `"dyno"`, `"rohd-stub"`, or `"ir"`), returning a JSON response string.
     pub fn compile(&mut self, uri: &str, source: &str, format: &str) -> String {
         let resp = self.compile_inner(uri, source, format);
         serde_json::to_string(&resp).unwrap_or_else(|err| {
@@ -116,9 +117,9 @@ impl Playground {
     }
 
     fn compile_inner(&self, uri: &str, source: &str, format: &str) -> CompileResponse {
-        if !matches!(format, "sv" | "firrtl" | "rohd-stub" | "ir") {
+        if !matches!(format, "sv" | "firrtl" | "dyno" | "rohd-stub" | "ir") {
             let msg = format!(
-                "unsupported output format `{format}` (expected `sv`, `firrtl`, `rohd-stub`, or `ir`)"
+                "unsupported output format `{format}` (expected `sv`, `firrtl`, `dyno`, `rohd-stub`, or `ir`)"
             );
             return single_error_response(format, "invalid_format", msg);
         }
@@ -199,6 +200,7 @@ fn emit_artifact(design: &IrDesign, format: &str) -> Result<String, String> {
     match format {
         "sv" => Ok(emit_sv(design, &SvOptions::default())),
         "firrtl" => emit_firrtl(design, &FirrtlOptions::default()).map_err(|e| e.to_string()),
+        "dyno" => emit_dyno(design, &DynoOptions::default()).map_err(|e| e.to_string()),
         "rohd-stub" => Ok(emit_rohd_stubs(design)),
         "ir" => design.to_json_pretty().map_err(|e| e.to_string()),
         other => Err(format!("unsupported output format `{other}`")),
@@ -378,7 +380,7 @@ pub extern "C" fn neo_playground_lsp_message(
     into_c_string(output)
 }
 
-/// Compiles `source_ptr` (at `uri_ptr`) to `format_ptr` (`sv`, `firrtl`, `rohd-stub`, `ir`) and
+/// Compiles `source_ptr` (at `uri_ptr`) to `format_ptr` (`sv`, `firrtl`, `dyno`, `rohd-stub`, `ir`) and
 /// returns a newly allocated UTF-8 C string containing the JSON [`CompileResponse`]. Caller must
 /// free the returned pointer with [`neo_playground_free_string`].
 #[unsafe(no_mangle)]
@@ -713,7 +715,7 @@ mod tests {
             ("file:///alu_pipeline.neo", ALU_PIPELINE_SRC),
             ("file:///parameter_invariants.neo", PARAM_INVARIANTS_SRC),
         ] {
-            for format in ["sv", "firrtl", "rohd-stub", "ir"] {
+            for format in ["sv", "firrtl", "dyno", "rohd-stub", "ir"] {
                 let raw = pg.compile(uri, src, format);
                 let resp: Value = serde_json::from_str(&raw).unwrap();
                 assert_eq!(
@@ -727,6 +729,7 @@ mod tests {
                 match format {
                     "sv" => assert!(output.contains("module Top")),
                     "firrtl" => assert!(output.contains("circuit Top")),
+                    "dyno" => assert!(output.contains("MODULE_DEF %Top:module(\"Top\")")),
                     "rohd-stub" => assert!(output.contains("class Top")),
                     "ir" => {
                         let ir: Value = serde_json::from_str(output).unwrap();

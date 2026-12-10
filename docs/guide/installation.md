@@ -88,6 +88,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 | --- | --- | --- |
 | `sv` (default) | `.sv` | Readable, synthesizable SystemVerilog |
 | `firrtl` | `.fir` | FIRRTL circuit output (for CIRCT) |
+| `dyno` | `.dyno` | Textual Dyno-IR (for [Dyno](https://github.com/dyno-ir/dyno)) |
 | `ir` | `.neo.ir.json` | Concrete hardware IR in JSON format |
 | `rohd-stub` | `.rohd.dart` | Dart wrapper stubs for integrating with ROHD |
 
@@ -108,6 +109,9 @@ neo build src/main.neo --format sv
 
 # Emit FIRRTL to a file
 neo build src/main.neo --format firrtl --out build/design.fir
+
+# Emit Dyno-IR to a file
+neo build src/main.neo --format dyno --out build/design.dyno
 
 # Emit hardware IR as JSON
 neo build src/main.neo --format ir --out build/design.neo.ir.json

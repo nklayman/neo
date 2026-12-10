@@ -19,6 +19,7 @@ neo-elab.workspace = true
 neo-ir.workspace = true
 neo-sv.workspace = true
 neo-firrtl.workspace = true
+neo-dyno.workspace = true
 neo-lsp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

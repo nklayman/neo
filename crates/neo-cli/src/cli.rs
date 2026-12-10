@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use neo_diag::{Diagnostic, DiagnosticFormatter, Severity, SourceDb};
+use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
@@ -54,6 +55,7 @@ pub enum MessageFormat {
 pub enum BuildFormat {
     Sv,
     Firrtl,
+    Dyno,
     Ir,
     #[value(name = "rohd-stub")]
     RohdStub,
@@ -64,6 +66,7 @@ impl BuildFormat {
         match self {
             BuildFormat::Sv => "sv",
             BuildFormat::Firrtl => "fir",
+            BuildFormat::Dyno => "dyno",
             BuildFormat::Ir => "neo.ir.json",
             BuildFormat::RohdStub => "rohd.dart",
         }
@@ -538,6 +541,13 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         BuildFormat::Sv => emit_sv(&design, &SvOptions::default()),
         BuildFormat::Firrtl => match emit_firrtl(&design, &FirrtlOptions::default()) {
             Ok(fir) => fir,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        },
+        BuildFormat::Dyno => match emit_dyno(&design, &DynoOptions::default()) {
+            Ok(dyno) => dyno,
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");
                 return 1;
