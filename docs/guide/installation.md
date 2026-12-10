@@ -8,12 +8,13 @@ To build `neo` from source you need:
 
 - **Rust toolchain** (`rustc` and `cargo`)
 - **Z3** (`libz3-dev`) and **libclang** (`libclang-dev`)
+- **Clang 22+ with `libc++`** (`clang-22`, `libc++-22-dev`, `libc++abi-22-dev`) for compiling the embedded Dyno-IR C++ builder (`third_party/dyno` submodule)
 
 On Ubuntu / Debian:
 
 ```bash
 sudo apt-get update
-sudo apt-get install libz3-dev libclang-dev
+sudo apt-get install libz3-dev libclang-dev clang-22 libc++-22-dev libc++abi-22-dev
 ```
 
 ### Optional Hardware Tooling
@@ -28,6 +29,7 @@ To simulate or synthesize Neo's generated output, you may also want:
 ```bash
 git clone https://github.com/nklayman/neo
 cd neo
+git submodule update --init third_party/dyno
 cargo build --release --bin neo
 ```
 

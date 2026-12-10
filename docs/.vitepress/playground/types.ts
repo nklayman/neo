@@ -1,4 +1,4 @@
-export type OutputFormat = 'sv' | 'firrtl' | 'ir'
+export type OutputFormat = 'sv' | 'firrtl' | 'dyno' | 'ir'
 
 export interface OutputFormatInfo {
   id: OutputFormat
@@ -22,6 +22,13 @@ export const OUTPUT_FORMATS: readonly OutputFormatInfo[] = [
     shortLabel: 'FIRRTL',
     extension: 'fir',
     monacoLanguage: 'firrtl',
+  },
+  {
+    id: 'dyno',
+    label: 'Dyno-IR',
+    shortLabel: 'Dyno',
+    extension: 'dyno',
+    monacoLanguage: 'dyno',
   },
   {
     id: 'ir',

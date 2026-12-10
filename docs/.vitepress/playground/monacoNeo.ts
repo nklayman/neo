@@ -2,6 +2,7 @@ import type * as Monaco from 'monaco-editor'
 
 export const NEO_LANGUAGE_ID = 'neo'
 export const FIRRTL_LANGUAGE_ID = 'firrtl'
+export const DYNO_LANGUAGE_ID = 'dyno'
 export const NEO_LIGHT_THEME = 'neo-light'
 export const NEO_DARK_THEME = 'neo-dark'
 
@@ -384,6 +385,156 @@ export const FIRRTL_MONARCH_LANGUAGE: Monaco.languages.IMonarchLanguage = {
 }
 
 /**
+ * Language configuration for Dyno-IR output.
+ */
+export const DYNO_LANGUAGE_CONFIG: Monaco.languages.LanguageConfiguration = {
+  comments: {
+    lineComment: '//',
+  },
+  brackets: [
+    ['{', '}'],
+    ['[', ']'],
+    ['(', ')'],
+  ],
+  autoClosingPairs: [
+    { open: '{', close: '}' },
+    { open: '[', close: ']' },
+    { open: '(', close: ')' },
+    { open: '"', close: '"', notIn: ['string'] },
+  ],
+  wordPattern: /[%#a-zA-Z_][a-zA-Z0-9_']*/,
+}
+
+/**
+ * Monarch tokenizer for Dyno-IR (`.dyno`) emitted by Neo.
+ */
+export const DYNO_MONARCH_LANGUAGE: Monaco.languages.IMonarchLanguage = {
+  defaultToken: '',
+  tokenPostfix: '.dyno',
+
+  declOpcodes: [
+    'MODULE_DEF',
+    'INPUT_REGISTER_DEF',
+    'OUTPUT_REGISTER_DEF',
+    'INOUT_REGISTER_DEF',
+    'REF_REGISTER_DEF',
+    'REGISTER_DEF',
+    'TRIGGER_DEF',
+    'INSTANCE',
+    'COMB_PROCESS_DEF',
+    'SEQ_PROCESS_DEF',
+    'INIT_PROCESS_DEF',
+    'FINAL_PROCESS_DEF',
+  ],
+
+  controlOpcodes: ['IF', 'SWITCH', 'CASE', 'CASE_DEFAULT', 'CASE_X', 'CASE_Z', 'YIELD'],
+
+  typeKeywords: [
+    'module',
+    'block',
+    'register',
+    'wire',
+    'trigger',
+    'process',
+    'string',
+    'pointer',
+    'pos',
+    'neg',
+    'any',
+  ],
+
+  brackets: [
+    { open: '{', close: '}', token: 'delimiter.curly' },
+    { open: '[', close: ']', token: 'delimiter.square' },
+    { open: '(', close: ')', token: 'delimiter.parenthesis' },
+  ],
+
+  tokenizer: {
+    root: [
+      // Comments
+      [/\/\/.*$/, 'comment'],
+
+      // Source location annotations like ["seq.neo:1:1-1"]
+      [/\["[^"]*"(?:,\s*"[^"]*")*\]/, 'annotation'],
+
+      // Strings
+      [/"([^"\\]|\\.)*$/, 'string.invalid'],
+      [/"/, { token: 'string.quote', bracket: '@open', next: '@string' }],
+
+      // Dyno sized constants like #8'd0, #80'h1234_56789abc_def01122, #4'b1010
+      [/#\d+'[hH][0-9a-fA-F_xXzZ?]+/, 'number.hex'],
+      [/#\d+'[dDbBoO][0-9_xXzZ?]+/, 'number'],
+
+      // SSA identifiers (%r0, %w1, %b0, %Top, %0)
+      [/%[a-zA-Z0-9_]+/, 'variable.member'],
+
+      // Plain integers (widths, trigger counts, etc.)
+      [/\b[0-9]+\b/, 'number'],
+
+      // Opcodes and types
+      [
+        /[A-Z][A-Z0-9_]*/,
+        {
+          cases: {
+            '@declOpcodes': 'keyword.declaration',
+            '@controlOpcodes': 'keyword.control',
+            '@default': 'entity.function',
+          },
+        },
+      ],
+      [
+        /[a-z_][a-zA-Z0-9_]*/,
+        {
+          cases: {
+            '@typeKeywords': 'type.identifier',
+            '@default': 'identifier',
+          },
+        },
+      ],
+
+      // Whitespace
+      [/[ \t\r\n]+/, 'white'],
+
+      // Brackets & punctuation
+      [/[{}()[\]]/, '@brackets'],
+      [/[:,]/, 'delimiter'],
+    ],
+
+    string: [
+      [/[^\\"]+/, 'string'],
+      [/\\./, 'string.escape'],
+      [/"/, { token: 'string.quote', bracket: '@close', next: '@pop' }],
+    ],
+  },
+}
+
+/**
+ * Registers the `dyno` language, configuration, and Monarch tokenizer with Monaco.
+ */
+export function registerDynoLanguage(monaco: typeof Monaco): void {
+  const alreadyRegistered = monaco.languages
+    .getLanguages()
+    .some((lang) => lang.id === DYNO_LANGUAGE_ID)
+
+  if (!alreadyRegistered) {
+    monaco.languages.register({
+      id: DYNO_LANGUAGE_ID,
+      extensions: ['.dyno'],
+      aliases: ['Dyno-IR', 'dyno', 'Dyno'],
+    })
+  }
+
+  monaco.languages.setLanguageConfiguration(
+    DYNO_LANGUAGE_ID,
+    DYNO_LANGUAGE_CONFIG,
+  )
+  monaco.languages.setMonarchTokensProvider(
+    DYNO_LANGUAGE_ID,
+    DYNO_MONARCH_LANGUAGE,
+  )
+}
+
+/**
  * Registers the `neo` language, configuration, and Monarch tokenizer with Monaco.
  */
 export function registerNeoLanguage(monaco: typeof Monaco): void {
@@ -544,7 +695,7 @@ export function registerNeoThemes(monaco: typeof Monaco): void {
 }
 
 /**
- * Convenience helper to configure MonacoEnvironment, Neo & FIRRTL languages,
+ * Convenience helper to configure MonacoEnvironment, Neo, FIRRTL & Dyno-IR languages,
  * and the Neo light/dark themes in one idempotent call.
  */
 export function configureNeoMonaco(
@@ -554,5 +705,6 @@ export function configureNeoMonaco(
   setupMonacoEnvironment(workers)
   registerNeoLanguage(monaco)
   registerFirrtlLanguage(monaco)
+  registerDynoLanguage(monaco)
   registerNeoThemes(monaco)
 }

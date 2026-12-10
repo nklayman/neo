@@ -216,7 +216,7 @@ export class NeoWasmClient {
   }
 
   /**
-   * Compiles Neo source to the requested target format (`sv`, `firrtl`, `ir`).
+   * Compiles Neo source to the requested target format (`sv`, `firrtl`, `dyno`, `ir`).
    */
   compile(
     uri: string,

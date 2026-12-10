@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -24,14 +26,20 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Z3, libclang, Verilator, Icarus Verilog, and CIRCT firtool
+      - name: Install Z3, libclang, Clang 22 + libc++, Verilator, Icarus Verilog, and CIRCT firtool
         run: |
           sudo apt-get update
-          sudo apt-get install -y libz3-dev libclang-dev verilator iverilog
+          sudo apt-get install -y libz3-dev libclang-dev verilator iverilog lsb-release wget software-properties-common gnupg
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 22
+          rm -f /tmp/llvm.sh
+          sudo apt-get install -y libc++-22-dev libc++abi-22-dev
           curl -fsSL https://github.com/llvm/circt/releases/download/firtool-1.164.0/firrtl-bin-linux-x64.tar.gz \
             | tar -xz -C /tmp
           sudo install -m 0755 /tmp/firtool-1.164.0/bin/firtool /usr/local/bin/firtool
           rm -rf /tmp/firtool-1.164.0
+          clang++-22 --version
           firtool --version
           verilator --version
 
@@ -77,6 +85,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Install Rust toolchain (wasm32-unknown-emscripten)
         uses: dtolnay/rust-toolchain@stable

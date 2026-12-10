@@ -17,5 +17,5 @@
       ]
     }
   },
-  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y libz3-dev libclang-dev verilator iverilog && curl -fsSL https://github.com/llvm/circt/releases/download/firtool-1.164.0/firrtl-bin-linux-x64.tar.gz | tar -xz -C /tmp && sudo install -m 0755 /tmp/firtool-1.164.0/bin/firtool /usr/local/bin/firtool && rm -rf /tmp/firtool-1.164.0 && cargo test --workspace"
+  "postCreateCommand": "git submodule update --init third_party/dyno && sudo apt-get update && sudo apt-get install -y libz3-dev libclang-dev clang-22 libc++-22-dev libc++abi-22-dev verilator iverilog && curl -fsSL https://github.com/llvm/circt/releases/download/firtool-1.164.0/firrtl-bin-linux-x64.tar.gz | tar -xz -C /tmp && sudo install -m 0755 /tmp/firtool-1.164.0/bin/firtool /usr/local/bin/firtool && rm -rf /tmp/firtool-1.164.0 && cargo test --workspace"
 }

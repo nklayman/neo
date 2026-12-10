@@ -1,7 +1,6 @@
-use std::collections::{HashMap, HashSet};
-
 use neo_ir::*;
 
+use crate::ffi::verify_parse_dyno;
 use crate::{DynoError, DynoOptions, emit_dyno};
 
 fn sig(id: u32, name: &str, kind: SignalKind, hw_type: HwType) -> IrSignal {
@@ -23,183 +22,12 @@ fn port(id: u32, name: &str, dir: PortDir) -> IrPort {
     }
 }
 
-/// Lightweight Dyno-IR structural checker verifying key invariants enforced by Dyno's
-/// `HWParser`, `ModuleIRef`, and `CheckPass`:
-/// - Balanced `{` / `}` braces
-/// - Globally unique `%ident` definitions (no accidental collision/overwrite)
-/// - Module block header ordering: ports -> internal regs -> triggers -> instances/processes
-/// - All `INSTANCE` references point to previously defined `MODULE_DEF`s with exact port counts
-/// - Every `wire` SSA use is defined before use, and simple/compare ops have matching widths
+/// Parses the emitted Dyno-IR text using Dyno's actual C++ `HWParser`, rebuilds module caches,
+/// and verifies it with `dyno::CheckPass`.
 fn assert_valid_dyno_ir(dyno: &str) {
-    let mut brace_depth: i32 = 0;
-    let mut defined_modules: HashMap<String, usize> = HashMap::new();
-    let mut defined_idents: HashSet<String> = HashSet::new();
-    let mut wire_widths: HashMap<String, u32> = HashMap::new();
-    let mut current_module: Option<(String, usize, u8)> = None; // (name, port_count, phase)
-
-    for (line_idx, raw_line) in dyno.lines().enumerate() {
-        let line_no = line_idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-
-        let opens = line.chars().filter(|&c| c == '{').count() as i32;
-        let closes = line.chars().filter(|&c| c == '}').count() as i32;
-
-        if line.starts_with("MODULE_DEF ") {
-            assert_eq!(brace_depth, 0, "line {line_no}: nested MODULE_DEF");
-            let rest = line.strip_prefix("MODULE_DEF ").unwrap();
-            let mod_ident = rest.split(':').next().unwrap().trim().to_string();
-            assert!(
-                defined_idents.insert(mod_ident.clone()),
-                "line {line_no}: duplicate global ident {mod_ident}"
-            );
-            current_module = Some((mod_ident, 0, 0));
-        } else if brace_depth == 1 && !line.starts_with('}') {
-            let opc = line.split_whitespace().next().unwrap();
-            if let Some((_, ref mut port_count, ref mut phase)) = current_module {
-                let new_phase = match opc {
-                    "INPUT_REGISTER_DEF" | "OUTPUT_REGISTER_DEF" => {
-                        *port_count += 1;
-                        0
-                    }
-                    "REGISTER_DEF" => 1,
-                    "TRIGGER_DEF" => 2,
-                    "INSTANCE" | "COMB_PROCESS_DEF" | "SEQ_PROCESS_DEF" => 3,
-                    other => panic!("line {line_no}: unexpected module-level op `{other}`"),
-                };
-                assert!(
-                    new_phase >= *phase,
-                    "line {line_no}: module header out of order (`{opc}` after phase {phase})"
-                );
-                *phase = new_phase;
-            }
-            if opc == "INSTANCE" {
-                // `INSTANCE %i0:string("u"), %Mod, %r0, %r1`
-                let after = line.strip_prefix("INSTANCE ").unwrap();
-                let parts: Vec<&str> = after.split(',').map(str::trim).collect();
-                assert!(parts.len() >= 2, "line {line_no}: malformed INSTANCE");
-                let target_mod = parts[1];
-                let expected_ports = defined_modules.get(target_mod).unwrap_or_else(|| {
-                    panic!(
-                        "line {line_no}: INSTANCE references undefined module `{target_mod}` (must be defined earlier)"
-                    )
-                });
-                assert_eq!(
-                    parts.len() - 2,
-                    *expected_ports,
-                    "line {line_no}: INSTANCE port count mismatch for {target_mod}"
-                );
-            }
-        }
-
-        // Check SSA wire/def uniqueness and width invariants on instructions inside processes.
-        if brace_depth >= 2 && !line.starts_with('}') {
-            let mut tokens = line.split_whitespace();
-            let opc = tokens.next().unwrap();
-            let rest = line[opc.len()..].trim();
-            let rest_no_braces = rest.split('{').next().unwrap().trim();
-            let operands: Vec<&str> = if rest_no_braces.is_empty() {
-                vec![]
-            } else {
-                rest_no_braces.split(',').map(str::trim).collect()
-            };
-
-            // Record defs and check width consistency on simple/compare ops.
-            let mut def_width: Option<u32> = None;
-            let mut use_widths: Vec<u32> = Vec::new();
-            for op in &operands {
-                if let Some((ident, ty)) = op.split_once(':') {
-                    assert!(
-                        ident.starts_with('%'),
-                        "line {line_no}: expected %ident before `:` in `{op}`"
-                    );
-                    assert!(
-                        defined_idents.insert(ident.to_string()),
-                        "line {line_no}: duplicate SSA def `{ident}`"
-                    );
-                    if let Some(w_str) = ty.strip_prefix("wire(").and_then(|s| s.strip_suffix(')'))
-                    {
-                        let w: u32 = w_str
-                            .parse()
-                            .unwrap_or_else(|_| panic!("line {line_no}: bad wire width `{ty}`"));
-                        wire_widths.insert(ident.to_string(), w);
-                        def_width = Some(w);
-                    }
-                } else if op.starts_with('%') {
-                    assert!(
-                        defined_idents.contains(*op),
-                        "line {line_no}: use of undefined SSA value `{op}`"
-                    );
-                    if let Some(&w) = wire_widths.get(*op) {
-                        use_widths.push(w);
-                    }
-                } else if let Some(after_hash) = op.strip_prefix('#') {
-                    let w_str = after_hash.split('\'').next().unwrap();
-                    let w: u32 = w_str
-                        .parse()
-                        .unwrap_or_else(|_| panic!("line {line_no}: bad constant `{op}`"));
-                    use_widths.push(w);
-                }
-            }
-
-            if matches!(
-                opc,
-                "ADD"
-                    | "SUB"
-                    | "MUL"
-                    | "UDIV"
-                    | "UMOD"
-                    | "AND"
-                    | "OR"
-                    | "XOR"
-                    | "SLL"
-                    | "SRL"
-                    | "SRA"
-            ) {
-                let dw = def_width.unwrap_or_else(|| panic!("line {line_no}: missing def wire"));
-                for &uw in &use_widths {
-                    assert_eq!(
-                        uw, dw,
-                        "line {line_no}: `{opc}` operand width {uw} != def width {dw} in `{line}`"
-                    );
-                }
-            } else if opc.starts_with("ICMP_") {
-                assert_eq!(def_width, Some(1), "line {line_no}: `{opc}` must return wire(1)");
-                assert_eq!(use_widths.len(), 2, "line {line_no}: `{opc}` expects 2 uses");
-                assert_eq!(
-                    use_widths[0], use_widths[1],
-                    "line {line_no}: `{opc}` operand width mismatch in `{line}`"
-                );
-            }
-        } else if brace_depth == 1 && !line.starts_with('}') {
-            // Register/trigger/instance/process defs at module scope.
-            let opc = line.split_whitespace().next().unwrap();
-            let rest = line[opc.len()..].trim();
-            let rest_no_braces = rest.split('{').next().unwrap().trim();
-            for op in rest_no_braces.split(',').map(str::trim) {
-                if let Some((ident, _)) = op.split_once(':')
-                    && ident.starts_with('%')
-                {
-                    assert!(
-                        defined_idents.insert(ident.to_string()),
-                        "line {line_no}: duplicate module-level def `{ident}`"
-                    );
-                }
-            }
-        }
-
-        brace_depth += opens - closes;
-        assert!(brace_depth >= 0, "line {line_no}: unmatched closing brace");
-        if brace_depth == 0
-            && let Some((name, ports, _)) = current_module.take()
-        {
-            defined_modules.insert(name, ports);
-        }
+    if let Err(err) = verify_parse_dyno(dyno) {
+        panic!("Dyno HWParser/CheckPass verification failed: {err}\n--- emitted Dyno-IR ---\n{dyno}");
     }
-
-    assert_eq!(brace_depth, 0, "unclosed braces in emitted Dyno-IR");
 }
 
 #[test]
@@ -455,7 +283,10 @@ fn dyno_all_ops_shifts_width_matching_comb_and_seq() {
     assert!(dyno.contains("MODULE_DEF %AluTop:module(\"AluTop\")"));
     assert!(dyno.contains("INPUT_REGISTER_DEF %r0:register(1, \"clk\")"));
     assert!(!dyno.contains("zero_o"), "zero-width port should be elided:\n{dyno}");
-    assert!(dyno.contains("TRIGGER_DEF %t0:trigger(pos), %r0"));
+    assert!(
+        dyno.contains("TRIGGER_DEF ") && dyno.contains(":trigger(pos), %r0"),
+        "expected posedge trigger on %r0:\n{dyno}"
+    );
     assert!(dyno.contains("ADD "));
     assert!(dyno.contains("SUB "));
     assert!(dyno.contains("MUL "));
@@ -570,8 +401,14 @@ fn dyno_sync_and_async_resets_and_negedge_and_partial_slice_stores() {
     assert_valid_dyno_ir(&dyno);
 
     // Sync negedge trigger has only clk; async posedge trigger has clk and rst_async.
-    assert!(dyno.contains("TRIGGER_DEF %t0:trigger(neg), %r0"));
-    assert!(dyno.contains("TRIGGER_DEF %t1:trigger(pos, pos), %r0, %r2"));
+    assert!(
+        dyno.contains(":trigger(neg), %r0"),
+        "expected negedge trigger on %r0:\n{dyno}"
+    );
+    assert!(
+        dyno.contains(":trigger(pos, pos), %r0, %r2"),
+        "expected async posedge trigger on %r0, %r2:\n{dyno}"
+    );
     assert!(dyno.contains("STORE_DEFER #4'd10, %r6, #32'd4"));
     assert!(dyno.contains("STORE_DEFER #8'd85, %r7"));
 }
@@ -729,7 +566,10 @@ fn dyno_topological_instances_switch_select_wide_const_and_loc() {
         child_pos < parent_pos,
         "Child must be emitted before Parent:\n{dyno}"
     );
-    assert!(dyno.contains("INSTANCE %i0:string(\"u0\"), %Child, "));
+    assert!(
+        dyno.contains("INSTANCE ") && dyno.contains(":string(\"u0\"), %Child, "),
+        "expected INSTANCE of Child named u0:\n{dyno}"
+    );
     assert!(dyno.contains("SWITCH "));
     assert!(dyno.contains("CASE "));
     assert!(dyno.contains("#2'd0, #2'd1"));
@@ -738,8 +578,14 @@ fn dyno_topological_instances_switch_select_wide_const_and_loc() {
     // Sliced reads of signals lower directly to sliced LOADs.
     assert!(dyno.contains("LOAD %w0:wire(4), %r0"));
     assert!(dyno.contains("LOAD %w1:wire(4), %r0, #32'd4"));
-    assert!(dyno.contains("#80'h123456789abcdef01122"));
-    assert!(dyno.contains("[\"top.neo:10:1\"]"));
+    assert!(
+        dyno.contains("#80'h1234_56789abc_def01122"),
+        "expected wide 80-bit hex constant:\n{dyno}"
+    );
+    assert!(
+        dyno.contains("[\"top.neo:10:1-1\"]"),
+        "expected module source location:\n{dyno}"
+    );
 }
 
 #[test]

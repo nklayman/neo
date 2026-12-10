@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generates `docs/.vitepress/playground/examples.ts` from real Neo example files
- * with pre-compiled outputs for all supported playground backend formats (`sv`, `firrtl`, `ir`).
+ * with pre-compiled outputs for all supported playground backend formats (`sv`, `firrtl`, `dyno`, `ir`).
  *
  * Usage:
  *   node scripts/generate-playground-examples.mjs
@@ -86,7 +86,7 @@ const EXAMPLES = [
   },
 ]
 
-const FORMATS = ['sv', 'firrtl', 'ir']
+const FORMATS = ['sv', 'firrtl', 'dyno', 'ir']
 
 function resolveNeoRunner() {
   if (process.env.NEO_BIN && existsSync(process.env.NEO_BIN)) {

@@ -5,9 +5,11 @@
 ## Prerequisites
 - Rust toolchain (`cargo` / `rustc`)
 - Z3 development library and `libclang` (`sudo apt-get install libz3-dev libclang-dev` on Ubuntu/Debian)
+- Clang 22+ with `libc++` (`clang-22 libc++-22-dev libc++abi-22-dev`) for building the embedded [Dyno](https://github.com/dyno-ir/dyno) C++ IR builder/printer (`third_party/dyno` git submodule; override compiler with `NEO_DYNO_CXX`)
 
 ## Building & Testing
 ```bash
+git submodule update --init third_party/dyno
 cargo test --workspace
 cargo build --release --bin neo
 ```
@@ -46,6 +48,6 @@ cargo run --bin neo -- lsp
 - `neo-elab`: Compile-time evaluator and monomorphizer lowering to `neo-ir`
 - `neo-sv`: IEEE 1800-2012/2017 SystemVerilog emitter + ROHD `ExternalSystemVerilogModule` stub generator
 - `neo-firrtl`: FIRRTL 3.3.0 emitter with partial-LValue bit splitting
-- `neo-dyno`: Textual Dyno-IR (`.dyno`) emitter for [Dyno](https://github.com/dyno-ir/dyno)
+- `neo-dyno`: Dyno-IR (`.dyno`) backend built directly on [Dyno](https://github.com/dyno-ir/dyno)'s C++ `HWInstrBuilder`, `CheckPass`, and `HWCtxPrinter`
 - `neo-lsp`: JSON-RPC 2.0 Language Server Protocol implementation
 - `neo-cli`: Unified `neo` CLI driver

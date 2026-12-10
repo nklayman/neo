@@ -1,12 +1,15 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fmt::Write as _;
 
 use neo_ir::{
     BinaryOp, BitConst, CaseItem, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrInstance,
     IrModule, IrResetKind, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind,
     Stmt, UnaryOp, alloc_unique_ident, module_port_names, sanitize_ident,
+};
+
+use crate::ffi::{
+    DynoBuilder, FfiBinaryOp, FfiSensMode, FfiUnaryOp, ModHandle, RegHandle, TrigHandle, ValHandle,
 };
 
 /// Configuration options for Dyno-IR code generation.
@@ -33,8 +36,9 @@ impl fmt::Display for DynoError {
 
 impl std::error::Error for DynoError {}
 
-/// Emits valid textual Dyno-IR (`.dyno`) targeting the `core`, `op`, and `hw` dialects of
-/// [Dyno-IR](https://github.com/dyno-ir/dyno).
+/// Lowers an [`IrDesign`] into [Dyno-IR](https://github.com/dyno-ir/dyno) using Dyno's C++
+/// `HWInstrBuilderStack`, verifies the constructed IR with `dyno::CheckPass`, and serializes it
+/// with `dyno::HWCtxPrinter`.
 pub fn emit_dyno(design: &IrDesign, _opts: &DynoOptions) -> Result<String, DynoError> {
     if design.modules.is_empty() {
         return Err(DynoError::NoModules);
@@ -43,18 +47,17 @@ pub fn emit_dyno(design: &IrDesign, _opts: &DynoOptions) -> Result<String, DynoE
     let mod_names: HashMap<ModuleId, String> = neo_ir::design_module_names(design);
     let ordered = topo_order_modules(design);
 
-    let mut id_gen = GlobalIdGen::new(mod_names.values().cloned());
+    let mut builder = DynoBuilder::new()?;
+    let mut mod_handles: HashMap<ModuleId, ModHandle> = HashMap::with_capacity(ordered.len());
 
-    let mut out = String::new();
-    for (idx, module) in ordered.into_iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let mut emitter = ModuleEmitter::new(design, module, &mod_names, &mut id_gen);
-        emitter.emit(&mut out)?;
+    for module in ordered {
+        let mut emitter = ModuleEmitter::new(design, module, &mod_names, &mod_handles, &mut builder);
+        let mod_h = emitter.emit()?;
+        mod_handles.insert(module.id, mod_h);
     }
 
-    Ok(out)
+    builder.check()?;
+    builder.print()
 }
 
 /// Orders modules topologically so every instantiated child module is defined before any parent
@@ -107,100 +110,12 @@ fn topo_order_modules(design: &IrDesign) -> Vec<&IrModule> {
     ordered
 }
 
-/// File-global SSA identifier allocator.
-///
-/// Dyno's `ParserBase` keeps a single `identMap` across the entire `.dyno` file, so every
-/// `%ident` defined anywhere in the file is allocated from this collision-free namespace.
-struct GlobalIdGen {
-    reserved: HashSet<String>,
-    reg_counter: u32,
-    wire_counter: u32,
-    block_counter: u32,
-    proc_counter: u32,
-    trig_counter: u32,
-    inst_counter: u32,
-}
-
-impl GlobalIdGen {
-    fn new(reserved_modules: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            reserved: reserved_modules.into_iter().collect(),
-            reg_counter: 0,
-            wire_counter: 0,
-            block_counter: 0,
-            proc_counter: 0,
-            trig_counter: 0,
-            inst_counter: 0,
-        }
-    }
-
-    fn alloc(&mut self, prefix: char, counter: &mut u32) -> String {
-        loop {
-            let candidate = format!("{prefix}{}", *counter);
-            *counter += 1;
-            if self.reserved.insert(candidate.clone()) {
-                return format!("%{candidate}");
-            }
-        }
-    }
-
-    fn fresh_reg(&mut self) -> String {
-        let mut c = self.reg_counter;
-        let s = self.alloc('r', &mut c);
-        self.reg_counter = c;
-        s
-    }
-
-    fn fresh_wire(&mut self) -> String {
-        let mut c = self.wire_counter;
-        let s = self.alloc('w', &mut c);
-        self.wire_counter = c;
-        s
-    }
-
-    fn fresh_block(&mut self) -> String {
-        let mut c = self.block_counter;
-        let s = self.alloc('b', &mut c);
-        self.block_counter = c;
-        s
-    }
-
-    fn fresh_proc(&mut self) -> String {
-        let mut c = self.proc_counter;
-        let s = self.alloc('p', &mut c);
-        self.proc_counter = c;
-        s
-    }
-
-    fn fresh_trigger(&mut self) -> String {
-        let mut c = self.trig_counter;
-        let s = self.alloc('t', &mut c);
-        self.trig_counter = c;
-        s
-    }
-
-    fn fresh_inst_str(&mut self) -> String {
-        let mut c = self.inst_counter;
-        let s = self.alloc('i', &mut c);
-        self.inst_counter = c;
-        s
-    }
-}
-
-/// A lowered Dyno-IR `HWValue`: either an SSA `%wN` wire or an inline two-state constant.
+/// A lowered expression value: either a Dyno `HWValue` handle or an unmaterialized two-state
+/// constant kept in Rust for lightweight constant folding.
 #[derive(Debug, Clone)]
 enum Val {
-    Wire(String),
+    Handle(ValHandle),
     Const(BitConst),
-}
-
-impl Val {
-    fn render(&self, module_name: &str) -> Result<String, DynoError> {
-        match self {
-            Val::Wire(w) => Ok(w.clone()),
-            Val::Const(c) => format_dyno_const(c, module_name),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,23 +132,25 @@ struct CombTarget {
     width: u32,
 }
 
-struct ModuleEmitter<'a, 'g> {
+struct ModuleEmitter<'a, 'b> {
     design: &'a IrDesign,
     module: &'a IrModule,
     mod_names: &'a HashMap<ModuleId, String>,
-    id_gen: &'g mut GlobalIdGen,
+    mod_handles: &'a HashMap<ModuleId, ModHandle>,
+    builder: &'b mut DynoBuilder,
     sig_map: HashMap<SignalId, &'a IrSignal>,
     sig_display_names: HashMap<SignalId, String>,
-    sig_ssa_ids: HashMap<SignalId, String>,
+    sig_regs: HashMap<SignalId, RegHandle>,
     inst_names: Vec<String>,
 }
 
-impl<'a, 'g> ModuleEmitter<'a, 'g> {
+impl<'a, 'b> ModuleEmitter<'a, 'b> {
     fn new(
         design: &'a IrDesign,
         module: &'a IrModule,
         mod_names: &'a HashMap<ModuleId, String>,
-        id_gen: &'g mut GlobalIdGen,
+        mod_handles: &'a HashMap<ModuleId, ModHandle>,
+        builder: &'b mut DynoBuilder,
     ) -> Self {
         let mut sig_map = HashMap::new();
         let mut sig_display_names = HashMap::new();
@@ -265,35 +182,21 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
             })
             .collect();
 
-        // Allocate SSA register identifiers in exact Dyno header order:
-        //   1. Non-zero-width ports (in module.ports order)
-        //   2. Non-zero-width internal signals (Wire and Reg)
-        let mut sig_ssa_ids = HashMap::new();
-        for port in &module.ports {
-            if sig_map.get(&port.signal).is_some_and(|s| s.width > 0) {
-                sig_ssa_ids.insert(port.signal, id_gen.fresh_reg());
-            }
-        }
-        for sig in &module.signals {
-            if matches!(sig.kind, SignalKind::Wire | SignalKind::Reg) && sig.width > 0 {
-                sig_ssa_ids.insert(sig.id, id_gen.fresh_reg());
-            }
-        }
-
         Self {
             design,
             module,
             mod_names,
-            id_gen,
+            mod_handles,
+            builder,
             sig_map,
             sig_display_names,
-            sig_ssa_ids,
+            sig_regs: HashMap::new(),
             inst_names,
         }
     }
 
-    fn sig_ssa(&self, id: SignalId) -> Result<&str, DynoError> {
-        self.sig_ssa_ids.get(&id).map(String::as_str).ok_or_else(|| {
+    fn sig_reg(&self, id: SignalId) -> Result<RegHandle, DynoError> {
+        self.sig_regs.get(&id).copied().ok_or_else(|| {
             DynoError::InvalidIr(format!(
                 "module '{}': unknown or zero-width SignalId({})",
                 self.module.name, id.0
@@ -301,40 +204,79 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
         })
     }
 
-    fn emit(&mut self, out: &mut String) -> Result<(), DynoError> {
+    fn materialize(&mut self, val: &Val) -> Result<ValHandle, DynoError> {
+        match val {
+            Val::Handle(h) => Ok(*h),
+            Val::Const(c) => {
+                validate_bit_const(c, &self.module.name)?;
+                if c.width == 0 {
+                    self.builder.const_u64(0, 1)
+                } else {
+                    self.builder.const_from_bits(&c.bits)
+                }
+            }
+        }
+    }
+
+    fn emit(&mut self) -> Result<ModHandle, DynoError> {
         let mod_name = self
             .mod_names
             .get(&self.module.id)
             .map(String::as_str)
             .unwrap_or("module_");
-        let mod_block = self.id_gen.fresh_block();
 
-        let loc_opt = self.design.module_locs.get(&self.module.id);
-        let inline_loc = loc_opt.and_then(|loc| {
-            if is_valid_dyno_src_loc_file(&loc.file) {
-                Some(format!("  [\"{}:{}:{}\"]", loc.file, loc.line, loc.col))
+        let loc = self.design.module_locs.get(&self.module.id).and_then(|l| {
+            if is_valid_dyno_src_loc_file(&l.file) {
+                Some((l.file.as_str(), l.line, l.col))
             } else {
                 None
             }
         });
-        if inline_loc.is_none()
-            && let Some(loc) = loc_opt
-        {
-            let _ = writeln!(out, "// source: {}:{}:{}", loc.file, loc.line, loc.col);
+
+        let mod_h = self.builder.build_module(mod_name, loc)?;
+
+        // 1. Ports (must come first in the module block for Dyno's ModuleIRef::ports()).
+        for port in &self.module.ports {
+            let Some(&sig) = self.sig_map.get(&port.signal) else {
+                continue;
+            };
+            if sig.width == 0 {
+                continue;
+            }
+            let disp = self
+                .sig_display_names
+                .get(&port.signal)
+                .map(String::as_str)
+                .unwrap_or(&port.name);
+            let is_output = matches!(port.dir, PortDir::Output);
+            let reg_h = self.builder.build_port(mod_h, is_output, sig.width, disp)?;
+            self.sig_regs.insert(port.signal, reg_h);
         }
 
-        // Pre-plan instance port lists so any dummy registers for unconnected child output ports
-        // are emitted in the register header section before triggers/instances/processes.
-        let mut dummy_regs: Vec<(String, u32)> = Vec::new();
-        let mut planned_instances: Vec<(String, String, Vec<String>)> = Vec::new();
+        // 2. Internal registers (must immediately follow ports for Dyno's ModuleIRef::regs()).
+        for sig in &self.module.signals {
+            if !matches!(sig.kind, SignalKind::Wire | SignalKind::Reg) || sig.width == 0 {
+                continue;
+            }
+            let disp = self
+                .sig_display_names
+                .get(&sig.id)
+                .map(String::as_str)
+                .unwrap_or(&sig.name);
+            let reg_h = self.builder.build_register(sig.width, Some(disp))?;
+            self.sig_regs.insert(sig.id, reg_h);
+        }
+
+        // Plan instances while still in the register header section so any dummy registers for
+        // unconnected child ports are created before triggers/instances/processes.
+        let mut planned_instances: Vec<(String, ModHandle, Vec<RegHandle>)> = Vec::new();
         for (inst_idx, inst) in self.module.instances.iter().enumerate() {
-            let planned = self.plan_instance(inst_idx, inst, &mut dummy_regs)?;
+            let planned = self.plan_instance(inst_idx, inst)?;
             planned_instances.push(planned);
         }
 
-        // Pre-plan deduplicated triggers for non-empty sequential blocks.
-        let mut triggers: Vec<(TriggerKey, String)> = Vec::new();
-        let mut trigger_map: HashMap<TriggerKey, String> = HashMap::new();
+        // 3. Deduplicated triggers (immediately follow registers for ModuleIRef::header_end()).
+        let mut trigger_map: HashMap<TriggerKey, TrigHandle> = HashMap::new();
         for seq in &self.module.seq_blocks {
             if !self.seq_block_has_work(seq) {
                 continue;
@@ -352,111 +294,35 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 async_reset,
             };
             if let Entry::Vacant(entry) = trigger_map.entry(key) {
-                let tid = self.id_gen.fresh_trigger();
-                entry.insert(tid.clone());
-                triggers.push((key, tid));
-            }
-        }
-
-        let _ = writeln!(
-            out,
-            "MODULE_DEF %{mod_name}:module(\"{}\"), {mod_block}:block {{",
-            escape_dyno_string(mod_name)
-        );
-
-        // 1. Ports (must come first in the module block for Dyno's ModuleIRef::ports()).
-        for port in &self.module.ports {
-            let Some(&sig) = self.sig_map.get(&port.signal) else {
-                continue;
-            };
-            if sig.width == 0 {
-                continue;
-            }
-            let opc = match port.dir {
-                PortDir::Input => "INPUT_REGISTER_DEF",
-                PortDir::Output => "OUTPUT_REGISTER_DEF",
-            };
-            let ssa = self.sig_ssa(port.signal)?;
-            let disp = self
-                .sig_display_names
-                .get(&port.signal)
-                .map(String::as_str)
-                .unwrap_or(&port.name);
-            let _ = writeln!(
-                out,
-                "  {opc} {ssa}:register({}, \"{}\")",
-                sig.width,
-                escape_dyno_string(disp)
-            );
-        }
-
-        // 2. Internal registers (must immediately follow ports for Dyno's ModuleIRef::regs()).
-        for sig in &self.module.signals {
-            if !matches!(sig.kind, SignalKind::Wire | SignalKind::Reg) || sig.width == 0 {
-                continue;
-            }
-            let ssa = self.sig_ssa(sig.id)?;
-            let disp = self
-                .sig_display_names
-                .get(&sig.id)
-                .map(String::as_str)
-                .unwrap_or(&sig.name);
-            let _ = writeln!(
-                out,
-                "  REGISTER_DEF {ssa}:register({}, \"{}\")",
-                sig.width,
-                escape_dyno_string(disp)
-            );
-        }
-        for (dummy_ssa, width) in &dummy_regs {
-            let _ = writeln!(out, "  REGISTER_DEF {dummy_ssa}:register({width})");
-        }
-
-        // 3. Triggers (immediately follow registers for Dyno's ModuleIRef::header_end()).
-        for (key, tid) in &triggers {
-            let clk_ssa = self.sig_ssa(key.clock)?.to_string();
-            let clk_mode = match key.edge {
-                ClockEdge::Posedge => "pos",
-                ClockEdge::Negedge => "neg",
-            };
-            if let Some(rst_id) = key.async_reset {
-                let rst_ssa = self.sig_ssa(rst_id)?.to_string();
-                let _ = writeln!(
-                    out,
-                    "  TRIGGER_DEF {tid}:trigger({clk_mode}, pos), {clk_ssa}, {rst_ssa}"
-                );
-            } else {
-                let _ = writeln!(out, "  TRIGGER_DEF {tid}:trigger({clk_mode}), {clk_ssa}");
+                let clk_reg = self.sig_reg(key.clock)?;
+                let clk_mode = match key.edge {
+                    ClockEdge::Posedge => FfiSensMode::Posedge,
+                    ClockEdge::Negedge => FfiSensMode::Negedge,
+                };
+                let mut entries = vec![(clk_reg, clk_mode)];
+                if let Some(rst_id) = key.async_reset {
+                    let rst_reg = self.sig_reg(rst_id)?;
+                    entries.push((rst_reg, FfiSensMode::Posedge));
+                }
+                let trig_h = self.builder.build_trigger(&entries)?;
+                entry.insert(trig_h);
             }
         }
 
         // 4. Child module instances.
-        for (inst_name, child_mod_name, port_regs) in planned_instances {
-            let inst_str_id = self.id_gen.fresh_inst_str();
-            if port_regs.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  INSTANCE {inst_str_id}:string(\"{}\"), %{child_mod_name}",
-                    escape_dyno_string(&inst_name)
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  INSTANCE {inst_str_id}:string(\"{}\"), %{child_mod_name}, {}",
-                    escape_dyno_string(&inst_name),
-                    port_regs.join(", ")
-                );
-            }
+        for (inst_name, child_mod_h, port_regs) in planned_instances {
+            self.builder
+                .build_instance(child_mod_h, &port_regs, &inst_name)?;
         }
 
         // 5. Continuous assignments (one COMB_PROCESS_DEF each for order-independent concurrency).
         for assign in &self.module.assigns {
-            self.emit_assign(assign, out)?;
+            self.emit_assign(mod_h, assign)?;
         }
 
         // 6. Combinational procedural blocks.
         for comb in &self.module.comb_blocks {
-            self.emit_comb_block(comb, out)?;
+            self.emit_comb_block(mod_h, comb)?;
         }
 
         // 7. Sequential procedural blocks.
@@ -476,36 +342,30 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 edge: seq.edge,
                 async_reset,
             };
-            let tid = trigger_map[&key].clone();
-            self.emit_seq_block(seq, &tid, out)?;
+            let trig_h = trigger_map[&key];
+            self.emit_seq_block(mod_h, seq, trig_h)?;
         }
 
-        if let Some(loc_suffix) = inline_loc {
-            let _ = writeln!(out, "}}{loc_suffix}");
-        } else {
-            let _ = writeln!(out, "}}");
-        }
-
-        Ok(())
+        Ok(mod_h)
     }
 
     fn plan_instance(
         &mut self,
         inst_idx: usize,
         inst: &IrInstance,
-        dummy_regs: &mut Vec<(String, u32)>,
-    ) -> Result<(String, String, Vec<String>), DynoError> {
+    ) -> Result<(String, ModHandle, Vec<RegHandle>), DynoError> {
         let child_mod = self.design.module(inst.module).ok_or_else(|| {
             DynoError::InvalidIr(format!(
                 "module '{}': instance '{}' references unknown ModuleId({})",
                 self.module.name, inst.name, inst.module.0
             ))
         })?;
-        let child_mod_name = self
-            .mod_names
-            .get(&inst.module)
-            .cloned()
-            .unwrap_or_else(|| sanitize_ident(&child_mod.name));
+        let child_mod_h = self.mod_handles.get(&inst.module).copied().ok_or_else(|| {
+            DynoError::InvalidIr(format!(
+                "module '{}': instance '{}' references cyclic or unemitted ModuleId({})",
+                self.module.name, inst.name, inst.module.0
+            ))
+        })?;
         let inst_name = self
             .inst_names
             .get(inst_idx)
@@ -525,17 +385,15 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 continue;
             }
             if let Some(&parent_sig_id) = conn_map.get(child_port.name.as_str()) {
-                let ssa = self.sig_ssa(parent_sig_id)?.to_string();
-                port_regs.push(ssa);
+                port_regs.push(self.sig_reg(parent_sig_id)?);
             } else {
                 // Unconnected child port (e.g. unused output): bind a fresh dummy register.
-                let dummy = self.id_gen.fresh_reg();
-                dummy_regs.push((dummy.clone(), child_w));
+                let dummy = self.builder.build_register(child_w, None)?;
                 port_regs.push(dummy);
             }
         }
 
-        Ok((inst_name, child_mod_name, port_regs))
+        Ok((inst_name, child_mod_h, port_regs))
     }
 
     fn seq_block_has_work(&self, seq: &IrSeqBlock) -> bool {
@@ -547,7 +405,7 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
         body_has || reset_has
     }
 
-    fn emit_assign(&mut self, assign: &IrAssign, out: &mut String) -> Result<(), DynoError> {
+    fn emit_assign(&mut self, mod_h: ModHandle, assign: &IrAssign) -> Result<(), DynoError> {
         let Some((sig_id, lo, width)) = self.resolve_lvalue(&assign.lhs)? else {
             return Ok(());
         };
@@ -555,19 +413,17 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
             return Ok(());
         }
 
-        let proc_id = self.id_gen.fresh_proc();
-        let block_id = self.id_gen.fresh_block();
-        let _ = writeln!(
-            out,
-            "  COMB_PROCESS_DEF {proc_id}:process, {block_id}:block {{"
-        );
-        let val = self.lower_expr(&assign.rhs, 2, out)?;
-        self.emit_store(sig_id, lo, &val, false, 2, out)?;
-        let _ = writeln!(out, "  }}");
-        Ok(())
+        self.builder.set_insert_module_end(mod_h)?;
+        self.builder.begin_comb_process()?;
+        let val = self.lower_expr(&assign.rhs)?;
+        self.emit_store(sig_id, lo, &val, false)
     }
 
-    fn emit_comb_block(&mut self, block: &IrCombBlock, out: &mut String) -> Result<(), DynoError> {
+    fn emit_comb_block(
+        &mut self,
+        mod_h: ModHandle,
+        block: &IrCombBlock,
+    ) -> Result<(), DynoError> {
         if !stmts_have_nonzero_assign(&block.stmts, &self.sig_map) {
             return Ok(());
         }
@@ -583,72 +439,49 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
             .filter(|t| all_written.contains(t) && !definitely_written.contains(t))
             .collect();
 
-        let proc_id = self.id_gen.fresh_proc();
-        let block_id = self.id_gen.fresh_block();
-        let _ = writeln!(
-            out,
-            "  COMB_PROCESS_DEF {proc_id}:process, {block_id}:block {{"
-        );
+        self.builder.set_insert_module_end(mod_h)?;
+        self.builder.begin_comb_process()?;
 
         for target in cond_inits {
             let zero = Val::Const(BitConst::zero(target.width));
-            self.emit_store(target.signal, target.lo, &zero, false, 2, out)?;
+            self.emit_store(target.signal, target.lo, &zero, false)?;
         }
         for stmt in &block.stmts {
-            self.emit_stmt(stmt, false, 2, out)?;
+            self.emit_stmt(stmt, false)?;
         }
-        let _ = writeln!(out, "  }}");
         Ok(())
     }
 
     fn emit_seq_block(
         &mut self,
+        mod_h: ModHandle,
         block: &IrSeqBlock,
-        trigger_id: &str,
-        out: &mut String,
+        trig_h: TrigHandle,
     ) -> Result<(), DynoError> {
-        let proc_id = self.id_gen.fresh_proc();
-        let block_id = self.id_gen.fresh_block();
-        let _ = writeln!(
-            out,
-            "  SEQ_PROCESS_DEF {proc_id}:process, {block_id}:block, {trigger_id} {{"
-        );
+        self.builder.set_insert_module_end(mod_h)?;
+        self.builder.begin_seq_process(trig_h)?;
 
         if let Some(reset) = &block.reset {
-            let rst_ssa = self.sig_ssa(reset.signal)?.to_string();
-            let rst_wire = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "    LOAD {rst_wire}:wire(1), {rst_ssa}");
+            let rst_reg = self.sig_reg(reset.signal)?;
+            let rst_val = self.builder.build_load(rst_reg, 1, 0)?;
 
             let has_body = stmts_have_nonzero_assign(&block.stmts, &self.sig_map);
-            let then_block = self.id_gen.fresh_block();
-            if has_body {
-                let else_block = self.id_gen.fresh_block();
-                let _ = writeln!(
-                    out,
-                    "    IF {then_block}:block, {else_block}:block, {rst_wire} {{"
-                );
-                for stmt in &reset.stmts {
-                    self.emit_stmt(stmt, true, 3, out)?;
-                }
-                let _ = writeln!(out, "    }} {{");
-                for stmt in &block.stmts {
-                    self.emit_stmt(stmt, true, 3, out)?;
-                }
-                let _ = writeln!(out, "    }}");
-            } else {
-                let _ = writeln!(out, "    IF {then_block}:block, {rst_wire} {{");
-                for stmt in &reset.stmts {
-                    self.emit_stmt(stmt, true, 3, out)?;
-                }
-                let _ = writeln!(out, "    }}");
+            let if_h = self.builder.begin_if(rst_val, has_body)?;
+            for stmt in &reset.stmts {
+                self.emit_stmt(stmt, true)?;
             }
+            if has_body {
+                self.builder.if_else(if_h)?;
+                for stmt in &block.stmts {
+                    self.emit_stmt(stmt, true)?;
+                }
+            }
+            self.builder.end_if()?;
         } else {
             for stmt in &block.stmts {
-                self.emit_stmt(stmt, true, 2, out)?;
+                self.emit_stmt(stmt, true)?;
             }
         }
-
-        let _ = writeln!(out, "  }}");
         Ok(())
     }
 
@@ -778,34 +611,18 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
     }
 
     fn emit_store(
-        &self,
+        &mut self,
         sig_id: SignalId,
         lo: u32,
         val: &Val,
         deferred: bool,
-        indent: usize,
-        out: &mut String,
     ) -> Result<(), DynoError> {
-        let pad = "  ".repeat(indent);
-        let opc = if deferred { "STORE_DEFER" } else { "STORE" };
-        let val_s = val.render(&self.module.name)?;
-        let reg_ssa = self.sig_ssa(sig_id)?;
-        if lo == 0 {
-            let _ = writeln!(out, "{pad}{opc} {val_s}, {reg_ssa}");
-        } else {
-            let _ = writeln!(out, "{pad}{opc} {val_s}, {reg_ssa}, #32'd{lo}");
-        }
-        Ok(())
+        let reg_h = self.sig_reg(sig_id)?;
+        let val_h = self.materialize(val)?;
+        self.builder.build_store(reg_h, val_h, deferred, lo)
     }
 
-    fn emit_stmt(
-        &mut self,
-        stmt: &Stmt,
-        deferred: bool,
-        indent: usize,
-        out: &mut String,
-    ) -> Result<(), DynoError> {
-        let pad = "  ".repeat(indent);
+    fn emit_stmt(&mut self, stmt: &Stmt, deferred: bool) -> Result<(), DynoError> {
         match stmt {
             Stmt::Assign { lhs, rhs } => {
                 let Some((sig_id, lo, width)) = self.resolve_lvalue(lhs)? else {
@@ -814,8 +631,8 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 if width == 0 || rhs.width() == 0 {
                     return Ok(());
                 }
-                let val = self.lower_expr(rhs, indent, out)?;
-                self.emit_store(sig_id, lo, &val, deferred, indent, out)
+                let val = self.lower_expr(rhs)?;
+                self.emit_store(sig_id, lo, &val, deferred)
             }
             Stmt::If {
                 cond,
@@ -831,7 +648,7 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 let cond_val = if cond.width() == 0 {
                     Val::Const(BitConst::zero(1))
                 } else {
-                    self.lower_expr(cond, indent, out)?
+                    self.lower_expr(cond)?
                 };
 
                 // Constant-fold statically known branch conditions.
@@ -840,35 +657,23 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                     let taken = c.bits.bytes().any(|b| b == b'1');
                     let branch = if taken { then_stmts } else { else_stmts };
                     for s in branch {
-                        self.emit_stmt(s, deferred, indent, out)?;
+                        self.emit_stmt(s, deferred)?;
                     }
                     return Ok(());
                 }
 
-                let cond_s = cond_val.render(&self.module.name)?;
-                let then_block = self.id_gen.fresh_block();
-                if else_has {
-                    let else_block = self.id_gen.fresh_block();
-                    let _ = writeln!(
-                        out,
-                        "{pad}IF {then_block}:block, {else_block}:block, {cond_s} {{"
-                    );
-                    for s in then_stmts {
-                        self.emit_stmt(s, deferred, indent + 1, out)?;
-                    }
-                    let _ = writeln!(out, "{pad}}} {{");
-                    for s in else_stmts {
-                        self.emit_stmt(s, deferred, indent + 1, out)?;
-                    }
-                    let _ = writeln!(out, "{pad}}}");
-                } else {
-                    let _ = writeln!(out, "{pad}IF {then_block}:block, {cond_s} {{");
-                    for s in then_stmts {
-                        self.emit_stmt(s, deferred, indent + 1, out)?;
-                    }
-                    let _ = writeln!(out, "{pad}}}");
+                let cond_h = self.materialize(&cond_val)?;
+                let if_h = self.builder.begin_if(cond_h, else_has)?;
+                for s in then_stmts {
+                    self.emit_stmt(s, deferred)?;
                 }
-                Ok(())
+                if else_has {
+                    self.builder.if_else(if_h)?;
+                    for s in else_stmts {
+                        self.emit_stmt(s, deferred)?;
+                    }
+                }
+                self.builder.end_if()
             }
             Stmt::Case {
                 scrutinee,
@@ -880,74 +685,57 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                     items.iter().filter(|it| !it.patterns.is_empty()).collect();
                 if non_empty_items.is_empty() {
                     for s in default {
-                        self.emit_stmt(s, deferred, indent, out)?;
+                        self.emit_stmt(s, deferred)?;
                     }
                     return Ok(());
                 }
 
-                let scr_val = self.lower_expr(scrutinee, indent, out)?;
-                let scr_s = scr_val.render(&self.module.name)?;
-                let sw_block = self.id_gen.fresh_block();
-                let _ = writeln!(out, "{pad}SWITCH {sw_block}:block, {scr_s} {{");
+                let scr_val = self.lower_expr(scrutinee)?;
+                let scr_h = self.materialize(&scr_val)?;
+                let sw_h = self.builder.begin_switch(scr_h)?;
 
-                let arm_pad = "  ".repeat(indent + 1);
                 for item in non_empty_items {
-                    let case_block = self.id_gen.fresh_block();
-                    let mut pats = Vec::with_capacity(item.patterns.len());
+                    let mut labels = Vec::with_capacity(item.patterns.len());
                     for pat in &item.patterns {
-                        pats.push(format_dyno_const(pat, &self.module.name)?);
+                        validate_bit_const(pat, &self.module.name)?;
+                        let lbl_h = if pat.width == 0 {
+                            self.builder.const_u64(0, 1)?
+                        } else {
+                            self.builder.const_from_bits(&pat.bits)?
+                        };
+                        labels.push(lbl_h);
                     }
+                    self.builder.begin_case(sw_h, &labels)?;
                     if stmts_have_nonzero_assign(&item.stmts, &self.sig_map) {
-                        let _ = writeln!(
-                            out,
-                            "{arm_pad}CASE {case_block}:block, {} {{",
-                            pats.join(", ")
-                        );
                         for s in &item.stmts {
-                            self.emit_stmt(s, deferred, indent + 2, out)?;
+                            self.emit_stmt(s, deferred)?;
                         }
-                        let _ = writeln!(out, "{arm_pad}}}");
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "{arm_pad}CASE {case_block}:block, {} {{}}",
-                            pats.join(", ")
-                        );
                     }
+                    self.builder.end_case()?;
                 }
 
                 let emit_default =
                     !default.is_empty() || !case_is_full(scrutinee.width(), items, &[]);
                 if emit_default {
-                    let def_block = self.id_gen.fresh_block();
+                    self.builder.begin_case_default(sw_h)?;
                     if stmts_have_nonzero_assign(default, &self.sig_map) {
-                        let _ = writeln!(out, "{arm_pad}CASE_DEFAULT {def_block}:block {{");
                         for s in default {
-                            self.emit_stmt(s, deferred, indent + 2, out)?;
+                            self.emit_stmt(s, deferred)?;
                         }
-                        let _ = writeln!(out, "{arm_pad}}}");
-                    } else {
-                        let _ = writeln!(out, "{arm_pad}CASE_DEFAULT {def_block}:block {{}}");
                     }
+                    self.builder.end_case()?;
                 }
 
-                let _ = writeln!(out, "{pad}}}");
-                Ok(())
+                self.builder.end_switch()
             }
         }
     }
 
-    fn lower_expr(
-        &mut self,
-        expr: &Expr,
-        indent: usize,
-        out: &mut String,
-    ) -> Result<Val, DynoError> {
+    fn lower_expr(&mut self, expr: &Expr) -> Result<Val, DynoError> {
         let w = expr.width();
         if w == 0 {
             return Ok(Val::Const(BitConst::zero(1)));
         }
-        let pad = "  ".repeat(indent);
 
         match expr {
             Expr::Const(c) => {
@@ -955,10 +743,9 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 Ok(Val::Const(c.clone()))
             }
             Expr::Signal { id, width } => {
-                let reg_ssa = self.sig_ssa(*id)?.to_string();
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(out, "{pad}LOAD {dst}:wire({width}), {reg_ssa}");
-                Ok(Val::Wire(dst))
+                let reg_h = self.sig_reg(*id)?;
+                let val_h = self.builder.build_load(reg_h, *width, 0)?;
+                Ok(Val::Handle(val_h))
             }
             Expr::Unary { op, operand, .. } => {
                 let ow = operand.width();
@@ -969,59 +756,24 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                     };
                     return Ok(Val::Const(bit));
                 }
-                let x = self.lower_expr(operand, indent, out)?;
+                let x = self.lower_expr(operand)?;
                 if let Val::Const(c) = &x {
                     return Ok(Val::Const(eval_unary_const(*op, c)));
                 }
-                let x_s = x.render(&self.module.name)?;
-                match op {
-                    UnaryOp::BitNot => {
-                        let dst = self.id_gen.fresh_wire();
-                        let _ = writeln!(out, "{pad}NOT {dst}:wire({ow}), {x_s}");
-                        Ok(Val::Wire(dst))
-                    }
-                    UnaryOp::LogNot => {
-                        let dst = self.id_gen.fresh_wire();
-                        let _ = writeln!(out, "{pad}ICMP_EQ {dst}:wire(1), {x_s}, #{ow}'d0");
-                        Ok(Val::Wire(dst))
-                    }
-                    UnaryOp::RedAnd => {
-                        let ones = format_all_ones(ow);
-                        let dst = self.id_gen.fresh_wire();
-                        let _ = writeln!(out, "{pad}ICMP_EQ {dst}:wire(1), {x_s}, {ones}");
-                        Ok(Val::Wire(dst))
-                    }
-                    UnaryOp::RedOr => {
-                        let dst = self.id_gen.fresh_wire();
-                        let _ = writeln!(out, "{pad}ICMP_NE {dst}:wire(1), {x_s}, #{ow}'d0");
-                        Ok(Val::Wire(dst))
-                    }
-                    UnaryOp::RedXor => {
-                        if ow == 1 {
-                            return Ok(x);
-                        }
-                        // Lower reduction XOR to a balanced binary XOR tree over 1-bit slices
-                        // (Dyno's HW_RED_XOR opcode is not yet implemented in its backend passes).
-                        let mut bits = Vec::with_capacity(ow as usize);
-                        let b0 = self.id_gen.fresh_wire();
-                        let _ = writeln!(out, "{pad}TRUNC {b0}:wire(1), {x_s}");
-                        bits.push(b0);
-                        for idx in 1..ow {
-                            let bi = self.id_gen.fresh_wire();
-                            let _ = writeln!(out, "{pad}SPLICE {bi}:wire(1), {x_s}, #32'd{idx}");
-                            bits.push(bi);
-                        }
-                        let reduced = self.emit_balanced_xor_tree(&bits, indent, out);
-                        Ok(Val::Wire(reduced))
-                    }
+                if *op == UnaryOp::RedXor && ow == 1 {
+                    return Ok(x);
                 }
+                let x_h = self.materialize(&x)?;
+                let ffi_op = match op {
+                    UnaryOp::BitNot => FfiUnaryOp::BitNot,
+                    UnaryOp::LogNot => FfiUnaryOp::LogNot,
+                    UnaryOp::RedAnd => FfiUnaryOp::RedAnd,
+                    UnaryOp::RedOr => FfiUnaryOp::RedOr,
+                    UnaryOp::RedXor => FfiUnaryOp::RedXor,
+                };
+                Ok(Val::Handle(self.builder.build_unary(ffi_op, x_h)?))
             }
-            Expr::Binary {
-                op,
-                lhs,
-                rhs,
-                width,
-            } => {
+            Expr::Binary { op, lhs, rhs, .. } => {
                 let lw = lhs.width();
                 let rw = rhs.width();
                 if lw == 0 {
@@ -1036,42 +788,40 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                     return Ok(Val::Const(bit));
                 }
                 if matches!(op, BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr) && rw == 0 {
-                    return self.lower_expr(lhs, indent, out);
+                    return self.lower_expr(lhs);
                 }
 
-                let a = self.lower_expr(lhs, indent, out)?;
-                let b = self.lower_expr(rhs, indent, out)?;
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
 
                 if matches!(op, BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr) {
-                    return self.lower_shift(*op, a, lw, b, rw, indent, out);
+                    return self.lower_shift(*op, a, lw, b, rw);
                 }
 
-                let a_s = a.render(&self.module.name)?;
-                let b_s = b.render(&self.module.name)?;
-                let (opc, out_w) = match op {
-                    BinaryOp::BitAnd => ("AND", *width),
-                    BinaryOp::BitOr => ("OR", *width),
-                    BinaryOp::BitXor => ("XOR", *width),
-                    BinaryOp::Add => ("ADD", *width),
-                    BinaryOp::Sub => ("SUB", *width),
-                    BinaryOp::Mul => ("MUL", *width),
-                    BinaryOp::Div => ("UDIV", *width),
-                    BinaryOp::Rem => ("UMOD", *width),
-                    BinaryOp::Eq => ("ICMP_EQ", 1),
-                    BinaryOp::Neq => ("ICMP_NE", 1),
-                    BinaryOp::ULt => ("ICMP_ULT", 1),
-                    BinaryOp::ULte => ("ICMP_ULE", 1),
-                    BinaryOp::UGt => ("ICMP_UGT", 1),
-                    BinaryOp::UGte => ("ICMP_UGE", 1),
-                    BinaryOp::SLt => ("ICMP_SLT", 1),
-                    BinaryOp::SLte => ("ICMP_SLE", 1),
-                    BinaryOp::SGt => ("ICMP_SGT", 1),
-                    BinaryOp::SGte => ("ICMP_SGE", 1),
+                let a_h = self.materialize(&a)?;
+                let b_h = self.materialize(&b)?;
+                let ffi_op = match op {
+                    BinaryOp::BitAnd => FfiBinaryOp::BitAnd,
+                    BinaryOp::BitOr => FfiBinaryOp::BitOr,
+                    BinaryOp::BitXor => FfiBinaryOp::BitXor,
+                    BinaryOp::Add => FfiBinaryOp::Add,
+                    BinaryOp::Sub => FfiBinaryOp::Sub,
+                    BinaryOp::Mul => FfiBinaryOp::Mul,
+                    BinaryOp::Div => FfiBinaryOp::UDiv,
+                    BinaryOp::Rem => FfiBinaryOp::UMod,
+                    BinaryOp::Eq => FfiBinaryOp::Eq,
+                    BinaryOp::Neq => FfiBinaryOp::Neq,
+                    BinaryOp::ULt => FfiBinaryOp::ULt,
+                    BinaryOp::ULte => FfiBinaryOp::ULte,
+                    BinaryOp::UGt => FfiBinaryOp::UGt,
+                    BinaryOp::UGte => FfiBinaryOp::UGte,
+                    BinaryOp::SLt => FfiBinaryOp::SLt,
+                    BinaryOp::SLte => FfiBinaryOp::SLte,
+                    BinaryOp::SGt => FfiBinaryOp::SGt,
+                    BinaryOp::SGte => FfiBinaryOp::SGte,
                     BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr => unreachable!(),
                 };
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(out, "{pad}{opc} {dst}:wire({out_w}), {a_s}, {b_s}");
-                Ok(Val::Wire(dst))
+                Ok(Val::Handle(self.builder.build_binary(ffi_op, a_h, b_h)?))
             }
             Expr::Slice { operand, hi, lo } => {
                 let mut cur_op = operand.as_ref();
@@ -1090,42 +840,25 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 let ow = cur_op.width();
                 let slice_w = eff_hi - eff_lo + 1;
                 if let Expr::Signal { id, .. } = cur_op {
-                    let reg_ssa = self.sig_ssa(*id)?.to_string();
-                    let dst = self.id_gen.fresh_wire();
-                    if eff_lo == 0 {
-                        let _ = writeln!(out, "{pad}LOAD {dst}:wire({slice_w}), {reg_ssa}");
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "{pad}LOAD {dst}:wire({slice_w}), {reg_ssa}, #32'd{eff_lo}"
-                        );
-                    }
-                    return Ok(Val::Wire(dst));
+                    let reg_h = self.sig_reg(*id)?;
+                    let val_h = self.builder.build_load(reg_h, slice_w, eff_lo)?;
+                    return Ok(Val::Handle(val_h));
                 }
-                let x = self.lower_expr(cur_op, indent, out)?;
+                let x = self.lower_expr(cur_op)?;
                 if eff_lo == 0 && slice_w == ow {
                     return Ok(x);
                 }
                 if let Val::Const(c) = &x {
                     return Ok(Val::Const(slice_bit_const(c, eff_hi, eff_lo)));
                 }
-                let x_s = x.render(&self.module.name)?;
-                let dst = self.id_gen.fresh_wire();
-                if eff_lo == 0 {
-                    let _ = writeln!(out, "{pad}TRUNC {dst}:wire({slice_w}), {x_s}");
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{pad}SPLICE {dst}:wire({slice_w}), {x_s}, #32'd{eff_lo}"
-                    );
-                }
-                Ok(Val::Wire(dst))
+                let x_h = self.materialize(&x)?;
+                Ok(Val::Handle(self.builder.build_splice(x_h, slice_w, eff_lo)?))
             }
             Expr::Concat { parts, width } => {
                 let mut lowered = Vec::new();
                 for p in parts {
                     if p.width() > 0 {
-                        lowered.push(self.lower_expr(p, indent, out)?);
+                        lowered.push(self.lower_expr(p)?);
                     }
                 }
                 if lowered.is_empty() {
@@ -1146,17 +879,11 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                         bits,
                     }));
                 }
-                let mut rendered = Vec::with_capacity(lowered.len());
+                let mut handles = Vec::with_capacity(lowered.len());
                 for v in &lowered {
-                    rendered.push(v.render(&self.module.name)?);
+                    handles.push(self.materialize(v)?);
                 }
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(
-                    out,
-                    "{pad}CONCAT {dst}:wire({width}), {}",
-                    rendered.join(", ")
-                );
-                Ok(Val::Wire(dst))
+                Ok(Val::Handle(self.builder.build_concat(&handles)?))
             }
             Expr::Repeat {
                 operand,
@@ -1166,7 +893,7 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 if *count == 0 || *width == 0 {
                     return Ok(Val::Const(BitConst::zero(1)));
                 }
-                let x = self.lower_expr(operand, indent, out)?;
+                let x = self.lower_expr(operand)?;
                 if *count == 1 {
                     return Ok(x);
                 }
@@ -1176,17 +903,15 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                         bits: c.bits.repeat(*count as usize),
                     }));
                 }
-                let x_s = x.render(&self.module.name)?;
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(out, "{pad}REPEAT {dst}:wire({width}), {x_s}");
-                Ok(Val::Wire(dst))
+                let x_h = self.materialize(&x)?;
+                Ok(Val::Handle(self.builder.build_repeat(x_h, *count)?))
             }
             Expr::ZeroExtend { operand, width } => {
                 let ow = operand.width();
                 if ow == 0 {
                     return Ok(Val::Const(BitConst::zero(*width)));
                 }
-                let x = self.lower_expr(operand, indent, out)?;
+                let x = self.lower_expr(operand)?;
                 if ow == *width {
                     return Ok(x);
                 }
@@ -1202,17 +927,15 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                         bits,
                     }));
                 }
-                let x_s = x.render(&self.module.name)?;
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(out, "{pad}ZEXT {dst}:wire({width}), {x_s}");
-                Ok(Val::Wire(dst))
+                let x_h = self.materialize(&x)?;
+                Ok(Val::Handle(self.builder.build_zext(x_h, *width)?))
             }
             Expr::SignExtend { operand, width } => {
                 let ow = operand.width();
                 if ow == 0 {
                     return Ok(Val::Const(BitConst::zero(*width)));
                 }
-                let x = self.lower_expr(operand, indent, out)?;
+                let x = self.lower_expr(operand)?;
                 if ow == *width {
                     return Ok(x);
                 }
@@ -1229,30 +952,26 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                         bits,
                     }));
                 }
-                let x_s = x.render(&self.module.name)?;
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(out, "{pad}SEXT {dst}:wire({width}), {x_s}");
-                Ok(Val::Wire(dst))
+                let x_h = self.materialize(&x)?;
+                Ok(Val::Handle(self.builder.build_sext(x_h, *width)?))
             }
             Expr::Mux {
                 cond,
                 then_val,
                 else_val,
-                width,
+                ..
             } => {
-                let c = self.lower_expr(cond, indent, out)?;
-                let t = self.lower_expr(then_val, indent, out)?;
-                let e = self.lower_expr(else_val, indent, out)?;
+                let c = self.lower_expr(cond)?;
+                let t = self.lower_expr(then_val)?;
+                let e = self.lower_expr(else_val)?;
                 if let Val::Const(cc) = &c {
                     let taken = cc.bits.bytes().any(|b| b == b'1');
                     return Ok(if taken { t } else { e });
                 }
-                let c_s = c.render(&self.module.name)?;
-                let t_s = t.render(&self.module.name)?;
-                let e_s = e.render(&self.module.name)?;
-                let dst = self.id_gen.fresh_wire();
-                let _ = writeln!(out, "{pad}MUX {dst}:wire({width}), {c_s}, {t_s}, {e_s}");
-                Ok(Val::Wire(dst))
+                let c_h = self.materialize(&c)?;
+                let t_h = self.materialize(&t)?;
+                let e_h = self.materialize(&e)?;
+                Ok(Val::Handle(self.builder.build_mux(c_h, t_h, e_h)?))
             }
             Expr::Select {
                 index,
@@ -1261,46 +980,27 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 width,
             } => {
                 let idx_w = index.width();
-                let idx = self.lower_expr(index, indent, out)?;
+                let idx = self.lower_expr(index)?;
                 let mut lowered_elems = Vec::with_capacity(elements.len());
                 for elem in elements {
-                    lowered_elems.push(self.lower_expr(elem, indent, out)?);
+                    lowered_elems.push(self.lower_expr(elem)?);
                 }
                 if lowered_elems.is_empty() {
                     return Ok(Val::Const(BitConst::zero(*width)));
                 }
-                let idx_s = idx.render(&self.module.name)?;
-                let tree = self.emit_balanced_select_mux(
-                    &idx_s,
-                    idx_w,
-                    &lowered_elems,
-                    0,
-                    *width,
-                    indent,
-                    out,
-                )?;
+                let idx_h = self.materialize(&idx)?;
+                let tree = self.emit_balanced_select_mux(idx_h, idx_w, &lowered_elems, 0)?;
                 let total_slots = if idx_w >= 32 {
                     u64::MAX
                 } else {
                     1u64 << idx_w
                 };
                 if *default_zero && (lowered_elems.len() as u64) < total_slots {
-                    let in_range = self.id_gen.fresh_wire();
-                    let len_lit = format_dyno_const(
-                        &BitConst::from_u64(lowered_elems.len() as u64, idx_w),
-                        &self.module.name,
-                    )?;
-                    let _ = writeln!(
-                        out,
-                        "{pad}ICMP_ULT {in_range}:wire(1), {idx_s}, {len_lit}"
-                    );
-                    let tree_s = tree.render(&self.module.name)?;
-                    let dst = self.id_gen.fresh_wire();
-                    let _ = writeln!(
-                        out,
-                        "{pad}MUX {dst}:wire({width}), {in_range}, {tree_s}, #{width}'d0"
-                    );
-                    Ok(Val::Wire(dst))
+                    let len_h = self.builder.const_u64(lowered_elems.len() as u64, idx_w)?;
+                    let in_range = self.builder.build_binary(FfiBinaryOp::ULt, idx_h, len_h)?;
+                    let tree_h = self.materialize(&tree)?;
+                    let zero_h = self.builder.const_u64(0, *width)?;
+                    Ok(Val::Handle(self.builder.build_mux(in_range, tree_h, zero_h)?))
                 } else {
                     Ok(tree)
                 }
@@ -1310,7 +1010,6 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
 
     /// Lowers `Shl`, `LShr`, and `AShr` while strictly satisfying Dyno's `CheckPass` invariant
     /// that all operands of `SLL`/`SRL`/`SRA` match the output width (`lw`).
-    #[allow(clippy::too_many_arguments)]
     fn lower_shift(
         &mut self,
         op: BinaryOp,
@@ -1318,14 +1017,11 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
         lw: u32,
         rhs: Val,
         rw: u32,
-        indent: usize,
-        out: &mut String,
     ) -> Result<Val, DynoError> {
-        let pad = "  ".repeat(indent);
-        let opc = match op {
-            BinaryOp::Shl => "SLL",
-            BinaryOp::LShr => "SRL",
-            BinaryOp::AShr => "SRA",
+        let ffi_op = match op {
+            BinaryOp::Shl => FfiBinaryOp::Shl,
+            BinaryOp::LShr => FfiBinaryOp::LShr,
+            BinaryOp::AShr => FfiBinaryOp::AShr,
             _ => unreachable!(),
         };
 
@@ -1336,56 +1032,37 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
                 return Ok(lhs);
             }
             if shamt >= lw as u128 {
-                return self.emit_shift_oob_val(op, &lhs, lw, indent, out);
+                return self.emit_shift_oob_val(op, &lhs, lw);
             }
-            let a_s = lhs.render(&self.module.name)?;
-            let sh_const = format_dyno_const(&BitConst::from_u128(shamt, lw), &self.module.name)?;
-            let dst = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}{opc} {dst}:wire({lw}), {a_s}, {sh_const}");
-            return Ok(Val::Wire(dst));
+            let a_h = self.materialize(&lhs)?;
+            let sh_const = BitConst::from_u128(shamt, lw);
+            let sh_h = self.builder.const_from_bits(&sh_const.bits)?;
+            return Ok(Val::Handle(self.builder.build_binary(ffi_op, a_h, sh_h)?));
         }
 
-        let a_s = lhs.render(&self.module.name)?;
-        let b_s = rhs.render(&self.module.name)?;
+        let a_h = self.materialize(&lhs)?;
+        let b_h = self.materialize(&rhs)?;
 
         if rw == lw {
-            let dst = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}{opc} {dst}:wire({lw}), {a_s}, {b_s}");
-            Ok(Val::Wire(dst))
+            Ok(Val::Handle(self.builder.build_binary(ffi_op, a_h, b_h)?))
         } else if rw < lw {
-            let ext_sh = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}ZEXT {ext_sh}:wire({lw}), {b_s}");
-            let dst = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}{opc} {dst}:wire({lw}), {a_s}, {ext_sh}");
-            Ok(Val::Wire(dst))
+            let ext_sh = self.builder.build_zext(b_h, lw)?;
+            Ok(Val::Handle(
+                self.builder.build_binary(ffi_op, a_h, ext_sh)?,
+            ))
         } else {
             // `rw > lw`: guard against shift amounts >= `lw` before truncating `rhs` to `lw` bits.
-            let lw_lit = format_dyno_const(&BitConst::from_u64(lw as u64, rw), &self.module.name)?;
-            let oob = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}ICMP_UGE {oob}:wire(1), {b_s}, {lw_lit}");
-            let trunc_sh = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}TRUNC {trunc_sh}:wire({lw}), {b_s}");
-            let shifted = self.id_gen.fresh_wire();
-            let _ = writeln!(out, "{pad}{opc} {shifted}:wire({lw}), {a_s}, {trunc_sh}");
-            let oob_val = self.emit_shift_oob_val(op, &lhs, lw, indent, out)?;
-            let oob_val_s = oob_val.render(&self.module.name)?;
-            let dst = self.id_gen.fresh_wire();
-            let _ = writeln!(
-                out,
-                "{pad}MUX {dst}:wire({lw}), {oob}, {oob_val_s}, {shifted}"
-            );
-            Ok(Val::Wire(dst))
+            let lw_h = self.builder.const_u64(lw as u64, rw)?;
+            let oob = self.builder.build_binary(FfiBinaryOp::UGte, b_h, lw_h)?;
+            let trunc_sh = self.builder.build_splice(b_h, lw, 0)?;
+            let shifted = self.builder.build_binary(ffi_op, a_h, trunc_sh)?;
+            let oob_val = self.emit_shift_oob_val(op, &lhs, lw)?;
+            let oob_val_h = self.materialize(&oob_val)?;
+            Ok(Val::Handle(self.builder.build_mux(oob, oob_val_h, shifted)?))
         }
     }
 
-    fn emit_shift_oob_val(
-        &mut self,
-        op: BinaryOp,
-        lhs: &Val,
-        lw: u32,
-        indent: usize,
-        out: &mut String,
-    ) -> Result<Val, DynoError> {
+    fn emit_shift_oob_val(&mut self, op: BinaryOp, lhs: &Val, lw: u32) -> Result<Val, DynoError> {
         if op != BinaryOp::AShr {
             return Ok(Val::Const(BitConst::zero(lw)));
         }
@@ -1399,39 +1076,18 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
         if lw == 1 {
             return Ok(lhs.clone());
         }
-        let pad = "  ".repeat(indent);
-        let a_s = lhs.render(&self.module.name)?;
-        let sign = self.id_gen.fresh_wire();
-        let _ = writeln!(out, "{pad}SPLICE {sign}:wire(1), {a_s}, #32'd{}", lw - 1);
-        let rep = self.id_gen.fresh_wire();
-        let _ = writeln!(out, "{pad}REPEAT {rep}:wire({lw}), {sign}");
-        Ok(Val::Wire(rep))
+        let a_h = self.materialize(lhs)?;
+        let sign = self.builder.build_splice(a_h, 1, lw - 1)?;
+        let rep = self.builder.build_repeat(sign, lw)?;
+        Ok(Val::Handle(rep))
     }
 
-    fn emit_balanced_xor_tree(&mut self, wires: &[String], indent: usize, out: &mut String) -> String {
-        debug_assert!(!wires.is_empty());
-        if wires.len() == 1 {
-            return wires[0].clone();
-        }
-        let mid = wires.len() / 2;
-        let lo = self.emit_balanced_xor_tree(&wires[..mid], indent, out);
-        let hi = self.emit_balanced_xor_tree(&wires[mid..], indent, out);
-        let pad = "  ".repeat(indent);
-        let dst = self.id_gen.fresh_wire();
-        let _ = writeln!(out, "{pad}XOR {dst}:wire(1), {lo}, {hi}");
-        dst
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn emit_balanced_select_mux(
         &mut self,
-        idx_s: &str,
+        idx_h: ValHandle,
         idx_w: u32,
         elems: &[Val],
         base: usize,
-        width: u32,
-        indent: usize,
-        out: &mut String,
     ) -> Result<Val, DynoError> {
         if elems.len() == 1 {
             return Ok(elems[0].clone());
@@ -1439,50 +1095,21 @@ impl<'a, 'g> ModuleEmitter<'a, 'g> {
         let mid = elems.len() / 2;
         let pivot = base + mid;
         if idx_w < usize::BITS && pivot >= (1usize << idx_w) {
-            return self.emit_balanced_select_mux(
-                idx_s,
-                idx_w,
-                &elems[..mid],
-                base,
-                width,
-                indent,
-                out,
-            );
+            return self.emit_balanced_select_mux(idx_h, idx_w, &elems[..mid], base);
         }
-        let lo = self.emit_balanced_select_mux(
-            idx_s,
-            idx_w,
-            &elems[..mid],
-            base,
-            width,
-            indent,
-            out,
-        )?;
-        let hi = self.emit_balanced_select_mux(
-            idx_s,
-            idx_w,
-            &elems[mid..],
-            pivot,
-            width,
-            indent,
-            out,
-        )?;
-        let pad = "  ".repeat(indent);
-        let cond = self.id_gen.fresh_wire();
-        if elems.len() == 2 {
-            let base_lit =
-                format_dyno_const(&BitConst::from_u64(base as u64, idx_w), &self.module.name)?;
-            let _ = writeln!(out, "{pad}ICMP_EQ {cond}:wire(1), {idx_s}, {base_lit}");
+        let lo = self.emit_balanced_select_mux(idx_h, idx_w, &elems[..mid], base)?;
+        let hi = self.emit_balanced_select_mux(idx_h, idx_w, &elems[mid..], pivot)?;
+        let cond = if elems.len() == 2 {
+            let base_h = self.builder.const_u64(base as u64, idx_w)?;
+            self.builder.build_binary(FfiBinaryOp::Eq, idx_h, base_h)?
         } else {
-            let pivot_lit =
-                format_dyno_const(&BitConst::from_u64(pivot as u64, idx_w), &self.module.name)?;
-            let _ = writeln!(out, "{pad}ICMP_ULT {cond}:wire(1), {idx_s}, {pivot_lit}");
-        }
-        let lo_s = lo.render(&self.module.name)?;
-        let hi_s = hi.render(&self.module.name)?;
-        let dst = self.id_gen.fresh_wire();
-        let _ = writeln!(out, "{pad}MUX {dst}:wire({width}), {cond}, {lo_s}, {hi_s}");
-        Ok(Val::Wire(dst))
+            let pivot_h = self.builder.const_u64(pivot as u64, idx_w)?;
+            self.builder
+                .build_binary(FfiBinaryOp::ULt, idx_h, pivot_h)?
+        };
+        let lo_h = self.materialize(&lo)?;
+        let hi_h = self.materialize(&hi)?;
+        Ok(Val::Handle(self.builder.build_mux(cond, lo_h, hi_h)?))
     }
 }
 
@@ -1568,35 +1195,6 @@ fn validate_bit_const(c: &BitConst, module_name: &str) -> Result<(), DynoError> 
     Ok(())
 }
 
-/// Formats a strictly two-state [`BitConst`] as a Dyno-IR constant operand (`#<width>'d<val>` or
-/// `#<width>'h<hex>`), matching `dyno::BigInt::parseDyno`.
-fn format_dyno_const(c: &BitConst, module_name: &str) -> Result<String, DynoError> {
-    validate_bit_const(c, module_name)?;
-    if c.width == 0 {
-        return Ok("#1'd0".to_string());
-    }
-    if c.bits.bytes().all(|b| b == b'0') {
-        return Ok(format!("#{}'d0", c.width));
-    }
-    if c.bits.len() <= 64 {
-        let val = u64::from_str_radix(&c.bits, 2).unwrap_or(0);
-        if val <= 255 {
-            return Ok(format!("#{}'d{val}", c.width));
-        }
-    }
-    Ok(format!("#{}'h{}", c.width, bin_to_hex(&c.bits)))
-}
-
-fn format_all_ones(width: u32) -> String {
-    if width <= 8 {
-        let val = (1u64 << width) - 1;
-        format!("#{width}'d{val}")
-    } else {
-        let bits = "1".repeat(width as usize);
-        format!("#{width}'h{}", bin_to_hex(&bits))
-    }
-}
-
 fn eval_unary_const(op: UnaryOp, c: &BitConst) -> BitConst {
     match op {
         UnaryOp::BitNot => BitConst {
@@ -1626,50 +1224,6 @@ fn slice_bit_const(c: &BitConst, hi: u32, lo: u32) -> BitConst {
         width: hi - lo + 1,
         bits: c.bits[start..end].to_string(),
     }
-}
-
-fn bin_to_hex(bits: &str) -> String {
-    let pad = (4 - (bits.len() % 4)) % 4;
-    let mut padded = String::with_capacity(bits.len() + pad);
-    for _ in 0..pad {
-        padded.push('0');
-    }
-    padded.push_str(bits);
-
-    let mut hex = String::with_capacity(padded.len() / 4);
-    for chunk in padded.as_bytes().chunks(4) {
-        let mut nib = 0u8;
-        for &b in chunk {
-            nib = (nib << 1) | u8::from(b == b'1');
-        }
-        let ch = match nib {
-            0..=9 => (b'0' + nib) as char,
-            10..=15 => (b'a' + (nib - 10)) as char,
-            _ => unreachable!(),
-        };
-        hex.push(ch);
-    }
-    let trimmed = hex.trim_start_matches('0');
-    if trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn escape_dyno_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '"' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '\n' | '\r' => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn is_valid_dyno_src_loc_file(file: &str) -> bool {

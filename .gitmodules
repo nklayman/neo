@@ -1,0 +1,3 @@
+[submodule "third_party/dyno"]
+	path = third_party/dyno
+	url = https://github.com/dyno-ir/dyno.git

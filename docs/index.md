@@ -16,7 +16,7 @@ hero:
       text: View on GitHub
       link: https://github.com/nklayman/neo
 
-heroDetails: Neo checks pipeline timing, clock domains, and register resets as you write, and uses symbolic validation to check parameterized modules for every valid parameter value. Validated designs compile to readable SystemVerilog or FIRRTL for the tools you already use.
+heroDetails: Neo checks pipeline timing, clock domains, and register resets as you write, and uses symbolic validation to check parameterized modules for every valid parameter value. Validated designs compile to readable SystemVerilog, FIRRTL, or Dyno-IR for the tools you already use.
 
 features:
   - title: Validated for every parameter
@@ -40,7 +40,7 @@ features:
     link: /guide/modules
     linkText: Language guide
   - title: Readable output, live feedback
-    details: Validated designs compile to readable SystemVerilog or FIRRTL for your existing simulation and synthesis flows. The built-in language server shows errors in your editor as you type.
+    details: Validated designs compile to readable SystemVerilog, FIRRTL, or Dyno-IR for your existing simulation and synthesis flows. The built-in language server shows errors in your editor as you type.
     link: /guide/installation
     linkText: Installation & CLI
 ---
