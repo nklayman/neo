@@ -2,12 +2,48 @@
 
 mod fmt;
 
+use std::cell::RefCell;
 use std::fmt as std_fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use z3::ast::{Ast, Dynamic};
+
+thread_local! {
+    /// Active cancellation token for the thread-local Z3 context, used to skip
+    /// `Z3_simplify` calls once interrupted (older Z3 releases such as 4.8.12 return
+    /// NULL from `Z3_simplify` on an interrupted context, which panics in `z3::ast::Ast::simplify`).
+    static ACTIVE_CANCEL: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+}
+
+fn current_context_cancelled() -> bool {
+    ACTIVE_CANCEL.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    })
+}
+
+struct ActiveCancelGuard {
+    prev: Option<CancelToken>,
+}
+
+impl ActiveCancelGuard {
+    fn enter(cancel: Option<CancelToken>) -> Self {
+        let prev = ACTIVE_CANCEL.with(|cell| cell.replace(cancel));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_CANCEL.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
 
 /// Default solver timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
@@ -128,6 +164,7 @@ where
         cfg.set_param_value("rlimit", &limit.to_string());
     }
     z3::with_z3_config(&cfg, || {
+        let _cancel_guard = ActiveCancelGuard::enter(cancel.clone());
         let raw_ctx = z3::Context::thread_local();
         let int_sort = z3::Sort::int();
         let clog2_decl = Rc::new(z3::FuncDecl::new("clog2", &[&int_sort], &int_sort));
@@ -504,7 +541,12 @@ impl IntExpr {
     }
 
     /// Returns a simplified version of this integer expression via `Z3_simplify`.
+    ///
+    /// Returns `self` unchanged if the active Z3 context has been cancelled.
     pub fn simplify(&self) -> IntExpr {
+        if current_context_cancelled() {
+            return self.clone();
+        }
         IntExpr(self.0.simplify())
     }
 
@@ -520,7 +562,12 @@ impl IntExpr {
 
     /// Attempts to extract a concrete `i64` value (simplifying first if needed).
     pub fn as_i64(&self) -> Option<i64> {
-        Self::try_numeral_i64(&self.0).or_else(|| Self::try_numeral_i64(&self.0.simplify()))
+        Self::try_numeral_i64(&self.0).or_else(|| {
+            if current_context_cancelled() {
+                return None;
+            }
+            Self::try_numeral_i64(&self.0.simplify())
+        })
     }
 
     fn try_numeral_i64(ast: &z3::ast::Int) -> Option<i64> {
@@ -598,7 +645,12 @@ impl BoolExpr {
     }
 
     /// Returns a simplified version of this Boolean expression via `Z3_simplify`.
+    ///
+    /// Returns `self` unchanged if the active Z3 context has been cancelled.
     pub fn simplify(&self) -> BoolExpr {
+        if current_context_cancelled() {
+            return self.clone();
+        }
         BoolExpr(self.0.simplify())
     }
 
@@ -614,7 +666,12 @@ impl BoolExpr {
 
     /// Attempts to extract a concrete `bool` value (simplifying first if needed).
     pub fn as_bool(&self) -> Option<bool> {
-        self.0.as_bool().or_else(|| self.0.simplify().as_bool())
+        self.0.as_bool().or_else(|| {
+            if current_context_cancelled() {
+                return None;
+            }
+            self.0.simplify().as_bool()
+        })
     }
     /// Returns the raw Z3 SMT-LIB2 string representation (useful for solver debugging).
     pub fn to_smtlib(&self) -> String {
@@ -802,13 +859,13 @@ impl Z3Solver {
     /// Otherwise asserts `!expr` inside a temporary [`Self::with_scope`]:
     /// `Unsat => Valid`, `Sat => Invalid`, `Unknown => Unknown`.
     pub fn check_validity(&self, expr: &BoolExpr) -> Validity {
+        if self.is_cancelled() {
+            return Validity::Unknown;
+        }
         match expr.as_bool() {
             Some(true) => return Validity::Valid,
             Some(false) => return Validity::Invalid,
             None => {}
-        }
-        if self.is_cancelled() {
-            return Validity::Unknown;
         }
         {
             let cache = self.validity_cache.borrow();
@@ -1510,7 +1567,13 @@ mod tests {
             assert!(ctx.is_cancelled());
             let solver = ctx.solver();
             let x = ctx.fresh_int("x");
-            solver.check_validity(&x.eq(&ctx.int_val(0)))
+            let sum = x.add(&ctx.int_val(1));
+            assert_eq!(sum.simplify(), sum);
+            assert_eq!(sum.as_i64(), None);
+            let eq = x.eq(&ctx.int_val(0));
+            assert_eq!(eq.simplify(), eq);
+            assert_eq!(eq.as_bool(), None);
+            solver.check_validity(&eq)
         });
         assert_eq!(res, Validity::Unknown);
     }
