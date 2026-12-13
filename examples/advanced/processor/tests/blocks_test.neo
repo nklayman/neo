@@ -1,0 +1,30 @@
+import blocks::{RoundRobin, FreeList, Elastic};
+
+@top module Top(clk: Clock(reset: sync)) {
+  input request(Dynamic(clk)): Bits(3);
+  input accept(Dynamic(clk));
+  output granted(Dynamic(clk)): Bits(3);
+  input allocate(Dynamic(clk));
+  input released(Dynamic(clk)): Bits(3);
+  output allocated(Dynamic(clk)): Bits(3);
+  output available(Dynamic(clk)): Int(2);
+  input flush(Dynamic(clk));
+  consumes enq: Decoupled(Bits(8), clk);
+  provides deq: Decoupled(Bits(8), clk);
+} {
+  mod rr = RoundRobin(3, clk);
+  mod pool = FreeList(3, clk);
+  mod stage = Elastic(Bits(8), clk);
+  assign {
+    rr.request = request;
+    rr.accept = accept;
+    granted = rr.grant;
+    pool.allocate = allocate;
+    pool.release_mask = released;
+    allocated = pool.grant;
+    available = pool.available;
+    stage.flush = flush;
+  }
+  connect(enq, stage.enq);
+  connect(stage.deq, deq);
+}

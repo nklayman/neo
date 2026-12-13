@@ -1,0 +1,5 @@
+pub let XLen = 32;
+pub let Word = Int(XLen);
+pub let Depth = 8;
+pub let Tag = Int(clog2(Depth));
+pub let RegId = Int(5);

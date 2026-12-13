@@ -1,0 +1,109 @@
+// Lowest numbered request wins. The grant is zero when idle.
+pub module Arbiter(n: UInt, clk: Clock) where n >= 1 {
+  input request(Dynamic(clk)): Bits(n);
+  output grant(Dynamic(clk)): Bits(n);
+  output index(Dynamic(clk)): Int(clog2(n));
+  output valid(Dynamic(clk));
+} {
+  assign grant = request.firstOne();
+  assign valid = |request;
+  assign index = match request.priorityEncode() {
+    Valid(i) => i.asInt(),
+    Invalid => 0.toInt(clog2(n)),
+  };
+}
+
+// Flushing invalidates every stage on the same edge, including the input.
+pub module FlushPipe(T: LogicType, n: UInt, clk: Clock) where n >= 1, clk.hasReset {
+  input flush(Dynamic(clk));
+  input valid(Dynamic(clk));
+  input payload(Dynamic(clk)): T;
+  output ready(Dynamic(clk));
+  output result(Dynamic(clk)): T;
+} {
+  reg active(Dynamic(clk)): Array(Bits(1), n) = 0;
+  reg data(Dynamic(clk)): Array(T, n) = 0;
+  assign ready = active[n-1];
+  assign result = data[n-1];
+  seq clk {
+    active[0] = valid && (!flush);
+    data[0] = payload;
+    for i in 1..n {
+      active[i] = active[i-1] && (!flush);
+      data[i] = data[i-1];
+    }
+  }
+}
+
+// Mask requests up to and including the last accepted grant. Wrap if needed.
+pub module RoundRobin(n: UInt, clk: Clock) where n >= 1, clk.hasReset {
+  input request(Dynamic(clk)): Bits(n);
+  input accept(Dynamic(clk));
+  output grant(Dynamic(clk)): Bits(n);
+} {
+  reg mask(Dynamic(clk)): Bits(n) = 0;
+  logic masked(Dynamic(clk)): Bits(n) = request & mask;
+  logic pick(Dynamic(clk)): Bits(n) = if |masked { masked.firstOne() } else { request.firstOne() };
+  assign grant = pick;
+  seq clk {
+    if accept && (|pick) {
+      mask = ~(pick | (pick.asInt() - 1#n));
+    };
+  }
+}
+
+// Single allocation per cycle. Returned slots become available next cycle.
+pub module FreeList(n: UInt, clk: Clock) where n >= 1, clk.hasReset {
+  input allocate(Dynamic(clk));
+  input release_mask(Dynamic(clk)): Bits(n);
+  output grant(Dynamic(clk)): Bits(n);
+  output available(Dynamic(clk)): Int(clog2(n + 1));
+} {
+  reg used(Dynamic(clk)): Bits(n) = 0;
+  logic pick(Dynamic(clk)): Bits(n) = if allocate { (~used).firstOne() } else { 0#n };
+  assign grant = pick;
+  assign available = (~used).popCount();
+  seq clk {
+    assert((release_mask & (~used)) == 0#n, "freeing an unused slot");
+    used = (used & (~release_mask)) | pick;
+  }
+}
+
+// One-entry elastic stage. Flush cancels both transfers.
+pub module Elastic(T: LogicType, clk: Clock) where clk.hasReset {
+  input flush(Dynamic(clk));
+  consumes enq: Decoupled(T, clk);
+  provides deq: Decoupled(T, clk);
+} {
+  reg slot(Dynamic(clk)): Option(T);
+  logic empty(Dynamic(clk)) = match slot { Valid(_) => 0, Invalid => 1, };
+  logic accept(Dynamic(clk)) = empty || deq.ready;
+  assign enq.ready = accept && (!flush);
+  assign deq.req = if flush { .Invalid } else { slot };
+  seq clk {
+    if flush { slot = .Invalid; } else if accept { slot = enq.req; };
+  }
+}
+
+// Multi-read, single-write register file with optional same-cycle forwarding.
+pub module RegFile(T: LogicType, n: UInt, readers: UInt, bypass: Bool, clk: Clock)
+where n >= 1, readers >= 1, clk.hasReset {
+  input ra(Dynamic(clk)): Array(Bits(clog2(n)), readers);
+  output rd(Dynamic(clk)): Array(T, readers);
+  input we(Dynamic(clk));
+  input wa(Dynamic(clk)): Bits(clog2(n));
+  input wd(Dynamic(clk)): T;
+} {
+  reg data(Dynamic(clk)): Array(T, n) = 0;
+  seq clk {
+    if we { data.write(wa, wd); };
+  }
+  for i in 0..readers {
+    if bypass {
+      logic hit(Dynamic(clk)) = we && (ra[i] == wa) && (|wa.oneHot(n));
+      assign rd[i] = if hit { wd } else { data.select(ra[i]) };
+    } else {
+      assign rd[i] = data.select(ra[i]);
+    }
+  }
+}

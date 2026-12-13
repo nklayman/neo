@@ -5,3 +5,5 @@ examples/**/*.fir
 vscode-extension/node_modules/
 vscode-extension/out/
 docs/public/wasm/
+!examples/advanced/processor/tb.sv
+!examples/advanced/processor/tests/*_tb.sv

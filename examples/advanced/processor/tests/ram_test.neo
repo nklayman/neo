@@ -1,0 +1,27 @@
+import memory::Ram;
+import config::{Word, XLen};
+
+@top module Top(clk: Clock) {
+  input ra(Dynamic(clk)): Bits(3);
+  input wa(Dynamic(clk)): Array(Bits(3), 2);
+  input d(Dynamic(clk)): Array(Word, 2);
+  input en(Dynamic(clk)): Array(Bits(4), 2);
+  output q(Dynamic(clk)): Bits(XLen);
+  output single(Dynamic(clk)): Bits(XLen);
+} {
+  mod ram = Ram(6, 4, 1, 2, true, clk);
+  mod one = Ram(1, 4, 1, 1, false, clk);
+  assign {
+    ram.raddr[0] = ra;
+    ram.waddr = wa;
+    ram.wdata[0] = d[0];
+    ram.wdata[1] = d[1];
+    ram.wmask = en;
+    q = ram.rdata[0];
+    one.raddr[0] = "";
+    one.waddr[0] = "";
+    one.wdata[0] = d[0];
+    one.wmask[0] = en[0];
+    single = one.rdata[0];
+  }
+}

@@ -1,0 +1,11 @@
+// Byte-enabled memory. The optional final argument initializes all words.
+pub module Ram(depth: UInt, bytes: UInt, reads: UInt, writes: UInt, sync_read: Bool, clk: Clock)
+where depth >= 1, bytes >= 1, reads >= 1, writes >= 1 {
+  input raddr(Dynamic(clk)): Array(Bits(clog2(depth)), reads);
+  output rdata(Dynamic(clk)): Array(Bits(8 * bytes), reads);
+  input waddr(Dynamic(clk)): Array(Bits(clog2(depth)), writes);
+  input wdata(Dynamic(clk)): Array(Bits(8 * bytes), writes);
+  input wmask(Dynamic(clk)): Array(Bits(bytes), writes);
+} {
+  memory(clk, depth, sync_read, 0);
+}

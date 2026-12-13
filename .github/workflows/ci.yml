@@ -29,7 +29,7 @@ jobs:
       - name: Install Z3, libclang, Clang 22 + libc++, Verilator, Icarus Verilog, and CIRCT firtool
         run: |
           sudo apt-get update
-          sudo apt-get install -y libz3-dev libclang-dev verilator iverilog lsb-release wget software-properties-common gnupg
+          sudo apt-get install -y libz3-dev libclang-dev verilator iverilog yosys lsb-release wget software-properties-common gnupg
           wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 22
@@ -45,6 +45,11 @@ jobs:
 
       - name: Run workspace tests (including Verilator/Icarus/firtool differential sim)
         run: cargo test --workspace
+
+      - name: Lint, simulate and synthesize the processor
+        run: |
+          cargo build --bin neo
+          python3 scripts/check-processor.py 6 8
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -698,6 +698,26 @@ module Counter(clk: Clock) {
 }
 
 #[test]
+fn processor_reference_trace_and_memory_ports() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/advanced/processor");
+    for (design, bench) in [
+        (".", "tb.sv"),
+        ("tests/ram_test.neo", "tests/ram_tb.sv"),
+        ("tests/blocks_test.neo", "tests/blocks_tb.sv"),
+    ] {
+        let (status, out, err) = run_cli_capture(&[
+            "neo",
+            "test",
+            dir.join(design).to_str().unwrap(),
+            "--tb",
+            dir.join(bench).to_str().unwrap(),
+        ]);
+        assert_eq!(status, 0, "{out}\n{err}");
+        assert!(out.contains("PASS"));
+    }
+}
+
+#[test]
 fn cli_masked_decode_assertion_and_reset() {
     let temp = TempDir::new("decode");
     let design = temp.write_file(
