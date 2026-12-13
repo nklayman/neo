@@ -11,3 +11,5 @@ pub use lexer::{LexResult, Lexer, lex};
 pub use parser::parse_file;
 pub use precedence::{Precedence, compare_precedence};
 pub use token::{Keyword, Operator, Symbol, Token, TokenKind};
+
+pub mod operations;

@@ -19,6 +19,27 @@ use crate::checker::Checker;
 use crate::context::DecisionKind;
 use crate::types::{AssignPath, AssignRoot, CtrlRead, LogicTy, RegResetDecision, RegisterInfo};
 
+type Ports = Vec<(String, AssignRoot)>;
+
+#[derive(Default)]
+pub(crate) struct ResetGraph {
+    pub ports: HashMap<crate::types::DeclId, (Ports, Ports)>,
+    pub instances: Vec<crate::types::ModuleInstInfo>,
+    ctrl: crate::context::CtrlState,
+    flagged: HashSet<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Trace {
+    root: AssignRoot,
+    fields: Vec<String>,
+    tag: bool,
+    guarded: bool,
+    // When walking from an instance output into a child, leave only via
+    // that same instance. Identical module specializations must not alias.
+    instances: Vec<u32>,
+}
+
 /// Whether a value of type `ty` can carry a union tag without bit reinterpretation.
 pub(crate) fn ty_can_carry_tag(ty: &LogicTy) -> bool {
     matches!(
@@ -70,10 +91,7 @@ impl Checker<'_> {
         if reads.is_empty() {
             return;
         }
-        self.mod_ctx
-            .ctrl
-            .edges
-            .push((dst.root.clone(), reads.to_vec()));
+        self.mod_ctx.ctrl.edges.push((dst.clone(), reads.to_vec()));
     }
 
     /// Evaluates the RHS of a `let` binding, attaching a synthetic read path when it produces
@@ -109,7 +127,11 @@ impl Checker<'_> {
         if reads.is_empty() {
             return;
         }
-        let reads = reads.iter().map(|(r, _)| r.clone()).collect();
+        let reads = reads
+            .iter()
+            .filter(|(_, payload)| kind != DecisionKind::Match || !payload)
+            .map(|(r, _)| r.clone())
+            .collect();
         self.mod_ctx.ctrl.decisions.push((reads, kind, span));
     }
 
@@ -256,7 +278,10 @@ impl Checker<'_> {
 
         // Rule 1: registers whose type holds state.
         for (sid, reg) in &regs {
-            if matches!(reg.reset, RegResetDecision::Value | RegResetDecision::NoReset) {
+            if matches!(
+                reg.reset,
+                RegResetDecision::Value | RegResetDecision::NoReset | RegResetDecision::ExplicitTag
+            ) {
                 continue;
             }
             if let Some(what) = self.unreset_state_in(&reg.ty) {
@@ -274,42 +299,138 @@ impl Checker<'_> {
             }
         }
 
-        // Rule 2: registers whose value reaches a control decision.
-        let reg_map: HashMap<u32, RegisterInfo> = regs.into_iter().collect();
-        let mut edges_by_dst: HashMap<&AssignRoot, Vec<&[(CtrlRead, bool)]>> = HashMap::new();
-        for (dst, reads) in &ctrl.edges {
-            edges_by_dst.entry(dst).or_default().push(reads.as_slice());
+        self.reset_graph.ctrl.registers.extend(regs);
+        self.reset_graph.ctrl.edges.extend(ctrl.edges);
+        self.reset_graph.ctrl.decisions.extend(ctrl.decisions);
+        self.reset_graph.flagged.extend(flagged);
+    }
+
+    pub(crate) fn warn_ineffective_reset(&mut self, timing: &crate::TimingVal, span: Span) {
+        if let Some(crate::ClockDomain::Clock { has_reset, .. }) = timing.clock_domain()
+            && self.solver.check_validity(&has_reset.not()) == neo_z3::Validity::Valid
+        {
+            self.emit_warning(
+                "ineffective_reset",
+                span,
+                "This clock has no reset. The reset value has no effect.",
+            );
         }
-        // (root, reads only the tag, read through a guarded payload binding, decision)
-        let mut work: Vec<(AssignRoot, bool, bool, DecisionKind, Span)> = Vec::new();
-        for (reads, kind, span) in &ctrl.decisions {
-            for r in reads {
-                let tag = *kind == DecisionKind::Match && r.is_union;
-                work.push((r.root.clone(), tag, r.guarded, *kind, *span));
+    }
+
+    // Wait for forward declarations before connecting parent and child ports.
+    pub(crate) fn check_control_resets(&mut self) {
+        let ResetGraph {
+            ctrl,
+            ports,
+            instances,
+            mut flagged,
+        } = std::mem::take(&mut self.reset_graph);
+        let mut enter = HashMap::new();
+        let mut leave: HashMap<AssignRoot, Vec<(u32, AssignRoot)>> = HashMap::new();
+        for inst in instances {
+            let Some((inputs, outputs)) = ports.get(&inst.decl) else {
+                continue;
+            };
+            let resolve = |key: &str| -> Option<AssignRoot> {
+                if let Some(port) = key.strip_prefix("port:") {
+                    return Some(
+                        AssignPath::submodule_port(inst.inst_id, &inst.inst_name, port).root,
+                    );
+                }
+                let (interface, field) = key.strip_prefix("intf:")?.split_once('.')?;
+                let intf = inst.interfaces.get(interface)?;
+                Some(AssignPath::interface_field(intf.inst_id, &intf.inst_name, field).root)
+            };
+            for (key, root) in inputs {
+                if let Some(parent) = resolve(key) {
+                    leave
+                        .entry(root.clone())
+                        .or_default()
+                        .push((inst.inst_id, parent));
+                }
+            }
+            for (key, root) in outputs {
+                if let Some(parent) = resolve(key) {
+                    enter.insert(parent, (inst.inst_id, root.clone()));
+                }
             }
         }
-        // Process decisions in source order so each register reports its first decision.
+        let reg_map = ctrl.registers;
+        let mut edges_by_dst: HashMap<_, Vec<_>> = HashMap::new();
+        for (dst, reads) in &ctrl.edges {
+            edges_by_dst
+                .entry(&dst.root)
+                .or_default()
+                .push((dst.fields(), reads));
+        }
+        let mut work = Vec::new();
+        for (reads, kind, span) in ctrl.decisions {
+            for r in reads {
+                work.push((
+                    Trace {
+                        root: r.root,
+                        fields: r.fields,
+                        tag: kind == DecisionKind::Match && r.is_union,
+                        guarded: r.guarded,
+                        instances: vec![],
+                    },
+                    kind,
+                    span,
+                ));
+            }
+        }
         work.reverse();
-        let mut visited: HashSet<(AssignRoot, bool, bool)> = HashSet::new();
-        while let Some((root, tag, guarded, kind, span)) = work.pop() {
-            if !visited.insert((root.clone(), tag, guarded)) {
+        let mut visited = HashSet::new();
+        while let Some((trace, kind, span)) = work.pop() {
+            if self.ctx.is_cancelled() {
+                break;
+            }
+            if !visited.insert(trace.clone()) {
                 continue;
             }
+            let Trace {
+                ref root,
+                tag,
+                guarded,
+                ..
+            } = trace;
+            if let Some((id, child)) = enter.get(root)
+                && !trace.instances.contains(id)
+            {
+                let mut next = trace.clone();
+                next.instances.push(*id);
+                next.root = child.clone();
+                work.push((next, kind, span));
+            }
+            if let Some(parents) = leave.get(root) {
+                for (id, parent) in parents {
+                    if trace.instances.last().is_some_and(|last| last != id) {
+                        continue;
+                    }
+                    let mut next = trace.clone();
+                    next.instances.pop();
+                    next.root = parent.clone();
+                    work.push((next, kind, span));
+                }
+            }
             if !guarded
-                && let AssignRoot::Signal { id, .. } = &root
+                && let AssignRoot::Signal { id, .. } = root
                 && let Some(reg) = reg_map.get(id)
                 && !flagged.contains(id)
             {
                 let satisfied = match reg.reset {
                     RegResetDecision::Value | RegResetDecision::NoReset => true,
-                    RegResetDecision::DefaultTags { whole } => tag || whole,
+                    RegResetDecision::DefaultTags { .. } | RegResetDecision::ExplicitTag => tag,
                     RegResetDecision::None => false,
                 };
                 if !satisfied {
                     flagged.insert(*id);
                     let line = self.line_of(span);
-                    let detail = if matches!(reg.reset, RegResetDecision::DefaultTags { .. }) {
-                        " (only the tags of its unions are reset by default)"
+                    let detail = if matches!(
+                        reg.reset,
+                        RegResetDecision::DefaultTags { .. } | RegResetDecision::ExplicitTag
+                    ) {
+                        " (only union tags are reset)"
                     } else {
                         ""
                     };
@@ -330,8 +451,11 @@ impl Checker<'_> {
                     );
                 }
             }
-            if let Some(srcs) = edges_by_dst.get(&root) {
-                for edge_reads in srcs {
+            if let Some(srcs) = edges_by_dst.get(root) {
+                for (dst, edge_reads) in srcs {
+                    if !trace.fields.starts_with(dst) && !dst.starts_with(&trace.fields) {
+                        continue;
+                    }
                     for (r, in_payload) in *edge_reads {
                         if tag && *in_payload {
                             continue;
@@ -340,10 +464,24 @@ impl Checker<'_> {
                         // union/struct copies (`!in_payload`), but becomes unguarded once we cross
                         // into a union constructor payload (`*in_payload`, e.g. `.Valid(raw)`).
                         let next_guarded = r.guarded || (guarded && !*in_payload);
-                        let next = (r.root.clone(), tag && r.is_union, next_guarded);
-                        if !visited.contains(&next) {
-                            work.push((next.0, next.1, next.2, kind, span));
+                        let mut fields = r.fields.clone();
+                        if r.is_union
+                            && fields.is_empty()
+                            && let Some(rest) = trace.fields.get(dst.len()..)
+                        {
+                            fields.extend_from_slice(rest);
                         }
+                        work.push((
+                            Trace {
+                                root: r.root.clone(),
+                                fields,
+                                tag: tag && r.is_union,
+                                guarded: next_guarded,
+                                instances: trace.instances.clone(),
+                            },
+                            kind,
+                            span,
+                        ));
                     }
                 }
             }
@@ -383,8 +521,8 @@ impl Checker<'_> {
             neo_syntax::RegReset::Default => self.default_reset_decision(ty),
             neo_syntax::RegReset::NoReset(_) => RegResetDecision::NoReset,
             neo_syntax::RegReset::Value(v) => {
-                self.check_reset_value(v, ty, scope);
-                RegResetDecision::Value
+                self.warn_ineffective_reset(timing, v.span());
+                self.check_reset_value(v, ty, scope)
             }
         };
         self.declare_register(sid, name.name.clone(), span, ty.clone(), decision);
@@ -397,14 +535,24 @@ impl Checker<'_> {
         expr: &neo_syntax::Expr,
         ty: &LogicTy,
         scope: &crate::scope::Scope,
-    ) {
+    ) -> RegResetDecision {
         use crate::types::MetaVal;
-        if matches!(expr, neo_syntax::Expr::Number { value: 0, width: None, .. }) {
-            return;
+        if matches!(
+            expr,
+            neo_syntax::Expr::Number {
+                value: 0,
+                width: None,
+                ..
+            }
+        ) {
+            return RegResetDecision::Value;
         }
         match self.eval_expr(expr, scope, Some(ty)) {
             MetaVal::LogicVal(v) => {
                 self.check_logic_assignable(&v.ty, ty, expr.span());
+                if v.is_zero_payload_variant_ctor {
+                    return RegResetDecision::ExplicitTag;
+                }
                 if !matches!(
                     v.timing,
                     crate::timing::TimingVal::Constant | crate::timing::TimingVal::Invalid
@@ -424,6 +572,17 @@ impl Checker<'_> {
                     format!("A reset value must be a logic value, got `{}`.", other.kind_name()),
                 );
             }
+        }
+        let mut variant = expr;
+        while let neo_syntax::Expr::Paren { expr: inner, .. } = variant {
+            variant = inner;
+        }
+        if matches!(ty, LogicTy::Option(_) | LogicTy::Union { .. })
+            && matches!(variant, neo_syntax::Expr::Call { args, .. } if args.is_empty())
+        {
+            RegResetDecision::ExplicitTag
+        } else {
+            RegResetDecision::Value
         }
     }
 }

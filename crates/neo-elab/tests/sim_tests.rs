@@ -296,7 +296,7 @@ fn all_simple_examples_pass_verilator_lint_and_firtool() {
     let base = examples_simple_dir();
     let examples: &[(&str, bool)] = &[
         ("add/add.neo", false),
-        ("array/array.neo", true),
+        ("array/array.neo", false),
         ("comb/comb.neo", false),
         ("enum/enum.neo", false),
         ("getters/getters.neo", false),
@@ -1138,6 +1138,8 @@ module SeqLocalCond(t: Timing) {
     logic tmp2(t): Int(8);
     if c {
       tmp2 = a;
+    } else {
+      tmp2 = 0#8;
     };
     o_single = tmp2;
 
@@ -1680,23 +1682,24 @@ module MixedSliceRegs(t: Timing) {
   input lo(t + 1): Bits(4);
   input a(t): Bits(4);
   input b(t): Bits(2);
-  output out(t + 1): Bits(8);
-  output reg obs(t + 2): Bits(4);
+  output out(Dynamic(t.clock)): Bits(8);
+  output reg obs(Dynamic(t.clock)): Bits(4);
   output case_out(t + 1): Bits(4);
 } {
   // Upper nibble is a register; lower nibble is combinational.
-  reg hi(t + 1): Bits(4);
+  reg hi(Dynamic(t.clock)): Bits(4);
   assign out{3:0} = lo;
   assign out{7:4} = hi;
 
   // Overlapping conditional sequential writes to the register:
-  // when en=1, writes hi = a; when en=0, updates hi{3:2} = b and holds hi{1:0}!
+  // when en=1, writes hi = a; when en=0, updates hi{3:2} = b and explicitly holds hi{1:0}.
   // Also reads hi on RHS in seq.
   seq t.clock {
     if en {
       hi = a;
     } else {
       hi{3:2} = b;
+      hi{1:0} = hi{1:0};
     };
     obs = hi;
   }
@@ -2248,4 +2251,179 @@ endmodule
 "#;
 
     diff_sim(src, "ForSimTop", tb);
+}
+
+#[test]
+fn sim_decoded_write_ports() {
+    for n in [1usize, 3, 4] {
+        let width = n.next_power_of_two().trailing_zeros();
+        let src = format!(
+            r#"
+struct Entry {{ valid: Bits(1), data: Bits(8) }}
+@top module Top(clk: Clock(reset: sync)) {{
+  input addr(Dynamic(clk)): Bits({width});
+  input en(Dynamic(clk));
+  input d(Dynamic(clk)): Bits(8);
+  output q(Dynamic(clk)): Entry;
+}} {{
+  reg bank(Dynamic(clk)): Array(Entry, {n}) = 0;
+  seq clk {{ if en {{ bank.write(addr, .{{ valid: 1, data: d }}); }}; }}
+  assign q = bank.select(addr);
+}}"#
+        );
+        let port = if n == 1 { "" } else { ".addr(addr)," };
+        let tb = format!(
+            r#"
+module tb;
+ logic clk=0, rst=1, en=0;
+ logic [1:0] addr=0;
+ logic [7:0] d;
+ wire [8:0] q;
+ Top dut({port}.clk(clk),.clk_rst(rst),.en(en),.d(d),.q(q));
+ task tick; #1;clk=1;#1;clk=0;endtask
+ initial begin
+   tick; rst=0; en=1;
+   for(integer i=0;i<{n};i=i+1) begin
+     addr=i;d=i+10;#1;if(q!==0)$fatal;tick;
+     if(q!=={{d,1'b1}})$fatal;
+   end
+   if({n}==3) begin addr=3;tick;if(q!==0)$fatal;end
+   en=0;d=0;
+   for(integer i=0;i<{n};i=i+1) begin
+     addr=i;tick;if(q!==(2*i+21))$fatal;
+   end
+   $display("PASS");
+ end
+endmodule"#
+        );
+        diff_sim(&src, "Top", &tb);
+    }
+}
+
+#[test]
+fn sim_collection_and_arithmetic_operations() {
+    let src = r#"
+@top module Top(t: Timing) {
+ input x(t): Int(4);
+ input y(t): Int(4);
+ input idx(t): Bits(2);
+ input xs(t): Array(Int(4),4);
+ output count(t): Int(3);
+ output first(t): Bits(4);
+ output enc(t): Option(Bits(2));
+ output oh(t): Bits(4);
+ output single(t);
+ output part(t): Bits(3);
+ output low(t): Int(2);
+ output sum(t): Int(5);
+ output product(t): Int(8);
+ output quot(t): Int(4);
+ output remainder_v(t): Int(4);
+ output picked(t): Int(4);
+ output pairs(t): Array(Tuple(Int(4),Int(4)),4);
+ output reduced(t): Int(4);
+ output folded(t): Int(4);
+ output mapped(t): Array(Int(4),4);
+} {
+ let add = #(input a(t): Int(4), input b(t): Int(4)) -> output z(t): Int(4) => a + b;
+ let sub = #(input a(t): Int(4), input b(t): Int(4)) -> output z(t): Int(4) => a - b;
+ let inc = #(input i(t): Bits(2), input a(t): Int(4)) -> output z(t): Int(4) => a + i.zextend(4).asInt();
+ assign {
+  count = x.popCount();
+  first = x.firstOne();
+  enc = x.priorityEncode();
+  oh = idx.oneHot(4);
+  single = x.selectBit(idx);
+  part = x.selectSlice(idx,3);
+  low = x.truncate(2);
+  sum = x.wideAdd(y);
+  product = x.fullMul(y);
+  quot = x.sdiv(y);
+  remainder_v = x.srem(y);
+  picked = xs.selectOneHot(oh);
+  pairs = xs.zip(xs);
+  reduced = xs.reduce(add);
+  folded = xs.fold(1#4,sub);
+  mapped = xs.mapIndexed(inc);
+ }
+}"#;
+    diff_sim(
+        src,
+        "Top",
+        r#"
+module tb;
+ logic [3:0] x,y;
+ logic [1:0] idx;
+ logic [15:0] xs=16'h4321;
+ wire [2:0] count,enc,part;
+ wire [3:0] first,oh,quot,remainder_v,picked,reduced,folded;
+ wire single;
+ wire [1:0] low;
+ wire [4:0] sum;
+ wire [7:0] product;
+ wire [31:0] pairs;
+ wire [15:0] mapped;
+ Top dut(.*);
+ initial begin
+  for(integer i=0;i<16;i=i+1) for(integer j=1;j<16;j=j+1) begin
+    x=i;y=j;idx=j;#1;
+    if (first!==(x & -x) || count!==$countones(x) || enc[0] !== (x!=0)) $fatal;
+    if (enc[0] && (4'b1<<enc[2:1])!==first) $fatal;
+    if (single!==x[idx] || oh!==(4'b1<<idx) || part!==((i>>idx)&7) || low!==x[1:0]) $fatal;
+    if (sum!==i+j || product!==i*j || $signed(quot)!==($signed(x)/$signed(y)) || $signed(remainder_v)!==($signed(x)%$signed(y))) $fatal;
+    if (picked!==idx+1 || pairs!==32'h44332211 || reduced!==10 || folded!==7 || mapped!==16'h7531) $fatal;
+  end
+  $display("PASS");
+ end
+endmodule"#,
+    );
+}
+
+#[test]
+fn sim_priority_chain() {
+    let src = r#"module Pick(n: UInt, clk: Clock) where n >= 2 {
+ input ready(Dynamic(clk)): Bits(n);
+ output valid(Dynamic(clk));
+ output grant(Dynamic(clk)): Bits(n);
+ output idx(Dynamic(clk)): Bits(clog2(n));
+} {
+ logic seen(Dynamic(clk)): Bits(n + 1);
+ logic pick(Dynamic(clk)): Array(Bits(clog2(n)), n + 1);
+ assign seen{0} = 0;
+ assign pick[0] = 0.toBits(clog2(n));
+ for i in 0..n {
+  assign grant{i} = ready{i} && (!seen{i});
+  assign seen{i + 1} = seen{i} || ready{i};
+  assign pick[i+1] = grant{i} ? i.toBits(clog2(n)) : pick[i];
+ }
+ assign valid = seen{n};
+ assign idx = pick[n];
+}
+@top
+module Top(clk: Clock) {
+ input ready(Dynamic(clk)): Bits(8);
+ output valid(Dynamic(clk));
+ output grant(Dynamic(clk)): Bits(8);
+ output idx(Dynamic(clk)): Bits(3);
+} {
+ mod p = Pick(8,clk);
+ assign { p.ready = ready; valid = p.valid; grant = p.grant; idx = p.idx; }
+}"#;
+    diff_sim(
+        src,
+        "Top",
+        r#"
+module tb;
+logic [7:0] ready;
+wire valid; wire [7:0] grant; wire [2:0] idx;
+Top dut(.*);
+initial begin
+ for(integer i=0;i<256;i=i+1) begin
+ ready=i; #1;
+ if(valid !== (i!=0) || grant !== (ready & -ready) || (valid && ((8'b1<<idx) !== grant))) $fatal;
+ end
+ $display("PASS priority 256 masks");
+end
+endmodule"#,
+    );
 }

@@ -202,6 +202,7 @@ impl Checker<'_> {
     pub(crate) fn format_decl_hover(&mut self, decl_id: DeclId) -> (String, String) {
         let entry = self.decls.get(decl_id).clone();
         match entry.kind {
+            DeclKind::Binding => (format!("let {}", entry.name), "compile-time binding".into()),
             DeclKind::Enum => {
                 let d = self.get_enum_decl(decl_id);
                 let variants: Vec<String> = d
@@ -550,6 +551,19 @@ impl Checker<'_> {
 
     fn collect_logic_val_dot_members(&mut self, lv: &LogicValInfo) -> Vec<CompletionItemInfo> {
         let mut members = Vec::new();
+        if let Some(ty) = lv.ty.receiver() {
+            for op in neo_syntax::operations::Operation::ALL
+                .iter()
+                .filter(|op| op.supports(ty))
+            {
+                let (name, _, signature) = op.signature();
+                members.push(CompletionItemInfo {
+                    label: name.into(),
+                    kind: CompletionKind::Function,
+                    detail: Some(signature.into()),
+                });
+            }
+        }
         match &lv.ty {
             LogicTy::Invalid => return members,
 
@@ -662,6 +676,17 @@ impl Checker<'_> {
             }
 
             LogicTy::Array { .. } => {
+                if lv
+                    .assign_path
+                    .as_ref()
+                    .is_some_and(|p| self.is_register_root(&p.root))
+                {
+                    members.push(CompletionItemInfo {
+                        label: "write".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("write(idx, value) in seq".to_string()),
+                    });
+                }
                 members.extend([
                     CompletionItemInfo {
                         label: "select".to_string(),
@@ -763,6 +788,7 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
         ),
         BuiltinKind::LogicValMethod { method, .. } => {
             let sig = match method {
+                ValueMethodKind::Operation(op) => op.signature().2,
                 ValueMethodKind::CastTo => "castTo(T: LogicType) -> T",
                 ValueMethodKind::Repeat => "repeat(n: UInt)",
                 ValueMethodKind::ZExtend => "zextend(w: UInt)",

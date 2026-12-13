@@ -384,6 +384,7 @@ impl Parser {
             TokenKind::Keyword(kw) => matches!(
                 kw,
                 Keyword::Module
+                    | Keyword::Let
                     | Keyword::Pub
                     | Keyword::Import
                     | Keyword::Enum
@@ -464,6 +465,33 @@ impl Parser {
             let is_public = pub_span.is_some();
 
             match self.peek_keyword() {
+                Some(Keyword::Let) => {
+                    self.advance();
+                    if let Some(ts) = top_span {
+                        self.diagnostics.push(Diagnostic::error(
+                            "invalid_annotation",
+                            ts,
+                            "`@top` requires a module.",
+                        ));
+                    }
+                    if let Some(name) = self.take_ident()
+                        && self.require_operator(Operator::Assign)
+                    {
+                        let expr = self.parse_expression();
+                        self.require_symbol(Symbol::Semicolon);
+                        let decl = crate::BindingDecl {
+                            name,
+                            expr,
+                            is_public,
+                            span: self.span_from(item_start),
+                        };
+                        self.register_item(
+                            &mut items,
+                            &mut seen_names,
+                            TopLevelItem::Binding(decl),
+                        );
+                    }
+                }
                 Some(Keyword::Import) => {
                     if let Some(ts) = top_span {
                         self.diagnostics.push(Diagnostic::error(

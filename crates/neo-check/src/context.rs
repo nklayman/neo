@@ -111,6 +111,8 @@ pub(crate) struct ModuleCheckCtx {
     pub(crate) current_module: Option<DeclId>,
     pub(crate) assigns: Option<AssignTracker>,
     pub(crate) sinks: Vec<ModuleSink>,
+    pub(crate) local_types: HashMap<AssignRoot, crate::types::LogicTy>,
+    pub(crate) seq_locals: std::collections::HashSet<AssignRoot>,
     /// Roots declared in the current module or inner scoped blocks (`for`, `if`), drained at
     /// scope exit to remove block-local targets from `AssignTracker`.
     pub(crate) local_roots: Vec<AssignRoot>,
@@ -127,6 +129,7 @@ pub(crate) struct ModuleCheckCtx {
 pub(crate) enum DecisionKind {
     If,
     Ternary,
+    Address,
     Case,
     Match,
 }
@@ -135,6 +138,7 @@ impl DecisionKind {
     pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::If => "the `if` condition",
+            Self::Address => "the dynamic address",
             Self::Ternary => "the `?:` condition",
             Self::Case => "the `case`",
             Self::Match => "the `match`",
@@ -150,7 +154,7 @@ pub(crate) struct CtrlState {
     pub(crate) registers: HashMap<u32, RegisterInfo>,
     /// `dst` takes its value from `reads` (each paired with whether the read was inside a union
     /// payload constructor).
-    pub(crate) edges: Vec<(AssignRoot, Vec<(CtrlRead, bool)>)>,
+    pub(crate) edges: Vec<(AssignPath, Vec<(CtrlRead, bool)>)>,
     /// Reads made by control decisions, with the decision's kind and span.
     pub(crate) decisions: Vec<(Vec<CtrlRead>, DecisionKind, Span)>,
     /// Active read collectors: `(payload depth when opened, reads with "inside a payload")`.

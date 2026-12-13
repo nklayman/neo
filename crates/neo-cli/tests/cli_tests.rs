@@ -460,9 +460,8 @@ fn cli_check_json_diagnostics_deny_warnings_and_z3_limits() {
 module WarnMod(t: Timing) {
   input a(t): Bits(4);
   output b(t): Bits(4);
-  output unused_out(t): Bits(4);
 } {
-  assign b = a;
+  assign b = case a { 1#4 => a, 1#4 => 0#4, _ => a, };
 }
 "#,
     )
@@ -480,7 +479,7 @@ module WarnMod(t: Timing) {
     let err_str = String::from_utf8_lossy(&stderr);
     let parsed: Value = serde_json::from_str(err_str.trim()).expect("valid JSON diagnostic");
     assert_eq!(parsed.get("severity"), Some(&json!("warning")));
-    assert_eq!(parsed.get("code"), Some(&json!("undriven_output")));
+    assert_eq!(parsed.get("code"), Some(&json!("duplicate_case_arm")));
     assert!(parsed.get("line").and_then(Value::as_u64).is_some());
 
     // With --deny-warnings: exit 1.

@@ -37,12 +37,7 @@ where clk.hasReset {
     match enq.req {
       Valid(data) => {
         if can_enq {
-          case wr_ptr {
-            0#2 => { mem[0] = data; },
-            1#2 => { mem[1] = data; },
-            2#2 => { mem[2] = data; },
-            3#2 => { mem[3] = data; },
-          };
+          mem.write(wr_ptr, data);
           wr_ptr = wr_ptr + 1#2;
         };
       },

@@ -134,6 +134,8 @@ module AddWidths(a: UInt, b: UInt, total: UInt)
 @top
 module Top() {} {
   mod ok = AddWidths(4, 8, 12);
+  assign ok.x = 0#4;
+  assign ok.y = 0#8;
 }
 "#,
     );
@@ -203,7 +205,9 @@ module ArrOk(len: UInt) where len >= 4 {
 } {
   logic a: Array(Int(8), len);
   assign a[0] = x;
+  for i in 1..3 { assign a[i] = x; }
   assign a[3] = x;
+  for i in 4..len { assign a[i] = x; }
   assign y = a[len - 1];
 }
 "#,
@@ -834,11 +838,11 @@ module Top() {
 }
 
 // =============================================================================
-// 9. Multi-assignment, unassignable target, undriven_output warning, recursive getter
+// 9. Multi-assignment, unassignable target, undriven_output error, recursive getter
 // =============================================================================
 
 #[test]
-fn multi_assignment_and_undriven_output_warning() {
+fn multi_assignment_and_undriven_output_error() {
     let multi = check_single(
         r#"
 struct S {
@@ -863,7 +867,7 @@ module M(t: Timing) {
         .count();
     assert_eq!(multi_count, 2, "{:?}", multi.diagnostics);
 
-    // Undriven output emits a WARNING (not error) per Q13
+    // An undriven output is a hard error.
     let undriven = check_single(
         r#"
 module Undriven(t: Timing) {
@@ -871,9 +875,8 @@ module Undriven(t: Timing) {
 } {}
 "#,
     );
-    assert!(error_codes(&undriven).is_empty(), "{:?}", undriven.diagnostics);
     assert!(
-        warning_codes(&undriven).contains(&"undriven_output"),
+        error_codes(&undriven).contains(&"undriven_output"),
         "{:?}",
         undriven.diagnostics
     );
@@ -1092,6 +1095,7 @@ module PosTarget(p: UInt) where p >= 1 {
 module Top() {} {
   mod z = ZeroOk(0);
   mod idx0 = Indexed(4, 0);
+  for j in 0..4 { assign idx0.arr[j] = 0#8; }
   mod p1 = PosTarget(1);
 }
 "#,
@@ -1161,6 +1165,7 @@ module Foo(n: UInt) {
   output dummy: Bits(1);
 } {
   logic a: Array(Int(8), n);
+  for i in 0..n - 1 { assign a[i] = 0#8; }
   assign a[n - 1] = 0#8;
   assign dummy = 0;
 }
@@ -1179,6 +1184,7 @@ module FooWhere(n: UInt) where n >= 1 {
   output dummy: Bits(1);
 } {
   logic a: Array(Int(8), n);
+  for i in 0..n - 1 { assign a[i] = 0#8; }
   assign a[n - 1] = 0#8;
   assign dummy = 0;
 }
@@ -1793,8 +1799,8 @@ module WideOk(t: Timing) {
 // =============================================================================
 
 #[test]
-fn undriven_sinks_warnings_fire_when_undriven_and_clear_when_driven() {
-    // 1. All 4 new warning codes fire on undriven sinks (with 0 errors!)
+fn undriven_sinks_errors_fire_when_undriven_and_clear_when_driven() {
+    // 1. Undriven sinks produce errors even when warnings are allowed.
     let undriven = check_single(
         r#"
 interface Bus(t: Timing) {
@@ -1829,24 +1835,20 @@ module Parent(t: Timing) {
 }
 "#,
     );
-    assert!(
-        error_codes(&undriven).is_empty(),
-        "Undriven sinks must be warnings, not errors: {:?}",
-        undriven.diagnostics
-    );
+    let errors = error_codes(&undriven);
     let warns = warning_codes(&undriven);
     assert!(
-        warns.contains(&"undriven_interface_field"),
+        errors.contains(&"undriven_interface_field"),
         "Expected undriven_interface_field: {:?}",
         undriven.diagnostics
     );
     assert!(
-        warns.contains(&"undriven_submodule_input"),
+        errors.contains(&"undriven_submodule_input"),
         "Expected undriven_submodule_input: {:?}",
         undriven.diagnostics
     );
     assert!(
-        warns.contains(&"undriven_logic"),
+        errors.contains(&"undriven_logic"),
         "Expected undriven_logic: {:?}",
         undriven.diagnostics
     );
@@ -2578,11 +2580,12 @@ fn symbolic_hovers_and_diagnostics_use_clean_neo_formatting() {
     //    suffixes, SMT-LIB2 s-expressions, `T#0`, or `__generic_width_0`.
     let ok_src = r#"
 module RegFile(T: LogicType, len: UInt, t: Timing) where len >= 2 {
+  input src(t): Array(T, len);
   input raddr(t): Bits(clog2(len));
   output rdata(t): T;
 } {
   let addr_w = clog2(len);
-  logic mem(t): Array(T, len);
+  logic mem(t): Array(T, len) = src;
   assign rdata = mem.select(raddr);
 }
 "#;
@@ -2736,11 +2739,11 @@ module PartialStruct(t: Timing) {
     let undriven_count = partial
         .diagnostics
         .iter()
-        .filter(|d| d.code == "undriven_output")
+        .filter(|d| d.code == "incomplete_assignment")
         .count();
     assert_eq!(
         undriven_count, 2,
-        "expected undriven_output for both partially driven struct and tuple, got: {:?}",
+        "expected incomplete_assignment for both partially driven struct and tuple, got: {:?}",
         partial.diagnostics
     );
 
@@ -4732,7 +4735,7 @@ module BadNested(m: UInt, n: UInt, k: UInt, t: Timing) where m >= 2, n >= 2, k >
 }
 "#,
     );
-    assert_eq!(error_codes(&nested_dup), vec!["multi_assignment"]);
+    assert!(error_codes(&nested_dup).contains(&"multi_assignment"));
 
     // 4. Overlapping bit-slice loop `packed{i + 1 : i}`.
     let bit_dup = check_single(
@@ -4785,7 +4788,7 @@ module BadPost(n: UInt, t: Timing) where n >= 1 {
     assert_eq!(error_codes(&post_dup), vec!["multi_assignment"]);
 
     // 7. Empty `0..0` loop must not make solver UNSAT (subsequent OOB still caught) and
-    //    must not suppress `undriven_output` warning.
+    //    must not suppress `undriven_output` error.
     let empty_sound = check_single(
         r#"
 module EmptySound(n: UInt, t: Timing) {
@@ -4800,9 +4803,9 @@ module EmptySound(n: UInt, t: Timing) {
 }
 "#,
     );
-    assert_eq!(error_codes(&empty_sound), vec!["index_out_of_bounds"]);
+    assert!(error_codes(&empty_sound).contains(&"index_out_of_bounds"));
     assert!(
-        warning_codes(&empty_sound).contains(&"undriven_output"),
+        error_codes(&empty_sound).contains(&"undriven_output"),
         "empty 0..0 loop must not mark `a` as driven: {:?}",
         empty_sound.diagnostics
     );
@@ -4966,6 +4969,7 @@ module ModLevelOk(n: UInt, flag: Bool, t: Timing) where n >= 1 {
 
   // Binary reduction tree (`node[i]` depends on `node[2*i]` and `node[2*i + 1]`).
   logic node(t): Array(Bits(1), 2 * n);
+  assign node[0] = 0;
   for i in n..2 * n {
     assign node[i] = a[i - n];
   }
@@ -5000,9 +5004,9 @@ module BadModIf(t: Timing) {
 }
 "#,
     );
-    assert_eq!(error_codes(&bad_if_hw), vec!["type_mismatch"]);
+    assert!(error_codes(&bad_if_hw).contains(&"type_mismatch"));
 
-    // Module-level `if` without `else` warns `undriven_output`.
+    // Module-level `if` without `else` can leave the output partially assigned.
     let partial_if = check_single(
         r#"
 module PartialModIf(flag: Bool, t: Timing) {
@@ -5014,8 +5018,7 @@ module PartialModIf(flag: Bool, t: Timing) {
 }
 "#,
     );
-    assert!(error_codes(&partial_if).is_empty());
-    assert!(warning_codes(&partial_if).contains(&"undriven_output"));
+    assert_eq!(error_codes(&partial_if), vec!["incomplete_assignment"]);
 
     // Cross-iteration ring cycle: `a[i] = a[(i + 1) % n]`.
     let ring = check_single(
@@ -5376,4 +5379,192 @@ where n >= 4 {
 "#;
     let fix_res = check_single(fixed);
     assert!(fix_res.diagnostics.is_empty(), "{:?}", fix_res.diagnostics);
+}
+
+#[test]
+fn processor_coverage_checks_every_instance_and_leaf() {
+    for src in [
+        "module M(n:UInt,t:Timing) where n >= 2 {output y(t):Bits(n);} {assign y{n-1:1}=0.toBits(n-1);}",
+        "module M(n:UInt,t:Timing) where n >= 2 {output y(t):Array(Bits(1),n);} {for i in 1..n { assign y[i]=0; }}",
+        "module M(t:Timing) {} {for i in 0..4 {logic x(t):Array(Bits(1),4);assign x[i]=1;}}",
+        "module M(clk:Clock) {} {reg x(Dynamic(clk)):Bits(2) = 0; seq clk { x{0}=1; }}",
+    ] {
+        let checked = check_single(src);
+        assert!(
+            error_codes(&checked).contains(&"incomplete_assignment"),
+            "{src}: {:?}",
+            checked.diagnostics
+        );
+    }
+    let src = r#"module M(t:Timing) {input c(t);output y(t):Bits(4);} {
+        comb { if c { y=0#4; } else { y{1:0}=0#2; y{3:2}=3#2; }; }
+    }"#;
+    let ok = check_single(src);
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+    let reversed = check_single(
+        "module M(n: UInt, t: Timing) where n>=2 { output y(t):Bits(n); } { assign y{0:n-1}{0}=1; assign y{n-2:0}=0.toBits(n-1); }",
+    );
+    assert!(
+        error_codes(&reversed).is_empty(),
+        "{:?}",
+        reversed.diagnostics
+    );
+    let gap = check_single(&src.replace("y{3:2}=3#2;", ""));
+    assert!(error_codes(&gap).contains(&"inconsistent_conditional_assignments"));
+    let partial = check_single(
+        "module M(c:Clock) {input en(Dynamic(c));} {reg x(Dynamic(c)):Bits(2)=0;seq c { if en {x{0}=0;} else {x{1}=1;}; }}",
+    );
+    assert!(error_codes(&partial).contains(&"inconsistent_conditional_assignments"));
+    let tmp = check_single(
+        "module M(clk:Clock){input en(Dynamic(clk));} {seq clk {logic x(Dynamic(clk)); if en {x=1;};}}",
+    );
+    assert!(!error_codes(&tmp).is_empty());
+}
+
+#[test]
+fn processor_write_ports_are_explicit_and_exclusive() {
+    let src = r#"module M(clk:Clock) {
+      input idx(Dynamic(clk)): Bits(2);
+      input en(Dynamic(clk));
+    } {
+      reg bank(Dynamic(clk)): Array(Int(8),3) = 0;
+      seq clk { if en {bank.write(idx, 5#8);} else {bank.write(idx, 2#8);}; }
+    }"#;
+    let ok = check_single(src);
+    assert!(error_codes(&ok).is_empty(), "{:?}", ok.diagnostics);
+    for (from, to, code) in [
+        ("seq clk", "comb", "invalid_write"),
+        ("idx, 5#8", "en, 5#8", "type_mismatch"),
+        ("5#8", "5#7", "type_mismatch"),
+        ("5#8);", "5#8); bank.write(idx,1#8);", "multi_assignment"),
+        ("5#8);", "5#8); bank[0]=1#8;", "multi_assignment"),
+        ("bank.write(idx, 5#8);", "bank[idx]=5#8;", "type_mismatch"),
+    ] {
+        let checked = check_single(&src.replace(from, to));
+        assert!(
+            error_codes(&checked).contains(&code),
+            "{to}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn processor_masked_decode_is_unambiguous() {
+    for (arms, code) in [
+        (
+            r#""?01" => 0, "10?" => 1, _ => 0,"#,
+            "overlapping_case_pattern",
+        ),
+        (
+            r#""?01" => 0, 5#3 => 1, _ => 0,"#,
+            "overlapping_case_pattern",
+        ),
+        (
+            r#"5#3 => 1, "?01" => 0, _ => 0,"#,
+            "overlapping_case_pattern",
+        ),
+        (r#""?01" => 1,"#, "non_exhaustive_case"),
+        (r#"_ => 1, "?01" => 1,"#, "non_exhaustive_case"),
+        (r#""?01" => 1, a => 0, _ => 1,"#, "invalid_case_mask"),
+    ] {
+        let checked = check_single(&format!(
+            "module M(t:Timing) {{ input a(t):Bits(3);output y(t); }} {{ assign y=case a {{ {arms} }}; }}"
+        ));
+        assert!(
+            error_codes(&checked).contains(&code),
+            "{arms}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn processor_reset_checks_follow_addresses_tags_and_instances() {
+    for src in [
+        r#"module Parent(c:Clock) {input d(Dynamic(c));output q(Dynamic(c));} {
+           reg x(Dynamic(c));seq c {x=d;} mod child=Child(c);assign child.a=x;assign q=child.q;
+        }
+        module Child(c:Clock) {input a(Dynamic(c));output q(Dynamic(c));} {assign q=if a {1} else {0};}"#,
+        r#"module Parent(c:Clock) {input d(Dynamic(c));output q(Dynamic(c));} {
+           mod child=Child(c);assign child.a=d;assign q=if child.x {1} else {0};
+        }
+        module Child(c:Clock) {input a(Dynamic(c));output reg x(Dynamic(c));} {seq c {x=a;}}"#,
+        r#"module M(c:Clock){input d(Dynamic(c));output y(Dynamic(c)):Bits(2);} {
+           reg x(Dynamic(c));seq c {x=d;} assign y=x.oneHot(2);
+        }"#,
+        r#"module M(c:Clock){input d(Dynamic(c));} {
+           reg x(Dynamic(c));reg a(Dynamic(c)):Array(Bits(1),2);
+           seq c {x=d; a.write(x,d);}
+        }"#,
+        r#"module M(c:Clock){input d(Dynamic(c));output y(Dynamic(c));} {
+           reg x(Dynamic(c)):Option(Bits(1)) = .Invalid;seq c {x=.Valid(d);}
+           assign y=if (x.castTo(Bits(2)) == 0#2) {1} else {0};
+        }"#,
+    ] {
+        let checked = check_single(src);
+        assert!(
+            error_codes(&checked).contains(&"unreset_control_register"),
+            "{src}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn processor_branches_cannot_borrow_writers_from_other_iterations() {
+    let src = r#"module M(t: Timing) {input c(t): Bits(2); output y(t): Array(Bits(1),2);} {
+        for i in 0..2 {
+            comb { if (c{i}) { y[i]=0; } else { y[1-i]=1; }; }
+        }
+    }"#;
+    let checked = check_single(src);
+    assert!(
+        error_codes(&checked).contains(&"inconsistent_conditional_assignments"),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn processor_methods_are_typed_and_clock_checked() {
+    let src = r#"module M(a:Clock, b:Clock) {
+        input values(Dynamic(a)): Array(Int(8),4);
+        input addr(Dynamic(a)): Bits(2);
+        input other(Dynamic(b)): Bits(2);
+        output y(Dynamic(a)): Int(8);
+    } {
+        reg bank(Dynamic(a)): Array(Int(8),4) = 0;
+        seq a { bank.write(addr, values.select(addr)); }
+        assign y = bank.select(addr);
+    }"#;
+    let checked = check_single(src);
+    assert!(
+        error_codes(&checked).is_empty(),
+        "{:?}",
+        checked.diagnostics
+    );
+    for (usage, writable) in [("bank.write", true), ("values.select", false)] {
+        let offset = src.find(usage).unwrap();
+        let dot = checked
+            .dot_targets
+            .iter()
+            .find(|d| {
+                d.expr_span.start == offset && d.expr_span.end == offset + usage.find('.').unwrap()
+            })
+            .unwrap();
+        assert_eq!(dot.members.iter().any(|m| m.label == "write"), writable);
+        assert!(dot.members.iter().any(|m| m.label == "selectOneHot"));
+    }
+    for bad in [
+        "bank.write(other, values.select(addr));",
+        r#"assert(other == 0#2, "cdc");"#,
+    ] {
+        let checked = check_single(&src.replace("bank.write(addr, values.select(addr));", bad));
+        assert!(
+            error_codes(&checked).contains(&"clock_domain_mismatch"),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
 }

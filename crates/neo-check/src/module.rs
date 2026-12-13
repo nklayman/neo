@@ -53,7 +53,6 @@ pub(crate) enum SinkKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ModuleSink {
-    pub display_name: String,
     pub ty: LogicTy,
     pub root: AssignRoot,
     pub span: Span,
@@ -680,7 +679,6 @@ impl Checker<'_> {
                             let path = AssignPath::signal(sid, name.name.clone());
                             port_outputs.push((format!("port:{}", name.name), path.root.clone()));
                             this.mod_ctx.sinks.push(ModuleSink {
-                                display_name: name.name.clone(),
                                 ty: lty.clone(),
                                 root: path.root.clone(),
                                 span: name.span,
@@ -795,7 +793,6 @@ impl Checker<'_> {
                             if inst.field_is_assignable(finfo) {
                                 port_outputs.push((field_key, field_root.clone()));
                                 this.mod_ctx.sinks.push(ModuleSink {
-                                    display_name: format!("{}.{}", name.name, finfo.name),
                                     ty: finfo.ty.clone(),
                                     root: field_root,
                                     span: name.span,
@@ -826,9 +823,14 @@ impl Checker<'_> {
 
             this.mod_ctx.assigns = Some(AssignTracker::new());
 
-            for stmt in &decl.body.stmts {
-                this.check_module_stmt(stmt, &mut mod_scope);
+            if let Some((kind, args)) = decl.implementation() {
+                this.check_implementation(decl, kind, args, &mod_scope);
+            } else {
+                for stmt in &decl.body.stmts {
+                    this.check_module_stmt(stmt, &mut mod_scope);
+                }
             }
+            this.reset_graph.ports.insert(decl_id, (port_inputs.clone(), port_outputs.clone()));
             this.check_register_resets();
 
             this.visiting_decls.pop();
@@ -847,90 +849,23 @@ impl Checker<'_> {
                 &port_outputs,
             );
 
-            // Q13: Warn (not error) for undriven outputs, interface fields, submodule inputs, and logic signals.
+            // All required sinks must be completely driven, even in parameterized modules.
             this.check_sinks_driven(final_sinks, &final_assigns);
         });
     }
 
     fn check_sinks_driven(&mut self, sinks: Vec<ModuleSink>, tracker: &AssignTracker) {
         for sink in sinks {
-            if !self.is_output_driven(
-                &sink.ty,
-                &AssignPath::unconditional(sink.root, Vec::new()),
-                tracker,
-            ) {
-                let (code, msg) = match sink.kind {
-                    SinkKind::Output => (
-                        "undriven_output",
-                        format!("Output `{}` is never assigned.", sink.display_name),
-                    ),
-                    SinkKind::InterfaceField => (
-                        "undriven_interface_field",
-                        format!(
-                            "Interface field `{}` is never assigned or connected.",
-                            sink.display_name
-                        ),
-                    ),
-                    SinkKind::SubmoduleInput => (
-                        "undriven_submodule_input",
-                        format!("Submodule input `{}` is never assigned.", sink.display_name),
-                    ),
-                    SinkKind::SubmoduleInterfaceField => (
-                        "undriven_submodule_input",
-                        format!(
-                            "Submodule interface field `{}` is never assigned or connected.",
-                            sink.display_name
-                        ),
-                    ),
-                    SinkKind::Register => (
-                        "undriven_register",
-                        format!("Register `{}` is never assigned.", sink.display_name),
-                    ),
-                    SinkKind::Logic => (
-                        "undriven_logic",
-                        format!(
-                            "Logic signal `{}` is declared without an initializer and never assigned.",
-                            sink.display_name
-                        ),
-                    ),
-                };
-                self.emit_warning(code, sink.span, msg);
-            }
-        }
-    }
-
-    pub(crate) fn is_output_driven(
-        &mut self,
-        ty: &LogicTy,
-        prefix: &AssignPath,
-        tracker: &AssignTracker,
-    ) -> bool {
-        if tracker.is_path_covered(prefix, &self.solver) {
-            return true;
-        }
-        match ty {
-            LogicTy::Struct { decl, args } => {
-                let Some(fields) = self.instantiate_struct_fields(*decl, args) else {
-                    return true;
-                };
-                if fields.is_empty() {
-                    return true;
+            let code = match sink.kind {
+                SinkKind::Output => "undriven_output",
+                SinkKind::InterfaceField => "undriven_interface_field",
+                SinkKind::SubmoduleInput | SinkKind::SubmoduleInterfaceField => {
+                    "undriven_submodule_input"
                 }
-                fields.iter().all(|(fname, fty, _)| {
-                    self.is_output_driven(fty, &prefix.push(AssignStep::Field(fname.clone())), tracker)
-                })
-            }
-            LogicTy::Tuple(elems) => {
-                if elems.is_empty() {
-                    return true;
-                }
-                elems.iter().enumerate().all(|(i, ety)| {
-                    self.is_output_driven(ety, &prefix.push(AssignStep::TupleIndex(i as u32)), tracker)
-                })
-            }
-            // For arrays / bit-selected vectors, consider driven if any element/slice under
-            // this path prefix was written.
-            _ => tracker.has_any_strict_subpath(prefix, &self.solver),
+                SinkKind::Register => "undriven_register",
+                SinkKind::Logic => "undriven_logic",
+            };
+            self.require_coverage(&sink.ty, sink.root, tracker, sink.span, code);
         }
     }
 
@@ -1245,7 +1180,7 @@ impl Checker<'_> {
             DeclKind::Union => &self.get_union_decl(decl_id).params,
             DeclKind::Interface => &self.get_interface_decl(decl_id).params,
             DeclKind::Module => &self.get_module_decl(decl_id).params,
-            DeclKind::Enum => {
+            DeclKind::Binding | DeclKind::Enum => {
                 self.emit_error(
                     "not_callable",
                     call_span,
@@ -1478,7 +1413,7 @@ impl Checker<'_> {
             DeclKind::Module => {
                 self.instantiate_module(decl_id, &type_args, &subst_scope, call_span)
             }
-            DeclKind::Enum => unreachable!(),
+            DeclKind::Binding | DeclKind::Enum => unreachable!(),
         }
     }
 
@@ -2009,7 +1944,6 @@ impl Checker<'_> {
                 scope.insert(name.name.clone(), meta_val, Some(name.span));
                 self.register_decl(sid, name, &t, &lty, reset, *span, scope);
                 self.mod_ctx.sinks.push(ModuleSink {
-                    display_name: name.name.clone(),
                     ty: lty,
                     root: AssignRoot::Signal {
                         id: sid,
@@ -2040,7 +1974,6 @@ impl Checker<'_> {
                 ) && init.is_none()
                 {
                     self.mod_ctx.sinks.push(ModuleSink {
-                        display_name: name.name.clone(),
                         ty: lty,
                         root: AssignRoot::Signal {
                             id: sid,
@@ -2118,7 +2051,6 @@ impl Checker<'_> {
                                 self.register_local_root(&port_root);
                                 if !port.is_output {
                                     self.mod_ctx.sinks.push(ModuleSink {
-                                        display_name: format!("{}.{}", name.name, port.name),
                                         ty: port.ty.clone(),
                                         root: port_root,
                                         span: name.span,
@@ -2139,7 +2071,6 @@ impl Checker<'_> {
                                     self.register_local_root(&field_root);
                                     if intf.field_is_assignable(finfo) {
                                         self.mod_ctx.sinks.push(ModuleSink {
-                                            display_name: format!("{}.{}", intf.inst_name, finfo.name),
                                             ty: finfo.ty.clone(),
                                             root: field_root,
                                             span: name.span,
@@ -2187,6 +2118,7 @@ impl Checker<'_> {
                                 }
                             }
                         }
+                        self.reset_graph.instances.push(inst.clone());
                         let meta_mod = MetaVal::ModuleInst(inst);
                         self.record_meta_val_hover(name.span, &name.name, &meta_mod);
                         self.record_dot_target(name.span, &meta_mod);
@@ -2299,6 +2231,12 @@ impl Checker<'_> {
             i_sym.lt(&range.end)
         };
         let guard = lo.and(&hi);
+        let count = range
+            .end
+            .sub(&range.start)
+            .add(&self.ctx.int_val(i64::from(range.inclusive)));
+        self.loop_domains
+            .insert(i_sym.clone(), (guard.clone(), count.simplify()));
         let op = if range.inclusive { "..=" } else { ".." };
         self.record_hover(
             var.span,
@@ -2603,6 +2541,12 @@ impl Checker<'_> {
         self.register_local_root(&path.root);
 
         let mut val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path.clone());
+        self.mod_ctx
+            .local_types
+            .insert(path.root.clone(), lty.clone());
+        if is_seq_local {
+            self.mod_ctx.seq_locals.insert(path.root.clone());
+        }
         val_info.is_seq_local = is_seq_local;
         let ty_str = self.format_ty(&lty);
         let detail = self.format_logic_val_detail(&lty, &t);
@@ -2864,17 +2808,7 @@ impl Checker<'_> {
                 id: sid,
                 name: lname.clone(),
             };
-            if !self.is_output_driven(
-                &lty,
-                &AssignPath::unconditional(root, Vec::new()),
-                tracker,
-            ) {
-                self.emit_warning(
-                    "undriven_logic",
-                    lspan,
-                    format!("Logic signal `{lname}` is declared without an initializer and never assigned."),
-                );
-            }
+            self.require_coverage(&lty, root, tracker, lspan, "undriven_logic");
         }
         for sid in local_ids {
             tracker.remove_signal_root(sid);
@@ -3070,6 +3004,7 @@ impl Checker<'_> {
         if let Some(path) = lv.effective_path() {
             let is_union = crate::regs::ty_can_carry_tag(&lv.ty);
             self.record_ctrl_read(crate::types::CtrlRead {
+                fields: path.fields(),
                 root: path.root.clone(),
                 guarded: false,
                 is_union,
@@ -3380,6 +3315,7 @@ impl Checker<'_> {
     ) {
         for r in reads {
             self.record_ctrl_read(crate::types::CtrlRead {
+                fields: r.path.fields(),
                 root: r.path.root.clone(),
                 guarded: false,
                 is_union: false,
@@ -3574,6 +3510,101 @@ impl Checker<'_> {
         ret: Option<&LogicValInfo>,
         outer_assigns: &AssignTracker,
     ) -> AssignTracker {
+        if let Some((kind, args, span)) = expr.property_call() {
+            if mode != LogicMode::Seq || ret.is_some() {
+                self.emit_error(
+                    "invalid_property",
+                    span,
+                    format!("`{kind}` must be a statement in `seq`."),
+                );
+            }
+            if let [condition, Expr::BitString { .. }] = args {
+                let ty = LogicTy::Bits(self.ctx.int_val(1));
+                if let Some(v) = self.expect_logic_val_arg(condition, scope, Some(&ty)) {
+                    self.check_logic_assignable(&v.ty, &ty, condition.span());
+                }
+            } else {
+                self.emit_error(
+                    "invalid_property",
+                    span,
+                    format!("Expected `{kind}(condition, \"message\")`."),
+                );
+            }
+            return AssignTracker::new();
+        }
+        if let Some((base, args, name)) = expr.array_write() {
+            if mode != LogicMode::Seq || ret.is_some() {
+                self.emit_error(
+                    "invalid_write",
+                    name,
+                    "`write` is a statement for register arrays inside `seq`.",
+                );
+                return AssignTracker::new();
+            }
+            if !self.check_arg_count(2, args.len(), expr.span()) {
+                return AssignTracker::new();
+            }
+            let MetaVal::LogicVal(mut target) =
+                self.with_assign_lhs(true, |this| this.eval_expr(base, scope, None))
+            else {
+                self.emit_error(
+                    "invalid_write",
+                    base.span(),
+                    "Expected a writable register array.",
+                );
+                return AssignTracker::new();
+            };
+            let (LogicTy::Array { elem, len }, Some(path)) = (&target.ty, &mut target.assign_path)
+            else {
+                self.emit_error(
+                    "invalid_write",
+                    base.span(),
+                    "Expected a writable register array.",
+                );
+                return AssignTracker::new();
+            };
+            if !self.is_register_root(&path.root) {
+                self.emit_error(
+                    "invalid_write",
+                    base.span(),
+                    "Only a register array can have a write port.",
+                );
+                return AssignTracker::new();
+            }
+            if let (Some(clk), Some(dst)) = (
+                &self.logic_ctx.active_seq_clock,
+                target.timing.clock_domain(),
+            ) && !ClockDomain::compatible(clk, dst)
+            {
+                self.emit_error(
+                    "seq_block_clock_mismatch",
+                    base.span(),
+                    "Write port and register array use different clocks.",
+                );
+            }
+            if !self.require_valid(
+                &len.ge(&self.ctx.int_val(1)),
+                name,
+                "argument_invariant_error",
+                || "`write` requires a nonempty array.".to_string(),
+            ) {
+                return AssignTracker::new();
+            }
+            let Some(addr) = self.dynamic_address(&args[0], scope, len, "write") else {
+                return AssignTracker::new();
+            };
+            self.record_hover(
+                name,
+                "write(idx, value)",
+                "Decoded register write. Other entries hold.",
+            );
+            // Claim the entire port for conflict checking, but check the payload as one element.
+            path.span = Some(name);
+            target.ty = (**elem).clone();
+            return self.with_guard(Some((addr.timing, args[0].span())), None, |this| {
+                this.check_logic_block_expr(&args[1], scope, mode, Some(&target), outer_assigns)
+            });
+        }
         match expr {
             Expr::Error(_) => AssignTracker::new(),
 
@@ -3779,19 +3810,7 @@ impl Checker<'_> {
                         id: sid,
                         name: lname.clone(),
                     };
-                    if !self.is_output_driven(
-                        &lty,
-                        &AssignPath::unconditional(root, Vec::new()),
-                        &block_tracker,
-                    ) {
-                        self.emit_warning(
-                            "undriven_logic",
-                            lspan,
-                            format!(
-                                "Logic signal `{lname}` is declared without an initializer and never assigned."
-                            ),
-                        );
-                    }
+                    self.require_coverage(&lty, root, &block_tracker, lspan, "undriven_logic");
                 }
 
                 for sid in local_ids {
@@ -3927,7 +3946,8 @@ impl Checker<'_> {
                                 "`if` returning a value must include an `else` branch.",
                             );
                         } else if symbolic_bool_cond.is_none()
-                            && mode == LogicMode::Comb
+                            && (mode == LogicMode::Comb || then_assigns.assigned_paths().iter()
+                                .any(|p| this.mod_ctx.seq_locals.contains(&p.root)))
                             && then_assigns.has_any_satisfiable(&this.solver)
                         {
                             // Q5: hardware `if` in `comb` requires `else` when `then` makes any assignment.
@@ -3938,7 +3958,7 @@ impl Checker<'_> {
                                 let satisfiable = p.guard.as_ref().is_none_or(|g| {
                                     this.solver.check_validity(&g.not()) != Validity::Valid
                                 });
-                                if satisfiable {
+                                if satisfiable && (mode == LogicMode::Comb || this.mod_ctx.seq_locals.contains(&p.root)) {
                                     let name = p.display_name();
                                     if !names.contains(&name) {
                                         names.push(name.clone());
@@ -3955,7 +3975,7 @@ impl Checker<'_> {
                                 "inconsistent_conditional_assignments",
                                 if_head_span,
                                 format!(
-                                    "`if` inside `comb` assigns {formatted} without an `else` branch (would infer a latch)."
+                                    "`if` inside `{}` assigns {formatted} without an `else` branch (would infer a latch).", if mode == LogicMode::Comb {"comb"} else {"seq"}
                                 ),
                             );
                             for (assign_span, name) in related_spans {
@@ -4569,9 +4589,7 @@ impl Checker<'_> {
                 let mut union = AssignTracker::new();
                 for branch in &branches {
                     for p in branch.assigns.assigned_paths() {
-                        if !union.covers_path(p, &self.ctx, &self.solver) {
-                            union.insert_unchecked(p.clone(), &self.solver);
-                        }
+                        union.insert_unchecked(p.clone(), &self.solver);
                     }
                 }
 
@@ -4579,7 +4597,7 @@ impl Checker<'_> {
                 for branch in &branches {
                     let mut missing: Vec<&AssignPath> = Vec::new();
                     for p in union.assigned_paths() {
-                        if !branch.assigns.covers_path(p, &self.ctx, &self.solver) {
+                        if !self.branch_covers(&branch.assigns, p) {
                             if missing.iter().any(|m| {
                                 m.display_name() == p.display_name()
                                     || crate::assign::path_covers(m, p, &self.solver)
@@ -4623,9 +4641,33 @@ impl Checker<'_> {
             }
             LogicMode::Seq => {
                 let mut union = AssignTracker::new();
-                for branch in branches {
+                for branch in &branches {
                     for p in branch.assigns.assigned_paths() {
                         union.insert_unchecked(p.clone(), &self.solver);
+                        let temporary = self.mod_ctx.seq_locals.contains(&p.root);
+                        // A register may hold for a cycle. Branches which do write it
+                        // must agree on which parts this statement drives.
+                        if let Some(other) = branches.iter().find(|other| {
+                            (temporary || other.assigns.has_any_for_root(&p.root, &self.solver))
+                                && !self.branch_covers(&other.assigns, p)
+                        }) {
+                            let message = if temporary {
+                                format!(
+                                    "Sequential temporary `{}` needs an explicit value on every path.",
+                                    p.display_name()
+                                )
+                            } else {
+                                format!(
+                                    "This branch updates only part of a register. Also assign `{}` or hold the entire register.",
+                                    p.display_name()
+                                )
+                            };
+                            self.emit_error(
+                                "inconsistent_conditional_assignments",
+                                other.span,
+                                message,
+                            );
+                        }
                     }
                 }
                 union

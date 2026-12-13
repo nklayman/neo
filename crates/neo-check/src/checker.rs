@@ -40,6 +40,7 @@ impl Default for CheckOptions {
 /// Classification of a symbol in a file's symbol table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SymbolKind {
+    Binding,
     Enum,
     Struct,
     Union,
@@ -51,6 +52,7 @@ pub enum SymbolKind {
 impl From<DeclKind> for SymbolKind {
     fn from(kind: DeclKind) -> Self {
         match kind {
+            DeclKind::Binding => Self::Binding,
             DeclKind::Enum => Self::Enum,
             DeclKind::Struct => Self::Struct,
             DeclKind::Union => Self::Union,
@@ -168,6 +170,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) ids: IdGen,
     pub(crate) ide: IdeCollector,
     pub(crate) mod_ctx: ModuleCheckCtx,
+    pub(crate) reset_graph: crate::regs::ResetGraph,
     pub(crate) logic_ctx: LogicBlockCtx,
     pub(crate) active_getters: HashSet<(DeclId, String)>,
     pub(crate) expr_depth: usize,
@@ -178,6 +181,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) active_symbolic_params: Vec<SymbolicVar>,
     pub(crate) active_path_guards: Vec<BoolExpr>,
     pub(crate) active_loop_vars: Vec<IntExpr>,
+    pub(crate) loop_domains: HashMap<IntExpr, (BoolExpr, IntExpr)>,
     pub(crate) struct_fields_cache: HashMap<String, Vec<(String, LogicTy, Span)>>,
     pub(crate) union_variants_cache: HashMap<String, Vec<(String, Option<LogicTy>, Span)>>,
 }
@@ -200,6 +204,7 @@ impl<'a> Checker<'a> {
             ids: IdGen::default(),
             ide: IdeCollector::new(collect_ide_info),
             mod_ctx: ModuleCheckCtx::default(),
+            reset_graph: Default::default(),
             logic_ctx: LogicBlockCtx::default(),
             active_getters: HashSet::new(),
             expr_depth: 0,
@@ -210,6 +215,7 @@ impl<'a> Checker<'a> {
             active_symbolic_params: Vec::new(),
             active_path_guards: Vec::new(),
             active_loop_vars: Vec::new(),
+            loop_domains: HashMap::new(),
             struct_fields_cache: HashMap::new(),
             union_variants_cache: HashMap::new(),
         }
@@ -222,6 +228,7 @@ impl<'a> Checker<'a> {
             }
             self.check_file(file_id);
         }
+        self.check_control_resets();
         CheckedProgram {
             diagnostics: self.diagnostics,
             file_symbols: self.file_symbols,
@@ -243,6 +250,7 @@ impl<'a> Checker<'a> {
         if self.ctx.is_cancelled() {
             return None;
         }
+        self.check_control_resets();
         Some(CheckedProgram {
             diagnostics: self.diagnostics,
             file_symbols: self.file_symbols,
@@ -708,6 +716,7 @@ impl<'a> Checker<'a> {
         for (item_idx, item) in ast.items.iter().enumerate() {
             let ident = item.name();
             let kind = match item {
+                TopLevelItem::Binding(_) => DeclKind::Binding,
                 TopLevelItem::Enum(_) => DeclKind::Enum,
                 TopLevelItem::Struct(_) => DeclKind::Struct,
                 TopLevelItem::Union(_) => DeclKind::Union,
@@ -796,7 +805,26 @@ impl<'a> Checker<'a> {
                 table.exports.insert(ident.name.clone(), info);
             }
 
-            let meta = self.decl_to_scope_val(decl_id);
+            let meta = if let TopLevelItem::Binding(b) = item {
+                self.file_scopes.insert(file_id, scope.clone());
+                let value = self.eval_expr(&b.expr, &scope, None);
+                if !matches!(
+                    value,
+                    MetaVal::UInt(_) | MetaVal::Bool(_) | MetaVal::LogicType(_) | MetaVal::Invalid
+                ) {
+                    self.emit_error(
+                        "invalid_binding",
+                        b.span,
+                        "File-level bindings require UInt, Bool or LogicType.",
+                    );
+                    MetaVal::Invalid
+                } else {
+                    self.record_meta_val_hover(ident.span, &ident.name, &value);
+                    value
+                }
+            } else {
+                self.decl_to_scope_val(decl_id)
+            };
             scope.insert(ident.name.clone(), meta, Some(ident.span));
             item_decls.push((item_idx, decl_id));
         }
@@ -812,6 +840,7 @@ impl<'a> Checker<'a> {
             }
             let kind = self.decls.get(decl_id).kind;
             match kind {
+                DeclKind::Binding => {}
                 DeclKind::Enum => self.check_enum(decl_id),
                 DeclKind::Struct => self.check_struct(decl_id, &scope),
                 DeclKind::Union => self.check_union(decl_id, &scope),
@@ -831,6 +860,12 @@ impl<'a> Checker<'a> {
     pub(crate) fn decl_to_scope_val(&self, id: DeclId) -> MetaVal {
         let entry = self.decls.get(id);
         match entry.kind {
+            DeclKind::Binding => self
+                .file_scopes
+                .get(&entry.file_id)
+                .and_then(|s| s.lookup(&entry.name))
+                .map(|b| b.val.clone())
+                .unwrap_or(MetaVal::Invalid),
             DeclKind::Enum => MetaVal::LogicType(LogicTy::Enum(id)),
             DeclKind::Struct => {
                 let d = self.get_struct_decl(id);

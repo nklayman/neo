@@ -166,7 +166,7 @@ pub(crate) fn collect_ast_callable_signatures(
             TopLevelItem::Struct(s) => ("struct", &s.name.name, &s.params),
             TopLevelItem::Union(u) => ("union", &u.name.name, &u.params),
             TopLevelItem::Interface(i) => ("interface", &i.name.name, &i.params),
-            TopLevelItem::Enum(_) => continue,
+            TopLevelItem::Binding(_) | TopLevelItem::Enum(_) => continue,
         };
         let param_labels: Vec<String> = params
             .params
@@ -191,17 +191,76 @@ fn make_sig(label: &str, params: &[&str], doc: &str) -> CallableSignature {
 
 fn builtin_fn_signature(name: &str) -> Option<CallableSignature> {
     let (label, params, doc): (&str, &[&str], &str) = match name {
-        "Bits" => ("Bits(w: UInt) -> LogicType", &["w: UInt"], "Unsigned bit-vector type"),
-        "Int" => ("Int(w: UInt) -> LogicType", &["w: UInt"], "Integer hardware type"),
-        "Array" => ("Array(T: LogicType, n: UInt) -> LogicType", &["T: LogicType", "n: UInt"], "Fixed-length hardware array type"),
-        "Option" => ("Option(T: LogicType) -> LogicType", &["T: LogicType"], "Optional hardware value (Valid(T) | Invalid)"),
-        "Decoupled" => ("Decoupled(T: LogicType, clk: Clock) -> Interface", &["T: LogicType", "clk: Clock"], "Ready/valid handshake interface; both fields are `Dynamic(clk)`"),
-        "Tuple" => ("Tuple(T0: LogicType, ...) -> LogicType", &["T0: LogicType"], "Packed hardware tuple type"),
-        "clog2" => ("clog2(n: UInt) -> UInt", &["n: UInt"], "Ceiling base-2 logarithm (requires `n >= 1`)"),
-        "Timing" => ("Timing(clk: Clock) -> Timing", &["clk: Clock"], "Fresh single-cycle trigger on `clk`"),
-        "Dynamic" => ("Dynamic(clk: Clock) -> Timing", &["clk: Clock"], "A value that may change on any cycle of `clk`"),
-        "Reg" => ("Reg(x: LogicVal, cycles: UInt, reset: v | noreset) -> LogicVal", &["x: LogicVal", "cycles: UInt", "reset: v | noreset"], "Register delay of `cycles` (default 1, >= 1) on the clock of `x`, with an optional reset value or `noreset`"),
-        "connect" => ("connect(a: Interface, b: Interface)", &["a: Interface", "b: Interface"], "Connects matching provider and consumer interfaces"),
+        "Bits" => (
+            "Bits(w: UInt) -> LogicType",
+            &["w: UInt"],
+            "Unsigned bit-vector type",
+        ),
+        "Int" => (
+            "Int(w: UInt) -> LogicType",
+            &["w: UInt"],
+            "Integer hardware type",
+        ),
+        "Array" => (
+            "Array(T: LogicType, n: UInt) -> LogicType",
+            &["T: LogicType", "n: UInt"],
+            "Fixed-length hardware array type",
+        ),
+        "Option" => (
+            "Option(T: LogicType) -> LogicType",
+            &["T: LogicType"],
+            "Optional hardware value (Valid(T) | Invalid)",
+        ),
+        "Decoupled" => (
+            "Decoupled(T: LogicType, clk: Clock) -> Interface",
+            &["T: LogicType", "clk: Clock"],
+            "Ready/valid handshake interface; both fields are `Dynamic(clk)`",
+        ),
+        "Tuple" => (
+            "Tuple(T0: LogicType, ...) -> LogicType",
+            &["T0: LogicType"],
+            "Packed hardware tuple type",
+        ),
+        "clog2" => (
+            "clog2(n: UInt) -> UInt",
+            &["n: UInt"],
+            "Ceiling base-2 logarithm (requires `n >= 1`)",
+        ),
+        "Timing" => (
+            "Timing(clk: Clock) -> Timing",
+            &["clk: Clock"],
+            "Fresh single-cycle trigger on `clk`",
+        ),
+        "Dynamic" => (
+            "Dynamic(clk: Clock) -> Timing",
+            &["clk: Clock"],
+            "A value that may change on any cycle of `clk`",
+        ),
+        "Reg" => (
+            "Reg(x: LogicVal, cycles: UInt, reset: v | noreset) -> LogicVal",
+            &["x: LogicVal", "cycles: UInt", "reset: v | noreset"],
+            "Register delay of `cycles` (default 1, >= 1) on the clock of `x`, with an optional reset value or `noreset`",
+        ),
+        "assert" => (
+            "assert(condition, message)",
+            &["condition", "message"],
+            "Check at the clock edge in seq",
+        ),
+        "assume" => (
+            "assume(condition, message)",
+            &["condition", "message"],
+            "Clocked assumption",
+        ),
+        "cover" => (
+            "cover(condition, message)",
+            &["condition", "message"],
+            "Clocked coverage point",
+        ),
+        "connect" => (
+            "connect(a: Interface, b: Interface)",
+            &["a: Interface", "b: Interface"],
+            "Connects matching provider and consumer interfaces",
+        ),
         _ => return None,
     };
     Some(make_sig(label, params, doc))
@@ -210,19 +269,78 @@ fn builtin_fn_signature(name: &str) -> Option<CallableSignature> {
 fn builtin_method_signature(name: &str) -> Option<CallableSignature> {
     let (label, params, doc): (&str, &[&str], &str) = match name {
         "zextend" => ("zextend(w: UInt)", &["w: UInt"], "Zero-extend to width `w`"),
-        "sextend" => ("sextend(w: UInt)", &["w: UInt"], "Sign-extend `Int` to width `w`"),
-        "repeat" => ("repeat(n: UInt)", &["n: UInt"], "Repeat bit-vector `n` times (requires `n >= 1`)"),
-        "asInt" => ("asInt() -> Int(w)", &[], "Reinterpret bit-vector as `Int(w)`"),
-        "castTo" => ("castTo(T: LogicType) -> T", &["T: LogicType"], "Bit-preserving cast to same-width type `T`"),
-        "slt" => ("slt(rhs) -> Bits(1)", &["rhs"], "Signed less-than comparison"),
-        "slte" => ("slte(rhs) -> Bits(1)", &["rhs"], "Signed less-than-or-equal comparison"),
-        "sgt" => ("sgt(rhs) -> Bits(1)", &["rhs"], "Signed greater-than comparison"),
-        "sgte" => ("sgte(rhs) -> Bits(1)", &["rhs"], "Signed greater-than-or-equal comparison"),
-        "select" => ("select(idx) -> elem", &["idx"], "Dynamic mux selection from an Array (out-of-bounds returns 0)"),
-        "map" => ("map(fn) -> Array", &["fn"], "Element-wise compile-time array map"),
-        "toBits" => ("toBits(w?: UInt) -> Bits(w)", &["w?: UInt"], "Convert compile-time value to Bits"),
-        "toInt" => ("toInt(w: UInt) -> Int(w)", &["w: UInt"], "Convert compile-time UInt to Int(w)"),
-        _ => return None,
+        "sextend" => (
+            "sextend(w: UInt)",
+            &["w: UInt"],
+            "Sign-extend `Int` to width `w`",
+        ),
+        "repeat" => (
+            "repeat(n: UInt)",
+            &["n: UInt"],
+            "Repeat bit-vector `n` times (requires `n >= 1`)",
+        ),
+        "asInt" => (
+            "asInt() -> Int(w)",
+            &[],
+            "Reinterpret bit-vector as `Int(w)`",
+        ),
+        "castTo" => (
+            "castTo(T: LogicType) -> T",
+            &["T: LogicType"],
+            "Bit-preserving cast to same-width type `T`",
+        ),
+        "slt" => (
+            "slt(rhs) -> Bits(1)",
+            &["rhs"],
+            "Signed less-than comparison",
+        ),
+        "slte" => (
+            "slte(rhs) -> Bits(1)",
+            &["rhs"],
+            "Signed less-than-or-equal comparison",
+        ),
+        "sgt" => (
+            "sgt(rhs) -> Bits(1)",
+            &["rhs"],
+            "Signed greater-than comparison",
+        ),
+        "sgte" => (
+            "sgte(rhs) -> Bits(1)",
+            &["rhs"],
+            "Signed greater-than-or-equal comparison",
+        ),
+        "write" => (
+            "write(idx, value)",
+            &["idx", "value"],
+            "Decoded register array write in seq. Unselected entries hold.",
+        ),
+        "select" => (
+            "select(idx) -> elem",
+            &["idx"],
+            "Dynamic mux selection from an Array (out-of-bounds returns 0)",
+        ),
+        "map" => (
+            "map(fn) -> Array",
+            &["fn"],
+            "Element-wise compile-time array map",
+        ),
+        "toBits" => (
+            "toBits(w?: UInt) -> Bits(w)",
+            &["w?: UInt"],
+            "Convert compile-time value to Bits",
+        ),
+        "toInt" => (
+            "toInt(w: UInt) -> Int(w)",
+            &["w: UInt"],
+            "Convert compile-time UInt to Int(w)",
+        ),
+        _ => {
+            let (_, params, label) = neo_syntax::operations::Operation::ALL
+                .iter()
+                .map(|op| op.signature())
+                .find(|(n, _, _)| *n == name)?;
+            (label, params, "Hardware operation")
+        }
     };
     Some(make_sig(label, params, doc))
 }

@@ -537,6 +537,12 @@ pub fn compute_interface_hash(ast: &SourceFileAst) -> u64 {
     ast.items.len().hash(&mut h);
     for item in &ast.items {
         match item {
+            TopLevelItem::Binding(d) => {
+                5u8.hash(&mut h);
+                d.is_public.hash(&mut h);
+                d.name.name.hash(&mut h);
+                hash_expr(&d.expr, &mut h);
+            }
             TopLevelItem::Enum(d) => {
                 0u8.hash(&mut h);
                 d.is_public.hash(&mut h);

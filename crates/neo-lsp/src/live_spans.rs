@@ -80,6 +80,7 @@ impl LiveSpanRegistry {
         item: &TopLevelItem,
     ) {
         match item {
+            TopLevelItem::Binding(_) => {}
             TopLevelItem::Enum(e) => {
                 for v in &e.variants {
                     self.register_member_ident(path, version, parent, &v.name);

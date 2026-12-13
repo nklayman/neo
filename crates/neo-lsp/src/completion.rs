@@ -35,7 +35,26 @@ const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
     ("Timing", CompletionKind::Type, "Timing(clk: Clock)"),
     ("Dynamic", CompletionKind::Function, "Dynamic(clk: Clock) -> Timing"),
     ("clog2", CompletionKind::Function, "clog2(n: UInt) -> UInt"),
-    ("Reg", CompletionKind::Function, "Reg(x, cycles: n) -> register delay (1 cycle by default)"),
+    (
+        "Reg",
+        CompletionKind::Function,
+        "Reg(x, cycles: n) -> register delay (1 cycle by default)",
+    ),
+    (
+        "assert",
+        CompletionKind::Function,
+        "assert(condition, message) in seq",
+    ),
+    (
+        "assume",
+        CompletionKind::Function,
+        "assume(condition, message) in seq",
+    ),
+    (
+        "cover",
+        CompletionKind::Function,
+        "cover(condition, message) in seq",
+    ),
     ("connect", CompletionKind::Function, "connect(a, b)"),
     ("true", CompletionKind::Keyword, "Bool literal"),
     ("false", CompletionKind::Keyword, "Bool literal"),
@@ -44,6 +63,7 @@ const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
 const fn symbol_kind_to_completion_kind(kind: SymbolKind) -> CompletionKind {
     match kind {
         SymbolKind::Module => CompletionKind::Module,
+        SymbolKind::Binding => CompletionKind::Variable,
         SymbolKind::Enum => CompletionKind::Enum,
         SymbolKind::Interface => CompletionKind::Interface,
         SymbolKind::Struct => CompletionKind::Struct,
@@ -222,6 +242,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
                 let kind = match item {
                     TopLevelItem::Module(_) => CompletionItemKind::MODULE,
                     TopLevelItem::Struct(_) | TopLevelItem::Union(_) => CompletionItemKind::STRUCT,
+                    TopLevelItem::Binding(_) => CompletionItemKind::CONSTANT,
                     TopLevelItem::Enum(_) => CompletionItemKind::ENUM,
                     TopLevelItem::Interface(_) => CompletionItemKind::INTERFACE,
                 };

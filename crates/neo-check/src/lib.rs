@@ -4,6 +4,7 @@ pub mod assign;
 mod builtins;
 mod checker;
 mod context;
+mod coverage;
 mod expr;
 pub mod hir;
 mod ide;
@@ -57,3 +58,6 @@ pub fn check_program_cancellable(
         checker::Checker::new(program, ctx, opts.collect_ide_info).run_cancellable()
     })
 }
+
+mod implementation;
+mod operations;

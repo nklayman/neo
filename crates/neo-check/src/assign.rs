@@ -295,6 +295,14 @@ impl AssignTracker {
             }
         }
 
+        solver.check_validity(&self.coverage_condition(target, ctx)) == Validity::Valid
+    }
+
+    /// A particular selected leaf must have at least one writer in the applicable
+    /// configuration. Keep the formula so callers can report an uncovered index.
+    pub(crate) fn coverage_condition(&self, target: &AssignPath, ctx: &Z3Context) -> BoolExpr {
+        let candidates = self.paths_for_root(&target.root);
+        let tg = target.guard.clone().unwrap_or_else(|| ctx.bool_val(true));
         // General fallback: disjunction over all candidates, existentially quantifying each
         // candidate's bound loop variables (freshly renamed so they never clash with `target`).
         let mut disjuncts: Vec<BoolExpr> = Vec::new();
@@ -328,10 +336,11 @@ impl AssignTracker {
             }
         }
 
-        let Some(covered_by_any) = disjuncts.into_iter().reduce(|acc, d| acc.or(&d)) else {
-            return false;
-        };
-        solver.check_implies(&tg, &covered_by_any) == Validity::Valid
+        let covered = disjuncts
+            .into_iter()
+            .reduce(|acc, d| acc.or(&d))
+            .unwrap_or_else(|| ctx.bool_val(false));
+        tg.implies(&covered)
     }
 }
 

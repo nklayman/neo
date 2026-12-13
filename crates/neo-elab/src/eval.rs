@@ -736,6 +736,10 @@ impl<'a> Elaborator<'a> {
 
     fn resolve_decl_ref_on_lookup(&mut self, file_id: FileId, item_idx: usize, span: Span) -> Val {
         match self.get_item(file_id, item_idx) {
+            TopLevelItem::Binding(b) => {
+                let scope = self.file_scopes[&file_id].clone();
+                self.eval_expr(&b.expr, &scope, None, None)
+            }
             TopLevelItem::Enum(decl) => {
                 if let Some(layout) = self.checked.hir.enum_layouts.get(&(file_id, item_idx)) {
                     Val::LogicType(ElabType::Enum {
@@ -1181,6 +1185,16 @@ impl<'a> Elaborator<'a> {
             unreachable!();
         };
 
+        if let Some(op) = hw
+            .ty
+            .receiver()
+            .and_then(|ty| neo_syntax::operations::Operation::lookup(&ident.name, ty))
+        {
+            return Val::builtin(Builtin::HwMethod {
+                receiver: Box::new(hw),
+                method: HwMethod::Operation(op),
+            });
+        }
         if ident.name == "castTo" {
             return Val::builtin(Builtin::HwMethod {
                 receiver: Box::new(hw),
@@ -1681,7 +1695,7 @@ impl<'a> Elaborator<'a> {
                     None => Val::Invalid,
                 }
             }
-            TopLevelItem::Enum(_) => Val::Invalid,
+            TopLevelItem::Binding(_) | TopLevelItem::Enum(_) => Val::Invalid,
         }
     }
 
@@ -2177,6 +2191,9 @@ impl<'a> Elaborator<'a> {
         mut builder: Option<&mut ModuleBuilder>,
     ) -> Val {
         match method {
+            HwMethod::Operation(op) => self
+                .lower_operation(receiver, op, args, span, scope, builder)
+                .unwrap_or(Val::Invalid),
             HwMethod::CastTo => {
                 let Some(target_ty) = args
                     .first()
@@ -2973,7 +2990,17 @@ impl<'a> Elaborator<'a> {
             );
         }
 
-        let Some((_, out_ty)) = lfn.output else {
+        self.lower_function_body(&lfn, &call_scope, span, builder)
+    }
+
+    pub(crate) fn lower_function_body(
+        &mut self,
+        lfn: &LogicFnVal,
+        call_scope: &Scope,
+        span: Span,
+        builder: Option<&mut ModuleBuilder>,
+    ) -> Val {
+        let Some((_, out_ty)) = lfn.output.clone() else {
             return Val::Void;
         };
         let Some(b) = builder else {
@@ -3002,7 +3029,7 @@ impl<'a> Elaborator<'a> {
         let mut stmts = Vec::new();
         self.lower_logic_stmt_expr(
             &lfn.body,
-            &call_scope,
+            call_scope,
             LogicMode::Comb,
             Some((&target, &out_ty)),
             0,
@@ -3039,6 +3066,68 @@ impl<'a> Elaborator<'a> {
         ))
     }
 
+    /// A masked decoder is a vector of independent comparisons. A successful
+    /// match has exactly one set bit because overlapping patterns are rejected.
+    pub(crate) fn masked_decode(
+        &mut self,
+        scr: &mut HwExpr,
+        arms: &[neo_syntax::CaseArm],
+        scope: &Scope,
+        b: &mut ModuleBuilder,
+    ) -> Option<Vec<BitConst>> {
+        if !arms.iter().any(|arm|matches!(&arm.pattern,CasePattern::Expr(AstExpr::BitString{value,..}) if value.contains('?'))) {return None;}
+        let n = arms
+            .iter()
+            .take_while(|a| matches!(a.pattern, CasePattern::Expr(_)))
+            .count();
+        let mut comparisons = Vec::new();
+        let mut codes = Vec::new();
+        for (i, arm) in arms.iter().take(n).enumerate() {
+            let CasePattern::Expr(pat) = &arm.pattern else {
+                break;
+            };
+            let (lhs, rhs) = if let AstExpr::BitString { value, .. } = pat
+                && value.contains('?')
+            {
+                let mask = BitConst {
+                    width: scr.ty.width(),
+                    bits: value
+                        .chars()
+                        .map(|c| if c == '?' { '0' } else { '1' })
+                        .collect(),
+                };
+                let bits = BitConst {
+                    width: scr.ty.width(),
+                    bits: value.replace('?', "0"),
+                };
+                (
+                    Expr::Binary {
+                        op: BinaryOp::BitAnd,
+                        lhs: Box::new(scr.expr.clone()),
+                        rhs: Box::new(Expr::Const(mask)),
+                        width: scr.ty.width(),
+                    },
+                    Expr::Const(bits),
+                )
+            } else {
+                let rhs = self.eval_hw(pat, scope, Some(&scr.ty), Some(b))?;
+                (scr.expr.clone(), rhs.expr)
+            };
+            comparisons.push(Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                width: 1,
+            });
+            codes.push(BitConst {
+                width: n as u32,
+                bits: format!("{}1{}", "0".repeat(i), "0".repeat(n - i - 1)),
+            });
+        }
+        *scr = HwExpr::rvalue(make_concat(comparisons), ElabType::Bits(n as u32));
+        Some(codes)
+    }
+
     fn eval_case_rvalue(
         &mut self,
         scrutinee: &AstExpr,
@@ -3064,7 +3153,8 @@ impl<'a> Elaborator<'a> {
         };
 
         let result = (|| {
-            let scr_hw = self.eval_hw(scrutinee, scope, None, Some(b))?;
+            let mut scr_hw = self.eval_hw(scrutinee, scope, None, Some(b))?;
+            let decoded = self.masked_decode(&mut scr_hw, arms, scope, b);
 
             // Save any pending statements emitted while evaluating `scrutinee` (or earlier siblings)
             // so each arm collects only its own nested inline statements.
@@ -3076,7 +3166,7 @@ impl<'a> Elaborator<'a> {
             let mut default_arm: Option<(Vec<Stmt>, HwExpr)> = None;
             let mut acc_ty: Option<ElabType> = None;
 
-            for arm in arms {
+            for (arm_index, arm) in arms.iter().enumerate() {
                 let hint = expected_ty.or(acc_ty.as_ref());
                 match &arm.pattern {
                     neo_syntax::CasePattern::Wildcard(_) => {
@@ -3093,20 +3183,25 @@ impl<'a> Elaborator<'a> {
                         break;
                     }
                     neo_syntax::CasePattern::Expr(pat_expr) => {
-                        let Some(pat_hw) =
-                            self.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(b))
-                        else {
+                        let pat_bits = if let Some(codes) = &decoded {
+                            codes[arm_index].clone()
+                        } else {
+                            let Some(pat_hw) =
+                                self.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(b))
+                            else {
+                                let _ = b.take_inline_comb_pending();
+                                continue;
+                            };
                             let _ = b.take_inline_comb_pending();
-                            continue;
-                        };
-                        let _ = b.take_inline_comb_pending();
-                        let Some(pat_bits) = eval_const_bits(&pat_hw.expr) else {
-                            self.emit_error(
-                                "elab_non_const_pattern",
-                                pat_expr.span(),
-                                "`case` pattern must evaluate to a compile-time bit constant.",
-                            );
-                            continue;
+                            let Some(pat_bits) = eval_const_bits(&pat_hw.expr) else {
+                                self.emit_error(
+                                    "elab_non_const_pattern",
+                                    pat_expr.span(),
+                                    "`case` pattern must evaluate to a compile-time bit constant.",
+                                );
+                                continue;
+                            };
+                            pat_bits
                         };
                         let hw_opt = self.eval_hw(&arm.body, scope, hint, Some(b));
                         let arm_stmts = b.take_inline_comb_pending();

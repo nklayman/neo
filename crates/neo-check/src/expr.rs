@@ -24,6 +24,10 @@ pub(crate) struct CaseCheckState {
     pub has_wildcard: bool,
     pub wildcard_span: Option<Span>,
     pub seen_consts: HashMap<u128, Span>,
+    pub masks: Vec<(u128, u128, Span)>,
+    pub nonliteral: Option<Span>,
+    pub nontrailing: bool,
+    pub duplicate: Option<Span>,
 }
 
 pub(crate) struct MatchVariantInfo {
@@ -701,7 +705,36 @@ impl Checker<'_> {
             return self.resolve_type_variant(exp, ident);
         };
 
-        let base_val = self.with_projection_base(true, |this| this.eval_expr(base_expr, scope, None));
+        let eval_base = |this: &mut Self| {
+            this.with_projection_base(true, |this| this.eval_expr(base_expr, scope, None))
+        };
+        let decode = matches!(field, FieldName::Named(id) if id.name == "oneHot");
+        let (base_val, mut reads) = if decode {
+            self.collect_ctrl_reads(eval_base)
+        } else {
+            (eval_base(self), Vec::new())
+        };
+        if decode
+            && let MetaVal::LogicVal(v) = &base_val
+            && matches!(v.ty, LogicTy::Bits(_) | LogicTy::Int(_))
+        {
+            if let Some(p) = v.effective_path() {
+                reads.push((
+                    crate::types::CtrlRead {
+                        fields: p.fields(),
+                        root: p.root.clone(),
+                        guarded: false,
+                        is_union: false,
+                    },
+                    false,
+                ));
+            }
+            self.record_decision(
+                &reads,
+                crate::context::DecisionKind::Address,
+                base_expr.span(),
+            );
+        }
         match base_val {
             MetaVal::Invalid => MetaVal::Invalid,
 
@@ -985,6 +1018,7 @@ impl Checker<'_> {
                         )
                     );
                     self.record_ctrl_read(crate::types::CtrlRead {
+                        fields: p.fields(),
                         root: p.root.clone(),
                         guarded: false,
                         is_union,
@@ -1185,6 +1219,18 @@ impl Checker<'_> {
             unreachable!();
         };
 
+        if let Some(op) = val
+            .ty
+            .receiver()
+            .and_then(|ty| neo_syntax::operations::Operation::lookup(&ident.name, ty))
+        {
+            let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
+                receiver: Box::new(val),
+                method: ValueMethodKind::Operation(op),
+            });
+            self.record_meta_val_hover(ident.span, &ident.name, &m);
+            return m;
+        }
         // Universal method on any LogicVal: `.castTo(T)`
         if ident.name == "castTo" {
             let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
@@ -1439,10 +1485,18 @@ impl Checker<'_> {
             MetaVal::UInt(n) => n,
             MetaVal::Invalid => return MetaVal::Invalid,
             other => {
+                let hint = if self.logic_ctx.in_assign_lhs {
+                    "Use `array.write(address, value)` in `seq` for a decoded register write."
+                } else {
+                    "Use `array.select(address)` for a hardware multiplexer."
+                };
                 self.emit_error(
                     "type_mismatch",
                     index.span(),
-                    format!("Array index must be `UInt`, got `{}`.", other.kind_name()),
+                    format!(
+                        "Array brackets require a compile-time `UInt`, got `{}`. {hint}",
+                        other.kind_name()
+                    ),
                 );
                 return MetaVal::Invalid;
             }
@@ -1527,6 +1581,7 @@ impl Checker<'_> {
         let zero = self.ctx.int_val(0);
         let one = self.ctx.int_val(1);
         let mut total_w = self.ctx.int_val(0);
+        let mut order = Vec::new();
         let mut resolved_ranges: Vec<(IntExpr, IntExpr)> = Vec::with_capacity(ranges.len());
 
         for range in ranges {
@@ -1583,9 +1638,11 @@ impl Checker<'_> {
                 total_w = total_w.add(&slice_w).simplify();
                 let hi = start_ge_end.ite_int(&start, &end).simplify();
                 let lo = start_ge_end.ite_int(&end, &start).simplify();
+                order.push((start.clone(), end.clone()));
                 resolved_ranges.push((hi, lo));
             } else {
                 total_w = total_w.add(&one).simplify();
+                order.push((start.clone(), start.clone()));
                 resolved_ranges.push((start.clone(), start));
             }
         }
@@ -1635,13 +1692,55 @@ impl Checker<'_> {
             LogicTy::Bits(total_w)
         };
 
-        let mut info = LogicValInfo::rvalue(res_ty, base_val.timing);
-        info.assign_path = base_val
-            .assign_path
-            .map(|p| p.push(AssignStep::BitSelect(resolved_ranges.clone())));
-        info.read_path = base_val
-            .read_path
-            .map(|p| p.push(AssignStep::BitSelect(resolved_ranges)));
+        let mut info = LogicValInfo::rvalue(res_ty, base_val.timing.clone());
+        let chained = base_val
+            .effective_path()
+            .is_some_and(|p| matches!(p.steps.last(), Some(AssignStep::BitSelect(_))));
+        let projection = if !chained {
+            Some(order)
+        } else if let Some(base) = &base_val.bit_order {
+            if let [(a, b)] = base.as_slice() {
+                // In a reversed slice, projected positions count down from b.
+                let map = |pos: &IntExpr| a.ge(b).ite_int(&b.add(pos), &b.sub(pos)).simplify();
+                Some(order.iter().map(|(x, y)| (map(x), map(y))).collect())
+            } else {
+                let concrete = |parts: &[(IntExpr, IntExpr)]| {
+                    parts
+                        .iter()
+                        .map(|(x, y)| x.as_i64().zip(y.as_i64()))
+                        .collect::<Option<Vec<_>>>()
+                };
+                concrete(base).zip(concrete(&order)).map(|(base, sel)| {
+                    compose_slices(&base, &sel)
+                        .into_iter()
+                        .map(|(a, b)| (self.ctx.int_val(a), self.ctx.int_val(b)))
+                        .collect()
+                })
+            }
+        } else {
+            None
+        };
+        if chained && let Some(parts) = &projection {
+            resolved_ranges = parts
+                .iter()
+                .map(|(a, b)| {
+                    let descending = a.ge(b);
+                    (
+                        descending.ite_int(a, b).simplify(),
+                        descending.ite_int(b, a).simplify(),
+                    )
+                })
+                .collect();
+        }
+        let project = |mut path: AssignPath| {
+            if chained && projection.is_some() {
+                path.steps.pop();
+            }
+            path.push(AssignStep::BitSelect(resolved_ranges.clone()))
+        };
+        info.assign_path = base_val.assign_path.map(project);
+        info.read_path = base_val.read_path.map(project);
+        info.bit_order = projection;
         info.is_seq_local = base_val.is_seq_local;
         MetaVal::LogicVal(info)
     }
@@ -2206,17 +2305,7 @@ impl Checker<'_> {
                 id: sid,
                 name: lname.clone(),
             };
-            if !self.is_output_driven(
-                &lty,
-                &AssignPath::unconditional(root, Vec::new()),
-                &local_assigns,
-            ) {
-                self.emit_warning(
-                    "undriven_logic",
-                    lspan,
-                    format!("Logic signal `{lname}` is declared without an initializer and never assigned."),
-                );
-            }
+            self.require_coverage(&lty, root, &local_assigns, lspan, "undriven_logic");
         }
         if let Some(ref tail) = block.tail {
             self.eval_expr(tail, &child, expected_ty)
@@ -2326,6 +2415,9 @@ impl Checker<'_> {
         scope: &Scope,
         collect_reads: bool,
     ) -> Option<(LogicValInfo, Vec<MatchVariantInfo>, Vec<AssignPath>)> {
+        // A match observes only the tag. Record that decision here, independently
+        // of outer collectors. Payload bindings replay their guarded reads on use.
+        let outer = std::mem::take(&mut self.mod_ctx.ctrl.sinks);
         let ((scr_res, scr_reads), ctrl_reads) = self.collect_ctrl_reads(|this| {
             if collect_reads {
                 this.collect_comb_reads(|this| this.eval_expr(scrutinee_expr, scope, None))
@@ -2333,7 +2425,12 @@ impl Checker<'_> {
                 (this.eval_expr(scrutinee_expr, scope, None), Vec::new())
             }
         });
-        self.record_decision(&ctrl_reads, crate::context::DecisionKind::Match, scrutinee_expr.span());
+        self.mod_ctx.ctrl.sinks = outer;
+        self.record_decision(
+            &ctrl_reads,
+            crate::context::DecisionKind::Match,
+            scrutinee_expr.span(),
+        );
         let scrutinee = match scr_res {
             MetaVal::LogicVal(mut v) => {
                 v.payload_reads = Self::payload_reads_of(&ctrl_reads);
@@ -2553,6 +2650,7 @@ impl Checker<'_> {
                     state.has_wildcard = true;
                     state.wildcard_span = Some(*ws);
                     if arm_idx + 1 < total_arms {
+                        state.nontrailing = true;
                         self.emit_warning(
                             "non_trailing_wildcard",
                             *ws,
@@ -2562,48 +2660,120 @@ impl Checker<'_> {
                 }
                 None
             }
-            CasePattern::Expr(pat_expr) => match self.eval_case_pattern(pat_expr, scope, scrutinee_ty) {
-                MetaVal::LogicVal(pv) => {
-                    if let Some(sty) = scrutinee_ty {
-                        self.check_logic_assignable(&pv.ty, sty, pat_expr.span());
-                    }
-                    if let Some(cval) = pv.const_val {
-                        if let Some(&prev_span) = state.seen_consts.get(&cval) {
-                            let val_desc = match scrutinee_ty {
-                                Some(LogicTy::Enum(decl_id)) => self
-                                    .get_enum_decl(*decl_id)
-                                    .variants
-                                    .iter()
-                                    .find(|v| v.value == cval)
-                                    .map(|v| v.name.name.clone())
-                                    .unwrap_or_else(|| cval.to_string()),
-                                _ => cval.to_string(),
-                            };
-                            self.diagnostics.push(
-                                Diagnostic::warning(
-                                    "duplicate_case_arm",
-                                    pat_expr.span(),
-                                    format!("Duplicate `case` arm for value `{val_desc}`."),
-                                )
-                                .with_related(prev_span, "first matched here"),
-                            );
-                        } else {
-                            state.seen_consts.insert(cval, pat_expr.span());
-                        }
-                    }
-                    Some((pv.timing, pat_expr.span()))
-                }
-                MetaVal::Invalid => None,
-                other => {
+            CasePattern::Expr(Expr::BitString { value, span }) if value.contains('?') => {
+                let Some(LogicTy::Bits(w) | LogicTy::Int(w)) = scrutinee_ty else {
                     self.emit_error(
-                        "type_mismatch",
-                        pat_expr.span(),
-                        format!(
-                            "`case` pattern must be a logic value, got `{}`.",
-                            other.kind_name()
-                        ),
+                        "invalid_case_mask",
+                        *span,
+                        "Masked patterns require Bits or Int.",
                     );
-                    None
+                    return None;
+                };
+                if value.len() > 128 || !value.bytes().all(|c| matches!(c, b'0' | b'1' | b'?')) {
+                    self.emit_error(
+                        "invalid_case_mask",
+                        *span,
+                        "Masked literals accept up to 128 characters of 0, 1 or ?.",
+                    );
+                    return None;
+                }
+                self.require_valid(
+                    &w.eq(&self.ctx.int_val(value.len() as i64)),
+                    *span,
+                    "type_mismatch",
+                    || format!("Masked pattern must be `{w}` bits wide."),
+                );
+                let (mask, bits) = value.bytes().fold((0u128, 0u128), |(m, b), c| {
+                    (
+                        (m << 1) | u128::from(c != b'?'),
+                        (b << 1) | u128::from(c == b'1'),
+                    )
+                });
+                if let Some(prev) = state
+                    .masks
+                    .iter()
+                    .find(|(m, v, _)| (v ^ bits) & m & mask == 0)
+                    .map(|t| t.2)
+                    .or_else(|| {
+                        state
+                            .seen_consts
+                            .iter()
+                            .find(|(v, _)| (**v ^ bits) & mask == 0)
+                            .map(|(_, s)| *s)
+                    })
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "overlapping_case_pattern",
+                            *span,
+                            "Masked case patterns overlap.",
+                        )
+                        .with_related(prev, "first pattern here"),
+                    );
+                }
+                state.masks.push((mask, bits, *span));
+                None
+            }
+            CasePattern::Expr(pat_expr) => {
+                match self.eval_case_pattern(pat_expr, scope, scrutinee_ty) {
+                    MetaVal::LogicVal(pv) => {
+                        if let Some(sty) = scrutinee_ty {
+                            self.check_logic_assignable(&pv.ty, sty, pat_expr.span());
+                        }
+                        if pv.const_val.is_none() {
+                            state.nonliteral = Some(pat_expr.span());
+                        }
+                        if let Some(cval) = pv.const_val {
+                            if let Some((_, _, prev)) =
+                                state.masks.iter().find(|(m, v, _)| (v ^ cval) & m == 0)
+                            {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "overlapping_case_pattern",
+                                        pat_expr.span(),
+                                        "Case value overlaps a masked pattern.",
+                                    )
+                                    .with_related(*prev, "first pattern here"),
+                                );
+                            }
+                            if let Some(&prev_span) = state.seen_consts.get(&cval) {
+                                state.duplicate = Some(pat_expr.span());
+                                let val_desc = match scrutinee_ty {
+                                    Some(LogicTy::Enum(decl_id)) => self
+                                        .get_enum_decl(*decl_id)
+                                        .variants
+                                        .iter()
+                                        .find(|v| v.value == cval)
+                                        .map(|v| v.name.name.clone())
+                                        .unwrap_or_else(|| cval.to_string()),
+                                    _ => cval.to_string(),
+                                };
+                                self.diagnostics.push(
+                                    Diagnostic::warning(
+                                        "duplicate_case_arm",
+                                        pat_expr.span(),
+                                        format!("Duplicate `case` arm for value `{val_desc}`."),
+                                    )
+                                    .with_related(prev_span, "first matched here"),
+                                );
+                            } else {
+                                state.seen_consts.insert(cval, pat_expr.span());
+                            }
+                        }
+                        Some((pv.timing, pat_expr.span()))
+                    }
+                    MetaVal::Invalid => None,
+                    other => {
+                        self.emit_error(
+                            "type_mismatch",
+                            pat_expr.span(),
+                            format!(
+                                "`case` pattern must be a logic value, got `{}`.",
+                                other.kind_name()
+                            ),
+                        );
+                        None
+                    }
                 }
             },
         }
@@ -2615,6 +2785,30 @@ impl Checker<'_> {
         state: &CaseCheckState,
         case_span: Span,
     ) {
+        if !state.masks.is_empty() {
+            if let Some(s) = state.nonliteral {
+                self.emit_error(
+                    "invalid_case_mask",
+                    s,
+                    "A masked case requires constant patterns.",
+                );
+            }
+            if let Some(s) = state.duplicate {
+                self.emit_error(
+                    "overlapping_case_pattern",
+                    s,
+                    "A masked case requires disjoint patterns.",
+                );
+            }
+            if !state.has_wildcard || state.nontrailing {
+                self.emit_error(
+                    "non_exhaustive_case",
+                    case_span,
+                    "A masked case requires a final `_` arm.",
+                );
+            }
+            return;
+        }
         match scrutinee_ty {
             LogicTy::Invalid => {}
             LogicTy::Enum(decl_id) => {
@@ -3386,4 +3580,38 @@ impl Checker<'_> {
             Err(Validity::Valid) => unreachable!(),
         }
     }
+}
+
+/// Compose two MSB-first projections by intersecting intervals in the
+/// intermediate coordinate system, without enumerating the bits.
+fn compose_slices(base: &[(i64, i64)], selection: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for &(start, end) in selection {
+        let first = out.len();
+        let mut offset = 0;
+        for &(a, b) in base.iter().rev() {
+            let next = offset + (a - b).abs() + 1;
+            let lo = start.min(end).max(offset);
+            let hi = start.max(end).min(next - 1);
+            if lo <= hi {
+                let map = |x| {
+                    if a >= b {
+                        b + (x - offset)
+                    } else {
+                        b - (x - offset)
+                    }
+                };
+                out.push(if start >= end {
+                    (map(hi), map(lo))
+                } else {
+                    (map(lo), map(hi))
+                });
+            }
+            offset = next;
+        }
+        if start >= end {
+            out[first..].reverse();
+        }
+    }
+    out
 }

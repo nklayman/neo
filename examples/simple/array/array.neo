@@ -1,8 +1,11 @@
 @top
-module Top(t: Timing) {} {
+module Top(t: Timing) {
+  input addr(t): Bits(5);
+  output value(t+1): Bits(8);
+} {
   mod arr = Arr(t, 32);
-  assign arr.raddr = 3#5;
-  logic data(t+1): Bits(8) = arr.rdata;
+  assign arr.raddr = addr;
+  assign value = arr.rdata;
 }
 
 module Arr(t: Timing, len: UInt)
@@ -12,7 +15,9 @@ where len >= 1 {
 } {
   logic data(t): Array(Bits(8), len);
   assign rdata = Reg(data.select(raddr));
-  assign data[len - 1] = 0#8;
+  for i in 0..len {
+    assign data[i] = (i % 256).toBits(8);
+  }
 }
 
 

@@ -72,7 +72,31 @@ impl Checker<'_> {
         }
     }
 
-    fn check_arg_count(&mut self, expected: usize, actual: usize, span: Span) -> bool {
+    pub(crate) fn dynamic_address(
+        &mut self,
+        arg: &Expr,
+        scope: &Scope,
+        len: &IntExpr,
+        method: &str,
+    ) -> Option<LogicValInfo> {
+        let width = self.clog2_with_axioms(len);
+        let hint = LogicTy::Bits(width.clone());
+        let (idx, reads) =
+            self.collect_ctrl_reads(|this| this.expect_logic_val_arg(arg, scope, Some(&hint)));
+        self.record_decision(&reads, crate::context::DecisionKind::Address, arg.span());
+        let idx = idx?;
+        match &idx.ty {
+            LogicTy::Bits(w) | LogicTy::Int(w) => {
+                self.require_valid(&w.eq(&width), arg.span(), "type_mismatch", || {
+                    format!("`{method}` index must have width `{width}`, got `{w}`.")
+                });
+            }
+            _ => self.check_logic_assignable(&idx.ty, &hint, arg.span()),
+        }
+        Some(idx)
+    }
+
+    pub(crate) fn check_arg_count(&mut self, expected: usize, actual: usize, span: Span) -> bool {
         if expected != actual {
             self.emit_error(
                 "argument_count_mismatch",
@@ -85,7 +109,7 @@ impl Checker<'_> {
         }
     }
 
-    fn expect_uint_arg(&mut self, expr: &Expr, scope: &Scope) -> Option<IntExpr> {
+    pub(crate) fn expect_uint_arg(&mut self, expr: &Expr, scope: &Scope) -> Option<IntExpr> {
         match self.eval_expr(expr, scope, None) {
             MetaVal::UInt(n) => Some(n),
             MetaVal::Invalid => None,
@@ -115,7 +139,7 @@ impl Checker<'_> {
         }
     }
 
-    fn expect_logic_val_arg(
+    pub(crate) fn expect_logic_val_arg(
         &mut self,
         expr: &Expr,
         scope: &Scope,
@@ -419,13 +443,14 @@ impl Checker<'_> {
         let decision = if noreset {
             crate::types::RegResetDecision::NoReset
         } else if let Some(v) = reset_expr {
-            self.check_reset_value(v, &val.ty, scope);
-            crate::types::RegResetDecision::Value
+            self.warn_ineffective_reset(&val.timing, v.span());
+            self.check_reset_value(v, &val.ty, scope)
         } else {
             self.default_reset_decision(&val.ty)
         };
         self.declare_register(sid, "Reg(...)", call_span, val.ty.clone(), decision);
         self.record_ctrl_read(crate::types::CtrlRead {
+            fields: Vec::new(),
             root: reg_path.root,
             guarded: false,
             is_union: crate::regs::ty_can_carry_tag(&val.ty),
@@ -597,6 +622,18 @@ impl Checker<'_> {
                 let stamped_a = self.stamp_path(&a_path);
                 let stamped_b = self.stamp_path(&b_path);
                 paths.push(stamped_a.clone());
+                self.record_ctrl_edge(
+                    &stamped_a,
+                    &[(
+                        crate::types::CtrlRead {
+                            fields: Vec::new(),
+                            root: stamped_b.root.clone(),
+                            guarded: false,
+                            is_union: crate::regs::ty_can_carry_tag(&a_field.ty),
+                        },
+                        false,
+                    )],
+                );
                 self.record_comb_dep(stamped_a, vec![stamped_b], call_span);
             } else if let Some(b_field) = b_intf.fields.get(field_name)
                 && b_intf.field_is_assignable(b_field)
@@ -604,6 +641,18 @@ impl Checker<'_> {
                 let stamped_a = self.stamp_path(&a_path);
                 let stamped_b = self.stamp_path(&b_path);
                 paths.push(stamped_b.clone());
+                self.record_ctrl_edge(
+                    &stamped_b,
+                    &[(
+                        crate::types::CtrlRead {
+                            fields: Vec::new(),
+                            root: stamped_a.root.clone(),
+                            guarded: false,
+                            is_union: crate::regs::ty_can_carry_tag(&a_field.ty),
+                        },
+                        false,
+                    )],
+                );
                 self.record_comb_dep(stamped_b, vec![stamped_a], call_span);
             }
         }
@@ -772,6 +821,9 @@ impl Checker<'_> {
         scope: &Scope,
     ) -> MetaVal {
         match method {
+            ValueMethodKind::Operation(op) => self
+                .check_operation(receiver, op, args, call_span, scope)
+                .unwrap_or(MetaVal::Invalid),
             ValueMethodKind::CastTo => {
                 if !self.check_arg_count(1, args.len(), call_span) {
                     return MetaVal::Invalid;
@@ -963,42 +1015,9 @@ impl Checker<'_> {
                 ) {
                     return MetaVal::Invalid;
                 }
-                let expected_idx_w = self.clog2_with_axioms(&len);
-                let hint = LogicTy::Bits(expected_idx_w.clone());
-                let Some(idx_val) = self.expect_logic_val_arg(&args[0], scope, Some(&hint)) else {
+                let Some(idx_val) = self.dynamic_address(&args[0], scope, &len, "select") else {
                     return MetaVal::Invalid;
                 };
-                match &idx_val.ty {
-                    LogicTy::Bits(w) | LogicTy::Int(w) => {
-                        self.require_valid(
-                            &w.eq(&expected_idx_w),
-                            args[0].span(),
-                            "type_mismatch",
-                            || {
-                                if expected_idx_w.as_i64().is_some() {
-                                    format!(
-                                        "`select` index must have width `clog2({len})` ({expected_idx_w}), got `{w}`."
-                                    )
-                                } else {
-                                    format!(
-                                        "`select` index must have width `{expected_idx_w}`, got `{w}`."
-                                    )
-                                }
-                            },
-                        );
-                    }
-                    LogicTy::Invalid => {}
-                    other => {
-                        let got = self.format_ty(other);
-                        self.emit_error(
-                            "type_mismatch",
-                            args[0].span(),
-                            format!(
-                                "`select` index must be `Bits({expected_idx_w})` or `Int({expected_idx_w})`, got `{got}`."
-                            ),
-                        );
-                    }
-                }
                 let timing = self.join_timings(&receiver.timing, &idx_val.timing, call_span);
                 MetaVal::LogicVal(LogicValInfo::rvalue(elem_ty, timing))
             }
@@ -1057,6 +1076,7 @@ impl Checker<'_> {
                 // The function's parameter takes each element's value (for the reset rules).
                 if let (Some(sid), Some(root)) = (in_param.sid, recv_root) {
                     let read = crate::types::CtrlRead {
+                        fields: Vec::new(),
                         root,
                         guarded: false,
                         is_union: false,

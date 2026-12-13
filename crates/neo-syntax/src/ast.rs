@@ -42,6 +42,7 @@ impl SourceFileAst {
 /// A top-level declaration (excluding `import`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopLevelItem {
+    Binding(BindingDecl),
     Enum(EnumDecl),
     Struct(StructDecl),
     Union(UnionDecl),
@@ -52,6 +53,7 @@ pub enum TopLevelItem {
 impl TopLevelItem {
     pub fn name(&self) -> &Ident {
         match self {
+            Self::Binding(d) => &d.name,
             Self::Enum(d) => &d.name,
             Self::Struct(d) => &d.name,
             Self::Union(d) => &d.name,
@@ -62,6 +64,7 @@ impl TopLevelItem {
 
     pub fn is_public(&self) -> bool {
         match self {
+            Self::Binding(d) => d.is_public,
             Self::Enum(d) => d.is_public,
             Self::Struct(d) => d.is_public,
             Self::Union(d) => d.is_public,
@@ -72,6 +75,7 @@ impl TopLevelItem {
 
     pub fn span(&self) -> Span {
         match self {
+            Self::Binding(d) => d.span,
             Self::Enum(d) => d.span,
             Self::Struct(d) => d.span,
             Self::Union(d) => d.span,
@@ -660,5 +664,63 @@ impl Expr {
             }],
             span,
         }
+    }
+}
+
+impl Expr {
+    /// A write port is a statement. It is never a value or an assignable projection.
+    pub fn array_write(&self) -> Option<(&Expr, &[Expr], Span)> {
+        let Self::Call { callee, args, .. } = self else {
+            return None;
+        };
+        let Self::FieldAccess {
+            base: Some(base),
+            field: FieldName::Named(name),
+            ..
+        } = callee.as_ref()
+        else {
+            return None;
+        };
+        (name.name == "write").then_some((base, args, name.span))
+    }
+}
+
+impl Expr {
+    pub fn property_call(&self) -> Option<(&str, &[Expr], Span)> {
+        let Self::Call { callee, args, span } = self else {
+            return None;
+        };
+        let Self::Ident(name) = callee.as_ref() else {
+            return None;
+        };
+        matches!(name.name.as_str(), "assert" | "assume" | "cover")
+            .then_some((&name.name, args, *span))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingDecl {
+    pub is_public: bool,
+    pub name: Ident,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+/// Intrinsic modules have a complete typed port list and a single implementation directive.
+impl ModuleDecl {
+    pub fn implementation(&self) -> Option<(&str, &[Expr])> {
+        let [
+            Stmt::ExprStmt {
+                expr: Expr::Call { callee, args, .. },
+                ..
+            },
+        ] = self.body.stmts.as_slice()
+        else {
+            return None;
+        };
+        let Expr::Ident(id) = callee.as_ref() else {
+            return None;
+        };
+        matches!(id.name.as_str(), "external" | "memory").then_some((&id.name, args))
     }
 }

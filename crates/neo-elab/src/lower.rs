@@ -126,8 +126,12 @@ impl<'a> Elaborator<'a> {
         self.module_meta.insert(mod_id, mod_meta);
 
         // 2. Elaborate module body statements.
-        for stmt in &decl.body.stmts {
-            self.lower_module_stmt(stmt, &mut mod_scope, &mut builder);
+        if let Some((kind, args)) = decl.implementation() {
+            self.lower_implementation(kind, args, &mod_scope, &mut builder);
+        } else {
+            for stmt in &decl.body.stmts {
+                self.lower_module_stmt(stmt, &mut mod_scope, &mut builder);
+            }
         }
 
         self.eval_depth = saved_eval_depth;
@@ -371,6 +375,8 @@ impl<'a> Elaborator<'a> {
                     }
                 };
                 let _ = span;
+                builder.property_clock = clk_port.clone();
+                let first_property = builder.properties.len();
                 let mut seq_stmts = Vec::new();
                 let mut comb_stmts = Vec::new();
                 self.lower_logic_stmt_expr(
@@ -383,6 +389,19 @@ impl<'a> Elaborator<'a> {
                     &mut seq_stmts,
                     Some(&mut comb_stmts),
                 );
+                // Inactive paths satisfy assert/assume and never count for cover.
+                let defaults = builder.properties[first_property..]
+                    .iter()
+                    .map(|p| Stmt::Assign {
+                        lhs: LValue::Whole {
+                            signal: p.predicate,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(
+                            u64::from(p.kind != neo_ir::PropertyKind::Cover),
+                            1,
+                        )),
+                    });
+                comb_stmts.splice(..0, defaults);
                 builder.push_comb_block(None, comb_stmts);
                 builder.push_seq_block(&clk_port, ClockEdge::Posedge, seq_stmts);
             }
@@ -977,6 +996,95 @@ impl<'a> Elaborator<'a> {
         out_stmts: &mut Vec<Stmt>,
         mut seq_comb: Option<&mut Vec<Stmt>>,
     ) {
+        if let Some((kind, [condition, AstExpr::BitString { value, .. }], span)) =
+            expr.property_call()
+        {
+            let Some(hw) = self.eval_hw(condition, scope, Some(&ElabType::Bits(1)), Some(builder))
+            else {
+                return;
+            };
+            let kind = match kind {
+                "assert" => neo_ir::PropertyKind::Assert,
+                "assume" => neo_ir::PropertyKind::Assume,
+                _ => neo_ir::PropertyKind::Cover,
+            };
+            let unit = &self.program.files[&span.file];
+            let (line, col) = unit.line_col(span.start);
+            let loc = neo_ir::IrLoc {
+                file: unit.display_name.clone(),
+                line,
+                col,
+            };
+            let predicate = builder.add_temp_wire("_property_", neo_ir::HwType::Bits { width: 1 });
+            let port = builder.property_clock.clone();
+            let clock = builder.ensure_clock_port(&port);
+            let reset = builder.ensure_reset(&port).map(|(id, _)| id);
+            builder.properties.push(neo_ir::IrProperty {
+                kind,
+                predicate,
+                clock,
+                reset,
+                message: value.clone(),
+                loc,
+            });
+            if let Some(comb) = seq_comb {
+                comb.push(Stmt::Assign {
+                    lhs: LValue::Whole { signal: predicate },
+                    rhs: hw.expr,
+                });
+            }
+            return;
+        }
+        if let Some((base, [index, value], span)) = expr.array_write() {
+            let Some(array) = self.eval_hw(base, scope, None, Some(builder)) else {
+                return;
+            };
+            let (ElabType::Array { element, length }, Some(target)) = (&array.ty, &array.lvalue)
+            else {
+                self.emit_error("elab_invalid_write", span, "Expected a writable array.");
+                return;
+            };
+            let addr_w = crate::eval::clog2_u128(*length as u128) as u32;
+            let Some(addr) =
+                self.eval_hw(index, scope, Some(&ElabType::Bits(addr_w)), Some(builder))
+            else {
+                return;
+            };
+            let Some(data) = self.eval_hw(value, scope, Some(element), Some(builder)) else {
+                return;
+            };
+            let w = element.width();
+            if w == 0 {
+                return;
+            }
+            for i in 0..*length {
+                let Some(row) = target.project_slice(i * w, w, array.ty.width()) else {
+                    self.emit_error(
+                        "elab_invalid_write",
+                        span,
+                        "Could not project register row.",
+                    );
+                    return;
+                };
+                let mut writes = Vec::new();
+                emit_assign_target_to_stmts(builder, &row, data.expr.clone(), &mut writes);
+                if *length == 1 {
+                    out_stmts.extend(writes);
+                } else {
+                    out_stmts.push(Stmt::If {
+                        cond: Expr::Binary {
+                            op: neo_ir::BinaryOp::Eq,
+                            lhs: Box::new(addr.expr.clone()),
+                            rhs: Box::new(Expr::Const(BitConst::from_u64(i.into(), addr_w))),
+                            width: 1,
+                        },
+                        then_stmts: writes,
+                        else_stmts: Vec::new(),
+                    });
+                }
+            }
+            return;
+        }
         match expr {
             AstExpr::Error(_) => {}
 
@@ -1280,12 +1388,13 @@ impl<'a> Elaborator<'a> {
                 arms,
                 ..
             } => {
-                let Some(scr_hw) = self.eval_hw(scrutinee, scope, None, Some(builder)) else {
+                let Some(mut scr_hw) = self.eval_hw(scrutinee, scope, None, Some(builder)) else {
                     return;
                 };
                 if mode == LogicMode::Comb {
                     builder.drain_inline_comb(out_stmts);
                 }
+                let decoded = self.masked_decode(&mut scr_hw, arms, scope, builder);
                 let scr_w = scr_hw.ty.width();
                 if scr_w == 0 {
                     // Never emit a 0-width Stmt::Case; lower first arm directly.
@@ -1309,7 +1418,7 @@ impl<'a> Elaborator<'a> {
                 let mut default = Vec::new();
                 let mut comb_items = Vec::new();
                 let mut comb_default = Vec::new();
-                for arm in arms {
+                for (arm_index, arm) in arms.iter().enumerate() {
                     match &arm.pattern {
                         CasePattern::Wildcard(_) => {
                             self.lower_logic_stmt_expr(
@@ -1326,18 +1435,23 @@ impl<'a> Elaborator<'a> {
                             break;
                         }
                         CasePattern::Expr(pat_expr) => {
-                            let Some(pat_hw) =
-                                self.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(builder))
-                            else {
-                                continue;
-                            };
-                            let Some(pat_bits) = eval_const_bits(&pat_hw.expr) else {
-                                self.emit_error(
+                            let pat_bits = if let Some(codes) = &decoded {
+                                codes[arm_index].clone()
+                            } else {
+                                let Some(pat_hw) =
+                                    self.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(builder))
+                                else {
+                                    continue;
+                                };
+                                let Some(pat_bits) = eval_const_bits(&pat_hw.expr) else {
+                                    self.emit_error(
                                     "elab_non_const_pattern",
                                     pat_expr.span(),
                                     "`case` pattern must evaluate to a compile-time bit constant.",
                                 );
-                                continue;
+                                    continue;
+                                };
+                                pat_bits
                             };
                             let mut arm_stmts = Vec::new();
                             let mut arm_comb_stmts = Vec::new();

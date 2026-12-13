@@ -64,6 +64,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
 pub(crate) fn top_level_symbol_kind(item: &TopLevelItem) -> SymbolKind {
     match item {
         TopLevelItem::Module(_) => SymbolKind::MODULE,
+        TopLevelItem::Binding(_) => SymbolKind::CONSTANT,
         TopLevelItem::Enum(_) => SymbolKind::ENUM,
         TopLevelItem::Interface(_) => SymbolKind::INTERFACE,
         TopLevelItem::Struct(_) | TopLevelItem::Union(_) => SymbolKind::STRUCT,
@@ -169,6 +170,7 @@ fn item_detail_and_children(item: &TopLevelItem) -> (Option<String>, Vec<ChildSy
             let p = format_param_list(&s.params);
             (!p.is_empty()).then_some(p)
         }
+        TopLevelItem::Binding(_) => Some("let".into()),
         TopLevelItem::Enum(e) => {
             for v in &e.variants {
                 push(

@@ -1191,6 +1191,8 @@ module SeqLocalBranch(t: Timing) {
     logic tmp2(t): Int(8);
     if c {
       tmp2 = a;
+    } else {
+      tmp2 = 0#8;
     };
     o2 = tmp2;
   }
@@ -1414,6 +1416,8 @@ module DeadBranchReg(clk: Clock) {
   seq clk {
     if !clk.hasReset {
       r = 5#8;
+    } else {
+      r = 6#8;
     };
   }
 }

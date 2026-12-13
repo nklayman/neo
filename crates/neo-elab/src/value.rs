@@ -538,6 +538,7 @@ pub enum BoolMethod {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwMethod {
+    Operation(neo_syntax::operations::Operation),
     CastTo,
     Repeat,
     ZExtend,
@@ -740,5 +741,17 @@ impl Scope {
             cur = frame.parent.as_deref();
         }
         None
+    }
+}
+
+impl ElabType {
+    pub(crate) fn receiver(&self) -> Option<neo_syntax::operations::Receiver> {
+        use neo_syntax::operations::Receiver;
+        match self {
+            Self::Bits(_) => Some(Receiver::Bits),
+            Self::Int(_) => Some(Receiver::Int),
+            Self::Array { .. } => Some(Receiver::Array),
+            _ => None,
+        }
     }
 }

@@ -15,6 +15,7 @@ pub struct DeclId(pub u32);
 /// Classification of a top-level declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeclKind {
+    Binding,
     Enum,
     Struct,
     Union,
@@ -261,6 +262,17 @@ impl AssignPath {
         }
     }
 
+    pub(crate) fn fields(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .filter_map(|s| match s {
+                AssignStep::Field(f) => Some(f.clone()),
+                AssignStep::TupleIndex(i) => Some(i.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn display_name(&self) -> String {
         let mut s = match &self.root {
             AssignRoot::Signal { name, .. } => name.clone(),
@@ -307,6 +319,8 @@ pub struct LogicValInfo {
     pub read_path: Option<AssignPath>,
     /// True if this value is a local `logic` declared inside a `seq` block (Q9: combinational wire).
     pub is_seq_local: bool,
+    /// Bit ranges in source order, retaining direction for chained projections.
+    pub(crate) bit_order: Option<Vec<(IntExpr, IntExpr)>>,
     /// True when produced by accessing a payload-less union/option variant so `U.A()` is also accepted.
     pub is_zero_payload_variant_ctor: bool,
     /// Known compile-time bit-pattern value (for enum variants, sized constants, bit-strings, etc.).
@@ -321,6 +335,7 @@ pub struct LogicValInfo {
 /// union (so a decision on its tag only depends on the tag).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtrlRead {
+    pub fields: Vec<String>,
     pub root: AssignRoot,
     pub guarded: bool,
     pub is_union: bool,
@@ -331,6 +346,8 @@ pub struct CtrlRead {
 pub enum RegResetDecision {
     /// `= v` (or `Reg(x, reset: v)`).
     Value,
+    /// Explicit payload-less variant. Only the tag is initialized.
+    ExplicitTag,
     /// `noreset`.
     NoReset,
     /// No annotation; the `@reset` variants of the type's unions are reset. `whole` is true when
@@ -357,6 +374,7 @@ impl LogicValInfo {
             assign_path: None,
             read_path: None,
             is_seq_local: false,
+            bit_order: None,
             is_zero_payload_variant_ctor: false,
             const_val: None,
             payload_reads: None,
@@ -370,6 +388,7 @@ impl LogicValInfo {
             assign_path: None,
             read_path: Some(path),
             is_seq_local: false,
+            bit_order: None,
             is_zero_payload_variant_ctor: false,
             const_val: None,
             payload_reads: None,
@@ -383,6 +402,7 @@ impl LogicValInfo {
             assign_path: None,
             read_path: None,
             is_seq_local: false,
+            bit_order: None,
             is_zero_payload_variant_ctor: false,
             const_val: Some(const_val),
             payload_reads: None,
@@ -396,6 +416,7 @@ impl LogicValInfo {
             assign_path: Some(path),
             read_path: None,
             is_seq_local: false,
+            bit_order: None,
             is_zero_payload_variant_ctor: false,
             const_val: None,
             payload_reads: None,
@@ -409,6 +430,7 @@ impl LogicValInfo {
             assign_path: None,
             read_path: None,
             is_seq_local: false,
+            bit_order: None,
             is_zero_payload_variant_ctor: true,
             const_val: None,
             payload_reads: None,
@@ -424,6 +446,7 @@ impl LogicValInfo {
 /// Built-in methods on `LogicVal` receivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueMethodKind {
+    Operation(neo_syntax::operations::Operation),
     CastTo,
     Repeat,
     ZExtend,
@@ -1168,6 +1191,18 @@ impl fmt::Display for LogicTy {
             Self::Array { elem, len } => write!(f, "Array({elem}, {len})"),
             Self::Generic(id) => write!(f, "T#{id}"),
             Self::Invalid => write!(f, "<invalid>"),
+        }
+    }
+}
+
+impl LogicTy {
+    pub(crate) fn receiver(&self) -> Option<neo_syntax::operations::Receiver> {
+        use neo_syntax::operations::Receiver;
+        match self {
+            Self::Bits(_) => Some(Receiver::Bits),
+            Self::Int(_) => Some(Receiver::Int),
+            Self::Array { .. } => Some(Receiver::Array),
+            _ => None,
         }
     }
 }
