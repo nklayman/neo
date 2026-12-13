@@ -45,7 +45,7 @@ assign {
 
 ## Single Assignment
 
-Every signal can be driven at most once in a module, whether by an initializer, `assign`, `comb`, `seq`, or `connect`. Different parts of one signal (struct fields, tuple elements, array elements, or bit slices) can be driven separately as long as they don't overlap. Driving the same bits twice is a compile-time error, and leaving a signal undriven is a warning (see [Modules](/guide/modules#undriven-signal-warnings)).
+Every signal can be driven at most once in a module, whether by an initializer, `assign`, `comb`, `seq`, or `connect`. Different parts of one signal (struct fields, tuple elements, array elements, or bit slices) can be driven separately as long as they don't overlap. Driving the same bits twice is a compile-time error, and leaving any bits undriven is also an error (see [Modules](/guide/modules#complete-assignments)).
 
 ## Combinational Blocks (`comb`)
 
@@ -95,7 +95,7 @@ Key `seq` rules:
 - **Branches may hold**: Unlike `comb`, an `if` inside `seq` can omit `else`, and different branches can assign different registers. A register that isn't assigned keeps its previous value.
 - **Clock domains are checked**: Reading or writing a signal on a different clock inside `seq c` is a compile-time error.
 
-A `logic` declared *inside* a `seq` block is a combinational temporary, not a register: it adds no cycle of delay, so you can name intermediate results without adding pipeline stages. If such a temporary is only assigned in some branches, it is `0` when no branch assigns it.
+A `logic` declared *inside* a `seq` block is a combinational temporary, not a register: it adds no cycle of delay, so you can name intermediate results without adding pipeline stages. A temporary needs an explicit value on every path that reaches its use. Missing branches are errors.
 
 ```neo
 seq t.clock {
@@ -135,7 +135,28 @@ Neo checks `case` expressions for completeness at compile time:
 
 - For `Enum` types, every variant must be handled unless a `_` wildcard arm is included.
 - For `Bits(w)` and `Int(w)` with a concrete width `w <= 8`, Neo checks whether all `2^w` values are covered. Wider or parameterized widths always need a `_` arm.
-- Duplicate patterns, a `_` arm when every value is already covered, and a `_` arm that isn't last produce warnings.
+- [Masked patterns](#masked-cases) use `?` for ignored bits. They must be disjoint and require a final `_`.
+- In an ordinary case, duplicate patterns, a `_` arm when every value is already covered, and a `_` arm that isn't last produce warnings.
+
+### Masked cases
+
+A `?` in a quoted `case` pattern ignores the corresponding input bit. A masked case accepts `Bits` or `Int` scrutinees. Each mask must match the scrutinee width and contain at most 128 characters drawn from `0`, `1` and `?`. The wildcard syntax is confined to patterns. Ordinary bit strings are still two-state.
+
+```neo
+@top module Decode(t: Timing) {
+  input op(t): Bits(4);
+  output kind(t): Int(2);
+} {
+  assign kind = case op {
+    "0??1" => 1#2,
+    "1?0?" => 2#2,
+    6#4 => 3#2,
+    _ => 0#2,
+  };
+}
+```
+
+For example, `"0101"` matches the first arm. Adding `5#4` as another arm would produce `overlapping_case_pattern`. All arms must be constant and mutually disjoint. Their order gives no priority. A final `_` is required even if the masks cover every value.
 
 ### `match` Expressions
 

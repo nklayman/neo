@@ -7,11 +7,11 @@ Neo checks your entire design, for every valid parameter value, before it genera
 `neo build` runs four stages:
 
 1. **Parse & resolve imports**: Neo reads your `neo.toml` manifest (if present), parses the entry file and any imported `.neo` files, and checks that there are no circular file imports.
-2. **Validation**: Every `enum`, `struct`, `union`, `interface`, and `module` is checked once for *all* valid parameter values. See [Static Validation](/language-reference/verification).
+2. **Validation**: Neo evaluates [file-level bindings](/guide/projects-and-imports#file-level-bindings) in source order. Every `enum`, `struct`, `union`, `interface`, and `module` is checked once for *all* valid parameter values. See [Static Validation](/language-reference/verification).
 3. **Specialization**: If there are no errors, Neo starts from your `@top` modules, substitutes concrete parameter values, creates one module per distinct set of parameters, and flattens composite types into bit vectors.
-4. **Output**: Neo emits the requested format: SystemVerilog, FIRRTL, JSON hardware IR, or ROHD wrapper stubs. See [Code Generation](/language-reference/code-generation).
+4. **Output**: Neo emits SystemVerilog, FIRRTL, Dyno-IR, JSON hardware IR, signal layout JSON or ROHD wrapper stubs. See [Code Generation](/language-reference/code-generation).
 
-`neo check` runs only stages 1 and 2.
+`neo check` runs only stages 1 and 2. [`neo test`](/guide/installation#neo-test) runs all four stages with SystemVerilog output, compiles the supplied bench with Icarus and runs it with `vvp`.
 
 ## Why Validate Symbolically First?
 

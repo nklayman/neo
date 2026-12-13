@@ -10,9 +10,20 @@ When validation passes with no errors, `neo build` specializes your parameterize
    - `Struct`, `Tuple`, and `Array` pack **LSB-first** (the first field, `.0`, or `[0]` starts at bit `0`).
    - `Union` and `Option(T)` pack as **`[data (MSB), tag (LSB)]`**.
    - Interface ports flatten into `<interface>_<field>` ports with matching directions.
-4. **Clock ports**: Each clock a module uses (in a `seq` block, a `Reg(...)`, or a submodule that uses it) becomes a clock input port: `clk` for a `clk: Clock` parameter and `t_clk` for the clock of a `t: Timing` parameter. Parameters whose clocks a `where` clause makes equal share one port, named after the first. Clock ports come first, in parameter order. Purely combinational modules get no clock port. Each instance's clock ports are connected to the caller's clocks for those parameters.
+4. **Clock ports**: Each clock a module uses (in a `seq` block, `Reg(...)`, `memory(...)`, `external(...)` or a submodule that uses it) becomes a clock input port: `clk` for a `clk: Clock` parameter and `t_clk` for the clock of a `t: Timing` parameter. Parameters whose clocks a `where` clause makes equal share one port, named after the first. Clock ports come first, in parameter order. Purely combinational modules get no clock port. Each instance's clock ports are connected to the caller's clocks for those parameters.
 5. **Reset ports and reset logic**: A clock with a reset gets a reset input port next to its clock port (`clk_rst`, active high; `@top` may declare `clk_rst_n`, active low, inverted at the port). Modules are specialized per reset kind of each clock. Reset registers go in their own `always_ff` with `if (rst)` (synchronous) or `posedge rst` in the sensitivity list (asynchronous); unreset registers on the same clock get a separate block. See [Registers & Resets](/language-reference/registers-and-resets#code-generation).
 6. **Zero-width signals**: `Bits(0)`, `Int(0)`, and other zero-width values are left out of the generated hardware.
+
+## Backend support
+
+| Feature | SystemVerilog | FIRRTL and Dyno |
+| --- | --- | --- |
+| Fixed projections, decoded register writes and vector or array operations | Supported | Lowered through shared IR |
+| Masked `case` | Disjoint comparisons | Disjoint comparisons |
+| `memory` and `external` modules | Supported | Rejected |
+| `assert`, `assume` and `cover` | Clocked statements omitted when `SYNTHESIS` is defined | Rejected |
+
+Files containing [memory or external modules](/language-reference/hardware-modules) or [clocked properties](/language-reference/verification#clocked-properties) can still be inspected with `--format ir` and `--format layout`. ROHD stubs describe the top-level ports. They rely on a separately compiled SystemVerilog design.
 
 ## Output Formats
 
@@ -20,7 +31,7 @@ When validation passes with no errors, `neo build` specializes your parameterize
 
 Emits clean, readable, synthesizable SystemVerilog (`.sv`):
 
-- Keeps the module hierarchy, port names, and local signal names (renaming only to avoid SystemVerilog keywords).
+- Preserves hierarchy and allocates unique, legal identifiers for modules, ports and local signals. Use the layout output to look up generated names.
 - Uses `assign`, `always_comb`, and `always_ff @(posedge <clk>)`.
 - Uses `$signed(...)` for signed comparisons and `>>>`.
 
@@ -58,7 +69,33 @@ See [Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing) for fu
 
 ### Hardware IR (`--format ir`)
 
-Writes the fully specialized hardware as JSON (`.neo.ir.json`), for custom analysis scripts and other tooling.
+Writes the fully specialized hardware as JSON (`.neo.ir.json`). Check the top-level `schema_version` before consuming this file. Version 4 records two additions to each module.
+
+- `implementation` identifies ordinary `Rtl`, an `External` definition or a `Memory` description with a clock, depth, word width, port counts, read mode and optional initial word.
+- `properties` records the check kind, predicate and clock signal IDs, optional reset, message and source location. The field is omitted when the module has no properties.
+
+### Signal layout (`--format layout`)
+
+Use the layout file to interpret packed waveform values or connect a testbench. It lists nonzero-width signals in each specialized module, including internal signals.
+
+```bash
+neo build examples/advanced/processor --format layout --out layout.json
+```
+
+The JSON array includes this entry for the default eight-slot processor.
+
+```json
+{
+  "module": "Top",
+  "signal": "pipe_result",
+  "fields": [
+    { "path": "pipe_result.tag", "lo": 0, "width": 3 },
+    { "path": "pipe_result.value", "lo": 3, "width": 32 }
+  ]
+}
+```
+
+`module` and `signal` use generated identifiers. Each `path` uses the IR signal name followed by field names, tuple positions or array indices. Bit offsets start at zero at the least significant end. The inclusive high bit is `lo + width - 1`, so the product occupies bits 34 through 3. A union's `.tag` and variant payloads appear separately. Alternative payloads overlap, so inspect the tag before interpreting one.
 
 ### ROHD Stubs (`--format rohd-stub`)
 

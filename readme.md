@@ -14,6 +14,25 @@ cargo test --workspace
 cargo build --release --bin neo
 ```
 
+## Processor example
+
+The [32-bit processor](examples/advanced/processor/src/main.neo) uses register renaming, two issue ports, a reorder buffer and in-order retirement. The [guide](docs/guide/processor.md) explains the instruction set, decoded writes, memory and verification flow. Incomplete drivers are compile errors. Use `array[i]` for compile-time selection and `array.select(address)` or `array.write(address, value)` for hardware addresses.
+
+```bash
+cargo build --bin neo
+target/debug/neo test examples/advanced/processor --tb examples/advanced/processor/tb.sv
+python3 scripts/check-processor.py 4 6 8 16
+```
+
+Simulation uses Icarus Verilog. The size sweep also requires Verilator and Yosys.
+
+## Language and tool updates
+
+- [Complete assignment](docs/guide/modules.md#complete-assignments) is mandatory. The checker reports missing leaves and follows [reset dependencies](docs/language-reference/registers-and-resets.md) across module connections.
+- [File-level bindings](docs/guide/projects-and-imports.md#file-level-bindings) share widths, options and types. [Masked cases](docs/guide/logic-values.md#masked-cases) decode disjoint instruction patterns.
+- [Vector and arithmetic methods](docs/guide/bits-and-int.md) and [array operations](docs/guide/arrays-and-tuples.md) cover selection, arbitration, indexing and reductions.
+- [Memory, external modules](docs/language-reference/hardware-modules.md) and [clocked properties](docs/language-reference/verification.md#clocked-properties) require the SystemVerilog backend. [Hardware IR version 4 and layout JSON](docs/language-reference/code-generation.md) expose implementation metadata and packed offsets.
+
 ## Usage
 ```bash
 # Scaffold a new Neo project (neo.toml + src/main.neo)
@@ -30,6 +49,10 @@ cargo run --bin neo -- build examples/simple/imports/src/main.neo --format firrt
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format dyno
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format ir
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --format rohd-stub
+
+# Inspect packed signals or run a self-checking SystemVerilog bench
+cargo run --bin neo -- build examples/advanced/processor --format layout --out layout.json
+cargo run --bin neo -- test examples/advanced/processor --tb examples/advanced/processor/tb.sv
 
 # Override @top selection or tune Z3 solver limits
 cargo run --bin neo -- build examples/simple/imports/src/main.neo --top Top --z3-timeout 5000

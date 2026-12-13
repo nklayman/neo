@@ -21,7 +21,7 @@ When you pass a single file instead (`neo check path/to/file.neo`), Neo looks fo
 
 ## Visibility: `pub` and `pub import`
 
-Declarations (`enum`, `struct`, `union`, `interface`, `module`) are **private to their file** unless marked `pub`:
+Declarations (`let`, `enum`, `struct`, `union`, `interface`, `module`) are **private to their file** unless marked `pub`:
 
 ```neo
 // src/types.neo
@@ -47,6 +47,39 @@ Importing a private declaration is an error. To re-export something you imported
 // src/reexport.neo
 pub import types::Pair as ReexportedPair;
 ```
+
+## File-level bindings
+
+Use a file-level `let` to share a compile-time integer, boolean or logic type. The initializer must evaluate to `UInt`, `Bool` or `LogicType`. A bare `32` is a `UInt`. A sized `32#8` is a hardware value and cannot initialize a file-level binding.
+
+```neo
+// src/config.neo
+let WordBytes = 4;
+pub let Word = Int(8 * WordBytes);
+pub let Entries = 6;
+pub let Forward = true;
+```
+
+```neo
+// src/main.neo
+import config::{Word, Entries as N, Forward};
+
+@top module Read(t: Timing) {
+  input rows(t): Array(Word, N);
+  input address(t): Bits(clog2(N));
+  input bypass(t): Word;
+  input hit(t);
+  output data(t): Word;
+} {
+  if Forward {
+    assign data = if hit { bypass } else { rows.select(address) };
+  } else {
+    assign data = rows.select(address);
+  }
+}
+```
+
+Bindings are evaluated in source order in the declaring file. Put dependencies such as `WordBytes` before the binding that uses them. An imported type alias keeps its definition even when the importing file has a different local name for the width. The usual visibility, renaming and re-export rules apply.
 
 ## Import Syntax & Path Resolution
 
@@ -78,7 +111,7 @@ import super::common::{Word, Byte};
 - **Sibling-relative** (`self::foo::Item`): Resolves to `<current_file_dir>/foo.neo`.
 - **Parent-relative** (`super::...::foo::Item`): Moves up one directory per leading `super::` from `<current_file_dir>`, then resolves `foo.neo`.
 - Import paths can't reach outside `<root>` (e.g., with too many `super::` segments).
-- Files can't import each other in a cycle. Within one file, declarations can be used before they are defined.
+- Files can't import each other in a cycle. Within a file, module bodies can refer to later declarations. File-level binding initializers see imports and earlier declarations.
 
 ## Example Layout
 

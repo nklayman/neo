@@ -50,6 +50,7 @@ export default defineConfig({
             { text: 'Parameterization', link: '/guide/parameterization' },
             { text: 'Interfaces & Decoupled', link: '/guide/decoupled' },
             { text: 'Projects & Imports', link: '/guide/projects-and-imports' },
+            { text: 'Out-of-Order Processor', link: '/guide/processor' },
           ]
         },
       ],
@@ -64,6 +65,7 @@ export default defineConfig({
             { text: 'Code Generation', link: '/language-reference/code-generation' },
             { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
             { text: 'Registers & Resets', link: '/language-reference/registers-and-resets' },
+            { text: 'Memory & External Modules', link: '/language-reference/hardware-modules' },
           ]
         },
         {

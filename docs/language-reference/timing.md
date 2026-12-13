@@ -151,7 +151,7 @@ Each clock a module actually uses becomes an input port of the generated hardwar
 - A `clk: Clock` parameter becomes port `clk`.
 - The clock of timing parameter `t` becomes port `t_clk`.
 - Parameters whose clocks a `where` clause makes equal share one port, named after the first of them.
-- A clock becomes a port only if the module uses it: in a `seq` block, in a `Reg`, or by passing it to a submodule that uses it. A purely combinational module has no clock ports.
+- A clock becomes a port when a `seq` block, `Reg`, `memory` or child module uses it, or when an [external module](/language-reference/hardware-modules#external-modules) explicitly requests it. A purely combinational module has no clock ports.
 - A generated name that collides with a port of the module is a compile-time error (`clock_port_collision`), whether or not the clock is used.
 
 At each instantiation, Neo connects each clock port to the caller's clock. `@top` modules may take `Timing` and `Clock` parameters; their clocks become top-level ports the same way.

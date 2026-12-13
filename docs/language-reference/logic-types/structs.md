@@ -24,7 +24,7 @@ Fields are packed tightly in declaration order from **LSB to MSB**:
 
 ## Rules
 
-- **Field access & partial assignment**: Individual fields can be read or assigned independently (`s.field = ...`), as long as no field is driven twice. Leaving a field undriven triggers a warning.
+- **Field access & partial assignment**: Individual fields can be read or assigned independently (`s.field = ...`), as long as no field is driven twice. Leaving a field undriven is an error.
 - **Struct literals**: Both explicit `MyStruct.{ a: x, b: y }` and inferred `.{ a: x, b: y }` (plus field punning `.{ a, b }`) must specify every declared field exactly once. The literal combines the timings of all its fields.
 - **Getters (`get`)**:
   - Inside a getter body, `this` (of the struct type), all fields, and sibling getters are in scope.

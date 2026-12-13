@@ -24,7 +24,7 @@ Note on bit selection: selecting more than 1 bit from an `Int` produces `Int(res
 
 ## Methods
 
-`Int(w)` supports all `Bits(w)` methods (`.asInt()`, `.zextend(w2)` -> `Int(w2)`, `.repeat(n)` -> `Int(w * n)`, `.castTo(T)`) plus:
+`Int(w)` supports the [vector methods](/language-reference/logic-types/bits#methods), including priority encoding and hardware selection. Zero extension, repetition and truncation preserve the `Int` type family. The following methods also apply to integers.
 
 - `x.sextend(w2: UInt)` -> `Int(w2)`: Sign-extends `x` to width `w2` (requires `w >= 1` and `w2 >= w`).
 - `x.slt(other: Int(w))` -> `Bits(1)`: Signed less-than comparison (requires `w >= 1`).
@@ -33,3 +33,16 @@ Note on bit selection: selecting more than 1 bit from an `Int` produces `Int(res
 - `x.sgte(other: Int(w))` -> `Bits(1)`: Signed greater-than-or-equal comparison (requires `w >= 1`).
 
 All comparison methods combine the timings of `x` and `other`.
+
+## Widening and signed arithmetic
+
+Both operands must be `Int(w)` with the same positive width. The result combines the operand timings.
+
+| Expression | Result | Semantics |
+| --- | --- | --- |
+| `a.wideAdd(b)` | `Int(w + 1)` | Add zero-extended operands, retaining the carry. |
+| `a.fullMul(b)` | `Int(2 * w)` | Return the full unsigned product. |
+| `a.sdiv(b)` | `Int(w)` | Interpret both inputs as two's complement and round the quotient toward zero. |
+| `a.srem(b)` | `Int(w)` | Return the remainder with the dividend's sign, or zero for exact division. |
+
+For 8-bit operands, `0xFF#8` represents 255 in the widening operations and −1 in the signed operations. Signed overflow wraps to the result width. The most negative value divided by −1 therefore returns the same bit pattern. Neo rejects a known zero divisor. Give a dynamic zero divisor an explicit architectural result, as in `if b == 0#8 { 0#8 } else { a.sdiv(b) }`.

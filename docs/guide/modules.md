@@ -69,11 +69,33 @@ Each clock a module uses becomes a clock input port of the generated module (`t_
 
 A submodule runs on the clocks its caller passes: `mod s = Adder(32, Timing(fast_clk))` clocks all of `s`'s registers with `fast_clk`. See [Timing & Clock Domains](/language-reference/timing#instantiating-modules-on-a-clock).
 
-## Undriven Signal Warnings
+## Complete assignments
 
-Neo warns when something in a module is left undriven:
+Every nonempty output, register, local signal, assignable interface field and child input needs a complete driver. A reset value alone does not drive a register. A missing driver is an error, including when only one bit or array element is missing. For parameterized designs the checker proves coverage for every allowed configuration.
 
-- A module `output` port is never assigned.
-- An assignable field on a module interface is never assigned or connected via `connect(...)`.
-- An input port or assignable interface field on a submodule is never driven.
-- A local `logic` signal declared without an initializer is never assigned.
+You may split a value across disjoint assignments. Every combinational branch must cover the same locations. A sequential branch can hold an entire register by skipping its update. If two branches update it, they must cover the same locations. Write an explicit feedback expression to keep part of a dynamic register, or use the [decoded array write](/guide/arrays-and-tuples#decoded-register-writes) for a selected row. There is no implicit fill or last assignment priority.
+
+### Keeping part of a register
+
+A missing `else` can enable a register update. When a branch replaces only some bits of a value written in full by another branch, explicitly supply the rest. This example uses the current low byte on the feedback path. The register uses `Dynamic(clk)` because its value can feed the next cycle.
+
+```neo
+@top module Update(clk: Clock(reset: sync)) {
+  input enable(Dynamic(clk));
+  input replace_all(Dynamic(clk));
+  input incoming(Dynamic(clk)): Bits(16);
+  output reg word(Dynamic(clk)): Bits(16) = 0;
+} {
+  seq clk {
+    if enable {
+      if replace_all {
+        word = incoming;
+      } else {
+        word = incoming{15:8} ## word{7:0};
+      };
+    };
+  }
+}
+```
+
+If `enable` is low, the entire register holds. An assignment to `word{15:8}` alone in the inner `else` would leave the two branches with different coverage. A default assignment followed by an override would drive the same bits twice.

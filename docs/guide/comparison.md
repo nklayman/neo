@@ -5,7 +5,7 @@ Neo borrows ideas from modern software languages, embedded HDLs, and timing-chec
 ## Neo vs. SystemVerilog
 
 - **Parameter validation up front**: SystemVerilog `parameter` bugs often only show up when a specific instantiation is elaborated or simulated. Neo checks a parameterized module for every valid parameter value before any instantiation.
-- **Safe, latch-free RTL**: Neo has no `x`/`z` values, allows each signal to be driven only once, requires every branch of a `comb` block to assign the same signals, checks `match`/`case` exhaustiveness, and warns about undriven signals.
+- **Safe, latch-free RTL**: Neo has no `x`/`z` values, allows each signal to be driven only once, requires every branch of a `comb` block to assign the same signals, checks `match`/`case` exhaustiveness, and rejects undriven and partially driven signals.
 - **Cycle timing & clock-domain safety**: Neo tracks signal cycle offsets and clock domains directly in the language, catching pipeline off-by-one bugs and accidental clock-domain crossings at compile time.
 - **Clean interop**: Neo emits readable SystemVerilog with preserved module and signal names, so existing simulation, synthesis, and verification flows work without friction.
 

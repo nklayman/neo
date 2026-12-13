@@ -102,6 +102,32 @@ logic packed(t): Bits(4) = val{1, 5:3};  // Concatenates bit 1 (MSB) with bits 5
 
 All bit indices are verified at compile time to stay within `[0, width - 1]`. Bit selections can also appear on the left-hand side of assignments to drive disjoint bit slices of a wire.
 
+## Picking a ready lane
+
+Use `firstOne` when the next operation needs a grant mask, and `priorityEncode` when it needs an index. An empty request produces a zero grant and an invalid index, keeping a request for lane zero distinguishable from an idle cycle.
+
+```neo
+@top module Pick(t: Timing) {
+  input ready(t): Bits(4);
+  input lanes(t): Array(Int(8), 4);
+  output count(t): Int(3);
+  output selected(t): Option(Bits(2));
+  output value(t): Int(8);
+} {
+  assign count = ready.popCount();
+  assign selected = ready.priorityEncode();
+  assign value = lanes.selectOneHot(ready.firstOne());
+}
+```
+
+For `ready = "1100"` the count is two, the selected index is `.Valid("10")`, and `value` comes from lane 2. Decode a two-bit index back into a four-bit mask with `idx.oneHot(4)`.
+
+## Choosing widths
+
+Fixed projections use braces. A hardware position needs a selector such as `word.selectBit(offset)` or `word.selectSlice(offset, 8)`. The latter returns eight bits and fills any positions above the word with zeros.
+
+For two `Int(8)` values, `a + b` returns eight bits, `a.wideAdd(b)` returns nine, and `a.fullMul(b)` returns sixteen. Use `product.truncate(8)` to discard the high byte explicitly. For two's-complement division use `a.sdiv(b)` and `a.srem(b)`. See [signed arithmetic](/language-reference/logic-types/int#widening-and-signed-arithmetic) for rounding and overflow.
+
 ## Methods and Type Width
 
 - `x.asInt()`: Reinterprets a `Bits(w)` (or `Int(w)`) as `Int(w)`.

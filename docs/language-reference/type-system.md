@@ -7,6 +7,8 @@ Neo has a two-level type system:
 
 ## Compile-Time Types
 
+File-level `let` bindings support `UInt`, `Bool` and `LogicType`. Use [`pub let`](/guide/projects-and-imports#file-level-bindings) to export them. Clock, timing, function and hardware values stay local to the declarations that use them.
+
 ### `UInt`
 
 Unbounded non-negative compile-time integer (`>= 0`):

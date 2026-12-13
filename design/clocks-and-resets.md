@@ -283,9 +283,9 @@ logic sum(t): Int(8) = a + b;                // always a wire, wherever declared
 
 ### 6.2 Reset values
 
-- `= v` means "when this clock's reset is active, this register becomes `v`". On a clock with no reset, it has no effect.
+- `= v` means "when this clock's reset is active, this register becomes `v`". On a clock proven to have no reset, it has no effect and triggers an `ineffective_reset` warning.
 - `v` must be a constant of the register's type. `0` is accepted for any type and means all-zero bits.
-- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the tag bits are reset. The payload can only be read through `match` on a `Valid`-like variant, which requires a later write, so its power-up contents are never observed. This also avoids reset logic on wide payloads. A struct reset value applies this rule to each of its union-typed fields.
+- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the tag bits are reset. A payload read through a `match` on a `Valid`-like variant requires a later write. A raw control decision on the payload bits requires a full reset or an explicit `noreset`. This also avoids reset logic on wide payloads. A struct reset value applies this rule to each of its union-typed fields.
 
 ### 6.3 Default reset variants (`@reset`)
 
@@ -313,7 +313,7 @@ reg req(t + 1): MemReq(16);   // resets to .Idle (tag bits only)
 After default reset variants (§6.3) are applied, a register that still has neither a reset value nor `noreset` is an error when either of these holds:
 
 1. **Its type contains state:** an enum, or a union with no `@reset` variant, that is not inside another union's payload.
-2. **Its value reaches a control decision** in the module: the condition of an `if` or `?:`, the scrutinee of a `case` or `match`, or the tag of a value that is matched. This is followed through wires and other registers.
+2. **Its value reaches a control decision** such as a conditional, a case pattern, a matched tag, a hardware address or a selection mask. The checker follows these dependencies through wires, registers, function arguments, module ports and interface connections.
 
 Reads through a `match` on a reset tag are guarded and don't count. In `match stage { Valid(x) => case x.op { ... } }`, `op` is not flagged, because `stage` resets to `.Invalid` by default.
 
@@ -333,7 +333,7 @@ Every other register (datapath values) needs no annotation and is not reset.
 - Synchronous reset: `always_ff @(posedge clk) if (rst) ... else ...`.
 - Asynchronous reset: `always_ff @(posedge clk or posedge rst)`.
 - Active-low resets are inverted at the port.
-- Each clock with a reset gets a reset port next to its clock port: `<clock port>_rst` (active high) below `@top`, and `_rst` or `_rst_n` at `@top`. It is created only if a register on that clock is reset, and its name is reserved for the collision check of §2.5.
+- Each clock with a reset gets a reset port next to its clock port: `<clock port>_rst` (active high) below `@top`, and `_rst` or `_rst_n` at `@top`. A reset register, a clocked property or a child module can require this port. Its name is reserved for the collision check of §2.5.
 - A module is specialized per reset kind of each clock parameter (e.g. `Counter_sync`, `Counter_async`), since the generated registers differ.
 - `@top` timing parameters carry no reset.
 - Registers without reset are emitted in a separate `always_ff` from reset registers on the same clock, so data registers don't pick up the reset in their sensitivity list or logic.
@@ -407,17 +407,15 @@ Neo guarantees:
 
 - Every register runs on a named clock.
 - Every crossing between clocks is on a proven shared edge, synchronous but untimed (into a `Dynamic` target), or through `Synchronize`.
-- Every register whose type holds state, or that controls a decision in its module, has a reset value (explicit, or its type's `@reset` variant) or an explicit `noreset`.
-- Union and `Option` payloads are never read before they are written.
+- Every register whose type holds state, or that controls a decision, has a reset value (explicit, or its type's `@reset` variant) or an explicit `noreset`.
+- Matching a reset tag guards access to a union or `Option` payload.
 - Every derived or attached reset is synchronized to its clock.
 
 Known gaps:
 
 - **Data-only registers.** An unreset register that only flows into data (an accumulator, a checksum) is not flagged. Its value is wrong after power-up, but it never reaches a decision.
-- **Module outputs.** The control-flow check stops at module boundaries. A plain `Bits(1)` register driving an output port used as a valid bit by the parent isn't flagged. Using `Option` (caught by type) avoids this.
+- **External modules.** The checker cannot follow reset dependencies through an implementation supplied separately in SystemVerilog.
 - **`noreset` and trusted clock relationships** (§4.4) are unchecked assertions.
-- **Reinterpreting a union's bits.** `castTo` on a union register exposes its payload outside a `match`; a decision on those bits is satisfied by the default tag-only reset.
-- **Index expressions** (`arr[i]`, `arr.select(i)`) are not counted as control decisions by §6.4.
 - **Electrical timing** is out of scope.
 
 ## 9. Open questions and TODOs

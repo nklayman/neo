@@ -6,7 +6,7 @@ Neo is a standalone hardware description language (HDL) for writing safe, parame
 
 - **Validate parameterized designs up front**: Parameterized modules, structs, unions, and interfaces are checked against all parameter values that satisfy their constraints. Bit-width mismatches, underflows, division by zero, and out-of-bounds slices are reported where the declaration is written, not where it happens to be instantiated.
 - **Cycle-accurate timing & clock-domain safety**: Signals carry cycle timing and clock-domain information, catching pipeline misalignment and accidental clock-domain crossings (CDC) at compile time.
-- **Safe, latch-free RTL by default**: Neo uses 2-state logic (no unknown or high-impedance states), enforces single assignment and exhaustive pattern matching, prevents accidental latches in combinational blocks, and warns about undriven signals and outputs.
+- **Safe, latch-free RTL by default**: Neo uses 2-state logic (no unknown or high-impedance states), enforces single assignment and exhaustive pattern matching, prevents accidental latches in combinational blocks, and rejects undriven and partially driven signals and outputs.
 - **Clean hardware output**: Compile validated designs to readable **SystemVerilog** or **FIRRTL**, or generate **ROHD** wrapper stubs for Dart-based testbenches.
 - **Built-in editor support**: The `neo` CLI includes a language server, so errors show up in your editor as you type.
 
@@ -37,3 +37,5 @@ neo build main.neo --format sv --out PipelinedAdd.sv
 - Walk through the language starting with [Modules](/guide/modules) and [Logic Values & Control Flow](/guide/logic-values).
 - Coming from another HDL? See [Comparison With Other HDLs](/guide/comparison).
 - Look up exact rules and bit layouts in the [Language Reference](/language-reference/).
+
+- Run the [out-of-order processor](/guide/processor) against its sequential reference model.

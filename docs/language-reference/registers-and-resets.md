@@ -57,9 +57,9 @@ A clock domain is a clock plus an optional reset. Modules never take separate re
 
 ## Reset Values
 
-- `= v` means "while this clock's reset is active, this register becomes `v`". On a clock with no reset, it has no effect.
+- `= v` means "while this clock's reset is active, this register becomes `v`". A reset value on a clock known to have no reset has no effect and produces a warning.
 - `v` must be a constant of the register's type. `0` is accepted for any type and means all-zero bits.
-- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the union's tag bits are reset. Its payload can only be read through a `match` on a variant that holds one, which requires a later write, so its power-up contents are never observed through `match`. A struct literal reset value applies this rule to each of its union-typed fields.
+- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the union's tag bits are reset. A `match` can access the payload only after a later write selects a variant with data. A raw `castTo` exposes all bits, including any uninitialized payload. A struct literal reset value applies this rule to each of its union-typed fields.
 
 ## Default Reset Variants (`@reset`)
 
@@ -85,7 +85,11 @@ reg req(t + 1): MemReq(16);   // resets to .Idle (tag bits only)
 After default reset variants are applied, a register that has neither a reset value nor `noreset` is an error when either of these holds:
 
 1. **Its type holds state** (`unreset_state_register`): an enum, or a union with no `@reset` variant, that isn't inside another union's payload.
-2. **Its value reaches a control decision** in the module (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, or the scrutinee of a `match`. This is followed through wires, other registers, logic function arguments, and `Reg(...)`.
+2. **Its value reaches a control decision** (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, the scrutinee of a `match`, or a dynamic address or select mask. The checker follows wires, registers, logic function arguments, module ports and interface connections.
+
+The address check applies to `select`, `write`, `selectBit` and `selectSlice`. It also covers the index decoded by `oneHot`, the mask passed to `selectOneHot`, and the address and byte-enable inputs of a [memory](/language-reference/hardware-modules#memory). A compile-time `arr[i]` has no address register to trace.
+
+For example, if a child module exports an unreset register as `child.index` and its parent reads `rows.select(child.index)`, the checker points to the child's register and the parent's selection. The check also works in the other direction when a parent supplies a control input to a child. A reset annotation on a clock proven to lack reset produces `ineffective_reset`. Use `where clk.hasReset` for modules that rely on initialization.
 
 Reads of a `match` payload binding are guarded by the match on the tag, so they don't require the matched register itself to be reset beyond its tag. Neo still follows the payload back to whatever was written into it:
 
@@ -124,7 +128,7 @@ Every other register (datapath values) needs no annotation and is not reset.
 
 ## Code Generation
 
-- Each clock that has a reset gets a reset input port next to its clock port: `clk_rst` below `@top` (active high), and `clk_rst` or `clk_rst_n` at `@top` as declared. Active-low resets are inverted at the `@top` port. A reset port is only created if some register on that clock is reset.
+- Each clock that has a reset gets a reset input port next to its clock port: `clk_rst` below `@top` (active high), and `clk_rst` or `clk_rst_n` at `@top` as declared. Active-low resets are inverted at the `@top` port. Neo creates the port when a register, a [clocked property](/language-reference/verification#clocked-properties) or a child module needs the reset.
 - A module is specialized for the reset kind of each of its clocks, since the generated registers differ (for example `Counter_sync` and `Counter_async`).
 - Synchronous reset: `always_ff @(posedge clk) if (clk_rst) ... else ...`.
 - Asynchronous reset: `always_ff @(posedge clk or posedge clk_rst)`. FIRRTL output uses `regreset` with an `AsyncReset`.
@@ -136,12 +140,12 @@ Every other register (datapath values) needs no annotation and is not reset.
 Neo guarantees:
 
 - Every register runs on a named clock.
-- Every register whose type holds state, or whose value reaches a decision in its module, has a reset value (explicit, or its type's `@reset` variant) or an explicit `noreset`.
+- Every register whose type holds state, or whose value reaches a decision, has a reset value (explicit, or its type's `@reset` variant) or an explicit `noreset`.
 
 Known gaps:
 
 - **Data-only registers.** An unreset register that only flows into data (an accumulator, a checksum) is not flagged. Its value is wrong after power-up, but it never reaches a decision.
-- **Module outputs.** The control-flow check stops at module boundaries. A plain `Bits(1)` register driving an output port used as a valid bit by the parent isn't flagged. Using `Option` (caught by type) avoids this.
-- **Reinterpreting a union's bits.** `castTo` on a union register exposes its payload outside a `match`. A decision on those bits is satisfied by the union's default tag-only reset, so the payload may still be unwritten.
-- **Index expressions.** Array indices (`arr[i]`, `arr.select(i)`) are not counted as control decisions.
+- **Union payloads.** A default tag reset permits a match on the tag. A raw decision on the reinterpreted bits of a tag-only register needs a full reset, such as `= 0`. Prefer guarded payload access through `match`.
+- **Aggregate flow.** The checker distinguishes field projections. Computed aggregate values and array indices may conservatively combine multiple sources.
+- **External modules.** Neo cannot inspect the implementation behind an external port.
 - **`noreset`** is an unchecked assertion.

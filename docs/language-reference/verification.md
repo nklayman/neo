@@ -35,7 +35,7 @@ Neo does not check that a module computes the right result. Use simulation or fo
 
 - Each hardware location (whole signal, struct field, tuple element, array element, or bit slice) may be assigned at most once. For parameterized array indices and bit slices, Neo verifies that multiple assignments are disjoint.
 - Inside `comb` blocks, every branch of an `if`, `case`, or `match` must assign exactly the same set of targets, an `if` that assigns anything must have an `else`, and a signal can't be read before it is assigned later in the same block.
-- Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value). A `logic` declared inside `seq` is a combinational temporary and is `0` on paths that don't assign it.
+- Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value). A `logic` declared inside `seq` is a combinational temporary and requires complete assignment in every branch. Branches that write the same register must cover the same locations.
 - `assign`, `comb`, and `seq` blocks can't be nested inside one another.
 - A logic function must list every outer signal it drives in `#[...]`; listing a signal it never drives is a warning.
 
@@ -51,7 +51,7 @@ Neo does not check that a module computes the right result. Use simulation or fo
 ### 5a. Registers & Resets
 
 - Only registers (`reg`, `output reg`) are assigned in `seq`, and registers are only assigned in `seq` on their own clock.
-- A register whose type holds state (an enum, or a union with no `@reset` variant) or whose value reaches an `if`/`?:`/`case`/`match` decision in its module must have a reset value or `noreset`.
+- A register whose type holds state (an enum, or a union with no `@reset` variant) or whose value reaches an `if`/`?:`/`case`/`match` decision or hardware address, including through a module connection, must have a reset value or `noreset`.
 - Reset values must be constants of the register's type; resets are only declared on `@top` clocks, and `where clk.hasReset` is checked at every instantiation.
 
 See [Registers & Resets](/language-reference/registers-and-resets) for the exact rules and their known gaps.
@@ -60,21 +60,47 @@ See [Registers & Resets](/language-reference/registers-and-resets) for the exact
 
 - `match` on a `union` or `Option(T)` requires every variant to be covered unless a `_` wildcard is present, rejects duplicate variant arms and multiple wildcards, and checks that payload-less variants don't bind a payload variable.
 - `case` on an `Enum`, `Bits(w)`, or `Int(w)` checks full coverage (all enum variants, or all `2^w` values when `w <= 8`; wider or parameterized widths require `_`).
-- Duplicate patterns, unreachable `_` arms (when all values are already covered), and `_` arms placed before the final arm produce warnings.
+- [Masked cases](/guide/logic-values#masked-cases) require constant, disjoint patterns and a final wildcard. Exact values are checked against every mask.
+- In ordinary cases, duplicate patterns, unreachable `_` arms (when all values are already covered), and `_` arms placed before the final arm produce warnings.
 
-### 7. Undriven Signal Warnings
+### 7. Complete drivers
 
-Neo warns if any of the following are never driven:
-
-- A module `output` port is never assigned.
-- An assignable field on a module interface is neither assigned nor connected via `connect(...)`.
-- An input port or assignable interface field on a submodule is never driven.
-- A local `logic` signal declared without an initializer is never assigned.
+[Complete assignment](/guide/modules#complete-assignments) is mandatory. A wholly missing driver reports an `undriven_*` error. Missing fields, elements or bits report `incomplete_assignment` with an uncovered path when available. Zero-width values need no driver. There is no warning flag that permits partial assignments.
 
 ### 8. Interfaces & Visibility
 
 - `connect(a, b)` checks that both sides are the same interface with the same parameter values, have compatible directions, are in the same clock domain, and haven't already been driven.
 - Imports enforce `pub` visibility, check that imported names exist, reject duplicate declarations, and forbid circular file imports.
+
+## Clocked properties
+
+Use `assert`, `assume` and `cover` as statements inside `seq`. Each takes a one-bit condition on the block's clock and a quoted message. Neo checks the arguments and clock domain when compiling. A simulator or verification tool evaluates the condition on the rising edge, before register updates become visible.
+
+```neo
+@top module Guard(clk: Clock(reset: sync)) {
+  input valid(Dynamic(clk));
+  input requests(Dynamic(clk)): Bits(4);
+  input grant(Dynamic(clk)): Bits(4);
+} {
+  seq clk {
+    if valid {
+      assume(requests != 0#4, "a valid cycle has a request");
+      assert(grant == requests.firstOne(), "wrong priority grant");
+      cover(requests.popCount() > 1#3, "competing requests");
+    };
+  }
+}
+```
+
+| Statement | Meaning when its enclosing branch runs |
+| --- | --- |
+| `assert(cond, "message")` | Require `cond`. A failed assertion calls `$fatal` with the Neo file, line, column and message. |
+| `assume(cond, "message")` | State a constraint on the environment. The generated SystemVerilog uses an immediate `assume`. |
+| `cover(cond, "message")` | Mark a condition of interest. The generated SystemVerilog uses an immediate `cover`. |
+
+An inactive branch satisfies assertions and assumptions and never counts as a cover hit. Properties are disabled while the clock's reset is active. The IR preserves all three messages. SystemVerilog includes the message in the assertion failure and leaves assumption and coverage reporting to the tool.
+
+[`neo test`](/guide/installation#neo-test) runs a simulation. Passing a run only checks the exercised inputs and cycles. Define `SYNTHESIS` in your SystemVerilog flow to exclude the property checks. FIRRTL and Dyno reject designs containing properties.
 
 ## Solver Limits
 

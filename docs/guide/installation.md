@@ -94,6 +94,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 | `sim` | `.sim.hpp` | Self-contained C++20 compiled hardware simulator |
 | `rust-test` | `.sim.rs` | Type-safe Rust hardware types and `neo-test` DUT bindings |
 | `ir` | `.neo.ir.json` | Concrete hardware IR in JSON format |
+| `layout` | `.layout.json` | [Generated signal names and packed leaf paths, offsets and widths](/language-reference/code-generation#signal-layout-format-layout) |
 | `rohd-stub` | `.rohd.dart` | Dart wrapper stubs for integrating with ROHD |
 
 - `--out <path>`: Write output to a file, or into a directory (an existing directory, or any path ending in `/`) using a file named after the top module. Without `--out`, output goes to `stdout`.
@@ -154,6 +155,16 @@ neo wave trace.neowave --to-vcd trace.vcd
 
 See [Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing) for details on `.neowave`, VS Code live debugging, and `neo-test`.
 
+### `neo test`
+
+Compile a design to SystemVerilog and run a self-checking bench with Icarus Verilog. Install `iverilog` and `vvp` on your path.
+
+```bash
+neo test examples/advanced/processor --tb examples/advanced/processor/tb.sv
+```
+
+Use `neo test [path] --tb <source.sv> [--tb <more.sv>] [--bench <root>] [--top <module>]`. The path defaults to the current project. All `neo check` options are available. Repeat `--tb` for additional sources such as [external module definitions](/language-reference/hardware-modules#external-modules). The simulation root defaults to `tb`. Use `--bench` to change it and `--top` to select a Neo module. Compiler and simulation failures produce a nonzero exit status. Use `$fatal` or a [clocked assertion](/language-reference/verification#clocked-properties) to fail a self-checking bench. Include a cycle limit when the design can stall. Neo removes its temporary compiler and simulation outputs at the end of the run.
+
 ### `neo lsp`
 
 Start Neo's language server (over stdio) for editor integration:
@@ -169,4 +180,4 @@ The VS Code extension starts `neo lsp` automatically and also ships with a built
 - Go to definition
 - Find all references
 - Document outline
-- Context-aware completions
+- Context-aware completions and signature help for vector and collection methods. Register arrays offer `write(idx, value)` for use in `seq`. The checker suggests `select` or `write` if a hardware address appears in brackets.
