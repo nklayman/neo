@@ -6,3 +6,5 @@ pub use cli::{
     run_cli,
 };
 pub use neo_lsp::{run_lsp_io, run_lsp_io_with_exit_code};
+
+mod sim;

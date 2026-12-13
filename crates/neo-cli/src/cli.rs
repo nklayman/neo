@@ -34,6 +34,20 @@ pub struct Cli {
 pub enum Command {
     /// Type-check, width-check, and timing-check a Neo project or file.
     Check(CheckArgs),
+    /// Compile the design and run a self-checking SystemVerilog testbench with Icarus.
+    Test {
+        #[command(flatten)]
+        check: CheckArgs,
+        /// Verilog sources, including the testbench.
+        #[arg(long, required = true)]
+        tb: Vec<PathBuf>,
+        /// Name of the simulation root.
+        #[arg(long, default_value = "tb")]
+        bench: String,
+        /// Select the Neo top module.
+        #[arg(long)]
+        top: Option<String>,
+    },
     /// Elaborate and compile a Neo project or file to hardware artifacts.
     Build(BuildArgs),
     /// Compile and run a Neo-native C++20 simulation (batch waveforms or interactive debugger).
@@ -68,6 +82,7 @@ pub enum BuildFormat {
     #[value(name = "rust-test")]
     RustTest,
     Ir,
+    Layout,
     #[value(name = "rohd-stub")]
     RohdStub,
 }
@@ -81,6 +96,7 @@ impl BuildFormat {
             BuildFormat::Sim => "sim.hpp",
             BuildFormat::RustTest => "sim.rs",
             BuildFormat::Ir => "neo.ir.json",
+            BuildFormat::Layout => "layout.json",
             BuildFormat::RohdStub => "rohd.dart",
         }
     }
@@ -295,6 +311,39 @@ where
     };
 
     match cli.command {
+        Command::Test {
+            check,
+            tb,
+            bench,
+            top,
+        } => {
+            let build = BuildArgs {
+                path: check.path,
+                root: check.root,
+                format: BuildFormat::Sv,
+                out: None,
+                top,
+                split_files: false,
+                sim_no_fuse: false,
+                sim_trace: false,
+                color: check.color,
+                message_format: check.message_format,
+                deny_warnings: check.deny_warnings,
+                z3_timeout: check.z3_timeout,
+                z3_rlimit: check.z3_rlimit,
+            };
+            let mut sv = Vec::new();
+            if run_build(&build, &mut sv, &mut stderr) != 0 {
+                return 1;
+            }
+            match crate::sim::run(&sv, &tb, &bench, &mut stdout, &mut stderr) {
+                Ok(code) => code,
+                Err(e) => {
+                    let _ = writeln!(stderr, "error: simulation failed: {e}");
+                    1
+                }
+            }
+        }
         Command::Check(check_args) => run_check(&check_args, &mut stderr),
         Command::Build(build_args) => run_build(&build_args, &mut stdout, &mut stderr),
         Command::Sim(sim_args) => run_sim(&sim_args, &mut stdout, &mut stderr),
@@ -687,6 +736,7 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 }
             }
         }
+        BuildFormat::Layout => crate::sim::layout(&design),
         BuildFormat::Ir => match design.to_json_pretty() {
             Ok(mut json) => {
                 json.push('\n');

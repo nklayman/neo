@@ -696,3 +696,116 @@ module Counter(clk: Clock) {
     assert!(converted.contains("$scope module Counter $end"));
     assert!(converted.contains("$dumpvars"));
 }
+
+#[test]
+fn cli_masked_decode_assertion_and_reset() {
+    let temp = TempDir::new("decode");
+    let design = temp.write_file(
+        "decode.neo",
+        r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input op(Dynamic(clk)): Bits(4);
+  input check(Dynamic(clk));
+  output result(Dynamic(clk)): Int(3);
+} {
+  assign result = case op {
+    "0??1" => 1#3,
+    "1?0?" => 2#3,
+    6#4 => 4#3,
+    _ => 0#3,
+  };
+  seq clk {
+    if check { assert(result != 0#3, "unexpected opcode"); };
+  }
+}"#,
+    );
+    let body = r#"module tb;
+  logic clk=0, clk_rst=1, check=1;
+  logic [3:0] op=0;
+  wire [2:0] result;
+  Top dut(.*);
+  task tick; #2;clk=1;#1;clk=0;endtask
+  initial begin
+    tick;clk_rst=0;check=0;tick;check=1;op=1;tick;if(result!==1)$fatal;
+    op=8;tick;if(result!==2)$fatal;op=6;tick;if(result!==4)$fatal;
+    $display("PASS");
+  end
+endmodule"#;
+    for fail in [false, true] {
+        let bench = temp.write_file(
+            "tb.sv",
+            &body.replace("op=6;", if fail { "op=0;" } else { "op=6;" }),
+        );
+        let (status, out, err) = run_cli_capture(&[
+            "neo",
+            "test",
+            design.to_str().unwrap(),
+            "--tb",
+            bench.to_str().unwrap(),
+        ]);
+        assert_eq!(status != 0, fail, "{out}\n{err}");
+        if fail {
+            assert!(
+                out.contains("decode.neo:") && out.contains("unexpected opcode"),
+                "{out}\n{err}"
+            );
+        } else {
+            assert!(out.contains("PASS"));
+        }
+    }
+}
+
+#[test]
+fn cli_external_module_and_layout() {
+    let temp = TempDir::new("external");
+    let design = temp.write_file(
+        "driver.neo",
+        r#"
+pub let Width = 4;
+struct Pair { low:Bits(Width), high:Bits(Width), }
+module Flip(t:Timing) { input x(t):Pair;output y(t):Pair; } { external(); }
+@top module Top(t:Timing) {input d(t):Pair;output q(t):Pair;} {
+  mod f=Flip(t);assign f.x=d;assign q=f.y;
+}"#,
+    );
+    let implementation = temp.write_file(
+        "flip.sv",
+        "module Flip(input [7:0] x,output [7:0] y);assign y={x[3:0],x[7:4]};endmodule",
+    );
+    let tb = temp.write_file(
+        "tb.sv",
+        r#"module harness;
+      wire [7:0] q;Top dut(.d(8'h56),.q(q));
+      initial begin #1;if(q!==8'h65)$fatal; $display("PASS"); end
+    endmodule"#,
+    );
+    let (status, out, err) = run_cli_capture(&[
+        "neo",
+        "test",
+        design.to_str().unwrap(),
+        "--tb",
+        tb.to_str().unwrap(),
+        "--tb",
+        implementation.to_str().unwrap(),
+        "--bench",
+        "harness",
+    ]);
+    assert_eq!(status, 0, "{out}\n{err}");
+    assert!(out.contains("PASS"));
+    let (status, out, err) = run_cli_capture(&[
+        "neo",
+        "build",
+        design.to_str().unwrap(),
+        "--format",
+        "layout",
+    ]);
+    assert_eq!(status, 0, "{err}");
+    let data: Value = serde_json::from_str(&out).unwrap();
+    let q = data
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["module"] == "Top" && r["signal"] == "q")
+        .unwrap();
+    assert_eq!(q["fields"][1], json!({"path":"q.high","lo":4,"width":4}));
+}
