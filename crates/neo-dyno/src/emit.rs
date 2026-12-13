@@ -40,6 +40,20 @@ impl std::error::Error for DynoError {}
 /// `HWInstrBuilderStack`, verifies the constructed IR with `dyno::CheckPass`, and serializes it
 /// with `dyno::HWCtxPrinter`.
 pub fn emit_dyno(design: &IrDesign, _opts: &DynoOptions) -> Result<String, DynoError> {
+    if design
+        .modules
+        .iter()
+        .any(|m| !matches!(m.implementation, neo_ir::Implementation::Rtl))
+    {
+        return Err(DynoError::InvalidIr(
+            "external and memory modules require SystemVerilog output".into(),
+        ));
+    }
+    if design.modules.iter().any(|m| !m.properties.is_empty()) {
+        return Err(DynoError::InvalidIr(
+            "clocked properties require SystemVerilog output".into(),
+        ));
+    }
     if design.modules.is_empty() {
         return Err(DynoError::NoModules);
     }

@@ -74,6 +74,8 @@ fn make_simple_module(id: u32, name: &str) -> IrModule {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     }
 }
@@ -245,6 +247,8 @@ fn verifier_allows_comb_only_module_without_clock_port() {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -465,6 +469,8 @@ fn module_port_names_uniquifies_sanitized_collisions() {
         instances: vec![],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     assert_eq!(
@@ -495,6 +501,8 @@ fn verifier_rejects_module_instantiation_cycles() {
         }],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design_self = IrDesign {
@@ -527,6 +535,8 @@ fn verifier_rejects_module_instantiation_cycles() {
         }],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let mod_b = IrModule {
@@ -544,6 +554,8 @@ fn verifier_rejects_module_instantiation_cycles() {
         }],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design_mutual = IrDesign {
@@ -692,6 +704,8 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let mut top_inst_loop = make_simple_module(0, "InstLoop");
@@ -1111,6 +1125,8 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
         instances: vec![],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let top = IrModule {
@@ -1152,6 +1168,8 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
         ],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -1342,6 +1360,8 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
 

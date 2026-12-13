@@ -161,6 +161,8 @@ fn firrtl_primops_signed_shl_guard_comb_seq() {
                 }],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: None,
             clock: SignalId(0),
@@ -277,6 +279,8 @@ fn firrtl_partial_lvalue_splitting_wire_port_and_reg() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: None,
             clock: SignalId(0),
@@ -384,6 +388,8 @@ fn firrtl_comb_only_instances_and_select_without_clock() {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let top = IrModule {
@@ -416,6 +422,8 @@ fn firrtl_comb_only_instances_and_select_without_clock() {
         }],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -491,6 +499,8 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
                 }],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: None,
             clock: SignalId(0),
@@ -544,6 +554,8 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
             rhs: Expr::Signal { id: SignalId(0), width: 8 },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let top = IrModule {
@@ -612,6 +624,8 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
                 default: vec![],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -718,6 +732,8 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: None,
             clock: SignalId(4),
@@ -808,6 +824,8 @@ fn firrtl_balanced_select_cat_hoisting_and_source_locators() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let mut locs = std::collections::BTreeMap::new();

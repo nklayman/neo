@@ -749,6 +749,70 @@ fn verify_module(
         }
     }
 
+    if let crate::Implementation::Memory {
+        clock,
+        depth,
+        width,
+        reads,
+        writes,
+        initial,
+        ..
+    } = &m.implementation
+    {
+        let aw = u32::BITS - depth.saturating_sub(1).leading_zeros();
+        let valid_port = |name: &str, count: u32, w: u32| {
+            m.port_by_name(name)
+                .filter(|p| {
+                    p.dir
+                        == if name == "rdata" {
+                            PortDir::Output
+                        } else {
+                            PortDir::Input
+                        }
+                })
+                .and_then(|p| m.signal(p.signal))
+                .is_some_and(|s| Some(s.width) == count.checked_mul(w))
+        };
+        if *depth == 0
+            || *reads == 0
+            || *writes == 0
+            || *width == 0
+            || !width.is_multiple_of(8)
+            || !sig_map
+                .get(clock)
+                .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
+            || !valid_port("raddr", *reads, aw)
+            || !valid_port("waddr", *writes, aw)
+            || !valid_port("rdata", *reads, *width)
+            || !valid_port("wdata", *writes, *width)
+            || !valid_port("wmask", *writes, *width / 8)
+            || initial.as_ref().is_some_and(|v| v.width != *width)
+        {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                "invalid memory ports, dimensions or initialization".to_string(),
+            ));
+        }
+    }
+
+    for property in &m.properties {
+        if !sig_map
+            .get(&property.clock)
+            .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
+            || !sig_map
+                .get(&property.predicate)
+                .is_some_and(|s| s.width == 1)
+            || property
+                .reset
+                .is_some_and(|r| !sig_map.get(&r).is_some_and(|s| s.width == 1))
+        {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                "invalid property clock, reset or predicate".to_string(),
+            ));
+        }
+    }
+
     let mut seen_ports: HashSet<&str> = HashSet::new();
     let mut seen_port_signals: HashSet<SignalId> = HashSet::new();
     for port in &m.ports {

@@ -159,6 +159,10 @@ pub struct IrModule {
     pub assigns: Vec<IrAssign>,
     pub comb_blocks: Vec<IrCombBlock>,
     pub seq_blocks: Vec<IrSeqBlock>,
+    #[serde(default)]
+    pub implementation: Implementation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<IrProperty>,
 }
 
 impl IrModule {
@@ -677,4 +681,40 @@ impl Expr {
             }
         }
     }
+}
+
+/// A one-bit combinational predicate sampled before the active clock edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrProperty {
+    pub kind: PropertyKind,
+    pub predicate: SignalId,
+    pub clock: SignalId,
+    pub reset: Option<SignalId>,
+    pub message: String,
+    pub loc: IrLoc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PropertyKind {
+    Assert,
+    Assume,
+    Cover,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Implementation {
+    #[default]
+    Rtl,
+    External,
+    /// Byte-enabled memory. Synchronous reads sample old data. Higher write
+    /// port indices win collisions independently for each byte.
+    Memory {
+        clock: SignalId,
+        depth: u32,
+        width: u32,
+        reads: u32,
+        writes: u32,
+        synchronous: bool,
+        initial: Option<BitConst>,
+    },
 }

@@ -36,6 +36,20 @@ impl std::error::Error for FirrtlError {}
 
 /// Emits valid `FIRRTL version 3.3.0` text for `design`.
 pub fn emit_firrtl(design: &IrDesign, _opts: &FirrtlOptions) -> Result<String, FirrtlError> {
+    if design
+        .modules
+        .iter()
+        .any(|m| !matches!(m.implementation, neo_ir::Implementation::Rtl))
+    {
+        return Err(FirrtlError::InvalidIr(
+            "external and memory modules require SystemVerilog output".into(),
+        ));
+    }
+    if design.modules.iter().any(|m| !m.properties.is_empty()) {
+        return Err(FirrtlError::InvalidIr(
+            "clocked properties require SystemVerilog output".into(),
+        ));
+    }
     if design.modules.is_empty() {
         return Err(FirrtlError::NoTopModule);
     }

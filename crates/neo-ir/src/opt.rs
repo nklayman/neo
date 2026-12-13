@@ -524,6 +524,10 @@ fn copy_propagate_module(m: &mut IrModule) -> bool {
 
     // Exclude any signal referenced by ports, interfaces, instance connections, procedural LHS, or seq clocks.
     let mut pinned: HashSet<SignalId> = HashSet::new();
+    for p in &m.properties {
+        pinned.extend([p.predicate, p.clock]);
+        pinned.extend(p.reset);
+    }
     for p in &m.ports {
         pinned.insert(p.signal);
     }
@@ -718,6 +722,10 @@ fn substitute_expr(expr: &mut Expr, map: &HashMap<SignalId, Expr>) -> bool {
 
 fn eliminate_dead_wires_module(m: &mut IrModule) -> bool {
     let mut live: HashSet<SignalId> = HashSet::new();
+    for p in &m.properties {
+        live.extend([p.predicate, p.clock]);
+        live.extend(p.reset);
+    }
     for p in &m.ports {
         live.insert(p.signal);
     }
@@ -842,7 +850,7 @@ fn collect_stmt_all_signals(stmts: &[Stmt], out: &mut HashSet<SignalId>) {
     }
 }
 
-fn collect_expr_signals(root: &Expr, out: &mut Vec<SignalId>) {
+pub fn collect_expr_signals(root: &Expr, out: &mut Vec<SignalId>) {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {

@@ -250,6 +250,8 @@ fn dyno_all_ops_shifts_width_matching_comb_and_seq() {
                 else_stmts: vec![],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: None,
             clock: SignalId(0),
@@ -348,6 +350,8 @@ fn dyno_sync_and_async_resets_and_negedge_and_partial_slice_stores() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![
             // Sync reset on negedge clk with partial slice reset at offset 4.
             IrSeqBlock {
@@ -492,6 +496,8 @@ fn dyno_topological_instances_switch_select_wide_const_and_loc() {
                 default: vec![],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
 
@@ -541,6 +547,8 @@ fn dyno_topological_instances_switch_select_wide_const_and_loc() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
 
@@ -655,6 +663,8 @@ fn dyno_full_case_omits_default_and_non_signal_slice_uses_splice_trunc() {
                 default: vec![],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
 
@@ -696,6 +706,8 @@ fn dyno_invalid_bitconst_returns_error() {
             }),
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
 

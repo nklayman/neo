@@ -75,6 +75,8 @@ fn sv_comb_only_no_clock_and_zero_width_elision() {
             },
         ],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -244,6 +246,8 @@ fn sv_hoisting_signed_ops_extends_select_and_blocks() {
                 }],
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: Some("s0".into()),
             clock: SignalId(0),
@@ -335,6 +339,8 @@ fn sv_custom_clock_sequential_and_rohd_stub() {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![IrSeqBlock {
             name: None,
             clock: SignalId(0),
@@ -408,6 +414,8 @@ fn sv_comb_instances_and_rohd_stubs_without_clock() {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let top = IrModule {
@@ -434,6 +442,8 @@ fn sv_comb_instances_and_rohd_stubs_without_clock() {
         }],
         assigns: vec![],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -570,6 +580,8 @@ fn sv_unions_arrays_ternary_repeat_and_comb_hoist() {
                 },
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -678,6 +690,8 @@ fn sv_nested_ashr_always_hoisted_and_select_default_zero_honored() {
                 },
             }],
         }],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -724,6 +738,8 @@ fn sv_instance_temp_collision_and_child_port_uniquification() {
             rhs: Expr::Signal { id: SignalId(0), width: 8 },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let top = IrModule {
@@ -767,6 +783,8 @@ fn sv_instance_temp_collision_and_child_port_uniquification() {
             },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -835,6 +853,8 @@ fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
             rhs: Expr::Signal { id: SignalId(1), width: 8 },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let top2 = IrModule {
@@ -857,6 +877,8 @@ fn rohd_stub_port_parity_dedup_helpers_and_dart_keyword_escaping() {
             rhs: Expr::Signal { id: SignalId(0), width: 8 },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {
@@ -950,6 +972,8 @@ fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
             rhs: Expr::Signal { id: SignalId(0), width: 8 },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let m2 = IrModule {
@@ -972,6 +996,8 @@ fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
             rhs: Expr::Signal { id: SignalId(0), width: 16 },
         }],
         comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
         seq_blocks: vec![],
     };
     let design = IrDesign {

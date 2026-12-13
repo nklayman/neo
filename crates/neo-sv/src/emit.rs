@@ -13,7 +13,7 @@ pub struct SvOptions {}
 
 /// Emits synthesizable IEEE 1800-2012/2017 SystemVerilog for all modules in `design`.
 pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
-    let mod_names = build_module_name_map(design);
+    let mod_names = neo_ir::design_module_names(design);
     let child_port_names = build_child_port_name_map(design);
 
     let mut out = String::new();
@@ -30,12 +30,13 @@ pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
 
 /// Emits one SystemVerilog source unit per module in `design`, returning `(module_name, sv_code)` pairs.
 pub fn emit_sv_split(design: &IrDesign, _opts: &SvOptions) -> Vec<(String, String)> {
-    let mod_names = build_module_name_map(design);
+    let mod_names = neo_ir::design_module_names(design);
     let child_port_names = build_child_port_name_map(design);
 
     design
         .modules
         .iter()
+        .filter(|m| !matches!(m.implementation, neo_ir::Implementation::External))
         .map(|module| {
             let name = mod_names
                 .get(&module.id)
@@ -48,10 +49,6 @@ pub fn emit_sv_split(design: &IrDesign, _opts: &SvOptions) -> Vec<(String, Strin
             (name, out)
         })
         .collect()
-}
-
-fn build_module_name_map(design: &IrDesign) -> HashMap<ModuleId, String> {
-    neo_ir::design_module_names(design)
 }
 
 fn build_child_port_name_map(design: &IrDesign) -> HashMap<ModuleId, HashMap<String, String>> {
@@ -90,26 +87,9 @@ impl<'a> ModuleEmitter<'a> {
         mod_names: &'a HashMap<ModuleId, String>,
         child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
     ) -> Self {
-        let mut sig_map = HashMap::new();
-        let mut sig_names = HashMap::new();
-        let mut used_names = HashSet::new();
-
-        for sig in &module.signals {
-            sig_map.insert(sig.id, sig);
-        }
-
-        // Assign port names first using the shared deterministic allocator so SV, FIRRTL,
-        // and ROHD stubs agree 1:1 on every port identifier.
-        for (sig_id, unique) in module_port_names(module) {
-            used_names.insert(unique.clone());
-            sig_names.insert(sig_id, unique);
-        }
-        for sig in &module.signals {
-            sig_names.entry(sig.id).or_insert_with(|| {
-                let base = sanitize_ident(&sig.name);
-                alloc_unique_ident(&base, &mut used_names)
-            });
-        }
+        let sig_map = module.signals.iter().map(|s| (s.id, s)).collect();
+        let sig_names = signal_names(module);
+        let mut used_names = sig_names.values().cloned().collect::<HashSet<_>>();
         // Allocate instance names from the same namespace so instances never collide with
         // signals or hoisted temporaries (_tN / _selN).
         let inst_names: Vec<String> = module
@@ -155,6 +135,9 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     fn emit(&mut self, out: &mut String) {
+        if matches!(self.module.implementation, neo_ir::Implementation::External) {
+            return;
+        }
         let mod_name = self
             .mod_names
             .get(&self.module.id)
@@ -211,11 +194,30 @@ impl<'a> ModuleEmitter<'a> {
             let _ = writeln!(out, ");");
         }
 
+        // A feed-forward chain such as carry[i+1] = f(carry[i]) is acyclic
+        // at bit granularity. Ask Verilator to schedule these slices separately.
+        let mut split = HashSet::new();
+        let mut reads = Vec::new();
+        for assign in &self.module.assigns {
+            if let LValue::Slice { signal, .. } = assign.lhs {
+                reads.clear();
+                neo_ir::opt::collect_expr_signals(&assign.rhs, &mut reads);
+                if reads.contains(&signal) {
+                    split.insert(signal);
+                }
+            }
+        }
+        self.emit_memory(out);
         // Internal signal declarations (wires and regs; elide 0-width).
         for sig in &self.module.signals {
             if matches!(sig.kind, SignalKind::Wire | SignalKind::Reg) && sig.width > 0 {
                 let sname = self.sig_name(sig.id);
-                let _ = writeln!(out, "  {}{sname};", sv_logic_prefix(sig.width));
+                let hint = if split.contains(&sig.id) {
+                    " /* verilator split_var */"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "  {}{sname}{hint};", sv_logic_prefix(sig.width));
             }
         }
 
@@ -236,9 +238,109 @@ impl<'a> ModuleEmitter<'a> {
         out.push_str(&body_assigns);
         out.push_str(&body_combs);
         out.push_str(&body_seqs);
+        for p in &self.module.properties {
+            let clock = self.sig_name(p.clock);
+            let pred = self.sig_name(p.predicate);
+            let gate = p
+                .reset
+                .map(|r| format!("if (!{}) ", self.sig_name(r)))
+                .unwrap_or_default();
+            let msg = format!("{}:{}:{}: {}", p.loc.file, p.loc.line, p.loc.col, p.message)
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            let _ = writeln!(out, "`ifndef SYNTHESIS");
+            let _ = writeln!(out, "  always @(posedge {clock}) {gate}begin");
+            match p.kind {
+                neo_ir::PropertyKind::Assert => {
+                    let _ = writeln!(out, "    assert ({pred}) else $fatal(1, \"{msg}\");");
+                }
+                neo_ir::PropertyKind::Assume => {
+                    let _ = writeln!(out, "    assume ({pred});");
+                }
+                neo_ir::PropertyKind::Cover => {
+                    let _ = writeln!(out, "    cover ({pred});");
+                }
+            }
+            let _ = writeln!(out, "  end\n`endif");
+        }
         out.push_str(&body_insts);
 
         let _ = writeln!(out, "endmodule");
+    }
+
+    fn emit_memory(&self, out: &mut String) {
+        let neo_ir::Implementation::Memory {
+            clock,
+            depth,
+            width,
+            reads,
+            writes,
+            synchronous,
+            initial,
+        } = &self.module.implementation
+        else {
+            return;
+        };
+        let (width, depth) = (*width, *depth);
+        let aw = u32::BITS - (depth - 1).leading_zeros();
+        let clock = self.sig_name(*clock);
+        let _ = writeln!(out, "  logic [{}:0] _words [0:{}];", width - 1, depth - 1);
+        if let Some(init) = initial {
+            let _ = writeln!(
+                out,
+                "  initial for (integer i = 0; i < {depth}; i = i + 1) _words[i] = {};",
+                sv_bit_const(init)
+            );
+        }
+        let part = |name: &str, at: u32, w: u32, full: u32| {
+            if w == 0 {
+                "0".into()
+            } else if w == full {
+                name.to_string()
+            } else if w == 1 {
+                format!("{name}[{at}]")
+            } else {
+                format!("{name}[{}:{at}]", at + w - 1)
+            }
+        };
+        let read = |i| {
+            let idx = part("raddr", i * aw, aw, *reads * aw);
+            let word = format!("_words[{idx}]");
+            if depth.is_power_of_two() {
+                word
+            } else {
+                format!("({idx} < {aw}'d{depth} ? {word} : {width}'d0)")
+            }
+        };
+        for i in 0..*reads {
+            let dst = part("rdata", i * width, width, *reads * width);
+            if *synchronous {
+                let _ = writeln!(out, "  always @(posedge {clock}) {dst} <= {};", read(i));
+            } else {
+                let _ = writeln!(out, "  assign {dst} = {};", read(i));
+            }
+        }
+        let _ = writeln!(out, "  always @(posedge {clock}) begin");
+        for i in 0..*writes {
+            let idx = part("waddr", i * aw, aw, *writes * aw);
+            let valid = if depth.is_power_of_two() {
+                String::new()
+            } else {
+                format!(" && ({idx} < {aw}'d{depth})")
+            };
+            for lane in 0..width / 8 {
+                let mask = part("wmask", i * (width / 8) + lane, 1, *writes * (width / 8));
+                let src = part("wdata", i * width + lane * 8, 8, *writes * width);
+                let _ = writeln!(
+                    out,
+                    "    if ({mask}{valid}) _words[{idx}][{}:{}] <= {src};",
+                    lane * 8 + 7,
+                    lane * 8
+                );
+            }
+        }
+        let _ = writeln!(out, "  end");
     }
 
     fn emit_assign(&mut self, assign: &IrAssign, out: &mut String) {
@@ -895,6 +997,17 @@ impl<'a> ModuleEmitter<'a> {
                 let ow = cur_op.width();
                 if eff_lo == 0 && eff_hi + 1 == ow {
                     self.lower_expr(cur_op, need_ident, sensitive_ctx, sink)
+                } else if eff_lo == 0
+                    && matches!(
+                        cur_op,
+                        Expr::Binary {
+                            op: BinaryOp::LShr,
+                            ..
+                        }
+                    )
+                {
+                    let shifted = self.lower_expr(cur_op, false, false, sink);
+                    format!("{}'({shifted})", eff_hi + 1)
                 } else {
                     let base = self.lower_expr(cur_op, true, true, sink);
                     if eff_hi == eff_lo {
@@ -1087,4 +1200,21 @@ fn bin_to_hex(bits: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// The same keyword escaping and collision resolution used by the SV writer.
+pub fn signal_names(module: &IrModule) -> HashMap<SignalId, String> {
+    let mut names = HashMap::new();
+    let mut used = HashSet::new();
+    // Allocate port names first, consistently with FIRRTL and ROHD.
+    for (id, name) in module_port_names(module) {
+        used.insert(name.clone());
+        names.insert(id, name);
+    }
+    for sig in &module.signals {
+        names.entry(sig.id).or_insert_with(|| {
+            alloc_unique_ident(&sanitize_ident(&sig.name), &mut used)
+        });
+    }
+    names
 }

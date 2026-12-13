@@ -9,7 +9,7 @@ pub use types::*;
 pub use verify::{VerifyError, verify_design};
 
 /// Current concrete HW-IR schema version.
-pub const IR_SCHEMA_VERSION: u32 = 3;
+pub const IR_SCHEMA_VERSION: u32 = 4;
 
 /// Sanitize a name into a valid, non-keyword identifier safe for SystemVerilog and FIRRTL.
 pub fn sanitize_ident(name: &str) -> String {
@@ -67,11 +67,21 @@ pub fn module_port_names(module: &IrModule) -> Vec<(SignalId, String)> {
 /// declaration order so SystemVerilog, FIRRTL, and ROHD-stub emitters agree 1:1 even when
 /// two raw module names sanitize to the same identifier (e.g. `reg` and `reg_`).
 pub fn design_module_names(design: &IrDesign) -> HashMap<ModuleId, String> {
-    let mut used = HashSet::new();
+    // All specializations of a fixed-layout external module must reference
+    // its supplied definition. Reserve those names before allocating RTL names.
+    let mut used: HashSet<_> = design
+        .modules
+        .iter()
+        .filter(|m| matches!(m.implementation, Implementation::External))
+        .map(|m| sanitize_ident(&m.source_name))
+        .collect();
     design
         .modules
         .iter()
         .map(|m| {
+            if matches!(m.implementation, Implementation::External) {
+                return (m.id, sanitize_ident(&m.source_name));
+            }
             let base = sanitize_ident(&m.name);
             let unique = alloc_unique_ident(&base, &mut used);
             (m.id, unique)

@@ -65,6 +65,8 @@ pub(crate) struct ModuleBuilder {
     assigns: Vec<IrAssign>,
     comb_blocks: Vec<IrCombBlock>,
     seq_blocks: Vec<IrSeqBlock>,
+    pub(crate) implementation: neo_ir::Implementation,
+    pub(crate) properties: Vec<neo_ir::IrProperty>,
     pending_seq: Vec<(String, ClockEdge, Vec<Stmt>)>,
     used_names: HashSet<String>,
     temp_counter: u32,
@@ -98,6 +100,8 @@ impl ModuleBuilder {
             assigns: Vec::new(),
             comb_blocks: Vec::new(),
             seq_blocks: Vec::new(),
+            implementation: Default::default(),
+            properties: Vec::new(),
             pending_seq: Vec::new(),
             used_names: HashSet::new(),
             temp_counter: 0,
@@ -990,6 +994,8 @@ impl ModuleBuilder {
             assigns: self.assigns,
             comb_blocks: self.comb_blocks,
             seq_blocks: self.seq_blocks,
+            implementation: self.implementation,
+            properties: self.properties,
         };
         FinalizedModule {
             module: ir_mod,

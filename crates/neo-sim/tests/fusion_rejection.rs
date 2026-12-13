@@ -53,6 +53,8 @@ fn make_synthetic_3stage_ir() -> IrDesign {
     let y = SignalId(5);
 
     let m = IrModule {
+        implementation: Default::default(),
+        properties: vec![],
         id: ModuleId(0),
         name: "Pipe3".to_string(),
         source_name: "Pipe3".to_string(),
