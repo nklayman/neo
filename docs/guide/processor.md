@@ -43,6 +43,8 @@ neo test examples/advanced/processor/tests/ram_test.neo --tb examples/advanced/p
 4. Two arbiters select ready slots, preferring the lowest numbered slot. The multiplier uses a three-stage pipeline. The other lane executes integer operations, branches and memory operations. Loads and stores wait for the head. A store modifies memory at retirement.
 5. Retirement updates the register file. A taken branch redirects fetch and invalidates younger slots, rename entries and in-flight products together.
 
+Every slot checks its producer tags against the one-bit completion flags. Each lane then uses its one-hot grant to select two producer tags and saved operands. Only those two tags drive wide reads from the result array. This keeps operand reads at four per cycle across both lanes, independent of buffer depth. The tradeoff is a longer combinational path through arbitration and operand selection.
+
 The default buffer has eight entries. File-level bindings in `src/config.neo` share widths and types. Define bindings in source order with `let` or `pub let`. The supported values are `UInt`, `Bool` and `LogicType`.
 
 ```neo

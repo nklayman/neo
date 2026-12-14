@@ -120,7 +120,6 @@ struct Product {
   reg producer(t): Array(Array(Tag, Depth), 2) = 0;
   reg saved(t): Array(Array(Word, Depth), 2) = 0;
   logic ready(t): Array(Array(Bits(1), Depth), 2);
-  logic operand(t): Array(Array(Word, Depth), 2);
   for s in 0..2 {
     logic tag(t): Tag = rename.select(source[s]);
     logic bypass(t) = retire && (retiring_rd != 0#5) && (source[s] == retiring_rd);
@@ -128,7 +127,6 @@ struct Product {
     assign rf.ra[s] = source[s];
     for i in 0..Depth {
       assign ready[s][i] = (!pending[s][i]) || done.select(producer[s][i]);
-      assign operand[s][i] = if pending[s][i] { result.select(producer[s][i]) } else { saved[s][i] };
       seq clk {
         if dispatch && (tail == i.toInt(clog2(Depth))) {
           pending[s][i] = from_rob;
@@ -154,17 +152,30 @@ struct Product {
   assign dual_issue = alu.valid && mul.valid;
   assign out_of_order = alu.valid && (alu.index != head) && (!done.select(head));
 
+  // Select the winning slots before reading the wide result array. Each
+  // lane needs two result muxes regardless of how many slots are waiting.
+  logic mul_src(t): Array(Word, 2);
+  logic alu_src(t): Array(Word, 2);
+  for s in 0..2 {
+    assign mul_src[s] = if pending[s].selectOneHot(mul.grant) {
+      result.select(producer[s].selectOneHot(mul.grant))
+    } else { saved[s].selectOneHot(mul.grant) };
+    assign alu_src[s] = if pending[s].selectOneHot(alu.grant) {
+      result.select(producer[s].selectOneHot(alu.grant))
+    } else { saved[s].selectOneHot(alu.grant) };
+  }
+
   mod pipe = FlushPipe(Product, 3, clk);
   assign pipe.flush = flush;
   assign pipe.valid = mul.valid;
   assign pipe.payload = .{
     tag: mul.index,
-    value: operand[0].selectOneHot(mul.grant) * operand[1].selectOneHot(mul.grant),
+    value: mul_src[0] * mul_src[1],
   };
 
   logic inst(t): Instruction = info.selectOneHot(alu.grant);
-  logic a(t): Word = operand[0].selectOneHot(alu.grant);
-  logic b(t): Word = operand[1].selectOneHot(alu.grant);
+  logic a(t): Word = alu_src[0];
+  logic b(t): Word = alu_src[1];
   logic offset(t): Word = offsets.selectOneHot(alu.grant);
   logic address(t): Int(4) = a.truncate(4) + offset.truncate(4);
   reg store_addr(t): Bits(4) = 0;
