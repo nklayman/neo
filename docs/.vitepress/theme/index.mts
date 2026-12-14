@@ -3,6 +3,7 @@ import { useData } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import NeoPlayground from '../playground/NeoPlayground.vue'
 import HeroCode from './HeroCode.vue'
+import NeoSimShowcase from './NeoSimShowcase.vue'
 import './override.css'
 
 const Layout = defineComponent({
@@ -16,7 +17,7 @@ const Layout = defineComponent({
             ? h('p', { class: 'neo-hero-details' }, frontmatter.value.heroDetails)
             : null,
         'home-hero-image': () => h(HeroCode),
-        'home-features-after': () => h(NeoPlayground),
+        'home-features-after': () => [h(NeoSimShowcase), h(NeoPlayground)],
       })
   },
 })
@@ -24,4 +25,7 @@ const Layout = defineComponent({
 export default {
   extends: DefaultTheme,
   Layout,
+  enhanceApp({ app }: { app: { component: (name: string, comp: unknown) => void } }) {
+    app.component('NeoSimShowcase', NeoSimShowcase)
+  },
 }

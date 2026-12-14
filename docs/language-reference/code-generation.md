@@ -39,6 +39,23 @@ Emits textual [Dyno-IR](https://github.com/dyno-ir/dyno) (`.dyno`) targeting Dyn
 - Lowers continuous assigns and `comb` blocks to `COMB_PROCESS_DEF` with `STORE`, `IF`, and `SWITCH`/`CASE`, and lowers `seq` blocks (with sync or async resets) to `SEQ_PROCESS_DEF` with `STORE_DEFER`.
 - Preserves structured control flow, bit-slice `LOAD`/`STORE` offsets, and exact operand width invariants expected by Dyno's `CheckPass` and synthesis pipeline (`dyno-opt`).
 
+### Native C++20 Simulator (`--format sim`)
+
+Emits a self-contained C++20 simulator header (`.sim.hpp`) with zero external dependencies:
+
+- Exploits compile-time clock domains to emit per-clock stepping methods (`step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`) with reset checks hoisted out of the steady-state hot path.
+- Independently re-verifies `SingleCycle` pipeline islands stage-by-stage and fuses pure feed-forward chains (depth $\ge 2$) into stateless kernels plus compact output ring buffers, unlocking time-parallel SIMD batch loops (`step_batch` / `step_batch_soa`) and multi-island super-stepping.
+- Supports `--sim-no-fuse` (cycle-accurate unfused reference mode) and `--sim-trace` (adds `.neowave` / `.vcd` waveform writers and POD state snapshots).
+
+### Typed Rust Test Bindings (`--format rust-test`)
+
+Emits a self-contained Rust module (`.sim.rs`) compatible with the `neo-test` crate:
+
+- Generates Rust `enum`, `struct`, tagged `enum` (for Neo `union`s), `HwOption<T>` (for `Option(T)`), and `WideBits<W>` / `WideInt<W>` types with bit-exact LSB-first packing/unpacking.
+- Embeds a dual `FastSim` + `TraceSim` C++20 C-ABI wrapper supporting zero-overhead fast execution on passing tests and automatic panic-triggered `.neowave` / `.vcd` replay on test failure.
+
+See [Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing) for full usage examples.
+
 ### Hardware IR (`--format ir`)
 
 Writes the fully specialized hardware as JSON (`.neo.ir.json`), for custom analysis scripts and other tooling.

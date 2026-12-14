@@ -29,6 +29,7 @@ export default defineConfig({
           items: [
             { text: 'Introduction', link: '/guide/' },
             { text: 'Installation & CLI', link: '/guide/installation' },
+            { text: 'Simulation, Waveforms & Rust Testing', link: '/guide/simulation-and-testing' },
             { text: 'Comparison With Other HDLs', link: '/guide/comparison' },
           ]
         },

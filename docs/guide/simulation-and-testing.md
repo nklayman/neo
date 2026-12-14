@@ -1,0 +1,171 @@
+# Simulation, Waveforms & Rust Testing
+
+Because Neo knows every signal's exact hardware type, clock domain, and `SingleCycle` pipeline stage at compile time, it doesn't stop at emitting SystemVerilog — it ships with a **native compiled C++20 simulator** (`neo-sim`), a **rich typed waveform format** (`.neowave` + IEEE-1364 `.vcd` export), an **interactive VS Code debugger**, and a **type-safe Rust unit-testing library** (`neo-test`).
+
+<NeoSimShowcase :compact="true" />
+
+---
+
+## Native C++20 Simulation (`neo sim`)
+
+`neo-sim` compiles elaborated designs directly into a self-contained C++20 header (`.sim.hpp`) with no external runtime dependencies:
+
+- **Clock-domain separation**: each clock domain has its own independent stepping method (`step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`) with reset logic hoisted out of the steady-state hot path.
+- **Structurally verified `SingleCycle` pipeline fusion**: pure feed-forward pipeline islands (depth $\ge 2$) are collapsed into stateless kernels plus compact output ring buffers, unlocking time-parallel SIMD batch loops (`step_batch` / `step_batch_soa`) and multi-island super-stepping for closed-loop designs.
+- **Valid-guarded `Option(T)` / tagged-union skipping**: when a fused pipeline's input is a tagged union with a provably side-effect-free empty variant (such as `.Invalid` or `.Idle`), batch stepping skips idle chunks and evaluates sparse lanes selectively.
+- **Cycle-accurate reference mode**: pass `--sim-no-fuse` (or `SimOptions { fuse_pipelines: false, .. }`) to keep every intermediate pipeline register and internal combinational wire visible for debugging and waveform capture.
+
+### Running a Quick Simulation from the CLI
+
+```bash
+# Compile (cached in temp) and print a typed waveform table to stdout
+neo sim examples/advanced/alu_pipeline/alu_pipeline.neo --cycles 16
+
+# Record both rich typed .neowave and standard IEEE-1364 .vcd traces
+neo sim examples/advanced/alu_pipeline/alu_pipeline.neo \
+  --cycles 64 \
+  --wave build/alu.neowave \
+  --vcd build/alu.vcd
+
+# Emit a standalone C++20 simulator header (add --sim-trace for waveform hooks)
+neo build examples/advanced/alu_pipeline/alu_pipeline.neo \
+  --format sim \
+  --sim-trace \
+  --out build/alu.sim.hpp
+```
+
+---
+
+## Typed `.neowave` Waveforms & `.vcd` Export
+
+Standard `.vcd` files flatten every signal into raw bitstrings (`b100110101...`), discarding struct fields, enum variant names, signedness, tagged-union discriminants, and pipeline timing offsets.
+
+Neo's **`.neowave`** format is a lightweight newline-delimited JSON (NDJSON) trace format:
+
+- **Line 1 (header)**: full design metadata, clock domains, every signal's complete `HwType` (`Struct`, `Enum`, tagged `Union`/`Option`, `Tuple`, `Array`, signed `Int(w)`, unsigned `Bits(w)`), and `SingleCycle` stage offsets.
+- **Lines 2+ (frames)**: delta-compressed per-cycle value updates encoded as minimal lowercase hex strings (lossless for arbitrary bit widths, including `>128`-bit buses).
+
+Because the format preserves Neo's type and timing metadata:
+
+- **Empty union variants hide stale payload bits**: when an `Option(Req)` or `Packet` signal is `.Invalid` / `.Idle`, decoders show `.Invalid` instead of misleading leftover register bits.
+- **Pipeline-Aligned (`SingleCycle`) view**: viewers know that `req` is at `t + 0`, `s1` is at `t + 1`, and `out` is at `t + 2`, so toggling **Align Pipeline** shifts stage rows left by `-offset` to line up each transaction vertically.
+- **100% `.vcd` interoperability**: convert any `.neowave` file to standard IEEE-1364 `.vcd` for GTKWave, Surfer, or other tools at any time:
+
+```bash
+# Pretty-print typed decoded values in your terminal
+neo wave build/alu.neowave --start 0 --count 16
+
+# Convert .neowave to standard .vcd (or use `-` for stdout)
+neo wave build/alu.neowave --to-vcd build/alu.vcd
+```
+
+---
+
+## Interactive Debugging in VS Code
+
+The Neo VS Code extension (`vscode-extension/`) integrates `.neowave` viewing and live stepping directly into the editor:
+
+- **`.neowave` Custom Waveform Viewer**: opening any `*.neowave` file launches a native VS Code viewer featuring:
+  - Expandable composite signal trees (`Struct`, `Union`/`Option`, `Tuple`, `Array`)
+  - Color-coded tagged unions with hatched dimmed `.Invalid` / `.Idle` pipeline bubbles
+  - One-click **Align Pipeline (`SingleCycle`)** toggle
+  - Cycle scrubbing (`←`/`→` or click), zoom, signal search, radix picker (`Auto`/`Dec`/`Hex`/`Bin`), and **Export `.vcd`**
+- **Live Interactive Debugger (`Neo: Start Interactive Simulation`)**:
+  - Click the play button in the `.neo` editor title bar (or run **Neo: Start Interactive Simulation** from the Command Palette) to spawn `neo sim <file.neo> --interactive`.
+  - Edit inputs using auto-generated typed controls (variant dropdowns for `Enum`/`Union`/`Option`, labeled fields for `Struct`, signed decimal/hex/binary for `Int`/`Bits`).
+  - Step `+1`, `+10`, `Reset`, or **time-travel backwards and forwards** (`◀ Back` / `Fwd ▶`) via in-memory POD state snapshots — even branching history from an earlier cycle — and save the session to `.neowave` or `.vcd`.
+- **Live Inline `.neo` Overlays**: as you scrub cycles in either the `.neowave` viewer or live debugger, open `.neo` editors automatically display trailing inline value annotations (e.g. `[UnionPipe c=4] = .Valid(-15)`) on matching port and register declarations. Clear them anytime with **Neo: Clear Inline Simulation Values**.
+
+---
+
+## Type-Safe Rust Unit Testing (`neo-test`)
+
+The `neo-test` crate lets you write fast, native Rust `#[test]` testbenches using **compile-time generated Rust types** that mirror your Neo design — including real Rust tagged `enum`s for Neo `union`s and `HwOption<T>` for `Option(T)` — with **automatic waveform generation on failure**.
+
+### Generated Hardware Type Mapping
+
+| Neo `HwType` | Generated Rust Type | Notes |
+| --- | --- | --- |
+| `Bits(1)` | `bool` | Ergonomic flags (`zero`, `valid`, `ready`) |
+| `Bits(2..=128)` | `u8` / `u16` / `u32` / `u64` / `u128` | Masked to exact Neo bit width |
+| `Int(1..=128)` | `i8` / `i16` / `i32` / `i64` / `i128` | Two's-complement sign-extended on unpack (including odd widths like `Int(12)`) |
+| `Bits(w)` / `Int(w)` ($w > 128$) | `neo_test::WideBits<w>` / `WideInt<w>` | Fixed-size `Copy` bitvectors with `from_hex` / `to_hex` |
+| `enum Op { Add, Sub }` | `pub enum Op { Add, Sub }` | Exact discriminant encoding |
+| `struct Req { ... }` | `pub struct Req { pub ... }` | Exact LSB-first bit packing |
+| `union Packet { Idle, Cmd(AluCmd), Err(Bits(3)) }` | `pub enum Packet { Idle, Cmd(AluCmd), Err(u8) }` | Tagged union; `PartialEq` ignores dead payload bits |
+| `Option(T)` | `neo_test::HwOption<T>` | `HwOption::Invalid` / `HwOption::Valid(T)` with `From<Option<T>>` |
+| `Array(T, N)` / `Tuple(...)` | `[T; N]` / `(...)` | Recursive LSB-first packing |
+
+### Zero-Boilerplate Tests with `neo_dut!`
+
+Use the `neo_test::neo_dut!` proc-macro to generate all hardware types and the `<TopName>Dut` handle directly in your test file (external `.neo` files are automatically tracked via `include_bytes!` so Cargo rebuilds when you edit hardware):
+
+```rust
+use neo_test::HwOption;
+
+mod alu {
+    neo_test::neo_dut!("examples/advanced/alu_pipeline/alu_pipeline.neo");
+}
+
+#[test]
+fn alu_pipeline_add_and_sub() {
+    use alu::{AluOp, AluReq, AluResp, TopDut};
+
+    let mut dut = TopDut::new(); // zero trace overhead on passing runs!
+
+    dut.set_req(AluReq { op: AluOp::Add, a: -120, b: 350, shamt: 0 }).step();
+    dut.set_req(AluReq { op: AluOp::Sub, a: 42, b: 42, shamt: 0 }).step();
+
+    assert_eq!(dut.resp(), AluResp { result: 230, zero: false, lt_signed: true });
+
+    dut.step();
+    assert_eq!(dut.resp(), AluResp { result: 0, zero: true, lt_signed: false });
+}
+```
+
+You can also embed small designs inline with `neo_test::neo_dut!(inline = r#"..."#)` for self-contained unit tests, or generate a standalone `.rs` file ahead of time using `neo_test::Builder` in `build.rs` or `neo build --format rust-test`:
+
+```rust
+// build.rs
+fn main() {
+    neo_test::Builder::new("src/alu_pipeline.neo")
+        .build()
+        .expect("failed to generate Neo test bindings");
+}
+```
+
+### Dynamic Waveform Generation on Failure
+
+Every `<TopName>Dut` embeds **both** a fused `FastSim` and an unfused `TraceSim` inside a hash-cached in-process C++20 shared library (loaded via `dlopen` with zero subprocess IPC overhead):
+
+1. **Passing tests** execute purely on fused `FastSim` while recording only a compact in-memory stimulus log. No waveform files are written.
+2. **When an assertion fails and unwinds**, `Drop` detects `std::thread::panicking()`, automatically replays the recorded stimulus through unfused `TraceSim` (preserving every internal pipeline stage register and `SingleCycle` offset), writes `<target>/neo-waves/<test_name>.neowave`, and prints the path to `stderr`:
+
+```text
+[neo-test] Test panicked at cycle 4 (UnionPipe):
+  .neowave: target/neo-waves/union_pipe_add_and_sub.neowave
+  Inspect:  neo wave target/neo-waves/union_pipe_add_and_sub.neowave
+```
+
+Control waveform behavior either per-DUT via `<TopName>Dut::builder()` or globally via environment variables:
+
+| Environment Variable | Values | Effect |
+| --- | --- | --- |
+| `NEO_WAVE` | `1` / `always` | Dump `.neowave` even when tests pass |
+| `NEO_WAVE` | `0` / `never` | Disable stimulus recording and waveform generation completely |
+| `NEO_WAVE` | `fail` (default) | Dump `.neowave` automatically only when a test panics |
+| `NEO_VCD` | `1` / `true` | Also emit standard `.vcd` alongside `.neowave` |
+| `NEO_WAVE_DIR` | `<path>` | Override output directory (default: `target/neo-waves`) |
+
+```rust
+// Per-test configuration via the fluent builder API:
+let mut dut = UnionPipeDut::builder()
+    .wave_on_failure()       // or .always_wave() / .never_wave()
+    .also_vcd(true)          // also write a .vcd alongside .neowave
+    .wave_dir("target/waves")
+    .build();
+
+// Or export explicitly at any point during a passing test:
+dut.save_neowave("target/waves/manual.neowave")?;
+dut.save_vcd("target/waves/manual.vcd")?;
+```

@@ -10,13 +10,16 @@ hero:
       text: Get Started
       link: /guide/
     - theme: alt
+      text: Interactive Waveform Demo
+      link: "#neo-sim-showcase"
+    - theme: alt
       text: Try It in Your Browser
       link: "#neo-playground-heading"
     - theme: alt
       text: View on GitHub
       link: https://github.com/nklayman/neo
 
-heroDetails: Neo checks pipeline timing, clock domains, and register resets as you write, and uses symbolic validation to check parameterized modules for every valid parameter value. Validated designs compile to readable SystemVerilog, FIRRTL, or Dyno-IR for the tools you already use.
+heroDetails: Neo checks pipeline timing, clock domains, and register resets as you write, and uses symbolic validation to check parameterized modules for every valid parameter value. Validated designs compile to readable SystemVerilog, FIRRTL, Dyno-IR, or a native C++20 simulator with typed <code>.neowave</code> waveforms, VS Code live debugging, and Rust unit tests.
 
 features:
   - title: Validated for every parameter
@@ -39,10 +42,10 @@ features:
     details: Types are values you can pass as parameters. Build generic structs, tagged unions, and interfaces, and reuse logic with functions and <code>Array.map</code>, all in a language designed for hardware.
     link: /guide/modules
     linkText: Language guide
-  - title: Readable output, live feedback
-    details: Validated designs compile to readable SystemVerilog, FIRRTL, or Dyno-IR for your existing simulation and synthesis flows. The built-in language server shows errors in your editor as you type.
-    link: /guide/installation
-    linkText: Installation & CLI
+  - title: Fast simulation & typed waveforms
+    details: Compile verified designs to a fused C++20 simulator with typed <code>.neowave</code> waveforms (plus <code>.vcd</code> export), Pipeline-Aligned VS Code debugging with inline value overlays, and type-safe Rust unit tests with automatic failure-replay traces.
+    link: /guide/simulation-and-testing
+    linkText: Simulation & Rust testing
 ---
 
 ## Bugs Neo catches before you simulate
@@ -216,9 +219,9 @@ Install Neo and learn the language one feature at a time.
 </div>
 <div>
 
-[Comparison with other HDLs](/guide/comparison)
+[Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing)
 
-How Neo relates to SystemVerilog, Chisel, ROHD, and Filament.
+Run fused C++20 simulations, inspect typed `.neowave` traces in VS Code, and write Rust unit tests.
 
 </div>
 <div>

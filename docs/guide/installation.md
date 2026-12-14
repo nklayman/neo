@@ -91,12 +91,16 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 | `sv` (default) | `.sv` | Readable, synthesizable SystemVerilog |
 | `firrtl` | `.fir` | FIRRTL circuit output (for CIRCT) |
 | `dyno` | `.dyno` | Textual Dyno-IR (for [Dyno](https://github.com/dyno-ir/dyno)) |
+| `sim` | `.sim.hpp` | Self-contained C++20 compiled hardware simulator |
+| `rust-test` | `.sim.rs` | Type-safe Rust hardware types and `neo-test` DUT bindings |
 | `ir` | `.neo.ir.json` | Concrete hardware IR in JSON format |
 | `rohd-stub` | `.rohd.dart` | Dart wrapper stubs for integrating with ROHD |
 
 - `--out <path>`: Write output to a file, or into a directory (an existing directory, or any path ending in `/`) using a file named after the top module. Without `--out`, output goes to `stdout`.
 - `--top <module>`: Build this module from the entry file instead of the `@top` modules.
 - `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
+- `--sim-no-fuse`: With `--format sim`, disable `SingleCycle` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
+- `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and POD state snapshot hooks.
 
 See [Code Generation](/language-reference/code-generation) for details on each format.
 
@@ -118,9 +122,37 @@ neo build src/main.neo --format dyno --out build/design.dyno
 # Emit hardware IR as JSON
 neo build src/main.neo --format ir --out build/design.neo.ir.json
 
+# Emit C++20 simulator header with waveform tracing hooks
+neo build src/main.neo --format sim --sim-trace --out build/design.sim.hpp
+
+# Emit typed Rust unit-test bindings
+neo build src/main.neo --format rust-test --out build/design.sim.rs
+
 # Emit ROHD wrapper stubs
 neo build src/main.neo --format rohd-stub --out build/design.rohd.dart
 ```
+
+### `neo sim`
+
+Compile and run a Neo design natively using `neo-sim` (compiled binaries are cached by source hash in `<temp>/neo-sim-cache`):
+
+```bash
+neo sim [path] [--top <module>] [--cycles <n>] [--reset-cycles <n>] [--wave <out.neowave>] [--vcd <out.vcd>] [--interactive]
+```
+
+- Without `--wave` or `--vcd`, `neo sim` prints a decoded typed waveform table directly to `stdout`.
+- With `--interactive`, `neo sim` starts an NDJSON stdin/stdout interactive session (`info`, `set`, `step`, `reset`, `goto` time-travel, `export`, `quit`) used by the VS Code live debugger.
+
+### `neo wave`
+
+Inspect a `.neowave` typed waveform in the terminal or convert it to standard IEEE-1364 `.vcd`:
+
+```bash
+neo wave trace.neowave [--start <cycle>] [--count <n>]
+neo wave trace.neowave --to-vcd trace.vcd
+```
+
+See [Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing) for details on `.neowave`, VS Code live debugging, and `neo-test`.
 
 ### `neo lsp`
 
@@ -130,7 +162,7 @@ Start Neo's language server (over stdio) for editor integration:
 neo lsp
 ```
 
-The VS Code extension starts `neo lsp` automatically. Any editor with LSP support can use it too. It provides:
+The VS Code extension starts `neo lsp` automatically and also ships with a built-in `.neowave` typed waveform viewer, live interactive simulation debugger (**Neo: Start Interactive Simulation**), and live inline signal value overlays inside `.neo` editors. Any editor with LSP support can use `neo lsp` directly. It provides:
 
 - Live errors and warnings as you type, with links to related declarations or constraints
 - Hover information for types, timings, and declarations
