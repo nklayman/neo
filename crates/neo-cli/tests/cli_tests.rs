@@ -113,7 +113,10 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     // 1. SystemVerilog to stdout (default format)
     let (code, sv_out, stderr) = run_cli_capture(&["neo", "build", main_str]);
     assert_eq!(code, 0, "sv build failed:\n{stderr}");
-    assert!(sv_out.contains("module Top"), "missing module Top:\n{sv_out}");
+    assert!(
+        sv_out.contains("module Top"),
+        "missing module Top:\n{sv_out}"
+    );
     assert!(
         !sv_out.contains("_clk"),
         "comb-only imports example should not emit a clock port:\n{sv_out}"
@@ -137,8 +140,7 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     );
 
     // 3. Dyno-IR to stdout
-    let (code, dyno_out, stderr) =
-        run_cli_capture(&["neo", "build", main_str, "--format", "dyno"]);
+    let (code, dyno_out, stderr) = run_cli_capture(&["neo", "build", main_str, "--format", "dyno"]);
     assert_eq!(code, 0, "dyno build failed:\n{stderr}");
     assert!(
         dyno_out.contains("MODULE_DEF %Top:module(\"Top\")"),
@@ -150,8 +152,7 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     );
 
     // 4. IR JSON to stdout and roundtrip via IrDesign::from_json
-    let (code, ir_out, stderr) =
-        run_cli_capture(&["neo", "build", main_str, "--format", "ir"]);
+    let (code, ir_out, stderr) = run_cli_capture(&["neo", "build", main_str, "--format", "ir"]);
     assert_eq!(code, 0, "ir build failed:\n{stderr}");
     let design = IrDesign::from_json(&ir_out).expect("IR JSON should roundtrip cleanly");
     assert!(!design.modules.is_empty());
@@ -231,8 +232,7 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
     );
     let src_str = src.to_str().unwrap();
 
-    let (code, _stdout, stderr) =
-        run_cli_capture(&["neo", "build", src_str, "--color", "never"]);
+    let (code, _stdout, stderr) = run_cli_capture(&["neo", "build", src_str, "--color", "never"]);
     assert_eq!(code, 1, "expected 4-state literal error in neo build");
     assert!(
         stderr.contains("error["),
@@ -292,16 +292,14 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
         "seq.neo SV must contain t_clk input:\n{seq_sv}"
     );
 
-    let (code, seq_fir, stderr) =
-        run_cli_capture(&["neo", "build", seq_str, "--format", "firrtl"]);
+    let (code, seq_fir, stderr) = run_cli_capture(&["neo", "build", seq_str, "--format", "firrtl"]);
     assert_eq!(code, 0, "seq firrtl build failed:\n{stderr}");
     assert!(
         seq_fir.contains("input t_clk : Clock"),
         "seq.neo FIRRTL must contain t_clk input:\n{seq_fir}"
     );
 
-    let (code, seq_dyno, stderr) =
-        run_cli_capture(&["neo", "build", seq_str, "--format", "dyno"]);
+    let (code, seq_dyno, stderr) = run_cli_capture(&["neo", "build", seq_str, "--format", "dyno"]);
     assert_eq!(code, 0, "seq dyno build failed:\n{stderr}");
     assert!(
         seq_dyno.contains("\"t_clk\"") && seq_dyno.contains("SEQ_PROCESS_DEF"),
@@ -312,20 +310,17 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
 #[test]
 fn cli_build_refuses_to_overwrite_input_source_file() {
     let tmp = TempDir::new("build_no_overwrite");
-    let src = "@top\nmodule Safe {\n  input a: Int(8);\n  output b: Int(8);\n} {\n  assign b = a;\n}\n";
+    let src =
+        "@top\nmodule Safe {\n  input a: Int(8);\n  output b: Int(8);\n} {\n  assign b = a;\n}\n";
     let src_path = tmp.write_file("safe.neo", src);
     let src_str = src_path.to_str().unwrap();
 
-    let (code, stdout, stderr) = run_cli_capture(&[
-        "neo",
-        "build",
-        src_str,
-        "--format",
-        "sv",
-        "--out",
-        src_str,
-    ]);
-    assert_eq!(code, 1, "expected exit code 1 when --out targets input .neo file");
+    let (code, stdout, stderr) =
+        run_cli_capture(&["neo", "build", src_str, "--format", "sv", "--out", src_str]);
+    assert_eq!(
+        code, 1,
+        "expected exit code 1 when --out targets input .neo file"
+    );
     assert!(stdout.is_empty());
     assert!(
         stderr.contains("refusing to overwrite input source file"),
@@ -435,12 +430,19 @@ fn cli_init_scaffolds_working_project_and_respects_force() {
 
     // Second `neo init` without `--force` fails; with `--force` succeeds.
     let mut err2 = Vec::new();
-    assert_eq!(run_cli(["neo", "init", proj_str], &mut Vec::new(), &mut err2), 1);
+    assert_eq!(
+        run_cli(["neo", "init", proj_str], &mut Vec::new(), &mut err2),
+        1
+    );
     assert!(String::from_utf8_lossy(&err2).contains("already exists"));
 
     let mut err3 = Vec::new();
     assert_eq!(
-        run_cli(["neo", "init", proj_str, "--force"], &mut Vec::new(), &mut err3),
+        run_cli(
+            ["neo", "init", proj_str, "--force"],
+            &mut Vec::new(),
+            &mut err3
+        ),
         0,
         "stderr: {}",
         String::from_utf8_lossy(&err3)
@@ -575,3 +577,106 @@ module AltTop(t: Timing) {
     assert!(String::from_utf8_lossy(&err_no_out).contains("--out"));
 }
 
+#[test]
+fn sim_and_wave_cli_subcommands_end_to_end() {
+    let dir = TempDir::new("sim_wave_cli");
+    let src_path = dir.path().join("counter.neo");
+    std::fs::write(
+        &src_path,
+        r#"
+@top
+module Counter(clk: Clock) {
+  output count(Dynamic(clk)): Int(8);
+} {
+  reg c(Dynamic(clk)): Int(8) = 0#8;
+  seq clk {
+    c = c + 1#8;
+  }
+  assign {
+    count = c;
+  }
+}
+"#,
+    )
+    .unwrap();
+    let src_str = src_path.to_str().unwrap();
+    let nw_path = dir.path().join("trace.neowave");
+    let vcd_path = dir.path().join("trace.vcd");
+
+    // 1. `neo build --format sim --sim-trace` emits traced C++20 header.
+    let mut build_out = Vec::new();
+    let mut build_err = Vec::new();
+    assert_eq!(
+        run_cli(
+            ["neo", "build", src_str, "--format", "sim", "--sim-trace"],
+            &mut build_out,
+            &mut build_err
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&build_err)
+    );
+    let hpp = String::from_utf8(build_out).unwrap();
+    assert!(hpp.contains("open_neowave"));
+    assert!(hpp.contains("open_vcd"));
+    assert!(hpp.contains("snapshot_state"));
+
+    // 2. `neo sim --cycles 4 --wave ... --vcd ...` compiles & produces both traces.
+    let mut sim_out = Vec::new();
+    let mut sim_err = Vec::new();
+    assert_eq!(
+        run_cli(
+            [
+                "neo",
+                "sim",
+                src_str,
+                "--cycles",
+                "4",
+                "--wave",
+                nw_path.to_str().unwrap(),
+                "--vcd",
+                vcd_path.to_str().unwrap(),
+            ],
+            &mut sim_out,
+            &mut sim_err
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&sim_err)
+    );
+    assert!(nw_path.exists());
+    assert!(vcd_path.exists());
+
+    // 3. `neo wave trace.neowave` prints typed table; `--to-vcd -` emits valid VCD.
+    let mut wave_out = Vec::new();
+    let mut wave_err = Vec::new();
+    assert_eq!(
+        run_cli(
+            ["neo", "wave", nw_path.to_str().unwrap()],
+            &mut wave_out,
+            &mut wave_err
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&wave_err)
+    );
+    let table = String::from_utf8(wave_out).unwrap();
+    assert!(table.contains("Counter"));
+    assert!(table.contains("count"));
+
+    let mut vcd_out = Vec::new();
+    let mut vcd_err = Vec::new();
+    assert_eq!(
+        run_cli(
+            ["neo", "wave", nw_path.to_str().unwrap(), "--to-vcd", "-"],
+            &mut vcd_out,
+            &mut vcd_err
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&vcd_err)
+    );
+    let converted = String::from_utf8(vcd_out).unwrap();
+    assert!(converted.contains("$scope module Counter $end"));
+    assert!(converted.contains("$dumpvars"));
+}

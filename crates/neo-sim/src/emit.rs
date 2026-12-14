@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use neo_ir::{BinaryOp, BitConst, Expr, IrResetKind, LValue, PortDir, SignalKind, Stmt, UnaryOp};
+use neo_ir::{
+    BinaryOp, BitConst, Expr, HwType, IrResetKind, LValue, PortDir, SignalKind, Stmt, UnaryOp,
+};
 
 use crate::SimError;
 use crate::analysis::{
@@ -11,6 +13,7 @@ use crate::analysis::{
     PipelineIsland, collect_stmt_sig_io,
 };
 use crate::flatten::{FlatClock, FlatDesign, FlatPort, FlatSigId};
+use crate::trace;
 
 /// Options controlling simulator C++20 code generation.
 #[derive(Debug, Clone)]
@@ -21,6 +24,10 @@ pub struct SimOptions {
     pub fuse_pipelines: bool,
     /// Optional override for the generated C++ class name (defaults to `<TopName>Sim`).
     pub class_name: Option<String>,
+    /// Emit zero-dependency `.neowave` (rich typed) and `.vcd` waveform tracing hooks
+    /// (`open_neowave`, `open_vcd`, `read_traced_hex`, and state snapshots).
+    /// Disabled by default so untraced simulation has zero overhead.
+    pub enable_trace: bool,
 }
 
 impl Default for SimOptions {
@@ -28,6 +35,7 @@ impl Default for SimOptions {
         Self {
             fuse_pipelines: true,
             class_name: None,
+            enable_trace: false,
         }
     }
 }
@@ -74,6 +82,10 @@ struct CppEmitter<'a> {
     islands: HashMap<usize, &'a PipelineIsland>,
     /// Map signal -> sanitized member/local base name.
     sig_names: Vec<String>,
+    /// Ordered list of signals traced when `options.enable_trace` is true.
+    traced_signals: Vec<FlatSigId>,
+    /// Set of combinational wire signals mirrored onto `tw_<name>` members for tracing.
+    traced_wires: HashSet<FlatSigId>,
 }
 
 impl<'a> CppEmitter<'a> {
@@ -95,9 +107,71 @@ impl<'a> CppEmitter<'a> {
             .collect();
 
         let mut islands = HashMap::new();
+        let mut owned_comb = HashSet::new();
         for dom in &analyzed.domains {
             for isl in &dom.fused_islands {
                 islands.insert(isl.id, isl);
+                owned_comb.extend(isl.owned_comb_nodes.iter().copied());
+            }
+        }
+
+        let mut owned_wires = HashSet::new();
+        for &cnode in &owned_comb {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, flat, &mut ws);
+            owned_wires.extend(ws);
+        }
+
+        let mut emitted_ports: HashSet<&str> = HashSet::new();
+        for p in &data_inputs {
+            emitted_ports.insert(p.name.as_str());
+        }
+        for p in &data_outputs {
+            emitted_ports.insert(p.name.as_str());
+        }
+        for clk in &flat.clocks {
+            if let Some(ref rname) = clk.reset_port_name {
+                emitted_ports.insert(rname.as_str());
+            }
+        }
+        let mut stateful_reg_set: HashSet<FlatSigId> = HashSet::new();
+        for dom in &analyzed.domains {
+            stateful_reg_set.extend(dom.stateful_regs.iter().copied());
+        }
+
+        let mut traced_signals = Vec::new();
+        let mut traced_wires = HashSet::new();
+        if options.enable_trace {
+            let clock_sigs: HashSet<FlatSigId> = flat.clocks.iter().map(|c| c.signal).collect();
+            for sig in &flat.signals {
+                if sig.width == 0
+                    || matches!(sig.hw_type, HwType::Clock)
+                    || clock_sigs.contains(&sig.id)
+                    || analyzed.eliminated_regs.contains(&sig.id)
+                {
+                    continue;
+                }
+                match sig.kind {
+                    SignalKind::PortInput | SignalKind::PortOutput => {
+                        if !emitted_ports.contains(sig.name.as_str()) {
+                            continue;
+                        }
+                    }
+                    SignalKind::Reg => {
+                        if !stateful_reg_set.contains(&sig.id)
+                            && !analyzed.ring_output_regs.contains_key(&sig.id)
+                        {
+                            continue;
+                        }
+                    }
+                    SignalKind::Wire => {
+                        if owned_wires.contains(&sig.id) {
+                            continue;
+                        }
+                        traced_wires.insert(sig.id);
+                    }
+                }
+                traced_signals.push(sig.id);
             }
         }
 
@@ -114,6 +188,8 @@ impl<'a> CppEmitter<'a> {
             data_outputs,
             islands,
             sig_names,
+            traced_signals,
+            traced_wires,
         }
     }
 
@@ -139,6 +215,11 @@ impl<'a> CppEmitter<'a> {
         self.line("#include <cstdint>");
         self.line("#include <cstring>");
         self.line("#include <type_traits>");
+        if self.options.enable_trace {
+            self.line("#include <cstdio>");
+            self.line("#include <string>");
+            self.line("#include <vector>");
+        }
         self.blank();
 
         self.emit_runtime_helpers();
@@ -149,6 +230,9 @@ impl<'a> CppEmitter<'a> {
 
     fn emit_runtime_helpers(&mut self) {
         self.out.push_str(CPP_RUNTIME_HELPERS);
+        if self.options.enable_trace {
+            self.out.push_str(CPP_TRACE_HELPERS);
+        }
     }
 
     fn emit_sim_class(&mut self) -> Result<(), SimError> {
@@ -252,6 +336,16 @@ impl<'a> CppEmitter<'a> {
         self.line("eval_comb();");
         self.indent -= 1;
         self.line("}");
+        if self.options.enable_trace {
+            self.line(&format!(
+                "~{}() {{ close_neowave(); close_vcd(); }}",
+                self.class_name
+            ));
+            self.line(&format!(
+                "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
+                self.class_name, self.class_name, self.class_name, self.class_name
+            ));
+        }
         self.blank();
 
         // 5. Pure stateless fused pipeline evaluators `eval_pipe_k(...)`.
@@ -311,6 +405,12 @@ impl<'a> CppEmitter<'a> {
             self.blank();
         }
 
+        // 8b. Waveform tracing & state snapshot API (only when `enable_trace` is set).
+        if self.options.enable_trace {
+            self.emit_trace_methods(&domains)?;
+            self.blank();
+        }
+
         // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers.
         self.indent -= 1;
         self.line("private:");
@@ -333,6 +433,23 @@ impl<'a> CppEmitter<'a> {
                 ));
                 self.line(&format!("uint32_t pipe_head_{} = 0;", isl.id));
             }
+        }
+        if self.options.enable_trace {
+            self.line("// --- Waveform trace mirror wires & file handles ---");
+            let mut tw_list: Vec<FlatSigId> = self.traced_wires.iter().copied().collect();
+            tw_list.sort();
+            for wsig in tw_list {
+                let w = self.flat.signal(wsig).width;
+                self.line(&format!(
+                    "{} tw_{} = {{}};",
+                    cpp_type(w),
+                    self.sig_names[wsig.0 as usize]
+                ));
+            }
+            self.line("std::FILE* nw_fp_ = nullptr;");
+            self.line("std::FILE* vcd_fp_ = nullptr;");
+            self.line("std::vector<std::string> last_nw_hex_;");
+            self.line("std::vector<std::string> last_vcd_bin_;");
         }
 
         self.indent -= 1;
@@ -560,15 +677,34 @@ impl<'a> CppEmitter<'a> {
         self.line("void eval_comb() noexcept {");
         self.indent += 1;
 
+        // When tracing is enabled, evaluate all non-owned combinational nodes so every traced
+        // internal wire reflects the current cycle's exact value.
+        let nodes: Vec<CombNode> = if self.options.enable_trace {
+            let mut owned = HashSet::new();
+            for dom in &self.analyzed.domains {
+                for isl in &dom.fused_islands {
+                    owned.extend(isl.owned_comb_nodes.iter().copied());
+                }
+            }
+            self.analyzed
+                .comb_topo
+                .iter()
+                .copied()
+                .filter(|n| !owned.contains(n))
+                .collect()
+        } else {
+            self.analyzed.output_comb_nodes.clone()
+        };
+
         let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
         let mut written = Vec::new();
-        for &cnode in &self.analyzed.output_comb_nodes {
+        for &cnode in &nodes {
             collect_comb_node_written_sigs(cnode, self.flat, &mut written);
         }
         written.sort();
         written.dedup();
         let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
-        for sig in written {
+        for &sig in &written {
             let fs = self.flat.signal(sig);
             if fs.kind == SignalKind::PortOutput {
                 dst_map.insert(sig, cpp_ident(&fs.name));
@@ -582,12 +718,20 @@ impl<'a> CppEmitter<'a> {
             }
         }
         let empty_ring = HashMap::new();
-        for &cnode in &self.analyzed.output_comb_nodes {
+        for &cnode in &nodes {
             let scope = ReadScope::Member {
                 overrides: &local_wires,
                 ring_elem_overrides: &empty_ring,
             };
             self.emit_comb_node(cnode, &scope, &dst_map)?;
+        }
+        if self.options.enable_trace {
+            for &sig in &written {
+                if self.traced_wires.contains(&sig) {
+                    let sname = &self.sig_names[sig.0 as usize];
+                    self.line(&format!("tw_{sname} = w_{sname};"));
+                }
+            }
         }
 
         self.indent -= 1;
@@ -607,6 +751,11 @@ impl<'a> CppEmitter<'a> {
         self.indent += 1;
         self.emit_domain_step_body(dom, false)?;
         self.line("eval_comb();");
+        if self.options.enable_trace {
+            self.line(&format!(
+                "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cname}\", false);"
+            ));
+        }
         self.indent -= 1;
         self.line("}");
         self.blank();
@@ -627,6 +776,11 @@ impl<'a> CppEmitter<'a> {
                     }
                 }
                 self.line("eval_comb();");
+                if self.options.enable_trace {
+                    self.line(&format!(
+                        "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cname}\", true);"
+                    ));
+                }
                 self.indent -= 1;
                 self.line("}");
                 self.blank();
@@ -636,6 +790,11 @@ impl<'a> CppEmitter<'a> {
             self.indent += 1;
             self.emit_domain_step_body(dom, true)?;
             self.line("eval_comb();");
+            if self.options.enable_trace {
+                self.line(&format!(
+                    "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cname}\", true);"
+                ));
+            }
             self.indent -= 1;
             self.line("}");
             self.blank();
@@ -1963,6 +2122,346 @@ impl<'a> CppEmitter<'a> {
             }
         })
     }
+
+    fn emit_trace_methods(&mut self, domains: &[ClockDomainAnalysis]) -> Result<(), SimError> {
+        let traced_u32: Vec<u32> = self.traced_signals.iter().map(|s| s.0).collect();
+        let header = trace::build_header(self.flat, &traced_u32, self.options.fuse_pipelines);
+        let header_json = serde_json::to_string(&header)
+            .map_err(|e| SimError::new(format!("failed to serialize .neowave header: {e}")))?;
+
+        self.line("// --- Waveform tracing (.neowave & .vcd) + time-travel state snapshots ---");
+        self.line("bool trace_enabled = true;");
+        self.line("uint64_t trace_cycle = 0;");
+        self.line(&format!(
+            "static constexpr size_t NUM_TRACED = {};",
+            self.traced_signals.len()
+        ));
+        self.blank();
+
+        // Embedded .neowave header JSON (line 1 of every .neowave file).
+        self.line("static const char* neowave_header_json() noexcept {");
+        self.indent += 1;
+        self.line(&format!("return R\"NEOWAVE({header_json})NEOWAVE\";"));
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // POD StateSnapshot for instant time-travel stepping in interactive debugger.
+        self.line("struct StateSnapshot {");
+        self.indent += 1;
+        for p in self.data_inputs.clone() {
+            let ident = cpp_ident(&p.name);
+            self.line(&format!("{} in_{ident} = {{}};", cpp_type(p.width)));
+        }
+        for clk in &self.flat.clocks {
+            if let Some(ref rname) = clk.reset_port_name {
+                let ident = cpp_ident(rname);
+                self.line(&format!("uint8_t rst_{ident} = 0;"));
+            }
+        }
+        for dom in domains {
+            for &r in &dom.stateful_regs {
+                let w = self.flat.signal(r).width;
+                let sname = &self.sig_names[r.0 as usize];
+                self.line(&format!("{} r_{sname} = {{}};", cpp_type(w)));
+            }
+            for isl in &dom.fused_islands {
+                self.line(&format!(
+                    "PipeOut_{} pipe_ring_{}[{}] = {{}};",
+                    isl.id, isl.id, isl.depth
+                ));
+                self.line(&format!("uint32_t pipe_head_{} = 0;", isl.id));
+            }
+        }
+        self.line("uint64_t trace_cycle = 0;");
+        self.indent -= 1;
+        self.line("};");
+        self.blank();
+
+        self.line("StateSnapshot snapshot_state() const noexcept {");
+        self.indent += 1;
+        self.line("StateSnapshot s{};");
+        for p in self.data_inputs.clone() {
+            let ident = cpp_ident(&p.name);
+            self.line(&format!("s.in_{ident} = {ident};"));
+        }
+        for clk in &self.flat.clocks {
+            if let Some(ref rname) = clk.reset_port_name {
+                let ident = cpp_ident(rname);
+                self.line(&format!("s.rst_{ident} = {ident};"));
+            }
+        }
+        for dom in domains {
+            for &r in &dom.stateful_regs {
+                let sname = &self.sig_names[r.0 as usize];
+                self.line(&format!("s.r_{sname} = r_{sname};"));
+            }
+            for isl in &dom.fused_islands {
+                self.line(&format!(
+                    "for (size_t i = 0; i < {}; ++i) s.pipe_ring_{}[i] = pipe_ring_{}[i];",
+                    isl.depth, isl.id, isl.id
+                ));
+                self.line(&format!("s.pipe_head_{} = pipe_head_{};", isl.id, isl.id));
+            }
+        }
+        self.line("s.trace_cycle = trace_cycle;");
+        self.line("return s;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line("void restore_state(const StateSnapshot& s) noexcept {");
+        self.indent += 1;
+        for p in self.data_inputs.clone() {
+            let ident = cpp_ident(&p.name);
+            self.line(&format!("{ident} = s.in_{ident};"));
+        }
+        for clk in &self.flat.clocks {
+            if let Some(ref rname) = clk.reset_port_name {
+                let ident = cpp_ident(rname);
+                self.line(&format!("{ident} = s.rst_{ident};"));
+            }
+        }
+        for dom in domains {
+            for &r in &dom.stateful_regs {
+                let sname = &self.sig_names[r.0 as usize];
+                self.line(&format!("r_{sname} = s.r_{sname};"));
+            }
+            for isl in &dom.fused_islands {
+                self.line(&format!(
+                    "for (size_t i = 0; i < {}; ++i) pipe_ring_{}[i] = s.pipe_ring_{}[i];",
+                    isl.depth, isl.id, isl.id
+                ));
+                self.line(&format!("pipe_head_{} = s.pipe_head_{};", isl.id, isl.id));
+            }
+        }
+        self.line("trace_cycle = s.trace_cycle;");
+        self.line("eval_comb();");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // Precompute (width, member_expr) for each traced signal to avoid overlapping borrows.
+        let traced_exprs: Vec<(u32, String)> = self
+            .traced_signals
+            .iter()
+            .map(|&sig| {
+                let fs = self.flat.signal(sig);
+                let expr =
+                    if let Some(&(island_id, slot)) = self.analyzed.ring_output_regs.get(&sig) {
+                        format!("pipe_ring_{island_id}[pipe_head_{island_id}].o{slot}")
+                    } else {
+                        match fs.kind {
+                            SignalKind::PortInput | SignalKind::PortOutput => cpp_ident(&fs.name),
+                            SignalKind::Reg => format!("r_{}", self.sig_names[sig.0 as usize]),
+                            SignalKind::Wire => format!("tw_{}", self.sig_names[sig.0 as usize]),
+                        }
+                    };
+                (fs.width, expr)
+            })
+            .collect();
+
+        // `read_traced_hex(out)`
+        self.line("void read_traced_hex(std::vector<std::string>& out) const {");
+        self.indent += 1;
+        self.line("out.resize(NUM_TRACED);");
+        for (idx, (w, expr)) in traced_exprs.iter().enumerate() {
+            self.line(&format!("out[{idx}] = neo_sim::to_hex<{w}>({expr});"));
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // `read_traced_bin(out)`
+        self.line("void read_traced_bin(std::vector<std::string>& out) const {");
+        self.indent += 1;
+        self.line("out.resize(NUM_TRACED);");
+        for (idx, (w, expr)) in traced_exprs.iter().enumerate() {
+            self.line(&format!("out[{idx}] = neo_sim::to_bin<{w}>({expr});"));
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // `open_neowave` / `close_neowave`
+        self.line("bool open_neowave(const char* path) {");
+        self.indent += 1;
+        self.line("close_neowave();");
+        self.line("nw_fp_ = std::fopen(path, \"w\");");
+        self.line("if (!nw_fp_) return false;");
+        self.line("std::fputs(neowave_header_json(), nw_fp_);");
+        self.line("std::fputc('\\n', nw_fp_);");
+        self.line("read_traced_hex(last_nw_hex_);");
+        self.line("std::fprintf(nw_fp_, \"{\\\"c\\\":%llu,\\\"d\\\":[\", (unsigned long long)trace_cycle);");
+        self.line("for (size_t i = 0; i < NUM_TRACED; ++i) {");
+        self.indent += 1;
+        self.line("if (i > 0) std::fputc(',', nw_fp_);");
+        self.line("std::fprintf(nw_fp_, \"[%zu,\\\"%s\\\"]\", i, last_nw_hex_[i].c_str());");
+        self.indent -= 1;
+        self.line("}");
+        self.line("std::fputs(\"]}\\n\", nw_fp_);");
+        self.line("std::fflush(nw_fp_);");
+        self.line("return true;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line("void close_neowave() {");
+        self.indent += 1;
+        self.line("if (nw_fp_) { std::fclose(nw_fp_); nw_fp_ = nullptr; }");
+        self.line("last_nw_hex_.clear();");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // Static tables of VCD metadata (width + id code) for fast VCD writing.
+        let vcd_codes: Vec<String> = (0..self.traced_signals.len()).map(trace::vcd_id).collect();
+        let vcd_widths: Vec<u32> = self
+            .traced_signals
+            .iter()
+            .map(|&s| self.flat.signal(s).width)
+            .collect();
+
+        // `open_vcd` / `close_vcd`
+        self.line("bool open_vcd(const char* path) {");
+        self.indent += 1;
+        self.line("close_vcd();");
+        self.line("vcd_fp_ = std::fopen(path, \"w\");");
+        self.line("if (!vcd_fp_) return false;");
+        self.line("std::fputs(\"$version neo-sim $end\\n$timescale 1ns $end\\n\", vcd_fp_);");
+        self.line(&format!(
+            "std::fputs(\"$scope module {} $end\\n\", vcd_fp_);",
+            self.flat.top_name
+        ));
+        for (idx, &sig) in self.traced_signals.clone().iter().enumerate() {
+            let fs = self.flat.signal(sig);
+            let kind = if fs.kind == SignalKind::Reg {
+                "reg"
+            } else {
+                "wire"
+            };
+            let code_escaped = escape_c_str(&vcd_codes[idx]);
+            self.line(&format!(
+                "std::fputs(\"$var {kind} {} {code_escaped} {} $end\\n\", vcd_fp_);",
+                fs.width, fs.name
+            ));
+        }
+        self.line("std::fputs(\"$upscope $end\\n$enddefinitions $end\\n\", vcd_fp_);");
+        self.line("read_traced_bin(last_vcd_bin_);");
+        self.line("std::fprintf(vcd_fp_, \"#%llu\\n$dumpvars\\n\", (unsigned long long)(trace_cycle * 10ULL));");
+        self.line("for (size_t i = 0; i < NUM_TRACED; ++i) emit_vcd_entry_(i, last_vcd_bin_[i]);");
+        self.line("std::fputs(\"$end\\n\", vcd_fp_);");
+        self.line("std::fflush(vcd_fp_);");
+        self.line("return true;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line("void close_vcd() {");
+        self.indent += 1;
+        self.line("if (vcd_fp_) { std::fclose(vcd_fp_); vcd_fp_ = nullptr; }");
+        self.line("last_vcd_bin_.clear();");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // `trace_record(clk_name, rst_active)`
+        self.line("void trace_record(const char* clk_name, bool rst_active) {");
+        self.indent += 1;
+        self.line("++trace_cycle;");
+        self.line("if (nw_fp_) {");
+        self.indent += 1;
+        self.line("std::vector<std::string> cur;");
+        self.line("read_traced_hex(cur);");
+        self.line("std::fprintf(nw_fp_, \"{\\\"c\\\":%llu,\\\"clk\\\":\\\"%s\\\"\", (unsigned long long)trace_cycle, clk_name);");
+        self.line("if (rst_active) std::fputs(\",\\\"rst\\\":true\", nw_fp_);");
+        self.line("std::fputs(\",\\\"d\\\":[\", nw_fp_);");
+        self.line("bool first = true;");
+        self.line("for (size_t i = 0; i < NUM_TRACED; ++i) {");
+        self.indent += 1;
+        self.line("if (i >= last_nw_hex_.size() || cur[i] != last_nw_hex_[i]) {");
+        self.indent += 1;
+        self.line("if (!first) std::fputc(',', nw_fp_);");
+        self.line("first = false;");
+        self.line("std::fprintf(nw_fp_, \"[%zu,\\\"%s\\\"]\", i, cur[i].c_str());");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        self.line("std::fputs(\"]}\\n\", nw_fp_);");
+        self.line("last_nw_hex_ = std::move(cur);");
+        self.indent -= 1;
+        self.line("}");
+        self.line("if (vcd_fp_) {");
+        self.indent += 1;
+        self.line("std::vector<std::string> cur;");
+        self.line("read_traced_bin(cur);");
+        self.line(
+            "std::fprintf(vcd_fp_, \"#%llu\\n\", (unsigned long long)(trace_cycle * 10ULL));",
+        );
+        self.line("for (size_t i = 0; i < NUM_TRACED; ++i) {");
+        self.indent += 1;
+        self.line("if (i >= last_vcd_bin_.size() || cur[i] != last_vcd_bin_[i]) {");
+        self.indent += 1;
+        self.line("emit_vcd_entry_(i, cur[i]);");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        self.line("last_vcd_bin_ = std::move(cur);");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // Private-ish helper for VCD entry formatting.
+        self.line("void emit_vcd_entry_(size_t idx, const std::string& bin) {");
+        self.indent += 1;
+        if self.traced_signals.is_empty() {
+            self.line("(void)idx; (void)bin;");
+        } else {
+            let codes_arr: Vec<String> = vcd_codes
+                .iter()
+                .map(|c| format!("\"{}\"", escape_c_str(c)))
+                .collect();
+            let widths_arr: Vec<String> = vcd_widths.iter().map(|w| w.to_string()).collect();
+            self.line(&format!(
+                "static constexpr const char* kCodes[NUM_TRACED] = {{{}}};",
+                codes_arr.join(", ")
+            ));
+            self.line(&format!(
+                "static constexpr uint32_t kWidths[NUM_TRACED] = {{{}}};",
+                widths_arr.join(", ")
+            ));
+            self.line("if (kWidths[idx] == 1) {");
+            self.indent += 1;
+            self.line("char b = bin.empty() ? '0' : bin.back();");
+            self.line("std::fprintf(vcd_fp_, \"%c%s\\n\", b, kCodes[idx]);");
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            self.line("std::fprintf(vcd_fp_, \"b%s %s\\n\", bin.c_str(), kCodes[idx]);");
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+}
+
+fn escape_c_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut Vec<FlatSigId>) {
@@ -2041,7 +2540,7 @@ fn to_bool_expr(expr: &str, width: u32) -> String {
     }
 }
 
-fn cpp_ident(raw: &str) -> String {
+pub(crate) fn cpp_ident(raw: &str) -> String {
     let mut s = String::with_capacity(raw.len() + 2);
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -2650,4 +3149,125 @@ constexpr storage_t<OutW> repeat(storage_t<ElemW> a) noexcept {
 
 } // namespace neo_sim
 #endif // NEO_SIM_RUNTIME_DEFINED
+"#;
+
+const CPP_TRACE_HELPERS: &str = r#"
+#ifndef NEO_SIM_TRACE_HELPERS_DEFINED
+#define NEO_SIM_TRACE_HELPERS_DEFINED
+namespace neo_sim {
+
+template <uint32_t W>
+inline std::string to_hex(storage_t<W> v) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  if constexpr (W <= 64) {
+    uint64_t x = static_cast<uint64_t>(v);
+    if (x == 0) return "0";
+    char buf[16];
+    int n = 0;
+    while (x != 0) {
+      buf[n++] = kHex[x & 0xFU];
+      x >>= 4;
+    }
+    std::string s(n, '0');
+    for (int i = 0; i < n; ++i) s[i] = buf[n - 1 - i];
+    return s;
+  } else if constexpr (W <= 128) {
+    u128_t x = static_cast<u128_t>(v);
+    if (x == 0) return "0";
+    char buf[32];
+    int n = 0;
+    while (x != 0) {
+      buf[n++] = kHex[static_cast<unsigned>(x & 0xFU)];
+      x >>= 4;
+    }
+    std::string s(n, '0');
+    for (int i = 0; i < n; ++i) s[i] = buf[n - 1 - i];
+    return s;
+  } else {
+    constexpr uint32_t nibbles = (W + 3) / 4;
+    std::string s;
+    s.reserve(nibbles);
+    bool started = false;
+    for (uint32_t ni = nibbles; ni-- > 0;) {
+      unsigned nib = 0;
+      for (uint32_t b = 0; b < 4; ++b) {
+        uint32_t bit = ni * 4 + b;
+        if (bit < W && v.get_bit(bit)) nib |= (1U << b);
+      }
+      if (nib != 0 || started || ni == 0) {
+        started = true;
+        s.push_back(kHex[nib]);
+      }
+    }
+    return s;
+  }
+}
+
+template <uint32_t W>
+inline std::string to_bin(storage_t<W> v) {
+  std::string s(W, '0');
+  if constexpr (W <= 64) {
+    uint64_t x = static_cast<uint64_t>(v);
+    for (uint32_t i = 0; i < W; ++i) {
+      s[W - 1 - i] = ((x >> i) & 1ULL) ? '1' : '0';
+    }
+  } else if constexpr (W <= 128) {
+    u128_t x = static_cast<u128_t>(v);
+    for (uint32_t i = 0; i < W; ++i) {
+      s[W - 1 - i] = ((x >> i) & 1U) ? '1' : '0';
+    }
+  } else {
+    for (uint32_t i = 0; i < W; ++i) {
+      s[W - 1 - i] = v.get_bit(i) ? '1' : '0';
+    }
+  }
+  return s;
+}
+
+template <uint32_t W>
+inline storage_t<W> from_hex(const char* hex) noexcept {
+  if (!hex) return storage_t<W>{};
+  if (hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex += 2;
+  auto hex_val = [](char c) noexcept -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  if constexpr (W <= 64) {
+    uint64_t x = 0;
+    for (const char* p = hex; *p; ++p) {
+      int d = hex_val(*p);
+      if (d >= 0) x = (x << 4) | static_cast<uint64_t>(d);
+    }
+    return mask<W>(static_cast<storage_t<W>>(x));
+  } else if constexpr (W <= 128) {
+    u128_t x = 0;
+    for (const char* p = hex; *p; ++p) {
+      int d = hex_val(*p);
+      if (d >= 0) x = (x << 4) | static_cast<u128_t>(d);
+    }
+    return mask<W>(x);
+  } else {
+    BitVec<W> r{};
+    // Collect valid hex digits, then place LSB-first.
+    std::string digits;
+    for (const char* p = hex; *p; ++p) {
+      int d = hex_val(*p);
+      if (d >= 0) digits.push_back(static_cast<char>(d));
+    }
+    uint32_t bit = 0;
+    for (size_t i = digits.size(); i-- > 0 && bit < W;) {
+      unsigned nib = static_cast<unsigned>(digits[i]);
+      for (uint32_t b = 0; b < 4 && bit < W; ++b, ++bit) {
+        if ((nib >> b) & 1U) r.set_bit(bit, true);
+      }
+    }
+    r.mask_top();
+    return r;
+  }
+}
+
+} // namespace neo_sim
+#endif // NEO_SIM_TRACE_HELPERS_DEFINED
 "#;

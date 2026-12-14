@@ -8,7 +8,7 @@ use neo_diag::{Diagnostic, DiagnosticFormatter, Severity, SourceDb};
 use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
-use neo_sim::{SimOptions, emit_sim};
+use neo_sim::{SimOptions, emit_interactive_cpp, emit_sim, format_neowave_table, neowave_to_vcd};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
 use neo_workspace::{
     MANIFEST_FILE_NAME, PhysicalSourceProvider, Workspace, normalize_lexical_path,
@@ -33,6 +33,10 @@ pub enum Command {
     Check(CheckArgs),
     /// Elaborate and compile a Neo project or file to hardware artifacts.
     Build(BuildArgs),
+    /// Compile and run a Neo-native C++20 simulation (batch waveforms or interactive debugger).
+    Sim(SimArgs),
+    /// Inspect a `.neowave` rich typed waveform or convert it to standard `.vcd`.
+    Wave(WaveArgs),
     /// Initialize a new Neo project with `neo.toml` and `src/main.neo`.
     Init(InitArgs),
     /// Start the Neo Language Server Protocol (LSP) server over stdio.
@@ -155,6 +159,10 @@ pub struct BuildArgs {
     #[arg(long)]
     pub sim_no_fuse: bool,
 
+    /// Emit `.neowave` / `.vcd` waveform tracing and snapshot hooks in `--format sim` headers.
+    #[arg(long)]
+    pub sim_trace: bool,
+
     /// Control ANSI color output for diagnostics.
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
@@ -174,6 +182,87 @@ pub struct BuildArgs {
     /// Optional Z3 solver resource limit per query.
     #[arg(long, value_name = "N")]
     pub z3_rlimit: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct SimArgs {
+    /// Path to a Neo project directory, `neo.toml`, or `.neo` source file.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Override the project source root directory.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+
+    /// Elaborate a specific module in the entry file as the top module (overrides `@top`).
+    #[arg(long, value_name = "MODULE")]
+    pub top: Option<String>,
+
+    /// Run an interactive NDJSON stdin/stdout simulation session (used by the VS Code debugger).
+    #[arg(long)]
+    pub interactive: bool,
+
+    /// Number of steady-state cycles to execute in batch mode.
+    #[arg(long, value_name = "N", default_value_t = 16)]
+    pub cycles: u64,
+
+    /// Number of initial reset cycles to execute in batch mode before steady-state stepping.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub reset_cycles: u64,
+
+    /// Clock name to step in batch mode (defaults to the first clock domain).
+    #[arg(long, value_name = "CLK")]
+    pub clock: Option<String>,
+
+    /// Write rich typed `.neowave` trace to this file path (batch mode).
+    #[arg(long, value_name = "PATH")]
+    pub wave: Option<PathBuf>,
+
+    /// Write standard IEEE-1364 `.vcd` trace to this file path (batch mode).
+    #[arg(long, value_name = "PATH")]
+    pub vcd: Option<PathBuf>,
+
+    /// C++20 compiler to invoke (defaults to `clang++`, falling back to `c++`).
+    #[arg(long, value_name = "CXX")]
+    pub cxx: Option<String>,
+
+    /// Control ANSI color output for diagnostics.
+    #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
+    pub color: ColorChoice,
+
+    /// Diagnostic output format (`human` or `json` newline-delimited JSON).
+    #[arg(long, value_enum, default_value_t = MessageFormat::Human)]
+    pub message_format: MessageFormat,
+
+    /// Fail with a non-zero exit code if any warning diagnostics are emitted.
+    #[arg(long)]
+    pub deny_warnings: bool,
+
+    /// Per-query Z3 solver timeout in milliseconds.
+    #[arg(long, value_name = "MS", default_value_t = 2000)]
+    pub z3_timeout: u32,
+
+    /// Optional Z3 solver resource limit per query.
+    #[arg(long, value_name = "N")]
+    pub z3_rlimit: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct WaveArgs {
+    /// Path to a `.neowave` waveform trace file.
+    pub file: PathBuf,
+
+    /// Export standard IEEE-1364 `.vcd` to this file path (or `-` for stdout).
+    #[arg(long, value_name = "PATH")]
+    pub to_vcd: Option<PathBuf>,
+
+    /// First cycle index to display in terminal table mode.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub start: u64,
+
+    /// Maximum number of cycles to display in terminal table mode.
+    #[arg(long, value_name = "N", default_value_t = 32)]
+    pub count: usize,
 }
 
 /// Executes the `neo` CLI with the given arguments and output writers, returning a process exit code.
@@ -202,6 +291,8 @@ where
     match cli.command {
         Command::Check(check_args) => run_check(&check_args, &mut stderr),
         Command::Build(build_args) => run_build(&build_args, &mut stdout, &mut stderr),
+        Command::Sim(sim_args) => run_sim(&sim_args, &mut stdout, &mut stderr),
+        Command::Wave(wave_args) => run_wave(&wave_args, &mut stdout, &mut stderr),
         Command::Init(init_args) => run_init(&init_args, &mut stdout, &mut stderr),
         Command::Lsp(_) => {
             let reader = BufReader::new(std::io::stdin());
@@ -227,7 +318,11 @@ fn should_use_color(choice: ColorChoice) -> bool {
     }
 }
 
-fn format_path_relative_to_cwd(path: &Path, cwd: &Path, canon_cwd: Option<&Path>) -> Option<String> {
+fn format_path_relative_to_cwd(
+    path: &Path,
+    cwd: &Path,
+    canon_cwd: Option<&Path>,
+) -> Option<String> {
     let rel = canon_cwd
         .and_then(|c| path.strip_prefix(c).ok())
         .or_else(|| path.strip_prefix(cwd).ok())?;
@@ -283,7 +378,13 @@ fn write_diagnostics<W: Write>(
                     if let Some(sf) = display_db.get(diag.span.file) {
                         let s = sf.line_col(diag.span.start);
                         let e = sf.line_col(diag.span.end.max(diag.span.start));
-                        (sf.name.as_str(), s.line + 1, s.col + 1, e.line + 1, e.col + 1)
+                        (
+                            sf.name.as_str(),
+                            s.line + 1,
+                            s.col + 1,
+                            e.line + 1,
+                            e.col + 1,
+                        )
                     } else {
                         ("<unknown>", 1, 1, 1, 1)
                     };
@@ -406,14 +507,14 @@ fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
     let provider = PhysicalSourceProvider::new();
     let mut workspace = Workspace::new();
 
-    let (_config, program) = match workspace.load_project(&args.path, &provider, args.root.as_deref())
-    {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            let _ = writeln!(stderr, "error: {err}");
-            return 1;
-        }
-    };
+    let (_config, program) =
+        match workspace.load_project(&args.path, &provider, args.root.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        };
 
     let checked = neo_check::check_program_with_options(
         &program,
@@ -448,10 +549,7 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
             return 1;
         }
         if args.out.is_none() {
-            let _ = writeln!(
-                stderr,
-                "error: `--split-files` requires `--out <DIR>`"
-            );
+            let _ = writeln!(stderr, "error: `--split-files` requires `--out <DIR>`");
             return 1;
         }
     }
@@ -460,14 +558,14 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
     let provider = PhysicalSourceProvider::new();
     let mut workspace = Workspace::new();
 
-    let (_config, program) = match workspace.load_project(&args.path, &provider, args.root.as_deref())
-    {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            let _ = writeln!(stderr, "error: {err}");
-            return 1;
-        }
-    };
+    let (_config, program) =
+        match workspace.load_project(&args.path, &provider, args.root.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        };
 
     let checked = neo_check::check_program_with_options(
         &program,
@@ -565,6 +663,7 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
             &SimOptions {
                 fuse_pipelines: !args.sim_no_fuse,
                 class_name: None,
+                enable_trace: args.sim_trace,
             },
         ) {
             Ok(cpp) => cpp,
@@ -674,8 +773,249 @@ fn would_overwrite_input_source(dest: &Path, program: &neo_workspace::LoadedProg
     }
 
     program.file_paths.keys().any(|src_path| {
-        let src_canon = std::fs::canonicalize(src_path)
-            .unwrap_or_else(|_| normalize_lexical_path(src_path));
+        let src_canon =
+            std::fs::canonicalize(src_path).unwrap_or_else(|_| normalize_lexical_path(src_path));
         dest_canon == src_canon
     })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
+    let use_color = should_use_color(args.color);
+    let provider = PhysicalSourceProvider::new();
+    let mut workspace = Workspace::new();
+
+    let (_config, program) =
+        match workspace.load_project(&args.path, &provider, args.root.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        };
+
+    let checked = neo_check::check_program_with_options(
+        &program,
+        &neo_check::CheckOptions {
+            z3_timeout_ms: args.z3_timeout,
+            z3_rlimit: args.z3_rlimit,
+            collect_ide_info: false,
+        },
+    );
+    write_diagnostics(
+        stderr,
+        &checked.diagnostics,
+        &workspace,
+        use_color,
+        args.message_format,
+    );
+    if has_blocking_diagnostics(&checked.diagnostics, args.deny_warnings) {
+        return 1;
+    }
+
+    let elab = neo_elab::elaborate_with_top(&program, &checked, args.top.as_deref());
+    write_diagnostics(
+        stderr,
+        &elab.diagnostics,
+        &workspace,
+        use_color,
+        args.message_format,
+    );
+    let Some(design) = elab.design else {
+        return 1;
+    };
+    if has_blocking_diagnostics(&elab.diagnostics, args.deny_warnings) {
+        return 1;
+    }
+
+    let cpp_source = match emit_interactive_cpp(&design) {
+        Ok(src) => src,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: failed to emit simulator: {err}");
+            return 1;
+        }
+    };
+
+    let hash = fnv1a_64(cpp_source.as_bytes());
+    let cache_dir = std::env::temp_dir().join("neo-sim-cache");
+    if let Err(err) = std::fs::create_dir_all(&cache_dir) {
+        let _ = writeln!(stderr, "error: failed to create cache dir: {err}");
+        return 1;
+    }
+    let cpp_path = cache_dir.join(format!("sim_{hash:016x}.cpp"));
+    let bin_path = cache_dir.join(format!("sim_{hash:016x}{}", std::env::consts::EXE_SUFFIX));
+
+    if !bin_path.exists() {
+        if let Err(err) = std::fs::write(&cpp_path, cpp_source.as_bytes()) {
+            let _ = writeln!(stderr, "error: failed to write simulator source: {err}");
+            return 1;
+        }
+        let candidates: Vec<&str> = match &args.cxx {
+            Some(c) => vec![c.as_str()],
+            None => vec!["clang++", "g++", "c++"],
+        };
+        let mut compiled = false;
+        let mut last_err = String::new();
+        for cxx in candidates {
+            let tmp_bin = cache_dir.join(format!("sim_{hash:016x}.{}.tmp", std::process::id()));
+            let res = std::process::Command::new(cxx)
+                .args(["-O2", "-std=c++20"])
+                .arg(&cpp_path)
+                .arg("-o")
+                .arg(&tmp_bin)
+                .output();
+            match res {
+                Ok(out) if out.status.success() => {
+                    let _ = std::fs::rename(&tmp_bin, &bin_path);
+                    compiled = true;
+                    break;
+                }
+                Ok(out) => {
+                    let _ = std::fs::remove_file(&tmp_bin);
+                    last_err = format!("{cxx} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    last_err = format!("compiler `{cxx}` not found");
+                    continue;
+                }
+                Err(e) => {
+                    last_err = format!("failed to invoke `{cxx}`: {e}");
+                    break;
+                }
+            }
+        }
+        if !compiled {
+            let _ = writeln!(stderr, "error: failed to compile simulator: {last_err}");
+            return 1;
+        }
+    }
+
+    if args.interactive {
+        let status = std::process::Command::new(&bin_path)
+            .arg("--interactive")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
+        return match status {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to launch simulator: {err}");
+                1
+            }
+        };
+    }
+
+    let mut cmd = std::process::Command::new(&bin_path);
+    cmd.arg("--cycles").arg(args.cycles.to_string());
+    if args.reset_cycles > 0 {
+        cmd.arg("--reset-cycles").arg(args.reset_cycles.to_string());
+    }
+    if let Some(ref clk) = args.clock {
+        cmd.arg("--clock").arg(clk);
+    }
+
+    let temp_wave = if args.wave.is_none() && args.vcd.is_none() {
+        Some(cache_dir.join(format!("tmp_{}.neowave", std::process::id())))
+    } else {
+        None
+    };
+
+    if let Some(ref wave_path) = args.wave {
+        cmd.arg("--wave").arg(wave_path);
+    } else if let Some(ref tmp) = temp_wave {
+        cmd.arg("--wave").arg(tmp);
+    }
+    if let Some(ref vcd_path) = args.vcd {
+        cmd.arg("--vcd").arg(vcd_path);
+    }
+
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: failed to run simulator: {err}");
+            return 1;
+        }
+    };
+    if !out.status.success() {
+        let _ = write!(stderr, "{}", String::from_utf8_lossy(&out.stderr));
+        return out.status.code().unwrap_or(1);
+    }
+
+    if let Some(ref tmp) = temp_wave {
+        let text = match std::fs::read_to_string(tmp) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to read waveform: {err}");
+                return 1;
+            }
+        };
+        let _ = std::fs::remove_file(tmp);
+        match format_neowave_table(&text, 0, (args.cycles + args.reset_cycles + 1) as usize) {
+            Ok(table) => {
+                let _ = write!(stdout, "{table}");
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        }
+    }
+
+    0
+}
+
+fn run_wave<W1: Write, W2: Write>(args: &WaveArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
+    let text = match std::fs::read_to_string(&args.file) {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "error: failed to read `{}`: {err}",
+                args.file.display()
+            );
+            return 1;
+        }
+    };
+
+    if let Some(ref vcd_path) = args.to_vcd {
+        let vcd = match neowave_to_vcd(&text) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        };
+        if vcd_path.as_os_str() == "-" {
+            let _ = write!(stdout, "{vcd}");
+        } else if let Err(err) = std::fs::write(vcd_path, vcd.as_bytes()) {
+            let _ = writeln!(
+                stderr,
+                "error: failed to write `{}`: {err}",
+                vcd_path.display()
+            );
+            return 1;
+        }
+        return 0;
+    }
+
+    match format_neowave_table(&text, args.start, args.count) {
+        Ok(table) => {
+            let _ = write!(stdout, "{table}");
+            0
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            1
+        }
+    }
 }

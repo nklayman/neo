@@ -1,0 +1,458 @@
+//! `.neowave` rich typed waveform format, value decoder, and IEEE-1364 `.vcd` exporter.
+//!
+//! `.neowave` is a lightweight NDJSON format designed for Neo:
+//! - Line 1 (header): full design metadata including every signal's `HwType` (structs, enums,
+//!   tagged unions, `Option(T)`, tuples, arrays), clock domains, and `SingleCycle` timing offsets.
+//! - Subsequent lines (frames): delta-compressed per-cycle snapshots carrying minimal lowercase
+//!   hex strings (lossless for arbitrary bit widths).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use neo_ir::HwType;
+use serde::{Deserialize, Serialize};
+
+use crate::SimError;
+use crate::flatten::{FlatDesign, FlatTiming};
+
+/// Header line (line 1) of a `.neowave` trace file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeoWaveHeader {
+    pub format: String,
+    pub version: u32,
+    pub top: String,
+    pub fused: bool,
+    pub clocks: Vec<NeoWaveClock>,
+    pub signals: Vec<NeoWaveSignal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeoWaveClock {
+    pub id: u32,
+    pub name: String,
+    pub reset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeoWaveTiming {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeoWaveSignal {
+    pub id: u32,
+    pub name: String,
+    pub kind: String,
+    pub width: u32,
+    pub hw_type: HwType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<NeoWaveTiming>,
+}
+
+/// A single delta-encoded cycle frame in a `.neowave` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeoWaveFrame {
+    /// Monotonic cycle / event index (`0` = initial state before first clock edge).
+    pub c: u64,
+    /// Clock name that triggered this step (`None` for initial cycle 0 or combinational update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clk: Option<String>,
+    /// Whether reset was active during this step.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rst: bool,
+    /// Changed signals: `[signal_id, minimal_lowercase_hex]`.
+    pub d: Vec<(u32, String)>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Builds a [`NeoWaveHeader`] for the subset of signals traced by `neo-sim`.
+pub fn build_header(flat: &FlatDesign, traced_signal_ids: &[u32], fused: bool) -> NeoWaveHeader {
+    let clocks = flat
+        .clocks
+        .iter()
+        .map(|c| NeoWaveClock {
+            id: c.id.0,
+            name: c.name.clone(),
+            reset: c.reset_port_name.clone(),
+        })
+        .collect();
+
+    let signals = traced_signal_ids
+        .iter()
+        .enumerate()
+        .map(|(trace_idx, &flat_id)| {
+            let s = &flat.signals[flat_id as usize];
+            let timing = s.timing.as_ref().map(|t| match t {
+                FlatTiming::Constant => NeoWaveTiming {
+                    kind: "Constant".to_string(),
+                    trigger: None,
+                    offset: None,
+                    clock: None,
+                },
+                FlatTiming::SingleCycle {
+                    trigger,
+                    offset,
+                    clock,
+                } => NeoWaveTiming {
+                    kind: "SingleCycle".to_string(),
+                    trigger: Some(*trigger),
+                    offset: Some(*offset),
+                    clock: Some(clock.0),
+                },
+                FlatTiming::Dynamic { clock } => NeoWaveTiming {
+                    kind: "Dynamic".to_string(),
+                    trigger: None,
+                    offset: None,
+                    clock: Some(clock.0),
+                },
+            });
+            NeoWaveSignal {
+                id: trace_idx as u32,
+                name: s.name.clone(),
+                kind: format!("{:?}", s.kind),
+                width: s.width,
+                hw_type: s.hw_type.clone(),
+                timing,
+            }
+        })
+        .collect();
+
+    NeoWaveHeader {
+        format: "neowave".to_string(),
+        version: 1,
+        top: flat.top_name.clone(),
+        fused,
+        clocks,
+        signals,
+    }
+}
+
+/// Parses a `.neowave` text document into its header and delta frames.
+pub fn parse_neowave(text: &str) -> Result<(NeoWaveHeader, Vec<NeoWaveFrame>), SimError> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let first = lines
+        .next()
+        .ok_or_else(|| SimError::new("empty .neowave file"))?;
+    let header: NeoWaveHeader = serde_json::from_str(first)
+        .map_err(|e| SimError::new(format!("invalid .neowave header: {e}")))?;
+    if header.format != "neowave" {
+        return Err(SimError::new(format!(
+            "unexpected waveform format `{}` (expected `neowave`)",
+            header.format
+        )));
+    }
+    let mut frames = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        let frame: NeoWaveFrame = serde_json::from_str(line).map_err(|e| {
+            SimError::new(format!("invalid .neowave frame on line {}: {e}", idx + 2))
+        })?;
+        frames.push(frame);
+    }
+    Ok((header, frames))
+}
+
+/// Converts a `.neowave` document to standard IEEE-1364 `.vcd` text.
+pub fn neowave_to_vcd(text: &str) -> Result<String, SimError> {
+    let (header, frames) = parse_neowave(text)?;
+    let mut out = String::with_capacity(text.len() * 2);
+    out.push_str("$version neo-sim neowave->vcd $end\n");
+    out.push_str("$timescale 1ns $end\n");
+    let _ = writeln!(out, "$scope module {} $end", header.top);
+
+    let mut codes: Vec<String> = Vec::with_capacity(header.signals.len());
+    for (idx, sig) in header.signals.iter().enumerate() {
+        let code = vcd_id(idx);
+        let var_kind = if sig.kind == "Reg" { "reg" } else { "wire" };
+        let _ = writeln!(
+            out,
+            "$var {var_kind} {} {code} {} $end",
+            sig.width, sig.name
+        );
+        codes.push(code);
+    }
+    out.push_str("$upscope $end\n");
+    out.push_str("$enddefinitions $end\n");
+
+    let mut cur_vals: Vec<String> = header
+        .signals
+        .iter()
+        .map(|s| "0".repeat(s.width as usize))
+        .collect();
+
+    for (fi, frame) in frames.iter().enumerate() {
+        let _ = writeln!(out, "#{}", frame.c * 10);
+        if fi == 0 {
+            out.push_str("$dumpvars\n");
+            for &(sid, ref hex) in &frame.d {
+                if let Some(sig) = header.signals.get(sid as usize) {
+                    cur_vals[sid as usize] = hex_to_bin(hex, sig.width);
+                }
+            }
+            for (sid, sig) in header.signals.iter().enumerate() {
+                emit_vcd_val(&mut out, sig.width, &codes[sid], &cur_vals[sid]);
+            }
+            out.push_str("$end\n");
+        } else {
+            for &(sid, ref hex) in &frame.d {
+                if let Some(sig) = header.signals.get(sid as usize) {
+                    let bin = hex_to_bin(hex, sig.width);
+                    if bin != cur_vals[sid as usize] {
+                        cur_vals[sid as usize] = bin;
+                        emit_vcd_val(
+                            &mut out,
+                            sig.width,
+                            &codes[sid as usize],
+                            &cur_vals[sid as usize],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn emit_vcd_val(out: &mut String, width: u32, code: &str, bin: &str) {
+    if width == 1 {
+        let b = bin.chars().last().unwrap_or('0');
+        let _ = writeln!(out, "{b}{code}");
+    } else {
+        let _ = writeln!(out, "b{bin} {code}");
+    }
+}
+
+/// Encodes an integer signal index as a compact printable ASCII VCD identifier (`!`..`~`).
+pub fn vcd_id(mut idx: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'!' + (idx % 94) as u8) as char);
+        idx /= 94;
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+    }
+    chars.into_iter().collect()
+}
+
+/// Converts a hex string (no `0x` prefix) into an exact `width`-bit MSB-first binary string.
+pub fn hex_to_bin(hex: &str, width: u32) -> String {
+    let mut full = String::with_capacity(hex.len() * 4);
+    for ch in hex.trim().chars() {
+        let nib = ch.to_digit(16).unwrap_or(0);
+        for bit in (0..4).rev() {
+            full.push(if ((nib >> bit) & 1) != 0 { '1' } else { '0' });
+        }
+    }
+    let w = width as usize;
+    if full.len() >= w {
+        full[full.len() - w..].to_string()
+    } else {
+        format!("{}{full}", "0".repeat(w - full.len()))
+    }
+}
+
+/// Extracts bits `[lo .. lo + width)` from an MSB-first binary string `bits` (LSB at end).
+fn slice_bin(bits: &str, lo: u32, width: u32) -> &str {
+    let len = bits.len();
+    let end = len.saturating_sub(lo as usize);
+    let start = end.saturating_sub(width as usize);
+    &bits[start..end]
+}
+
+fn bin_to_u128(bits: &str) -> Option<u128> {
+    if bits.len() > 128 {
+        return None;
+    }
+    let mut v = 0u128;
+    for b in bits.bytes() {
+        v = (v << 1) | u128::from(b == b'1');
+    }
+    Some(v)
+}
+
+fn bin_to_hex(bits: &str) -> String {
+    let trimmed = bits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return "0".to_string();
+    }
+    let rem = trimmed.len() % 4;
+    let padded = if rem == 0 {
+        trimmed.to_string()
+    } else {
+        format!("{}{trimmed}", "0".repeat(4 - rem))
+    };
+    let mut out = String::with_capacity(padded.len() / 4);
+    for chunk in padded.as_bytes().chunks(4) {
+        let mut nib = 0u8;
+        for &b in chunk {
+            nib = (nib << 1) | u8::from(b == b'1');
+        }
+        out.push(char::from_digit(u32::from(nib), 16).unwrap_or('0'));
+    }
+    out
+}
+
+/// Decodes a packed minimal-hex hardware value against its [`HwType`] into a human-readable
+/// Neo representation (e.g., `Valid({ op: .Add, a: -12, b: 42 })`, `Invalid`, `[0: 1, 1: 2]`).
+pub fn format_typed_value(hex: &str, ty: &HwType) -> String {
+    let w = ty.width();
+    if w == 0 {
+        return "()".to_string();
+    }
+    let bits = hex_to_bin(hex, w);
+    format_typed_bits(&bits, ty)
+}
+
+fn format_typed_bits(bits: &str, ty: &HwType) -> String {
+    match ty {
+        HwType::Bits { width } => {
+            if *width <= 4 {
+                format!("0b{bits}")
+            } else {
+                format!("0x{}", bin_to_hex(bits))
+            }
+        }
+        HwType::Clock => bits.to_string(),
+        HwType::Int { width } => {
+            if let Some(u) = bin_to_u128(bits) {
+                let w = *width;
+                if w == 0 {
+                    "0".to_string()
+                } else if w < 128 {
+                    let sign_bit = 1u128 << (w - 1);
+                    if (u & sign_bit) != 0 {
+                        let mask = (1u128 << w) - 1;
+                        let neg = ((!u) & mask) + 1;
+                        format!("-{neg}")
+                    } else {
+                        format!("{u}")
+                    }
+                } else {
+                    format!("{}", u as i128)
+                }
+            } else {
+                format!("0x{}", bin_to_hex(bits))
+            }
+        }
+        HwType::Enum { variants, .. } => {
+            if let Some(v) = bin_to_u128(bits)
+                && let Some(var) = variants.iter().find(|var| u128::from(var.value) == v)
+            {
+                return format!(".{}", var.name);
+            }
+            format!("0x{}", bin_to_hex(bits))
+        }
+        HwType::Struct { fields, .. } => {
+            let mut parts = Vec::with_capacity(fields.len());
+            let mut lo = 0u32;
+            for f in fields {
+                let fw = f.ty.width();
+                let fbits = slice_bin(bits, lo, fw);
+                parts.push(format!("{}: {}", f.name, format_typed_bits(fbits, &f.ty)));
+                lo += fw;
+            }
+            format!("{{ {} }}", parts.join(", "))
+        }
+        HwType::Tuple { elements } => {
+            let mut parts = Vec::with_capacity(elements.len());
+            let mut lo = 0u32;
+            for el in elements {
+                let ew = el.width();
+                let ebits = slice_bin(bits, lo, ew);
+                parts.push(format_typed_bits(ebits, el));
+                lo += ew;
+            }
+            format!("({})", parts.join(", "))
+        }
+        HwType::Array { element, length } => {
+            let ew = element.width();
+            let mut parts = Vec::with_capacity(*length as usize);
+            for i in 0..*length {
+                let ebits = slice_bin(bits, i * ew, ew);
+                parts.push(format_typed_bits(ebits, element));
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        HwType::Union {
+            tag_width,
+            variants,
+            ..
+        } => {
+            let tag_bits = slice_bin(bits, 0, *tag_width);
+            if let Some(tag_val) = bin_to_u128(tag_bits)
+                && let Some(var) = variants.iter().find(|v| u128::from(v.tag) == tag_val)
+            {
+                return match &var.payload {
+                    None => format!(".{}", var.name),
+                    Some(pty) => {
+                        let pbits = slice_bin(bits, *tag_width, pty.width());
+                        format!(".{}({})", var.name, format_typed_bits(pbits, pty))
+                    }
+                };
+            }
+            format!("?tag(0x{})", bin_to_hex(bits))
+        }
+    }
+}
+
+/// Renders a `.neowave` trace as a formatted terminal table with rich Neo type decoding.
+pub fn format_neowave_table(
+    text: &str,
+    start_cycle: u64,
+    max_cycles: usize,
+) -> Result<String, SimError> {
+    let (header, frames) = parse_neowave(text)?;
+    let mut cur: HashMap<u32, String> = header
+        .signals
+        .iter()
+        .map(|s| (s.id, "0".to_string()))
+        .collect();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "NeoWave `{}` (signals: {}, frames: {}, fused: {})",
+        header.top,
+        header.signals.len(),
+        frames.len(),
+        header.fused
+    );
+    let mut shown = 0usize;
+    for frame in &frames {
+        for (sid, hex) in &frame.d {
+            cur.insert(*sid, hex.clone());
+        }
+        if frame.c < start_cycle {
+            continue;
+        }
+        if shown >= max_cycles {
+            break;
+        }
+        let clk_str = frame.clk.as_deref().unwrap_or("init");
+        let rst_str = if frame.rst { " [RST]" } else { "" };
+        let _ = writeln!(out, "── cycle {} ({clk_str}){rst_str} ──", frame.c);
+        for sig in &header.signals {
+            let hex = cur.get(&sig.id).map(String::as_str).unwrap_or("0");
+            let decoded = format_typed_value(hex, &sig.hw_type);
+            let timing_tag = match &sig.timing {
+                Some(t) if t.kind == "SingleCycle" => {
+                    format!(" [t+{}]", t.offset.unwrap_or(0))
+                }
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "  {:<24}{:<8} = {decoded}", sig.name, timing_tag);
+        }
+        shown += 1;
+    }
+    Ok(out)
+}

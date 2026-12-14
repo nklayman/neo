@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 neo-ir = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 neo-diag = { workspace = true }

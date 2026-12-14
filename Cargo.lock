@@ -314,6 +314,8 @@ dependencies = [
  "neo-ir",
  "neo-sv",
  "neo-workspace",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

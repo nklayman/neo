@@ -30,6 +30,9 @@ import {
 	resolveToolingSettings,
 	ToolingSettings,
 } from './workspace_folders';
+import { InlineValueOverlayManager } from './inline_decorations';
+import { LiveSimSession } from './live_sim';
+import { NeoWaveEditorProvider } from './wave_editor';
 
 interface ManagedClient {
 	readonly client: LanguageClient;
@@ -84,7 +87,16 @@ function isNeoDocument(document: TextDocument): boolean {
 export function activate(context: ExtensionContext): void {
 	const repoDir = context.asAbsolutePath('..');
 	const outputChannel: LogOutputChannel = Window.createOutputChannel('neo-lsp', { log: true });
-	context.subscriptions.push(outputChannel);
+	const overlays = new InlineValueOverlayManager();
+	const waveProvider = new NeoWaveEditorProvider(overlays);
+	const activeSessions = new Set<LiveSimSession>();
+	context.subscriptions.push(
+		outputChannel,
+		overlays,
+		Window.registerCustomEditorProvider(NeoWaveEditorProvider.viewType, waveProvider, {
+			webviewOptions: { retainContextWhenHidden: true },
+		}),
+	);
 
 	function createServerOptions(binaryPath: string): ServerOptions {
 		return {
@@ -367,6 +379,31 @@ export function activate(context: ExtensionContext): void {
 	context.subscriptions.push(
 		Commands.registerCommand('neoTooling.restartServer', async () => {
 			await restartAllClients();
+		}),
+		Commands.registerCommand('neoTooling.startInteractiveSim', async (resource?: Uri) => {
+			const targetUri =
+				resource ??
+				(Window.activeTextEditor?.document.languageId === 'neo'
+					? Window.activeTextEditor.document.uri
+					: undefined);
+			if (!targetUri || targetUri.scheme !== 'file') {
+				void Window.showWarningMessage(
+					'Open and save a .neo file before starting interactive simulation.',
+				);
+				return;
+			}
+			const settings = readSettings(targetUri);
+			const session = new LiveSimSession(settings.binaryPath, targetUri, overlays, outputChannel);
+			activeSessions.add(session);
+			context.subscriptions.push({
+				dispose: () => {
+					activeSessions.delete(session);
+					session.dispose();
+				},
+			});
+		}),
+		Commands.registerCommand('neoTooling.clearInlineValues', () => {
+			overlays.clear();
 		}),
 		Workspace.onDidOpenTextDocument(handleOpenDocument),
 		Workspace.onDidCloseTextDocument((document) => {

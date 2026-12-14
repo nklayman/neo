@@ -14,15 +14,44 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -b",
     "watch": "tsc -b -w",
-    "test": "node --test test/workspace_folders.test.mjs"
+    "test": "node --test test/workspace_folders.test.mjs test/hw_type_decode.test.mjs"
   },
   "contributes": {
     "commands": [
       {
         "command": "neoTooling.restartServer",
         "title": "Neo: Restart Language Server"
+      },
+      {
+        "command": "neoTooling.startInteractiveSim",
+        "title": "Neo: Start Interactive Simulation"
+      },
+      {
+        "command": "neoTooling.clearInlineValues",
+        "title": "Neo: Clear Inline Simulation Values"
       }
     ],
+    "customEditors": [
+      {
+        "viewType": "neoTooling.neowaveViewer",
+        "displayName": "Neo Waveform Viewer",
+        "selector": [
+          {
+            "filenamePattern": "*.neowave"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == neo",
+          "command": "neoTooling.startInteractiveSim",
+          "group": "navigation"
+        }
+      ]
+    },
     "languages": [
       {
         "id": "neo",
