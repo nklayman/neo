@@ -23,6 +23,23 @@ The comparison with Icarus checks the PC, fetch readiness, dual issue, out-of-or
 
 For a size sweep, build the debug binary with `cargo build --bin neo` and run `python3 scripts/check-processor.py 4 6 8 16`. The script modifies a temporary copy of the project. It repeats the native comparison for each configuration, runs Verilator lint and Yosys synthesis, and reports build time, emitted bytes, generic cell counts and the longest combinational path in logic levels. Yosys measures the path with `ltp -noff` after flattened synthesis. Use the same tool versions when comparing changes. Estimating clock speed requires timing analysis for a specific target.
 
+### Benchmark simulation speed
+
+On Linux, install Icarus Verilog, Verilator, a C++20 compiler, Make, Python 3 and GNU time (`/usr/bin/time`). From the repository root, run
+
+```bash
+cargo build --release --locked --bin neo
+python3 scripts/bench-processor.py --json target/processor-benchmark.json
+```
+
+The default sweep uses 4, 8, 16 and 32 reorder buffer slots. For a quick check, run `python3 scripts/bench-processor.py --trials 3 --replays 8 8`. Use `--cxx clang++` to change the compiler for every model.
+
+The script builds separate executables for unfused Neo stepping, fused Neo stepping, fused Neo batch stepping and Verilator. Icarus generates a fresh trace for each depth. The bench saves the instruction before the rising edge and records all nine outputs after the edge. Every replay checks every output, including cycles with no retirement.
+
+The table reports median **millions of simulated clock cycles per second** across nine trials. Each trial warms up with one trace, then times 64 replays. Each replay starts with fresh RAM and three reset edges. Timing includes input drive, simulation and output capture. Model construction, reset, trace parsing and verification happen outside the timer. Batch mode receives an entire recorded input trace at once. A testbench that computes the next input from the current output should use the scalar results.
+
+Build time covers Neo code generation through linking each executable, with one build job. The memory columns show peak resident memory in MiB during the build and during replay. They include the compiler or replay harness overhead. The JSON file includes individual trial timings in nanoseconds per cycle.
+
 ## Reusable modules
 
 Import these definitions from `blocks` in the processor project. Each module takes its clock last. The stateful blocks require `clk.hasReset`. Sizes and read-port counts must be positive.

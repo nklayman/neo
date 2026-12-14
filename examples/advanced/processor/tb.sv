@@ -42,6 +42,17 @@ module tb;
   reg [31:0] ref_pc = 0, inst, a, b, imm, value;
   reg [4:0] dest;
   reg taken;
+`ifdef NEO_CPU_BENCH
+  // The simulator batch API returns post-edge outputs. Save the instruction
+  // before pc changes, then sample all outputs after nonblocking assignments.
+  reg [31:0] sampled_insn;
+  always @(posedge clk) if (!clk_rst) begin
+    sampled_insn = insn;
+    $strobe("BENCH %h %h %h %h %h %h %h %h %h %h %h", fetch_valid, sampled_insn,
+            pc, fetch_ready, commit, commit_pc, commit_rd, commit_data, redirect,
+            dual_issue, out_of_order);
+  end
+`endif
   always @(negedge clk) if (!clk_rst) begin
     seed = seed * 1664525 + 1013904223;
     if (fetch_ready || !fetch_valid) fetch_valid = cycles < 20 || seed[31:30] != 0;
@@ -91,6 +102,9 @@ module tb;
       if (taken) redirects++;
       if (ref_pc >= 500) begin
         if (early == 0 || dual == 0 || redirects == 0) $fatal(1, "missing issue or redirect coverage");
+`ifdef NEO_CPU_BENCH
+        #1; // Let the final post-edge sample print before finishing.
+`endif
         $display("PASS %0d retired, %0d cycles, %0d dual, %0d out of order, %0d redirects",
                  retired, cycles, dual, early, redirects);
         $finish;
