@@ -2,7 +2,7 @@ export interface SourceLineMeta {
   code: string
   /**
    * Signal whose value is shown inline. Set only where the VS Code extension
-   * would show one: on a declaration whose name matches a signal in the trace.
+   * would show one; see `indexByDeclaredName` in `vscode-extension`.
    */
   signal?: string
   /** Optional LSP hover signature shown on hover/focus */
@@ -163,6 +163,7 @@ fn union_pipe_add_and_sub() {
       { code: '} {' },
       {
         code: '  reg s1_result(t + 1): Int(w);',
+        signal: 'alu__s1_result',
         lspHover: {
           signature: 'reg s1_result(t + 1): Int(16)',
           detail: 'Stage 1 pipeline register · SingleCycle offset: t + 1',
@@ -170,6 +171,7 @@ fn union_pipe_add_and_sub() {
       },
       {
         code: '  reg s1_lt(t + 1): Bits(1);',
+        signal: 'alu__s1_lt',
         lspHover: {
           signature: 'reg s1_lt(t + 1): Bits(1)',
           detail: 'Stage 1 signed less-than flag · SingleCycle offset: t + 1',
@@ -178,6 +180,7 @@ fn union_pipe_add_and_sub() {
       { code: '  seq t.clock {' },
       {
         code: '    logic comb_res(t): Int(w) = case req.op {',
+        signal: 'alu__comb_res',
         lspHover: {
           signature: 'logic comb_res(t): Int(16)',
           detail: 'Stage 0 combinational ALU output · SingleCycle offset: t + 0',

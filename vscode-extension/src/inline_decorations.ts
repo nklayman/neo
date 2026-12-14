@@ -9,12 +9,7 @@ import {
 	window as Window,
 } from 'vscode';
 
-export interface SignalInlineValue {
-	name: string;
-	summary: string;
-	isBubble?: boolean;
-	kind?: string;
-}
+import { indexByDeclaredName, SignalInlineValue } from './inline_values';
 
 /**
  * Renders live inline signal value annotations inside open `.neo` source editors
@@ -58,18 +53,7 @@ export class InlineValueOverlayManager implements Disposable {
 	public update(cycle: number, values: SignalInlineValue[], sourceLabel?: string): void {
 		this.activeCycle = cycle;
 		this.activeSource = sourceLabel;
-		this.activeValues.clear();
-		for (const v of values) {
-			this.activeValues.set(v.name, v);
-			// Also index by leaf name if hierarchical (e.g. `u0.acc` -> `acc`) without clobbering top-level.
-			const dot = v.name.lastIndexOf('.');
-			if (dot >= 0) {
-				const leaf = v.name.slice(dot + 1);
-				if (!this.activeValues.has(leaf)) {
-					this.activeValues.set(leaf, v);
-				}
-			}
-		}
+		this.activeValues = indexByDeclaredName(values);
 		this.applyToAllEditors();
 	}
 

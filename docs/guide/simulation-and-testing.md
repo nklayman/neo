@@ -74,7 +74,7 @@ The Neo VS Code extension (`vscode-extension/`) integrates `.neowave` viewing an
   - Click the play button in the `.neo` editor title bar (or run **Neo: Start Interactive Simulation** from the Command Palette) to spawn `neo sim <file.neo> --interactive`.
   - Edit inputs using auto-generated typed controls (variant dropdowns for `Enum`/`Union`/`Option`, labeled fields for `Struct`, signed decimal/hex/binary for `Int`/`Bits`).
   - Step `+1`, `+10`, `Reset`, or **time-travel backwards and forwards** (`◀ Back` / `Fwd ▶`) via in-memory POD state snapshots — even branching history from an earlier cycle — and save the session to `.neowave` or `.vcd`.
-- **Live Inline `.neo` Overlays**: as you scrub cycles in either the `.neowave` viewer or live debugger, open `.neo` editors automatically display trailing inline value annotations (e.g. `[UnionPipe c=4] = .Valid(-15)`) on matching port and register declarations. Clear them anytime with **Neo: Clear Inline Simulation Values**.
+- **Live Inline `.neo` Overlays**: as you scrub cycles in either the `.neowave` viewer or live debugger, open `.neo` editors automatically display trailing inline value annotations (e.g. `[UnionPipe c=4] = .Valid(-15)`) on matching port, register, and `logic` declarations, including those inside submodules. If several instances share a declaration, it shows no value, since each instance has its own. Clear them anytime with **Neo: Clear Inline Simulation Values**.
 
 ---
 

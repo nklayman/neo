@@ -14,7 +14,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -b",
     "watch": "tsc -b -w",
-    "test": "node --test test/workspace_folders.test.mjs test/hw_type_decode.test.mjs"
+    "test": "node --test test/workspace_folders.test.mjs test/hw_type_decode.test.mjs test/inline_values.test.mjs"
   },
   "contributes": {
     "commands": [

@@ -10,7 +10,8 @@ import {
 	window as Window,
 } from 'vscode';
 
-import { InlineValueOverlayManager, SignalInlineValue } from './inline_decorations';
+import { InlineValueOverlayManager } from './inline_decorations';
+import { SignalInlineValue } from './inline_values';
 import { buildWaveWebviewHtml } from './wave_webview_html';
 
 interface RpcPending {

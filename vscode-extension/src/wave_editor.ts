@@ -12,7 +12,8 @@ import {
 } from 'vscode';
 
 import { neowaveToVcd, ParsedNeoWave, parseNeoWave } from './hw_type_decode';
-import { InlineValueOverlayManager, SignalInlineValue } from './inline_decorations';
+import { InlineValueOverlayManager } from './inline_decorations';
+import { SignalInlineValue } from './inline_values';
 import { buildWaveWebviewHtml } from './wave_webview_html';
 
 class NeoWaveDocument implements CustomDocument {
