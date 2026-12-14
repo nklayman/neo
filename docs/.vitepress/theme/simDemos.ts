@@ -1,6 +1,9 @@
 export interface SourceLineMeta {
   code: string
-  /** Matching signal name in the `.neowave` trace for live inline overlay */
+  /**
+   * Signal whose value is shown inline. Set only where the VS Code extension
+   * would show one: on a declaration whose name matches a signal in the trace.
+   */
   signal?: string
   /** Optional LSP hover signature shown on hover/focus */
   lspHover?: {
@@ -21,8 +24,8 @@ export interface FailureReplayInfo {
 export interface SimShowcaseDemo {
   id: string
   tab: string
-  title: string
-  subtitle: string
+  /** Explains how to read the trace; shown under the waveform */
+  caption: string
   defaultVisibleSignals: string[]
   defaultExpandedSignals: string[]
   neoLines: SourceLineMeta[]
@@ -34,10 +37,8 @@ export interface SimShowcaseDemo {
 export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
   {
     id: 'union-pipe',
-    tab: 'Tagged Union Pipeline',
-    title: 'UnionPipe — Packet & Option(Int(12))',
-    subtitle:
-      'Color-coded tagged unions hide stale payload bits on .Idle / .Invalid bubbles, and SingleCycle (+0/+1/+2) metadata lets you align pipeline transactions vertically with one click.',
+    tab: 'Tagged unions',
+    caption: 'Hatched cells are .Idle or .Invalid, so there is no payload to show. The +n beside a signal is its pipeline stage. Align the stages to put each transaction in a single column.',
     defaultVisibleSignals: ['pkt', 's1', 's2', 'out'],
     defaultExpandedSignals: ['pkt'],
     neoLines: [
@@ -83,19 +84,24 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
       { code: '  seq t.clock {' },
       { code: '    s1 = pkt;' },
       { code: '    s2 = match s1 {' },
-      { code: '      Idle | Err(_) => .Invalid,' },
-      { code: '      Cmd(c) => if c.op == Op.Add { .Valid(c.a + c.b) } else { .Valid(c.a - c.b) },' },
+      { code: '      Idle => .Invalid,' },
+      { code: '      Err(_) => .Invalid,' },
+      { code: '      Cmd(c) => if c.op == Op.Add {' },
+      { code: '        .Valid(c.a + c.b)' },
+      { code: '      } else {' },
+      { code: '        .Valid(c.a - c.b)' },
+      { code: '      },' },
       { code: '    };' },
       { code: '  }' },
       { code: '  assign out = s2;' },
       { code: '}' },
     ],
-    rustTestCode: `// Compile-time Rust types generated directly from UnionPipe!
+    rustTestCode: `// Generates UnionPipeDut, Packet, AluCmd, and Op from the Neo source
 neo_test::neo_dut!("src/union_pipe.neo");
 
 #[test]
 fn union_pipe_add_and_sub() {
-    let mut dut = UnionPipeDut::new(); // zero trace overhead on pass!
+    let mut dut = UnionPipeDut::new();
 
     dut.set_pkt(Packet::Cmd(AluCmd { op: Op::Add, a: -12, b: 42 })).step();
     dut.set_pkt(Packet::Idle).step();
@@ -104,9 +110,8 @@ fn union_pipe_add_and_sub() {
     dut.set_pkt(Packet::Cmd(AluCmd { op: Op::Sub, a: 10, b: 25 })).step();
     dut.set_pkt(Packet::Err(0b101)).step();
 
-    // Suppose this assertion fails at cycle 4:
-    assert_eq!(dut.out(), HwOption::Valid(15)); // ← panics: left Valid(-15)
-    // Drop() automatically replays through unfused TraceSim & dumps .neowave!
+    // Wrong on purpose: 10 - 25 is -15
+    assert_eq!(dut.out(), HwOption::Valid(15));
 }`,
     failureReplay: {
       cycle: 4,
@@ -131,18 +136,14 @@ fn union_pipe_add_and_sub() {
   },
   {
     id: 'alu-pipeline',
-    tab: '16-bit Pipelined ALU',
-    title: 'PipelinedAlu — Structs, Enums & Flags',
-    subtitle:
-      'Real trace from examples/advanced/alu_pipeline.neo. Expand req and resp to inspect AluOp enum names, signed 16-bit operands, and 1-bit zero / lt_signed flags alongside stage registers.',
+    tab: '16-bit ALU',
+    caption: 'A trace of the pipelined ALU from the Neo examples. Expand req to see opcodes by name and operands as signed integers.',
     defaultVisibleSignals: ['req', 'alu__comb_res', 'alu__s1_result', 'alu__s1_lt', 'resp'],
     defaultExpandedSignals: ['resp'],
     neoLines: [
-      { code: 'pub enum AluOp { Add = 0, Sub = 1, And = 2, Or = 3, Xor = 4, Shl = 5, Shr = 6, Sar = 7 }' },
-      { code: 'pub struct AluReq(w: UInt) { op: AluOp, a: Int(w), b: Int(w), shamt: Bits(clog2(w)) }' },
-      { code: 'pub struct AluResp(w: UInt) { result: Int(w), zero: Bits(1), lt_signed: Bits(1) }' },
-      { code: '' },
-      { code: 'pub module PipelinedAlu(w: UInt, t: Timing) {' },
+      { code: '// AluOp, AluReq, and AluResp are defined above' },
+      { code: 'pub module PipelinedAlu(w: UInt, t: Timing)' },
+      { code: '  where w >= 4 {' },
       {
         code: '  input req(t): AluReq(w);',
         signal: 'req',
@@ -162,7 +163,6 @@ fn union_pipe_add_and_sub() {
       { code: '} {' },
       {
         code: '  reg s1_result(t + 1): Int(w);',
-        signal: 'alu__s1_result',
         lspHover: {
           signature: 'reg s1_result(t + 1): Int(16)',
           detail: 'Stage 1 pipeline register · SingleCycle offset: t + 1',
@@ -170,7 +170,6 @@ fn union_pipe_add_and_sub() {
       },
       {
         code: '  reg s1_lt(t + 1): Bits(1);',
-        signal: 'alu__s1_lt',
         lspHover: {
           signature: 'reg s1_lt(t + 1): Bits(1)',
           detail: 'Stage 1 signed less-than flag · SingleCycle offset: t + 1',
@@ -178,20 +177,28 @@ fn union_pipe_add_and_sub() {
       },
       { code: '  seq t.clock {' },
       {
-        code: '    logic comb_res(t): Int(w) = case req.op { .Add => req.a + req.b, ... };',
-        signal: 'alu__comb_res',
+        code: '    logic comb_res(t): Int(w) = case req.op {',
         lspHover: {
           signature: 'logic comb_res(t): Int(16)',
           detail: 'Stage 0 combinational ALU output · SingleCycle offset: t + 0',
         },
       },
+      { code: '      .Add => req.a + req.b,' },
+      { code: '      .Sub => req.a - req.b,' },
+      { code: '      // And, Or, Xor, Shl, Shr, Sar' },
+      { code: '    };' },
       { code: '    s1_result = comb_res;' },
       { code: '    s1_lt = req.a.slt(req.b);' },
       { code: '  }' },
-      { code: '  assign resp = .{ result: Reg(s1_result), zero: Reg(s1_result == 0#w), lt_signed: Reg(s1_lt) };' },
+      { code: '  logic s2_zero(t + 2): Bits(1) = Reg(s1_result == 0#w);' },
+      { code: '  assign resp = .{' },
+      { code: '    result: Reg(s1_result),' },
+      { code: '    zero: s2_zero,' },
+      { code: '    lt_signed: Reg(s1_lt),' },
+      { code: '  };' },
       { code: '}' },
     ],
-    rustTestCode: `// Directly load the real example file with zero build.rs boilerplate:
+    rustTestCode: `// Generates TopDut, AluReq, AluResp, and AluOp from the Neo source
 neo_test::neo_dut!("examples/advanced/alu_pipeline/alu_pipeline.neo");
 
 #[test]
@@ -206,15 +213,15 @@ fn alu_pipeline_ops_and_flags() {
     assert_eq!(dut.resp(), AluResp { result: 0, zero: true, lt_signed: false });
 
     dut.step();
-    // Suppose a test expected logical shift instead of arithmetic shift:
-    assert_eq!(dut.resp(), AluResp { result: 16368, zero: false, lt_signed: false });
+    // Wrong on purpose: Sar keeps the sign, so -64 >>> 2 is -16
+    assert_eq!(dut.resp(), AluResp { result: 16368, zero: false, lt_signed: true });
 }`,
     failureReplay: {
       cycle: 4,
       signal: 'resp',
-      assertion: 'assert_eq!(dut.resp(), AluResp { result: 16368, zero: false, lt_signed: false })',
+      assertion: 'assert_eq!(dut.resp(), AluResp { result: 16368, zero: false, lt_signed: true })',
       actual: 'AluResp { result: -16, zero: false, lt_signed: true }',
-      expected: 'AluResp { result: 16368, zero: false, lt_signed: false }',
+      expected: 'AluResp { result: 16368, zero: false, lt_signed: true }',
       waveFile: 'target/neo-waves/alu_pipeline_ops_and_flags.neowave',
     },
     // Real trace generated by `neo sim examples/advanced/alu_pipeline/alu_pipeline.neo --interactive`

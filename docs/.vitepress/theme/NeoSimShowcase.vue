@@ -15,13 +15,12 @@ import {
   type RadixMode,
 } from './hwTypeDecode'
 import { SIM_SHOWCASE_DEMOS, type SourceLineMeta } from './simDemos'
+import { data as highlighted } from './simDemos.data.mts'
 
-const props = withDefaults(
-  defineProps<{
-    compact?: boolean
-  }>(),
-  { compact: false },
-)
+defineProps<{
+  /** Adds playback, radix, export, and type-hover controls (used in the guide). */
+  detailed?: boolean
+}>()
 
 const activeDemoId = ref(SIM_SHOWCASE_DEMOS[0].id)
 const codePaneTab = ref<'neo' | 'rust'>('neo')
@@ -229,7 +228,7 @@ const inlineValuesBySignal = computed(() => {
   return map
 })
 
-function triggerFailureReplay() {
+function runFailingTest() {
   stopPlay()
   alignPipeline.value = false
   failureTriggered.value = true
@@ -274,445 +273,374 @@ function stepCursor(delta: number) {
 </script>
 
 <template>
-  <section
-    id="neo-sim-showcase"
-    class="sim-showcase"
-    :class="{ 'is-compact': props.compact }"
-  >
-    <div class="sim-showcase-inner">
-      <div v-if="!props.compact" class="section-header">
-        <span class="eyebrow">Native Simulation · Typed Waveforms · Rust Unit Tests</span>
-        <h2>Simulate at native speed. Debug with real hardware types.</h2>
-        <p class="section-lead">
-          Neo compiles verified <code>SingleCycle</code> pipelines into fused C++20 simulators,
-          writes rich typed <code>.neowave</code> traces (and standard <code>.vcd</code>), and
-          generates type-safe Rust testbenches with automatic failure-replay waveforms.
-          Click any cycle below — or toggle <strong>Align Pipeline</strong> — to inspect a real
-          precompiled trace.
-        </p>
-      </div>
+  <div class="sim-showcase" :class="{ detailed }">
+    <div class="showcase-card">
+      <div class="top-bar">
+        <div class="tabs" role="group" aria-label="Example design">
+          <button
+            v-for="demo in SIM_SHOWCASE_DEMOS"
+            :key="demo.id"
+            type="button"
+            class="tab"
+            :aria-pressed="demo.id === activeDemoId"
+            @click="activeDemoId = demo.id"
+          >
+            {{ demo.tab }}
+          </button>
+        </div>
 
-      <div class="showcase-card">
-        <!-- Top Bar: Demo Picker + Controls -->
-        <div class="top-bar">
-          <div class="demo-tabs" role="tablist">
-            <button
-              v-for="demo in SIM_SHOWCASE_DEMOS"
-              :key="demo.id"
-              type="button"
-              role="tab"
-              class="demo-tab"
-              :class="{ active: demo.id === activeDemoId }"
-              :aria-selected="demo.id === activeDemoId"
-              @click="activeDemoId = demo.id"
-            >
-              {{ demo.tab }}
-            </button>
-          </div>
-
-          <div class="bar-controls">
-            <button
-              type="button"
-              class="ctrl-btn align-btn"
-              :class="{ active: alignPipeline }"
-              title="Shift SingleCycle(+N) pipeline stages left by -N so each transaction lines up vertically"
-              @click="alignPipeline = !alignPipeline"
-            >
-              <span class="dot-indicator" />
-              Align Pipeline (SingleCycle)
-            </button>
-
+        <div class="bar-controls">
+          <template v-if="detailed">
             <div class="step-group">
               <button
                 type="button"
                 class="ctrl-btn"
                 :disabled="cursor <= 0"
-                title="Previous cycle"
+                aria-label="Previous cycle"
                 @click="stepCursor(-1)"
               >
                 ◀
               </button>
-              <span class="cycle-pill">c = {{ cursor }} / {{ cycleCount - 1 }}</span>
+              <button type="button" class="ctrl-btn" @click="togglePlay">
+                {{ isPlaying ? 'Pause' : 'Play' }}
+              </button>
               <button
                 type="button"
                 class="ctrl-btn"
                 :disabled="cursor >= cycleCount - 1"
-                title="Next cycle"
+                aria-label="Next cycle"
                 @click="stepCursor(1)"
               >
                 ▶
               </button>
-              <button type="button" class="ctrl-btn" @click="togglePlay">
-                {{ isPlaying ? 'Pause' : 'Play' }}
-              </button>
             </div>
 
-            <select v-model="radix" class="radix-select" aria-label="Numeric radix">
-              <option value="auto">Radix: Auto</option>
-              <option value="dec">Dec</option>
+            <select v-model="radix" class="radix-select" aria-label="Number format">
+              <option value="auto">Auto</option>
+              <option value="dec">Decimal</option>
               <option value="hex">Hex</option>
-              <option value="bin">Bin</option>
+              <option value="bin">Binary</option>
             </select>
 
-            <button type="button" class="ctrl-btn subtle" @click="downloadNeoWave">
-              .neowave
+            <button type="button" class="ctrl-btn" @click="downloadNeoWave">
+              Download .neowave
             </button>
-            <button type="button" class="ctrl-btn subtle" @click="downloadVcd">
-              .vcd
+            <button type="button" class="ctrl-btn" @click="downloadVcd">
+              Download .vcd
+            </button>
+          </template>
+
+          <label class="align-toggle">
+            <input v-model="alignPipeline" type="checkbox" />
+            Align pipeline stages
+          </label>
+        </div>
+      </div>
+
+      <div class="split-body">
+        <!-- Neo source with the value of each signal at the selected cycle, or its Rust test -->
+        <div class="code-pane">
+          <div class="pane-header tabs" role="group" aria-label="Source file">
+            <button
+              type="button"
+              class="tab"
+              :aria-pressed="codePaneTab === 'neo'"
+              @click="codePaneTab = 'neo'"
+            >
+              Neo source
+            </button>
+            <button
+              type="button"
+              class="tab"
+              :aria-pressed="codePaneTab === 'rust'"
+              @click="codePaneTab = 'rust'"
+            >
+              Rust test
             </button>
           </div>
-        </div>
 
-        <p class="demo-subtitle">{{ currentDemo.subtitle }}</p>
-
-        <!-- Split Pane: Source/Rust Test on left, Typed Waveform on right -->
-        <div class="split-body">
-          <!-- Left Pane: Neo Source with Live Inline Overlays & LSP Hover OR Rust neo-test -->
-          <div class="code-pane">
-            <div class="pane-tabs">
-              <button
-                type="button"
-                class="pane-tab"
-                :class="{ active: codePaneTab === 'neo' }"
-                @click="codePaneTab = 'neo'"
-              >
-                .neo Source · Inline Overlays
-              </button>
-              <button
-                type="button"
-                class="pane-tab"
-                :class="{ active: codePaneTab === 'rust' }"
-                @click="codePaneTab = 'rust'"
-              >
-                Rust <code>neo-test</code>
-              </button>
-              <button
-                type="button"
-                class="replay-trigger"
-                :class="{ triggered: failureTriggered }"
-                @click="
-                  codePaneTab = 'rust';
-                  triggerFailureReplay()
-                "
-              >
-                {{ failureTriggered ? 'Failure Replayed @ c=' + currentDemo.failureReplay.cycle : 'Simulate Test Failure →' }}
-              </button>
-            </div>
-
-            <!-- .neo Source with live inline value annotations synced to cycle cursor -->
-            <div v-if="codePaneTab === 'neo'" class="code-scroll">
-              <div
-                v-for="(line, idx) in currentDemo.neoLines"
-                :key="idx"
-                class="code-line"
-                :class="{
-                  'has-signal': Boolean(line.signal),
-                  'is-failing':
-                    failureTriggered && line.signal === currentDemo.failureReplay.signal,
-                }"
-                @mouseenter="line.lspHover ? (hoveredLine = line) : null"
-                @mouseleave="hoveredLine === line ? (hoveredLine = null) : null"
-              >
-                <span class="line-no">{{ idx + 1 }}</span>
-                <span class="line-text">{{ line.code || ' ' }}</span>
-                <span
-                  v-if="line.signal && inlineValuesBySignal.get(line.signal)"
-                  class="inline-overlay"
+          <template v-if="codePaneTab === 'neo'">
+            <div class="code-scroll" tabindex="0" role="region" aria-label="Neo source code">
+              <div class="code-lines">
+                <div
+                  v-for="(line, idx) in currentDemo.neoLines"
+                  :key="idx"
+                  class="code-line"
                   :class="{
-                    bubble: inlineValuesBySignal.get(line.signal)?.isBubble,
-                    failing:
+                    'has-hover': detailed && line.lspHover,
+                    'is-failing':
                       failureTriggered && line.signal === currentDemo.failureReplay.signal,
                   }"
+                  @mouseenter="line.lspHover ? (hoveredLine = line) : null"
+                  @mouseleave="hoveredLine === line ? (hoveredLine = null) : null"
                 >
-                  [c={{ cursor }}{{ alignPipeline ? ' aligned' : '' }}] =
-                  {{ inlineValuesBySignal.get(line.signal)?.summary }}
-                </span>
-              </div>
-              <div class="lsp-hover-bar">
-                <template v-if="hoveredLine?.lspHover">
-                  <span class="lsp-badge">LSP Hover</span>
-                  <code class="lsp-sig">{{ hoveredLine.lspHover.signature }}</code>
-                  <span class="lsp-detail">{{ hoveredLine.lspHover.detail }}</span>
-                </template>
-                <template v-else>
-                  <span class="lsp-badge">VS Code</span>
-                  <span class="lsp-detail">
-                    Hover any port or register line to preview LSP type + timing info · Scrub cycles
-                    to watch inline values update live
+                  <span class="line-text" v-html="highlighted[activeDemoId].neoLines[idx] || ' '" />
+                  <span
+                    v-if="line.signal && inlineValuesBySignal.get(line.signal)"
+                    class="inline-overlay"
+                    :class="{
+                      bubble: inlineValuesBySignal.get(line.signal)?.isBubble,
+                      failing:
+                        failureTriggered && line.signal === currentDemo.failureReplay.signal,
+                    }"
+                  >
+                    [{{ parsed.header.top }} c={{ cursor }}] = {{ inlineValuesBySignal.get(line.signal)?.summary }}
                   </span>
-                </template>
+                </div>
               </div>
             </div>
+            <div class="pane-footer">
+              <template v-if="detailed && hoveredLine?.lspHover">
+                <code>{{ hoveredLine.lspHover.signature }}</code>
+                <span>{{ hoveredLine.lspHover.detail }}</span>
+              </template>
+              <span v-else>
+                The highlighted values are a real editor feature: Neo's VS Code extension shows them
+                in your source as you move through a waveform or live simulation.
+                <template v-if="detailed">Hover a declaration to see its type and timing.</template>
+              </span>
+            </div>
+          </template>
 
-            <!-- Rust neo-test tab -->
-            <div v-else class="rust-pane">
-              <pre class="rust-code"><code>{{ currentDemo.rustTestCode }}</code></pre>
-              <div v-if="failureTriggered" class="panic-output">
-                <div class="panic-title">
-                  assertion `left == right` failed at cycle {{ currentDemo.failureReplay.cycle }}
-                </div>
-                <div class="panic-diff">
-                  <span>  left: <strong>{{ currentDemo.failureReplay.actual }}</strong></span>
-                  <span> right: {{ currentDemo.failureReplay.expected }}</span>
-                </div>
-                <div class="panic-wave-note">
-                  [neo-test] Replayed through unfused TraceSim →
-                  <code>{{ currentDemo.failureReplay.waveFile }}</code>
-                </div>
-              </div>
-              <div v-else class="rust-hint">
-                Passing runs execute on fused C++20 with zero waveform overhead. Click
-                <strong>Simulate Test Failure →</strong> to see automatic panic-triggered replay.
-              </div>
+          <template v-else>
+            <div
+              class="code-scroll rust-code"
+              tabindex="0"
+              role="region"
+              aria-label="Rust test code"
+              v-html="highlighted[activeDemoId].rust"
+            />
+            <div v-if="failureTriggered" class="panic-output" role="status">
+              <p class="panic-title">
+                assertion `left == right` failed at cycle {{ currentDemo.failureReplay.cycle }}
+              </p>
+              <p>&nbsp;left: {{ currentDemo.failureReplay.actual }}</p>
+              <p>right: {{ currentDemo.failureReplay.expected }}</p>
+              <p>waveform: {{ currentDemo.failureReplay.waveFile }}</p>
+            </div>
+            <div v-else class="pane-footer">
+              <span>The last assertion is wrong. A failing test saves its waveform.</span>
+              <button type="button" class="ctrl-btn" @click="runFailingTest">
+                Show the failure
+              </button>
+            </div>
+          </template>
+        </div>
+
+        <div class="wave-pane">
+        <div class="wave-grid">
+          <!-- Signal Tree Header + Rows -->
+          <div class="sig-col">
+            <div class="wave-header-cell sig-header">
+              <span>Signal</span>
+            </div>
+            <div
+              v-for="row in rows"
+              :key="row.key"
+              class="sig-row"
+              :class="{
+                'is-failing':
+                  failureTriggered && row.depth === 0 && row.label === currentDemo.failureReplay.signal,
+              }"
+              :style="{ paddingLeft: 12 + row.depth * 14 + 'px' }"
+            >
+              <button
+                v-if="row.expandable"
+                type="button"
+                class="exp-btn"
+                :aria-label="'Toggle ' + row.label"
+                @click="toggleExpand(row.key)"
+              >
+                {{ expanded.has(row.key) ? '▾' : '▸' }}
+              </button>
+              <span v-else class="exp-spacer" />
+
+              <span class="sig-label" :title="row.label + ': ' + shortTypeName(row.hwType)">
+                {{ row.label }}
+              </span>
+              <span
+                v-if="row.depth === 0 && row.hasTiming"
+                class="stage-tag"
+                :title="`Pipeline stage t + ${row.timingOffset}`"
+              >
+                +{{ row.timingOffset }}
+              </span>
+              <span
+                v-if="detailed"
+                class="sig-cur-val"
+                :class="{ bubble: decodeRowAt(row, cursor).isBubble }"
+                :title="decodeRowAt(row, cursor).summary"
+              >
+                {{ decodeRowAt(row, cursor).summary }}
+              </span>
             </div>
           </div>
 
-          <!-- Right Pane: Interactive .neowave Viewer -->
-          <div class="wave-pane">
-            <div class="wave-grid">
-              <!-- Signal Tree Header + Rows -->
-              <div class="sig-col">
-                <div class="wave-header-cell sig-header">
-                  <span>Signal</span>
-                  <span class="cursor-tag">
-                    @ c={{ cursor }}{{ alignPipeline ? ' (aligned)' : '' }}
-                  </span>
-                </div>
-                <div
-                  v-for="row in rows"
-                  :key="row.key"
-                  class="sig-row"
+          <!-- Timeline Header + Waveform Lanes -->
+          <div class="tl-col">
+            <div class="tl-inner" :style="{ minWidth: cycleCount * 76 + 'px' }">
+              <div class="tl-ruler">
+                <button
+                  v-for="c in cycleCount"
+                  :key="c - 1"
+                  type="button"
+                  class="ruler-cell"
                   :class="{
-                    'is-failing':
-                      failureTriggered && row.depth === 0 && row.label === currentDemo.failureReplay.signal,
+                    active: c - 1 === cursor,
+                    failing: failureTriggered && c - 1 === currentDemo.failureReplay.cycle,
                   }"
-                  :style="{ paddingLeft: 8 + row.depth * 14 + 'px' }"
+                  @click="
+                    stopPlay();
+                    cursor = c - 1
+                  "
                 >
-                  <button
-                    v-if="row.expandable"
-                    type="button"
-                    class="exp-btn"
-                    :aria-label="'Toggle ' + row.label"
-                    @click="toggleExpand(row.key)"
-                  >
-                    {{ expanded.has(row.key) ? '▾' : '▸' }}
-                  </button>
-                  <span v-else class="exp-spacer" />
+                  c{{ c - 1 }}
+                </button>
+              </div>
 
-                  <span class="kind-dot" :class="'kind-' + row.kind" />
-                  <span class="sig-label" :title="row.label + ': ' + shortTypeName(row.hwType)">
-                    {{ row.label }}
-                  </span>
-                  <span v-if="row.depth === 0 && row.hasTiming" class="stage-tag">
-                    +{{ row.timingOffset }}
-                  </span>
-                  <span
-                    class="sig-cur-val"
-                    :class="{ bubble: decodeRowAt(row, cursor).isBubble }"
-                    :title="decodeRowAt(row, cursor).summary"
-                  >
-                    {{ decodeRowAt(row, cursor).summary }}
+              <div
+                v-for="row in rows"
+                :key="row.key"
+                class="tl-row"
+                :class="{
+                  'is-failing':
+                    failureTriggered && row.depth === 0 && row.label === currentDemo.failureReplay.signal,
+                }"
+              >
+                <div
+                  v-for="sp in rowSpans(row)"
+                  :key="sp.start"
+                  class="wave-cell"
+                  :class="sp.cssClass"
+                  :style="{
+                    left: (sp.start / cycleCount) * 100 + '%',
+                    width: (sp.span / cycleCount) * 100 + '%',
+                  }"
+                  :title="row.label + ' @ c' + sp.start + ': ' + sp.dec.summary"
+                  @click="
+                    stopPlay();
+                    cursor = sp.start
+                  "
+                >
+                  <span class="cell-text">
+                    {{ sp.cssClass === 'cell-bit0' ? '' : sp.dec.summary }}
                   </span>
                 </div>
               </div>
 
-              <!-- Timeline Header + Waveform Lanes -->
-              <div class="tl-col">
-                <div class="tl-inner" :style="{ minWidth: cycleCount * 86 + 'px' }">
-                  <div class="tl-ruler">
-                    <button
-                      v-for="c in cycleCount"
-                      :key="c - 1"
-                      type="button"
-                      class="ruler-cell"
-                      :class="{
-                        active: c - 1 === cursor,
-                        failing: failureTriggered && c - 1 === currentDemo.failureReplay.cycle,
-                      }"
-                      @click="
-                        stopPlay();
-                        cursor = c - 1
-                      "
-                    >
-                      c{{ c - 1 }}
-                    </button>
-                  </div>
-
-                  <div
-                    v-for="row in rows"
-                    :key="row.key"
-                    class="tl-row"
-                    :class="{
-                      'is-failing':
-                        failureTriggered && row.depth === 0 && row.label === currentDemo.failureReplay.signal,
-                    }"
-                  >
-                    <div
-                      v-for="sp in rowSpans(row)"
-                      :key="sp.start"
-                      class="wave-cell"
-                      :class="sp.cssClass"
-                      :style="{
-                        left: (sp.start / cycleCount) * 100 + '%',
-                        width: (sp.span / cycleCount) * 100 + '%',
-                      }"
-                      :title="row.label + ' @ c' + sp.start + ': ' + sp.dec.summary"
-                      @click="
-                        stopPlay();
-                        cursor = sp.start
-                      "
-                    >
-                      <span class="cell-text">
-                        {{ sp.cssClass === 'cell-bit0' ? '' : sp.dec.summary }}
-                      </span>
-                    </div>
-                  </div>
-
-                  <!-- Active Cycle Cursor Bar -->
-                  <div
-                    class="cursor-bar"
-                    :class="{ failing: failureTriggered && cursor === currentDemo.failureReplay.cycle }"
-                    :style="{ left: ((cursor + 0.5) / cycleCount) * 100 + '%' }"
-                  />
-                </div>
-              </div>
+              <!-- Active Cycle Cursor Bar -->
+              <div
+                class="cursor-bar"
+                :class="{ failing: failureTriggered && cursor === currentDemo.failureReplay.cycle }"
+                :style="{ left: (cursor / cycleCount) * 100 + '%', width: 100 / cycleCount + '%' }"
+              />
             </div>
           </div>
         </div>
-      </div>
-
-      <div v-if="!props.compact" class="showcase-links">
-        <a href="/guide/simulation-and-testing" class="learn-link">
-          Read the Simulation, Waveforms &amp; Rust Testing Guide →
-        </a>
-        <span class="link-sep">·</span>
-        <a href="/guide/installation#neo-sim" class="learn-link">
-          CLI Reference (<code>neo sim</code> &amp; <code>neo wave</code>)
-        </a>
+          <p class="pane-footer">{{ currentDemo.caption }}</p>
+        </div>
       </div>
     </div>
-  </section>
+  </div>
 </template>
 
 <style scoped>
+/* Layout follows the card's own width: the guide column is much narrower than the home page */
 .sim-showcase {
-  padding: 56px 24px 16px;
-}
-
-.sim-showcase.is-compact {
-  padding: 16px 0;
-}
-
-.sim-showcase-inner {
-  max-width: 1152px;
-  margin: 0 auto;
-}
-
-.section-header {
-  margin-bottom: 24px;
-}
-
-.eyebrow {
-  display: inline-block;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--vp-c-brand-1);
-  margin-bottom: 6px;
-}
-
-.section-header h2 {
-  margin: 0 0 10px;
-  font-size: 28px;
-  line-height: 1.25;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  border: none;
-  padding: 0;
-}
-
-.section-lead {
-  margin: 0;
-  max-width: 74ch;
-  font-size: 15.5px;
-  line-height: 1.65;
-  color: var(--vp-c-text-2);
-}
-
-.section-lead code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--vp-code-bg);
-  font-family: var(--vp-font-family-mono);
-  font-size: 0.9em;
-  color: var(--vp-code-color);
+  container-type: inline-size;
 }
 
 .showcase-card {
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 10px;
   overflow: hidden;
-  background: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  background: var(--vp-c-bg);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.sim-showcase p {
+  margin: 0;
+  line-height: inherit;
+}
+
+.sim-showcase button:focus-visible,
+.code-scroll:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: -2px;
 }
 
 .top-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 8px 14px;
+  gap: 0 24px;
+  padding: 0 20px;
   border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
 }
 
-.demo-tabs {
+/* Same tabs as the hero example */
+.tabs {
   display: flex;
-  gap: 6px;
+  gap: 24px;
 }
 
-.demo-tab {
-  padding: 5px 12px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  font-size: 13px;
+.tab {
+  padding: 10px 0;
+  border-bottom: 2px solid transparent;
+  font-size: 14px;
   font-weight: 500;
   color: var(--vp-c-text-2);
-  background: transparent;
-  cursor: pointer;
 }
 
-.demo-tab:hover {
+.tab:hover {
   color: var(--vp-c-text-1);
-  background: var(--vp-c-default-soft);
 }
 
-.demo-tab.active {
-  color: var(--vp-c-brand-1);
-  border-color: var(--vp-c-brand-1);
-  background: var(--vp-c-brand-soft);
+.tab[aria-pressed='true'] {
+  border-bottom-color: var(--vp-c-brand-1);
+  color: var(--vp-c-text-1);
 }
 
 .bar-controls {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 6px 0;
 }
 
-.ctrl-btn {
-  display: inline-flex;
+.step-group {
+  display: flex;
+  gap: 4px;
+}
+
+.align-toggle {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg);
-  color: var(--vp-c-text-1);
-  font-size: 12px;
+  gap: 8px;
+  font-size: 14px;
   font-weight: 500;
   cursor: pointer;
+}
+
+.align-toggle input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--vp-c-brand-3);
+}
+
+.ctrl-btn,
+.radix-select {
+  flex: none;
+  padding: 3px 10px;
+  border: 1px solid var(--vp-c-border);
+  border-radius: 6px;
+  background: var(--vp-c-bg);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--vp-c-text-1);
 }
 
 .ctrl-btn:hover:not(:disabled) {
@@ -722,332 +650,179 @@ function stepCursor(delta: number) {
 
 .ctrl-btn:disabled {
   opacity: 0.45;
-  cursor: default;
-}
-
-.align-btn.active {
-  border-color: var(--vp-c-brand-1);
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
-}
-
-.dot-indicator {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--vp-c-text-3);
-}
-
-.align-btn.active .dot-indicator {
-  background: var(--vp-c-brand-1);
-}
-
-.step-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.cycle-pill {
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  padding: 2px 8px;
-  border-radius: 4px;
-  background: var(--vp-c-default-soft);
-  color: var(--vp-c-text-1);
-}
-
-.radix-select {
-  padding: 4px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg);
-  color: var(--vp-c-text-1);
-  font-size: 12px;
-}
-
-.ctrl-btn.subtle {
-  font-family: var(--vp-font-family-mono);
-  font-size: 11.5px;
-  color: var(--vp-c-text-2);
-}
-
-.demo-subtitle {
-  margin: 0;
-  padding: 9px 14px;
-  font-size: 13px;
-  color: var(--vp-c-text-2);
-  border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg);
 }
 
 .split-body {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
 
-@media (min-width: 960px) {
-  .split-body {
-    grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.18fr);
-  }
-}
-
-.code-pane {
+.code-pane,
+.wave-pane {
   display: flex;
   flex-direction: column;
-  border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-code-block-bg);
   min-width: 0;
 }
 
-@media (min-width: 960px) {
+.code-pane {
+  border-bottom: 1px solid var(--vp-c-divider);
+  background: var(--vp-code-block-bg);
+}
+
+@container (min-width: 900px) {
+  .split-body {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+
   .code-pane {
-    border-bottom: none;
     border-right: 1px solid var(--vp-c-divider);
+    border-bottom: 0;
   }
 }
 
-.pane-tabs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+.pane-header {
+  padding: 0 20px;
   border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
-  flex-wrap: wrap;
 }
 
-.pane-tab {
-  padding: 3px 9px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--vp-c-text-2);
-  background: transparent;
-  cursor: pointer;
-}
-
-.pane-tab.active {
-  color: var(--vp-c-text-1);
-  background: var(--vp-c-default-soft);
-}
-
-.replay-trigger {
-  margin-left: auto;
-  padding: 3px 10px;
-  border-radius: 5px;
-  border: 1px solid var(--vp-c-danger-1);
-  background: var(--vp-c-danger-soft);
-  color: var(--vp-c-danger-1);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.replay-trigger.triggered {
-  background: var(--vp-c-danger-1);
-  color: #fff;
+.pane-header .tab {
+  padding: 7px 0;
+  font-size: 13px;
 }
 
 .code-scroll {
-  display: flex;
-  flex-direction: column;
-  overflow-x: auto;
-  padding: 10px 0 0;
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  line-height: 1.65;
   flex: 1;
+  overflow-x: auto;
+  padding: 14px 0;
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+  line-height: 22px;
+}
+
+.code-lines {
+  width: max-content;
+  min-width: 100%;
 }
 
 .code-line {
-  display: flex;
-  align-items: baseline;
+  min-height: 22px;
+  padding: 0 20px;
   white-space: pre;
-  padding: 0 12px;
 }
 
-.code-line.has-signal {
-  cursor: help;
-}
-
-.code-line.has-signal:hover {
-  background: var(--vp-c-brand-soft);
+.code-line.has-hover:hover {
+  background: var(--vp-c-default-soft);
 }
 
 .code-line.is-failing {
   background: var(--vp-c-danger-soft);
 }
 
-.line-no {
-  width: 24px;
-  text-align: right;
-  margin-right: 12px;
-  color: var(--vp-c-text-3);
-  user-select: none;
-  flex-shrink: 0;
-  font-size: 11px;
+.code-scroll :deep(.line span) {
+  color: var(--shiki-light);
 }
 
-.line-text {
-  color: var(--vp-c-text-1);
+.dark .code-scroll :deep(.line span) {
+  color: var(--shiki-dark);
+}
+
+.rust-code {
+  padding: 14px 20px;
+}
+
+.rust-code :deep(pre) {
+  margin: 0;
+  background: transparent !important;
+}
+
+.rust-code :deep(code) {
+  padding: 0;
+  background: transparent;
+  font: inherit;
 }
 
 .inline-overlay {
-  margin-left: 14px;
-  padding: 0 7px;
-  border-radius: 4px;
-  font-size: 11px;
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
+  display: inline-block;
   white-space: nowrap;
+  margin-left: 16px;
+  padding: 0 7px;
+  line-height: 18px;
+  border-radius: 4px;
+  background: var(--vp-c-brand-soft);
+  font-size: 12px;
+  color: var(--vp-c-brand-1);
 }
 
 .inline-overlay.bubble {
   background: var(--vp-c-default-soft);
-  color: var(--vp-c-text-3);
-  font-style: italic;
+  color: var(--vp-c-text-2);
 }
 
 .inline-overlay.failing {
   background: var(--vp-c-danger-soft);
   color: var(--vp-c-danger-1);
-  font-weight: 600;
 }
 
-.lsp-hover-bar {
-  margin-top: auto;
-  padding: 8px 12px;
-  border-top: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
+.pane-footer {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  font-family: var(--vp-font-family-base);
-  font-size: 12px;
-}
-
-.lsp-badge {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
-}
-
-.lsp-sig {
-  font-family: var(--vp-font-family-mono);
-  font-size: 11.5px;
-  color: var(--vp-c-text-1);
-}
-
-.lsp-detail {
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--vp-c-divider);
+  font-size: 14px;
   color: var(--vp-c-text-2);
-  font-size: 11.5px;
-}
-
-.rust-pane {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-}
-
-.rust-code {
-  margin: 0;
-  padding: 12px 14px;
-  overflow-x: auto;
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--vp-c-text-1);
-  flex: 1;
 }
 
 .panic-output {
-  padding: 10px 14px;
-  border-top: 2px solid var(--vp-c-danger-1);
+  padding: 12px 20px;
+  border-top: 1px solid var(--vp-c-divider);
   background: var(--vp-c-danger-soft);
   font-family: var(--vp-font-family-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .panic-title {
-  font-weight: 700;
+  font-weight: 600;
   color: var(--vp-c-danger-1);
 }
 
-.panic-diff {
-  display: flex;
-  flex-direction: column;
-  margin: 4px 0;
-  color: var(--vp-c-text-1);
-}
-
-.panic-wave-note {
-  color: var(--vp-c-text-2);
-  font-size: 11px;
-}
-
-.rust-hint {
-  padding: 9px 14px;
-  border-top: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
-  font-size: 12px;
-  color: var(--vp-c-text-2);
-}
-
-/* Right Pane: Waveform Viewer */
-.wave-pane {
-  background: var(--vp-c-bg);
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
+/* Waveform viewer */
 .wave-grid {
   display: flex;
   flex: 1;
-  min-height: 300px;
 }
 
 .sig-col {
-  width: 235px;
+  width: 176px;
   flex-shrink: 0;
   border-right: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-soft);
 }
 
 .wave-header-cell {
-  height: 30px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 8px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
-  font-size: 11px;
-  font-weight: 600;
+  background: var(--vp-code-block-bg);
+  font-size: 13px;
+  font-weight: 500;
   color: var(--vp-c-text-2);
 }
 
-.cursor-tag {
-  font-family: var(--vp-font-family-mono);
-  color: var(--vp-c-brand-1);
-  font-size: 10.5px;
-}
-
 .sig-row {
-  height: 30px;
+  height: 36px;
   display: flex;
   align-items: center;
   padding-right: 8px;
   border-bottom: 1px solid var(--vp-c-divider);
   font-family: var(--vp-font-family-mono);
-  font-size: 11.5px;
+  font-size: 13px;
   white-space: nowrap;
   overflow: hidden;
 }
@@ -1065,36 +840,12 @@ function stepCursor(delta: number) {
   color: var(--vp-c-text-2);
   cursor: pointer;
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .exp-spacer {
   width: 16px;
   flex-shrink: 0;
-}
-
-.kind-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  margin-right: 5px;
-  flex-shrink: 0;
-}
-
-.kind-PortInput {
-  background: #38bdf8;
-}
-.kind-PortOutput {
-  background: #22c55e;
-}
-.kind-Reg {
-  background: #f59e0b;
-}
-.kind-Wire {
-  background: #94a3b8;
-}
-.kind-Field {
-  background: #a855f7;
 }
 
 .sig-label {
@@ -1107,10 +858,24 @@ function stepCursor(delta: number) {
   margin-left: 4px;
   padding: 0 4px;
   border-radius: 3px;
-  font-size: 9.5px;
-  background: rgba(168, 85, 247, 0.16);
-  color: #a855f7;
+  font-size: 12px;
+  background: var(--vp-c-default-soft);
+  color: var(--vp-c-text-2);
   flex-shrink: 0;
+}
+
+.detailed .sig-col {
+  width: 235px;
+}
+
+@container (max-width: 600px) {
+  .detailed .sig-col {
+    width: 150px;
+  }
+
+  .sig-cur-val {
+    display: none;
+  }
 }
 
 .sig-cur-val {
@@ -1120,12 +885,11 @@ function stepCursor(delta: number) {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--vp-c-brand-1);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .sig-cur-val.bubble {
   color: var(--vp-c-text-3);
-  font-style: italic;
 }
 
 .tl-col {
@@ -1139,10 +903,10 @@ function stepCursor(delta: number) {
 }
 
 .tl-ruler {
-  height: 30px;
+  height: 36px;
   display: flex;
   border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
+  background: var(--vp-code-block-bg);
 }
 
 .ruler-cell {
@@ -1151,7 +915,7 @@ function stepCursor(delta: number) {
   border-right: 1px solid var(--vp-c-divider);
   background: transparent;
   font-family: var(--vp-font-family-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--vp-c-text-2);
   cursor: pointer;
 }
@@ -1172,7 +936,7 @@ function stepCursor(delta: number) {
 }
 
 .tl-row {
-  height: 30px;
+  height: 36px;
   position: relative;
   border-bottom: 1px solid var(--vp-c-divider);
 }
@@ -1183,14 +947,14 @@ function stepCursor(delta: number) {
 
 .wave-cell {
   position: absolute;
-  top: 4px;
-  height: 22px;
+  top: 5px;
+  height: 25px;
   padding: 0 6px;
   display: flex;
   align-items: center;
   border-radius: 4px;
   font-family: var(--vp-font-family-mono);
-  font-size: 10.5px;
+  font-size: 12px;
   overflow: hidden;
   white-space: nowrap;
   cursor: pointer;
@@ -1210,7 +974,7 @@ function stepCursor(delta: number) {
 }
 
 .cell-bit0 {
-  top: 20px;
+  top: 24px;
   height: 6px;
   border: none;
   border-bottom: 2px solid #0ea5e9;
@@ -1221,14 +985,14 @@ function stepCursor(delta: number) {
 
 .cell-bit1 {
   top: 5px;
-  height: 20px;
+  height: 25px;
   border: none;
   border-top: 2px solid #22c55e;
   border-left: 1px solid rgba(34, 197, 94, 0.45);
   border-radius: 0;
   background: rgba(34, 197, 94, 0.14);
   color: #16a34a;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .dark .cell-bit1 {
@@ -1246,7 +1010,6 @@ function stepCursor(delta: number) {
   border-style: dashed;
   border-color: rgba(128, 128, 128, 0.35);
   color: var(--vp-c-text-3);
-  font-style: italic;
 }
 
 .cell-empty {
@@ -1280,36 +1043,11 @@ function stepCursor(delta: number) {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 2px;
-  background: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
   pointer-events: none;
-  z-index: 4;
 }
 
 .cursor-bar.failing {
-  background: var(--vp-c-danger-1);
-}
-
-.showcase-links {
-  margin-top: 14px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 14px;
-}
-
-.learn-link {
-  color: var(--vp-c-brand-1);
-  font-weight: 500;
-  text-decoration: none;
-}
-
-.learn-link:hover {
-  text-decoration: underline;
-}
-
-.link-sep {
-  color: var(--vp-c-text-3);
+  background: var(--vp-c-danger-soft);
 }
 </style>

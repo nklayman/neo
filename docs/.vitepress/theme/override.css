@@ -90,6 +90,30 @@
   color: var(--vp-c-text-2);
 }
 
+/* Home page: lets an interactive figure grow past the text column, and run
+   edge to edge on phones. Centered on its parent, which must itself be centered. */
+.neo-wide {
+  --neo-wide: min(100vw - 48px, 1680px);
+  width: var(--neo-wide);
+  margin-left: calc(50% - var(--neo-wide) / 2);
+}
+
+.Layout .VPHome {
+  overflow-x: clip;
+}
+
+@media (max-width: 639px) {
+  .neo-wide {
+    --neo-wide: 100vw;
+  }
+
+  .neo-playground-card.neo-wide,
+  .neo-wide .showcase-card {
+    border-inline: 0;
+    border-radius: 0;
+  }
+}
+
 /* Home page: features as an open list; the default cards are all one weight */
 .Layout .VPHome .VPFeature.VPLink,
 .Layout .VPHome .VPFeature.VPLink:hover {

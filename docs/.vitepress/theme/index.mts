@@ -17,7 +17,7 @@ const Layout = defineComponent({
             ? h('p', { class: 'neo-hero-details' }, frontmatter.value.heroDetails)
             : null,
         'home-hero-image': () => h(HeroCode),
-        'home-features-after': () => [h(NeoSimShowcase), h(NeoPlayground)],
+        'home-features-after': () => h(NeoPlayground),
       })
   },
 })

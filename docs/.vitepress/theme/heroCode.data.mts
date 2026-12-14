@@ -1,4 +1,4 @@
-import { createMarkdownRenderer, type SiteConfig } from 'vitepress'
+import { createHighlight } from './highlight.mts'
 
 // Hero examples, highlighted at build time with the same Shiki setup as the
 // docs' own code blocks. Each source holds both the rejected and the fixed
@@ -226,19 +226,11 @@ function formatDiagnosticLine(line: string) {
 
 export default {
   async load(): Promise<HeroExample[]> {
-    const config = (globalThis as any).VITEPRESS_CONFIG as SiteConfig
-    const md = await createMarkdownRenderer(
-      config.srcDir,
-      config.markdown,
-      config.site.base,
-      config.logger,
-    )
-    const highlight = (src: string) =>
-      md.render('```neo\n' + src + '\n```').match(/<pre[^]*<\/pre>/)![0]
+    const highlight = await createHighlight()
 
     return examples.map(({ source, message, bug, fix, ...rest }) => {
       const { bugText, fixText, marks, typed } = parse(source)
-      const html = mergeHighlighted(highlight(bugText), highlight(fixText), marks)
+      const html = mergeHighlighted(highlight(bugText, 'neo'), highlight(fixText, 'neo'), marks)
       return {
         ...rest,
         typed,

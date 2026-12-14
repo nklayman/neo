@@ -7,57 +7,51 @@ hero:
   tagline: A modern HDL for building hardware you can trust
   actions:
     - theme: brand
-      text: Get Started
+      text: Get started
       link: /guide/
     - theme: alt
-      text: Interactive Waveform Demo
-      link: "#neo-sim-showcase"
-    - theme: alt
-      text: Try It in Your Browser
+      text: Try it in your browser
       link: "#neo-playground-heading"
-    - theme: alt
-      text: View on GitHub
-      link: https://github.com/nklayman/neo
 
-heroDetails: Neo checks pipeline timing, clock domains, and register resets as you write, and uses symbolic validation to check parameterized modules for every valid parameter value. Validated designs compile to readable SystemVerilog, FIRRTL, Dyno-IR, or a native C++20 simulator with typed <code>.neowave</code> waveforms, VS Code live debugging, and Rust unit tests.
+heroDetails: Neo checks pipeline timing, clock domains, and resets as you type, and checks parameterized modules for every value their parameters can take. It compiles to readable SystemVerilog, so it fits the tools you already use.
 
 features:
-  - title: Validated for every parameter
-    details: Neo checks a parameterized module once against every value its parameters can take. Width mismatches, underflows, and out-of-bounds slices are reported in the module itself, before anything instantiates it.
+  - title: Checked for every parameter
+    details: Neo checks a module against every allowed parameter value, not just the ones you instantiate. Width mismatches and out-of-bounds slices are reported in the module itself.
     link: /guide/parameterization
     linkText: Parameterization
   - title: Timing in the type system
-    details: Every signal declares the cycle it is valid on. Neo rejects mixing values from different pipeline stages, so a module can't silently have a different pipeline depth than its ports declare.
+    details: Every signal declares the cycle it is valid on. Mixing values from different pipeline stages is a compile error.
     link: /language-reference/timing
-    linkText: Timing & clock domains
+    linkText: Timing
   - title: Clock-domain safety
-    details: Every register names its clock and how it is reset, and every signal knows which clock it belongs to. Reading a signal from one clock domain in logic clocked by another is a compile-time error, not a bug found in silicon.
+    details: Every signal belongs to a clock. Reading it from logic on another clock is a compile error, not a bug you find in silicon.
     link: /language-reference/timing#catching-clock-domain-crossings
     linkText: Clock domains
   - title: Safe ready/valid handshakes
-    details: The built-in <code>Decoupled(T, clk)</code> interface carries data in an <code>Option(T)</code>, so data can't be read without checking that it's valid, and every branch must drive <code>ready</code>.
+    details: The built-in <code>Decoupled</code> interface won't let you read data without checking that it's valid, or forget to drive <code>ready</code>.
     link: /guide/decoupled
-    linkText: Interfaces & Decoupled
-  - title: Generic hardware, modern syntax
-    details: Types are values you can pass as parameters. Build generic structs, tagged unions, and interfaces, and reuse logic with functions and <code>Array.map</code>, all in a language designed for hardware.
+    linkText: Interfaces and Decoupled
+  - title: Generic hardware
+    details: Types are values you can pass as parameters. Build generic structs, tagged unions, and interfaces, and reuse logic with functions.
     link: /guide/modules
     linkText: Language guide
-  - title: Fast simulation & typed waveforms
-    details: Compile verified designs to a fused C++20 simulator with typed <code>.neowave</code> waveforms (plus <code>.vcd</code> export), Pipeline-Aligned VS Code debugging with inline value overlays, and type-safe Rust unit tests with automatic failure-replay traces.
+  - title: Simulation and testing built in
+    details: Simulate with a compiled C++ model, write tests in Rust, and debug waveforms in VS Code that keep your types.
     link: /guide/simulation-and-testing
-    linkText: Simulation & Rust testing
+    linkText: Simulation and testing
 ---
 
 ## Bugs Neo catches before you simulate
 
-Generate-loop collisions, reset discipline, handshakes, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
+Rules about resets, handshakes, and clock domains usually live in comments and conventions. Neo makes them part of the language. Every error below is real compiler output.
 
 <div class="neo-catch-grid">
 <div class="neo-catch">
 
 ### A multi-driver bug in a generate loop
 
-Strided bank swizzling works for every power of two (`2, 4, 8, 16, 32, …`), so typical tests never trip it. Whenever `n` is a multiple of 3, two different iterations short-circuit onto the same output slot. Neo checks the loop symbolically across all `n` and hands back the colliding iterations.
+This bank swizzle works for every power of two, so typical tests pass. When `n` is a multiple of 3, two iterations drive the same output. Neo checks the loop for all `n` and reports a pair that collides.
 
 ```neo
 module BankSwizzle(T: LogicType, n: UInt, t: Timing)
@@ -88,7 +82,7 @@ error[multi_assignment]: Signal `out[3 * i % n]` may be assigned by multiple ite
 
 ### An unreset control register
 
-If `full` powers up as `1`, this skid buffer immediately emits garbage `data` downstream. Neo flags `full` because it controls the `if` mux — while leaving the datapath register `data` alone so you don't pay reset fanout on wide buses.
+If `full` powers up as `1`, this skid buffer sends garbage downstream. Neo requires a reset for `full` because it controls an `if`. It leaves `data` alone, so you don't pay for reset fanout on a wide bus.
 
 ```neo
 module SkidBuf(T: LogicType, clk: Clock) {
@@ -129,7 +123,7 @@ error[unreset_control_register]: `full` controls the `if` condition on line 9, b
 
 ### A forgotten handshake signal
 
-When `a` has data, this arbiter never drives `b.ready`, so `b` can't tell whether its request was accepted. Every branch of a `comb` block must drive the same signals, so Neo catches it.
+When `a` has data, this arbiter never drives `b.ready`, so `b` can't tell whether its request was accepted. Neo requires every branch of a `comb` block to drive the same signals.
 
 ```neo
 module Arbiter(T: LogicType, clk: Clock) {
@@ -174,7 +168,7 @@ note: `b.ready` is assigned in another arm here
 
 ### An accidental clock-domain crossing
 
-`count` is incremented on `fast` and read straight into `snapshot` on `slow` without a synchronizer, which causes metastability and torn multi-bit reads. Neo tracks which clock domain owns every register and rejects the cross-domain read.
+`count` is updated on `fast` and read on `slow` without a synchronizer, which risks metastability and torn reads. Neo tracks the clock domain of every register and rejects the read.
 
 ```neo
 module EventCounter(fast: Clock, slow: Clock) {
@@ -207,6 +201,14 @@ error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `
 </div>
 </div>
 
+## Waveforms that keep your types
+
+Neo's simulator records enum names, struct fields, and union variants instead of raw bits. Click a cycle and the values appear in your code, just as they do in VS Code with the Neo extension. [Read the simulation and testing guide](/guide/simulation-and-testing).
+
+<div class="neo-wide neo-sim">
+<NeoSimShowcase />
+</div>
+
 ## Learn more
 
 <div class="neo-learn-grid">
@@ -219,9 +221,9 @@ Install Neo and learn the language one feature at a time.
 </div>
 <div>
 
-[Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing)
+[Comparison with other HDLs](/guide/comparison)
 
-Run fused C++20 simulations, inspect typed `.neowave` traces in VS Code, and write Rust unit tests.
+How Neo relates to SystemVerilog, Chisel, ROHD, and Filament.
 
 </div>
 <div>

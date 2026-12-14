@@ -27,7 +27,8 @@ const COMPILE_DEBOUNCE_MS = 180
 
 const { isDark } = useData()
 
-const selectedExampleId = ref<string>(PLAYGROUND_EXAMPLES[0]?.id ?? '')
+// Long enough to show the language, short enough to fit the pane
+const selectedExampleId = ref<string>('tagged-union')
 const selectedFormat = ref<OutputFormat>('sv')
 
 const currentExample = computed(
@@ -422,137 +423,24 @@ onBeforeUnmount(() => {
     <div class="neo-pg-container">
     <div class="neo-pg-intro">
       <h2 id="neo-playground-heading" class="neo-pg-heading">
-        Try Neo in Your Browser
+        Try Neo in your browser
       </h2>
       <p class="neo-pg-subheading">
-        Explore examples and inspect generated SystemVerilog, FIRRTL, or HW-IR
-        side by side. Enable the live compiler &amp; LSP to edit code with
-        real-time validation, hover types, and autocomplete.
+        Pick an example to see the SystemVerilog it compiles to. Start the live
+        compiler to edit the code, with errors and autocomplete as you type. It
+        runs entirely in your browser.
       </p>
     </div>
 
-    <div class="neo-playground-card">
-      <!-- Top Control Bar -->
-      <div class="neo-pg-toolbar">
-        <div class="neo-pg-toolbar-left">
-          <label class="neo-pg-control" for="neo-example-select">
-            <span class="neo-pg-label">Example</span>
-            <select
-              id="neo-example-select"
-              class="neo-pg-select"
-              :value="selectedExampleId"
-              @change="handleExampleChange"
-            >
-              <option
-                v-for="example in PLAYGROUND_EXAMPLES"
-                :key="example.id"
-                :value="example.id"
-              >
-                {{ example.title }}
-              </option>
-            </select>
-          </label>
-          <span v-if="currentExample" class="neo-pg-description">
-            {{ currentExample.description }}
-          </span>
-        </div>
-
-        <div class="neo-pg-toolbar-right">
-          <button
-            v-if="wasmStatus === 'idle'"
-            type="button"
-            class="neo-pg-btn neo-pg-btn-brand"
-            title="Downloads and runs the Neo compiler and LSP locally in your browser (~4.2 MB)"
-            @click="enableLiveWasm"
-          >
-            <span class="neo-pg-dot neo-pg-dot-idle" aria-hidden="true" />
-            Enable Live Compiler &amp; LSP
-          </button>
-
-          <div
-            v-else-if="wasmStatus === 'loading'"
-            class="neo-pg-status neo-pg-status-loading"
-            role="status"
-          >
-            <span class="neo-pg-spinner" aria-hidden="true" />
-            <span>{{ progressLabel }}</span>
-            <span
-              v-if="progressPercent !== null"
-              class="neo-pg-progress-track"
-              aria-hidden="true"
-            >
-              <span
-                class="neo-pg-progress-fill"
-                :style="{ width: `${progressPercent}%` }"
-              />
-            </span>
-          </div>
-
-          <div
-            v-else-if="wasmStatus === 'ready'"
-            class="neo-pg-status"
-            :class="
-              errorCount > 0 || compileErrorText
-                ? 'neo-pg-status-error'
-                : 'neo-pg-status-ok'
-            "
-            role="status"
-          >
-            <span
-              v-if="isCompiling"
-              class="neo-pg-spinner"
-              aria-hidden="true"
-            />
-            <span
-              v-else
-              class="neo-pg-dot"
-              :class="
-                errorCount > 0 || compileErrorText
-                  ? 'neo-pg-dot-error'
-                  : 'neo-pg-dot-ok'
-              "
-              aria-hidden="true"
-            />
-            <span v-if="isCompiling">Compiling…</span>
-            <span v-else-if="errorCount > 0">
-              {{ errorCount }} {{ errorCount === 1 ? 'error' : 'errors' }}
-            </span>
-            <span v-else-if="compileErrorText">Compile error</span>
-            <span v-else-if="warningCount > 0">
-              LSP Active ({{ warningCount }}
-              {{ warningCount === 1 ? 'warning' : 'warnings' }})
-            </span>
-            <span v-else>LSP Active</span>
-          </div>
-
-          <div
-            v-else
-            class="neo-pg-status neo-pg-status-error"
-            role="alert"
-          >
-            <span>{{ wasmError || 'Failed to load compiler' }}</span>
-            <button
-              type="button"
-              class="neo-pg-btn neo-pg-btn-subtle"
-              @click="enableLiveWasm"
-            >
-              Retry
-            </button>
-          </div>
-        </div>
-      </div>
-
+    <div class="neo-playground-card neo-wide">
       <!-- Gentle prompt if user edits before enabling live compilation -->
       <div
         v-if="isEdited && wasmStatus === 'idle'"
         class="neo-pg-notice"
         role="status"
       >
-        <span>
-          Showing pre-compiled output for the unmodified example. Click
-          <strong>Enable Live Compiler &amp; LSP</strong> above to check and
-          compile your edits.
-        </span>
+        The output still shows the original example. Start the live compiler to
+        compile your changes.
       </div>
 
       <!-- Side-by-side Split Editor & Output -->
@@ -561,15 +449,21 @@ onBeforeUnmount(() => {
         <div class="neo-pg-pane neo-pg-pane-source">
           <div class="neo-pg-pane-header">
             <div class="neo-pg-pane-title">
-              <span class="neo-pg-filename">main.neo</span>
-              <span v-if="wasmStatus === 'ready'" class="neo-pg-hint">
-                Hover · Ctrl+Space · F12
-              </span>
-              <span v-else class="neo-pg-hint">
-                Neo HDL
-              </span>
-            </div>
-            <div class="neo-pg-pane-actions">
+              <select
+                id="neo-example-select"
+                class="neo-pg-select"
+                aria-label="Example"
+                :value="selectedExampleId"
+                @change="handleExampleChange"
+              >
+                <option
+                  v-for="example in PLAYGROUND_EXAMPLES"
+                  :key="example.id"
+                  :value="example.id"
+                >
+                  {{ example.title }}
+                </option>
+              </select>
               <button
                 v-if="isEdited"
                 type="button"
@@ -578,6 +472,87 @@ onBeforeUnmount(() => {
               >
                 Reset
               </button>
+            </div>
+            <div class="neo-pg-pane-actions">
+              <button
+                v-if="wasmStatus === 'idle'"
+                type="button"
+                class="neo-pg-btn neo-pg-btn-sm neo-pg-btn-brand"
+                title="Downloads and runs the Neo compiler and LSP locally in your browser (~4.2 MB)"
+                @click="enableLiveWasm"
+              >
+                Start live compiler
+              </button>
+
+              <div
+                v-else-if="wasmStatus === 'loading'"
+                class="neo-pg-status neo-pg-status-loading"
+                role="status"
+              >
+                <span class="neo-pg-spinner" aria-hidden="true" />
+                <span>{{ progressLabel }}</span>
+                <span
+                  v-if="progressPercent !== null"
+                  class="neo-pg-progress-track"
+                  aria-hidden="true"
+                >
+                  <span
+                    class="neo-pg-progress-fill"
+                    :style="{ width: `${progressPercent}%` }"
+                  />
+                </span>
+              </div>
+
+              <div
+                v-else-if="wasmStatus === 'ready'"
+                class="neo-pg-status"
+                :class="
+                  errorCount > 0 || compileErrorText
+                    ? 'neo-pg-status-error'
+                    : 'neo-pg-status-ok'
+                "
+                role="status"
+              >
+                <span
+                  v-if="isCompiling"
+                  class="neo-pg-spinner"
+                  aria-hidden="true"
+                />
+                <span
+                  v-else
+                  class="neo-pg-dot"
+                  :class="
+                    errorCount > 0 || compileErrorText
+                      ? 'neo-pg-dot-error'
+                      : 'neo-pg-dot-ok'
+                  "
+                  aria-hidden="true"
+                />
+                <span v-if="isCompiling">Compiling…</span>
+                <span v-else-if="errorCount > 0">
+                  {{ errorCount }} {{ errorCount === 1 ? 'error' : 'errors' }}
+                </span>
+                <span v-else-if="compileErrorText">Compile error</span>
+                <span v-else-if="warningCount > 0">
+                  {{ warningCount }} {{ warningCount === 1 ? 'warning' : 'warnings' }}
+                </span>
+                <span v-else>No errors</span>
+              </div>
+
+              <div
+                v-else
+                class="neo-pg-status neo-pg-status-error"
+                role="alert"
+              >
+                <span>{{ wasmError || 'Failed to load compiler' }}</span>
+                <button
+                  type="button"
+                  class="neo-pg-btn neo-pg-btn-subtle"
+                  @click="enableLiveWasm"
+                >
+                  Retry
+                </button>
+              </div>
             </div>
           </div>
           <div class="neo-pg-editor-wrap">
@@ -592,29 +567,21 @@ onBeforeUnmount(() => {
         <div class="neo-pg-pane neo-pg-pane-output">
           <div class="neo-pg-pane-header">
             <div class="neo-pg-pane-title">
-              <label class="neo-pg-control" for="neo-format-select">
-                <span class="neo-pg-label">Output</span>
-                <select
-                  id="neo-format-select"
-                  class="neo-pg-select neo-pg-select-sm"
-                  :value="selectedFormat"
-                  @change="handleFormatChange"
+              <select
+                id="neo-format-select"
+                class="neo-pg-select"
+                aria-label="Output format"
+                :value="selectedFormat"
+                @change="handleFormatChange"
+              >
+                <option
+                  v-for="fmt in OUTPUT_FORMATS"
+                  :key="fmt.id"
+                  :value="fmt.id"
                 >
-                  <option
-                    v-for="fmt in OUTPUT_FORMATS"
-                    :key="fmt.id"
-                    :value="fmt.id"
-                  >
-                    {{ fmt.label }} (.{{ fmt.extension }})
-                  </option>
-                </select>
-              </label>
-              <span v-if="wasmStatus !== 'ready'" class="neo-pg-badge">
-                Pre-compiled
-              </span>
-              <span v-else class="neo-pg-badge neo-pg-badge-live">
-                Live
-              </span>
+                  {{ fmt.label }}
+                </option>
+              </select>
             </div>
             <div class="neo-pg-pane-actions">
               <button
@@ -634,9 +601,6 @@ onBeforeUnmount(() => {
               class="neo-pg-monaco"
             />
             <div v-if="compileErrorText" class="neo-pg-diagnostics-panel">
-              <div class="neo-pg-diagnostics-title">
-                Compiler &amp; Validation Diagnostics
-              </div>
               <pre class="neo-pg-diagnostics-pre">{{ compileErrorText }}</pre>
             </div>
             <div
@@ -699,73 +663,9 @@ onBeforeUnmount(() => {
 
 .neo-playground-card {
   border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
-  background: var(--vp-c-bg-soft);
+  border-radius: 8px;
+  background: var(--vp-c-bg);
   overflow: hidden;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.06);
-}
-
-.dark .neo-playground-card {
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.28);
-}
-
-.neo-pg-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  background: var(--vp-c-bg-soft);
-  border-bottom: 1px solid var(--vp-c-divider);
-}
-
-.neo-pg-toolbar-left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.neo-pg-toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-shrink: 0;
-}
-
-@media (min-width: 768px) {
-  .neo-pg-toolbar {
-    flex-wrap: nowrap;
-  }
-
-  .neo-pg-toolbar-left {
-    flex: 1 1 0;
-    flex-wrap: nowrap;
-    overflow: hidden;
-  }
-
-  .neo-pg-description {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-.neo-pg-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.neo-pg-label {
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--vp-c-text-2);
 }
 
 .neo-pg-select {
@@ -782,21 +682,14 @@ onBeforeUnmount(() => {
   transition: border-color 0.15s ease;
 }
 
-.neo-pg-select:hover,
-.neo-pg-select:focus {
+.neo-pg-select:hover {
   border-color: var(--vp-c-brand-1);
-  outline: none;
 }
 
-.neo-pg-select-sm {
-  height: 28px;
-  font-size: 12.5px;
-  padding: 0 8px;
-}
-
-.neo-pg-description {
-  font-size: 13px;
-  color: var(--vp-c-text-2);
+.neo-pg-select:focus-visible,
+.neo-pg-btn:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 1px;
 }
 
 .neo-pg-btn {
@@ -876,11 +769,6 @@ onBeforeUnmount(() => {
   height: 8px;
   border-radius: 999px;
   flex-shrink: 0;
-}
-
-.neo-pg-dot-idle {
-  background: currentColor;
-  opacity: 0.85;
 }
 
 .neo-pg-dot-ok {
@@ -969,8 +857,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  height: 42px;
-  padding: 0 14px;
+  min-height: 44px;
+  padding: 6px 12px;
   background: var(--vp-c-bg-alt);
   border-bottom: 1px solid var(--vp-c-divider);
 }
@@ -988,36 +876,6 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-.neo-pg-filename {
-  font-family: var(--vp-font-family-mono);
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--vp-c-text-1);
-}
-
-.neo-pg-hint {
-  font-size: 11.5px;
-  color: var(--vp-c-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.neo-pg-badge {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--vp-c-default-soft);
-  color: var(--vp-c-text-2);
-  white-space: nowrap;
-}
-
-.neo-pg-badge-live {
-  background: var(--vp-c-green-soft, rgba(16, 185, 129, 0.14));
-  color: var(--vp-c-green-1, #10b981);
-}
-
 .neo-pg-editor-wrap {
   position: relative;
   height: 380px;
@@ -1026,7 +884,7 @@ onBeforeUnmount(() => {
 
 @media (min-width: 900px) {
   .neo-pg-editor-wrap {
-    height: 520px;
+    height: 480px;
   }
 }
 
@@ -1051,15 +909,6 @@ onBeforeUnmount(() => {
   overflow: auto;
   padding: 16px;
   background: var(--vp-c-bg);
-}
-
-.neo-pg-diagnostics-title {
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--vp-c-danger-1, #ef4444);
-  margin-bottom: 10px;
 }
 
 .neo-pg-diagnostics-pre {

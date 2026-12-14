@@ -2,7 +2,7 @@
 
 Because Neo knows every signal's exact hardware type, clock domain, and `SingleCycle` pipeline stage at compile time, it doesn't stop at emitting SystemVerilog — it ships with a **native compiled C++20 simulator** (`neo-sim`), a **rich typed waveform format** (`.neowave` + IEEE-1364 `.vcd` export), an **interactive VS Code debugger**, and a **type-safe Rust unit-testing library** (`neo-test`).
 
-<NeoSimShowcase :compact="true" />
+<NeoSimShowcase detailed />
 
 ---
 
