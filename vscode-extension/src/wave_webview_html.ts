@@ -2,6 +2,26 @@ import * as crypto from 'crypto';
 
 export type WebviewMode = 'viewer' | 'live';
 
+/** Optional `view` of a `loadWave` message: how the trace is first shown. */
+export interface WaveViewOptions {
+	/** Selected cycle (default 0). */
+	cursor?: number;
+	/** Dotted paths of the signals to expand, e.g. `alu.req`. */
+	expanded?: string[];
+	/** Show only the title, cycle, and Align Pipeline, and fit all cycles to the width. */
+	compact?: boolean;
+}
+
+/** Lets a page other than a VS Code webview host the viewer, such as the docs site. */
+export interface WebviewEmbed {
+	/** Must define the `--vscode-*` variables used below. */
+	css: string;
+	/** Must define `acquireVsCodeApi`. */
+	script: string;
+	/** Fixed nonce, so that generated pages are reproducible. */
+	nonce: string;
+}
+
 /**
  * Generates a self-contained VS Code Webview HTML document supporting both:
  * - `viewer`: rich typed `.neowave` file viewer with expandable composite trees,
@@ -11,8 +31,8 @@ export type WebviewMode = 'viewer' | 'live';
  *   (enums, structs, tagged unions/`Option`), Step/Reset/Time-Travel (`goto`) controls,
  *   and Save `.neowave` / Export `.vcd` actions.
  */
-export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
-	const nonce = crypto.randomBytes(16).toString('hex');
+export function buildWaveWebviewHtml(mode: WebviewMode, title: string, embed?: WebviewEmbed): string {
+	const nonce = embed?.nonce ?? crypto.randomBytes(16).toString('hex');
 	const escapedTitle = title.replace(/[&<>"]/g, (ch) => {
 		switch (ch) {
 			case '&':
@@ -36,6 +56,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${escapedTitle}</title>
 <style nonce="${nonce}">
+${embed?.css ?? ''}
   :root {
     --bg: var(--vscode-editor-background);
     --fg: var(--vscode-editor-foreground);
@@ -95,6 +116,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     border: 1px solid var(--input-border); border-radius: 3px;
     padding: 2px 6px; font-size: 11.5px;
   }
+  #filterInput { width: 130px; }
   .badge {
     display: inline-block; padding: 1px 6px; border-radius: 9px;
     font-size: 10.5px; font-family: var(--mono);
@@ -236,7 +258,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   }
   .wave-cell {
     position: absolute; top: 3px; height: 22px;
-    display: flex; align-items: center; padding: 0 6px;
+    line-height: 20px; padding: 0 6px;
     font-family: var(--mono); font-size: 11px;
     border-radius: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     border: 1px solid rgba(128,128,128,0.35);
@@ -274,8 +296,8 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     background: transparent; border: 1px dotted rgba(128,128,128,0.2); color: var(--muted);
   }
   .cursor-line {
-    position: absolute; top: 0; bottom: 0; width: 2px;
-    background: var(--accent); pointer-events: none; z-index: 6;
+    position: absolute; top: 0; bottom: 0;
+    background: var(--accent); opacity: 0.16; pointer-events: none; z-index: 6;
   }
   .statusbar {
     height: 24px; padding: 0 10px; border-top: 1px solid var(--border);
@@ -288,6 +310,13 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   .error-banner {
     padding: 6px 10px; background: rgba(239, 68, 68, 0.18); color: #fca5a5;
     border-bottom: 1px solid rgba(239, 68, 68, 0.4); display: none; font-family: var(--mono);
+  }
+
+  .compact .optional, .compact .sig-val { display: none; }
+  .compact .sig-pane { width: 200px; min-width: 0; }
+  @media (max-width: 600px) {
+    .sig-pane, .compact .sig-pane { width: 150px; min-width: 0; }
+    .sig-val { display: none; }
   }
 </style>
 </head>
@@ -306,18 +335,18 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     ` : ''}
     <span class="sep"></span>
     <button id="btnAlign" title="Shift SingleCycle(offset) pipeline stages left by -offset so each transaction aligns vertically">Align Pipeline</button>
-    <select id="radixSel" title="Numeric radix">
+    <select id="radixSel" class="optional" title="Numeric radix">
       <option value="auto">Radix: Auto</option>
       <option value="dec">Dec</option>
       <option value="hex">Hex</option>
       <option value="bin">Bin</option>
     </select>
-    <input type="text" id="filterInput" placeholder="Filter signals…" style="width:130px" />
-    <button id="btnZoomOut" title="Zoom out">−</button>
-    <button id="btnZoomIn" title="Zoom in">+</button>
-    <span class="sep"></span>
+    <input type="text" id="filterInput" class="optional" placeholder="Filter signals…" />
+    <button id="btnZoomOut" class="optional" title="Zoom out">−</button>
+    <button id="btnZoomIn" class="optional" title="Zoom in">+</button>
+    <span class="sep optional"></span>
     ${mode === 'live' ? `<button id="btnSaveWave" title="Save session as .neowave">Save .neowave</button>` : ''}
-    <button id="btnExportVcd" title="Export standard IEEE-1364 .vcd">Export .vcd</button>
+    <button id="btnExportVcd" class="optional" title="Export standard IEEE-1364 .vcd">Export .vcd</button>
   </div>
   <div class="error-banner" id="errBanner"></div>
   <div class="main">
@@ -345,12 +374,13 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
       </div>
     </div>
   </div>
-  <div class="statusbar">
+  <div class="statusbar optional">
     <span id="statusCounts">0 signals · 0 cycles</span>
     <span class="status-detail" id="statusDetail">Click any cycle to scrub &amp; update inline .neo overlays</span>
   </div>
 </div>
 
+${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
 <script nonce="${nonce}">
 (function() {
   const vscode = acquireVsCodeApi();
@@ -607,6 +637,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   let expanded = new Set();
   let collapsedScopes = new Set();
   let selectedRowKey = null;
+  let compact = false;
 
   const $ = id => document.getElementById(id);
 
@@ -969,10 +1000,11 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
       inner.appendChild(rDiv);
     }
 
-    // Cursor vertical line
+    // Selected cycle column
     const curLine = document.createElement('div');
     curLine.className = 'cursor-line';
-    curLine.style.left = (cursor * cellW + Math.floor(cellW / 2)) + 'px';
+    curLine.style.left = cursor * cellW + 'px';
+    curLine.style.width = cellW + 'px';
     inner.appendChild(curLine);
 
     // Sync vertical scroll between signal list and timeline
@@ -982,6 +1014,14 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
 
     notifyHostCursor();
   }
+
+  function fitCycles() {
+    if (!compact || timeline.length === 0) return;
+    cellW = Math.max(76, Math.floor($('timelineScroll').clientWidth / timeline.length));
+  }
+  window.addEventListener('resize', () => {
+    if (compact && header) { fitCycles(); render(); }
+  });
 
   function selectCycle(c) {
     if (c < 0 || c >= timeline.length) return;
@@ -1176,9 +1216,13 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   }
 
   // --- Toolbar Wiring ---
+  function setAlign(on) {
+    alignPipeline = on;
+    $('btnAlign').classList.toggle('active', on);
+    $('btnAlign').setAttribute('aria-pressed', String(on));
+  }
   $('btnAlign').addEventListener('click', () => {
-    alignPipeline = !alignPipeline;
-    $('btnAlign').classList.toggle('active', alignPipeline);
+    setAlign(!alignPipeline);
     render();
   });
   $('radixSel').addEventListener('change', ev => {
@@ -1221,7 +1265,15 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     if (msg.type === 'loadWave') {
       header = msg.header;
       applyFrames(msg.frames, true);
-      cursor = 0;
+      const view = msg.view || {};
+      cursor = view.cursor || 0;
+      expanded = new Set((view.expanded || []).map(p => 'sig:' + p.split('.').join('/')));
+      collapsedScopes = new Set();
+      selectedRowKey = null;
+      setAlign(false);
+      compact = Boolean(view.compact);
+      document.body.classList.toggle('compact', compact);
+      fitCycles();
       render();
     } else if (msg.type === 'liveInit') {
       header = msg.header;

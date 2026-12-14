@@ -9,6 +9,10 @@ export default defineConfig({
   vite: {
     worker: {
       format: 'es'
+    },
+    server: {
+      // The waveform demo runs code from ../vscode-extension
+      fs: { allow: ['..'] }
     }
   },
   markdown: {

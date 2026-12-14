@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildInlineValueIndex } from '../out/inline_values.js';
+import { annotateSource, buildInlineValueIndex } from '../out/inline_values.js';
 
 const build = (entries) => {
 	const idx = buildInlineValueIndex(
@@ -48,4 +48,27 @@ test('suppresses overlay when multiple instances share the same source module', 
 	]);
 	assert.equal(get('Top', 'out'), '32');
 	assert.equal(get('LeafStage', 'acc'), undefined);
+});
+
+test('annotates declarations in the module that owns them', () => {
+	const value = (module, scopePath, name, summary, isBubble) => ({ module, scopePath, name, summary, isBubble });
+	const index = buildInlineValueIndex([
+		value('Top', [], 'req', '1'),
+		value('Leaf', ['u'], 'req', '2'),
+		value('Leaf', ['u'], 'out', '.Invalid', true),
+	]);
+	const source = [
+		'struct S { req: Int(4) }',
+		'module Leaf(t: Timing) {',
+		'  input req(t): Int(4);',
+		'  output reg out(t + 1): Option(Int(4));',
+		'  output other(t): Int(4);',
+		'}',
+		'pub module Top(t: Timing) {',
+		'  input req(t): Int(4);',
+	];
+	assert.deepEqual(annotateSource(source, index, 3, 'Top'), [
+		{ line: 2, name: 'req', text: '[Top c=3] = 2', isBubble: false },
+		{ line: 7, name: 'req', text: '[Top c=3] = 1', isBubble: false },
+	]);
 });

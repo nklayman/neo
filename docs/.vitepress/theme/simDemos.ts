@@ -1,10 +1,5 @@
 export interface SourceLineMeta {
   code: string
-  /**
-   * Signal whose value is shown inline. Set only where the VS Code extension
-   * would show one; see `buildInlineValueIndex` in `vscode-extension`.
-   */
-  signal?: string
   /** Optional LSP hover signature shown on hover/focus */
   lspHover?: {
     signature: string
@@ -14,6 +9,7 @@ export interface SourceLineMeta {
 
 export interface FailureReplayInfo {
   cycle: number
+  /** Failing top-level output */
   signal: string
   assertion: string
   actual: string
@@ -26,8 +22,8 @@ export interface SimShowcaseDemo {
   tab: string
   /** Explains how to read the trace; shown under the waveform */
   caption: string
-  defaultVisibleSignals: string[]
-  defaultExpandedSignals: string[]
+  /** Dotted paths of the signals that start expanded */
+  expanded: string[]
   neoLines: SourceLineMeta[]
   rustTestCode: string
   failureReplay: FailureReplayInfo
@@ -38,9 +34,8 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
   {
     id: 'union-pipe',
     tab: 'Tagged unions',
-    caption: 'Hatched cells hold no value: an Option is .Invalid, or a field is not part of the current variant. The +n beside a signal is its pipeline stage. Align the stages to put each transaction in a single column.',
-    defaultVisibleSignals: ['pkt', 's1', 's2', 'out'],
-    defaultExpandedSignals: ['pkt'],
+    caption: 'Hatched cells hold no value: an Option is .Invalid, or a field is not part of the current variant. The +n beside a signal is its pipeline stage. Select Align Pipeline to put each transaction in a single column.',
+    expanded: ['pkt'],
     neoLines: [
       { code: 'enum Op { Add = 0, Sub = 1 }' },
       { code: 'struct AluCmd { op: Op, a: Int(12), b: Int(12) }' },
@@ -50,7 +45,6 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
       { code: 'module UnionPipe(t: Timing) {' },
       {
         code: '  input pkt(t): Packet;',
-        signal: 'pkt',
         lspHover: {
           signature: 'input pkt(t): Packet  // 27 bits (2b tag + 25b payload)',
           detail: 'SingleCycle timing offset: t + 0 · Verified LSB-first packing',
@@ -58,7 +52,6 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
       },
       {
         code: '  output out(t + 2): Option(Int(12));',
-        signal: 'out',
         lspHover: {
           signature: 'output out(t + 2): Option(Int(12))  // 13 bits (1b tag + 12b Int)',
           detail: 'SingleCycle timing offset: t + 2 · Valid-guarded fusion eligible',
@@ -67,7 +60,6 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
       { code: '} {' },
       {
         code: '  reg s1(t + 1): Packet;',
-        signal: 's1',
         lspHover: {
           signature: 'reg s1(t + 1): Packet',
           detail: 'Stage 1 register · SingleCycle offset: t + 1',
@@ -75,7 +67,6 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
       },
       {
         code: '  reg s2(t + 2): Option(Int(12));',
-        signal: 's2',
         lspHover: {
           signature: 'reg s2(t + 2): Option(Int(12))',
           detail: 'Stage 2 register · SingleCycle offset: t + 2',
@@ -137,16 +128,14 @@ fn union_pipe_add_and_sub() {
   {
     id: 'alu-pipeline',
     tab: '16-bit ALU',
-    caption: 'A trace of the pipelined ALU from the Neo examples. Expand req to see opcodes by name and operands as signed integers.',
-    defaultVisibleSignals: ['req', 'alu.comb_res', 'alu.s1_result', 'alu.s1_lt', 'resp'],
-    defaultExpandedSignals: ['resp'],
+    caption: 'A trace of the pipelined ALU from the Neo examples. The alu group is a submodule with its own ports and registers. Expand req to see opcodes by name and operands as signed integers.',
+    expanded: ['resp'],
     neoLines: [
       { code: '// AluOp, AluReq, and AluResp are defined above' },
       { code: 'pub module PipelinedAlu(w: UInt, t: Timing)' },
       { code: '  where w >= 4 {' },
       {
         code: '  input req(t): AluReq(w);',
-        signal: 'req',
         lspHover: {
           signature: 'input req(t): AluReq(16)  // 39 bits (3b op + 16b a + 16b b + 4b shamt)',
           detail: 'SingleCycle timing offset: t + 0',
@@ -154,7 +143,6 @@ fn union_pipe_add_and_sub() {
       },
       {
         code: '  output resp(t + 2): AluResp(w);',
-        signal: 'resp',
         lspHover: {
           signature: 'output resp(t + 2): AluResp(16)  // 18 bits (16b result + 1b zero + 1b lt_signed)',
           detail: 'SingleCycle timing offset: t + 2',
@@ -163,7 +151,6 @@ fn union_pipe_add_and_sub() {
       { code: '} {' },
       {
         code: '  reg s1_result(t + 1): Int(w);',
-        signal: 'alu.s1_result',
         lspHover: {
           signature: 'reg s1_result(t + 1): Int(16)',
           detail: 'Stage 1 pipeline register · SingleCycle offset: t + 1',
@@ -171,7 +158,6 @@ fn union_pipe_add_and_sub() {
       },
       {
         code: '  reg s1_lt(t + 1): Bits(1);',
-        signal: 'alu.s1_lt',
         lspHover: {
           signature: 'reg s1_lt(t + 1): Bits(1)',
           detail: 'Stage 1 signed less-than flag · SingleCycle offset: t + 1',
@@ -180,7 +166,6 @@ fn union_pipe_add_and_sub() {
       { code: '  seq t.clock {' },
       {
         code: '    logic comb_res(t): Int(w) = case req.op {',
-        signal: 'alu.comb_res',
         lspHover: {
           signature: 'logic comb_res(t): Int(16)',
           detail: 'Stage 0 combinational ALU output · SingleCycle offset: t + 0',

@@ -203,7 +203,7 @@ error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `
 
 ## Waveforms that keep your types
 
-Neo's simulator records enum names, struct fields, and union variants instead of raw bits. Click a cycle and the values appear in your code, just as they do in VS Code with the Neo extension. [Read the simulation and testing guide](/guide/simulation-and-testing).
+Neo's simulator records enum names, struct fields, and union variants instead of raw bits. This is the waveform viewer from Neo's VS Code extension. Click a cycle and the values appear in your code, just as they do in the editor. [Read the simulation and testing guide](/guide/simulation-and-testing).
 
 <div class="neo-wide neo-sim">
 <NeoSimShowcase />

@@ -60,3 +60,50 @@ export function buildInlineValueIndex(values: SignalInlineValue[]): InlineValueI
 		size: total,
 	};
 }
+
+export interface InlineAnnotation {
+	/** Zero-based line of the declaration. */
+	line: number;
+	/** Declared name of the signal. */
+	name: string;
+	/** Text to show after the line, e.g. `[UnionPipe c=4] = .Valid(-15)`. */
+	text: string;
+	isBubble: boolean;
+}
+
+/** Finds the declarations in `.neo` source that have a value in `index`. */
+export function annotateSource(
+	lines: readonly string[],
+	index: InlineValueIndex,
+	cycle: number,
+	sourceLabel?: string,
+): InlineAnnotation[] {
+	// Track enclosing module declaration so values are scoped to the exact source module.
+	const modRe = /^\s*(?:pub\s+)?module\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+	const topItemRe = /^\s*(?:pub\s+)?(?:fn|struct|enum|union|interface)\s+/;
+	// Match Neo declarations: `input foo:`, `output bar:`, `reg s1:`, `logic x =`, `let y =`, `wire z:`
+	const declRe = /^\s*(?:pub\s+)?(?:input|output|reg|logic|let|wire)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+	const prefix = sourceLabel ? `[${sourceLabel} c=${cycle}]` : `[c=${cycle}]`;
+	const out: InlineAnnotation[] = [];
+	let currentModule: string | undefined;
+
+	lines.forEach((text, line) => {
+		const modMatch = modRe.exec(text);
+		if (modMatch) {
+			currentModule = modMatch[1];
+			return;
+		}
+		if (topItemRe.test(text)) {
+			currentModule = undefined;
+			return;
+		}
+		const name = declRe.exec(text)?.[1];
+		const val = currentModule && name ? index.get(currentModule, name) : undefined;
+		if (!name || !val) {
+			return;
+		}
+		const summary = val.summary.length > 72 ? val.summary.slice(0, 69) + '…' : val.summary;
+		out.push({ line, name, text: `${prefix} = ${summary}`, isBubble: Boolean(val.isBubble) });
+	});
+	return out;
+}
