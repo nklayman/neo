@@ -165,10 +165,13 @@ function toBin(v: bigint, width: number): string {
   return raw.length >= width ? raw.slice(raw.length - width) : raw.padStart(width, '0')
 }
 
-function isBubbleName(name: string, hasPayload: boolean): boolean {
-  if (hasPayload) return false
-  const l = name.toLowerCase()
-  return l === 'invalid' || l === 'none' || l === 'idle' || l === 'empty' || l === 'nop'
+// Keep in step with isOptionType in vscode-extension/src/hw_type_decode.ts
+function isOptionType(ty: HwType): boolean {
+  if (typeof ty === 'string' || !('Union' in ty)) return false
+  const u = ty.Union
+  return u.name === 'Option' && u.tag_width === 1 && u.variants.length === 2 &&
+    u.variants[0].name === 'Invalid' && u.variants[0].tag === 0 && !u.variants[0].payload &&
+    u.variants[1].name === 'Valid' && u.variants[1].tag === 1 && Boolean(u.variants[1].payload)
 }
 
 function fmtBits(v: bigint, width: number, radix: RadixMode): string {
@@ -278,7 +281,7 @@ export function decodeHwBigInt(v: bigint, ty: HwType, radix: RadixMode = 'auto')
         rawHex,
         width,
         variantName: vr.name,
-        isBubble: isBubbleName(vr.name, false),
+        isBubble: isOptionType(ty),
         tagIndex: vIdx,
         children: [],
       }

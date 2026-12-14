@@ -47,7 +47,7 @@ Neo's **`.neowave`** format is a lightweight newline-delimited JSON (NDJSON) tra
 
 Because the format preserves Neo's type and timing metadata:
 
-- **Empty union variants hide stale payload bits**: when an `Option(Req)` or `Packet` signal is `.Invalid` / `.Idle`, decoders show `.Invalid` instead of misleading leftover register bits.
+- **Empty union variants hide stale payload bits**: when an `Option(Req)` or `Packet` signal is `.Invalid` / `.Idle`, decoders show only the variant name instead of misleading leftover register bits.
 - **Pipeline-Aligned (`SingleCycle`) view**: viewers know that `req` is at `t + 0`, `s1` is at `t + 1`, and `out` is at `t + 2`, so toggling **Align Pipeline** shifts stage rows left by `-offset` to line up each transaction vertically.
 - **100% `.vcd` interoperability**: convert any `.neowave` file to standard IEEE-1364 `.vcd` for GTKWave, Surfer, or other tools at any time:
 
@@ -67,7 +67,7 @@ The Neo VS Code extension (`vscode-extension/`) integrates `.neowave` viewing an
 
 - **`.neowave` Custom Waveform Viewer**: opening any `*.neowave` file launches a native VS Code viewer featuring:
   - Expandable composite signal trees (`Struct`, `Union`/`Option`, `Tuple`, `Array`)
-  - Color-coded tagged unions with hatched dimmed `.Invalid` / `.Idle` pipeline bubbles
+  - Color-coded tagged unions, with `.Invalid` hatched and dimmed for `Option(T)`. Variants of your own unions, such as `.Idle`, are shown like any other value
   - One-click **Align Pipeline (`SingleCycle`)** toggle
   - Cycle scrubbing (`←`/`→` or click), zoom, signal search, radix picker (`Auto`/`Dec`/`Hex`/`Bin`), and **Export `.vcd`**
 - **Live Interactive Debugger (`Neo: Start Interactive Simulation`)**:

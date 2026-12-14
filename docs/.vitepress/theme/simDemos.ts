@@ -38,7 +38,7 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
   {
     id: 'union-pipe',
     tab: 'Tagged unions',
-    caption: 'Hatched cells are .Idle or .Invalid, so there is no payload to show. The +n beside a signal is its pipeline stage. Align the stages to put each transaction in a single column.',
+    caption: 'Hatched cells hold no value: an Option is .Invalid, or a field is not part of the current variant. The +n beside a signal is its pipeline stage. Align the stages to put each transaction in a single column.',
     defaultVisibleSignals: ['pkt', 's1', 's2', 'out'],
     defaultExpandedSignals: ['pkt'],
     neoLines: [

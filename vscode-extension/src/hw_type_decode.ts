@@ -163,17 +163,26 @@ export function bigIntToHex(v: bigint, width: number): string {
 	return masked.toString(16);
 }
 
-function isBubbleVariantName(name: string, hasPayload: boolean): boolean {
-	if (hasPayload) {
+/**
+ * Whether `hwType` is the built-in `Option(T)`. Its `.Invalid` is the only variant the language
+ * defines as "no value", so it is the only one shown as a bubble. Same rule as `as_neo_option` in
+ * `crates/neo-sim/src/rust_bindgen.rs`: a user-defined union can also be named `Option`.
+ */
+function isOptionType(hwType: HwType): boolean {
+	if (typeof hwType === 'string' || !('Union' in hwType)) {
 		return false;
 	}
-	const lower = name.toLowerCase();
+	const { name, tag_width, variants } = hwType.Union;
 	return (
-		lower === 'invalid' ||
-		lower === 'none' ||
-		lower === 'idle' ||
-		lower === 'empty' ||
-		lower === 'nop'
+		name === 'Option' &&
+		tag_width === 1 &&
+		variants.length === 2 &&
+		variants[0].name === 'Invalid' &&
+		variants[0].tag === 0 &&
+		!variants[0].payload &&
+		variants[1].name === 'Valid' &&
+		variants[1].tag === 1 &&
+		Boolean(variants[1].payload)
 	);
 }
 
@@ -328,7 +337,7 @@ export function decodeHwBigInt(v: bigint, hwType: HwType, radix: RadixMode = 'au
 				rawHex,
 				width,
 				variantName: variant.name,
-				isBubble: isBubbleVariantName(variant.name, false),
+				isBubble: isOptionType(hwType),
 				tagIndex: vIdx,
 				children: [],
 			};

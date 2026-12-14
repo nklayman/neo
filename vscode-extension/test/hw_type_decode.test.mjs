@@ -83,6 +83,25 @@ test('decodeHwValue and encodeHwValue round-trip Option(Struct) and hide dead pa
 	assert.deepEqual(decInv.children, []);
 });
 
+test('only the built-in Option.Invalid is a bubble', () => {
+	const isBubble = (name, empty, other) =>
+		decodeHwValue('0', {
+			Union: {
+				name,
+				tag_width: 1,
+				data_width: 4,
+				variants: [
+					{ name: empty, tag: 0, payload: null },
+					{ name: other, tag: 1, payload: { Bits: { width: 4 } } },
+				],
+			},
+		}).isBubble;
+	assert.equal(isBubble('Option', 'Invalid', 'Valid'), true);
+	assert.equal(isBubble('Packet', 'Idle', 'Cmd'), false);
+	assert.equal(isBubble('Packet', 'Invalid', 'Valid'), false);
+	assert.equal(isBubble('Option', 'Invalid', 'Other'), false); // user-defined `Option`
+});
+
 test('handles >128-bit composite values losslessly via BigInt', () => {
 	const wideArray = { Array: { element: { Bits: { width: 64 } }, length: 3 } };
 	assert.equal(hwTypeWidth(wideArray), 192);

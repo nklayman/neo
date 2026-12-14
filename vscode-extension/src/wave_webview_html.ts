@@ -377,10 +377,12 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     const raw = maskBits(v, w).toString(2);
     return raw.length >= w ? raw.slice(raw.length - w) : raw.padStart(w, '0');
   }
-  function isBubbleName(name, hasPayload) {
-    if (hasPayload) return false;
-    const l = name.toLowerCase();
-    return l === 'invalid' || l === 'none' || l === 'idle' || l === 'empty' || l === 'nop';
+  // Keep in step with isOptionType in hw_type_decode.ts
+  function isOptionType(ty) {
+    const u = ty.Union;
+    return u.name === 'Option' && u.tag_width === 1 && u.variants.length === 2 &&
+      u.variants[0].name === 'Invalid' && u.variants[0].tag === 0 && !u.variants[0].payload &&
+      u.variants[1].name === 'Valid' && u.variants[1].tag === 1 && Boolean(u.variants[1].payload);
   }
   function fmtBits(v, w, radix) {
     if (w === 1) return v === 0n ? '0' : '1';
@@ -458,7 +460,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
       if (!vr.payload) {
         return {
           kind: 'union', summary: '.' + vr.name, rawHex, width: w,
-          variantName: vr.name, isBubble: isBubbleName(vr.name, false), tagIndex: vIdx, children: []
+          variantName: vr.name, isBubble: isOptionType(ty), tagIndex: vIdx, children: []
         };
       }
       const pw = hwWidth(vr.payload);
