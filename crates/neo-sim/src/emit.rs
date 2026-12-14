@@ -1827,7 +1827,7 @@ impl<'a> CppEmitter<'a> {
                 let en = self.packed_part(ram.wmask, index, 1, scope);
                 let data = self.packed_part(ram.wdata, index, 8, scope);
                 self.line(&format!(
-                    "  if ({en}) neo_word = neo_sim::set_slice<{}, {}, 8>(neo_word, {data});",
+                    "  if ({en}) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
                     ram.width,
                     lane * 8
                 ));
@@ -1853,7 +1853,7 @@ impl<'a> CppEmitter<'a> {
                 };
                 let width = ram.width;
                 self.line(&format!(
-                    "{dst} = neo_sim::set_slice<{}, {}, {width}>({dst}, {word});",
+                    "neo_sim::set_slice_in_place<{}, {}, {width}>({dst}, {word});",
                     width * ram.reads,
                     port * width
                 ));
@@ -2037,7 +2037,7 @@ impl<'a> CppEmitter<'a> {
                     self.line(&format!("{dst} = {val};"));
                 } else {
                     self.line(&format!(
-                        "{dst} = neo_sim::set_slice<{dst_w}, {lo}, {width}>({dst}, {rhs_s});"
+                        "neo_sim::set_slice_in_place<{dst_w}, {lo}, {width}>({dst}, {rhs_s});"
                     ));
                 }
             }
@@ -2206,7 +2206,7 @@ impl<'a> CppEmitter<'a> {
                         let pe = self.emit_expr(p, scope)?;
                         let _ = write!(
                             body,
-                            "_c = neo_sim::set_slice<{width}, {shift}, {pw}>(_c, {pe}); "
+                            "neo_sim::set_slice_in_place<{width}, {shift}, {pw}>(_c, {pe}); "
                         );
                     }
                     body.push_str("return _c; }()");
@@ -2897,6 +2897,8 @@ struct Storage {
                std::conditional_t<(W <= 128), u128_t, BitVec<W>>>>>>;
 };
 template <uint32_t W> using storage_t = typename Storage<W>::type;
+template <uint32_t W>
+using param_t = std::conditional_t<(W <= 128), storage_t<W>, const BitVec<W>&>;
 
 template <uint32_t W>
 constexpr storage_t<W> mask(storage_t<W> x) noexcept {
@@ -2915,7 +2917,7 @@ constexpr storage_t<W> mask(storage_t<W> x) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> bit_not(storage_t<W> a) noexcept {
+constexpr storage_t<W> bit_not(param_t<W> a) noexcept {
   if constexpr (W <= 128) {
     return mask<W>(static_cast<storage_t<W>>(~a));
   } else {
@@ -2927,13 +2929,13 @@ constexpr storage_t<W> bit_not(storage_t<W> a) noexcept {
 }
 
 template <uint32_t W>
-constexpr uint8_t log_not(storage_t<W> a) noexcept {
+constexpr uint8_t log_not(param_t<W> a) noexcept {
   if constexpr (W <= 128) return uint8_t(a == 0);
   else return uint8_t(!a.nonzero());
 }
 
 template <uint32_t W>
-constexpr uint8_t red_and(storage_t<W> a) noexcept {
+constexpr uint8_t red_and(param_t<W> a) noexcept {
   if constexpr (W == 0) return 1;
   else if constexpr (W <= 64) {
     constexpr uint64_t m = (W == 64) ? ~uint64_t(0) : ((uint64_t(1) << W) - 1);
@@ -2948,13 +2950,13 @@ constexpr uint8_t red_and(storage_t<W> a) noexcept {
 }
 
 template <uint32_t W>
-constexpr uint8_t red_or(storage_t<W> a) noexcept {
+constexpr uint8_t red_or(param_t<W> a) noexcept {
   if constexpr (W <= 128) return uint8_t(a != 0);
   else return uint8_t(a.nonzero());
 }
 
 template <uint32_t W>
-constexpr uint8_t red_xor(storage_t<W> a) noexcept {
+constexpr uint8_t red_xor(param_t<W> a) noexcept {
   if constexpr (W <= 64) {
     return uint8_t(__builtin_parityll(static_cast<unsigned long long>(a)));
   } else if constexpr (W <= 128) {
@@ -2968,7 +2970,7 @@ constexpr uint8_t red_xor(storage_t<W> a) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> bit_and(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> bit_and(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) return static_cast<storage_t<W>>(a & b);
   else {
     BitVec<W> r{};
@@ -2978,7 +2980,7 @@ constexpr storage_t<W> bit_and(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> bit_or(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> bit_or(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) return static_cast<storage_t<W>>(a | b);
   else {
     BitVec<W> r{};
@@ -2988,7 +2990,7 @@ constexpr storage_t<W> bit_or(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> bit_xor(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> bit_xor(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) return static_cast<storage_t<W>>(a ^ b);
   else {
     BitVec<W> r{};
@@ -2998,7 +3000,7 @@ constexpr storage_t<W> bit_xor(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> add(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> add(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) return mask<W>(static_cast<storage_t<W>>(a + b));
   else {
     BitVec<W> r{};
@@ -3014,7 +3016,7 @@ constexpr storage_t<W> add(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> sub(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> sub(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) return mask<W>(static_cast<storage_t<W>>(a - b));
   else {
     BitVec<W> r{};
@@ -3031,7 +3033,7 @@ constexpr storage_t<W> sub(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> mul(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> mul(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) return mask<W>(static_cast<storage_t<W>>(a * b));
   else {
     BitVec<W> r{};
@@ -3049,7 +3051,7 @@ constexpr storage_t<W> mul(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> udiv(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> udiv(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) {
     return (b == 0) ? storage_t<W>(0) : static_cast<storage_t<W>>(a / b);
   } else {
@@ -3071,7 +3073,7 @@ constexpr storage_t<W> udiv(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <uint32_t W>
-constexpr storage_t<W> urem(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr storage_t<W> urem(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 128) {
     return (b == 0) ? storage_t<W>(0) : static_cast<storage_t<W>>(a % b);
   } else {
@@ -3090,7 +3092,7 @@ constexpr storage_t<W> urem(storage_t<W> a, storage_t<W> b) noexcept {
 }
 
 template <typename ShT>
-constexpr uint64_t to_shift_amt(ShT s) noexcept {
+constexpr uint64_t to_shift_amt(const ShT& s) noexcept {
   if constexpr (std::is_integral_v<ShT> || std::is_same_v<ShT, u128_t>) {
     return (s >= 0x1000000ULL) ? 0x1000000ULL : static_cast<uint64_t>(s);
   } else {
@@ -3100,7 +3102,7 @@ constexpr uint64_t to_shift_amt(ShT s) noexcept {
 }
 
 template <uint32_t W, typename ShT>
-constexpr storage_t<W> shl(storage_t<W> a, ShT sh_in) noexcept {
+constexpr storage_t<W> shl(param_t<W> a, const ShT& sh_in) noexcept {
   uint64_t sh = to_shift_amt(sh_in);
   if (sh >= W) return storage_t<W>{};
   if constexpr (W <= 128) {
@@ -3119,7 +3121,7 @@ constexpr storage_t<W> shl(storage_t<W> a, ShT sh_in) noexcept {
 }
 
 template <uint32_t W, typename ShT>
-constexpr storage_t<W> lshr(storage_t<W> a, ShT sh_in) noexcept {
+constexpr storage_t<W> lshr(param_t<W> a, const ShT& sh_in) noexcept {
   uint64_t sh = to_shift_amt(sh_in);
   if (sh >= W) return storage_t<W>{};
   if constexpr (W <= 128) {
@@ -3138,7 +3140,7 @@ constexpr storage_t<W> lshr(storage_t<W> a, ShT sh_in) noexcept {
 }
 
 template <uint32_t W, typename ShT>
-constexpr storage_t<W> ashr(storage_t<W> a, ShT sh_in) noexcept {
+constexpr storage_t<W> ashr(param_t<W> a, const ShT& sh_in) noexcept {
   uint64_t sh = to_shift_amt(sh_in);
   if constexpr (W <= 64) {
     constexpr uint32_t shift_top = 64 - W;
@@ -3169,7 +3171,7 @@ constexpr storage_t<W> ashr(storage_t<W> a, ShT sh_in) noexcept {
 }
 
 template <uint32_t W>
-constexpr uint8_t slt(storage_t<W> a, storage_t<W> b) noexcept {
+constexpr uint8_t slt(param_t<W> a, param_t<W> b) noexcept {
   if constexpr (W <= 64) {
     constexpr uint32_t st = 64 - W;
     int64_t sa = static_cast<int64_t>(static_cast<uint64_t>(a) << st) >> st;
@@ -3186,12 +3188,12 @@ constexpr uint8_t slt(storage_t<W> a, storage_t<W> b) noexcept {
     return uint8_t(a < b);
   }
 }
-template <uint32_t W> constexpr uint8_t slte(storage_t<W> a, storage_t<W> b) noexcept { return uint8_t(!slt<W>(b, a)); }
-template <uint32_t W> constexpr uint8_t sgt(storage_t<W> a, storage_t<W> b) noexcept { return slt<W>(b, a); }
-template <uint32_t W> constexpr uint8_t sgte(storage_t<W> a, storage_t<W> b) noexcept { return uint8_t(!slt<W>(a, b)); }
+template <uint32_t W> constexpr uint8_t slte(param_t<W> a, param_t<W> b) noexcept { return uint8_t(!slt<W>(b, a)); }
+template <uint32_t W> constexpr uint8_t sgt(param_t<W> a, param_t<W> b) noexcept { return slt<W>(b, a); }
+template <uint32_t W> constexpr uint8_t sgte(param_t<W> a, param_t<W> b) noexcept { return uint8_t(!slt<W>(a, b)); }
 
 template <uint32_t FromW, uint32_t ToW>
-constexpr storage_t<ToW> zext(storage_t<FromW> a) noexcept {
+constexpr storage_t<ToW> zext(param_t<FromW> a) noexcept {
   if constexpr (FromW <= 128 && ToW <= 128) {
     return mask<ToW>(static_cast<storage_t<ToW>>(a));
   } else if constexpr (FromW <= 64 && ToW > 128) {
@@ -3212,7 +3214,7 @@ constexpr storage_t<ToW> zext(storage_t<FromW> a) noexcept {
 }
 
 template <uint32_t FromW, uint32_t ToW>
-constexpr storage_t<ToW> sext(storage_t<FromW> a) noexcept {
+constexpr storage_t<ToW> sext(param_t<FromW> a) noexcept {
   if constexpr (ToW <= FromW) {
     return zext<FromW, ToW>(a);
   } else if constexpr (FromW <= 64 && ToW <= 64) {
@@ -3241,45 +3243,124 @@ constexpr storage_t<ToW> sext(storage_t<FromW> a) noexcept {
 }
 
 template <uint32_t SrcW, uint32_t Hi, uint32_t Lo>
-constexpr storage_t<Hi - Lo + 1> slice(storage_t<SrcW> a) noexcept {
+constexpr storage_t<Hi - Lo + 1> slice(param_t<SrcW> a) noexcept {
   constexpr uint32_t OutW = Hi - Lo + 1;
   if constexpr (SrcW <= 128 && OutW <= 128) {
     return mask<OutW>(static_cast<storage_t<OutW>>(a >> Lo));
   } else {
-    auto shifted = lshr<SrcW>(a, Lo);
-    return zext<SrcW, OutW>(shifted);
+    constexpr size_t ws = Lo / 64;
+    constexpr uint32_t bs = Lo % 64;
+    if constexpr (OutW <= 64) {
+      uint64_t w0 = a.w[ws] >> bs;
+      if constexpr (bs + OutW > 64 && ws + 1 < BitVec<SrcW>::NW) {
+        w0 |= a.w[ws + 1] << (64 - bs);
+      }
+      return mask<OutW>(static_cast<storage_t<OutW>>(w0));
+    } else if constexpr (OutW <= 128) {
+      uint64_t w0 = a.w[ws] >> bs;
+      if constexpr (bs != 0 && ws + 1 < BitVec<SrcW>::NW) {
+        w0 |= a.w[ws + 1] << (64 - bs);
+      }
+      uint64_t w1 = 0;
+      if constexpr (ws + 1 < BitVec<SrcW>::NW) {
+        w1 = a.w[ws + 1] >> bs;
+        if constexpr (bs + OutW > 128 && ws + 2 < BitVec<SrcW>::NW) {
+          w1 |= a.w[ws + 2] << (64 - bs);
+        }
+      }
+      return mask<OutW>(make_u128(w1, w0));
+    } else {
+      BitVec<OutW> r{};
+      for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
+        if (ws + i < BitVec<SrcW>::NW) {
+          uint64_t word = a.w[ws + i] >> bs;
+          if constexpr (bs != 0) {
+            if (ws + i + 1 < BitVec<SrcW>::NW) {
+              word |= a.w[ws + i + 1] << (64 - bs);
+            }
+          }
+          r.w[i] = word;
+        }
+      }
+      r.mask_top();
+      return r;
+    }
   }
 }
 
 template <uint32_t DstW, uint32_t Lo, uint32_t SW>
-constexpr storage_t<DstW> set_slice(storage_t<DstW> dst, storage_t<SW> val) noexcept {
+constexpr void set_slice_in_place(storage_t<DstW>& dst, param_t<SW> val) noexcept {
   if constexpr (DstW <= 64) {
     constexpr uint64_t sm = (SW == 64) ? ~uint64_t(0) : ((uint64_t(1) << SW) - 1);
     uint64_t cleared = static_cast<uint64_t>(dst) & ~(sm << Lo);
     uint64_t inserted = (static_cast<uint64_t>(val) & sm) << Lo;
-    return mask<DstW>(static_cast<storage_t<DstW>>(cleared | inserted));
+    dst = mask<DstW>(static_cast<storage_t<DstW>>(cleared | inserted));
   } else if constexpr (DstW <= 128) {
     constexpr u128_t sm = (SW == 128) ? ~u128_t(0) : ((u128_t(1) << SW) - 1);
     u128_t cleared = dst & ~(sm << Lo);
     u128_t inserted = (static_cast<u128_t>(val) & sm) << Lo;
-    return mask<DstW>(cleared | inserted);
+    dst = mask<DstW>(cleared | inserted);
   } else {
-    BitVec<DstW> r = dst;
+    constexpr size_t ws = Lo / 64;
+    constexpr uint32_t bs = Lo % 64;
     if constexpr (SW <= 64) {
-      uint64_t v = static_cast<uint64_t>(val);
-      for (uint32_t i = 0; i < SW; ++i) r.set_bit(Lo + i, ((v >> i) & 1ULL) != 0);
+      constexpr uint64_t sm = (SW == 64) ? ~uint64_t(0) : ((uint64_t(1) << SW) - 1);
+      uint64_t v = static_cast<uint64_t>(val) & sm;
+      if constexpr (bs + SW <= 64) {
+        if constexpr (ws < BitVec<DstW>::NW) {
+          constexpr uint64_t m0 = sm << bs;
+          dst.w[ws] = (dst.w[ws] & ~m0) | (v << bs);
+        }
+      } else {
+        constexpr uint32_t lo_bits = 64 - bs;
+        constexpr uint32_t hi_bits = SW - lo_bits;
+        constexpr uint64_t m0 = ~uint64_t(0) << bs;
+        constexpr uint64_t m1 = (uint64_t(1) << hi_bits) - 1;
+        if constexpr (ws < BitVec<DstW>::NW) {
+          dst.w[ws] = (dst.w[ws] & ~m0) | (v << bs);
+        }
+        if constexpr (ws + 1 < BitVec<DstW>::NW) {
+          dst.w[ws + 1] = (dst.w[ws + 1] & ~m1) | (v >> lo_bits);
+        }
+      }
     } else if constexpr (SW <= 128) {
-      u128_t v = static_cast<u128_t>(val);
-      for (uint32_t i = 0; i < SW; ++i) r.set_bit(Lo + i, ((v >> i) & 1) != 0);
+      set_slice_in_place<DstW, Lo, 64>(dst, static_cast<uint64_t>(val));
+      set_slice_in_place<DstW, Lo + 64, SW - 64>(
+          dst, static_cast<storage_t<SW - 64>>(val >> 64));
     } else {
-      for (uint32_t i = 0; i < SW; ++i) r.set_bit(Lo + i, val.get_bit(i));
+      constexpr size_t full = SW / 64;
+      constexpr uint32_t rem = SW % 64;
+      for (size_t i = 0; i < full; ++i) {
+        uint64_t v = val.w[i];
+        if constexpr (bs == 0) {
+          if (ws + i < BitVec<DstW>::NW) dst.w[ws + i] = v;
+        } else {
+          constexpr uint64_t m0 = ~uint64_t(0) << bs;
+          if (ws + i < BitVec<DstW>::NW) {
+            dst.w[ws + i] = (dst.w[ws + i] & ~m0) | (v << bs);
+          }
+          if (ws + i + 1 < BitVec<DstW>::NW) {
+            dst.w[ws + i + 1] = (dst.w[ws + i + 1] & m0) | (v >> (64 - bs));
+          }
+        }
+      }
+      if constexpr (rem != 0) {
+        set_slice_in_place<DstW, Lo + static_cast<uint32_t>(full * 64), rem>(
+            dst, static_cast<storage_t<rem>>(val.w[full]));
+      }
     }
-    return r;
+    if constexpr (Lo + SW > DstW) dst.mask_top();
   }
 }
 
+template <uint32_t DstW, uint32_t Lo, uint32_t SW>
+constexpr storage_t<DstW> set_slice(storage_t<DstW> dst, param_t<SW> val) noexcept {
+  set_slice_in_place<DstW, Lo, SW>(dst, val);
+  return dst;
+}
+
 template <uint32_t ElemW, uint32_t Count, uint32_t OutW>
-constexpr storage_t<OutW> repeat(storage_t<ElemW> a) noexcept {
+constexpr storage_t<OutW> repeat(param_t<ElemW> a) noexcept {
   storage_t<OutW> r{};
   for (uint32_t i = 0; i < Count; ++i) {
     if constexpr (OutW <= 128) {
