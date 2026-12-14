@@ -12,7 +12,7 @@ use std::fmt;
 
 use neo_ir::IrDesign;
 
-pub use analysis::{AnalyzedDesign, BatchStrategy, IslandResetPolicy, PipelineIsland};
+pub use analysis::{AnalyzedDesign, BatchStrategy, InvalidGuard, IslandResetPolicy, PipelineIsland};
 pub use emit::SimOptions;
 pub use flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
 
@@ -44,6 +44,7 @@ pub struct SimReport {
     pub top_name: String,
     pub num_clocks: usize,
     pub fused_islands: usize,
+    pub invalid_guarded_islands: usize,
     pub max_fused_depth: usize,
     pub eliminated_regs: usize,
     pub stateful_regs: usize,
@@ -65,12 +66,16 @@ pub fn emit_sim_with_report(
     let code = emit::emit_cpp(&flat, &analyzed, options)?;
 
     let mut fused_islands = 0usize;
+    let mut invalid_guarded_islands = 0usize;
     let mut max_fused_depth = 0usize;
     let mut stateful_regs = 0usize;
     let mut batch_strategies = Vec::with_capacity(analyzed.domains.len());
     for dom in &analyzed.domains {
         fused_islands += dom.fused_islands.len();
         for isl in &dom.fused_islands {
+            if isl.invalid_guard.is_some() {
+                invalid_guarded_islands += 1;
+            }
             max_fused_depth = max_fused_depth.max(isl.depth);
         }
         stateful_regs += dom.stateful_regs.len();
@@ -82,6 +87,7 @@ pub fn emit_sim_with_report(
         top_name: flat.top_name,
         num_clocks: flat.clocks.len(),
         fused_islands,
+        invalid_guarded_islands,
         max_fused_depth,
         eliminated_regs: analyzed.eliminated_regs.len(),
         stateful_regs,

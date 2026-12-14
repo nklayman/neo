@@ -178,9 +178,10 @@ fn run_bench(
 
     println!("========================================================================");
     println!(
-        "BENCH: {name} | clocks={} fused_islands={} max_depth={} elim_regs={} stateful={}",
+        "BENCH: {name} | clocks={} fused_islands={} inv_guarded={} max_depth={} elim_regs={} stateful={}",
         report.num_clocks,
         report.fused_islands,
+        report.invalid_guarded_islands,
         report.max_fused_depth,
         report.eliminated_regs,
         report.stateful_regs
@@ -837,5 +838,401 @@ int main() {
             &rep,
             cpp,
         );
+    }
+
+    // 6. Sparse & Dense Option(Int(32)) 16-stage valid-guarded pipeline
+    {
+        let src = r#"
+module OptMixStage(k: UInt, t: Timing)
+where k < 64 {
+  input req(t): Option(Int(32));
+  output reg resp(t + 1): Option(Int(32));
+} {
+  seq t.clock {
+    logic c(t): Int(32) = ((k * 0x9e3779b9 + 0x1234567) % 0x100000000).toInt(32);
+    resp = match req {
+      Valid(x) => .Valid(((x + c) ^ ((x << 5#5) | (x >> 27#5))) + (x << 2#5)),
+      Invalid => .Invalid,
+    };
+  }
+}
+
+@top
+module OptPipe16(t: Timing) {
+  input req(t): Option(Int(32));
+  output resp(t + 16): Option(Int(32));
+} {
+  mod s0 = OptMixStage(0, t); mod s1 = OptMixStage(1, t + 1);
+  mod s2 = OptMixStage(2, t + 2); mod s3 = OptMixStage(3, t + 3);
+  mod s4 = OptMixStage(4, t + 4); mod s5 = OptMixStage(5, t + 5);
+  mod s6 = OptMixStage(6, t + 6); mod s7 = OptMixStage(7, t + 7);
+  mod s8 = OptMixStage(8, t + 8); mod s9 = OptMixStage(9, t + 9);
+  mod s10 = OptMixStage(10, t + 10); mod s11 = OptMixStage(11, t + 11);
+  mod s12 = OptMixStage(12, t + 12); mod s13 = OptMixStage(13, t + 13);
+  mod s14 = OptMixStage(14, t + 14); mod s15 = OptMixStage(15, t + 15);
+  assign {
+    s0.req = req;
+    s1.req = s0.resp; s2.req = s1.resp; s3.req = s2.resp; s4.req = s3.resp;
+    s5.req = s4.resp; s6.req = s5.resp; s7.req = s6.resp; s8.req = s7.resp;
+    s9.req = s8.resp; s10.req = s9.resp; s11.req = s10.resp; s12.req = s11.resp;
+    s13.req = s12.resp; s14.req = s13.resp; s15.req = s14.resp;
+    resp = s15.resp;
+  }
+}
+"#;
+        let (sv, fused, ref_h, rep) = compile_source(src);
+        let cpp = r#"
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VOptPipe16.h"
+#include "fused.sim.hpp"
+
+using clk_t = std::chrono::steady_clock;
+static double secs(clk_t::time_point a, clk_t::time_point b) {
+  return std::chrono::duration<double>(b - a).count();
+}
+
+static int run_regime(const char* label, int mode) {
+  constexpr size_t N = 20'000'000;
+  constexpr size_t B = 4096;
+  std::vector<uint64_t> reqs(B), out(B);
+  uint64_t s = 0x7766554433221100ULL + uint64_t(mode);
+  for (size_t i = 0; i < B; ++i) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    uint64_t payload = s & 0xFFFFFFFFULL;
+    uint64_t valid = 1;
+    if (mode == 0) valid = ((i % 160) < 16) ? 1 : 0;      // 10% bursty
+    else if (mode == 1) valid = ((s % 10) == 0) ? 1 : 0;  // 10% uniform random
+    else valid = 1;                                        // 100% dense
+    reqs[i] = (payload << 1) | valid;
+  }
+
+  VOptPipe16 vtop;
+  uint64_t cv = 0;
+  auto t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    for (size_t i = 0; i < chunk; ++i) {
+      vtop.req = reqs[i];
+      vtop.t_clk = 0; vtop.eval();
+      vtop.t_clk = 1; vtop.eval();
+      cv += vtop.resp;
+    }
+  }
+  double tv = secs(t0, clk_t::now());
+
+  FusedSim bsim;
+  uint64_t cb = 0;
+  t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    bsim.step_batch_soa(reqs.data(), out.data(), chunk);
+    for (size_t i = 0; i < chunk; ++i) cb += out[i];
+  }
+  double tb = secs(t0, clk_t::now());
+
+  if (cv != cb) {
+    std::fprintf(stderr, "CHECKSUM MISMATCH (%s): v=%llu b=%llu\n",
+                 label, (unsigned long long)cv, (unsigned long long)cb);
+    return 1;
+  }
+  double mv = (N / 1e6) / tv;
+  double mb = (N / 1e6) / tb;
+  std::printf("  [%-11s] Verilator: %7.2f Mcyc/s | neo-sim batch: %8.2f Mcyc/s (%.2fx)\n",
+              label, mv, mb, mb / mv);
+  return 0;
+}
+
+int main() {
+  if (run_regime("10% bursty", 0)) return 1;
+  if (run_regime("10% random", 1)) return 1;
+  if (run_regime("100% dense", 2)) return 1;
+  return 0;
+}
+"#;
+        run_bench("option_pipe_16stage", "OptPipe16", &sv, &fused, &ref_h, &rep, cpp);
+    }
+
+    // 7. Multi-tap split pipeline (Dynamic FSM + 12-stage pipe tapped at stage 4 & 12 -> k_min = 4)
+    {
+        let src = r#"
+module Stage(k: UInt, t: Timing)
+where k < 64 {
+  input x(t): Int(32);
+  output reg y(t + 1): Int(32);
+} {
+  seq t.clock {
+    logic c(t): Int(32) = (k * 0x1234567 + 9).toInt(32);
+    y = ((x + c) ^ (x >> 4#5)) + (x << 3#5);
+  }
+}
+
+module MultiTapPipe12(t: Timing) {
+  input x(t): Int(32);
+  output early(t + 4): Int(32);
+  output late(t + 12): Int(32);
+} {
+  mod s0 = Stage(0, t); mod s1 = Stage(1, t + 1); mod s2 = Stage(2, t + 2); mod s3 = Stage(3, t + 3);
+  mod s4 = Stage(4, t + 4); mod s5 = Stage(5, t + 5); mod s6 = Stage(6, t + 6); mod s7 = Stage(7, t + 7);
+  mod s8 = Stage(8, t + 8); mod s9 = Stage(9, t + 9); mod s10 = Stage(10, t + 10); mod s11 = Stage(11, t + 11);
+  assign {
+    s0.x = x; s1.x = s0.y; s2.x = s1.y; s3.x = s2.y;
+    early = s3.y;
+    s4.x = s3.y; s5.x = s4.y; s6.x = s5.y; s7.x = s6.y;
+    s8.x = s7.y; s9.x = s8.y; s10.x = s9.y; s11.x = s10.y;
+    late = s11.y;
+  }
+}
+
+@top
+module MultiTapClosedLoop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(32);
+  output acc_out(Dynamic(clk)): Int(32);
+  output early_out(Dynamic(clk)): Int(32);
+  output late_out(Dynamic(clk)): Int(32);
+} {
+  reg acc(Dynamic(clk)): Int(32) = 0#32;
+  mod pipe = MultiTapPipe12(Dynamic(clk));
+  assign pipe.x = acc ^ din;
+  assign acc_out = acc;
+  assign early_out = pipe.early;
+  assign late_out = pipe.late;
+  seq clk {
+    acc = (acc + pipe.early) ^ (pipe.late + din);
+  }
+}
+"#;
+        let (sv, fused, ref_h, rep) = compile_source(src);
+        let cpp = r#"
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VMultiTapClosedLoop.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+using clk_t = std::chrono::steady_clock;
+static double secs(clk_t::time_point a, clk_t::time_point b) {
+  return std::chrono::duration<double>(b - a).count();
+}
+
+int main() {
+  constexpr size_t N = 20'000'000;
+  constexpr size_t B = 4096;
+  std::vector<uint32_t> din(B), oacc(B), oearly(B), olate(B);
+  uint64_t s = 0x3141592653589793ULL;
+  for (size_t i = 0; i < B; ++i) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17; din[i] = uint32_t(s);
+  }
+
+  VMultiTapClosedLoop vtop;
+  vtop.clk_rst = 0;
+  uint64_t cv = 0;
+  auto t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    for (size_t i = 0; i < chunk; ++i) {
+      vtop.din = din[i];
+      vtop.clk = 0; vtop.eval();
+      vtop.clk = 1; vtop.eval();
+      cv += uint64_t(vtop.acc_out) ^ uint64_t(vtop.early_out) ^ uint64_t(vtop.late_out);
+    }
+  }
+  double tv = secs(t0, clk_t::now());
+
+  RefSim rsim;
+  uint64_t cr = 0;
+  t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    for (size_t i = 0; i < chunk; ++i) {
+      rsim.din = din[i]; rsim.step();
+      cr += uint64_t(rsim.acc_out) ^ uint64_t(rsim.early_out) ^ uint64_t(rsim.late_out);
+    }
+  }
+  double tr = secs(t0, clk_t::now());
+
+  FusedSim bsim;
+  uint64_t cb = 0;
+  t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    bsim.step_batch_soa(din.data(), oacc.data(), oearly.data(), olate.data(), chunk);
+    for (size_t i = 0; i < chunk; ++i) {
+      cb += uint64_t(oacc[i]) ^ uint64_t(oearly[i]) ^ uint64_t(olate[i]);
+    }
+  }
+  double tb = secs(t0, clk_t::now());
+
+  if (cv != cr || cv != cb) {
+    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
+    return 1;
+  }
+  double mv = (N / 1e6) / tv;
+  double mr = (N / 1e6) / tr;
+  double mb = (N / 1e6) / tb;
+  std::printf("  Verilator:           %8.2f Mcyc/s (1.00x)\n", mv);
+  std::printf("  neo-sim ref:         %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
+  std::printf("  neo-sim superstep4:  %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
+  return 0;
+}
+"#;
+        run_bench(
+            "multitap_split_12stage",
+            "MultiTapClosedLoop",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            cpp,
+        );
+    }
+
+    // 8. Wide 256-bit (4x64-bit) 16-stage datapath pipeline (4096 bits of pipeline state!)
+    {
+        let src = r#"
+module WideStage(k: UInt, t: Timing)
+where k < 64 {
+  input w0(t): Int(64);
+  input w1(t): Int(64);
+  input w2(t): Int(64);
+  input w3(t): Int(64);
+  output reg o0(t + 1): Int(64);
+  output reg o1(t + 1): Int(64);
+  output reg o2(t + 1): Int(64);
+  output reg o3(t + 1): Int(64);
+} {
+  seq t.clock {
+    logic c(t): Int(64) = (k * 0x9e3779b9 + 0x10001).toInt(64);
+    logic t0(t): Int(64) = (w0 + w1 + c) ^ ((w0 << 7#6) | (w0 >> 57#6));
+    logic t1(t): Int(64) = (w1 + w2) ^ ((t0 << 13#6) | (t0 >> 51#6));
+    logic t2(t): Int(64) = (w2 + w3 + c) ^ ((t1 << 19#6) | (t1 >> 45#6));
+    logic t3(t): Int(64) = (w3 + t0) ^ ((t2 << 29#6) | (t2 >> 35#6));
+    o0 = t0; o1 = t1; o2 = t2; o3 = t3;
+  }
+}
+
+@top
+module WidePipe256(t: Timing) {
+  input w0(t): Int(64);
+  input w1(t): Int(64);
+  input w2(t): Int(64);
+  input w3(t): Int(64);
+  output o0(t + 16): Int(64);
+  output o1(t + 16): Int(64);
+  output o2(t + 16): Int(64);
+  output o3(t + 16): Int(64);
+} {
+  mod s0 = WideStage(0, t); mod s1 = WideStage(1, t + 1);
+  mod s2 = WideStage(2, t + 2); mod s3 = WideStage(3, t + 3);
+  mod s4 = WideStage(4, t + 4); mod s5 = WideStage(5, t + 5);
+  mod s6 = WideStage(6, t + 6); mod s7 = WideStage(7, t + 7);
+  mod s8 = WideStage(8, t + 8); mod s9 = WideStage(9, t + 9);
+  mod s10 = WideStage(10, t + 10); mod s11 = WideStage(11, t + 11);
+  mod s12 = WideStage(12, t + 12); mod s13 = WideStage(13, t + 13);
+  mod s14 = WideStage(14, t + 14); mod s15 = WideStage(15, t + 15);
+  assign {
+    s0.w0 = w0; s0.w1 = w1; s0.w2 = w2; s0.w3 = w3;
+    s1.w0 = s0.o0; s1.w1 = s0.o1; s1.w2 = s0.o2; s1.w3 = s0.o3;
+    s2.w0 = s1.o0; s2.w1 = s1.o1; s2.w2 = s1.o2; s2.w3 = s1.o3;
+    s3.w0 = s2.o0; s3.w1 = s2.o1; s3.w2 = s2.o2; s3.w3 = s2.o3;
+    s4.w0 = s3.o0; s4.w1 = s3.o1; s4.w2 = s3.o2; s4.w3 = s3.o3;
+    s5.w0 = s4.o0; s5.w1 = s4.o1; s5.w2 = s4.o2; s5.w3 = s4.o3;
+    s6.w0 = s5.o0; s6.w1 = s5.o1; s6.w2 = s5.o2; s6.w3 = s5.o3;
+    s7.w0 = s6.o0; s7.w1 = s6.o1; s7.w2 = s6.o2; s7.w3 = s6.o3;
+    s8.w0 = s7.o0; s8.w1 = s7.o1; s8.w2 = s7.o2; s8.w3 = s7.o3;
+    s9.w0 = s8.o0; s9.w1 = s8.o1; s9.w2 = s8.o2; s9.w3 = s8.o3;
+    s10.w0 = s9.o0; s10.w1 = s9.o1; s10.w2 = s9.o2; s10.w3 = s9.o3;
+    s11.w0 = s10.o0; s11.w1 = s10.o1; s11.w2 = s10.o2; s11.w3 = s10.o3;
+    s12.w0 = s11.o0; s12.w1 = s11.o1; s12.w2 = s11.o2; s12.w3 = s11.o3;
+    s13.w0 = s12.o0; s13.w1 = s12.o1; s13.w2 = s12.o2; s13.w3 = s12.o3;
+    s14.w0 = s13.o0; s14.w1 = s13.o1; s14.w2 = s13.o2; s14.w3 = s13.o3;
+    s15.w0 = s14.o0; s15.w1 = s14.o1; s15.w2 = s14.o2; s15.w3 = s14.o3;
+    o0 = s15.o0; o1 = s15.o1; o2 = s15.o2; o3 = s15.o3;
+  }
+}
+"#;
+        let (sv, fused, ref_h, rep) = compile_source(src);
+        let cpp = r#"
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VWidePipe256.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+using clk_t = std::chrono::steady_clock;
+static double secs(clk_t::time_point a, clk_t::time_point b) {
+  return std::chrono::duration<double>(b - a).count();
+}
+
+int main() {
+  constexpr size_t N = 10'000'000;
+  constexpr size_t B = 2048;
+  std::vector<uint64_t> i0(B), i1(B), i2(B), i3(B), o0(B), o1(B), o2(B), o3(B);
+  uint64_t s = 0x1020304050607080ULL;
+  for (size_t i = 0; i < B; ++i) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i0[i] = s;
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i1[i] = s;
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i2[i] = s;
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i3[i] = s;
+  }
+
+  VWidePipe256 vtop;
+  uint64_t cv = 0;
+  auto t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    for (size_t i = 0; i < chunk; ++i) {
+      vtop.w0 = i0[i]; vtop.w1 = i1[i]; vtop.w2 = i2[i]; vtop.w3 = i3[i];
+      vtop.t_clk = 0; vtop.eval();
+      vtop.t_clk = 1; vtop.eval();
+      cv += vtop.o0 ^ vtop.o1 ^ vtop.o2 ^ vtop.o3;
+    }
+  }
+  double tv = secs(t0, clk_t::now());
+
+  RefSim rsim;
+  uint64_t cr = 0;
+  t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    for (size_t i = 0; i < chunk; ++i) {
+      rsim.w0 = i0[i]; rsim.w1 = i1[i]; rsim.w2 = i2[i]; rsim.w3 = i3[i];
+      rsim.step();
+      cr += rsim.o0 ^ rsim.o1 ^ rsim.o2 ^ rsim.o3;
+    }
+  }
+  double tr = secs(t0, clk_t::now());
+
+  FusedSim bsim;
+  uint64_t cb = 0;
+  t0 = clk_t::now();
+  for (size_t done = 0; done < N; done += B) {
+    size_t chunk = (N - done < B) ? (N - done) : B;
+    bsim.step_batch_soa(i0.data(), i1.data(), i2.data(), i3.data(),
+                        o0.data(), o1.data(), o2.data(), o3.data(), chunk);
+    for (size_t i = 0; i < chunk; ++i) cb += o0[i] ^ o1[i] ^ o2[i] ^ o3[i];
+  }
+  double tb = secs(t0, clk_t::now());
+
+  if (cv != cr || cv != cb) {
+    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
+    return 1;
+  }
+  double mv = (N / 1e6) / tv;
+  double mr = (N / 1e6) / tr;
+  double mb = (N / 1e6) / tb;
+  std::printf("  Verilator:     %8.2f Mcyc/s (1.00x)\n", mv);
+  std::printf("  neo-sim ref:   %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
+  std::printf("  neo-sim batch: %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
+  return 0;
+}
+"#;
+        run_bench("wide_256bit_16stage", "WidePipe256", &sv, &fused, &ref_h, &rep, cpp);
     }
 }

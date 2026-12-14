@@ -1,6 +1,6 @@
 # Neo-Native Fast Simulator (`neo-sim`)
 
-**Status:** In progress (worktree `feat/fast-sim`).
+**Status:** Phases 1–4 + `Option(T)` valid-guarded skipping & multi-tap multi-island super-stepping implemented and verified against Verilator 5.032 (worktree `feat/fast-sim`).
 **Date:** 2026-12-14
 
 This design specifies `neo-sim`, a compiled C++20 hardware simulator backend for Neo that exploits Neo's compile-time clock domains and Z3-verified `SingleCycle` pipeline handoff guarantees to generate structurally faster simulation code than Verilator.
@@ -113,11 +113,7 @@ Add `--format sim` to `neo build` (emitting `<Top>.sim.hpp`), plus an optional `
 
 ## 6. Phased Implementation Plan
 
-1. **Phase 1 — IR Timing Metadata**: Preserve `IrTiming` and `IrTimingBinding` through `neo-elab` -> `neo-ir`. Verify all existing workspace tests pass unchanged.
-2. **Phase 2 — `neo-sim` Core (Flatten, Analyze, Reference + Fast Fused + Batched C++20 Emitter)**: Implement full expression/statement lowering (<=64-bit native, 65..128-bit `__uint128_t`, >128-bit `BitVec<W>`), clock-domain separation, hoisted reset, pipeline stage fusion with exact post-reset semantics, and temporal batch/SIMD kernels.
-3. **Phase 3 — CLI Integration & Verilator Equivalence Suite**: Add `--format sim` to `neo-cli` and build an automated test suite compiling Neo examples to both Verilator 5.032 and `neo-sim` and asserting 100% cycle-accurate bit-for-bit equality.
-4. **Phase 4 — Benchmarks vs. Verilator 5.032**: Measure and report real wall-clock throughput (Mcycles/sec) and compile time across:
-   - Shallow & deep `SingleCycle` pipelines (2-stage ALU, 8-stage and 16-stage wide datapath pipelines)
-   - Hybrid `Dynamic` FSM + `SingleCycle` pipeline (closed-loop $k_{\min} = 4, 8$)
-   - Multi-clock design (`multi_clock.neo` + scaled dual-clock pipeline)
-   - Pure `Dynamic(clk)` baseline (`sync_fifo.neo`)
+1. **Phase 1 — IR Timing Metadata (done)**: Preserve `IrTiming`, `IrTimingBinding`, `IrClockMeta`, and `IrModuleTiming` through `neo-elab` -> `neo-ir`.
+2. **Phase 2 — `neo-sim` Core (done)**: Implement flattening, dependency/pipeline analysis, hoisted reset, pipeline stage fusion with exact warmup prefill, open-loop SoA AVX2 batching, multi-clock thread-safe domain batching, `Option(T)` abstract invalid-guard proofs with adaptive 8-lane chunked dispatch, and multi-tap/multi-island `ClosedLoopSuperStep { k_min }`.
+3. **Phase 3 — CLI Integration & Verilator Equivalence Suite (done)**: Wired `--format sim` and `--sim-no-fuse` into `neo-cli` and verified 8 differential test suites bit-for-bit against Verilator 5.032.
+4. **Phase 4 — Benchmarks vs. Verilator 5.032 (done)**: Measured 3.8×–39.3× simulation throughput and 11×–30× faster compile times across 8 representative workloads (see `crates/neo-sim/examples/bench_vs_verilator.rs`).

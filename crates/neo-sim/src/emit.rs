@@ -342,11 +342,15 @@ impl<'a> CppEmitter<'a> {
                 format!("{} in_{i}", cpp_type(w))
             })
             .collect();
+        let param_str = params.join(", ");
+        let raw_name = if isl.invalid_guard.is_some() {
+            format!("eval_pipe_{}_raw", isl.id)
+        } else {
+            format!("eval_pipe_{}", isl.id)
+        };
         self.line(&format!(
-            "[[gnu::always_inline]] inline PipeOut_{} eval_pipe_{}({}) const noexcept {{",
+            "[[gnu::always_inline]] inline PipeOut_{} {raw_name}({param_str}) const noexcept {{",
             isl.id,
-            isl.id,
-            params.join(", ")
         ));
         self.indent += 1;
 
@@ -407,6 +411,56 @@ impl<'a> CppEmitter<'a> {
 
         self.indent -= 1;
         self.line("}");
+
+        // If an Option(T)/union InvalidGuard was statically proved, emit the constant
+        // invalid output helper + short-circuiting wrapper `eval_pipe_k(...)`!
+        if let Some(ref guard) = isl.invalid_guard {
+            self.blank();
+            self.line(&format!(
+                "// Statically proved valid-guard: in_{}[{}:0] == {} => constant output (skips all {} stages!)",
+                guard.input_idx,
+                guard.tag_width - 1,
+                guard.invalid_tag,
+                isl.depth
+            ));
+            self.line(&format!(
+                "static constexpr PipeOut_{} invalid_pipe_out_{}() noexcept {{",
+                isl.id, isl.id
+            ));
+            self.indent += 1;
+            self.line(&format!("PipeOut_{} _inv{{}};", isl.id));
+            for (slot, c) in guard.output_consts.iter().enumerate() {
+                self.line(&format!("_inv.o{slot} = {};", emit_const(c)));
+            }
+            self.line("return _inv;");
+            self.indent -= 1;
+            self.line("}");
+            self.blank();
+
+            let in_w = self.flat.signal(guard.input_sig).width;
+            let call_args: Vec<String> = (0..isl.input_signals.len())
+                .map(|i| format!("in_{i}"))
+                .collect();
+            self.line(&format!(
+                "[[gnu::always_inline]] inline PipeOut_{} eval_pipe_{}({param_str}) const noexcept {{",
+                isl.id, isl.id
+            ));
+            self.indent += 1;
+            self.line(&format!(
+                "if (neo_sim::slice<{in_w}, {}, 0>(in_{}) == {}ULL) return invalid_pipe_out_{}();",
+                guard.tag_width - 1,
+                guard.input_idx,
+                guard.invalid_tag,
+                isl.id
+            ));
+            self.line(&format!(
+                "return eval_pipe_{}_raw({});",
+                isl.id,
+                call_args.join(", ")
+            ));
+            self.indent -= 1;
+            self.line("}");
+        }
         Ok(())
     }
 
@@ -753,24 +807,23 @@ impl<'a> CppEmitter<'a> {
                     self.line("}");
                 }
             }
-            BatchStrategy::ClosedLoopSuperStep { island_id, depth } => {
-                let isl = self.islands[&island_id];
-                // 1. AoS `step_batch_<clk>` using `depth`-lane SIMD super-stepping!
+            BatchStrategy::ClosedLoopSuperStep { k_min } => {
+                // 1. AoS `step_batch_<clk>` using `k_min`-lane multi-island SIMD super-stepping!
                 self.line(&format!(
                     "void step_batch_{cname}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{"
                 ));
                 self.indent += 1;
-                self.emit_closed_loop_superstep_body(dom, isl, depth, &cname, false)?;
+                self.emit_closed_loop_superstep_body(dom, k_min, &cname, false)?;
                 self.indent -= 1;
                 self.line("}");
                 self.blank();
 
-                // 2. SoA `step_batch_<clk>_soa` using `depth`-lane SIMD super-stepping!
+                // 2. SoA `step_batch_<clk>_soa` using `k_min`-lane multi-island SIMD super-stepping!
                 self.line(&format!(
                     "void step_batch_{cname}_soa({soa_params}) noexcept {{"
                 ));
                 self.indent += 1;
-                self.emit_closed_loop_superstep_body(dom, isl, depth, &cname, true)?;
+                self.emit_closed_loop_superstep_body(dom, k_min, &cname, true)?;
                 self.indent -= 1;
                 self.line("}");
             }
@@ -982,45 +1035,195 @@ impl<'a> CppEmitter<'a> {
 
         // Step 2: Pure time-parallel vectorizable SIMD map loop!
         // `out[i + (L - 1)] = F(in[i])` for `i = 0 .. n - L` (inclusive).
-        self.line(&format!(
-            "// 2. Pure time-parallel vectorizable loop (depth={depth}, zero loop-carried deps!)"
-        ));
         self.line(&format!("const size_t main_n = n - {} + 1;", depth));
-        self.line("#if defined(__clang__)");
-        self.line("#pragma clang loop vectorize(enable) interleave(enable)");
-        self.line("#elif defined(__GNUC__)");
-        self.line("#pragma GCC ivdep");
-        self.line("#endif");
-        self.line("for (size_t i = 0; i < main_n; ++i) {");
-        self.indent += 1;
-        let eval_args: Vec<String> = isl
-            .input_signals
-            .iter()
-            .map(|&s| {
-                let sname = cpp_ident(&self.flat.signal(s).name);
+        if let Some(ref guard) = isl.invalid_guard {
+            let guard_in_w = self.flat.signal(guard.input_sig).width;
+            let guard_in_name = cpp_ident(&self.flat.signal(guard.input_sig).name);
+            let guard_access = |idx_expr: &str| -> String {
                 if soa {
-                    format!("in_{sname}[i]")
+                    format!("in_{guard_in_name}[{idx_expr}]")
                 } else {
-                    format!("in[i].{sname}")
+                    format!("in[{idx_expr}].{guard_in_name}")
                 }
-            })
-            .collect();
-        self.line(&format!(
-            "const PipeOut_{id} _po = eval_pipe_{id}({});",
-            eval_args.join(", ")
-        ));
-        self.line(&format!(
-            "const Outputs _o = materialize_out_{id}(_po);"
-        ));
-        for pname in &dom_outputs {
-            if soa {
-                self.line(&format!("out_{pname}[i + {}] = _o.{pname};", depth - 1));
-            } else {
-                self.line(&format!("out[i + {}].{pname} = _o.{pname};", depth - 1));
+            };
+            let eval_args_at = |idx_expr: &str| -> String {
+                isl.input_signals
+                    .iter()
+                    .map(|&s| {
+                        let sname = cpp_ident(&self.flat.signal(s).name);
+                        if soa {
+                            format!("in_{sname}[{idx_expr}]")
+                        } else {
+                            format!("in[{idx_expr}].{sname}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+
+            self.line(&format!(
+                "// 2. Adaptive 8-lane valid-guarded SIMD loop (depth={depth}, Option/Union guard proved!)"
+            ));
+            self.line(&format!(
+                "const Outputs _inv_out = materialize_out_{id}(invalid_pipe_out_{id}());"
+            ));
+            self.line("size_t i = 0;");
+            self.line("for (; i + 8 <= main_n; i += 8) {");
+            self.indent += 1;
+            self.line("uint32_t _vmask = 0;");
+            self.line("for (size_t k = 0; k < 8; ++k) {");
+            self.indent += 1;
+            self.line(&format!(
+                "_vmask |= uint32_t(neo_sim::slice<{guard_in_w}, {}, 0>({}) != {}ULL) << k;",
+                guard.tag_width - 1,
+                guard_access("i + k"),
+                guard.invalid_tag
+            ));
+            self.indent -= 1;
+            self.line("}");
+            self.line("if (_vmask == 0) {");
+            self.indent += 1;
+            self.line("// All 8 cycles Invalid: skip all stages completely!");
+            self.line("for (size_t k = 0; k < 8; ++k) {");
+            self.indent += 1;
+            for pname in &dom_outputs {
+                if soa {
+                    self.line(&format!(
+                        "out_{pname}[i + {} + k] = _inv_out.{pname};",
+                        depth - 1
+                    ));
+                } else {
+                    self.line(&format!(
+                        "out[i + {} + k].{pname} = _inv_out.{pname};",
+                        depth - 1
+                    ));
+                }
             }
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("} else if (__builtin_popcount(_vmask) <= 2) {");
+            self.indent += 1;
+            self.line("// Sparse chunk (1-2 valid lanes): evaluate only valid lanes!");
+            self.line("for (size_t k = 0; k < 8; ++k) {");
+            self.indent += 1;
+            self.line("if ((_vmask >> k) & 1U) {");
+            self.indent += 1;
+            self.line(&format!(
+                "const Outputs _o = materialize_out_{id}(eval_pipe_{id}_raw({}));",
+                eval_args_at("i + k")
+            ));
+            for pname in &dom_outputs {
+                if soa {
+                    self.line(&format!("out_{pname}[i + {} + k] = _o.{pname};", depth - 1));
+                } else {
+                    self.line(&format!("out[i + {} + k].{pname} = _o.{pname};", depth - 1));
+                }
+            }
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            for pname in &dom_outputs {
+                if soa {
+                    self.line(&format!(
+                        "out_{pname}[i + {} + k] = _inv_out.{pname};",
+                        depth - 1
+                    ));
+                } else {
+                    self.line(&format!(
+                        "out[i + {} + k].{pname} = _inv_out.{pname};",
+                        depth - 1
+                    ));
+                }
+            }
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            self.line("// Dense chunk (3-8 valid lanes): full 8-wide branchless SIMD!");
+            self.line("#if defined(__clang__)");
+            self.line("#pragma clang loop vectorize(enable) interleave(enable)");
+            self.line("#elif defined(__GNUC__)");
+            self.line("#pragma GCC ivdep");
+            self.line("#endif");
+            self.line("for (size_t k = 0; k < 8; ++k) {");
+            self.indent += 1;
+            self.line(&format!(
+                "const Outputs _o = materialize_out_{id}(eval_pipe_{id}_raw({}));",
+                eval_args_at("i + k")
+            ));
+            for pname in &dom_outputs {
+                if soa {
+                    self.line(&format!("out_{pname}[i + {} + k] = _o.{pname};", depth - 1));
+                } else {
+                    self.line(&format!("out[i + {} + k].{pname} = _o.{pname};", depth - 1));
+                }
+            }
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+            // Trailing < 8 iterations
+            self.line("for (; i < main_n; ++i) {");
+            self.indent += 1;
+            self.line(&format!(
+                "const Outputs _o = materialize_out_{id}(eval_pipe_{id}({}));",
+                eval_args_at("i")
+            ));
+            for pname in &dom_outputs {
+                if soa {
+                    self.line(&format!("out_{pname}[i + {}] = _o.{pname};", depth - 1));
+                } else {
+                    self.line(&format!("out[i + {}].{pname} = _o.{pname};", depth - 1));
+                }
+            }
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            self.line(&format!(
+                "// 2. Pure time-parallel vectorizable loop (depth={depth}, zero loop-carried deps!)"
+            ));
+            self.line("#if defined(__clang__)");
+            self.line("#pragma clang loop vectorize(enable) interleave(enable)");
+            self.line("#elif defined(__GNUC__)");
+            self.line("#pragma GCC ivdep");
+            self.line("#endif");
+            self.line("for (size_t i = 0; i < main_n; ++i) {");
+            self.indent += 1;
+            let eval_args: Vec<String> = isl
+                .input_signals
+                .iter()
+                .map(|&s| {
+                    let sname = cpp_ident(&self.flat.signal(s).name);
+                    if soa {
+                        format!("in_{sname}[i]")
+                    } else {
+                        format!("in[i].{sname}")
+                    }
+                })
+                .collect();
+            self.line(&format!(
+                "const PipeOut_{id} _po = eval_pipe_{id}({});",
+                eval_args.join(", ")
+            ));
+            self.line(&format!(
+                "const Outputs _o = materialize_out_{id}(_po);"
+            ));
+            for pname in &dom_outputs {
+                if soa {
+                    self.line(&format!("out_{pname}[i + {}] = _o.{pname};", depth - 1));
+                } else {
+                    self.line(&format!("out[i + {}].{pname} = _o.{pname};", depth - 1));
+                }
+            }
+            self.indent -= 1;
+            self.line("}");
         }
-        self.indent -= 1;
-        self.line("}");
         self.blank();
 
         // Step 3: Refill ring buffer with the final `depth` pipeline items!
@@ -1065,53 +1268,39 @@ impl<'a> CppEmitter<'a> {
     fn emit_closed_loop_superstep_body(
         &mut self,
         dom: &ClockDomainAnalysis,
-        isl: &PipelineIsland,
-        depth: usize,
+        k_min: usize,
         cname: &str,
         soa: bool,
     ) -> Result<(), SimError> {
-        let id = isl.id;
+        let islands: Vec<&PipelineIsland> = dom.fused_islands.iter().collect();
         self.line("size_t cur = 0;");
-        // Align `pipe_head_id` to 0 so the super-step indexes `pipe_ring_id[0..depth-1]` directly!
         self.line(&format!(
-            "while (cur < n && pipe_head_{id} != 0) {{"
+            "// {k_min}-lane multi-island super-step across {} fused island(s)!",
+            islands.len()
         ));
-        self.indent += 1;
-        for p in self.data_inputs.clone() {
-            let pname = cpp_ident(&p.name);
-            if soa {
-                self.line(&format!("{pname} = in_{pname}[cur];"));
-            } else {
-                self.line(&format!("{pname} = in[cur].{pname};"));
+        for isl in &islands {
+            for (i, &sig) in isl.input_signals.iter().enumerate() {
+                let w = self.flat.signal(sig).width;
+                self.line(&format!(
+                    "{} _xbuf_{}_{i}[{k_min}];",
+                    cpp_type(w),
+                    isl.id
+                ));
             }
+            self.line(&format!("PipeOut_{} _outbuf_{}[{k_min}];", isl.id, isl.id));
         }
-        self.line(&format!("step_{cname}();"));
-        for p in self.data_outputs.clone() {
-            let pname = cpp_ident(&p.name);
-            if soa {
-                self.line(&format!("out_{pname}[cur] = {pname};"));
-            } else {
-                self.line(&format!("out[cur].{pname} = {pname};"));
-            }
-        }
-        self.line("++cur;");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
 
-        // Main `depth`-lane super-step loop!
-        self.line(&format!(
-            "// {depth}-lane closed-loop super-step: run Dynamic FSM {depth} cycles off pre-buffered ring, then SIMD-eval pipeline!"
-        ));
-        for (i, &sig) in isl.input_signals.iter().enumerate() {
-            let w = self.flat.signal(sig).width;
-            self.line(&format!("{} _xbuf_{i}[{depth}];", cpp_type(w)));
-        }
-        self.line(&format!("while (cur + {depth} <= n) {{"));
+        self.line(&format!("while (cur + {k_min} <= n) {{"));
         self.indent += 1;
+        for isl in &islands {
+            self.line(&format!(
+                "const uint32_t _base_head_{} = pipe_head_{};",
+                isl.id, isl.id
+            ));
+        }
 
-        // Phase 1: run Dynamic FSM for `lane = 0 .. depth - 1`.
-        self.line(&format!("for (size_t lane = 0; lane < {depth}; ++lane) {{"));
+        // Phase 1: run stateful Dynamic logic for `lane = 0 .. k_min - 1`, capturing inputs for all islands.
+        self.line(&format!("for (size_t lane = 0; lane < {k_min}; ++lane) {{"));
         self.indent += 1;
         self.line("const size_t idx = cur + lane;");
         for p in self.data_inputs.clone() {
@@ -1122,9 +1311,15 @@ impl<'a> CppEmitter<'a> {
                 self.line(&format!("{pname} = in[idx].{pname};"));
             }
         }
-        // Evaluate pre_seq_comb_nodes reading `pipe_ring_id[lane]`!
         let mut ring_override = HashMap::new();
-        ring_override.insert(id, format!("pipe_ring_{id}[lane]"));
+        for isl in &islands {
+            let ring_idx = if isl.depth.is_power_of_two() {
+                format!("((_base_head_{} + lane) & {}U)", isl.id, isl.depth - 1)
+            } else {
+                format!("((_base_head_{} + lane) % {}U)", isl.id, isl.depth)
+            };
+            ring_override.insert(isl.id, format!("pipe_ring_{}[{ring_idx}]", isl.id));
+        }
         let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
         let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
         let mut written = Vec::new();
@@ -1147,16 +1342,18 @@ impl<'a> CppEmitter<'a> {
             };
             self.emit_comb_node(cnode, &scope, &dst_map)?;
         }
-        // Record pipeline inputs for this lane into `_xbuf_i[lane]`.
+        // Record pipeline inputs for every island for this lane.
         let capture_scope = ReadScope::Member {
             overrides: &local_wires,
             ring_elem_overrides: &ring_override,
         };
-        for (i, &sig) in isl.input_signals.iter().enumerate() {
-            let expr = self.read_sig(sig, &capture_scope);
-            self.line(&format!("_xbuf_{i}[lane] = {expr};"));
+        for isl in &islands {
+            for (i, &sig) in isl.input_signals.iter().enumerate() {
+                let expr = self.read_sig(sig, &capture_scope);
+                self.line(&format!("_xbuf_{}_{i}[lane] = {expr};", isl.id));
+            }
         }
-        // Snapshot shadow regs and update stateful FSM regs.
+        // Snapshot shadow regs and update stateful FSM regs (if any).
         let mut read_overrides = local_wires;
         for &r in &dom.needs_shadow_regs {
             let w = self.flat.signal(r).width;
@@ -1176,10 +1373,24 @@ impl<'a> CppEmitter<'a> {
         self.emit_stmts(&dom.stateful_reset_seq_stmts, &read_scope, &reg_dsts)?;
         self.emit_stmts(&dom.stateful_unreset_seq_stmts, &read_scope, &reg_dsts)?;
 
-        // For `lane < depth - 1`, post-posedge pipeline output is ALREADY sitting in `pipe_ring_id[lane + 1]`!
-        self.line(&format!("if (lane + 1 < {depth}) {{"));
+        // For `lane < k_min - 1`, post-posedge pipeline outputs for ALL islands are already pre-buffered!
+        self.line(&format!("if (lane + 1 < {k_min}) {{"));
         self.indent += 1;
-        self.line(&format!("pipe_head_{id} = static_cast<uint32_t>(lane + 1);"));
+        for isl in &islands {
+            let next_idx = if isl.depth.is_power_of_two() {
+                format!(
+                    "static_cast<uint32_t>((_base_head_{} + lane + 1) & {}U)",
+                    isl.id,
+                    isl.depth - 1
+                )
+            } else {
+                format!(
+                    "static_cast<uint32_t>((_base_head_{} + lane + 1) % {}U)",
+                    isl.id, isl.depth
+                )
+            };
+            self.line(&format!("pipe_head_{} = {next_idx};", isl.id));
+        }
         self.line("eval_comb();");
         for p in self.data_outputs.clone() {
             let pname = cpp_ident(&p.name);
@@ -1195,39 +1406,68 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
         self.blank();
 
-        // Phase 2: Vectorized evaluation of the fused pipeline across all `depth` lanes!
-        self.line("#if defined(__clang__)");
-        self.line("#pragma clang loop vectorize(enable) interleave(enable)");
-        self.line("#elif defined(__GNUC__)");
-        self.line("#pragma GCC ivdep");
-        self.line("#endif");
-        self.line(&format!("for (size_t lane = 0; lane < {depth}; ++lane) {{"));
-        self.indent += 1;
-        let args: Vec<String> = (0..isl.input_signals.len())
-            .map(|i| format!("_xbuf_{i}[lane]"))
-            .collect();
-        self.line(&format!(
-            "pipe_ring_{id}[lane] = eval_pipe_{id}({});",
-            args.join(", ")
-        ));
-        self.indent -= 1;
-        self.line("}");
-        self.line(&format!("pipe_head_{id} = 0;"));
+        // Phase 2: Vectorized evaluation of every fused pipeline island across all `k_min` lanes!
+        for isl in &islands {
+            let id = isl.id;
+            let eval_fn = if isl.invalid_guard.is_some() {
+                format!("eval_pipe_{id}_raw")
+            } else {
+                format!("eval_pipe_{id}")
+            };
+            self.line("#if defined(__clang__)");
+            self.line("#pragma clang loop vectorize(enable) interleave(enable)");
+            self.line("#elif defined(__GNUC__)");
+            self.line("#pragma GCC ivdep");
+            self.line("#endif");
+            self.line(&format!("for (size_t lane = 0; lane < {k_min}; ++lane) {{"));
+            self.indent += 1;
+            let args: Vec<String> = (0..isl.input_signals.len())
+                .map(|i| format!("_xbuf_{id}_{i}[lane]"))
+                .collect();
+            self.line(&format!(
+                "_outbuf_{id}[lane] = {eval_fn}({});",
+                args.join(", ")
+            ));
+            self.indent -= 1;
+            self.line("}");
+            self.line(&format!("for (size_t lane = 0; lane < {k_min}; ++lane) {{"));
+            self.indent += 1;
+            let dst_idx = if isl.depth.is_power_of_two() {
+                format!("((_base_head_{id} + lane) & {}U)", isl.depth - 1)
+            } else {
+                format!("((_base_head_{id} + lane) % {}U)", isl.depth)
+            };
+            self.line(&format!("pipe_ring_{id}[{dst_idx}] = _outbuf_{id}[lane];"));
+            self.indent -= 1;
+            self.line("}");
+            let adv_idx = if isl.depth.is_power_of_two() {
+                format!(
+                    "static_cast<uint32_t>((_base_head_{id} + {k_min}) & {}U)",
+                    isl.depth - 1
+                )
+            } else {
+                format!(
+                    "static_cast<uint32_t>((_base_head_{id} + {k_min}) % {}U)",
+                    isl.depth
+                )
+            };
+            self.line(&format!("pipe_head_{id} = {adv_idx};"));
+        }
         self.line("eval_comb();");
         for p in self.data_outputs.clone() {
             let pname = cpp_ident(&p.name);
             if soa {
-                self.line(&format!("out_{pname}[cur + {}] = {pname};", depth - 1));
+                self.line(&format!("out_{pname}[cur + {}] = {pname};", k_min - 1));
             } else {
-                self.line(&format!("out[cur + {}].{pname} = {pname};", depth - 1));
+                self.line(&format!("out[cur + {}].{pname} = {pname};", k_min - 1));
             }
         }
-        self.line(&format!("cur += {depth};"));
+        self.line(&format!("cur += {k_min};"));
         self.indent -= 1;
         self.line("}");
         self.blank();
 
-        // Trailing `< depth` scalar cycles.
+        // Trailing `< k_min` scalar cycles.
         self.line("while (cur < n) {");
         self.indent += 1;
         for p in self.data_inputs.clone() {
@@ -1344,6 +1584,39 @@ impl<'a> CppEmitter<'a> {
                 } => {
                     let sw = scrutinee.width();
                     let sc = self.emit_expr(scrutinee, read_scope)?;
+                    // Fast branchless ternary lowering for 1-bit 2-arm `match` (e.g. `Option(T)`):
+                    // enables clean AVX2 `vpblendvb` vectorization inside `eval_pipe_k_raw`!
+                    if sw == 1
+                        && items.len() == 2
+                        && default.is_empty()
+                        && items[0].patterns.len() == 1
+                        && items[1].patterns.len() == 1
+                        && items[0].stmts.len() == 1
+                        && items[1].stmts.len() == 1
+                        && let (
+                            Stmt::Assign {
+                                lhs: LValue::Whole { signal: s0 },
+                                rhs: r0,
+                            },
+                            Stmt::Assign {
+                                lhs: LValue::Whole { signal: s1 },
+                                rhs: r1,
+                            },
+                        ) = (&items[0].stmts[0], &items[1].stmts[0])
+                        && s0 == s1
+                    {
+                        let sig = FlatSigId(s0.0);
+                        let dst_w = self.flat.signal(sig).width;
+                        if dst_w > 0
+                            && let Some(dst) = dst_map.get(&sig)
+                        {
+                            let p0 = items[0].patterns[0].as_u64().unwrap_or(0);
+                            let v0 = mask_expr(&self.emit_expr(r0, read_scope)?, r0.width(), dst_w);
+                            let v1 = mask_expr(&self.emit_expr(r1, read_scope)?, r1.width(), dst_w);
+                            self.line(&format!("{dst} = (({sc}) == {p0}ULL) ? ({v0}) : ({v1});"));
+                            continue;
+                        }
+                    }
                     if sw <= 64 {
                         self.line(&format!("switch ({sc}) {{"));
                         self.indent += 1;

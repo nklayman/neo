@@ -494,10 +494,7 @@ module HybridClosedLoop(clk: Clock(reset: sync)) {
     assert_eq!(report.eliminated_regs, 7);
     assert_eq!(
         report.batch_strategies[0].1,
-        BatchStrategy::ClosedLoopSuperStep {
-            island_id: 0,
-            depth: 8
-        }
+        BatchStrategy::ClosedLoopSuperStep { k_min: 8 }
     );
 
     let harness = r#"
@@ -798,4 +795,283 @@ int main() {
         harness,
     );
     assert!(out.contains("OK reset_wide_pipe"), "{out}");
+}
+
+#[test]
+fn equiv_option_valid_guarded_pipeline_against_verilator() {
+    // 16-stage Option(Int(32)) pipeline: exercises formally proved InvalidGuard short-circuiting
+    // across all-invalid (with garbage payload bits!), sparse (1-2/8), and dense (3-8/8 AVX2) chunks!
+    let src = r#"
+module OptMixStage(k: UInt, t: Timing)
+where k < 64 {
+  input req(t): Option(Int(32));
+  output reg resp(t + 1): Option(Int(32));
+} {
+  seq t.clock {
+    logic c(t): Int(32) = ((k * 0x9e3779b9 + 0x1234567) % 0x100000000).toInt(32);
+    resp = match req {
+      Valid(x) => .Valid(((x + c) ^ ((x << 5#5) | (x >> 27#5))) + (x << 2#5)),
+      Invalid => .Invalid,
+    };
+  }
+}
+
+@top
+module OptPipe16(t: Timing) {
+  input req(t): Option(Int(32));
+  output resp(t + 16): Option(Int(32));
+} {
+  mod s0 = OptMixStage(0, t);
+  mod s1 = OptMixStage(1, t + 1);
+  mod s2 = OptMixStage(2, t + 2);
+  mod s3 = OptMixStage(3, t + 3);
+  mod s4 = OptMixStage(4, t + 4);
+  mod s5 = OptMixStage(5, t + 5);
+  mod s6 = OptMixStage(6, t + 6);
+  mod s7 = OptMixStage(7, t + 7);
+  mod s8 = OptMixStage(8, t + 8);
+  mod s9 = OptMixStage(9, t + 9);
+  mod s10 = OptMixStage(10, t + 10);
+  mod s11 = OptMixStage(11, t + 11);
+  mod s12 = OptMixStage(12, t + 12);
+  mod s13 = OptMixStage(13, t + 13);
+  mod s14 = OptMixStage(14, t + 14);
+  mod s15 = OptMixStage(15, t + 15);
+  assign {
+    s0.req = req;
+    s1.req = s0.resp; s2.req = s1.resp; s3.req = s2.resp; s4.req = s3.resp;
+    s5.req = s4.resp; s6.req = s5.resp; s7.req = s6.resp; s8.req = s7.resp;
+    s9.req = s8.resp; s10.req = s9.resp; s11.req = s10.resp; s12.req = s11.resp;
+    s13.req = s12.resp; s14.req = s13.resp; s15.req = s14.resp;
+    resp = s15.resp;
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.invalid_guarded_islands, 1);
+    assert_eq!(report.max_fused_depth, 16);
+    assert_eq!(report.eliminated_regs, 15);
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::OpenLoopVectorized {
+            island_id: 0,
+            depth: 16
+        }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VOptPipe16.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t rng64(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  constexpr size_t N = 2048;
+  VOptPipe16 vtop;
+  FusedSim fused, batch_soa;
+  RefSim ref;
+
+  std::vector<uint64_t> reqs(N), vout(N), bout(N);
+  uint64_t rng = 0x7766554433221100ULL;
+  // Mix all regimes:
+  // [0..256): all-invalid WITH non-zero garbage payload bits!
+  // [256..768): ~10% sparse valid
+  // [768..1280): ~50% random valid
+  // [1280..2048): 100% dense valid
+  for (size_t i = 0; i < N; ++i) {
+    uint64_t payload = rng64(rng) & 0xFFFFFFFFULL;
+    uint64_t valid = 0;
+    if (i < 256) valid = 0;
+    else if (i < 768) valid = ((rng64(rng) % 10) == 0) ? 1 : 0;
+    else if (i < 1280) valid = rng64(rng) & 1;
+    else valid = 1;
+    reqs[i] = (payload << 1) | valid;
+  }
+
+  for (size_t i = 0; i < N; ++i) {
+    vtop.req = reqs[i];
+    vtop.t_clk = 0; vtop.eval();
+    vtop.t_clk = 1; vtop.eval();
+    vout[i] = vtop.resp;
+
+    fused.req = reqs[i]; fused.step();
+    ref.req = reqs[i]; ref.step();
+    if (fused.resp != vout[i] || ref.resp != vout[i]) {
+      std::fprintf(stderr, "opt scalar mismatch at %zu: v=%llx f=%llx r=%llx\n",
+                   i, (unsigned long long)vout[i], (unsigned long long)fused.resp,
+                   (unsigned long long)ref.resp);
+      return 1;
+    }
+  }
+
+  // Test adaptive 8-lane chunked SoA batch with misaligned splits!
+  batch_soa.step_batch_soa(reqs.data(), bout.data(), 11);
+  batch_soa.step_batch_soa(reqs.data() + 11, bout.data() + 11, 613);
+  batch_soa.step_batch_soa(reqs.data() + 624, bout.data() + 624, N - 624);
+  for (size_t i = 0; i < N; ++i) {
+    if (bout[i] != vout[i]) {
+      std::fprintf(stderr, "opt batch mismatch at %zu: v=%llx b=%llx\n",
+                   i, (unsigned long long)vout[i], (unsigned long long)bout[i]);
+      return 1;
+    }
+  }
+  std::printf("OK option_valid_guarded (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+    let out = run_verilator_compare("opt_guard", "OptPipe16", &sv, &fused_hpp, &ref_hpp, harness);
+    assert!(out.contains("OK option_valid_guarded"), "{out}");
+}
+
+#[test]
+fn equiv_multitap_split_pipeline_superstep_against_verilator() {
+    // 12-stage SingleCycle pipeline with an intermediate tap at stage 4 AND final output at stage 12,
+    // BOTH feeding back into a Dynamic(clk) accumulator FSM!
+    // Automatically splits into 2 fused islands (depth 4 + depth 8) and super-steps at k_min = 4!
+    let src = r#"
+module Stage(k: UInt, t: Timing)
+where k < 64 {
+  input x(t): Int(32);
+  output reg y(t + 1): Int(32);
+} {
+  seq t.clock {
+    logic c(t): Int(32) = (k * 0x1234567 + 9).toInt(32);
+    y = ((x + c) ^ (x >> 4#5)) + (x << 3#5);
+  }
+}
+
+module MultiTapPipe12(t: Timing) {
+  input x(t): Int(32);
+  output early(t + 4): Int(32);
+  output late(t + 12): Int(32);
+} {
+  mod s0 = Stage(0, t);
+  mod s1 = Stage(1, t + 1);
+  mod s2 = Stage(2, t + 2);
+  mod s3 = Stage(3, t + 3);
+  mod s4 = Stage(4, t + 4);
+  mod s5 = Stage(5, t + 5);
+  mod s6 = Stage(6, t + 6);
+  mod s7 = Stage(7, t + 7);
+  mod s8 = Stage(8, t + 8);
+  mod s9 = Stage(9, t + 9);
+  mod s10 = Stage(10, t + 10);
+  mod s11 = Stage(11, t + 11);
+  assign {
+    s0.x = x; s1.x = s0.y; s2.x = s1.y; s3.x = s2.y;
+    early = s3.y;
+    s4.x = s3.y; s5.x = s4.y; s6.x = s5.y; s7.x = s6.y;
+    s8.x = s7.y; s9.x = s8.y; s10.x = s9.y; s11.x = s10.y;
+    late = s11.y;
+  }
+}
+
+@top
+module MultiTapClosedLoop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(32);
+  output acc_out(Dynamic(clk)): Int(32);
+  output early_out(Dynamic(clk)): Int(32);
+  output late_out(Dynamic(clk)): Int(32);
+} {
+  reg acc(Dynamic(clk)): Int(32) = 0#32;
+  mod pipe = MultiTapPipe12(Dynamic(clk));
+
+  assign pipe.x = acc ^ din;
+  assign acc_out = acc;
+  assign early_out = pipe.early;
+  assign late_out = pipe.late;
+
+  seq clk {
+    acc = (acc + pipe.early) ^ (pipe.late + din);
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 2);
+    assert_eq!(report.max_fused_depth, 8);
+    assert_eq!(report.eliminated_regs, 10); // 3 in island 0 + 7 in island 1!
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::ClosedLoopSuperStep { k_min: 4 }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VMultiTapClosedLoop.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint32_t rng32(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s);
+}
+
+int main() {
+  constexpr size_t N = 2048;
+  VMultiTapClosedLoop vtop;
+  FusedSim fused, batch_sim;
+  RefSim ref;
+
+  std::vector<uint32_t> din(N), vacc(N), vearly(N), vlate(N);
+  std::vector<uint32_t> bacc(N), bearly(N), blate(N);
+  uint64_t rng = 0x3141592653589793ULL;
+  for (size_t i = 0; i < N; ++i) din[i] = rng32(rng);
+
+  // Sync reset for 3 cycles
+  for (size_t r = 0; r < 3; ++r) {
+    vtop.clk_rst = 1; vtop.din = din[r];
+    vtop.clk = 0; vtop.eval(); vtop.clk = 1; vtop.eval();
+    fused.clk_rst = 1; fused.din = din[r]; fused.step_checked();
+    ref.clk_rst = 1; ref.din = din[r]; ref.step_checked();
+    batch_sim.clk_rst = 1; batch_sim.din = din[r]; batch_sim.step_checked();
+  }
+  vtop.clk_rst = 0; fused.clk_rst = 0; ref.clk_rst = 0; batch_sim.clk_rst = 0;
+
+  for (size_t i = 0; i < N; ++i) {
+    vtop.din = din[i];
+    vtop.clk = 0; vtop.eval(); vtop.clk = 1; vtop.eval();
+    vacc[i] = vtop.acc_out; vearly[i] = vtop.early_out; vlate[i] = vtop.late_out;
+
+    fused.din = din[i]; fused.step();
+    ref.din = din[i]; ref.step();
+    if (fused.acc_out != vacc[i] || fused.early_out != vearly[i] || fused.late_out != vlate[i] ||
+        ref.acc_out != vacc[i] || ref.early_out != vearly[i] || ref.late_out != vlate[i]) {
+      std::fprintf(stderr, "multitap scalar mismatch at %zu\n", i);
+      return 1;
+    }
+  }
+
+  // Test multi-island 4-lane super-step across misaligned chunks (3, 17, N-20)!
+  batch_sim.step_batch_soa(din.data(), bacc.data(), bearly.data(), blate.data(), 3);
+  batch_sim.step_batch_soa(din.data() + 3, bacc.data() + 3, bearly.data() + 3, blate.data() + 3, 17);
+  batch_sim.step_batch_soa(din.data() + 20, bacc.data() + 20, bearly.data() + 20, blate.data() + 20, N - 20);
+  for (size_t i = 0; i < N; ++i) {
+    if (bacc[i] != vacc[i] || bearly[i] != vearly[i] || blate[i] != vlate[i]) {
+      std::fprintf(stderr, "multitap superstep mismatch at %zu: v=(%u,%u,%u) b=(%u,%u,%u)\n",
+                   i, vacc[i], vearly[i], vlate[i], bacc[i], bearly[i], blate[i]);
+      return 1;
+    }
+  }
+
+  std::printf("OK multitap_split_superstep (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "multitap",
+        "MultiTapClosedLoop",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK multitap_split_superstep"), "{out}");
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use neo_ir::{ClockEdge, Expr, LValue, PortDir, SignalKind, Stmt};
+use neo_ir::{BitConst, ClockEdge, Expr, HwType, LValue, PortDir, SignalKind, Stmt, fold_const_expr};
 
 use crate::SimError;
 use crate::flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
@@ -38,6 +38,22 @@ pub struct PipelineStage {
     pub reset_stmts: Vec<Stmt>,
 }
 
+/// Formally verified input tag short-circuit for a [`PipelineIsland`].
+///
+/// Proved via abstract interpretation over all stages of the island: whenever
+/// `input_signals[input_idx]` has its low `tag_width` bits equal to `invalid_tag`
+/// (e.g., `Option::Invalid` with tag `0`), every output register in `output_regs`
+/// is guaranteed to equal `output_consts[slot]` regardless of payload bits!
+#[derive(Debug, Clone)]
+pub struct InvalidGuard {
+    pub input_idx: usize,
+    pub input_sig: FlatSigId,
+    pub tag_width: u32,
+    pub invalid_tag: u64,
+    /// Constant output values matching `PipelineIsland::output_regs` 1-to-1.
+    pub output_consts: Vec<BitConst>,
+}
+
 /// A formally verified, pure feed-forward `SingleCycle` pipeline island eligible for
 /// stage fusion (temporal collapse) and time-parallel SIMD batching.
 #[derive(Debug, Clone)]
@@ -60,6 +76,8 @@ pub struct PipelineIsland {
     pub internal_regs: Vec<FlatSigId>,
     /// All combinational nodes exclusively owned by internal stages (no external consumers).
     pub owned_comb_nodes: HashSet<CombNode>,
+    /// Optional statically-proved `Option(T)` / tagged-union invalid-token short-circuit.
+    pub invalid_guard: Option<InvalidGuard>,
 }
 
 /// Execution strategy for a clock domain's `step_batch_<clk>` kernel.
@@ -69,9 +87,10 @@ pub enum BatchStrategy {
     /// with all island inputs coming from top-level input ports and a clean set of domain outputs:
     /// enables a pure vectorizable map loop `out[i + L - 1] = eval_pipe(in[i])`.
     OpenLoopVectorized { island_id: usize, depth: usize },
-    /// One fused pipeline of depth `depth` coupled with stateful `Dynamic` registers:
-    /// enables a `depth`-lane super-step (run stateful FSM `depth` cycles, then SIMD-eval pipeline).
-    ClosedLoopSuperStep { island_id: usize, depth: usize },
+    /// One or more fused pipeline islands (coupled with stateful `Dynamic` registers or split
+    /// across intermediate taps): enables a `k_min`-lane super-step where `k_min = min(depth)`
+    /// across all fused islands on this clock!
+    ClosedLoopSuperStep { k_min: usize },
     /// Standard tight batched loop (hoisted reset, zero convergence overhead).
     StandardLoop,
 }
@@ -591,6 +610,13 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 all_owned_comb_nodes.extend(owned_comb_nodes.iter().copied());
                                 fused_reg_set.extend(all_island_regs);
 
+                                let invalid_guard = prove_invalid_guard(
+                                    &input_signals,
+                                    &output_regs,
+                                    &stages,
+                                    flat,
+                                );
+
                                 fused_islands.push(PipelineIsland {
                                     id: island_id,
                                     clock: clk_id,
@@ -604,6 +630,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                     output_regs,
                                     internal_regs,
                                     owned_comb_nodes,
+                                    invalid_guard,
                                 });
                             }
                         }
@@ -737,14 +764,18 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                 } else {
                     BatchStrategy::StandardLoop
                 }
-            } else if !stateful_regs.is_empty() && flat.clocks.len() == 1 && isl.depth >= 2 {
+            } else if flat.clocks.len() == 1 && isl.depth >= 2 {
                 // Closed-loop hybrid: stateful FSM + pure SingleCycle pipeline of depth L >= 2!
-                // Because all internal regs of `isl` have zero external consumers, the
-                // minimum feedback tap latency through `isl` is strictly `isl.depth`!
-                BatchStrategy::ClosedLoopSuperStep {
-                    island_id: isl.id,
-                    depth: isl.depth,
-                }
+                BatchStrategy::ClosedLoopSuperStep { k_min: isl.depth }
+            } else {
+                BatchStrategy::StandardLoop
+            }
+        } else if !fused_islands.is_empty() && flat.clocks.len() == 1 {
+            // Multiple fused islands (e.g., multi-tap split pipeline or parallel pipelines + FSM):
+            // super-step at `k_min = min(island.depth)` across all islands on this clock!
+            let k_min = fused_islands.iter().map(|i| i.depth).min().unwrap_or(0);
+            if k_min >= 2 {
+                BatchStrategy::ClosedLoopSuperStep { k_min }
             } else {
                 BatchStrategy::StandardLoop
             }
@@ -1247,5 +1278,400 @@ pub fn collect_expr_sigs(expr: &Expr, out: &mut HashSet<FlatSigId>) {
                 }
             }
         }
+    }
+}
+
+/// Abstract bit-vector value used to formally prove `Option(T)` / tagged-union
+/// invalid-token short-circuiting across a [`PipelineIsland`].
+#[derive(Debug, Clone)]
+enum AbsVal {
+    /// Every bit is known to equal this exact 2-state constant.
+    Const(BitConst),
+    /// Only the low `tag_width` bits `[tag_width - 1 : 0]` are known to equal `tag_val`;
+    /// upper payload bits are arbitrary/unknown.
+    KnownLowTag { tag_width: u32, tag_val: u64 },
+    /// Value is unknown.
+    Unknown,
+}
+
+/// Attempts to formally prove that whenever an `Option(T)` / tagged-union input has a
+/// payload-less tag (such as `Option::Invalid` = 0), every output register of the pipeline
+/// island evaluates to a compile-time constant independent of all payload bits and other inputs.
+fn prove_invalid_guard(
+    input_signals: &[FlatSigId],
+    output_regs: &[FlatSigId],
+    stages: &[PipelineStage],
+    flat: &FlatDesign,
+) -> Option<InvalidGuard> {
+    if output_regs.is_empty() {
+        return None;
+    }
+
+    for (input_idx, &in_sig) in input_signals.iter().enumerate() {
+        let HwType::Union {
+            tag_width,
+            variants,
+            ..
+        } = &flat.signal(in_sig).hw_type
+        else {
+            continue;
+        };
+        if *tag_width == 0 || *tag_width > 8 {
+            continue;
+        }
+        // Look for a payload-less variant (preferring tag 0 / `Invalid` for `Option(T)`).
+        let mut candidates: Vec<u64> = variants
+            .iter()
+            .filter(|v| v.payload.is_none())
+            .map(|v| v.tag)
+            .collect();
+        candidates.sort_unstable();
+
+        for invalid_tag in candidates {
+            let mut env: HashMap<FlatSigId, AbsVal> = HashMap::new();
+            env.insert(
+                in_sig,
+                AbsVal::KnownLowTag {
+                    tag_width: *tag_width,
+                    tag_val: invalid_tag,
+                },
+            );
+
+            for stage in stages {
+                // Evaluate this stage's combinational nodes into `env`.
+                for &cnode in &stage.comb_nodes {
+                    match cnode {
+                        CombNode::Assign(ai) => {
+                            let a = &flat.assigns[ai];
+                            let val = abs_eval_expr(&a.rhs, &env);
+                            abs_write_lvalue(&a.lhs, val, &mut env, flat);
+                        }
+                        CombNode::CombBlock(bi) => {
+                            let cb = &flat.comb_blocks[bi];
+                            let mut next = env.clone();
+                            abs_exec_stmts(&cb.stmts, &env, &mut next, flat);
+                            env = next;
+                        }
+                    }
+                }
+                // Evaluate this stage's seq_stmts into a fresh stage-output map, then merge.
+                let mut stage_out: HashMap<FlatSigId, AbsVal> = HashMap::new();
+                for &r in &stage.regs {
+                    stage_out.insert(r, AbsVal::Unknown);
+                }
+                abs_exec_stmts(&stage.seq_stmts, &env, &mut stage_out, flat);
+                for (r, v) in stage_out {
+                    env.insert(r, v);
+                }
+            }
+
+            // Check whether every output register is proved to be an exact constant!
+            let mut output_consts = Vec::with_capacity(output_regs.len());
+            let mut all_const = true;
+            for &oreg in output_regs {
+                match env.get(&oreg) {
+                    Some(AbsVal::Const(c)) => output_consts.push(c.clone()),
+                    _ => {
+                        all_const = false;
+                        break;
+                    }
+                }
+            }
+            if all_const {
+                return Some(InvalidGuard {
+                    input_idx,
+                    input_sig: in_sig,
+                    tag_width: *tag_width,
+                    invalid_tag,
+                    output_consts,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn abs_exec_assign(
+    lhs: &LValue,
+    rhs: &Expr,
+    read_env: &HashMap<FlatSigId, AbsVal>,
+    write_env: &mut HashMap<FlatSigId, AbsVal>,
+    flat: &FlatDesign,
+) {
+    let val = abs_eval_expr(rhs, read_env);
+    abs_write_lvalue(lhs, val, write_env, flat);
+}
+
+fn abs_write_lvalue(
+    lhs: &LValue,
+    val: AbsVal,
+    write_env: &mut HashMap<FlatSigId, AbsVal>,
+    flat: &FlatDesign,
+) {
+    let sig = FlatSigId(lhs.signal().0);
+    let dst_w = flat.signal(sig).width;
+    match *lhs {
+        LValue::Whole { .. } => {
+            write_env.insert(sig, val);
+        }
+        LValue::Slice { lo, width, .. } => {
+            if lo == 0 && width == dst_w {
+                write_env.insert(sig, val);
+            } else if let (Some(AbsVal::Const(old)), AbsVal::Const(rhs_c)) =
+                (write_env.get(&sig), &val)
+            {
+                let spliced = splice_bit_const(old, lo, width, rhs_c);
+                write_env.insert(sig, AbsVal::Const(spliced));
+            } else if lo == 0
+                && width <= 8
+                && let AbsVal::Const(rhs_c) = &val
+                && let Some(tag_val) = rhs_c.as_u64()
+            {
+                write_env.insert(
+                    sig,
+                    AbsVal::KnownLowTag {
+                        tag_width: width,
+                        tag_val,
+                    },
+                );
+            } else {
+                write_env.insert(sig, AbsVal::Unknown);
+            }
+        }
+    }
+}
+
+fn abs_exec_stmts(
+    stmts: &[Stmt],
+    read_env: &HashMap<FlatSigId, AbsVal>,
+    write_env: &mut HashMap<FlatSigId, AbsVal>,
+    flat: &FlatDesign,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, rhs } => abs_exec_assign(lhs, rhs, read_env, write_env, flat),
+            Stmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => match abs_eval_expr(cond, read_env) {
+                AbsVal::Const(c) => {
+                    let is_true = c.bits.bytes().any(|b| b == b'1');
+                    if is_true {
+                        abs_exec_stmts(then_stmts, read_env, write_env, flat);
+                    } else {
+                        abs_exec_stmts(else_stmts, read_env, write_env, flat);
+                    }
+                }
+                _ => {
+                    let mut ws = HashSet::new();
+                    let mut dummy = HashSet::new();
+                    collect_stmt_sig_io(then_stmts, &mut ws, &mut dummy);
+                    collect_stmt_sig_io(else_stmts, &mut ws, &mut dummy);
+                    for s in ws {
+                        write_env.insert(s, AbsVal::Unknown);
+                    }
+                }
+            },
+            Stmt::Case {
+                scrutinee,
+                items,
+                default,
+                ..
+            } => match abs_eval_expr(scrutinee, read_env) {
+                AbsVal::Const(c) => {
+                    if let Some(matched) = items.iter().find(|it| it.patterns.iter().any(|p| p == &c))
+                    {
+                        abs_exec_stmts(&matched.stmts, read_env, write_env, flat);
+                    } else {
+                        abs_exec_stmts(default, read_env, write_env, flat);
+                    }
+                }
+                _ => {
+                    let mut ws = HashSet::new();
+                    let mut dummy = HashSet::new();
+                    for it in items {
+                        collect_stmt_sig_io(&it.stmts, &mut ws, &mut dummy);
+                    }
+                    collect_stmt_sig_io(default, &mut ws, &mut dummy);
+                    for s in ws {
+                        write_env.insert(s, AbsVal::Unknown);
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn abs_eval_expr(expr: &Expr, env: &HashMap<FlatSigId, AbsVal>) -> AbsVal {
+    match expr {
+        Expr::Const(c) => AbsVal::Const(c.clone()),
+        Expr::Signal { id, .. } => env.get(&FlatSigId(id.0)).cloned().unwrap_or(AbsVal::Unknown),
+        Expr::Slice { operand, hi, lo } => match abs_eval_expr(operand, env) {
+            AbsVal::Const(c) => {
+                let sw = hi.saturating_sub(*lo).saturating_add(1);
+                let len = c.bits.len();
+                let mut bits = String::with_capacity(sw as usize);
+                for bit_idx in (*lo..=*hi).rev() {
+                    let ch = if (bit_idx as usize) < len {
+                        c.bits.as_bytes()[len - 1 - (bit_idx as usize)] as char
+                    } else {
+                        '0'
+                    };
+                    bits.push(ch);
+                }
+                AbsVal::Const(BitConst { width: sw, bits })
+            }
+            AbsVal::KnownLowTag { tag_width, tag_val } if *hi < tag_width => {
+                let sw = hi - lo + 1;
+                let v = (tag_val >> *lo) & ((1u64 << sw) - 1);
+                AbsVal::Const(BitConst::from_u64(v, sw))
+            }
+            _ => AbsVal::Unknown,
+        },
+        Expr::Mux {
+            cond,
+            then_val,
+            else_val,
+            ..
+        } => match abs_eval_expr(cond, env) {
+            AbsVal::Const(c) => {
+                if c.bits.bytes().any(|b| b == b'1') {
+                    abs_eval_expr(then_val, env)
+                } else {
+                    abs_eval_expr(else_val, env)
+                }
+            }
+            _ => AbsVal::Unknown,
+        },
+        Expr::Concat { parts, width } => {
+            let mut const_parts = Vec::with_capacity(parts.len());
+            let mut all_const = true;
+            for p in parts {
+                match abs_eval_expr(p, env) {
+                    AbsVal::Const(c) => const_parts.push(Expr::Const(c)),
+                    _ => {
+                        all_const = false;
+                        break;
+                    }
+                }
+            }
+            if all_const {
+                fold_const_expr(&Expr::Concat {
+                    parts: const_parts,
+                    width: *width,
+                })
+                .map_or(AbsVal::Unknown, AbsVal::Const)
+            } else if let Some(last) = parts.last()
+                && let AbsVal::Const(c) = abs_eval_expr(last, env)
+                && c.width <= 8
+                && let Some(tag_val) = c.as_u64()
+            {
+                AbsVal::KnownLowTag {
+                    tag_width: c.width,
+                    tag_val,
+                }
+            } else {
+                AbsVal::Unknown
+            }
+        }
+        Expr::Unary { op, operand, width } => match abs_eval_expr(operand, env) {
+            AbsVal::Const(c) => fold_const_expr(&Expr::Unary {
+                op: *op,
+                operand: Box::new(Expr::Const(c)),
+                width: *width,
+            })
+            .map_or(AbsVal::Unknown, AbsVal::Const),
+            _ => AbsVal::Unknown,
+        },
+        Expr::Binary {
+            op,
+            lhs,
+            rhs,
+            width,
+        } => match (abs_eval_expr(lhs, env), abs_eval_expr(rhs, env)) {
+            (AbsVal::Const(a), AbsVal::Const(b)) => fold_const_expr(&Expr::Binary {
+                op: *op,
+                lhs: Box::new(Expr::Const(a)),
+                rhs: Box::new(Expr::Const(b)),
+                width: *width,
+            })
+            .map_or(AbsVal::Unknown, AbsVal::Const),
+            _ => AbsVal::Unknown,
+        },
+        Expr::ZeroExtend { operand, width } => match abs_eval_expr(operand, env) {
+            AbsVal::Const(c) => fold_const_expr(&Expr::ZeroExtend {
+                operand: Box::new(Expr::Const(c)),
+                width: *width,
+            })
+            .map_or(AbsVal::Unknown, AbsVal::Const),
+            _ => AbsVal::Unknown,
+        },
+        Expr::SignExtend { operand, width } => match abs_eval_expr(operand, env) {
+            AbsVal::Const(c) => fold_const_expr(&Expr::SignExtend {
+                operand: Box::new(Expr::Const(c)),
+                width: *width,
+            })
+            .map_or(AbsVal::Unknown, AbsVal::Const),
+            _ => AbsVal::Unknown,
+        },
+        Expr::Repeat {
+            operand,
+            count,
+            width,
+        } => match abs_eval_expr(operand, env) {
+            AbsVal::Const(c) => fold_const_expr(&Expr::Repeat {
+                operand: Box::new(Expr::Const(c)),
+                count: *count,
+                width: *width,
+            })
+            .map_or(AbsVal::Unknown, AbsVal::Const),
+            _ => AbsVal::Unknown,
+        },
+        Expr::Select {
+            index,
+            elements,
+            default_zero,
+            width,
+        } => match abs_eval_expr(index, env) {
+            AbsVal::Const(idx_c) => {
+                if let Some(i) = idx_c.as_u64().map(|v| v as usize) {
+                    if let Some(el) = elements.get(i) {
+                        abs_eval_expr(el, env)
+                    } else if *default_zero {
+                        AbsVal::Const(BitConst::zero(*width))
+                    } else if let Some(last) = elements.last() {
+                        abs_eval_expr(last, env)
+                    } else {
+                        AbsVal::Const(BitConst::zero(*width))
+                    }
+                } else {
+                    AbsVal::Unknown
+                }
+            }
+            _ => AbsVal::Unknown,
+        },
+    }
+}
+
+fn splice_bit_const(old: &BitConst, lo: u32, width: u32, rhs: &BitConst) -> BitConst {
+    let mut chars: Vec<char> = old.bits.chars().collect();
+    let total = chars.len();
+    let rchars: Vec<char> = rhs.bits.chars().collect();
+    let rlen = rchars.len();
+    for i in 0..width {
+        let dst_bit = (lo + i) as usize;
+        if dst_bit < total {
+            let ch = if (i as usize) < rlen {
+                rchars[rlen - 1 - (i as usize)]
+            } else {
+                '0'
+            };
+            chars[total - 1 - dst_bit] = ch;
+        }
+    }
+    BitConst {
+        width: old.width,
+        bits: chars.into_iter().collect(),
     }
 }
