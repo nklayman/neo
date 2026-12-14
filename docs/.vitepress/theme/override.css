@@ -202,6 +202,46 @@
   display: none;
 }
 
+/* Home page: simulation highlight metrics */
+.neo-sim-stats {
+  display: grid;
+  gap: 24px 36px;
+  margin: 24px 0 28px;
+}
+
+.neo-sim-stat {
+  min-width: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+.neo-sim-metric {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--vp-c-brand-1);
+}
+
+.vp-doc .neo-sim-stat p {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+}
+
+.vp-doc .neo-sim-footnote p {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+
+@media (min-width: 768px) {
+  .neo-sim-stats {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
 /* Home page: "Learn more" links */
 .neo-learn-grid {
   display: grid;

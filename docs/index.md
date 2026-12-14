@@ -36,8 +36,8 @@ features:
     details: Types are values you can pass as parameters. Build generic structs, tagged unions, and interfaces, and reuse logic with functions.
     link: /guide/modules
     linkText: Language guide
-  - title: Simulation and testing built in
-    details: Simulate with a compiled C++ model, write tests in Rust, and debug waveforms in VS Code that keep your types.
+  - title: Fast native simulation built in
+    details: Compile directly to standalone C++20 that outperforms Verilator, write typed tests in Rust, and inspect waveforms in VS Code that keep your types.
     link: /guide/simulation-and-testing
     linkText: Simulation and testing
 ---
@@ -201,9 +201,46 @@ error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `
 </div>
 </div>
 
-## Waveforms that keep your types
+## Fast native simulation, with typed waveforms
 
-Neo's simulator records enum names, struct fields, and union variants instead of raw bits. This is the waveform viewer from Neo's VS Code extension. Click a cycle and the values appear in your code, just as they do in the editor. [Read the simulation and testing guide](/guide/simulation-and-testing).
+Because Neo knows every clock domain, reset policy, and pipeline stage at compile time, `neo-sim` compiles designs directly to standalone C++20 headers—separating clock domains, hoisting resets out of the hot loop, fusing verified feed-forward pipelines, and skipping idle `Option(T)` lanes. Pair it with type-safe Rust tests (`neo-test`) and interactive VS Code waveforms that keep enum names, struct fields, and union variants intact. [Read the simulation and testing guide](/guide/simulation-and-testing).
+
+<div class="neo-sim-stats">
+<div class="neo-sim-stat">
+<div class="neo-sim-metric">1.1×–1.6× faster</div>
+
+than Verilator on Neo's out-of-order CPU (4–32 ROB slots, GCC 13 and Clang 22), with **2×–4.7× shorter build times**.
+
+</div>
+<div class="neo-sim-stat">
+<div class="neo-sim-metric">Up to 41× faster</div>
+
+on fused pipelines with AVX2 batching and valid-guarded `Option(T)` skipping, while matching Verilator bit-for-bit from cycle 0.
+
+</div>
+<div class="neo-sim-stat">
+<div class="neo-sim-metric">Zero raw-bit hunting</div>
+
+Record `.neowave` or `.vcd` traces, step forward and backward in VS Code, and view live decoded values inline on your Neo code.
+
+</div>
+</div>
+
+| Design | Verilator | `neo-sim` | Speedup | Build speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Out-of-order CPU (8 ROB slots, GCC 13) | 2.65 Mcyc/s | **4.00 Mcyc/s** | **1.51×** | **3.8×** (1.89 s vs 7.16 s) |
+| Out-of-order CPU (16 ROB slots, Clang 22) | 1.87 Mcyc/s | **2.64 Mcyc/s** | **1.41×** | **3.4×** (2.65 s vs 8.89 s) |
+| 2-stage ALU pipeline (`alu_pipeline.neo`) | 17.9 Mcyc/s | **102.2 Mcyc/s** | **5.7×** | **34×** (0.21 s vs 7.31 s) |
+| 8-stage fused pipeline (`OpenLoopVectorized`) | 26.3 Mcyc/s | **829.4 Mcyc/s** | **31.5×** | **34×** (0.21 s vs 7.22 s) |
+| 16-stage `Option` pipeline (10% bursty) | 18.2 Mcyc/s | **757.5 Mcyc/s** | **41.5×** | **13.5×** (0.52 s vs 7.08 s) |
+
+<div class="neo-sim-footnote">
+
+Medians of 9 rotating-order trials compiled with identical `-O3 -std=c++20 -march=native -DNDEBUG` flags and verified cycle-by-cycle against Icarus or Verilator. See the [processor benchmarks](/guide/processor#benchmark-simulation-speed) for the full ROB 4–32 tables and reproduction commands.
+
+</div>
+
+Click a cycle below to inspect typed waveforms and inline values, just as they appear in Neo's VS Code extension.
 
 <div class="neo-wide neo-sim">
 <NeoSimShowcase />
