@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useData } from 'vitepress'
 import { neowaveToVcd, parseNeoWave } from '../../../vscode-extension/src/hw_type_decode'
 import {
@@ -15,17 +15,12 @@ import { data as viewerHtml } from './waveViewer.data.mts'
 
 // Hosts the VS Code extension's own waveform viewer, and shows the values it
 // reports beside the source using the extension's own matching rules.
-const props = defineProps<{
-  /** Shows the viewer's full toolbar, plus type hovers and a download (used in the guide). */
-  detailed?: boolean
-}>()
-
 const { isDark } = useData()
 
 const activeDemoId = ref(SIM_SHOWCASE_DEMOS[0].id)
 const codePaneTab = ref<'neo' | 'rust'>('neo')
 const failureTriggered = ref(false)
-const hoveredLine = ref<SourceLineMeta | null>(null)
+const hoveredLine = shallowRef<SourceLineMeta | null>(null)
 
 const viewer = ref<HTMLIFrameElement | null>(null)
 const viewerReady = ref(false)
@@ -35,6 +30,7 @@ const values = ref<SignalInlineValue[]>([])
 const currentDemo = computed(
   () => SIM_SHOWCASE_DEMOS.find((d) => d.id === activeDemoId.value) ?? SIM_SHOWCASE_DEMOS[0],
 )
+const hoverLines = computed(() => currentDemo.value.neoLines.filter(line => line.lspHover))
 const trace = computed(() => parseNeoWave(currentDemo.value.neowave))
 
 const annotations = computed(() => {
@@ -64,7 +60,7 @@ function postTheme() {
 
 function openTrace(view: WaveViewOptions) {
   const { header, frames } = trace.value
-  post({ type: 'loadWave', header, frames, view: { ...view, compact: !props.detailed } })
+  post({ type: 'loadWave', header, frames, view })
 }
 
 function openDemo() {
@@ -128,7 +124,7 @@ function downloadNeoWave() {
 </script>
 
 <template>
-  <div class="sim-showcase" :class="{ detailed }">
+  <div class="sim-showcase">
     <div class="showcase-card">
       <div class="top-bar">
         <div class="tabs" role="group" aria-label="Example design">
@@ -144,7 +140,7 @@ function downloadNeoWave() {
           </button>
         </div>
 
-        <button v-if="detailed" type="button" class="ctrl-btn" @click="downloadNeoWave">
+        <button type="button" class="ctrl-btn" @click="downloadNeoWave">
           Download .neowave
         </button>
       </div>
@@ -179,7 +175,7 @@ function downloadNeoWave() {
                   :key="idx"
                   class="code-line"
                   :class="{
-                    'has-hover': detailed && line.lspHover,
+                    'has-hover': line.lspHover,
                     'is-failing': isFailing(idx),
                   }"
                   @mouseenter="line.lspHover ? (hoveredLine = line) : null"
@@ -195,15 +191,20 @@ function downloadNeoWave() {
                 </div>
               </div>
             </div>
-            <div class="pane-footer">
-              <template v-if="detailed && hoveredLine?.lspHover">
-                <code>{{ hoveredLine.lspHover.signature }}</code>
-                <span>{{ hoveredLine.lspHover.detail }}</span>
-              </template>
-              <span v-else>
+            <div class="pane-footer source-footer">
+              <div
+                v-for="line in hoverLines"
+                :key="line.code"
+                class="source-detail"
+                :class="{ inactive: hoveredLine !== line }"
+              >
+                <code>{{ line.lspHover?.signature }}</code>
+                <span>{{ line.lspHover?.detail }}</span>
+              </div>
+              <span :class="{ inactive: hoveredLine?.lspHover }">
                 The highlighted values are a real editor feature: Neo's VS Code extension shows them
                 in your source as you move through a waveform or live simulation.
-                <template v-if="detailed">Hover a declaration to see its type and timing.</template>
+                Hover a declaration to see its type and timing.
               </span>
             </div>
           </template>
@@ -444,6 +445,29 @@ function downloadNeoWave() {
   border-top: 1px solid var(--vp-c-divider);
   font-size: 14px;
   color: var(--vp-c-text-2);
+}
+
+/* Share one grid cell so the tallest wrapped detail reserves space even when hidden. */
+.source-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.source-footer > * {
+  grid-area: 1 / 1;
+}
+
+.source-footer .inactive {
+  visibility: hidden;
+}
+
+.source-detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
 }
 
 .panic-output {

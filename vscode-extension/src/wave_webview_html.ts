@@ -90,6 +90,10 @@ ${embed?.css ?? ''}
     padding: 6px 10px; border-bottom: 1px solid var(--border);
     background: var(--header-bg);
   }
+  .toolbar + .toolbar { background: var(--bg); }
+  #btnExportVcd { margin-left: auto; }
+  #btnZoomOut { margin-left: 8px; }
+  #guide { position: absolute; inset-block: 0; border-left: 1px dashed var(--muted); pointer-events: none; }
   .toolbar .title {
     font-weight: 600; margin-right: 6px; font-family: var(--mono);
   }
@@ -183,7 +187,7 @@ ${embed?.css ?? ''}
     justify-content: space-between; flex-shrink: 0;
   }
   .sig-list {
-    flex: 1; overflow-y: auto; overflow-x: hidden;
+    flex: 1; overflow: clip; position: relative;
   }
   .sig-row {
     height: 28px; display: flex; align-items: center; padding: 0 6px;
@@ -228,77 +232,27 @@ ${embed?.css ?? ''}
   .timeline-scroll {
     flex: 1; overflow: auto; position: relative;
   }
-  .timeline-inner {
-    position: relative;
+  .timeline-pane { position: relative; }
+  #plot { position: absolute; inset: 0; pointer-events: none; }
+  #timelineScroll { cursor: crosshair; }
+  .sig-row { position: absolute; width: 100%; }
+  .sig-pane { position: relative; min-width: 0; max-width: 62%; }
+  #splitter { position: absolute; right: 0; inset-block: 0; width: 5px; cursor: col-resize; }
+  #splitter:hover { background: var(--accent); }
+  .hide-row { background: none; border: none; cursor: pointer; color: var(--muted); opacity: .55; }
+  .hide-row:hover { opacity: 1; color: var(--fg); }
+  #card {
+    position: fixed; z-index: 10; pointer-events: none; padding: 10px 13px;
+    max-width: min(380px, 95vw); max-height: 92vh; overflow: hidden;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    box-shadow: 0 5px 22px #0003; font: 12px/1.6 var(--mono);
+    white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted);
   }
-  .ruler-row {
-    position: sticky; top: 0; z-index: 5; height: 28px;
-    background: var(--header-bg); border-bottom: 1px solid var(--border);
-    display: flex; align-items: stretch;
-  }
-  .ruler-cell {
-    flex-shrink: 0; border-right: 1px solid rgba(128,128,128,0.18);
-    display: flex; align-items: center; justify-content: center;
-    font-family: var(--mono); font-size: 10.5px; color: var(--muted);
-    cursor: pointer; user-select: none;
-  }
-  .ruler-cell.cursor {
-    background: rgba(55, 148, 255, 0.28); color: var(--fg); font-weight: 700;
-  }
-  .ruler-cell.rst {
-    border-bottom: 2px solid #ef4444;
-  }
-  .wave-row {
-    height: 28px; position: relative;
-    border-bottom: 1px solid rgba(128,128,128,0.12);
-    display: flex; align-items: center;
-  }
-  .wave-row.scope-wave-row {
-    background: rgba(128,128,128,0.04);
-  }
-  .wave-cell {
-    position: absolute; top: 3px; height: 22px;
-    line-height: 20px; padding: 0 6px;
-    font-family: var(--mono); font-size: 11px;
-    border-radius: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    border: 1px solid rgba(128,128,128,0.35);
-    cursor: pointer; user-select: none;
-  }
-  .wave-cell.scalar { background: rgba(56, 189, 248, 0.13); border-color: rgba(56, 189, 248, 0.45); }
-  .wave-cell.bit-0 {
-    top: 18px; height: 6px; border: none; border-bottom: 2px solid #38bdf8;
-    border-radius: 0; background: transparent; padding: 0;
-  }
-  .wave-cell.bit-1 {
-    top: 4px; height: 20px; border: none; border-top: 2px solid #4ade80;
-    border-left: 1px solid rgba(74, 222, 128, 0.5);
-    border-radius: 0; background: rgba(74, 222, 128, 0.14); padding: 0 3px; font-size: 9.5px;
-    color: #4ade80;
-  }
-  .wave-cell.bubble {
-    background: repeating-linear-gradient(
-      -45deg,
-      rgba(128,128,128,0.06),
-      rgba(128,128,128,0.06) 4px,
-      rgba(128,128,128,0.14) 4px,
-      rgba(128,128,128,0.14) 8px
-    );
-    border-style: dashed; border-color: rgba(128,128,128,0.32);
-    color: var(--muted); font-style: italic;
-  }
-  .wave-cell.tag-0 { background: rgba(59, 130, 246, 0.18); border-color: rgba(59, 130, 246, 0.6); }
-  .wave-cell.tag-1 { background: rgba(34, 197, 94, 0.18); border-color: rgba(34, 197, 94, 0.6); }
-  .wave-cell.tag-2 { background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.6); }
-  .wave-cell.tag-3 { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.6); }
-  .wave-cell.tag-4 { background: rgba(236, 72, 153, 0.18); border-color: rgba(236, 72, 153, 0.6); }
-  .wave-cell.tag-5 { background: rgba(20, 184, 166, 0.18); border-color: rgba(20, 184, 166, 0.6); }
-  .wave-cell.empty-align {
-    background: transparent; border: 1px dotted rgba(128,128,128,0.2); color: var(--muted);
-  }
-  .cursor-line {
-    position: absolute; top: 0; bottom: 0;
-    background: var(--accent); opacity: 0.16; pointer-events: none; z-index: 6;
-  }
+  #card strong, #card b { display: block; color: var(--fg); }
+  #card b { color: var(--accent); font-size: 14px; margin: 4px 0; }
+  #jump { width: 76px; color: var(--fg); background: var(--input-bg); border: 1px solid var(--border); }
+  .toolbar label { display: flex; align-items: center; gap: 3px; }
+  body.compact .optional { display: none; }
   .statusbar {
     height: 24px; padding: 0 10px; border-top: 1px solid var(--border);
     background: var(--header-bg); display: flex; align-items: center; gap: 14px;
@@ -334,19 +288,34 @@ ${embed?.css ?? ''}
     <button id="btnFwd" title="Time-travel forward 1 cycle (Right Arrow)">Fwd ▶</button>
     ` : ''}
     <span class="sep"></span>
-    <button id="btnAlign" title="Shift SingleCycle(offset) pipeline stages left by -offset so each transaction aligns vertically">Align Pipeline</button>
+    <button id="btnAlign" title="Line up signals from the same transaction in one column. For example, a stage with offset +2 shows its cycle 7 value at cycle 5. Turn off to see the original timing.">Align Pipeline</button>
     <select id="radixSel" class="optional" title="Numeric radix">
       <option value="auto">Radix: Auto</option>
       <option value="dec">Dec</option>
       <option value="hex">Hex</option>
       <option value="bin">Bin</option>
     </select>
-    <input type="text" id="filterInput" class="optional" placeholder="Filter signals…" />
-    <button id="btnZoomOut" class="optional" title="Zoom out">−</button>
-    <button id="btnZoomIn" class="optional" title="Zoom in">+</button>
     <span class="sep optional"></span>
     ${mode === 'live' ? `<button id="btnSaveWave" title="Save session as .neowave">Save .neowave</button>` : ''}
     <button id="btnExportVcd" class="optional" title="Export standard IEEE-1364 .vcd">Export .vcd</button>
+  </div>
+  <div class="toolbar optional">
+    <input type="text" id="filterInput" class="optional" placeholder="Filter signals…" />
+    <select class="optional" id="kind" title="Signal visibility">
+      <option value="">All kinds</option><option value="PortInput">Inputs</option>
+      <option value="PortOutput">Outputs</option><option value="Reg">Registers</option><option value="Wire">Wires</option>
+    </select>
+    <button class="optional" id="restore" title="Clear filters and restore hidden rows">Show all</button>
+    <button id="btnZoomOut" class="optional" title="Zoom out">−</button>
+    <button id="btnZoomIn" class="optional" title="Zoom in">+</button>
+    <button class="optional" id="fit" title="Fit entire trace to width">Fit</button>
+    <label class="optional">Go to <input id="jump" type="number" min="0" placeholder="Cycle" title="Enter cycle and press Enter"></label>
+    <select class="optional" id="density" title="Row height">
+      <option value="22">Dense</option><option value="32" selected>Normal</option><option value="46">Tall</option>
+    </select>
+    <label class="optional"><input type="checkbox" id="grid" checked>Grid</label>
+    <label class="optional"><input type="checkbox" id="labels" checked>Labels</label>
+    ${mode === 'live' ? '<button id="inputsToggle">Inputs</button>' : ''}
   </div>
   <div class="error-banner" id="errBanner"></div>
   <div class="main">
@@ -366,8 +335,12 @@ ${embed?.css ?? ''}
           <span id="cursorColLabel">@ c=0</span>
         </div>
         <div class="sig-list" id="sigList"></div>
+        <div id="splitter" class="optional"></div>
       </div>
       <div class="timeline-pane">
+        <canvas id="plot"></canvas>
+        <div id="guide" hidden></div>
+        <div id="card" role="tooltip" hidden></div>
         <div class="timeline-scroll" id="timelineScroll">
           <div class="timeline-inner" id="timelineInner"></div>
         </div>
@@ -376,7 +349,7 @@ ${embed?.css ?? ''}
   </div>
   <div class="statusbar optional">
     <span id="statusCounts">0 signals · 0 cycles</span>
-    <span class="status-detail" id="statusDetail">Click any cycle to scrub &amp; update inline .neo overlays</span>
+    <span class="status-detail" id="statusDetail">Click to inspect · Ctrl + wheel to zoom · ← → to step · × to hide a row</span>
   </div>
 </div>
 
@@ -647,14 +620,45 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     else { el.style.display = 'block'; el.textContent = msg; }
   }
 
+  // File traces are delta encoded. Live mode retains editable snapshots for time travel.
+  let changes = [];
+  let resets = [];
+  function upperBound(list, cycle) {
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (list[mid] <= cycle) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  function valueAt(id, c) {
+    if (MODE === 'live') return timeline[c][id] || '0';
+    const track = changes[id];
+    return track.values[upperBound(track.cycles, c) - 1] || '0';
+  }
+
   function applyFrames(newFrames, resetAll) {
     const nSigs = header ? header.signals.length : 0;
     if (resetAll) {
       frames = [];
       timeline = [];
+      changes = Array.from({length: nSigs}, () => ({ cycles: [], values: [] }));
+      resets = [];
     }
     for (const f of newFrames) {
-      const prev = timeline.length > 0 ? [...timeline[timeline.length - 1]] : new Array(nSigs).fill('0');
+      if (f.rst) resets.push(frames.length);
+      if (MODE === 'viewer') {
+        for (const [id, hex] of f.d) {
+          const track = changes[id];
+          if (!track || track.values.at(-1) === hex) continue;
+          track.cycles.push(frames.length);
+          track.values.push(hex);
+        }
+        frames.push({ c: f.c, rst: Boolean(f.rst) });
+        continue;
+      }
+      const prev = frames.length > 0 ? [...timeline[frames.length - 1]] : new Array(nSigs).fill('0');
       for (const [sid, hex] of f.d) {
         if (sid >= 0 && sid < nSigs) prev[sid] = hex;
       }
@@ -698,8 +702,10 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
       const kids = getSchemaChildren(ty);
       for (const k of kids) {
         const key = sigRowKey + ':' + path.concat(k.key).join('/');
+        if (hidden.has(key)) continue;
         rows.push({
           rowKind: 'field',
+          fullPath: sigRowKey.slice(4).split('/').concat(path, k.key).join('.'),
           key, sig, path: path.concat(k.key), depth,
           label: k.label, hwType: k.hwType, kind: 'Field',
           timingOffset: sig.timing && sig.timing.kind === 'SingleCycle' ? (sig.timing.offset || 0) : 0,
@@ -718,6 +724,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
         if (!sig) continue;
         if (!forceShowAll && !sigMatchesFilter(ssig, scopePath)) continue;
         const key = 'sig:' + scopePath.concat(ssig.name).join('/');
+        if (hidden.has(key) || (kind && kind !== ssig.kind)) continue;
         const fullPath = scopePath.length > 0 ? scopePath.join('.') + '.' + ssig.name : ssig.name;
         rows.push({
           rowKind: 'signal',
@@ -740,7 +747,8 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
         );
         if (!forceShowAll && !scopeMatchesFilter(child, childPath)) continue;
         const scopeKey = 'scope:' + childPath.join('/');
-        const isCollapsed = !q && collapsedScopes.has(scopeKey);
+        if (hidden.has(scopeKey)) continue;
+        const isCollapsed = !kind && !q && collapsedScopes.has(scopeKey);
         const modLabel = child.source_module && child.source_module !== child.module
           ? child.source_module + ' (' + child.module + ')'
           : child.module;
@@ -755,8 +763,10 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
           expandable: true,
           collapsed: isCollapsed
         });
+        const beforeChildren = rows.length;
         if (!isCollapsed) {
           pushScopeContents(child, childPath, depth + 1, forceShowAll || Boolean(childSelfMatches));
+          if (kind && rows.length === beforeChildren) rows.pop();
         }
       }
     }
@@ -767,10 +777,10 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
 
   function decodeRowAt(row, cycleIdx) {
     const effCycle = alignPipeline ? cycleIdx + row.timingOffset : cycleIdx;
-    if (effCycle < 0 || effCycle >= timeline.length) {
+    if (effCycle < 0 || effCycle >= frames.length) {
       return { missing: true, summary: '·', isBubble: true, kind: 'bits', width: 0 };
     }
-    const hex = timeline[effCycle][row.sig.id] || '0';
+    const hex = valueAt(row.sig.id, effCycle);
     let cur = decodeBig(hexToBig(hex), row.sig.hw_type, radix);
     for (const step of row.path) {
       if (cur.isBubble || !cur.children || cur.children.length === 0) {
@@ -786,7 +796,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
   }
 
   function notifyHostCursor() {
-    if (!header || !header.hierarchy || timeline.length === 0) return;
+    if (!header || !header.hierarchy || frames.length === 0) return;
     const vals = [];
     function collectScope(scope, scopePath) {
       const sourceModule = scope.source_module || scope.module;
@@ -795,7 +805,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
         if (!sig) continue;
         const offset = (alignPipeline && sig.timing && sig.timing.kind === 'SingleCycle') ? (sig.timing.offset || 0) : 0;
         const idx = cursor + offset;
-        if (idx < 0 || idx >= timeline.length) {
+        if (idx < 0 || idx >= frames.length) {
           vals.push({
             name: ssig.name,
             module: sourceModule,
@@ -805,7 +815,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
             kind: ssig.kind
           });
         } else {
-          const d = decodeBig(hexToBig(timeline[idx][sig.id] || '0'), sig.hw_type, radix);
+          const d = decodeBig(hexToBig(valueAt(sig.id, idx)), sig.hw_type, radix);
           vals.push({
             name: ssig.name,
             module: sourceModule,
@@ -824,9 +834,16 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     vscode.postMessage({ type: 'cursorChanged', cycle: cursor, values: vals });
   }
 
+  const scroll = $('timelineScroll'), canvas = $('plot'), card = $('card');
+  const ctx = canvas.getContext('2d');
+  const hidden = new Set();
+  let rows = [], kind = '', fitting = false, rowH = 32;
+  let namesKey = '', lastCursor = '', pending = false;
+  const rulerH = 28;
+
   function render() {
     if (!header) return;
-    const nCycles = timeline.length;
+    const nCycles = frames.length;
     if (cursor >= nCycles && nCycles > 0) cursor = nCycles - 1;
     if (cursor < 0) cursor = 0;
 
@@ -840,13 +857,38 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
       $('btnFwd').disabled = cursor >= nCycles - 1;
     }
 
-    const rows = buildRows();
+    rows = buildRows();
+    const selected = rows.find(row => row.key === selectedRowKey);
+    $('statusDetail').textContent = selected?.sig
+      ? selected.fullPath + ' · ' + shortTypeName(selected.hwType) + ' = ' + decodeRowAt(selected, cursor).summary
+      : 'Click to inspect · Ctrl + wheel to zoom · ← → to step · × to hide a row';
+    namesKey = '';
+    layout();
+    const key = [cursor, radix, alignPipeline, frames.length].join('/');
+    if (lastCursor !== key) notifyHostCursor();
+    lastCursor = key;
+  }
+
+  function drawNames(first, end) {
 
     // 1. Signal list pane
     const sigList = $('sigList');
     sigList.innerHTML = '';
-    for (const row of rows) {
+    if (!rows.length) sigList.textContent = 'No visible signals';
+    for (let i = first; i < end; i++) {
+      const row = rows[i];
       const div = document.createElement('div');
+      div.style.top = (i * rowH - scroll.scrollTop) + 'px';
+      div.style.height = rowH + 'px';
+      const hide = document.createElement('button');
+      hide.className = 'hide-row optional';
+      hide.textContent = '×';
+      hide.title = 'Hide ' + row.fullPath;
+      hide.onclick = ev => {
+        ev.stopPropagation();
+        hidden.add(row.key);
+        render();
+      };
       if (row.rowKind === 'scope') {
         div.className = 'sig-row scope-row' + (row.key === selectedRowKey ? ' selected' : '');
         div.style.paddingLeft = (6 + row.depth * 14) + 'px';
@@ -874,9 +916,9 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
           if (collapsedScopes.has(row.key)) collapsedScopes.delete(row.key);
           else collapsedScopes.add(row.key);
           selectedRowKey = row.key;
-          $('statusDetail').textContent = 'module instance ' + row.fullPath + ' : ' + row.modLabel;
           render();
         });
+        div.appendChild(hide);
         sigList.appendChild(div);
         continue;
       }
@@ -910,8 +952,8 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
         sb.textContent = (row.timingOffset >= 0 ? '+' : '') + row.timingOffset;
         nm.appendChild(sb);
       }
-      const displayPath = row.fullPath || row.label;
-      nm.title = displayPath + ' : ' + shortTypeName(row.hwType);
+      nm.onmousemove = ev => showValue(ev, row, cursor);
+      nm.onmouseleave = dismissCard;
       div.appendChild(nm);
 
       const dec = decodeRowAt(row, cursor);
@@ -923,109 +965,304 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
 
       div.addEventListener('click', () => {
         selectedRowKey = row.key;
-        $('statusDetail').textContent = displayPath + ' : ' + shortTypeName(row.hwType) + ' = ' + dec.summary;
         render();
       });
+      div.appendChild(hide);
       sigList.appendChild(div);
     }
 
-    // 2. Timeline pane
-    const totalW = Math.max(1, nCycles) * cellW;
-    const inner = $('timelineInner');
-    inner.style.width = totalW + 'px';
-    inner.innerHTML = '';
+  }
 
-    // Ruler
-    const ruler = document.createElement('div');
-    ruler.className = 'ruler-row';
-    ruler.style.width = totalW + 'px';
-    for (let c = 0; c < nCycles; c++) {
-      const cell = document.createElement('div');
-      cell.className = 'ruler-cell' + (c === cursor ? ' cursor' : '') + (frames[c]?.rst ? ' rst' : '');
-      cell.style.width = cellW + 'px';
-      cell.textContent = String(frames[c]?.c ?? c) + (frames[c]?.rst ? ' R' : '');
-      cell.addEventListener('click', () => selectCycle(c));
-      ruler.appendChild(cell);
+  // Keep both the canvas and the native scrollbar within browser size limits.
+  function extent() { return Math.max(0, frames.length * cellW - scroll.clientWidth); }
+  function origin() {
+    return scroll.scrollLeft * extent() / Math.max(1, scroll.scrollWidth - scroll.clientWidth);
+  }
+  function pan(x) {
+    scroll.scrollLeft = x * (scroll.scrollWidth - scroll.clientWidth) / (extent() || 1);
+  }
+  function reveal() {
+    const x = (cursor + .5) * cellW;
+    if (x < origin() || x >= origin() + scroll.clientWidth) pan(x - scroll.clientWidth / 2);
+  }
+  function layout() {
+    const spacer = $('timelineInner');
+    rowH = compact ? 28 : Number($('density').value);
+    spacer.style.height = (rulerH + rows.length * rowH) + 'px';
+    if (fitting && frames.length) {
+      spacer.style.width = '1px';
+      cellW = Math.max(1, scroll.clientWidth) / frames.length;
     }
-    inner.appendChild(ruler);
+    spacer.style.width = Math.min(8000000, Math.round(frames.length * cellW)) + 'px';
+    $('fit').classList.toggle('active', fitting);
+    $('restore').textContent = hidden.size ? 'Show all (' + hidden.size + ')' : 'Show all';
+    $('jump').max = Math.max(0, frames.length - 1);
+    schedule();
+  }
+  function schedule() {
+    dismissCard();
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      if (header) paint();
+    });
+  }
 
-    // Wave rows with run-length coalescing for readable multi-cycle spans!
-    for (const row of rows) {
-      const rDiv = document.createElement('div');
-      if (row.rowKind === 'scope') {
-        rDiv.className = 'wave-row scope-wave-row';
-        rDiv.style.width = totalW + 'px';
-        inner.appendChild(rDiv);
+  function paint() {
+    const w = scroll.clientWidth, h = scroll.clientHeight;
+    const left = origin(), top = scroll.scrollTop;
+    const first = Math.floor(top / rowH);
+    const end = Math.min(rows.length, Math.ceil((top + h - rulerH) / rowH));
+    const key = [top, end, rowH].join('/');
+    if (key !== namesKey) {
+      drawNames(first, end);
+      namesKey = key;
+    }
+    const ratio = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+      canvas.width = Math.round(w * ratio);
+      canvas.height = Math.round(h * ratio);
+      canvas.style.width = w + 'px';
+      canvas.style.height = h + 'px';
+    }
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const style = getComputedStyle(document.body);
+    const color = name => style.getPropertyValue('--' + name).trim();
+    const fg = color('fg'), accent = color('accent'), muted = color('muted');
+    ctx.font = '11px ' + color('mono');
+    ctx.textBaseline = 'middle';
+    function rect(fill, x, y, width, height, opacity = 1) {
+      ctx.globalAlpha = opacity;
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, y, width, height);
+      ctx.globalAlpha = 1;
+    }
+    const start = Math.floor(left / cellW);
+    const stop = Math.min(frames.length, Math.ceil((left + w) / cellW));
+    const xAt = c => c * cellW - left;
+    const target = (24 + String(frames.length).length * 7) / cellW;
+    const unit = 10 ** Math.max(0, Math.floor(Math.log10(target)));
+    const stride = unit * [1, 2, 5, 10].find(n => n * unit >= target);
+    rect(fg, 0, 0, w, rulerH, .055);
+    rect(fg, 0, rulerH - 1, w, 1, .18);
+    for (let c = Math.ceil(start / stride) * stride; c < stop; c += stride) {
+      const x = Math.round(xAt(c));
+      rect(fg, x, 19, 1, $('grid').checked ? h : 8, .15);
+      ctx.fillStyle = muted;
+      ctx.fillText(String(frames[c].c ?? c), x + 5, 13);
+    }
+    for (let i = upperBound(resets, start - 1); resets[i] < stop;) {
+      const c = resets[i];
+      rect('#ef5350', xAt(c), 25, Math.max(2, cellW), 3);
+      i = upperBound(resets, c + Math.floor(1 / cellW));
+    }
+    const palette = ['#4495ef','#21b486','#aa76ed','#e79b27','#e770a8','#28b6ba'];
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, rulerH, w, Math.max(0, h - rulerH));
+    ctx.clip();
+    for (let i = first; i < end; i++) {
+      const row = rows[i], y = rulerH + i * rowH - top;
+      rect(fg, 0, y + rowH - 1, w, 1, .08);
+      if (row.key === selectedRowKey) rect(accent, 0, y, w, rowH, .09);
+      if (!row.sig) {
+        rect(fg, 0, y, w, rowH, .05);
         continue;
       }
-      rDiv.className = 'wave-row';
-      rDiv.style.width = totalW + 'px';
-
-      let c = 0;
-      while (c < nCycles) {
-        const d0 = decodeRowAt(row, c);
-        let span = 1;
-        while (c + span < nCycles) {
-          const dn = decodeRowAt(row, c + span);
-          if (dn.summary === d0.summary && Boolean(dn.missing) === Boolean(d0.missing) && Boolean(dn.isBubble) === Boolean(d0.isBubble)) {
-            span++;
-          } else {
-            break;
+      const offset = alignPipeline ? row.timingOffset : 0;
+      const track = changes[row.sig.id];
+      const high = y + 5, low = y + rowH - 5;
+      function runEnd(c) {
+        const source = c + offset;
+        if (source < 0) return -offset;
+        if (source >= frames.length) return stop;
+        if (MODE === 'viewer') {
+          return (track.cycles[upperBound(track.cycles, source)] ?? frames.length) - offset;
+        }
+        let next = c + 1;
+        const value = valueAt(row.sig.id, source);
+        while (next < stop && next + offset < frames.length && valueAt(row.sig.id, next + offset) === value) next++;
+        return next;
+      }
+      // Skip constant runs by index. Mark unresolved transitions at subpixel zoom.
+      for (let c = start; c < stop;) {
+        let next = runEnd(c);
+        const x = xAt(c);
+        if ((next - c) * cellW < 1) {
+          rect(accent, x, high, 1, low - high, .65);
+          c += Math.ceil(1 / cellW);
+          continue;
+        }
+        const d = decodeRowAt(row, c);
+        // Packed siblings can change without affecting this field. Merge their
+        // runs at cycle resolution, keeping overview work bounded by pixel count.
+        if (row.path.length && cellW >= 1) {
+          while (next < stop) {
+            const following = decodeRowAt(row, next);
+            if (following.rawHex !== d.rawHex || following.summary !== d.summary || following.missing !== d.missing) break;
+            next = runEnd(next);
           }
         }
-        const cell = document.createElement('div');
-        const is1Bit = !d0.missing && (d0.width === 1) && (d0.kind === 'bits' || d0.kind === 'clock');
-        let cls = 'wave-cell ';
-        if (d0.missing) cls += 'empty-align';
-        else if (d0.isBubble) cls += 'bubble';
-        else if (is1Bit) cls += (d0.summary === '1' ? 'bit-1' : 'bit-0');
-        else if (d0.tagIndex !== undefined) cls += 'tag-' + (d0.tagIndex % 6);
-        else cls += 'scalar';
-
-        cell.className = cls;
-        cell.style.left = (c * cellW + 1) + 'px';
-        cell.style.width = Math.max(4, span * cellW - 2) + 'px';
-        cell.textContent = is1Bit && d0.summary === '0' ? '' : d0.summary;
-        cell.title = row.label + ' @ c=' + c + (span > 1 ? '..' + (c + span - 1) : '') + ': ' + d0.summary;
-        const startC = c;
-        cell.addEventListener('click', ev => {
-          const rect = inner.getBoundingClientRect();
-          const clickC = Math.max(0, Math.min(nCycles - 1, Math.floor((ev.clientX - rect.left) / cellW)));
-          selectedRowKey = row.key;
-          selectCycle(clickC >= startC && clickC < startC + span ? clickC : startC);
-        });
-        rDiv.appendChild(cell);
-        c += span;
+        const right = xAt(Math.min(next, stop));
+        const width = right - x;
+        const ink = d.isBubble ? muted : palette[d.tagIndex === undefined ? (row.kind === 'PortOutput' ? 1 : 0) : d.tagIndex % 6];
+        if (!d.isBubble && d.width === 1 && (d.kind === 'bits' || d.kind === 'clock')) {
+          const on = d.summary === '1';
+          if (on) rect(ink, x, high, width, low - high, .14);
+          rect(ink, x, on ? high : low - 1, width, 1.6);
+          if (c > 0 && decodeRowAt(row, c - 1).summary !== d.summary) rect(ink, x, high, 1.4, low - high);
+        } else if (!d.missing) {
+          const bevel = Math.min(4, width / 3);
+          ctx.beginPath();
+          ctx.moveTo(x, y + rowH / 2);
+          ctx.lineTo(x + bevel, high);
+          ctx.lineTo(right - bevel, high);
+          ctx.lineTo(right, y + rowH / 2);
+          ctx.lineTo(right - bevel, low);
+          ctx.lineTo(x + bevel, low);
+          ctx.closePath();
+          ctx.fillStyle = ctx.strokeStyle = ink;
+          ctx.globalAlpha = .12;
+          ctx.fill();
+          ctx.globalAlpha = .8;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+          const tx = Math.max(0, x) + 7;
+          const limit = Math.floor((right - tx - 5) / 7);
+          if ($('labels').checked && limit > 0) {
+            ctx.fillStyle = d.isBubble ? muted : fg;
+            ctx.fillText(d.summary.length > limit ? d.summary.slice(0, limit - 1) + '…' : d.summary, tx, y + rowH / 2);
+          }
+        }
+        c = next;
       }
-      inner.appendChild(rDiv);
     }
-
-    // Selected cycle column
-    const curLine = document.createElement('div');
-    curLine.className = 'cursor-line';
-    curLine.style.left = cursor * cellW + 'px';
-    curLine.style.width = cellW + 'px';
-    inner.appendChild(curLine);
-
-    // Sync vertical scroll between signal list and timeline
-    const tlScroll = $('timelineScroll');
-    tlScroll.onscroll = () => { sigList.scrollTop = tlScroll.scrollTop; };
-    sigList.onscroll = () => { tlScroll.scrollTop = sigList.scrollTop; };
-
-    notifyHostCursor();
+    ctx.restore();
+    if (frames.length) {
+      rect(accent, xAt(cursor), 0, cellW, h, .11);
+      rect(accent, xAt(cursor), 0, 2, h);
+    }
   }
 
-  function fitCycles() {
-    if (!compact || timeline.length === 0) return;
-    cellW = Math.max(76, Math.floor($('timelineScroll').clientWidth / timeline.length));
+  function zoom(scale, x = scroll.clientWidth / 2) {
+    if (!frames.length) return;
+    const anchor = (origin() + x) / cellW;
+    const fitWidth = Math.max(1, scroll.clientWidth) / frames.length;
+    cellW = Math.max(Math.min(fitWidth, 12), Math.min(320, cellW * scale));
+    fitting = cellW === fitWidth;
+    layout();
+    pan(anchor * cellW - x);
   }
-  window.addEventListener('resize', () => {
-    if (compact && header) { fitCycles(); render(); }
-  });
+  $('btnZoomIn').onclick = () => zoom(1.5);
+  $('btnZoomOut').onclick = () => zoom(1 / 1.5);
+  $('fit').onclick = () => {
+    fitting = !fitting;
+    if (!fitting) cellW = 76;
+    layout();
+    reveal();
+  };
+  $('jump').onkeydown = ev => {
+    if (ev.key === 'Enter' && ev.target.checkValidity() && ev.target.value) selectCycle(ev.target.valueAsNumber);
+  };
+  $('grid').onchange = $('labels').onchange = schedule;
+  $('density').onchange = layout;
+  $('kind').onchange = ev => { kind = ev.target.value; render(); };
+  $('restore').onclick = () => {
+    hidden.clear();
+    kind = $('kind').value = filterText = $('filterInput').value = '';
+    collapsedScopes.clear();
+    render();
+  };
+  if (MODE === 'live') $('inputsToggle').onclick = () => {
+    const panel = document.querySelector('.inputs-panel');
+    panel.style.display = panel.style.display === 'none' ? '' : 'none';
+  };
+  $('splitter').onpointerdown = ev => ev.target.setPointerCapture(ev.pointerId);
+  $('splitter').onpointermove = ev => {
+    if (!ev.target.hasPointerCapture(ev.pointerId)) return;
+    const pane = ev.target.parentElement;
+    pane.style.width = Math.max(115, ev.clientX - pane.getBoundingClientRect().left) + 'px';
+  };
+  $('sigList').onwheel = ev => {
+    ev.preventDefault();
+    scroll.scrollTop += ev.deltaY * (ev.deltaMode ? rowH : 1);
+  };
+  scroll.onscroll = schedule;
+  scroll.onwheel = ev => {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    zoom(ev.deltaY < 0 ? 1.4 : 1 / 1.4, ev.clientX - scroll.getBoundingClientRect().left);
+  };
+  new ResizeObserver(layout).observe(scroll);
+  window.addEventListener('resize', schedule);
+  new MutationObserver(schedule).observe(document.documentElement, {attributes: true});
+  new MutationObserver(schedule).observe(document.body, {attributes: true});
+
+  function hit(ev) {
+    const box = scroll.getBoundingClientRect();
+    const y = ev.clientY - box.top;
+    const c = Math.floor((origin() + ev.clientX - box.left) / cellW);
+    const row = y < rulerH ? null : rows[Math.floor((y - rulerH + scroll.scrollTop) / rowH)];
+    return {row, c};
+  }
+  scroll.onclick = ev => {
+    const {row, c} = hit(ev);
+    if (!frames[c]) return;
+    if (row) selectedRowKey = row.key;
+    selectCycle(c);
+  };
+  function dismissCard() {
+    card.hidden = $('guide').hidden = true;
+  }
+  scroll.onmouseleave = dismissCard;
+  scroll.onmousemove = ev => {
+    const {row, c} = hit(ev);
+    if (!frames[c]) return dismissCard();
+    $('guide').hidden = false;
+    $('guide').style.left = (ev.clientX - scroll.getBoundingClientRect().left) + 'px';
+    if (!row?.sig) {
+      card.textContent = 'Cycle ' + c + (frames[c].rst ? ' · Reset' : '');
+      positionCard(ev);
+      return;
+    }
+    showValue(ev, row, c);
+  };
+  function showValue(ev, row, c) {
+    const d = decodeRowAt(row, c);
+    const source = c + (alignPipeline ? row.timingOffset : 0);
+    const name = document.createElement('strong');
+    name.textContent = row.fullPath;
+    const summary = document.createElement('b');
+    summary.textContent = d.missing ? 'Outside trace' : d.summary;
+    card.replaceChildren(name, row.kind + ' · ' + shortTypeName(row.hwType) + ' · ' + hwWidth(row.hwType) + ' bits\\n',
+      'Cycle ' + c + (source !== c ? ' → source ' + source : '') + (frames[source]?.rst ? ' · Reset' : ''), summary);
+    if (d.rawHex !== undefined) {
+      const raw = hexToBig(d.rawHex);
+      card.append('Hex  0x' + d.rawHex + '   Dec  ' + (d.kind === 'int' ? toSigned(raw, d.width) : raw) +
+        '\\nBin  ' + toBin(raw, d.width));
+    }
+    if (MODE === 'viewer' && !d.missing && !row.path.length) {
+      const ticks = changes[row.sig.id].cycles;
+      const index = upperBound(ticks, source);
+      const from = ticks[index - 1] ?? 0;
+      const until = ticks[index] ?? frames.length;
+      if (until - from > 1) card.append('\\nStable at source ' + from + '–' + (until - 1) + ' · ' + (until - from) + ' cycles');
+    }
+    if (c !== cursor) card.append('\\nAt cursor (' + cursor + ')  ' + decodeRowAt(row, cursor).summary);
+    positionCard(ev);
+  }
+  function positionCard(ev) {
+    card.hidden = false;
+    card.style.left = Math.max(4, ev.clientX + 16 + card.offsetWidth > innerWidth ? ev.clientX - card.offsetWidth - 12 : ev.clientX + 16) + 'px';
+    card.style.top = Math.max(4, Math.min(innerHeight - card.offsetHeight - 6, ev.clientY + 14)) + 'px';
+  }
 
   function selectCycle(c) {
-    if (c < 0 || c >= timeline.length) return;
+    if (c < 0 || c >= frames.length) return;
     cursor = c;
+    reveal();
     if (MODE === 'live') {
       vscode.postMessage({ type: 'goto', cycle: c });
     }
@@ -1233,8 +1470,6 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     filterText = ev.target.value;
     render();
   });
-  $('btnZoomIn').addEventListener('click', () => { cellW = Math.min(240, Math.round(cellW * 1.25)); render(); });
-  $('btnZoomOut').addEventListener('click', () => { cellW = Math.max(26, Math.round(cellW * 0.8)); render(); });
   $('btnExportVcd').addEventListener('click', () => vscode.postMessage({ type: 'exportVcd' }));
 
   if (MODE === 'live') {
@@ -1247,6 +1482,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
   }
 
   window.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') dismissCard();
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT')) return;
     if (ev.key === 'ArrowLeft') { ev.preventDefault(); selectCycle(cursor - 1); }
     else if (ev.key === 'ArrowRight') { ev.preventDefault(); selectCycle(cursor + 1); }
@@ -1263,6 +1499,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     }
     showError('');
     if (msg.type === 'loadWave') {
+      lastCursor = '';
       header = msg.header;
       applyFrames(msg.frames, true);
       const view = msg.view || {};
@@ -1273,9 +1510,14 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
       setAlign(false);
       compact = Boolean(view.compact);
       document.body.classList.toggle('compact', compact);
-      fitCycles();
+      fitting = compact;
+      cellW = 76;
+      hidden.clear();
+      scroll.scrollTop = scroll.scrollLeft = 0;
       render();
+      reveal();
     } else if (msg.type === 'liveInit') {
+      lastCursor = '';
       header = msg.header;
       inputsMeta = msg.inputs || [];
       inputState = {};
@@ -1286,21 +1528,23 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     } else if (msg.type === 'liveUpdateFrame') {
       // Current cycle updated in-place (combinational update after setInput)
       const c = msg.cycle;
-      if (c + 1 < timeline.length) {
-        timeline.length = c + 1;
-        frames.length = c + 1;
+      if (c + 1 < frames.length) {
+        timeline.length = frames.length = c + 1;
+        resets.length = upperBound(resets, frames.length - 1);
       }
       if (msg.values) {
         timeline[c] = msg.values;
       }
       cursor = c;
+      lastCursor = '';
       render();
     } else if (msg.type === 'liveAppendFrames') {
-      const startCycle = msg.frames.length > 0 ? msg.frames[0].c : timeline.length;
-      if (startCycle < timeline.length) {
-        timeline.length = startCycle;
-        frames.length = startCycle;
+      const startCycle = msg.frames.length > 0 ? msg.frames[0].c : frames.length;
+      if (startCycle < frames.length) {
+        timeline.length = frames.length = startCycle;
+        resets.length = upperBound(resets, frames.length - 1);
       }
+      lastCursor = '';
       applyFrames(msg.frames, false);
       cursor = msg.cycle;
       render();
@@ -1309,10 +1553,12 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
       if (sc) sc.scrollLeft = sc.scrollWidth;
     } else if (msg.type === 'liveGoto') {
       cursor = msg.cycle;
-      if (msg.values && cursor < timeline.length) {
+      if (msg.values && cursor < frames.length) {
         timeline[cursor] = msg.values;
       }
+      lastCursor = '';
       render();
+      reveal();
     }
   });
 
