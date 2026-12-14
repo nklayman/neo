@@ -328,3 +328,65 @@ fn explicit_builder_codegen_for_build_rs() {
     assert!(code.contains("pub struct AluResp"));
     assert!(code.contains("pub struct TopDut"));
 }
+
+mod native_ram {
+    neo_test::neo_dut!("../../examples/advanced/processor/tests/ram_test.neo");
+}
+
+#[test]
+fn native_byte_writes_and_registered_reads() {
+    let mut dut = native_ram::TopDut::builder().never_wave().build();
+    dut.set_ra(3)
+        .set_wa([3, 3])
+        .set_d([0xaabbccdd_u32 as i32, 0x11223344])
+        .set_en([0b1110, 0b0011])
+        .step();
+    // Registered read sees the old word, depth-one asynchronous read sees the new word.
+    assert_eq!((dut.q(), dut.single()), (0, 0xaabbcc00));
+    dut.set_en([0, 0]).step();
+    assert_eq!(dut.q(), 0xaabb3344);
+    dut.set_ra(6).set_wa([6, 7]).set_en([15, 15]).step();
+    assert_eq!((dut.q(), dut.single()), (0, 0xaabbccdd));
+    dut.set_ra(3).set_en([0, 0]).step();
+    assert_eq!(dut.q(), 0xaabb3344);
+}
+
+mod native_assertion {
+    neo_test::neo_dut!(
+        inline = r#"
+module Guard(clk: Clock) {
+  input ok(Dynamic(clk));
+} {
+  seq clk { assert(ok, "expected 100% ready"); }
+}
+@top module Top(clk: Clock(reset: sync, active: low)) {
+  input ready(Dynamic(clk));
+} {
+  mod check = Guard(clk);
+  assign check.ok = ready;
+}
+"#
+    );
+}
+
+#[test]
+fn clocked_assertion_panics_in_rust_and_replays_the_failure() {
+    let dir = TempDir::new("native_assertion");
+    let result = std::panic::catch_unwind(|| {
+        let mut dut = native_assertion::TopDut::builder()
+            .wave_on_failure()
+            .wave_dir(&dir.0)
+            .test_name("guard")
+            .build();
+        dut.reset(2).set_ready(true).step().set_ready(false).step();
+    });
+    let error = result.expect_err("expected a clocked assertion failure");
+    let message = error.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("cycle 4:") && message.contains("expected 100% ready"),
+        "{message}"
+    );
+    let trace = fs::read_to_string(dir.0.join("guard.neowave")).unwrap();
+    let (_, frames) = parse_neowave(&trace).unwrap();
+    assert_eq!(frames.len(), 5);
+}

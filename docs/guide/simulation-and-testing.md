@@ -15,6 +15,14 @@ Because Neo knows every signal's exact hardware type, clock domain, and `SingleC
 - **Valid-guarded `Option(T)` / tagged-union skipping**: when a fused pipeline's input is a tagged union with a provably side-effect-free empty variant (such as `.Invalid` or `.Idle`), batch stepping skips idle chunks and evaluates sparse lanes selectively.
 - **Cycle-accurate reference mode**: pass `--sim-no-fuse` (or `SimOptions { fuse_pipelines: false, .. }`) to keep every intermediate pipeline register and internal combinational wire visible for debugging and waveform capture.
 
+### RAM and clocked assertions
+
+The native simulator models [byte-enabled RAM](/language-reference/hardware-modules#memory). Synchronous reads sample the previous word before any write on that edge. Asynchronous reads follow the address. The debugger includes memory contents and synchronous read outputs in each snapshot, so long sessions with large memories can use substantial memory.
+
+The simulator evaluates [clocked assertions](/language-reference/verification#clocked-properties) before updating state, on the clock named by the enclosing `seq`. It skips checks during reset and in inactive branches. On failure, `neo sim` reports the Neo source location and message and exits with a nonzero status. Interactive stepping reports an error and keeps the last successful state. In `neo-test`, a clocked assertion triggers a Rust panic and follows the configured waveform replay policy.
+
+Clock domains with RAM or assertions use ordinary cycle-by-cycle stepping, including in batch mode. Other domains remain eligible for pipeline fusion. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) for a comparison against Icarus.
+
 ### Running a Quick Simulation from the CLI
 
 ```bash
@@ -74,7 +82,7 @@ The Neo VS Code extension (`vscode-extension/`) integrates `.neowave` viewing an
 - **Live Interactive Debugger (`Neo: Start Interactive Simulation`)**:
   - Click the play button in the `.neo` editor title bar (or run **Neo: Start Interactive Simulation** from the Command Palette) to spawn `neo sim <file.neo> --interactive`.
   - Edit inputs using auto-generated typed controls (variant dropdowns for `Enum`/`Union`/`Option`, labeled fields for `Struct`, signed decimal/hex/binary for `Int`/`Bits`).
-  - Step `+1`, `+10`, `Reset`, or **time-travel backwards and forwards** (`◀ Back` / `Fwd ▶`) via in-memory POD state snapshots — even branching history from an earlier cycle — and save the session to `.neowave` or `.vcd`.
+  - Step `+1`, `+10`, `Reset`, or **time-travel backwards and forwards** (`◀ Back` / `Fwd ▶`) via in-memory state snapshots — even branching history from an earlier cycle — and save the session to `.neowave` or `.vcd`.
 - **Live Inline `.neo` Overlays**: as you scrub cycles in either the `.neowave` viewer or live debugger, open `.neo` editors automatically display trailing inline value annotations (e.g. `[UnionPipe c=4] = .Valid(-15)`) on matching port, register, and `logic` declarations scoped to their enclosing module. Different modules with the same signal name resolve independently; if a module has multiple instances, its declarations show no value since each instance has its own. Clear them anytime with **Neo: Clear Inline Simulation Values**.
 
 ---

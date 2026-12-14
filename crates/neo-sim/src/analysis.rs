@@ -14,6 +14,11 @@ use crate::flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
 pub enum CombNode {
     Assign(usize),
     CombBlock(usize),
+    /// One read port per node, so separate ports have independent dependencies.
+    MemoryRead {
+        memory: usize,
+        port: u32,
+    },
 }
 
 /// Reset behavior of a fused `SingleCycle` pipeline island.
@@ -164,11 +169,14 @@ pub struct AnalyzedDesign {
 pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<AnalyzedDesign, SimError> {
     // 1. Build bit-accurate combinational dependency graph and topological order.
     let num_assigns = flat.assigns.len();
-    let num_nodes = num_assigns + flat.comb_blocks.len();
     let all_nodes: Vec<CombNode> = (0..num_assigns)
         .map(CombNode::Assign)
         .chain((0..flat.comb_blocks.len()).map(CombNode::CombBlock))
+        .chain(flat.memories.iter().enumerate().flat_map(|(memory, ram)| {
+            (0..ram.reads).map(move |port| CombNode::MemoryRead { memory, port })
+        }))
         .collect();
+    let num_nodes = all_nodes.len();
 
     let mut node_writes: Vec<Vec<(FlatSigId, u32, u32)>> = vec![Vec::new(); num_nodes];
     let mut node_reads: Vec<Vec<(FlatSigId, u32, u32)>> = vec![Vec::new(); num_nodes];
@@ -185,6 +193,14 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             CombNode::CombBlock(bi) => {
                 let cb = &flat.comb_blocks[bi];
                 collect_stmt_comb_io(&cb.stmts, flat, &mut node_writes[idx], &mut node_reads[idx]);
+            }
+            CombNode::MemoryRead { memory, port } => {
+                let ram = &flat.memories[memory];
+                let aw = ram.address_width();
+                node_writes[idx].push((ram.rdata, port * ram.width, (port + 1) * ram.width));
+                if !ram.synchronous && aw > 0 {
+                    node_reads[idx].push((ram.raddr, port * aw, (port + 1) * aw));
+                }
             }
         }
     }
@@ -428,7 +444,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut fused_islands: Vec<PipelineIsland> = Vec::new();
         let mut fused_reg_set: HashSet<FlatSigId> = HashSet::new();
 
-        if enable_fusion {
+        // RAM accesses and assertion checks are observable on every edge.
+        // The fused kernels can skip intermediate ticks and their input cones.
+        let has_edge_effects = flat.memories.iter().any(|m| m.clock == clk_id)
+            || flat.assertions.iter().any(|a| a.clock == clk_id);
+        if enable_fusion && !has_edge_effects {
             for (trigger, by_offset) in &candidates {
                 let offsets: Vec<i64> = by_offset.keys().copied().collect();
                 // Partition into contiguous offset runs [run_start ..= run_end].
@@ -696,6 +716,15 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         // Collect all combinational nodes needed before evaluating this clock's seq blocks
         // (for stateful regs AND stage-0 inputs of fused islands).
         let mut seq_read_seeds: HashSet<FlatSigId> = HashSet::new();
+        for ram in flat.memories.iter().filter(|m| m.clock == clk_id) {
+            seq_read_seeds.extend([ram.waddr, ram.wdata, ram.wmask]);
+            if ram.synchronous {
+                seq_read_seeds.insert(ram.raddr);
+            }
+        }
+        for check in flat.assertions.iter().filter(|a| a.clock == clk_id) {
+            seq_read_seeds.insert(check.predicate);
+        }
         let mut dummy_w = HashSet::new();
         collect_stmt_sig_io(&stateful_reset_seq_stmts, &mut dummy_w, &mut seq_read_seeds);
         collect_stmt_sig_io(
@@ -705,10 +734,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         );
         for island in &fused_islands {
             for &cnode in &island.stages[0].comb_nodes {
-                let idx = match cnode {
-                    CombNode::Assign(i) => i,
-                    CombNode::CombBlock(i) => num_assigns + i,
-                };
+                let idx = comb_topo_indices[topo_pos[&cnode]];
                 for &(rsig, _, _) in &node_reads[idx] {
                     seq_read_seeds.insert(rsig);
                 }
@@ -735,10 +761,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             }
         }
         for &n in &pre_seq_comb_nodes {
-            let idx = match n {
-                CombNode::Assign(i) => i,
-                CombNode::CombBlock(i) => num_assigns + i,
-            };
+            let idx = comb_topo_indices[topo_pos[&n]];
             for &(rsig, _, _) in &node_reads[idx] {
                 if stateful_set.contains(&rsig) {
                     stateful_read_regs.insert(rsig);
@@ -1384,6 +1407,7 @@ fn prove_invalid_guard(
                 // Evaluate this stage's combinational nodes into `env`.
                 for &cnode in &stage.comb_nodes {
                     match cnode {
+                        CombNode::MemoryRead { .. } => return None,
                         CombNode::Assign(ai) => {
                             let a = &flat.assigns[ai];
                             let val = abs_eval_expr(&a.rhs, &env);

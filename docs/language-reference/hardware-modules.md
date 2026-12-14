@@ -41,13 +41,17 @@ For `Ram(6, 4, 1, 2, true, clk)`, read port zero takes a three-bit word address 
 
 ### Reads, writes and collisions
 
+Neo checks the read mode at each RAM instance. For a synchronous read, the output register breaks the path from `raddr` to `rdata`, so a result can feed the next address. For an asynchronous read, that connection creates a combinational loop. If the mode is a parameter, feedback requires a constraint that guarantees synchronous reads.
+
 - With `sync_read = true`, the rising edge samples the read address. The output after that edge contains the old word, including when the same edge writes that address.
 - With `sync_read = false`, the read is combinational and follows the address and stored contents. A write becomes visible after the edge.
 - On each rising edge, bit `j` of a writer's mask enables byte `j` of its data. Bit zero controls bits 7 through 0. An all-zero mask disables the write.
 - When several writers target one word, the highest numbered enabled port wins **for each byte**. For example, port 0 writing `0xAABBCCDD` with mask `1110` and port 1 writing `0x11223344` with mask `0011` produce `0xAABB3344`.
 - Unused address codes read as zero and ignore writes. A one-word memory uses zero-width addresses. The SystemVerilog emitter omits those ports.
 
-The emitter generates an unpacked word array. The synthesis tool decides how to implement that array on the target. The processor's memory bench exercises both read modes and byte collisions.
+Native simulation supports both read modes. With no initializer, the two-state simulator starts each word at zero. Specify an explicit initial value when the design depends on startup contents. A reset edge still performs enabled writes. Use SystemVerilog for external modules.
+
+The SystemVerilog emitter generates an unpacked word array. The synthesis tool decides how to implement that array on the target. The processor's memory bench exercises both read modes and byte collisions.
 
 ```bash
 neo test examples/advanced/processor/tests/ram_test.neo \

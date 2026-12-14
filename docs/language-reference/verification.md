@@ -94,11 +94,13 @@ Use `assert`, `assume` and `cover` as statements inside `seq`. Each takes a one-
 
 | Statement | Meaning when its enclosing branch runs |
 | --- | --- |
-| `assert(cond, "message")` | Require `cond`. A failed assertion calls `$fatal` with the Neo file, line, column and message. |
+| `assert(cond, "message")` | Require `cond`. A failure reports the Neo file, line, column and message. SystemVerilog uses `$fatal`. |
 | `assume(cond, "message")` | State a constraint on the environment. The generated SystemVerilog uses an immediate `assume`. |
 | `cover(cond, "message")` | Mark a condition of interest. The generated SystemVerilog uses an immediate `cover`. |
 
 An inactive branch satisfies assertions and assumptions and never counts as a cover hit. Properties are disabled while the clock's reset is active. The IR preserves all three messages. SystemVerilog includes the message in the assertion failure and leaves assumption and coverage reporting to the tool.
+
+[`neo sim`](/guide/simulation-and-testing#ram-and-clocked-assertions) enforces `assert` and stops before the failing edge changes state. Native simulation does not enforce `assume` or collect `cover` hits.
 
 [`neo test`](/guide/installation#neo-test) runs a simulation. Passing a run only checks the exercised inputs and cycles. Define `SYNTHESIS` in your SystemVerilog flow to exclude the property checks. FIRRTL and Dyno reject designs containing properties.
 

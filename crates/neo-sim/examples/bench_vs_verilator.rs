@@ -89,7 +89,6 @@ fn compile_loaded(
 
 fn run_bench(
     name: &str,
-    top_module: &str,
     sv: &str,
     fused_hpp: &str,
     ref_hpp: &str,
@@ -97,6 +96,7 @@ fn run_bench(
     vec_probe_cpp: &str,
     bench_cpp: &str,
 ) {
+    let top_module = &report.top_name;
     let dir = std::env::temp_dir().join(format!("neo_bench_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("mkdir");
@@ -395,7 +395,6 @@ int main() {{
         );
         run_bench(
             "deep_rejoin_8stage",
-            "Pipe",
             &sv,
             &fused,
             &ref_h,
@@ -468,7 +467,6 @@ int main() {{
         );
         run_bench(
             "alu_pipeline_2stage",
-            "Top",
             &sv,
             &fused,
             &ref_h,
@@ -587,7 +585,6 @@ int main() {{
         );
         run_bench(
             "deep_pipe_16stage",
-            "DeepPipe16",
             &sv,
             &fused,
             &ref_h,
@@ -699,7 +696,6 @@ int main() {{
         );
         run_bench(
             "hybrid_closed_loop_8stage",
-            "HybridClosedLoop",
             &sv,
             &fused,
             &ref_h,
@@ -768,7 +764,6 @@ int main() {{
         );
         run_bench(
             "sync_fifo_dynamic",
-            "Top",
             &sv,
             &fused,
             &ref_h,
@@ -881,7 +876,6 @@ int main() {{
         );
         run_bench(
             "dual_clock_pipes_2x8",
-            "DualClockPipes",
             &sv,
             &fused,
             &ref_h,
@@ -990,7 +984,6 @@ int main() {{
         );
         run_bench(
             "option_pipe_16stage",
-            "OptPipe16",
             &sv,
             &fused,
             &ref_h,
@@ -1106,7 +1099,6 @@ int main() {{
         );
         run_bench(
             "multitap_split_12stage",
-            "MultiTapClosedLoop",
             &sv,
             &fused,
             &ref_h,
@@ -1240,7 +1232,6 @@ int main() {{
         );
         run_bench(
             "wide_256bit_16stage",
-            "WidePipe256",
             &sv,
             &fused,
             &ref_h,

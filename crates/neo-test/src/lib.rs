@@ -449,6 +449,7 @@ type FnSetPort = unsafe extern "C" fn(*mut c_void, u32, *const u64, u32);
 type FnGetPort = unsafe extern "C" fn(*const c_void, u32, *mut u64, u32);
 type FnEvalComb = unsafe extern "C" fn(*mut c_void);
 type FnStep = unsafe extern "C" fn(*mut c_void, u32);
+type FnTakeAssertion = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnReplayTrace = unsafe extern "C" fn(
     *const u8,
     *const u32,
@@ -471,6 +472,7 @@ pub struct SimLibrary {
     sim_step: FnStep,
     sim_step_reset: FnStep,
     sim_step_checked: FnStep,
+    sim_take_assertion: Option<FnTakeAssertion>,
     sim_replay_trace: FnReplayTrace,
 }
 
@@ -594,7 +596,11 @@ impl SimLibrary {
                     std::mem::transmute::<*mut c_void, $ty>(ptr)
                 }};
             }
+            // Only models containing clocked assertions export this symbol.
+            let take = dlsym(handle, c"neo_sim_take_assertion".as_ptr());
             Ok(Self {
+                sim_take_assertion: (!take.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, FnTakeAssertion>(take)),
                 _dl_handle: handle,
                 sim_new: load_sym!("neo_sim_new", FnNew),
                 sim_free: load_sym!("neo_sim_free", FnFree),
@@ -777,41 +783,34 @@ impl SimRuntime {
     }
 
     pub fn step(&mut self, clk_idx: u32) {
-        unsafe {
-            (self.lib.sim_step)(self.handle, clk_idx);
-        }
-        self.cycle += 1;
-        if self.record_ops {
-            self.ops_kind.push(OP_STEP);
-            self.ops_target.push(clk_idx);
-            self.ops_word_off.push(0);
-            self.ops_word_len.push(0);
-        }
+        self.advance(clk_idx, self.lib.sim_step, OP_STEP);
     }
 
     pub fn step_reset(&mut self, clk_idx: u32) {
-        unsafe {
-            (self.lib.sim_step_reset)(self.handle, clk_idx);
-        }
-        self.cycle += 1;
-        if self.record_ops {
-            self.ops_kind.push(OP_RESET);
-            self.ops_target.push(clk_idx);
-            self.ops_word_off.push(0);
-            self.ops_word_len.push(0);
-        }
+        self.advance(clk_idx, self.lib.sim_step_reset, OP_RESET);
     }
 
     pub fn step_checked(&mut self, clk_idx: u32) {
-        unsafe {
-            (self.lib.sim_step_checked)(self.handle, clk_idx);
-        }
+        self.advance(clk_idx, self.lib.sim_step_checked, OP_STEP_CHECKED);
+    }
+
+    fn advance(&mut self, clk_idx: u32, step: FnStep, op: u8) {
+        unsafe { step(self.handle, clk_idx) };
         self.cycle += 1;
         if self.record_ops {
-            self.ops_kind.push(OP_STEP_CHECKED);
+            self.ops_kind.push(op);
             self.ops_target.push(clk_idx);
             self.ops_word_off.push(0);
             self.ops_word_len.push(0);
+        }
+        // Panic on the Rust side after recording the failing edge for waveform replay.
+        if let Some(take) = self.lib.sim_take_assertion {
+            let ptr = unsafe { take(self.handle) };
+            if !ptr.is_null() {
+                // The generated C++ returns a static, null-terminated diagnostic.
+                let message = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+                panic!("cycle {}: {message}", self.cycle);
+            }
         }
     }
 

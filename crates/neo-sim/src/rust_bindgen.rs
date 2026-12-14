@@ -296,7 +296,9 @@ inline void step_checked_impl(SimT& sim, uint32_t clk_idx) noexcept {
 extern "C" {
 
 void* neo_sim_new() {
-  return new FastSim();
+  auto* sim = new FastSim();
+  sim->neo_capture_assertions = true;
+  return sim;
 }
 
 void neo_sim_free(void* handle) {
@@ -340,6 +342,7 @@ int neo_sim_replay_trace(
     const char* neowave_path,
     const char* vcd_path) {
   TraceSim sim;
+  sim.neo_capture_assertions = true;
   bool want_nw = (neowave_path != nullptr && neowave_path[0] != '\0');
   bool want_vcd = (vcd_path != nullptr && vcd_path[0] != '\0');
   if (want_nw && !sim.open_neowave(neowave_path)) return 1;
@@ -380,6 +383,19 @@ int neo_sim_replay_trace(
 "#,
     );
 
+    // Keep the step ABI unchanged for existing generated bindings.
+    if !flat.assertions.is_empty() {
+        out.push_str(
+            r#"
+extern "C" const char* neo_sim_take_assertion(void* handle) {
+  auto* sim = static_cast<FastSim*>(handle);
+  const char* message = sim->neo_assertion_failure;
+  sim->neo_assertion_failure = nullptr;
+  return message;
+}
+"#,
+        );
+    }
     out
 }
 

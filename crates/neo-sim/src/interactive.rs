@@ -306,6 +306,7 @@ static bool export_history_vcd({class_name}& sim, const std::string& path, const
 static int run_interactive() {{
   {class_name} sim;
   sim.trace_enabled = false;
+  sim.neo_capture_assertions = true;
   std::vector<HistoryEntry> hist;
   {{
     HistoryEntry init;
@@ -365,6 +366,7 @@ static int run_interactive() {{
           ok = false;
           break;
         }}
+        if (sim.neo_assertion_failure) break;
         HistoryEntry entry;
         entry.snap = sim.snapshot_state();
         sim.read_traced_hex(entry.hex);
@@ -378,7 +380,11 @@ static int run_interactive() {{
         cur = hist.size() - 1;
       }}
       frames_json.push_back(']');
-      if (!ok) {{
+      if (sim.neo_assertion_failure) {{
+        std::cout << "{{\"ok\":false,\"cycle\":" << cur << ",\"error\":\""
+                  << json_escape(sim.neo_assertion_failure) << "\"}}\n" << std::flush;
+        sim.neo_assertion_failure = nullptr;
+      }} else if (!ok) {{
         std::cout << "{{\"ok\":false,\"error\":\"unknown clock: " << json_escape(clk) << "\"}}\n" << std::flush;
       }} else {{
         std::cout << "{{\"ok\":true,\"cycle\":" << cur

@@ -12,7 +12,7 @@ use crate::analysis::{
     AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
     PipelineIsland, collect_stmt_sig_io,
 };
-use crate::flatten::{FlatClock, FlatDesign, FlatPort, FlatSigId};
+use crate::flatten::{FlatClock, FlatDesign, FlatMemory, FlatPort, FlatSigId};
 use crate::trace;
 
 /// Options controlling simulator C++20 code generation.
@@ -215,10 +215,17 @@ impl<'a> CppEmitter<'a> {
         self.line("#include <cstdint>");
         self.line("#include <cstring>");
         self.line("#include <type_traits>");
-        if self.options.enable_trace {
+        if !self.flat.assertions.is_empty() {
+            self.line("#include <cstdlib>");
+        }
+        if self.options.enable_trace || !self.flat.assertions.is_empty() {
             self.line("#include <cstdio>");
-            self.line("#include <string>");
+        }
+        if self.options.enable_trace || !self.flat.memories.is_empty() {
             self.line("#include <vector>");
+        }
+        if self.options.enable_trace {
+            self.line("#include <string>");
         }
         self.blank();
 
@@ -327,9 +334,30 @@ impl<'a> CppEmitter<'a> {
             self.blank();
         }
 
+        // Embedded hosts capture diagnostics instead of exiting their process.
+        self.line("bool neo_capture_assertions = false;");
+        self.line("const char* neo_assertion_failure = nullptr;");
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            let ty = cpp_type(ram.width);
+            self.line(&format!("struct Memory_{i} {{"));
+            self.line(&format!("  std::vector<{ty}> words;"));
+            if ram.synchronous {
+                self.line(&format!("  std::array<{ty}, {}> q{{}};", ram.reads));
+            }
+            self.line("};");
+        }
+
         // 4. Constructor: zero-init + prefill all fused rings + eval_comb.
         self.line(&format!("{}() noexcept {{", self.class_name));
         self.indent += 1;
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            let init = ram
+                .initial
+                .as_ref()
+                .map(emit_const)
+                .unwrap_or_else(|| format!("{}{{}}", cpp_type(ram.width)));
+            self.line(&format!("ram_{i}.words.assign({}, {init});", ram.depth));
+        }
         for isl in &all_islands {
             self.line(&format!("init_pipe_{}(false);", isl.id));
         }
@@ -376,7 +404,7 @@ impl<'a> CppEmitter<'a> {
             self.line(&format!(
                 "inline void step() noexcept {{ step_{cname}(); }}"
             ));
-            if clk.reset_active_high_signal.is_some() {
+            if clk.reset_port_name.is_some() {
                 self.line(&format!(
                     "inline void step_reset() noexcept {{ step_{cname}_reset(); }}"
                 ));
@@ -415,6 +443,9 @@ impl<'a> CppEmitter<'a> {
         self.indent -= 1;
         self.line("private:");
         self.indent += 1;
+        for i in 0..self.flat.memories.len() {
+            self.line(&format!("Memory_{i} ram_{i};"));
+        }
         for dom in &domains {
             let clk = &self.flat.clocks[dom.clock.0 as usize];
             self.line(&format!("// --- Clock domain `{}` state ---", clk.name));
@@ -495,11 +526,11 @@ impl<'a> CppEmitter<'a> {
             stage_comb_wires.sort();
             stage_comb_wires.dedup();
             for wsig in stage_comb_wires {
-                if !locals.contains_key(&wsig) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = locals.entry(wsig) {
                     let w = self.flat.signal(wsig).width;
                     let vname = format!("s{s_idx}_w_{}", self.sig_names[wsig.0 as usize]);
                     self.line(&format!("{} {vname} = {{}};", cpp_type(w)));
-                    locals.insert(wsig, vname);
+                    slot.insert(vname);
                 }
             }
             // Emit this stage's comb_nodes.
@@ -643,11 +674,11 @@ impl<'a> CppEmitter<'a> {
                 stage_wires.sort();
                 stage_wires.dedup();
                 for wsig in stage_wires {
-                    if !locals.contains_key(&wsig) {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = locals.entry(wsig) {
                         let w = self.flat.signal(wsig).width;
                         let vname = format!("w_{s_idx}_{}", self.sig_names[wsig.0 as usize]);
                         self.line(&format!("{} {vname} = {{}};", cpp_type(w)));
-                        locals.insert(wsig, vname);
+                        slot.insert(vname);
                     }
                 }
                 for &cnode in &stage.comb_nodes {
@@ -848,6 +879,35 @@ impl<'a> CppEmitter<'a> {
                 ring_elem_overrides: &empty_ring,
             };
             self.emit_comb_node(cnode, &scope, &dst_map)?;
+        }
+
+        // All operands still have their pre-edge values. Check assertions before
+        // changing state and sample synchronous outputs before updating RAM.
+        let scope = ReadScope::Member {
+            overrides: &local_wires,
+            ring_elem_overrides: &empty_ring,
+        };
+        for check in &self.flat.assertions {
+            if check.clock != dom.clock || (reset_active && check.disabled_on_reset) {
+                continue;
+            }
+            let pred = self.read_sig(check.predicate, &scope);
+            let msg = escape_c_str(&check.message);
+            self.line(&format!("if (!({pred})) {{"));
+            self.line(&format!("  neo_assertion_failure = \"{msg}\";"));
+            if self.options.enable_trace {
+                let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
+                self.line(&format!("  if (trace_enabled && (nw_fp_ || vcd_fp_)) {{ eval_comb(); trace_record(\"{cname}\", false); }}"));
+            }
+            self.line("  if (neo_capture_assertions) return;");
+            self.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
+            self.line("  std::exit(EXIT_FAILURE);");
+            self.line("}");
+        }
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            if ram.clock == dom.clock {
+                self.emit_memory_edge(i, ram, &scope);
+            }
         }
 
         // Compute fused pipeline next values (using current pre-posedge state!).
@@ -1699,6 +1759,55 @@ impl<'a> CppEmitter<'a> {
             .collect()
     }
 
+    fn packed_part(&self, sig: FlatSigId, index: u32, width: u32, scope: &ReadScope<'_>) -> String {
+        if width == 0 {
+            return "0".into(); // depth-one memory has no address bits
+        }
+        let total = self.flat.signal(sig).width;
+        let lo = index * width;
+        let value = self.read_sig(sig, scope);
+        format!("neo_sim::slice<{total}, {}, {lo}>({value})", lo + width - 1)
+    }
+
+    fn memory_read(&self, i: usize, ram: &FlatMemory, port: u32, scope: &ReadScope<'_>) -> String {
+        let addr = self.packed_part(ram.raddr, port, ram.address_width(), scope);
+        let zero = cpp_type(ram.width);
+        format!(
+            "({addr} < {}ULL ? ram_{i}.words[{addr}] : {zero}{{}})",
+            ram.depth
+        )
+    }
+
+    fn emit_memory_edge(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
+        if ram.synchronous {
+            for port in 0..ram.reads {
+                let word = self.memory_read(i, ram, port, scope);
+                self.line(&format!("ram_{i}.q[{port}] = {word};"));
+            }
+        }
+        // Later ports overwrite only the bytes they enable.
+        let bytes = ram.width / 8;
+        for port in 0..ram.writes {
+            let addr = self.packed_part(ram.waddr, port, ram.address_width(), scope);
+            self.line(&format!(
+                "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
+                ram.depth
+            ));
+            self.line(&format!("  auto& neo_word = ram_{i}.words[neo_addr];"));
+            for lane in 0..bytes {
+                let index = port * bytes + lane;
+                let en = self.packed_part(ram.wmask, index, 1, scope);
+                let data = self.packed_part(ram.wdata, index, 8, scope);
+                self.line(&format!(
+                    "  if ({en}) neo_word = neo_sim::set_slice<{}, {}, 8>(neo_word, {data});",
+                    ram.width,
+                    lane * 8
+                ));
+            }
+            self.line("}");
+        }
+    }
+
     fn emit_comb_node(
         &mut self,
         node: CombNode,
@@ -1706,6 +1815,22 @@ impl<'a> CppEmitter<'a> {
         dst_map: &HashMap<FlatSigId, String>,
     ) -> Result<(), SimError> {
         match node {
+            CombNode::MemoryRead { memory, port } => {
+                let ram = &self.flat.memories[memory];
+                let dst = &dst_map[&ram.rdata];
+                let word = if ram.synchronous {
+                    format!("ram_{memory}.q[{port}]")
+                } else {
+                    self.memory_read(memory, ram, port, read_scope)
+                };
+                let width = ram.width;
+                self.line(&format!(
+                    "{dst} = neo_sim::set_slice<{}, {}, {width}>({dst}, {word});",
+                    width * ram.reads,
+                    port * width
+                ));
+                Ok(())
+            }
             CombNode::Assign(ai) => {
                 let a = &self.flat.assigns[ai];
                 self.emit_assign(&a.lhs, &a.rhs, read_scope, dst_map)
@@ -2146,9 +2271,12 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
         self.blank();
 
-        // POD StateSnapshot for instant time-travel stepping in interactive debugger.
+        // Snapshots include RAM contents and synchronous read outputs.
         self.line("struct StateSnapshot {");
         self.indent += 1;
+        for i in 0..self.flat.memories.len() {
+            self.line(&format!("Memory_{i} ram_{i};"));
+        }
         for p in self.data_inputs.clone() {
             let ident = cpp_ident(&p.name);
             self.line(&format!("{} in_{ident} = {{}};", cpp_type(p.width)));
@@ -2181,6 +2309,9 @@ impl<'a> CppEmitter<'a> {
         self.line("StateSnapshot snapshot_state() const noexcept {");
         self.indent += 1;
         self.line("StateSnapshot s{};");
+        for i in 0..self.flat.memories.len() {
+            self.line(&format!("s.ram_{i} = ram_{i};"));
+        }
         for p in self.data_inputs.clone() {
             let ident = cpp_ident(&p.name);
             self.line(&format!("s.in_{ident} = {ident};"));
@@ -2212,6 +2343,9 @@ impl<'a> CppEmitter<'a> {
 
         self.line("void restore_state(const StateSnapshot& s) noexcept {");
         self.indent += 1;
+        for i in 0..self.flat.memories.len() {
+            self.line(&format!("ram_{i} = s.ram_{i};"));
+        }
         for p in self.data_inputs.clone() {
             let ident = cpp_ident(&p.name);
             self.line(&format!("{ident} = s.in_{ident};"));
@@ -2453,6 +2587,7 @@ fn escape_c_str(s: &str) -> String {
 
 fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut Vec<FlatSigId>) {
     match node {
+        CombNode::MemoryRead { memory, .. } => out.push(flat.memories[memory].rdata),
         CombNode::Assign(ai) => {
             let sig = FlatSigId(flat.assigns[ai].lhs.signal().0);
             if flat.signal(sig).width > 0 {

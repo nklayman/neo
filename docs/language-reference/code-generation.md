@@ -56,7 +56,8 @@ Emits a self-contained C++20 simulator header (`.sim.hpp`) with zero external de
 
 - Exploits compile-time clock domains to emit per-clock stepping methods (`step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`) with reset checks hoisted out of the steady-state hot path.
 - Independently re-verifies `SingleCycle` pipeline islands stage-by-stage and fuses pure feed-forward chains (depth $\ge 2$) into stateless kernels plus compact output ring buffers, unlocking time-parallel SIMD batch loops (`step_batch` / `step_batch_soa`) and multi-island super-stepping.
-- Supports `--sim-no-fuse` (cycle-accurate unfused reference mode) and `--sim-trace` (adds `.neowave` / `.vcd` waveform writers and POD state snapshots).
+- Models synchronous and asynchronous RAM and checks clocked assertions. These clock domains use cycle-by-cycle stepping. External modules need a SystemVerilog model.
+- Supports `--sim-no-fuse` (cycle-accurate unfused reference mode) and `--sim-trace` (adds `.neowave` / `.vcd` waveform writers and state snapshots).
 
 ### Typed Rust Test Bindings (`--format rust-test`)
 

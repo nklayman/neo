@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use neo_ir::{
-    CaseItem, ClockEdge, Expr, HwType, IrAssign, IrCombBlock, IrDesign, IrLoc, IrModule, IrReset,
-    IrResetKind, IrTiming, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
-    module_port_names, sanitize_ident,
+    BitConst, CaseItem, ClockEdge, Expr, HwType, Implementation, IrAssign, IrCombBlock, IrDesign,
+    IrLoc, IrModule, IrReset, IrResetKind, IrTiming, LValue, ModuleId, PortDir, PropertyKind,
+    SignalId, SignalKind, Stmt, module_port_names, sanitize_ident,
 };
 
 use crate::SimError;
@@ -162,6 +162,37 @@ pub struct FlatReset {
     pub stmts: Vec<Stmt>,
 }
 
+/// An independently stored RAM instance. Port zero occupies the low bits.
+#[derive(Debug, Clone)]
+pub struct FlatMemory {
+    pub clock: ClockId,
+    pub depth: u32,
+    pub width: u32,
+    pub reads: u32,
+    pub writes: u32,
+    pub synchronous: bool,
+    pub initial: Option<BitConst>,
+    pub raddr: FlatSigId,
+    pub rdata: FlatSigId,
+    pub waddr: FlatSigId,
+    pub wdata: FlatSigId,
+    pub wmask: FlatSigId,
+}
+
+impl FlatMemory {
+    pub fn address_width(&self) -> u32 {
+        u32::BITS - self.depth.saturating_sub(1).leading_zeros()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FlatAssertion {
+    pub clock: ClockId,
+    pub predicate: FlatSigId,
+    pub disabled_on_reset: bool,
+    pub message: String,
+}
+
 /// Whole-design flattened IR ready for timing/pipeline analysis and simulator codegen.
 #[derive(Debug, Clone)]
 pub struct FlatDesign {
@@ -173,6 +204,8 @@ pub struct FlatDesign {
     pub assigns: Vec<IrAssign>,
     pub comb_blocks: Vec<IrCombBlock>,
     pub seq_blocks: Vec<FlatSeqBlock>,
+    pub memories: Vec<FlatMemory>,
+    pub assertions: Vec<FlatAssertion>,
 }
 
 impl FlatDesign {
@@ -205,6 +238,8 @@ struct Flattener<'a> {
     assigns: Vec<IrAssign>,
     comb_blocks: Vec<IrCombBlock>,
     seq_blocks: Vec<FlatSeqBlock>,
+    memories: Vec<FlatMemory>,
+    assertions: Vec<FlatAssertion>,
     next_global_trigger: u32,
 }
 
@@ -222,6 +257,8 @@ impl<'a> Flattener<'a> {
             assigns: Vec::new(),
             comb_blocks: Vec::new(),
             seq_blocks: Vec::new(),
+            memories: Vec::new(),
+            assertions: Vec::new(),
             next_global_trigger: 0,
         }
     }
@@ -441,6 +478,8 @@ impl<'a> Flattener<'a> {
             assigns: std::mem::take(&mut self.assigns),
             comb_blocks: std::mem::take(&mut self.comb_blocks),
             seq_blocks: std::mem::take(&mut self.seq_blocks),
+            memories: std::mem::take(&mut self.memories),
+            assertions: std::mem::take(&mut self.assertions),
         })
     }
 
@@ -602,6 +641,73 @@ impl<'a> Flattener<'a> {
             }
         }
 
+        let signal = |id: SignalId| {
+            sig_map
+                .get(&id)
+                .copied()
+                .ok_or_else(|| SimError::new(format!("unmapped signal {id:?} in {}", m.name)))
+        };
+        let clock = |id| {
+            self.clock_by_signal
+                .get(&signal(id)?)
+                .copied()
+                .ok_or_else(|| {
+                    SimError::new(format!("clock {id:?} in {} has no root clock", m.name))
+                })
+        };
+        match &m.implementation {
+            Implementation::Rtl => {}
+            Implementation::External => {
+                return Err(SimError::new(format!(
+                    "external module `{}` has no native simulation model",
+                    m.name
+                )));
+            }
+            Implementation::Memory {
+                clock: clk,
+                depth,
+                width,
+                reads,
+                writes,
+                synchronous,
+                initial,
+            } => {
+                let port = |name: &str| {
+                    let p = m
+                        .port_by_name(name)
+                        .ok_or_else(|| SimError::new(format!("missing RAM port {name}")))?;
+                    signal(p.signal)
+                };
+                self.memories.push(FlatMemory {
+                    clock: clock(*clk)?,
+                    depth: *depth,
+                    width: *width,
+                    reads: *reads,
+                    writes: *writes,
+                    synchronous: *synchronous,
+                    initial: initial.clone(),
+                    raddr: port("raddr")?,
+                    rdata: port("rdata")?,
+                    waddr: port("waddr")?,
+                    wdata: port("wdata")?,
+                    wmask: port("wmask")?,
+                });
+            }
+        }
+        for p in &m.properties {
+            if p.kind == PropertyKind::Assert {
+                self.assertions.push(FlatAssertion {
+                    clock: clock(p.clock)?,
+                    predicate: signal(p.predicate)?,
+                    disabled_on_reset: p.reset.is_some(),
+                    message: format!(
+                        "{}:{}:{}: assertion failed: {}",
+                        p.loc.file, p.loc.line, p.loc.col, p.message
+                    ),
+                });
+            }
+        }
+
         // 2. Emit continuous assigns with remapped SignalIds.
         for a in &m.assigns {
             self.assigns.push(IrAssign {
@@ -620,15 +726,7 @@ impl<'a> Flattener<'a> {
 
         // 4. Emit seq blocks mapped to root ClockId.
         for sb in &m.seq_blocks {
-            let flat_clk = *sig_map
-                .get(&sb.clock)
-                .ok_or_else(|| SimError::new(format!("unmapped seq clock {:?}", sb.clock)))?;
-            let &cid = self.clock_by_signal.get(&flat_clk).ok_or_else(|| {
-                SimError::new(format!(
-                    "seq clock `{}` does not trace back to a top-level clock port",
-                    self.signals[flat_clk.0 as usize].name
-                ))
-            })?;
+            let cid = clock(sb.clock)?;
             let reset = match &sb.reset {
                 Some(IrReset {
                     signal,
@@ -814,9 +912,12 @@ fn infer_expr_timing(expr: &Expr, signals: &[FlatSignal]) -> Option<FlatTiming> 
             infer_expr_timing(lhs, signals),
             infer_expr_timing(rhs, signals),
         ),
-        Expr::Concat { parts, .. } => parts.iter().fold(Some(FlatTiming::Constant), |acc, p| {
-            join_opt(acc, infer_expr_timing(p, signals))
-        }),
+        Expr::Concat { parts, .. } => Some(
+            parts
+                .iter()
+                .filter_map(|p| infer_expr_timing(p, signals))
+                .fold(FlatTiming::Constant, |acc, part| acc.join(&part)),
+        ),
         Expr::Mux {
             cond,
             then_val,

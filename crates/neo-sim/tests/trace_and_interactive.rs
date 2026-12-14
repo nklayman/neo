@@ -53,16 +53,16 @@ fn elaborate_inline(src: &str) -> neo_ir::IrDesign {
 }
 
 fn compile_cpp(cpp_path: &PathBuf, bin_path: &PathBuf) {
-    let out = Command::new("clang++")
+    let out = Command::new("c++")
         .args(["-O2", "-std=c++20"])
         .arg(cpp_path)
         .arg("-o")
         .arg(bin_path)
         .output()
-        .expect("invoke clang++");
+        .expect("invoke c++");
     assert!(
         out.status.success(),
-        "clang++ failed:\n{}",
+        "c++ failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -683,4 +683,103 @@ fn parse_neowave_rejects_dangling_hierarchy_signal_id_and_bad_version() {
     let bad_ver = r#"{"format":"neowave","version":99,"top":"Top","fused":false,"clocks":[],"signals":[],"hierarchy":{"name":"Top","module":"Top"}}"#;
     let err = parse_neowave(bad_ver).unwrap_err();
     assert!(err.message.contains("unsupported .neowave version"));
+}
+
+#[test]
+fn interactive_ram_and_assertions_follow_their_clock_and_history() {
+    let design = elaborate_inline(
+        r#"
+module Ram(sync: Bool, c: Clock) {
+  input raddr(Dynamic(c)): Array(Bits(2), 2);
+  output rdata(Dynamic(c)): Array(Bits(8), 2);
+  input waddr(Dynamic(c)): Array(Bits(2), 1);
+  input wdata(Dynamic(c)): Array(Bits(8), 1);
+  input wmask(Dynamic(c)): Array(Bits(1), 1);
+} {
+  memory(c, 3, sync, 90#8);
+}
+@top module Top(a: Clock(reset: sync), b: Clock) {
+  input en(Dynamic(a));
+  input bad(Dynamic(b));
+  output now(Dynamic(a)): Bits(16);
+  output prev(Dynamic(a)): Bits(16);
+} {
+  for i in 0..2 {
+    mod m = Ram(i == 1, a);
+    assign m.raddr[0] = 0#2;
+    assign m.raddr[1] = 1#2;
+    assign m.waddr[0] = 1#2;
+    assign m.wdata[0] = 165#8;
+    assign m.wmask[0] = en;
+    if i == 0 { assign now = m.rdata.castTo(Bits(16)); }
+    else { assign prev = m.rdata.castTo(Bits(16)); }
+  }
+  seq b { assert(!bad, "clock b failed"); }
+}
+"#,
+    );
+    let dir = TempDir::new("debug_ram");
+    let src = dir.0.join("debug.cpp");
+    let exe = dir.0.join("debug");
+    fs::write(&src, emit_interactive_cpp(&design).unwrap()).unwrap();
+    compile_cpp(&src, &exe);
+    let mut child = Command::new(&exe)
+        .arg("--interactive")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"cmd":"info"}
+{"cmd":"set","port":"bad","hex":"1"}
+{"cmd":"set","port":"en","hex":"1"}
+{"cmd":"step","clock":"b"}
+{"cmd":"reset","clock":"a"}
+{"cmd":"set","port":"en","hex":"0"}
+{"cmd":"step","clock":"a"}
+{"cmd":"goto","cycle":0}
+{"cmd":"set","port":"en","hex":"0"}
+{"cmd":"step","clock":"a"}
+{"cmd":"quit"}
+"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let id = |name: &str| {
+        replies[0]["header"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap() as usize
+    };
+    let (now, prev) = (id("now"), id("prev"));
+    assert_eq!(replies[3]["ok"], false);
+    assert!(
+        replies[3]["error"]
+            .as_str()
+            .unwrap()
+            .contains("clock b failed")
+    );
+    assert_eq!(replies[3]["cycle"], 0);
+    // A reset edge still clocks RAM. The two read ports are packed low to high.
+    assert_eq!(replies[4]["values"][now], "a55a");
+    assert_eq!(replies[4]["values"][prev], "5a5a");
+    assert_eq!(replies[6]["values"][prev], "a55a");
+    // Rewind both the stored words and the registered read output.
+    assert_eq!(replies[7]["values"][prev], "0");
+    assert_eq!(replies[9]["values"][now], "5a5a");
+    assert_eq!(replies[9]["values"][prev], "5a5a");
 }
