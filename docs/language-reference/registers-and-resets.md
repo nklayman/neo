@@ -59,7 +59,8 @@ A clock domain is a clock plus an optional reset. Modules never take separate re
 
 - `= v` means "while this clock's reset is active, this register becomes `v`". A reset value on a clock known to have no reset has no effect and produces a warning.
 - `v` must be a constant of the register's type. `0` is accepted for any type and means all-zero bits.
-- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the union's tag bits are reset. A `match` can access the payload only after a later write selects a variant with data. A raw `castTo` exposes all bits, including any uninitialized payload. A struct literal reset value applies this rule to each of its union-typed fields.
+- **Tag-only reset.** If `v` is a union variant with no payload (such as `.Invalid`), only the union's tag bits are reset. A `match` can access the payload only after a later write selects a variant with data. A raw `castTo` exposes all bits, including any uninitialized payload. In a struct or tuple literal the rule applies separately to each field. For example, after `= .{ flag: 0, data: .Invalid }`, a branch may test `flag` or use `match` on `data`. Testing the raw bits of `data` or of the entire struct would read the uninitialized payload and is an error.
+- For a packed constant cast to a struct, tuple or array, the tag bits select which payloads reset. The checker treats unknown tags conservatively and groups array indices together. Use bare `= 0` when every bit must reset to zero.
 
 ## Default Reset Variants (`@reset`)
 
@@ -85,7 +86,7 @@ reg req(t + 1): MemReq(16);   // resets to .Idle (tag bits only)
 After default reset variants are applied, a register that has neither a reset value nor `noreset` is an error when either of these holds:
 
 1. **Its type holds state** (`unreset_state_register`): an enum, or a union with no `@reset` variant, that isn't inside another union's payload.
-2. **Its value reaches a control decision** (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, the scrutinee of a `match`, or a dynamic address or select mask. The checker follows wires, registers, logic function arguments, module ports and interface connections.
+2. **Its value reaches a control decision** (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, the scrutinee of a `match`, or a dynamic address or select mask. The checker follows wires, registers, logic function arguments, module ports and interface connections. If a [fold](/language-reference/logic-types/collections#indexed-mapping-reduction-and-folding) branches on its accumulator, the check follows the initial value on the first iteration and the preceding result on later iterations. An empty fold makes no calls.
 
 The address check applies to `select`, `write`, `selectBit` and `selectSlice`. It also covers the index decoded by `oneHot`, the mask passed to `selectOneHot`, and the address and byte-enable inputs of a [memory](/language-reference/hardware-modules#memory). A compile-time `arr[i]` has no address register to trace.
 

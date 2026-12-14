@@ -17,7 +17,7 @@ use neo_diag::{Diagnostic, Span};
 
 use crate::checker::Checker;
 use crate::context::DecisionKind;
-use crate::types::{AssignPath, AssignRoot, CtrlRead, LogicTy, RegResetDecision, RegisterInfo};
+use crate::types::{AssignPath, AssignRoot, CtrlRead, LogicTy, RegResetDecision, RegisterInfo, TagPaths};
 
 type Ports = Vec<(String, AssignRoot)>;
 
@@ -280,7 +280,7 @@ impl Checker<'_> {
         for (sid, reg) in &regs {
             if matches!(
                 reg.reset,
-                RegResetDecision::Value | RegResetDecision::NoReset | RegResetDecision::ExplicitTag
+                RegResetDecision::Value | RegResetDecision::NoReset | RegResetDecision::ExplicitTags(_)
             ) {
                 continue;
             }
@@ -418,36 +418,37 @@ impl Checker<'_> {
                 && let Some(reg) = reg_map.get(id)
                 && !flagged.contains(id)
             {
-                let satisfied = match reg.reset {
+                let satisfied = match &reg.reset {
                     RegResetDecision::Value | RegResetDecision::NoReset => true,
-                    RegResetDecision::DefaultTags { .. } | RegResetDecision::ExplicitTag => tag,
+                    RegResetDecision::ExplicitTags(paths) => tag || !paths.exposes_payload(&trace.fields),
+                    RegResetDecision::DefaultTags { .. } => tag,
                     RegResetDecision::None => false,
                 };
                 if !satisfied {
                     flagged.insert(*id);
                     let line = self.line_of(span);
-                    let detail = if matches!(
-                        reg.reset,
-                        RegResetDecision::DefaultTags { .. } | RegResetDecision::ExplicitTag
-                    ) {
-                        " (only union tags are reset)"
+                    let detail = match reg.reset {
+                        RegResetDecision::ExplicitTags(_) => "its reset leaves a union payload uninitialized",
+                        RegResetDecision::DefaultTags { .. } => "only has a default reset for union tags",
+                        _ => "has no reset value",
+                    };
+                    let note = if matches!(reg.reset, RegResetDecision::ExplicitTags(_)) {
+                        "use `match` to guard payload reads, or reset every bit with `= 0`"
                     } else {
-                        ""
+                        "give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read"
                     };
                     self.diagnostics.push(
                         Diagnostic::error(
                             "unreset_control_register",
                             reg.span,
                             format!(
-                                "`{}` controls {} on line {line}, but has no reset value{detail}.",
+                                "`{}` controls {} on line {line}, but {detail}.",
                                 reg.name,
                                 kind.describe()
                             ),
                         )
                         .with_related(span, "decision here")
-                        .with_note(
-                            "give it a reset value (`= v`), or mark it `noreset` if it is always written before it is read",
-                        ),
+                        .with_note(note),
                     );
                 }
             }
@@ -528,6 +529,77 @@ impl Checker<'_> {
         self.declare_register(sid, name.name.clone(), span, ty.clone(), decision);
     }
 
+    /// A packed cast can construct the same tag-only resets as a literal.
+    /// Follow the low-to-high layout used by the elaborator's reset mask.
+    pub(crate) fn packed_reset_tags(&mut self, ty: &LogicTy, mut bits: Option<u128>) -> TagPaths {
+        let mut tags = TagPaths::default();
+        let fields = match ty {
+            LogicTy::Option(_) => {
+                return if bits.is_some_and(|v| v & 1 != 0) {
+                    tags
+                } else {
+                    TagPaths::root()
+                };
+            }
+            LogicTy::Union { decl, args } => {
+                let variants = self
+                    .instantiate_union_variants(*decl, args)
+                    .unwrap_or_default();
+                let mask = variants.len().next_power_of_two() - 1;
+                let tag = bits.map(|v| v as usize & mask);
+                if variants.iter().any(|(_, payload, _)| payload.is_some())
+                    && variants
+                        .iter()
+                        .enumerate()
+                        .any(|(i, (_, payload, _))| payload.is_none() && tag.is_none_or(|t| i == t))
+                {
+                    return TagPaths::root();
+                }
+                return tags;
+            }
+            LogicTy::Struct { decl, args } => self
+                .instantiate_struct_fields(*decl, args)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, ty, _)| (name, ty))
+                .collect::<Vec<_>>(),
+            LogicTy::Tuple(elems) => elems
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| (i.to_string(), ty.clone()))
+                .collect(),
+            LogicTy::Array { elem, len } => {
+                // Control paths merge indices. Stop once the remaining elements
+                // have identical bits, even for a very large or symbolic array.
+                let count = len.as_i64().unwrap_or(i64::MAX);
+                for _ in 0..count {
+                    tags.merge(&self.packed_reset_tags(elem, bits));
+                    let rest = self.remaining_bits(bits, elem);
+                    if rest == bits {
+                        break;
+                    }
+                    bits = rest;
+                }
+                return tags;
+            }
+            _ => return tags,
+        };
+        for (name, field) in fields {
+            tags.add_field(&name, &self.packed_reset_tags(&field, bits));
+            bits = self.remaining_bits(bits, &field);
+        }
+        tags
+    }
+
+    fn remaining_bits(&mut self, bits: Option<u128>, ty: &LogicTy) -> Option<u128> {
+        let bits = bits?;
+        if bits == 0 {
+            return Some(0);
+        }
+        let width = self.compute_bit_width_silent(ty)?.as_i64()?;
+        Some(bits.checked_shr(u32::try_from(width).ok()?).unwrap_or(0))
+    }
+
     /// Checks that a reset value is a constant of type `ty`. `0` means all-zero bits and is
     /// accepted for any type (§6.2).
     pub(crate) fn check_reset_value(
@@ -550,9 +622,6 @@ impl Checker<'_> {
         match self.eval_expr(expr, scope, Some(ty)) {
             MetaVal::LogicVal(v) => {
                 self.check_logic_assignable(&v.ty, ty, expr.span());
-                if v.is_zero_payload_variant_ctor {
-                    return RegResetDecision::ExplicitTag;
-                }
                 if !matches!(
                     v.timing,
                     crate::timing::TimingVal::Constant | crate::timing::TimingVal::Invalid
@@ -562,6 +631,9 @@ impl Checker<'_> {
                         expr.span(),
                         "A reset value must be a constant.",
                     );
+                }
+                if !v.tag_only.is_empty() {
+                    return RegResetDecision::ExplicitTags(v.tag_only);
                 }
             }
             MetaVal::Invalid => {}
@@ -573,17 +645,7 @@ impl Checker<'_> {
                 );
             }
         }
-        let mut variant = expr;
-        while let neo_syntax::Expr::Paren { expr: inner, .. } = variant {
-            variant = inner;
-        }
-        if matches!(ty, LogicTy::Option(_) | LogicTy::Union { .. })
-            && matches!(variant, neo_syntax::Expr::Call { args, .. } if args.is_empty())
-        {
-            RegResetDecision::ExplicitTag
-        } else {
-            RegResetDecision::Value
-        }
+        RegResetDecision::Value
     }
 }
 

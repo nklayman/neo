@@ -13,7 +13,7 @@ use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo,
-    LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, UIntMethodKind, ValueMethodKind,
+    LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, TagPaths, UIntMethodKind, ValueMethodKind,
     failing_cond_assignable_to, failing_cond_join_logic_ty, is_assignable_to, join_logic_ty,
 };
 
@@ -342,6 +342,7 @@ impl Checker<'_> {
             _ => None,
         };
         let mut elem_tys = Vec::with_capacity(elements.len());
+        let mut tag_only = TagPaths::default();
         let mut timing = TimingVal::Constant;
         let mut ok = true;
         for (i, el) in elements.iter().enumerate() {
@@ -350,6 +351,7 @@ impl Checker<'_> {
                 MetaVal::LogicVal(v) => {
                     timing = self.join_timings(&timing, &v.timing, span);
                     elem_tys.push(v.ty);
+                    tag_only.add_field(&i.to_string(), &v.tag_only);
                 }
                 MetaVal::Invalid => ok = false,
                 other => {
@@ -368,7 +370,7 @@ impl Checker<'_> {
         if !ok {
             return MetaVal::Invalid;
         }
-        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Tuple(elem_tys), timing))
+        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Tuple(elem_tys), timing).with_tags(tag_only))
     }
 
     #[inline(never)]
@@ -589,6 +591,7 @@ impl Checker<'_> {
         let mut seen = HashSet::new();
         let mut timing = TimingVal::Constant;
 
+        let mut tag_only = TagPaths::default();
         for lit_field in fields {
             let fname = &lit_field.name.name;
             if !seen.insert(fname.clone()) {
@@ -637,6 +640,7 @@ impl Checker<'_> {
                         .as_ref()
                         .map_or(lit_field.name.span, Expr::span);
                     self.check_logic_assignable(&v.ty, expected_field_ty, v_span);
+                    tag_only.add_field(fname, &v.tag_only);
                     timing = self.join_timings(&timing, &v.timing, span);
                 }
                 MetaVal::Invalid => {}
@@ -670,7 +674,7 @@ impl Checker<'_> {
             );
         }
 
-        MetaVal::LogicVal(LogicValInfo::rvalue(struct_ty, timing))
+        MetaVal::LogicVal(LogicValInfo::rvalue(struct_ty, timing).with_tags(tag_only))
     }
 
     fn eval_field_access(
@@ -1181,7 +1185,7 @@ impl Checker<'_> {
         // Tuple index access: `.0`, `.1`, ...
         if let FieldName::Index(idx, idx_span) = field {
             return match val.ty {
-                LogicTy::Tuple(elems) => {
+                LogicTy::Tuple(ref elems) => {
                     let Some(elem_ty) = elems.get(*idx as usize) else {
                         self.emit_error(
                             "index_out_of_bounds",
@@ -1193,7 +1197,8 @@ impl Checker<'_> {
                         );
                         return MetaVal::Invalid;
                     };
-                    let mut info = LogicValInfo::rvalue(elem_ty.clone(), val.timing);
+                    let mut info = LogicValInfo::rvalue(elem_ty.clone(), val.timing.clone());
+                    info.tag_only = val.tag_only.field(&idx.to_string());
                     info.assign_path = val.assign_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
                     info.read_path = val.read_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
                     info.is_seq_local = val.is_seq_local;
@@ -1404,7 +1409,8 @@ impl Checker<'_> {
                             },
                         );
                     }
-                    let mut info = LogicValInfo::rvalue(fty, val.timing);
+                    let mut info = LogicValInfo::rvalue(fty, val.timing.clone());
+                    info.tag_only = val.tag_only.field(&ident.name);
                     info.assign_path = val
                         .assign_path
                         .map(|p| p.push(AssignStep::Field(ident.name.clone())));
@@ -1740,7 +1746,7 @@ impl Checker<'_> {
         };
         info.assign_path = base_val.assign_path.map(project);
         info.read_path = base_val.read_path.map(project);
-        info.bit_order = projection;
+        info.bit_order = projection.map(std::rc::Rc::new);
         info.is_seq_local = base_val.is_seq_local;
         MetaVal::LogicVal(info)
     }
@@ -2207,7 +2213,10 @@ impl Checker<'_> {
                 let ty = self.join_branch_types(&tv.ty, &ev.ty, span);
                 let t1 = self.join_timings(&cond_val.timing, &tv.timing, span);
                 let timing = self.join_timings(&t1, &ev.timing, span);
-                MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+                let mut result = LogicValInfo::rvalue(ty, timing);
+                result.tag_only = tv.tag_only;
+                result.tag_only.merge(&ev.tag_only);
+                MetaVal::LogicVal(result)
             }
             (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
             (t, e) => {
@@ -2488,7 +2497,10 @@ impl Checker<'_> {
                     (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
                         let ty = self.join_branch_types(&t.ty, &e.ty, span);
                         let timing = self.join_timings(&t.timing, &e.timing, span);
-                        MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+                        let mut result = LogicValInfo::rvalue(ty, timing);
+                        result.tag_only = t.tag_only;
+                        result.tag_only.merge(&e.tag_only);
+                        MetaVal::LogicVal(result)
                     }
                     (MetaVal::UInt(t), MetaVal::UInt(e)) => {
                         MetaVal::UInt(b.ite_int(&t, &e).simplify())
@@ -2546,7 +2558,10 @@ impl Checker<'_> {
                 let ty = self.join_branch_types(&t.ty, &e.ty, span);
                 let t1 = self.join_timings(&cond_val.timing, &t.timing, span);
                 let timing = self.join_timings(&t1, &e.timing, span);
-                MetaVal::LogicVal(LogicValInfo::rvalue(ty, timing))
+                let mut result = LogicValInfo::rvalue(ty, timing);
+                result.tag_only = t.tag_only;
+                result.tag_only.merge(&e.tag_only);
+                MetaVal::LogicVal(result)
             }
             (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
             (a, c) => {
@@ -2579,6 +2594,7 @@ impl Checker<'_> {
         let mut case_state = CaseCheckState::default();
         let mut acc_ty: Option<LogicTy> = None;
         let mut acc_timing = scrutinee.timing.clone();
+        let mut tag_only = TagPaths::default();
 
         for (arm_idx, arm) in arms.iter().enumerate() {
             if let Some((pat_timing, pat_span)) = self.check_case_arm_pattern(
@@ -2594,6 +2610,7 @@ impl Checker<'_> {
 
             match self.eval_expr(&arm.body, scope, expected_ty) {
                 MetaVal::LogicVal(bv) => {
+                    tag_only.merge(&bv.tag_only);
                     acc_timing = self.join_timings(&acc_timing, &bv.timing, arm.body.span());
                     acc_ty = Some(match acc_ty {
                         None => bv.ty,
@@ -2621,7 +2638,7 @@ impl Checker<'_> {
         }
 
         match acc_ty {
-            Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing)),
+            Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing).with_tags(tag_only)),
             None => {
                 self.emit_error("empty_case", span, "`case` expression must have at least one arm.");
                 MetaVal::Invalid
@@ -2914,6 +2931,7 @@ impl Checker<'_> {
         let mut has_wildcard = false;
         let mut acc_ty: Option<LogicTy> = None;
         let mut acc_timing = scrutinee.timing.clone();
+        let mut tag_only = TagPaths::default();
 
         for arm in arms {
             let arm_scope = self.bind_match_pattern(
@@ -2926,6 +2944,7 @@ impl Checker<'_> {
             );
             match self.eval_expr(&arm.body, &arm_scope, expected_ty) {
                 MetaVal::LogicVal(bv) => {
+                    tag_only.merge(&bv.tag_only);
                     acc_timing = self.join_timings(&acc_timing, &bv.timing, arm.body.span());
                     acc_ty = Some(match acc_ty {
                         None => bv.ty,
@@ -2951,7 +2970,7 @@ impl Checker<'_> {
         self.check_match_exhaustiveness(&variants, &covered, has_wildcard, span);
 
         match acc_ty {
-            Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing)),
+            Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing).with_tags(tag_only)),
             None => MetaVal::Invalid,
         }
     }
@@ -3204,7 +3223,7 @@ impl Checker<'_> {
                         ty: lty,
                         timing: t,
                         span: *io_span,
-                        sid: Some(param_sid),
+                        sid: param_sid,
                     });
                 }
                 ModuleIo::Interface { span: io_span, .. } | ModuleIo::Let { span: io_span, .. } => {
@@ -3243,7 +3262,7 @@ impl Checker<'_> {
                     ty: lty,
                     timing: t,
                     span: *io_span,
-                    sid: None,
+                    sid: self.fresh_signal_id(),
                 })
             }
             Some(
@@ -3261,11 +3280,10 @@ impl Checker<'_> {
         // 4. Validate body using a fresh local assignability tracker so checking the definition
         //    does not mark external signals as assigned before the function is actually called.
         let ret_target = resolved_output.as_ref().map(|o| {
-            let sid = self.fresh_signal_id();
             LogicValInfo::assignable(
                 o.ty.clone(),
                 o.timing.clone(),
-                AssignPath::signal(sid, o.name.clone()),
+                AssignPath::signal(o.sid, o.name.clone()),
             )
         });
 
@@ -3408,9 +3426,7 @@ impl Checker<'_> {
             let (arg_val, arg_reads) =
                 self.collect_ctrl_reads(|this| this.eval_expr(arg_expr, scope, Some(&param.ty)));
             // The parameter takes its value from the argument (for the reset rules).
-            if let Some(sid) = param.sid {
-                self.record_ctrl_edge(&AssignPath::signal(sid, param.name.clone()), &arg_reads);
-            }
+            self.record_ctrl_edge(&AssignPath::signal(param.sid, &param.name), &arg_reads);
             match arg_val {
                 MetaVal::LogicVal(v) => {
                     self.check_logic_assignable(&v.ty, &param.ty, arg_expr.span());

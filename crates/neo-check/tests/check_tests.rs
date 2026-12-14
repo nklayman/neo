@@ -5568,3 +5568,199 @@ fn processor_methods_are_typed_and_clock_checked() {
         );
     }
 }
+
+#[test]
+fn fold_control_follows_initial_and_loop_carried_values() {
+    for (len, init, step, unsafe_control) in [
+        (2, "seed", "if acc { item } else { 0 }", true),
+        (2, "!seed", "if acc { item } else { 0 }", true),
+        (2, "0", "if acc { item } else { seed }", true),
+        (1, "0", "if acc { item } else { seed }", false),
+        (0, "seed", "if acc { item } else { 0 }", false),
+        (2, "seed", "acc ^ item", false),
+    ] {
+        let checked = check_single(&format!(
+            r#"
+@top module Fold(clk: Clock(reset: sync)) {{
+  input flags(Dynamic(clk)): Array(Bits(1), {len});
+  input d(Dynamic(clk));
+  output y(Dynamic(clk));
+}} {{
+  let t = Dynamic(clk);
+  reg seed(t);
+  seq clk {{ seed = d; }}
+  let step = #(input acc(t), input item(t)) -> output result(t) => {step};
+  assign y = flags.fold({init}, step);
+}}"#
+        ));
+        let expected = if unsafe_control {
+            vec!["unreset_control_register"]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            error_codes(&checked),
+            expected,
+            "{len} {init} {step}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn explicit_aggregate_resets_leave_only_inactive_payloads_uninitialized() {
+    let partial = ".{ flag: 0, data: .Invalid }";
+    let raw = "if (q.data.castTo(Bits(2)) == 0#2) { 1 } else { 0 }";
+    for (reset, expr, unsafe_control) in [
+        (partial, raw, true),
+        (
+            partial,
+            "if (q.castTo(Bits(3)) == 0#3) { 1 } else { 0 }",
+            true,
+        ),
+        (partial, "if q.flag { 1 } else { 0 }", false),
+        (
+            partial,
+            "match q.data { Valid(v) => if v { 1 } else { 0 }, Invalid => 0, }",
+            false,
+        ),
+        (".{ flag: 0, data: .Valid(0) }", raw, false),
+        ("(0#3).castTo(State)", raw, true),
+        ("(2#3).castTo(State)", raw, false),
+        ("0", raw, false),
+    ] {
+        let checked = check_single(&format!(
+            r#"
+struct State {{ flag: Bits(1), data: Option(Bits(1)), }}
+@top module Parent(clk: Clock(reset: sync)) {{
+  input d(Dynamic(clk));
+  output y(Dynamic(clk));
+}} {{
+  let t = Dynamic(clk);
+  reg q(t): State = {reset};
+  seq clk {{ q = .{{ flag: d, data: .Valid(d) }}; }}
+  assign y = {expr};
+}}"#
+        ));
+        let expected = if unsafe_control {
+            vec!["unreset_control_register"]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            error_codes(&checked),
+            expected,
+            "{reset} {expr}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn memory_feedback_uses_the_instantiated_read_mode() {
+    let memory = include_str!("../../../examples/advanced/processor/src/memory.neo");
+    for (mode, constraint, feedback) in [
+        ("true", "", false),
+        ("false", "", true),
+        ("sync", "", true),
+        ("sync", "where sync", false),
+        ("!sync", "where sync", true),
+    ] {
+        let src = format!(
+            r#"
+import memory::Ram;
+module Parent(sync: Bool, clk: Clock) {constraint} {{ output y(Dynamic(clk)): Bits(8); }} {{
+  mod mem = Ram(4, 1, 1, 1, {mode}, clk);
+  assign mem.raddr[0] = mem.rdata[0]{{1:0}};
+  assign mem.waddr[0] = 0#2;
+  assign mem.wmask[0] = 0;
+  assign mem.wdata[0] = 0#8;
+  assign y = mem.rdata[0];
+}}"#
+        );
+        let checked = check_multi(
+            &[
+                ("/proj/src/main.neo", &src),
+                ("/proj/src/memory.neo", memory),
+            ],
+            "/proj/src/main.neo",
+        );
+        let expected = if feedback {
+            vec!["combinational_loop"]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            error_codes(&checked),
+            expected,
+            "{mode}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn nested_tuple_and_user_union_reset_paths() {
+    for (reset, unsafe_control) in [
+        ("(0, .{ item: .Empty() })", true),
+        ("(0, .{ item: .Full(0) })", false),
+        ("(0#3).castTo(State)", true),
+        ("(2#3).castTo(State)", false),
+    ] {
+        let checked = check_single(&format!(
+            r#"
+union Entry {{ Empty, Full(Bits(1)), }}
+struct Row {{ item: Entry, }}
+@top module Parent(clk: Clock(reset: sync)) {{
+  input d(Dynamic(clk));
+  output y(Dynamic(clk));
+}} {{
+  let t = Dynamic(clk);
+  let State = Tuple(Bits(1), Row);
+  reg q(t): State = {reset};
+  seq clk {{ q = (d, .{{ item: .Full(d) }}); }}
+  assign y = if (q.1.item.castTo(Bits(2)) == 0#2) {{ 1 }} else {{ 0 }};
+}}"#
+        ));
+        let expected = if unsafe_control {
+            vec!["unreset_control_register"]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            error_codes(&checked),
+            expected,
+            "{reset}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn packed_array_reset_checks_every_element_tag() {
+    for (bits, unsafe_control) in [(5, false), (1, true), (4, true)] {
+        let checked = check_single(&format!(
+            r#"
+@top module Parent(clk: Clock(reset: sync)) {{
+  input d(Dynamic(clk)): Array(Option(Bits(1)), 2);
+  output y(Dynamic(clk));
+}} {{
+  let Rows = Array(Option(Bits(1)), 2);
+  reg q(Dynamic(clk)): Rows = ({bits}#4).castTo(Rows);
+  seq clk {{ q = d; }}
+  assign y = if (q.castTo(Bits(4)) == 0#4) {{ 1 }} else {{ 0 }};
+}}"#
+        ));
+        let expected = if unsafe_control {
+            vec!["unreset_control_register"]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            error_codes(&checked),
+            expected,
+            "{bits}: {:?}",
+            checked.diagnostics
+        );
+    }
+}

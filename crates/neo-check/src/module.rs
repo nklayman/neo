@@ -1873,7 +1873,17 @@ impl Checker<'_> {
                 }
             }
 
+            // A RAM's read latency can depend on parameters and IO bindings.
+            // Keep the address path unless this instance proves synchronous.
+            let comb_feedthroughs = match decl.implementation() {
+                Some(("memory", [_, _, sync, ..])) => match this.eval_expr(sync, &io_scope, None) {
+                    MetaVal::Bool(b) if this.solver.check_validity(&b) == Validity::Valid => Vec::new(),
+                    _ => vec![("port:rdata".into(), "port:raddr".into())],
+                },
+                _ => this.module_comb_feedthroughs.get(&decl_id).cloned().unwrap_or_default(),
+            };
             MetaVal::ModuleInst(ModuleInstInfo {
+                comb_feedthroughs,
                 decl: decl_id,
                 args: args.to_vec(),
                 inst_id: mod_inst_id,
@@ -2081,41 +2091,37 @@ impl Checker<'_> {
                             }
                         }
                         // Record cross-instance combinational feedthrough edges for cycle detection.
-                        if let Some(feedthroughs) =
-                            self.module_comb_feedthroughs.get(&inst.decl).cloned()
-                        {
-                            for (out_key, in_key) in feedthroughs {
-                                let resolve_key = |key: &str| -> Option<AssignPath> {
-                                    if let Some(pname) = key.strip_prefix("port:") {
-                                        Some(AssignPath::submodule_port(
-                                            inst.inst_id,
-                                            inst.inst_name.clone(),
-                                            pname.to_string(),
-                                        ))
-                                    } else if let Some(rest) = key.strip_prefix("intf:")
-                                        && let Some((iname, fname)) = rest.split_once('.')
-                                        && let Some(sub_intf) = inst.interfaces.get(iname)
-                                    {
-                                        Some(AssignPath::interface_field(
-                                            sub_intf.inst_id,
-                                            sub_intf.inst_name.clone(),
-                                            fname.to_string(),
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let (Some(dst), Some(src)) =
-                                    (resolve_key(&out_key), resolve_key(&in_key))
+                        for (out_key, in_key) in std::mem::take(&mut inst.comb_feedthroughs) {
+                            let resolve_key = |key: &str| -> Option<AssignPath> {
+                                if let Some(pname) = key.strip_prefix("port:") {
+                                    Some(AssignPath::submodule_port(
+                                        inst.inst_id,
+                                        inst.inst_name.clone(),
+                                        pname.to_string(),
+                                    ))
+                                } else if let Some(rest) = key.strip_prefix("intf:")
+                                    && let Some((iname, fname)) = rest.split_once('.')
+                                    && let Some(sub_intf) = inst.interfaces.get(iname)
                                 {
-                                    let dst = self.stamp_path(&dst);
-                                    let src = self.stamp_path(&src);
-                                    self.mod_ctx.comb_edges.push(ModuleCombEdge {
-                                        dst,
-                                        srcs: vec![src],
-                                        span: name.span,
-                                    });
+                                    Some(AssignPath::interface_field(
+                                        sub_intf.inst_id,
+                                        sub_intf.inst_name.clone(),
+                                        fname.to_string(),
+                                    ))
+                                } else {
+                                    None
                                 }
+                            };
+                            if let (Some(dst), Some(src)) =
+                                (resolve_key(&out_key), resolve_key(&in_key))
+                            {
+                                let dst = self.stamp_path(&dst);
+                                let src = self.stamp_path(&src);
+                                self.mod_ctx.comb_edges.push(ModuleCombEdge {
+                                    dst,
+                                    srcs: vec![src],
+                                    span: name.span,
+                                });
                             }
                         }
                         self.reset_graph.instances.push(inst.clone());

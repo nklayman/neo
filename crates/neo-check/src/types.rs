@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
 use neo_diag::{FileId, Span};
 use neo_syntax::{Expr, Ident};
@@ -307,6 +308,59 @@ impl AssignPath {
     }
 }
 
+/// Paths to payload-less variants within a constant. Most values have none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagPaths(Option<Rc<HashSet<Vec<String>>>>);
+
+impl TagPaths {
+    pub(crate) fn root() -> Self {
+        Self(Some(Rc::new(HashSet::from([Vec::new()]))))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    // A raw read of an aggregate also exposes every payload below it.
+    pub(crate) fn exposes_payload(&self, fields: &[String]) -> bool {
+        self.paths().any(|path| path.starts_with(fields))
+    }
+
+    fn insert(&mut self, path: Vec<String>) {
+        Rc::make_mut(self.0.get_or_insert_with(Rc::default)).insert(path);
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.0.as_deref().into_iter().flatten()
+    }
+
+    pub(crate) fn add_field(&mut self, name: &str, tags: &Self) {
+        for path in tags.paths() {
+            let mut nested = vec![name.to_owned()];
+            nested.extend_from_slice(path);
+            self.insert(nested);
+        }
+    }
+
+    pub(crate) fn field(&self, name: &str) -> Self {
+        let mut tags = Self::default();
+        for path in self.paths() {
+            if let Some((first, rest)) = path.split_first()
+                && first == name
+            {
+                tags.insert(rest.to_vec());
+            }
+        }
+        tags
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for path in other.paths() {
+            self.insert(path.clone());
+        }
+    }
+}
+
 /// Runtime hardware value information tracked at compile time.
 #[derive(Debug, Clone)]
 pub struct LogicValInfo {
@@ -320,14 +374,17 @@ pub struct LogicValInfo {
     /// True if this value is a local `logic` declared inside a `seq` block (Q9: combinational wire).
     pub is_seq_local: bool,
     /// Bit ranges in source order, retaining direction for chained projections.
-    pub(crate) bit_order: Option<Vec<(IntExpr, IntExpr)>>,
+    pub(crate) bit_order: Option<Rc<Vec<(IntExpr, IntExpr)>>>,
     /// True when produced by accessing a payload-less union/option variant so `U.A()` is also accepted.
     pub is_zero_payload_variant_ctor: bool,
+    /// Paths of payload-less variants in this constant. An explicit reset to
+    /// one of these variants initializes its tag but leaves its payload alone.
+    pub(crate) tag_only: TagPaths,
     /// Known compile-time bit-pattern value (for enum variants, sized constants, bit-strings, etc.).
     pub const_val: Option<u128>,
     /// For a `match` payload binding: the hardware reads of the matched value. Reading the
     /// binding is a read of the matched payload, guarded by the match on its tag (§6.4).
-    pub payload_reads: Option<std::rc::Rc<Vec<CtrlRead>>>,
+    pub payload_reads: Option<Rc<Vec<CtrlRead>>>,
 }
 
 /// A hardware read tracked for the reset rules (§6.4 of the clocks spec): which root was read,
@@ -342,12 +399,12 @@ pub struct CtrlRead {
 }
 
 /// How a register is reset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegResetDecision {
     /// `= v` (or `Reg(x, reset: v)`).
     Value,
-    /// Explicit payload-less variant. Only the tag is initialized.
-    ExplicitTag,
+    /// Only the tags are reset at these field paths. Other fields reset fully.
+    ExplicitTags(TagPaths),
     /// `noreset`.
     NoReset,
     /// No annotation; the `@reset` variants of the type's unions are reset. `whole` is true when
@@ -376,9 +433,15 @@ impl LogicValInfo {
             is_seq_local: false,
             bit_order: None,
             is_zero_payload_variant_ctor: false,
+            tag_only: TagPaths::default(),
             const_val: None,
             payload_reads: None,
         }
+    }
+
+    pub(crate) fn with_tags(mut self, tags: TagPaths) -> Self {
+        self.tag_only = tags;
+        self
     }
 
     pub fn rvalue_with_path(ty: LogicTy, timing: TimingVal, path: AssignPath) -> Self {
@@ -390,6 +453,7 @@ impl LogicValInfo {
             is_seq_local: false,
             bit_order: None,
             is_zero_payload_variant_ctor: false,
+            tag_only: TagPaths::default(),
             const_val: None,
             payload_reads: None,
         }
@@ -404,6 +468,7 @@ impl LogicValInfo {
             is_seq_local: false,
             bit_order: None,
             is_zero_payload_variant_ctor: false,
+            tag_only: TagPaths::default(),
             const_val: Some(const_val),
             payload_reads: None,
         }
@@ -418,6 +483,7 @@ impl LogicValInfo {
             is_seq_local: false,
             bit_order: None,
             is_zero_payload_variant_ctor: false,
+            tag_only: TagPaths::default(),
             const_val: None,
             payload_reads: None,
         }
@@ -432,6 +498,7 @@ impl LogicValInfo {
             is_seq_local: false,
             bit_order: None,
             is_zero_payload_variant_ctor: true,
+            tag_only: TagPaths::root(),
             const_val: None,
             payload_reads: None,
         }
@@ -585,6 +652,8 @@ pub struct ModuleInstInfo {
     pub port_order: Vec<String>,
     pub interfaces: HashMap<String, InterfaceInstInfo>,
     pub interface_order: Vec<String>,
+    /// Output-to-input paths after substituting this instance's parameters.
+    pub(crate) comb_feedthroughs: Vec<(String, String)>,
     pub def_span: Span,
 }
 
@@ -605,8 +674,8 @@ pub struct LogicFnParam {
     pub ty: LogicTy,
     pub timing: TimingVal,
     pub span: Span,
-    /// Signal id of an input parameter inside the function body.
-    pub sid: Option<u32>,
+    /// Signal id of this parameter or result inside the function body.
+    pub sid: u32,
 }
 
 /// Recorded external assignment inside a `LogicFn` body, deferred to call sites so the

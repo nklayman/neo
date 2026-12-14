@@ -243,11 +243,13 @@ impl ModuleBuilder {
                 join_opt(self.expr_timing(cond), self.expr_timing(then_val)),
                 self.expr_timing(else_val),
             ),
-            Expr::Concat { parts, .. } => parts
-                .iter()
-                .fold(Some(IrTiming::Constant), |acc, p| {
-                    join_opt(acc, self.expr_timing(p))
-                }),
+            Expr::Concat { parts, .. } => {
+                let mut timing = Some(IrTiming::Constant);
+                for part in parts {
+                    timing = join_opt(timing, self.expr_timing(part));
+                }
+                timing
+            }
             Expr::Select {
                 index, elements, ..
             } => elements

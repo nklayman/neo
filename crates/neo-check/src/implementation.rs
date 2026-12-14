@@ -64,7 +64,7 @@ impl Checker<'_> {
         let Some(depth) = self.expect_uint_arg(depth, scope) else {
             return;
         };
-        let MetaVal::Bool(sync) = self.eval_expr(sync, scope, None) else {
+        let MetaVal::Bool(_) = self.eval_expr(sync, scope, None) else {
             self.emit_error(
                 "invalid_memory",
                 span,
@@ -128,7 +128,7 @@ impl Checker<'_> {
                         name.span,
                     );
                 }
-                ports.insert(pname, (len.clone(), w.clone(), p.clone()));
+                ports.insert(pname, (len.clone(), w.clone()));
             }
         }
         if ports.len() != 5
@@ -143,8 +143,8 @@ impl Checker<'_> {
             );
             return;
         }
-        let (r, w, dst) = &ports["rdata"];
-        let (p, _, _) = &ports["wdata"];
+        let (r, w) = &ports["rdata"];
+        let (p, _) = &ports["wdata"];
         let aw = self.clog2_with_axioms(&depth);
         let valid = r
             .ge(&one)
@@ -169,9 +169,6 @@ impl Checker<'_> {
                 span,
                 "Expected at most one initialization word.",
             );
-        }
-        if self.solver.check_validity(&sync) != neo_z3::Validity::Valid {
-            self.record_comb_dep(dst.clone(), vec![ports["raddr"].2.clone()], span);
         }
     }
 }

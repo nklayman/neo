@@ -3,6 +3,7 @@ use crate::context::DecisionKind;
 use crate::{checker::Checker, scope::Scope, types::*};
 use neo_diag::Span;
 use neo_syntax::{Expr, operations::Operation};
+use neo_z3::Validity;
 
 impl Checker<'_> {
     pub(crate) fn check_operation(
@@ -153,7 +154,26 @@ impl Checker<'_> {
                     self.replay_logic_fn_external_reads(&f.external_reads, Some(&out.timing), span);
                     let acc = match op {
                         Fold => {
-                            let init = self.expect_logic_val_arg(&args[0], scope, Some(&a.ty))?;
+                            let (init, mut reads) = self.collect_ctrl_reads(|this| {
+                                this.expect_logic_val_arg(&args[0], scope, Some(&a.ty))
+                            });
+                            let init = init?;
+                            // The first invocation consumes init. Subsequent invocations
+                            // may branch on the previous result, including captured reads.
+                            if self.solver.check_validity(&len.lt(&one)) != Validity::Valid {
+                                if self.solver.check_validity(&len.le(&one)) != Validity::Valid {
+                                    reads.push((
+                                        CtrlRead {
+                                            root: AssignPath::signal(out.sid, &out.name).root,
+                                            fields: Vec::new(),
+                                            guarded: false,
+                                            is_union: crate::regs::ty_can_carry_tag(&out.ty),
+                                        },
+                                        false,
+                                    ));
+                                }
+                                self.record_ctrl_edge(&AssignPath::signal(a.sid, &a.name), &reads);
+                            }
                             self.check_logic_assignable(&init.ty, &a.ty, span);
                             self.check_timing_assignable(&a.timing, &init.timing, span);
                             timing = self.join_timings(&timing, &init.timing, span);
@@ -168,19 +188,21 @@ impl Checker<'_> {
                     if op == Reduce {
                         self.check_timing_assignable(&a.timing, &receiver.timing, span);
                     }
-                    for param in [a, b] {
-                        if (param.name != a.name || op == Reduce)
-                            && let Some(sid) = param.sid
-                            && let Some(src) = receiver.effective_path()
-                        {
+                    let params = if op == Reduce {
+                        &f.inputs[..]
+                    } else {
+                        &f.inputs[1..]
+                    };
+                    if let Some(src) = receiver.effective_path() {
+                        for param in params {
                             self.record_ctrl_edge(
-                                &AssignPath::signal(sid, &param.name),
+                                &AssignPath::signal(param.sid, &param.name),
                                 &[(
                                     CtrlRead {
                                         fields: src.fields(),
                                         root: src.root.clone(),
                                         guarded: false,
-                                        is_union: false,
+                                        is_union: crate::regs::ty_can_carry_tag(elem),
                                     },
                                     false,
                                 )],

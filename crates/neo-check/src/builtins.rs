@@ -846,7 +846,12 @@ impl Checker<'_> {
                         )
                     });
                 }
-                MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing))
+                let mut result = LogicValInfo::rvalue(target_ty, receiver.timing);
+                if matches!(result.timing, TimingVal::Constant) {
+                    result.const_val = receiver.const_val;
+                    result.tag_only = self.packed_reset_tags(&result.ty, receiver.const_val);
+                }
+                MetaVal::LogicVal(result)
             }
             ValueMethodKind::Repeat => {
                 if !self.check_arg_count(1, args.len(), call_span) {
@@ -1074,7 +1079,7 @@ impl Checker<'_> {
                 };
                 let in_param = &fn_val.inputs[0];
                 // The function's parameter takes each element's value (for the reset rules).
-                if let (Some(sid), Some(root)) = (in_param.sid, recv_root) {
+                if let Some(root) = recv_root {
                     let read = crate::types::CtrlRead {
                         fields: Vec::new(),
                         root,
@@ -1082,7 +1087,7 @@ impl Checker<'_> {
                         is_union: false,
                     };
                     self.record_ctrl_edge(
-                        &AssignPath::signal(sid, in_param.name.clone()),
+                        &AssignPath::signal(in_param.sid, &in_param.name),
                         &[(read, false)],
                     );
                 }
