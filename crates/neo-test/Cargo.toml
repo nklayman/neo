@@ -1,0 +1,13 @@
+[package]
+name = "neo-test"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+neo-check = { workspace = true }
+neo-diag = { workspace = true }
+neo-elab = { workspace = true }
+neo-ir = { workspace = true }
+neo-sim = { workspace = true }
+neo-test-macros = { path = "../neo-test-macros" }
+neo-workspace = { workspace = true }

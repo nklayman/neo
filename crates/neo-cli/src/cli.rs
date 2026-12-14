@@ -8,7 +8,10 @@ use neo_diag::{Diagnostic, DiagnosticFormatter, Severity, SourceDb};
 use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
-use neo_sim::{SimOptions, emit_interactive_cpp, emit_sim, format_neowave_table, neowave_to_vcd};
+use neo_sim::{
+    RustBindgenOptions, SimOptions, emit_interactive_cpp, emit_rust_bindings, emit_sim,
+    format_neowave_table, neowave_to_vcd,
+};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
 use neo_workspace::{
     MANIFEST_FILE_NAME, PhysicalSourceProvider, Workspace, normalize_lexical_path,
@@ -62,6 +65,8 @@ pub enum BuildFormat {
     Firrtl,
     Dyno,
     Sim,
+    #[value(name = "rust-test")]
+    RustTest,
     Ir,
     #[value(name = "rohd-stub")]
     RohdStub,
@@ -74,6 +79,7 @@ impl BuildFormat {
             BuildFormat::Firrtl => "fir",
             BuildFormat::Dyno => "dyno",
             BuildFormat::Sim => "sim.hpp",
+            BuildFormat::RustTest => "sim.rs",
             BuildFormat::Ir => "neo.ir.json",
             BuildFormat::RohdStub => "rohd.dart",
         }
@@ -672,6 +678,15 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 return 1;
             }
         },
+        BuildFormat::RustTest => {
+            match emit_rust_bindings(&design, &RustBindgenOptions::default()) {
+                Ok(b) => b.rust_code,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    return 1;
+                }
+            }
+        }
         BuildFormat::Ir => match design.to_json_pretty() {
             Ok(mut json) => {
                 json.push('\n');

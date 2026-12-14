@@ -12,6 +12,8 @@ members = [
     "crates/neo-firrtl",
     "crates/neo-dyno",
     "crates/neo-sim",
+    "crates/neo-test-macros",
+    "crates/neo-test",
     "crates/neo-lsp",
     "crates/neo-wasm",
     "crates/neo-cli",

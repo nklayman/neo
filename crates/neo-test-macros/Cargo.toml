@@ -1,0 +1,18 @@
+[package]
+name = "neo-test-macros"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+neo-check = { workspace = true }
+neo-diag = { workspace = true }
+neo-elab = { workspace = true }
+neo-ir = { workspace = true }
+neo-sim = { workspace = true }
+neo-workspace = { workspace = true }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["parsing"] }

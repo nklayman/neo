@@ -621,6 +621,23 @@ module Counter(clk: Clock) {
     assert!(hpp.contains("open_vcd"));
     assert!(hpp.contains("snapshot_state"));
 
+    // 1b. `neo build --format rust-test` emits typed Rust bindings.
+    let mut rs_out = Vec::new();
+    let mut rs_err = Vec::new();
+    assert_eq!(
+        run_cli(
+            ["neo", "build", src_str, "--format", "rust-test"],
+            &mut rs_out,
+            &mut rs_err
+        ),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&rs_err)
+    );
+    let rs = String::from_utf8(rs_out).unwrap();
+    assert!(rs.contains("pub struct CounterDut"));
+    assert!(rs.contains("pub fn count(&self) -> i8"));
+
     // 2. `neo sim --cycles 4 --wave ... --vcd ...` compiles & produces both traces.
     let mut sim_out = Vec::new();
     let mut sim_err = Vec::new();

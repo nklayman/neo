@@ -9,6 +9,7 @@ pub mod analysis;
 pub mod emit;
 pub mod flatten;
 pub mod interactive;
+pub mod rust_bindgen;
 pub mod trace;
 
 use std::fmt;
@@ -21,6 +22,7 @@ pub use analysis::{
 pub use emit::SimOptions;
 pub use flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
 pub use interactive::emit_interactive_cpp;
+pub use rust_bindgen::{RustBindgenOptions, RustBindings, emit_rust_bindings};
 pub use trace::{
     NeoWaveClock, NeoWaveFrame, NeoWaveHeader, NeoWaveSignal, NeoWaveTiming, format_neowave_table,
     format_typed_value, neowave_to_vcd, parse_neowave,
