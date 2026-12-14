@@ -131,3 +131,20 @@ Steady-state medians at `n = 1,048,576` (`1M`) cycles (`n = 16,384` shown in par
 - **Where the speedups come from:** Dropping Verilator's per-edge `eval()` + convergence loop accounts for **2.8×–17.3×** (`ref` vs Verilator); auto-vectorized batching adds another **2×–5×** when Clang vectorizes the loop (`width 8` for 32-bit, `width 4` for 64-bit); and adaptive `Option(T)` valid-mask skipping adds another **2×–7.5×** on sparse/bursty traffic.
 - **Scalar fused vs. unfused:** On short or pure open-loop pipelines (`alu_pipeline_2stage`, `deep_rejoin_8stage`), scalar `fused` is slightly slower than scalar `ref` (because `ref` exposes cross-stage OoO ILP while scalar `fused` serializes the $L$-stage chain); the payoff of fusion is in **vectorized batching** and **closed-loop hybrids** (`hybrid_closed_loop_8stage`: 14.9× scalar fused vs 7.4× ref).
 - **Thread-spawn crossover (`dual_clock_pipes_2x8`):** Spawning a `std::thread` per call makes 2-thread execution slower at `n = 257` (0.43×) and `n = 16,384` (14.6× vs 21.9× single-thread), paying off for large batches (`n = 1M`: 32.1× vs 18.2× single-thread) or persistent worker threads.
+
+### Out-of-Order Processor Benchmark
+
+End-to-end stateful CPU benchmark via `python3 scripts/bench-processor.py` (`examples/advanced/processor`, Intel Core i9-13900 on Linux WSL2, Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating trials × 64 replays, every post-edge output verified against Icarus). Only the 3-stage multiplier pipeline fuses (`depth = 3`, 2 eliminated regs); wide ROB combinational logic dominates per-cycle cost.
+
+| ROB Depth | Compiler | Verilator 5.020 | `neo-sim` Unfused | `neo-sim` Fused Scalar | `neo-sim` Batch | Build Time (Fused vs V) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 (770 cyc) | GCC 13.3 | 4.334 M/s | 6.624 M/s (1.53×) | **6.892 M/s (1.59×)** | 6.388 M/s (1.47×) | **1.39s** vs 6.54s (4.7×) |
+| 8 (721 cyc) | GCC 13.3 | 2.647 M/s | 3.873 M/s (1.46×) | **4.000 M/s (1.51×)** | 3.796 M/s (1.43×) | **1.89s** vs 7.16s (3.8×) |
+| 16 (693 cyc) | GCC 13.3 | 1.402 M/s | 2.128 M/s (1.52×) | **2.186 M/s (1.56×)** | 2.114 M/s (1.51×) | **4.02s** vs 12.47s (3.1×) |
+| 32 (693 cyc) | GCC 13.3 | 0.814 M/s | **1.032 M/s (1.27×)** | 1.027 M/s (1.26×) | 1.003 M/s (1.23×) | **7.06s** vs 17.06s (2.4×) |
+| 4 (770 cyc) | Clang 22.1 | 4.991 M/s | 5.469 M/s (1.10×) | **5.556 M/s (1.11×)** | **5.556 M/s (1.11×)** | **1.46s** vs 5.94s (4.1×) |
+| 8 (721 cyc) | Clang 22.1 | 3.283 M/s | 3.969 M/s (1.21×) | **4.072 M/s (1.24×)** | 3.884 M/s (1.18×) | **1.94s** vs 6.01s (3.1×) |
+| 16 (693 cyc) | Clang 22.1 | 1.872 M/s | 2.585 M/s (1.38×) | 2.641 M/s (1.41×) | **2.645 M/s (1.41×)** | **2.65s** vs 8.89s (3.4×) |
+| 32 (693 cyc) | Clang 22.1 | 0.896 M/s | **1.056 M/s (1.18×)** | 1.041 M/s (1.16×) | 1.045 M/s (1.17×) | **4.08s** vs 12.09s (3.0×) |
+
+See [docs/guide/processor.md](../docs/guide/processor.md#benchmark-simulation-speed) for full build/runtime memory figures and reproduction steps.

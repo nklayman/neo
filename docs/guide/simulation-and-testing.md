@@ -38,7 +38,7 @@ The native simulator models [byte-enabled RAM](/language-reference/hardware-modu
 
 The simulator evaluates [clocked assertions](/language-reference/verification#clocked-properties) before updating state, on the clock named by the enclosing `seq`. It skips checks during reset and in inactive branches. On failure, `neo sim` reports the Neo source location and message and exits with a nonzero status. Interactive stepping reports an error and keeps the last successful state. In `neo-test`, a clocked assertion triggers a Rust panic and follows the configured waveform replay policy.
 
-Pipelines can fuse on the same clock as RAM and assertions. A pipeline can sample RAM data at its input. If a RAM address, write mask, write value or assertion depends on an intermediate stage, the simulator keeps that stage observable. Batch stepping processes checks and memory accesses in clock order on every edge, including edges inside a batch. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) for a comparison against Icarus.
+Pipelines can fuse on the same clock as RAM and assertions. A pipeline can sample RAM data at its input. If a RAM address, write mask, write value or assertion depends on an intermediate stage, the simulator keeps that stage observable. Batch stepping processes checks and memory accesses in clock order on every edge, including edges inside a batch. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) and [simulation benchmarks](/guide/processor#benchmark-simulation-speed) for Icarus verification and Verilator throughput comparisons.
 
 ### Running a Quick Simulation from the CLI
 

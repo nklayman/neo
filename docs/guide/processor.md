@@ -40,6 +40,54 @@ The table reports median **millions of simulated clock cycles per second** acros
 
 Build time covers Neo code generation through linking each executable, with one build job. The memory columns show peak resident memory in MiB during the build and during replay. They include the compiler or replay harness overhead. The JSON file includes individual trial timings in nanoseconds per cycle.
 
+#### Reference measurements
+
+Measured on an Intel Core i9-13900 (Linux WSL2, pinned to one core with `taskset -c 2`), Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating-order trials × 64 replays per depth.
+
+**GCC 13.3.0 (`c++`)**
+
+| ROB | Mode | Mcycles/s | ns/cycle | vs Verilator | Build (s) | Build MiB | Run MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 (770 cyc) | unfused | 6.624 | 151.0 | 1.53× | 1.30 | 200.2 | 3.3 |
+| | fused | 6.892 | 145.1 | 1.59× | 1.39 | 215.6 | 3.3 |
+| | batch | 6.388 | 156.6 | 1.47× | 1.89 | 236.7 | 3.3 |
+| | verilator | 4.334 | 230.8 | 1.00× | 6.54 | 307.7 | 4.0 |
+| 8 (721 cyc) | unfused | 3.873 | 258.2 | 1.46× | 1.68 | 227.9 | 3.3 |
+| | fused | 4.000 | 250.0 | 1.51× | 1.89 | 245.3 | 3.3 |
+| | batch | 3.796 | 263.4 | 1.43× | 2.64 | 276.2 | 3.5 |
+| | verilator | 2.647 | 377.8 | 1.00× | 7.16 | 307.5 | 4.0 |
+| 16 (693 cyc) | unfused | 2.128 | 470.0 | 1.52× | 4.03 | 299.3 | 3.3 |
+| | fused | 2.186 | 457.5 | 1.56× | 4.02 | 311.9 | 3.3 |
+| | batch | 2.114 | 473.1 | 1.51× | 6.01 | 372.3 | 3.6 |
+| | verilator | 1.402 | 713.2 | 1.00× | 12.47 | 305.8 | 4.0 |
+| 32 (693 cyc) | unfused | 1.032 | 968.9 | 1.27× | 6.95 | 398.3 | 3.6 |
+| | fused | 1.027 | 973.7 | 1.26× | 7.06 | 407.7 | 3.6 |
+| | batch | 1.003 | 997.0 | 1.23× | 12.57 | 507.6 | 3.6 |
+| | verilator | 0.814 | 1228.7 | 1.00× | 17.06 | 306.2 | 4.1 |
+
+**Clang 22.1.8 (`clang++-22`)**
+
+| ROB | Mode | Mcycles/s | ns/cycle | vs Verilator | Build (s) | Build MiB | Run MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 (770 cyc) | unfused | 5.469 | 182.8 | 1.10× | 1.47 | 201.8 | 3.2 |
+| | fused | 5.556 | 180.0 | 1.11× | 1.46 | 214.0 | 3.2 |
+| | batch | 5.556 | 180.0 | 1.11× | 1.71 | 215.9 | 3.5 |
+| | verilator | 4.991 | 200.4 | 1.00× | 5.94 | 214.4 | 4.0 |
+| 8 (721 cyc) | unfused | 3.969 | 252.0 | 1.21× | 1.69 | 211.6 | 3.5 |
+| | fused | 4.072 | 245.6 | 1.24× | 1.94 | 229.8 | 3.3 |
+| | batch | 3.884 | 257.5 | 1.18× | 2.17 | 231.5 | 3.5 |
+| | verilator | 3.283 | 304.6 | 1.00× | 6.01 | 213.7 | 4.0 |
+| 16 (693 cyc) | unfused | 2.585 | 386.8 | 1.38× | 2.44 | 230.1 | 3.5 |
+| | fused | 2.641 | 378.6 | 1.41× | 2.65 | 262.7 | 3.5 |
+| | batch | 2.645 | 378.0 | 1.41× | 3.40 | 266.5 | 3.5 |
+| | verilator | 1.872 | 534.3 | 1.00× | 8.89 | 213.5 | 4.0 |
+| 32 (693 cyc) | unfused | 1.056 | 946.8 | 1.18× | 3.66 | 285.7 | 3.5 |
+| | fused | 1.041 | 960.8 | 1.16× | 4.08 | 348.4 | 3.5 |
+| | batch | 1.045 | 956.9 | 1.17× | 5.75 | 355.4 | 3.5 |
+| | verilator | 0.896 | 1115.6 | 1.00× | 12.09 | 213.9 | 4.3 |
+
+On this core, only the three-stage multiplier pipeline is fused (`depth = 3`, two eliminated registers), while most per-cycle work is wide combinational ROB wakeup, arbitration and rename logic. Because of that, unfused, fused scalar and batch stepping perform within a few percent of each other, and all three run 1.10×–1.59× faster than Verilator with 2×–4.7× shorter build times.
+
 ## Reusable modules
 
 Import these definitions from `blocks` in the processor project. Each module takes its clock last. The stateful blocks require `clk.hasReset`. Sizes and read-port counts must be positive.
