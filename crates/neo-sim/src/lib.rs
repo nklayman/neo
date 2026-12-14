@@ -1,11 +1,12 @@
 //! Neo-native compiled C++20 hardware simulator backend (`neo-sim`).
 //!
-//! Uses Neo's compile-time clock domains and elaboration-preserved `SingleCycle` timing
-//! metadata — independently re-verified structurally stage-by-stage in [`analysis`] —
+//! Uses Neo's compile-time clock domains and structurally verified `SingleCycle` and
+//! `Dynamic` pipelines (see [`analysis`])
 //! to eliminate convergence loops, hoist reset logic, collapse pure feed-forward pipeline
 //! stages into stateless kernels + compact ring buffers, and emit vectorized batch loops.
 
 pub mod analysis;
+mod delay;
 pub mod emit;
 pub mod flatten;
 pub mod interactive;
@@ -74,7 +75,10 @@ pub fn emit_sim_with_report(
     design: &IrDesign,
     options: &SimOptions,
 ) -> Result<(String, SimReport), SimError> {
-    let flat = flatten::flatten_design(design)?;
+    let mut flat = flatten::flatten_design(design)?;
+    if options.fuse_pipelines && !options.enable_trace {
+        delay::split_dynamic_delays(&mut flat);
+    }
     let analyzed = analysis::analyze_design(&flat, options.fuse_pipelines)?;
     let code = emit::emit_cpp(&flat, &analyzed, options)?;
 

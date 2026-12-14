@@ -1,4 +1,4 @@
-//! Dependency, clock-domain, and `SingleCycle` pipeline-island analysis for `neo-sim`.
+//! Dependency, clock-domain, and pipeline-island analysis for `neo-sim`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -21,7 +21,7 @@ pub enum CombNode {
     },
 }
 
-/// Reset behavior of a fused `SingleCycle` pipeline island.
+/// Reset behavior of a fused pipeline island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandResetPolicy {
     /// No register in the island has a reset (even during active reset, the pipeline shifts).
@@ -66,7 +66,7 @@ pub struct InvalidGuard {
     pub output_consts: Vec<BitConst>,
 }
 
-/// A structurally verified, pure feed-forward `SingleCycle` pipeline island eligible for
+/// A structurally verified, pure feed-forward pipeline island eligible for
 /// stage fusion (temporal collapse) and time-parallel SIMD batching.
 ///
 /// Although `IrTiming` metadata carried from elaboration guides candidate grouping,
@@ -77,6 +77,7 @@ pub struct InvalidGuard {
 pub struct PipelineIsland {
     pub id: usize,
     pub clock: ClockId,
+    /// Flattened timing trigger, or a fresh ID for a structurally inferred Dynamic chain.
     pub trigger: u32,
     pub start_offset: i64,
     pub end_offset: i64,
@@ -85,7 +86,7 @@ pub struct PipelineIsland {
     pub reset_policy: IslandResetPolicy,
     /// Stages ordered from `start_offset` (index 0) to `end_offset` (index `depth - 1`).
     pub stages: Vec<PipelineStage>,
-    /// External signals (top-level inputs or external regs) read by stage 0's cone.
+    /// Pre-edge inputs to the pure kernel, including sampled wires and RAM outputs.
     pub input_signals: Vec<FlatSigId>,
     /// Registers at `end_offset` whose values form the island's output boundary.
     pub output_regs: Vec<FlatSigId>,
@@ -126,7 +127,7 @@ pub enum BatchStrategy {
 #[derive(Debug, Clone)]
 pub struct ClockDomainAnalysis {
     pub clock: ClockId,
-    /// Fused pure feed-forward `SingleCycle` pipeline islands on this clock.
+    /// Fused pure feed-forward pipeline islands on this clock.
     pub fused_islands: Vec<PipelineIsland>,
     /// Remaining non-fused registers on this clock (stateful `Dynamic`, single-stage, or unfused).
     pub stateful_regs: Vec<FlatSigId>,
@@ -165,7 +166,7 @@ pub struct AnalyzedDesign {
     pub ring_output_regs: HashMap<FlatSigId, (usize, usize)>, // sig -> (island_id, slot_idx)
 }
 
-/// Analyzes `flat` into clock domains, combinational schedules, and fusable `SingleCycle` islands.
+/// Analyzes `flat` into clock domains, combinational schedules, and fusible pipeline islands.
 pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<AnalyzedDesign, SimError> {
     // 1. Build bit-accurate combinational dependency graph and topological order.
     let num_assigns = flat.assigns.len();
@@ -281,41 +282,54 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         .map(|p| p.signal)
         .collect();
 
+    // RAM inputs and assertion predicates are observable even without a top-level port.
+    let mut observed = top_output_sigs.clone();
+    for ram in &flat.memories {
+        observed.extend([ram.raddr, ram.waddr, ram.wmask, ram.wdata]);
+    }
+    observed.extend(flat.assertions.iter().map(|a| a.predicate));
+    let memory_outputs: HashSet<_> = flat.memories.iter().map(|m| m.rdata).collect();
+
     // Helper: backward combinational cone from a seed set of signals.
     // Returns `(comb_node_indices_in_topo_order, leaf_regs_and_inputs)`.
-    let backward_cone = |seeds: &HashSet<FlatSigId>| -> (Vec<usize>, HashSet<FlatSigId>) {
-        let mut visited_nodes: HashSet<usize> = HashSet::new();
-        let mut visited_sigs: HashSet<FlatSigId> = HashSet::new();
-        let mut leaves: HashSet<FlatSigId> = HashSet::new();
-        let mut queue: VecDeque<FlatSigId> = VecDeque::new();
+    let backward_cone =
+        |seeds: &HashSet<FlatSigId>, pure: bool| -> (Vec<usize>, HashSet<FlatSigId>) {
+            let mut visited_nodes: HashSet<usize> = HashSet::new();
+            let mut visited_sigs: HashSet<FlatSigId> = HashSet::new();
+            let mut leaves: HashSet<FlatSigId> = HashSet::new();
+            let mut queue: VecDeque<FlatSigId> = VecDeque::new();
 
-        for &s in seeds {
-            if visited_sigs.insert(s) {
-                queue.push_back(s);
+            for &s in seeds {
+                if visited_sigs.insert(s) {
+                    queue.push_back(s);
+                }
             }
-        }
-        while let Some(sig) = queue.pop_front() {
-            let kind = flat.signal(sig).kind;
-            if kind == SignalKind::Reg || kind == SignalKind::PortInput {
-                leaves.insert(sig);
-                continue;
-            }
-            if let Some(drivers) = comb_drivers_by_sig.get(&sig) {
-                for &nidx in drivers {
-                    if visited_nodes.insert(nidx) {
-                        for &(rsig, _, _) in &node_reads[nidx] {
-                            if visited_sigs.insert(rsig) {
-                                queue.push_back(rsig);
+            while let Some(sig) = queue.pop_front() {
+                let kind = flat.signal(sig).kind;
+                // A pure kernel can sample RAM data, but cannot execute a memory read.
+                if kind == SignalKind::Reg
+                    || kind == SignalKind::PortInput
+                    || (pure && memory_outputs.contains(&sig))
+                {
+                    leaves.insert(sig);
+                    continue;
+                }
+                if let Some(drivers) = comb_drivers_by_sig.get(&sig) {
+                    for &nidx in drivers {
+                        if visited_nodes.insert(nidx) {
+                            for &(rsig, _, _) in &node_reads[nidx] {
+                                if visited_sigs.insert(rsig) {
+                                    queue.push_back(rsig);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        let mut nodes: Vec<usize> = visited_nodes.into_iter().collect();
-        nodes.sort_by_key(|&i| topo_pos[&all_nodes[i]]);
-        (nodes, leaves)
-    };
+            let mut nodes: Vec<usize> = visited_nodes.into_iter().collect();
+            nodes.sort_by_key(|&i| topo_pos[&all_nodes[i]]);
+            (nodes, leaves)
+        };
 
     // Map each signal to all comb nodes that read it.
     let mut comb_readers_by_sig: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
@@ -328,19 +342,39 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         }
     }
 
-    // Collect per-seq-block write sets and read sets.
-    let mut seq_writes: Vec<HashSet<FlatSigId>> = Vec::with_capacity(flat.seq_blocks.len());
-    let mut seq_reads: Vec<HashSet<FlatSigId>> = Vec::with_capacity(flat.seq_blocks.len());
-    for sb in &flat.seq_blocks {
-        let mut ws = HashSet::new();
-        let mut rs = HashSet::new();
-        collect_stmt_sig_io(&sb.stmts, &mut ws, &mut rs);
-        if let Some(ref rst) = sb.reset {
-            collect_stmt_sig_io(&rst.stmts, &mut ws, &mut rs);
+    // Index exact sequential consumers once, including branch conditions. This
+    // keeps a large block of shifts from being re-filtered for every pair of stages.
+    let mut seq_consumers: HashMap<FlatSigId, HashSet<FlatSigId>> = HashMap::new();
+    let mut updates = HashMap::new();
+    if enable_fusion {
+        for (index, block) in flat.seq_blocks.iter().enumerate() {
+            let mut writes = HashSet::new();
+            collect_stmt_sig_io(&block.stmts, &mut writes, &mut HashSet::new());
+            if let Some(reset) = &block.reset {
+                collect_stmt_sig_io(&reset.stmts, &mut writes, &mut observed);
+            }
+            for dest in writes {
+                let stmts = filter_stmts_for_regs(&block.stmts, &HashSet::from([dest]));
+                let mut reads = HashSet::new();
+                collect_stmt_sig_io(&stmts, &mut HashSet::new(), &mut reads);
+                for &src in &reads {
+                    seq_consumers.entry(src).or_default().insert(dest);
+                }
+                updates.insert((index, dest), (stmts, reads));
+            }
         }
-        seq_writes.push(ws);
-        seq_reads.push(rs);
     }
+
+    // Keep the public trigger namespace unique across all clock domains.
+    let triggers: HashSet<_> = flat
+        .signals
+        .iter()
+        .filter_map(|s| match s.timing {
+            Some(FlatTiming::SingleCycle { trigger, .. }) => Some(trigger),
+            _ => None,
+        })
+        .collect();
+    let mut inferred_ids = (0..=u32::MAX).filter(|id| !triggers.contains(id));
 
     // 2. Analyze each clock domain independently.
     let mut domains: Vec<ClockDomainAnalysis> = Vec::with_capacity(flat.clocks.len());
@@ -388,22 +422,16 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             }
         }
 
-        // 2a. Identify pure feed-forward SingleCycle candidate registers on this clock.
+        // 2a. Both annotated and inferred stages must pass the same assignment checks.
         // Group by (trigger -> offset -> Vec<FlatSigId>).
         let mut candidates: BTreeMap<u32, BTreeMap<i64, Vec<FlatSigId>>> = BTreeMap::new();
+        let mut dynamic = BTreeSet::new();
         let mut reg_full_const_reset: HashMap<FlatSigId, bool> = HashMap::new();
 
         for &r in &regs_on_clk {
             let sig = flat.signal(r);
-            let Some(FlatTiming::SingleCycle {
-                trigger,
-                offset,
-                clock,
-            }) = sig.timing
-            else {
-                continue;
-            };
-            if clock != clk_id {
+            let Some(timing) = &sig.timing else { continue };
+            if !enable_fusion || timing.clock() != Some(clk_id) {
                 continue;
             }
             let Some(sbis) = reg_seq_blocks.get(&r) else {
@@ -432,24 +460,38 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                 continue;
             }
             reg_full_const_reset.insert(r, is_full_const_rst);
-            candidates
-                .entry(trigger)
-                .or_default()
-                .entry(offset)
-                .or_default()
-                .push(r);
+            match *timing {
+                FlatTiming::SingleCycle {
+                    trigger, offset, ..
+                } => {
+                    candidates
+                        .entry(trigger)
+                        .or_default()
+                        .entry(offset)
+                        .or_default()
+                        .push(r);
+                }
+                FlatTiming::Dynamic { .. } => {
+                    dynamic.insert(r);
+                }
+                FlatTiming::Constant => {}
+            }
         }
 
-        // 2b. Extract maximal valid PipelineIslands when fusion is enabled.
+        // 2b. Propose linear Dynamic chains, then apply the normal stage proofs to both kinds.
+        let inferred = dynamic_chains(&dynamic, |r| {
+            let (_, reads) = &updates[&(reg_seq_blocks[&r][0], r)];
+            backward_cone(reads, true).1
+        });
+        candidates.extend(inferred_ids.by_ref().take(inferred.len()).zip(inferred));
         let mut fused_islands: Vec<PipelineIsland> = Vec::new();
         let mut fused_reg_set: HashSet<FlatSigId> = HashSet::new();
 
-        // RAM accesses and assertion checks are observable on every edge.
-        // The fused kernels can skip intermediate ticks and their input cones.
+        // Edge effects require the ordered lane loop even when all registers fuse.
         let has_edge_effects = flat.memories.iter().any(|m| m.clock == clk_id)
             || flat.assertions.iter().any(|a| a.clock == clk_id);
-        if enable_fusion && !has_edge_effects {
-            for (trigger, by_offset) in &candidates {
+        if enable_fusion {
+            for (&trigger, by_offset) in &candidates {
                 let offsets: Vec<i64> = by_offset.keys().copied().collect();
                 // Partition into contiguous offset runs [run_start ..= run_end].
                 let mut runs: Vec<(i64, i64)> = Vec::new();
@@ -474,25 +516,19 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     let mut stage_seq: HashMap<i64, Vec<Stmt>> = HashMap::new();
 
                     for off in run_start..=run_end {
-                        let regs: HashSet<FlatSigId> = by_offset[&off].iter().copied().collect();
                         let mut stmts_all = Vec::new();
                         let mut direct_reads = HashSet::new();
                         for &r in &by_offset[&off] {
                             let sbi = reg_seq_blocks[&r][0];
-                            let filtered = filter_stmts_for_regs(
-                                &flat.seq_blocks[sbi].stmts,
-                                &HashSet::from([r]),
-                            );
-                            let mut dummy_w = HashSet::new();
-                            collect_stmt_sig_io(&filtered, &mut dummy_w, &mut direct_reads);
-                            stmts_all.extend(filtered);
+                            let (stmts, reads) = &updates[&(sbi, r)];
+                            direct_reads.extend(reads.iter().copied());
+                            stmts_all.extend_from_slice(stmts);
                         }
                         // Walk backward from direct_reads through combinational wires.
-                        let (c_nodes, leaves) = backward_cone(&direct_reads);
+                        let (c_nodes, leaves) = backward_cone(&direct_reads, true);
                         stage_comb.insert(off, c_nodes);
                         stage_leaves.insert(off, leaves);
                         stage_seq.insert(off, stmts_all);
-                        let _ = regs;
                     }
 
                     // Determine valid stage transitions: `off - 1 -> off` is fusable if:
@@ -502,9 +538,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     //    no top-level output reads, no skip edges to off + 1 or other domains!).
                     // 3. Reset policies match (both no-reset, or both full-const-reset) if
                     //    this clock has an active reset signal.
-                    let clk_has_reset = clk.reset_active_high_signal.is_some();
+                    let clk_has_reset =
+                        clk.reset_active_high_signal.is_some() || clk.reset_port_signal.is_some();
 
                     let mut cut_after: HashSet<i64> = HashSet::new();
+                    let mut stage_owned = HashMap::new();
                     for off in (run_start + 1)..=run_end {
                         let prev_regs: HashSet<FlatSigId> =
                             by_offset[&(off - 1)].iter().copied().collect();
@@ -541,20 +579,19 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                             stage_comb[&off].iter().copied().collect();
                         let stage_off_regs: HashSet<FlatSigId> =
                             by_offset[&off].iter().copied().collect();
-                        if has_external_consumer(
+                        if let Some(owned) = exclusive_consumers(
                             &prev_regs,
                             &stage_off_comb,
                             &stage_off_regs,
-                            flat,
                             &all_nodes,
                             &node_writes,
                             &comb_readers_by_sig,
-                            &top_output_sigs,
-                            &seq_writes,
-                            &seq_reads,
+                            &observed,
+                            &seq_consumers,
                         ) {
+                            stage_owned.insert(off, owned);
+                        } else {
                             cut_after.insert(off - 1);
-                            continue;
                         }
                     }
 
@@ -604,7 +641,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                     let comb_nodes: Vec<CombNode> =
                                         stage_comb[&o].iter().map(|&i| all_nodes[i]).collect();
                                     if o > sub_start {
-                                        owned_comb_nodes.extend(comb_nodes.iter().copied());
+                                        owned_comb_nodes.extend(stage_owned.remove(&o).unwrap());
                                     }
                                     if o < sub_end {
                                         internal_regs.extend(regs.iter().copied());
@@ -629,14 +666,21 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                     });
                                 }
 
-                                // Check whether stage 0's comb nodes are also exclusively used by stage 0.
-                                // (Stage 0 reads external signals, so its comb nodes might be shared
-                                // with external outputs/FSMs; we leave them in pre_seq_comb_nodes
-                                // unless exclusively used, and re-evaluate inside eval_pipe safely
-                                // using local temporaries!)
-
+                                // A Dynamic head can be fed by a large shared state machine.
+                                // Sample its pre-edge wires instead of rebuilding it in the kernel.
                                 let mut input_signals: Vec<FlatSigId> =
-                                    stage_leaves[&sub_start].iter().copied().collect();
+                                    if !triggers.contains(&trigger) {
+                                        stages[0].comb_nodes.clear();
+                                        let mut reads = HashSet::new();
+                                        collect_stmt_sig_io(
+                                            &stages[0].seq_stmts,
+                                            &mut HashSet::new(),
+                                            &mut reads,
+                                        );
+                                        reads.into_iter().collect()
+                                    } else {
+                                        stage_leaves[&sub_start].iter().copied().collect()
+                                    };
                                 input_signals.sort();
 
                                 let output_regs = by_offset[&sub_end].clone();
@@ -657,7 +701,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 fused_islands.push(PipelineIsland {
                                     id: island_id,
                                     clock: clk_id,
-                                    trigger: *trigger,
+                                    trigger,
                                     start_offset: sub_start,
                                     end_offset: sub_end,
                                     depth,
@@ -745,7 +789,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                 &mut seq_read_seeds,
             );
         }
-        let (pre_seq_indices, _) = backward_cone(&seq_read_seeds);
+        let (pre_seq_indices, _) = backward_cone(&seq_read_seeds, false);
         let pre_seq_comb_nodes: Vec<CombNode> = pre_seq_indices
             .into_iter()
             .map(|i| all_nodes[i])
@@ -786,14 +830,18 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                 .all(|&s| flat.signal(s).kind == SignalKind::PortInput);
             let out_reg_set: HashSet<FlatSigId> = isl.output_regs.iter().copied().collect();
 
-            if stateful_regs.is_empty() && all_inputs_are_ports && isl.depth >= 2 {
+            if !has_edge_effects
+                && stateful_regs.is_empty()
+                && all_inputs_are_ports
+                && isl.depth >= 2
+            {
                 // Find all top-level output ports driven exclusively by this island's output_regs.
                 let mut dom_out_seeds = HashSet::new();
                 let mut total_nonzero_outputs = 0usize;
                 for p in &flat.ports {
                     if p.dir == PortDir::Output && p.width > 0 {
                         total_nonzero_outputs += 1;
-                        let (_, leaves) = backward_cone(&HashSet::from([p.signal]));
+                        let (_, leaves) = backward_cone(&HashSet::from([p.signal]), false);
                         if !leaves.is_empty() && leaves.iter().all(|l| out_reg_set.contains(l)) {
                             domain_output_ports.push(p.signal);
                             dom_out_seeds.insert(p.signal);
@@ -811,7 +859,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     !domain_output_ports.is_empty()
                 };
                 if open_loop_ok {
-                    let (dom_comb_idx, _) = backward_cone(&dom_out_seeds);
+                    let (dom_comb_idx, _) = backward_cone(&dom_out_seeds, false);
                     domain_output_comb_nodes = dom_comb_idx
                         .into_iter()
                         .map(|i| all_nodes[i])
@@ -830,7 +878,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     BatchStrategy::StandardLoop
                 }
             } else if flat.clocks.len() == 1 && isl.depth >= 2 {
-                // Closed-loop hybrid: stateful FSM + pure SingleCycle pipeline of depth L >= 2!
+                // Closed-loop hybrid: stateful FSM + pure pipeline of depth L >= 2!
                 BatchStrategy::ClosedLoopSuperStep { k_min: isl.depth }
             } else {
                 BatchStrategy::StandardLoop
@@ -865,7 +913,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
     }
 
     // 3. Compute combinational nodes needed to materialize all top-level outputs.
-    let (out_comb_indices, _) = backward_cone(&top_output_sigs);
+    let (out_comb_indices, _) = backward_cone(&top_output_sigs, false);
     let output_comb_nodes: Vec<CombNode> = out_comb_indices
         .into_iter()
         .map(|i| all_nodes[i])
@@ -881,26 +929,56 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
     })
 }
 
-/// Checks whether any register in `prev_regs` has a combinational or sequential consumer
-/// outside `(allowed_comb, allowed_regs)`.
+/// Infer an order only for unambiguous, single-predecessor chains. A fork
+/// ends a chain, and a cycle has no head, so it cannot be traversed here.
+fn dynamic_chains(
+    regs: &BTreeSet<FlatSigId>,
+    leaves: impl Fn(FlatSigId) -> HashSet<FlatSigId>,
+) -> Vec<BTreeMap<i64, Vec<FlatSigId>>> {
+    let mut next = HashMap::new();
+    for &reg in regs {
+        let inputs = leaves(reg);
+        if inputs.len() == 1 {
+            let prev = *inputs.iter().next().unwrap();
+            if prev != reg && regs.contains(&prev) {
+                next.entry(prev)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(reg));
+            }
+        }
+    }
+    let children: HashSet<_> = next.values().flatten().copied().collect();
+    regs.iter()
+        .filter(|r| !children.contains(r) && matches!(next.get(r), Some(Some(_))))
+        .map(|&head| {
+            std::iter::successors(Some(head), |r| next.get(r).copied().flatten())
+                .enumerate()
+                .map(|(offset, reg)| (offset as i64, vec![reg]))
+                .collect()
+        })
+        .collect()
+}
+
+/// Return only nodes downstream of the eliminated registers. Independent inputs
+/// to the same stage (e.g. a constant wire also driving a RAM port) stay shared.
+/// Any consumer outside the next stage prevents eliminating the registers.
 #[allow(clippy::too_many_arguments)]
-fn has_external_consumer(
+fn exclusive_consumers(
     prev_regs: &HashSet<FlatSigId>,
     allowed_comb: &HashSet<usize>,
     allowed_regs: &HashSet<FlatSigId>,
-    flat: &FlatDesign,
-    _all_nodes: &[CombNode],
+    all_nodes: &[CombNode],
     node_writes: &[Vec<(FlatSigId, u32, u32)>],
     comb_readers_by_sig: &HashMap<FlatSigId, Vec<usize>>,
-    top_output_sigs: &HashSet<FlatSigId>,
-    seq_writes: &[HashSet<FlatSigId>],
-    seq_reads: &[HashSet<FlatSigId>],
-) -> bool {
+    observed: &HashSet<FlatSigId>,
+    seq_consumers: &HashMap<FlatSigId, HashSet<FlatSigId>>,
+) -> Option<HashSet<CombNode>> {
+    let mut owned = HashSet::new();
     let mut visited_sigs: HashSet<FlatSigId> = HashSet::new();
     let mut queue: VecDeque<FlatSigId> = VecDeque::new();
     for &r in prev_regs {
-        if top_output_sigs.contains(&r) {
-            return true;
+        if observed.contains(&r) {
+            return None;
         }
         visited_sigs.insert(r);
         queue.push_back(r);
@@ -911,11 +989,12 @@ fn has_external_consumer(
         if let Some(readers) = comb_readers_by_sig.get(&sig) {
             for &nidx in readers {
                 if !allowed_comb.contains(&nidx) {
-                    return true;
+                    return None;
                 }
+                owned.insert(all_nodes[nidx]);
                 for &(wsig, _, _) in &node_writes[nidx] {
-                    if top_output_sigs.contains(&wsig) {
-                        return true;
+                    if observed.contains(&wsig) {
+                        return None;
                     }
                     if visited_sigs.insert(wsig) {
                         queue.push_back(wsig);
@@ -924,29 +1003,15 @@ fn has_external_consumer(
             }
         }
 
-        // Check all seq blocks reading `sig`.
-        for (sbi, rs) in seq_reads.iter().enumerate() {
-            if !rs.contains(&sig) {
-                continue;
-            }
-            // Check every register in `seq_writes[sbi]` whose specific filtered update reads `sig`.
-            for &dst_reg in &seq_writes[sbi] {
-                if allowed_regs.contains(&dst_reg) {
-                    continue;
-                }
-                let filtered =
-                    filter_stmts_for_regs(&flat.seq_blocks[sbi].stmts, &HashSet::from([dst_reg]));
-                let mut dw = HashSet::new();
-                let mut dr = HashSet::new();
-                collect_stmt_sig_io(&filtered, &mut dw, &mut dr);
-                if dr.contains(&sig) {
-                    return true;
-                }
-            }
+        if seq_consumers
+            .get(&sig)
+            .is_some_and(|regs| !regs.is_subset(allowed_regs))
+        {
+            return None;
         }
     }
 
-    false
+    Some(owned)
 }
 
 /// Checks if `reg` has all bits `[0..width)` unconditionally overwritten on every path through `stmts`.

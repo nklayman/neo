@@ -3,7 +3,7 @@
 **Status:** Implemented and differentially tested against Verilator 5.032 (worktree `feat/fast-sim`).
 **Date:** 2026-12-14
 
-This design specifies `neo-sim`, a compiled C++20 hardware simulator backend for Neo that uses Neo's compile-time clock domains and structurally verified `SingleCycle` pipeline regions to generate faster simulation code than Verilator.
+This design specifies `neo-sim`, a compiled C++20 hardware simulator backend for Neo that uses Neo's compile-time clock domains and structurally verified `SingleCycle` and `Dynamic` pipeline regions to generate faster simulation code than Verilator.
 
 ## 1. Motivation
 
@@ -47,9 +47,9 @@ FlatDesign (inlined @top module, global FlatSigIds, global root ClockIds,
 AnalyzedDesign
   ├─ Bit-accurate combinational topological sort (CombNode[])
   ├─ Per-clock register classification:
-  │    - Pure feed-forward SingleCycle candidates (unconditionally written across
+  │    - Pure feed-forward SingleCycle and Dynamic candidates (unconditionally written across
   │      [0..width), single Posedge seq block, no mixed reset)
-  │    - Stateful registers (Dynamic, or conditional SingleCycle without `else`)
+  │    - Stateful registers (including feedback and conditional holds)
   ├─ PipelineIsland[] (structurally verified maximal feed-forward sub-runs of
   │                    depth L >= 2; split at external taps, mid-stage inputs,
   │                    skip edges, feedback edges, or reset-policy boundaries)
@@ -72,6 +72,10 @@ Each top-level clock `clk` emits:
 - `void eval_comb()` — evaluates combinational outputs from current ports and state.
 
 ### 4.2 Pipeline Stage Fusion (Temporal Collapse)
+The simulator groups `SingleCycle` registers by trigger and offset. For `Dynamic` registers it follows single-predecessor dependencies through combinational logic, stopping at branches and skipping cycles. In fast models, `delay.rs` first exposes the elements of a packed shift register if only the last element is observed. Both paths use the same full-write, reset and external-consumer checks.
+
+RAM outputs are sampled inputs to a pure kernel. RAM address, data and mask inputs and assertion predicates act as external consumers. A domain with these effects uses an ordered loop for the effects, including the first phase of a single-clock super-step. Captured assertions use scalar stepping so that a failure leaves all earlier edges committed.
+
 For each structurally verified `PipelineIsland` of depth $L \ge 2$:
 - Stages `0 .. L-1` are collapsed into a pure stateless `eval_pipe_k(...)` function keeping all intermediate stage values in CPU registers.
 - All $L - 1$ internal stages' registers are removed from the simulator state struct and replaced by an `alignas(64)` $L$-entry output ring buffer (`pipe_ring_k[L]`).

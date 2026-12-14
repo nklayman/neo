@@ -596,3 +596,136 @@ module CombBypassPipe(t: Timing) {
         "OpenLoopVectorized is invalid when an output has direct combinational input feedthrough"
     );
 }
+
+#[test]
+fn dynamic_chains_require_independent_unconditional_stages() {
+    let template = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Bits(8);
+  input flush(Dynamic(clk));
+  output y(Dynamic(clk)): Bits(8);
+} {
+  reg a(Dynamic(clk)): Bits(8) = 0;
+  reg b(Dynamic(clk)): Bits(8) = 0;
+  logic next(Dynamic(clk)): Bits(8) = a ^ 5#8;
+  assign y = b;
+  seq clk { UPDATE }
+}
+"#;
+    for (update, count) in [
+        ("a = x; b = next;", 1),
+        ("a = b; b = next;", 0),
+        ("a = a ^ x; b = next;", 0),
+        ("a = x; if !flush { b = next; };", 0),
+        ("a = x; b = if flush { 0#8 } else { next };", 0),
+        ("a = x; b = next; assert(next != 0#8, \"tap\");", 0),
+    ] {
+        let design = compile_neo(&template.replace("UPDATE", update));
+        let (_, report) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
+        assert_eq!(report.fused_islands, count, "{update}");
+    }
+}
+
+#[test]
+fn packed_delays_preserve_taps_and_per_stage_controls() {
+    let template = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Bits(8);
+  input flush(Dynamic(clk));
+  output y(Dynamic(clk)): Bits(8);
+} {
+  reg data(Dynamic(clk)): Array(Bits(8), 3) = 0;
+  assign y = data[2];
+  seq clk {
+    data[0] = x;
+    data[1] = data[0];
+    data[2] = data[1];
+  }
+}
+"#;
+    let design = compile_neo(template);
+    let (_, report) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
+    assert_eq!(report.max_fused_depth, 3);
+    for options in [
+        SimOptions {
+            enable_trace: true,
+            ..Default::default()
+        },
+        SimOptions {
+            fuse_pipelines: false,
+            ..Default::default()
+        },
+    ] {
+        let (_, report) = emit_sim_with_report(&design, &options).unwrap();
+        assert_eq!(report.stateful_regs, 1);
+        assert_eq!(report.fused_islands, 0);
+    }
+    for src in [
+        template.replace("y = data[2]", "y = data[2] ^ data[1]"),
+        template.replace("= data[0];", "= if flush { 0#8 } else { data[0] };"),
+        template.replace("data[2] = data[1]", "data[2] = data[0]"),
+    ] {
+        let (_, report) = emit_sim_with_report(&compile_neo(&src), &SimOptions::default()).unwrap();
+        assert_eq!(report.fused_islands, 0);
+    }
+}
+
+#[test]
+fn assertion_tap_splits_a_dynamic_pipeline_and_forces_ordered_batches() {
+    let design = compile_neo(
+        r#"
+@top module Top(clk: Clock) {
+  input x(Dynamic(clk));
+  output y(Dynamic(clk));
+} {
+  reg a(Dynamic(clk)): Bits(1);
+  reg b(Dynamic(clk)): Bits(1);
+  reg c(Dynamic(clk)): Bits(1);
+  reg d(Dynamic(clk)): Bits(1);
+  assign y = d;
+  seq clk {
+    a = x;
+    b = a;
+    c = b;
+    d = c;
+    assert(b, "tap");
+  }
+}
+"#,
+    );
+    let (_, report) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
+    assert_eq!(report.fused_islands, 2);
+    assert_eq!(report.max_fused_depth, 2);
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::ClosedLoopSuperStep { k_min: 2 }
+    );
+}
+
+#[test]
+fn independent_assertion_keeps_annotated_pipeline_fused_and_checks_each_lane() {
+    let design = compile_neo(
+        r#"
+@top module Top(t: Timing) {
+  input x(t);
+  output y(t + 2);
+} {
+  reg a(t + 1): Bits(1);
+  reg b(t + 2): Bits(1);
+  assign y = b;
+  seq t.clock {
+    a = x;
+    b = a;
+    assert(x, "check every input");
+  }
+}
+"#,
+    );
+    let (_, report) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.stateful_regs, 0);
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::ClosedLoopSuperStep { k_min: 2 }
+    );
+}

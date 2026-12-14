@@ -177,7 +177,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub split_files: bool,
 
-    /// Disable `SingleCycle` pipeline stage fusion when emitting `--format sim` (reference mode).
+    /// Disable pipeline stage fusion when emitting `--format sim` (reference mode).
     #[arg(long)]
     pub sim_no_fuse: bool,
 

@@ -783,3 +783,115 @@ module Ram(sync: Bool, c: Clock) {
     assert_eq!(replies[9]["values"][now], "5a5a");
     assert_eq!(replies[9]["values"][prev], "5a5a");
 }
+
+#[test]
+fn fused_batches_sample_ram_and_assertions_on_each_edge() {
+    let source = r#"
+module Ram(sync: Bool, c: Clock) {
+  input raddr(Dynamic(c)): Array(Bits(2), 1);
+  output rdata(Dynamic(c)): Array(Bits(8), 1);
+  input waddr(Dynamic(c)): Array(Bits(2), 1);
+  input wdata(Dynamic(c)): Array(Bits(8), 1);
+  input wmask(Dynamic(c)): Array(Bits(1), 1);
+} {
+  memory(c, 4, sync, 90#8);
+}
+@top module Top(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Bits(8);
+  input bad(Dynamic(clk));
+  output y(Dynamic(clk)): Bits(8);
+  output word(Dynamic(clk)): Bits(8);
+} {
+  mod ram = Ram(SYNC, clk);
+  reg a(Dynamic(clk)): Bits(8) = 1#8;
+  reg b(Dynamic(clk)): Bits(8) = 2#8;
+  reg c(Dynamic(clk)): Bits(8) = 3#8;
+  reg d(Dynamic(clk)): Bits(8) = 4#8;
+  logic tap(Dynamic(clk)): Bits(8) = b ^ 7#8;
+  assign ram.raddr[0] = 0#2;
+  assign ram.waddr[0] = 0#2;
+  assign ram.wdata[0] = tap;
+  assign ram.wmask[0] = 1#1;
+  assign word = ram.rdata[0];
+  assign y = d;
+  seq clk {
+    a = ram.rdata[0] ^ x;
+    b = a;
+    c = tap;
+    d = c;
+    assert(!bad, "bad lane");
+  }
+}
+"#;
+    let dir = TempDir::new("batch_ram");
+    for sync in ["false", "true"] {
+        let design = elaborate_inline(&source.replace("SYNC", sync));
+        for (name, fuse) in [("Fast", true), ("Reference", false)] {
+            let (code, report) = neo_sim::emit_sim_with_report(
+                &design,
+                &SimOptions {
+                    class_name: Some(name.into()),
+                    fuse_pipelines: fuse,
+                    enable_trace: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.fused_islands, if fuse { 2 } else { 0 });
+            fs::write(dir.0.join(format!("{name}.hpp")), code).unwrap();
+        }
+        let main = dir.0.join("check.cpp");
+        let exe = dir.0.join("check");
+        fs::write(
+            &main,
+            r#"
+#include "Fast.hpp"
+#include "Reference.hpp"
+#include <cassert>
+#include <cstring>
+int main() {
+    Reference reference;
+    Fast aos, soa;
+    for (int round = 0; round < 2; ++round) {
+        reference.step_reset();
+        aos.step_reset();
+        soa.step_reset();
+        constexpr int n = 17;
+        uint8_t x[n], bad[n]{}, y[n], word[n];
+        Fast::Inputs in[n];
+        Fast::Outputs out[n];
+        for (int i = 0; i < n; ++i) in[i].x = x[i] = 31*i + round;
+        aos.step_batch(in, out, n);
+        soa.step_batch_soa(x, bad, y, word, n);
+        for (int i = 0; i < n; ++i) {
+            reference.x = x[i];
+            reference.step();
+            assert(reference.y == out[i].y && reference.y == y[i]);
+            assert(reference.word == out[i].word && reference.word == word[i]);
+        }
+        // A captured failure on the second lane commits only the first edge.
+        aos.neo_capture_assertions = true;
+        in[1].bad = 1;
+        aos.step_batch(in, out, n);
+        assert(aos.neo_assertion_failure && std::strstr(aos.neo_assertion_failure, "bad lane"));
+        reference.x = soa.x = x[0];
+        reference.step();
+        soa.step();
+        aos.neo_assertion_failure = nullptr;
+        aos.neo_capture_assertions = false;
+        aos.bad = 0;
+        for (int i = 0; i < 6; ++i) {
+            reference.x = aos.x = soa.x = x[i];
+            soa.step();
+            aos.step();
+            reference.step();
+            assert(reference.y == aos.y && reference.word == aos.word);
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        compile_cpp(&main, &exe);
+        assert!(Command::new(&exe).status().unwrap().success());
+    }
+}

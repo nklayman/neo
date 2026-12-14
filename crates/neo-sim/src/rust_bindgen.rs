@@ -59,19 +59,9 @@ pub fn emit_rust_bindings(
     design: &IrDesign,
     options: &RustBindgenOptions,
 ) -> Result<RustBindings, SimError> {
-    let flat = flatten::flatten_design(design)?;
-    let analyzed_fast = analysis::analyze_design(&flat, true)?;
+    let mut flat = flatten::flatten_design(design)?;
     let analyzed_trace = analysis::analyze_design(&flat, false)?;
 
-    let fast_hpp = emit::emit_cpp(
-        &flat,
-        &analyzed_fast,
-        &SimOptions {
-            fuse_pipelines: true,
-            class_name: Some("FastSim".to_string()),
-            enable_trace: false,
-        },
-    )?;
     let trace_hpp = emit::emit_cpp(
         &flat,
         &analyzed_trace,
@@ -79,6 +69,18 @@ pub fn emit_rust_bindings(
             fuse_pipelines: false,
             class_name: Some("TraceSim".to_string()),
             enable_trace: true,
+        },
+    )?;
+
+    crate::delay::split_dynamic_delays(&mut flat);
+    let analyzed_fast = analysis::analyze_design(&flat, true)?;
+    let fast_hpp = emit::emit_cpp(
+        &flat,
+        &analyzed_fast,
+        &SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
         },
     )?;
 

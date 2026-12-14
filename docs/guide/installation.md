@@ -100,7 +100,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 - `--out <path>`: Write output to a file, or into a directory (an existing directory, or any path ending in `/`) using a file named after the top module. Without `--out`, output goes to `stdout`.
 - `--top <module>`: Build this module from the entry file instead of the `@top` modules.
 - `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
-- `--sim-no-fuse`: With `--format sim`, disable `SingleCycle` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
+- `--sim-no-fuse`: With `--format sim`, disable `SingleCycle` and `Dynamic` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
 - `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks.
 
 See [Code Generation](/language-reference/code-generation) for details on each format.

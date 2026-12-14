@@ -11,9 +11,26 @@ Because Neo knows every signal's exact hardware type, clock domain, and `SingleC
 `neo-sim` compiles elaborated designs directly into a self-contained C++20 header (`.sim.hpp`) with no external runtime dependencies:
 
 - **Clock-domain separation**: each clock domain has its own independent stepping method (`step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`) with reset logic hoisted out of the steady-state hot path.
-- **Structurally verified `SingleCycle` pipeline fusion**: pure feed-forward pipeline islands (depth $\ge 2$) are collapsed into stateless kernels plus compact output ring buffers, unlocking time-parallel SIMD batch loops (`step_batch` / `step_batch_soa`) and multi-island super-stepping for closed-loop designs.
+- **Pipeline fusion** combines two or more verified feed-forward stages into a stateless computation and a ring buffer that preserves the original latency. Both `step_batch` and `step_batch_soa` can use this optimization.
 - **Valid-guarded `Option(T)` / tagged-union skipping**: when a fused pipeline's input is a tagged union with a provably side-effect-free empty variant (such as `.Invalid` or `.Idle`), batch stepping skips idle chunks and evaluates sparse lanes selectively.
 - **Cycle-accurate reference mode**: pass `--sim-no-fuse` (or `SimOptions { fuse_pipelines: false, .. }`) to keep every intermediate pipeline register and internal combinational wire visible for debugging and waveform capture.
+
+### Which pipelines can fuse?
+
+The simulator uses `SingleCycle` offsets to find candidate stages. For `Dynamic(clk)` registers it follows the data dependencies, looking for a linear chain. Each stage must overwrite every bit on every rising edge. After the first stage, each inferred stage must depend only on the preceding register and constants. A hold, feedback path, extra input or change in reset policy can break the chain. An intermediate value used elsewhere stays available at a pipeline boundary.
+
+For example, the following registers can fuse even though their timing is dynamic.
+
+```neo
+reg a(Dynamic(clk)): Bits(8) = 0;
+reg b(Dynamic(clk)): Bits(8) = 0;
+seq clk {
+  a = x;
+  b = a ^ 5#8;
+}
+```
+
+Fast simulation also recognizes packed arrays that unconditionally shift by one element each edge and expose only the final element. Tracing keeps the packed representation. Use `--sim-no-fuse` to inspect all individual registers.
 
 ### RAM and clocked assertions
 
@@ -21,7 +38,7 @@ The native simulator models [byte-enabled RAM](/language-reference/hardware-modu
 
 The simulator evaluates [clocked assertions](/language-reference/verification#clocked-properties) before updating state, on the clock named by the enclosing `seq`. It skips checks during reset and in inactive branches. On failure, `neo sim` reports the Neo source location and message and exits with a nonzero status. Interactive stepping reports an error and keeps the last successful state. In `neo-test`, a clocked assertion triggers a Rust panic and follows the configured waveform replay policy.
 
-Clock domains with RAM or assertions use ordinary cycle-by-cycle stepping, including in batch mode. Other domains remain eligible for pipeline fusion. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) for a comparison against Icarus.
+Pipelines can fuse on the same clock as RAM and assertions. A pipeline can sample RAM data at its input. If a RAM address, write mask, write value or assertion depends on an intermediate stage, the simulator keeps that stage observable. Batch stepping processes checks and memory accesses in clock order on every edge, including edges inside a batch. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) for a comparison against Icarus.
 
 ### Running a Quick Simulation from the CLI
 
