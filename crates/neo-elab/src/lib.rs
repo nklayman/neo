@@ -11,12 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use neo_check::CheckedProgram;
 use neo_diag::{Diagnostic, FileId, Span};
 use neo_ir::{
-    IrDesign, IrLoc, IrModule, ModuleId, optimize_design, sanitize_ident, verify_design,
+    IrDesign, IrLoc, IrModule, IrModuleTiming, ModuleId, optimize_design, sanitize_ident,
+    verify_design,
 };
 use neo_syntax::TopLevelItem;
 use neo_workspace::LoadedProgram;
 
-use crate::value::{Builtin, CallArg, ConcreteArg, ElabClock, ElabType, Scope, Val};
+use crate::value::{Builtin, CallArg, ConcreteArg, ElabClock, ElabTiming, ElabType, Scope, Val};
 
 /// Output of monomorphizing elaboration.
 #[derive(Debug, Clone)]
@@ -71,6 +72,8 @@ pub(crate) struct ElaboratedModMeta {
     pub(crate) clock_ports: Vec<(String, String)>,
     /// Generated reset input ports the module uses, as `(port name, providing parameter)`.
     pub(crate) reset_ports: Vec<(String, String)>,
+    /// Local trigger IDs allocated for each `Timing` parameter of this module.
+    pub(crate) param_triggers: Vec<(String, u32)>,
 }
 
 pub(crate) struct Elaborator<'a> {
@@ -84,6 +87,7 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) module_meta: HashMap<ModuleId, ElaboratedModMeta>,
     pub(crate) modules: Vec<IrModule>,
     pub(crate) module_locs: BTreeMap<ModuleId, IrLoc>,
+    pub(crate) module_timing: BTreeMap<ModuleId, IrModuleTiming>,
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
     pub(crate) reserved_top_names: HashMap<(FileId, usize), String>,
@@ -103,6 +107,7 @@ impl<'a> Elaborator<'a> {
             module_meta: HashMap::new(),
             modules: Vec::new(),
             module_locs: BTreeMap::new(),
+            module_timing: BTreeMap::new(),
             top_modules: Vec::new(),
             used_module_names: HashSet::new(),
             reserved_top_names: HashMap::new(),
@@ -327,7 +332,11 @@ impl<'a> Elaborator<'a> {
                         if p.ty.name == "Clock" {
                             CallArg::Clock(clk)
                         } else {
-                            CallArg::Timing(Some(clk))
+                            CallArg::Timing(ElabTiming::SingleCycle {
+                                trigger: 0,
+                                offset: 0,
+                                clock: clk,
+                            })
                         }
                     })
                     .collect();
@@ -355,6 +364,7 @@ impl<'a> Elaborator<'a> {
         design.top_modules = self.top_modules;
         design.modules = self.modules;
         design.module_locs = self.module_locs;
+        design.module_timing = self.module_timing;
 
         if let Err(verify_errors) = verify_design(&design) {
             for err in verify_errors {

@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrCombBlock,
-    IrInstance, IrModule, IrPort, IrReset, IrResetKind, IrSeqBlock, IrSignal, LValue, ModuleId,
-    PortDir, SignalId, SignalKind, Stmt, UnaryOp,
+    BitConst, CaseItem, ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrClockMeta,
+    IrCombBlock, IrInstance, IrModule, IrModuleTiming, IrPort, IrReset, IrResetKind, IrSeqBlock,
+    IrSignal, IrTiming, IrTimingBinding, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
+    UnaryOp,
 };
 
 pub(crate) struct FinalizedModule {
     pub(crate) module: IrModule,
     pub(crate) clock_ports: Vec<(String, String)>,
     pub(crate) reset_ports: Vec<(String, String)>,
+    pub(crate) param_triggers: Vec<(String, u32)>,
+    pub(crate) timing: IrModuleTiming,
 }
 
 /// Active in-place combinational lowering context for the enclosing `comb` block
@@ -37,6 +40,14 @@ pub(crate) struct ModuleBuilder {
     param_clocks: HashMap<String, String>,
     /// Clock port associated with each hardware signal in this module (used by `Reg(x)`).
     signal_clocks: HashMap<SignalId, String>,
+    /// Concrete cycle timing associated with each hardware signal in this module.
+    signal_timings: BTreeMap<SignalId, IrTiming>,
+    /// Local trigger counter for `Timing` parameters and `Timing(clk)` triggers.
+    next_trigger: u32,
+    /// Mapping from module `Timing` parameter names to their local trigger IDs.
+    param_triggers: Vec<(String, u32)>,
+    /// Per-instance caller-side timing bindings keyed by instance name.
+    instance_bindings: BTreeMap<String, Vec<IrTimingBinding>>,
     /// Clock ports created so far (only clocks the module uses become ports).
     clock_ports: HashMap<String, SignalId>,
     /// The reset of each declared clock that has one: `(kind, active low)`. Active-low resets
@@ -72,6 +83,10 @@ impl ModuleBuilder {
             declared_clocks: Vec::new(),
             param_clocks: HashMap::new(),
             signal_clocks: HashMap::new(),
+            signal_timings: BTreeMap::new(),
+            next_trigger: 0,
+            param_triggers: Vec::new(),
+            instance_bindings: BTreeMap::new(),
             clock_ports: HashMap::new(),
             clock_resets: HashMap::new(),
             reset_ports: HashMap::new(),
@@ -132,6 +147,109 @@ impl ModuleBuilder {
     /// Associates hardware signal `sig` with clock port `port`.
     pub(crate) fn set_signal_clock(&mut self, sig: SignalId, port: &str) {
         self.signal_clocks.insert(sig, port.to_string());
+    }
+
+    /// Allocates a module-local trigger ID (`0, 1, 2, ...`).
+    pub(crate) fn alloc_trigger(&mut self) -> u32 {
+        let id = self.next_trigger;
+        self.next_trigger += 1;
+        id
+    }
+
+    /// Records the local trigger ID allocated for module `Timing` parameter `param`.
+    pub(crate) fn bind_param_trigger(&mut self, param: &str, trigger: u32) {
+        self.param_triggers.push((param.to_string(), trigger));
+    }
+
+    /// Associates hardware signal `sig` with its concrete [`IrTiming`] (and its clock port if any).
+    pub(crate) fn set_signal_timing(&mut self, sig: SignalId, timing: IrTiming) {
+        if let Some(port) = timing.clock_port() {
+            self.signal_clocks.insert(sig, port.to_string());
+        }
+        self.signal_timings.insert(sig, timing);
+    }
+
+    /// Records caller-side timing bindings for child instance `inst_name`.
+    pub(crate) fn add_instance_bindings(
+        &mut self,
+        inst_name: &str,
+        bindings: Vec<IrTimingBinding>,
+    ) {
+        if !bindings.is_empty() {
+            self.instance_bindings.insert(inst_name.to_string(), bindings);
+        }
+    }
+
+    /// Infers the concrete [`IrTiming`] of an IR expression by joining its referenced signals.
+    pub(crate) fn expr_timing(&self, expr: &Expr) -> Option<IrTiming> {
+        fn join_opt(a: Option<IrTiming>, b: Option<IrTiming>) -> Option<IrTiming> {
+            match (a, b) {
+                (None, x) | (x, None) => x,
+                (Some(IrTiming::Constant), Some(x)) | (Some(x), Some(IrTiming::Constant)) => Some(x),
+                (Some(IrTiming::Dynamic { clock }), _) | (_, Some(IrTiming::Dynamic { clock })) => {
+                    Some(IrTiming::Dynamic { clock })
+                }
+                (
+                    Some(IrTiming::SingleCycle {
+                        trigger: t1,
+                        offset: o1,
+                        clock: c1,
+                    }),
+                    Some(IrTiming::SingleCycle {
+                        trigger: t2,
+                        offset: o2,
+                        clock: c2,
+                    }),
+                ) => {
+                    if t1 == t2 && o1 == o2 && c1 == c2 {
+                        Some(IrTiming::SingleCycle {
+                            trigger: t1,
+                            offset: o1,
+                            clock: c1,
+                        })
+                    } else {
+                        Some(IrTiming::Dynamic { clock: c1 })
+                    }
+                }
+            }
+        }
+        match expr {
+            Expr::Const(_) => Some(IrTiming::Constant),
+            Expr::Signal { id, .. } => self.signal_timings.get(id).cloned().or_else(|| {
+                self.signal_clocks
+                    .get(id)
+                    .map(|c| IrTiming::Dynamic { clock: c.clone() })
+            }),
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => self.expr_timing(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                join_opt(self.expr_timing(lhs), self.expr_timing(rhs))
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => join_opt(
+                join_opt(self.expr_timing(cond), self.expr_timing(then_val)),
+                self.expr_timing(else_val),
+            ),
+            Expr::Concat { parts, .. } => parts
+                .iter()
+                .fold(Some(IrTiming::Constant), |acc, p| {
+                    join_opt(acc, self.expr_timing(p))
+                }),
+            Expr::Select {
+                index, elements, ..
+            } => elements
+                .iter()
+                .fold(self.expr_timing(index), |acc, e| {
+                    join_opt(acc, self.expr_timing(e))
+                }),
+        }
     }
 
     /// Infers the clock port of an IR expression from the signals it references.
@@ -649,6 +767,9 @@ impl ModuleBuilder {
             } else if !also_comb && !is_partial_reset {
                 // Full PortOutput promotion: create `<name>_q` Reg + continuous assign `port = name_q`.
                 let reg_id = self.add_signal(&format!("{sig_name}_q"), SignalKind::Reg, sig_hw_type);
+                if let Some(t) = self.signal_timings.get(&sig_id).cloned() {
+                    self.signal_timings.insert(reg_id, t);
+                }
                 full_remap.insert(sig_id, reg_id);
                 self.assigns.push(IrAssign {
                     lhs: LValue::Whole { signal: sig_id },
@@ -691,6 +812,9 @@ impl ModuleBuilder {
                         SignalKind::Reg,
                         HwType::Bits { width: iv_w },
                     );
+                    if let Some(t) = self.signal_timings.get(&sig_id).cloned() {
+                        self.signal_timings.insert(reg_id, t);
+                    }
                     intervals.push((iv_lo, iv_hi_excl, reg_id));
                     let lhs = if iv_lo == 0 && iv_w == sig_width {
                         LValue::Whole { signal: sig_id }
@@ -827,6 +951,33 @@ impl ModuleBuilder {
         ports.append(&mut self.ports);
         self.ports = ports;
 
+        // Build clock metadata for every declared clock port that actually exists in the module.
+        let mut clocks_meta = Vec::new();
+        for (port, _) in &self.declared_clocks {
+            if self.clock_ports.contains_key(port) {
+                let (reset_kind, reset_active_low) = self
+                    .clock_resets
+                    .get(port)
+                    .map(|&(k, low)| (Some(k), low))
+                    .unwrap_or((None, false));
+                let reset_port = self
+                    .reset_ports
+                    .get(port)
+                    .map(|(_, p)| p.name.clone());
+                clocks_meta.push(IrClockMeta {
+                    clock_port: port.clone(),
+                    reset_port,
+                    reset_kind,
+                    reset_active_low,
+                });
+            }
+        }
+        let timing = IrModuleTiming {
+            signal_timings: self.signal_timings,
+            instance_bindings: self.instance_bindings,
+            clocks: clocks_meta,
+        };
+
         let ir_mod = IrModule {
             id: self.id,
             name: self.name,
@@ -844,6 +995,8 @@ impl ModuleBuilder {
             module: ir_mod,
             clock_ports: used_clocks,
             reset_ports: used_resets,
+            param_triggers: self.param_triggers,
+            timing,
         }
     }
 }

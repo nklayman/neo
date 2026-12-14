@@ -188,6 +188,7 @@ fn firrtl_primops_signed_shl_guard_comb_seq() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+            module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -316,6 +317,7 @@ fn firrtl_partial_lvalue_splitting_wire_port_and_reg() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+            module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -421,6 +423,7 @@ fn firrtl_comb_only_instances_and_select_without_clock() {
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
             module_locs: Default::default(),
+            module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -507,6 +510,7 @@ fn firrtl_wide_const_case_negedge_and_aggregates() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+            module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -615,6 +619,7 @@ fn firrtl_unmatched_case_defaults_to_zero_and_instance_names_do_not_collide() {
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
             module_locs: Default::default(),
+            module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -732,6 +737,7 @@ fn emits_internal_clock_wires_before_negedge_nodes_and_regs() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+            module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
@@ -818,6 +824,7 @@ fn firrtl_balanced_select_cat_hoisting_and_source_locators() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
         module_locs: locs,
+        module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");

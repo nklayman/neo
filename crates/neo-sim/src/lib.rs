@@ -1,0 +1,91 @@
+//! Neo-native compiled C++20 hardware simulator backend (`neo-sim`).
+//!
+//! Exploits Neo's compile-time clock domains and Z3-verified `SingleCycle` pipeline handoffs
+//! to eliminate convergence loops, hoist reset logic, collapse feed-forward pipeline stages
+//! into stateless kernels + compact ring buffers, and emit time-parallel SIMD batch loops.
+
+pub mod analysis;
+pub mod emit;
+pub mod flatten;
+
+use std::fmt;
+
+use neo_ir::IrDesign;
+
+pub use analysis::{AnalyzedDesign, BatchStrategy, IslandResetPolicy, PipelineIsland};
+pub use emit::SimOptions;
+pub use flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
+
+/// Error returned when a design cannot be compiled to a `neo-sim` C++20 simulator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimError {
+    pub message: String,
+}
+
+impl SimError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SimError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SimError {}
+
+/// Structural optimization summary produced alongside generated C++20 simulator code.
+#[derive(Debug, Clone)]
+pub struct SimReport {
+    pub top_name: String,
+    pub num_clocks: usize,
+    pub fused_islands: usize,
+    pub max_fused_depth: usize,
+    pub eliminated_regs: usize,
+    pub stateful_regs: usize,
+    pub batch_strategies: Vec<(String, BatchStrategy)>,
+}
+
+/// Compiles `design` into a self-contained C++20 simulator header (`.sim.hpp`).
+pub fn emit_sim(design: &IrDesign, options: &SimOptions) -> Result<String, SimError> {
+    emit_sim_with_report(design, options).map(|(code, _)| code)
+}
+
+/// Compiles `design` into a self-contained C++20 simulator header and returns a [`SimReport`].
+pub fn emit_sim_with_report(
+    design: &IrDesign,
+    options: &SimOptions,
+) -> Result<(String, SimReport), SimError> {
+    let flat = flatten::flatten_design(design)?;
+    let analyzed = analysis::analyze_design(&flat, options.fuse_pipelines)?;
+    let code = emit::emit_cpp(&flat, &analyzed, options)?;
+
+    let mut fused_islands = 0usize;
+    let mut max_fused_depth = 0usize;
+    let mut stateful_regs = 0usize;
+    let mut batch_strategies = Vec::with_capacity(analyzed.domains.len());
+    for dom in &analyzed.domains {
+        fused_islands += dom.fused_islands.len();
+        for isl in &dom.fused_islands {
+            max_fused_depth = max_fused_depth.max(isl.depth);
+        }
+        stateful_regs += dom.stateful_regs.len();
+        let cname = flat.clocks[dom.clock.0 as usize].name.clone();
+        batch_strategies.push((cname, dom.batch_strategy));
+    }
+
+    let report = SimReport {
+        top_name: flat.top_name,
+        num_clocks: flat.clocks.len(),
+        fused_islands,
+        max_fused_depth,
+        eliminated_regs: analyzed.eliminated_regs.len(),
+        stateful_regs,
+        batch_strategies,
+    };
+    Ok((code, report))
+}

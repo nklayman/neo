@@ -1,0 +1,801 @@
+//! Differential equivalence tests comparing `neo-sim` (reference, fused scalar,
+//! AoS batch, and SoA SIMD batch) bit-for-bit against Verilator 5.032.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use neo_check::check_program;
+use neo_diag::DiagnosticFormatter;
+use neo_elab::elaborate;
+use neo_ir::{IrDesign, verify_design};
+use neo_sim::{BatchStrategy, SimOptions, SimReport, emit_sim_with_report};
+use neo_sv::{SvOptions, emit_sv};
+use neo_workspace::{MemorySourceProvider, PhysicalSourceProvider, Workspace};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("neo_fast_sim_{prefix}_{pid}_{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn compile_source(source: &str) -> (IrDesign, String, String, String, SimReport) {
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", source);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program");
+    compile_loaded(&ws, &prog)
+}
+
+fn compile_file(path: &Path) -> (IrDesign, String, String, String, SimReport) {
+    let provider = PhysicalSourceProvider;
+    let mut ws = Workspace::new();
+    let (_cfg, prog) = ws.load_project(path, &provider, None).expect("load_project");
+    compile_loaded(&ws, &prog)
+}
+
+fn compile_loaded(
+    ws: &Workspace,
+    prog: &neo_workspace::LoadedProgram,
+) -> (IrDesign, String, String, String, SimReport) {
+    let checked = check_program(prog);
+    if checked.has_errors() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "check errors:\n{}",
+            fmt.format_all(&checked.diagnostics, ws.source_db())
+        );
+    }
+    let res = elaborate(prog, &checked);
+    if !res.diagnostics.is_empty() || res.design.is_none() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "elab errors:\n{}",
+            fmt.format_all(&res.diagnostics, ws.source_db())
+        );
+    }
+    let design = res.design.unwrap();
+    verify_design(&design).expect("verify_design");
+    let sv = emit_sv(&design, &SvOptions::default());
+    let (fused_hpp, report) = emit_sim_with_report(
+        &design,
+        &SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FusedSim".to_string()),
+        },
+    )
+    .expect("emit_sim fused");
+    let (ref_hpp, _) = emit_sim_with_report(
+        &design,
+        &SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+        },
+    )
+    .expect("emit_sim ref");
+    (design, sv, fused_hpp, ref_hpp, report)
+}
+
+fn run_verilator_compare(
+    tag: &str,
+    top_module: &str,
+    sv: &str,
+    fused_hpp: &str,
+    ref_hpp: &str,
+    harness_cpp: &str,
+) -> String {
+    let dir = TempDir::new(tag);
+    let sv_path = dir.path().join("dut.sv");
+    let fused_path = dir.path().join("fused.sim.hpp");
+    let ref_path = dir.path().join("ref.sim.hpp");
+    let main_path = dir.path().join("main.cpp");
+    let obj_dir = dir.path().join("obj");
+
+    fs::write(&sv_path, sv).expect("write dut.sv");
+    fs::write(&fused_path, fused_hpp).expect("write fused.sim.hpp");
+    fs::write(&ref_path, ref_hpp).expect("write ref.sim.hpp");
+    fs::write(&main_path, harness_cpp).expect("write main.cpp");
+
+    let build = Command::new("verilator")
+        .current_dir(dir.path())
+        .arg("--cc")
+        .arg("--exe")
+        .arg("--build")
+        .arg("-j")
+        .arg("4")
+        .arg("-O3")
+        .arg("--x-initial")
+        .arg("0")
+        .arg("--x-assign")
+        .arg("0")
+        .arg("-Wno-DECLFILENAME")
+        .arg("-Wno-UNUSEDSIGNAL")
+        .arg("-Wno-WIDTHEXPAND")
+        .arg("-Wno-WIDTHTRUNC")
+        .arg("--Mdir")
+        .arg(&obj_dir)
+        .arg("--top-module")
+        .arg(top_module)
+        .arg("-CFLAGS")
+        .arg(format!("-O3 -std=c++20 -I{}", dir.path().display()))
+        .arg(&sv_path)
+        .arg(&main_path)
+        .output()
+        .expect("run verilator");
+
+    if !build.status.success() {
+        panic!(
+            "verilator build failed for {tag}:\n=== STDERR ===\n{}\n=== STDOUT ===\n{}\n=== FUSED HPP ===\n{}",
+            String::from_utf8_lossy(&build.stderr),
+            String::from_utf8_lossy(&build.stdout),
+            fused_hpp,
+        );
+    }
+
+    let exe = obj_dir.join(format!("V{top_module}"));
+    let run = Command::new(&exe).output().expect("run compiled test");
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    if !run.status.success() {
+        panic!(
+            "equivalence binary failed for {tag} (status {:?}):\n=== STDERR ===\n{stderr}\n=== STDOUT ===\n{stdout}",
+            run.status.code()
+        );
+    }
+    stdout
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn equiv_alu_pipeline_against_verilator() {
+    let path = repo_root().join("examples/advanced/alu_pipeline/alu_pipeline.neo");
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_file(&path);
+    assert_eq!(report.num_clocks, 1);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.max_fused_depth, 2);
+    assert!(report.eliminated_regs >= 2);
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::OpenLoopVectorized {
+            island_id: 0,
+            depth: 2
+        }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#include "VTop.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift64(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  constexpr size_t N = 4096;
+  VTop vtop;
+  FusedSim fused;
+  RefSim ref;
+
+  // Check cycle 0 before any clock edge.
+  vtop.t_clk = 0;
+  vtop.req = 0;
+  vtop.eval();
+  if (vtop.resp != fused.resp || vtop.resp != ref.resp) {
+    std::fprintf(stderr, "cycle 0 mismatch: v=%u f=%u r=%u\n",
+                 (unsigned)vtop.resp, (unsigned)fused.resp, (unsigned)ref.resp);
+    return 1;
+  }
+
+  std::vector<uint64_t> in_req(N);
+  std::vector<FusedSim::Inputs> aos_in(N);
+  std::vector<FusedSim::Outputs> aos_out(N);
+  std::vector<uint32_t> soa_out(N);
+  std::vector<uint32_t> v_out(N);
+  uint64_t rng = 0x123456789abcdef0ULL;
+  constexpr uint64_t REQ_MASK = (1ULL << 39) - 1;
+  for (size_t i = 0; i < N; ++i) {
+    in_req[i] = xorshift64(rng) & REQ_MASK;
+    aos_in[i].req = in_req[i];
+  }
+
+  // Scalar step comparison (Verilator vs FusedSim vs RefSim)
+  for (size_t i = 0; i < N; ++i) {
+    vtop.req = in_req[i];
+    vtop.t_clk = 0; vtop.eval();
+    vtop.t_clk = 1; vtop.eval();
+    v_out[i] = vtop.resp;
+
+    fused.req = in_req[i];
+    fused.step();
+
+    ref.req = in_req[i];
+    ref.step();
+
+    if (fused.resp != v_out[i] || ref.resp != v_out[i]) {
+      std::fprintf(stderr, "scalar mismatch at cycle %zu: v=%u f=%u r=%u\n",
+                   i, (unsigned)v_out[i], (unsigned)fused.resp, (unsigned)ref.resp);
+      return 1;
+    }
+  }
+
+  // Batch AoS comparison (fresh instance, split into 2 batches + scalar tail!)
+  FusedSim batch_aos;
+  batch_aos.step_batch(aos_in.data(), aos_out.data(), 1000);
+  batch_aos.step_batch(aos_in.data() + 1000, aos_out.data() + 1000, N - 1000);
+  for (size_t i = 0; i < N; ++i) {
+    if (aos_out[i].resp != v_out[i]) {
+      std::fprintf(stderr, "batch AoS mismatch at cycle %zu: v=%u b=%u\n",
+                   i, (unsigned)v_out[i], (unsigned)aos_out[i].resp);
+      return 1;
+    }
+  }
+
+  // Batch SoA comparison
+  FusedSim batch_soa;
+  batch_soa.step_batch_soa(in_req.data(), soa_out.data(), N);
+  for (size_t i = 0; i < N; ++i) {
+    if (soa_out[i] != v_out[i]) {
+      std::fprintf(stderr, "batch SoA mismatch at cycle %zu: v=%u s=%u\n",
+                   i, (unsigned)v_out[i], (unsigned)soa_out[i]);
+      return 1;
+    }
+  }
+
+  std::printf("OK alu_pipeline (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+
+    let out = run_verilator_compare("alu_pipe", "Top", &sv, &fused_hpp, &ref_hpp, harness);
+    assert!(out.contains("OK alu_pipeline"), "{out}");
+}
+
+#[test]
+fn equiv_deep_16stage_pipeline_with_nonzero_warmup() {
+    // 16-stage SingleCycle pipeline where every stage adds a non-zero constant and mixes bits,
+    // rigorously testing the exact [R_0 .. R_15] initial warmup ring prefill!
+    let src = r#"
+module MixStage(k: UInt, t: Timing)
+where k < 64 {
+  input x(t): Int(32);
+  input y(t): Int(32);
+  output reg ox(t + 1): Int(32);
+  output reg oy(t + 1): Int(32);
+} {
+  seq t.clock {
+    logic c(t): Int(32) = ((k * 0x9e3779b9 + 0x1234567) % 0x100000000).toInt(32);
+    logic mixed(t): Int(32) = (x + y + c) ^ ((x << 3#5) | (x >> 29#5));
+    ox = mixed;
+    oy = (y ^ (mixed >> 7#5)) + (k + 1).toInt(32);
+  }
+}
+
+@top
+module DeepPipe16(t: Timing) {
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out_x(t + 16): Int(32);
+  output out_y(t + 16): Int(32);
+} {
+  mod s0 = MixStage(0, t);
+  mod s1 = MixStage(1, t + 1);
+  mod s2 = MixStage(2, t + 2);
+  mod s3 = MixStage(3, t + 3);
+  mod s4 = MixStage(4, t + 4);
+  mod s5 = MixStage(5, t + 5);
+  mod s6 = MixStage(6, t + 6);
+  mod s7 = MixStage(7, t + 7);
+  mod s8 = MixStage(8, t + 8);
+  mod s9 = MixStage(9, t + 9);
+  mod s10 = MixStage(10, t + 10);
+  mod s11 = MixStage(11, t + 11);
+  mod s12 = MixStage(12, t + 12);
+  mod s13 = MixStage(13, t + 13);
+  mod s14 = MixStage(14, t + 14);
+  mod s15 = MixStage(15, t + 15);
+
+  assign {
+    s0.x = a; s0.y = b;
+    s1.x = s0.ox; s1.y = s0.oy;
+    s2.x = s1.ox; s2.y = s1.oy;
+    s3.x = s2.ox; s3.y = s2.oy;
+    s4.x = s3.ox; s4.y = s3.oy;
+    s5.x = s4.ox; s5.y = s4.oy;
+    s6.x = s5.ox; s6.y = s5.oy;
+    s7.x = s6.ox; s7.y = s6.oy;
+    s8.x = s7.ox; s8.y = s7.oy;
+    s9.x = s8.ox; s9.y = s8.oy;
+    s10.x = s9.ox; s10.y = s9.oy;
+    s11.x = s10.ox; s11.y = s10.oy;
+    s12.x = s11.ox; s12.y = s11.oy;
+    s13.x = s12.ox; s13.y = s12.oy;
+    s14.x = s13.ox; s14.y = s13.oy;
+    s15.x = s14.ox; s15.y = s14.oy;
+    out_x = s15.ox;
+    out_y = s15.oy;
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.max_fused_depth, 16);
+    assert_eq!(report.eliminated_regs, 30); // 15 intermediate stages * 2 regs each!
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::OpenLoopVectorized {
+            island_id: 0,
+            depth: 16
+        }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VDeepPipe16.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint32_t rng32(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s);
+}
+
+int main() {
+  constexpr size_t N = 2048;
+  VDeepPipe16 vtop;
+  FusedSim fused;
+  RefSim ref;
+
+  std::vector<uint32_t> va(N), vb(N), vx(N), vy(N), sx(N), sy(N);
+  uint64_t rng = 0xdeadbeefcafebabeULL;
+  for (size_t i = 0; i < N; ++i) {
+    va[i] = rng32(rng);
+    vb[i] = rng32(rng);
+  }
+
+  for (size_t i = 0; i < N; ++i) {
+    vtop.a = va[i]; vtop.b = vb[i];
+    vtop.t_clk = 0; vtop.eval();
+    vtop.t_clk = 1; vtop.eval();
+    vx[i] = vtop.out_x; vy[i] = vtop.out_y;
+
+    fused.a = va[i]; fused.b = vb[i]; fused.step();
+    ref.a = va[i]; ref.b = vb[i]; ref.step();
+
+    if (fused.out_x != vx[i] || fused.out_y != vy[i] || ref.out_x != vx[i] || ref.out_y != vy[i]) {
+      std::fprintf(stderr, "mismatch at cycle %zu: v=(%u,%u) f=(%u,%u) r=(%u,%u)\n",
+                   i, vx[i], vy[i], fused.out_x, fused.out_y, ref.out_x, ref.out_y);
+      return 1;
+    }
+  }
+
+  // Test batch SoA split across arbitrary boundaries (including < 16 and > 16!)
+  FusedSim batch;
+  batch.step_batch_soa(va.data(), vb.data(), sx.data(), sy.data(), 7);
+  batch.step_batch_soa(va.data() + 7, vb.data() + 7, sx.data() + 7, sy.data() + 7, 500);
+  batch.step_batch_soa(va.data() + 507, vb.data() + 507, sx.data() + 507, sy.data() + 507, N - 507);
+  for (size_t i = 0; i < N; ++i) {
+    if (sx[i] != vx[i] || sy[i] != vy[i]) {
+      std::fprintf(stderr, "batch SoA mismatch at cycle %zu: v=(%u,%u) b=(%u,%u)\n",
+                   i, vx[i], vy[i], sx[i], sy[i]);
+      return 1;
+    }
+  }
+
+  std::printf("OK deep16 (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+    let out = run_verilator_compare("deep16", "DeepPipe16", &sv, &fused_hpp, &ref_hpp, harness);
+    assert!(out.contains("OK deep16"), "{out}");
+}
+
+#[test]
+fn equiv_closed_loop_hybrid_fsm_and_8stage_pipeline() {
+    // Closed-loop hybrid: Dynamic(clk) accumulator FSM feeds an 8-stage SingleCycle pipeline
+    // instantiated via `Dynamic(clk)` and consumes its output back into the FSM!
+    let src = r#"
+module Stage(k: UInt, t: Timing)
+where k < 64 {
+  input x(t): Int(32);
+  output reg y(t + 1): Int(32);
+} {
+  seq t.clock {
+    logic c(t): Int(32) = (k * 0x1111111 + 3).toInt(32);
+    y = ((x + c) ^ (x >> 5#5)) + (x << 2#5);
+  }
+}
+
+module Pipe8(t: Timing) {
+  input x(t): Int(32);
+  output y(t + 8): Int(32);
+} {
+  mod s0 = Stage(0, t);
+  mod s1 = Stage(1, t + 1);
+  mod s2 = Stage(2, t + 2);
+  mod s3 = Stage(3, t + 3);
+  mod s4 = Stage(4, t + 4);
+  mod s5 = Stage(5, t + 5);
+  mod s6 = Stage(6, t + 6);
+  mod s7 = Stage(7, t + 7);
+  assign {
+    s0.x = x;
+    s1.x = s0.y;
+    s2.x = s1.y;
+    s3.x = s2.y;
+    s4.x = s3.y;
+    s5.x = s4.y;
+    s6.x = s5.y;
+    s7.x = s6.y;
+    y = s7.y;
+  }
+}
+
+@top
+module HybridClosedLoop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(32);
+  output acc_out(Dynamic(clk)): Int(32);
+  output pipe_out(Dynamic(clk)): Int(32);
+} {
+  reg acc(Dynamic(clk)): Int(32) = 0#32;
+  mod pipe = Pipe8(Dynamic(clk));
+
+  assign pipe.x = acc ^ din;
+  assign acc_out = acc;
+  assign pipe_out = pipe.y;
+
+  seq clk {
+    acc = acc + pipe.y + din;
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.max_fused_depth, 8);
+    assert_eq!(report.eliminated_regs, 7);
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::ClosedLoopSuperStep {
+            island_id: 0,
+            depth: 8
+        }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VHybridClosedLoop.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint32_t rng32(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s);
+}
+
+int main() {
+  constexpr size_t N = 2048;
+  VHybridClosedLoop vtop;
+  FusedSim fused, batch_sim;
+  RefSim ref;
+
+  std::vector<uint32_t> din(N), vacc(N), vpipe(N), bacc(N), bpipe(N);
+  uint64_t rng = 0xfeedface12345678ULL;
+  for (size_t i = 0; i < N; ++i) din[i] = rng32(rng);
+
+  // First 5 cycles with sync reset asserted!
+  for (size_t r = 0; r < 5; ++r) {
+    vtop.clk_rst = 1; vtop.din = din[r];
+    vtop.clk = 0; vtop.eval();
+    vtop.clk = 1; vtop.eval();
+
+    fused.clk_rst = 1; fused.din = din[r]; fused.step_checked();
+    ref.clk_rst = 1; ref.din = din[r]; ref.step_checked();
+    batch_sim.clk_rst = 1; batch_sim.din = din[r]; batch_sim.step_checked();
+
+    if (fused.acc_out != vtop.acc_out || fused.pipe_out != vtop.pipe_out ||
+        ref.acc_out != vtop.acc_out || ref.pipe_out != vtop.pipe_out) {
+      std::fprintf(stderr, "reset cycle %zu mismatch: v=(%u,%u) f=(%u,%u) r=(%u,%u)\n",
+                   r, vtop.acc_out, vtop.pipe_out, fused.acc_out, fused.pipe_out,
+                   ref.acc_out, ref.pipe_out);
+      return 1;
+    }
+  }
+  vtop.clk_rst = 0; fused.clk_rst = 0; ref.clk_rst = 0; batch_sim.clk_rst = 0;
+
+  // Run N steady-state cycles (including non-multiple-of-8 prefix to test head alignment!)
+  for (size_t i = 0; i < N; ++i) {
+    vtop.din = din[i];
+    vtop.clk = 0; vtop.eval();
+    vtop.clk = 1; vtop.eval();
+    vacc[i] = vtop.acc_out;
+    vpipe[i] = vtop.pipe_out;
+
+    fused.din = din[i]; fused.step();
+    ref.din = din[i]; ref.step();
+    if (fused.acc_out != vacc[i] || fused.pipe_out != vpipe[i] ||
+        ref.acc_out != vacc[i] || ref.pipe_out != vpipe[i]) {
+      std::fprintf(stderr, "scalar cycle %zu mismatch: v=(%u,%u) f=(%u,%u) r=(%u,%u)\n",
+                   i, vacc[i], vpipe[i], fused.acc_out, fused.pipe_out,
+                   ref.acc_out, ref.pipe_out);
+      return 1;
+    }
+  }
+
+  // Test 8-lane closed-loop super-step batch SoA with misaligned split!
+  batch_sim.step_batch_soa(din.data(), bacc.data(), bpipe.data(), 3);
+  batch_sim.step_batch_soa(din.data() + 3, bacc.data() + 3, bpipe.data() + 3, N - 3);
+  for (size_t i = 0; i < N; ++i) {
+    if (bacc[i] != vacc[i] || bpipe[i] != vpipe[i]) {
+      std::fprintf(stderr, "superstep mismatch at cycle %zu: v=(%u,%u) b=(%u,%u)\n",
+                   i, vacc[i], vpipe[i], bacc[i], bpipe[i]);
+      return 1;
+    }
+  }
+
+  std::printf("OK hybrid_closed_loop (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "hybrid_loop",
+        "HybridClosedLoop",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK hybrid_closed_loop"), "{out}");
+}
+
+#[test]
+fn equiv_sync_fifo_against_verilator() {
+    let path = repo_root().join("examples/advanced/sync_fifo/sync_fifo.neo");
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_file(&path);
+    assert_eq!(report.num_clocks, 1);
+    assert_eq!(report.fused_islands, 0);
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VTop.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  VTop vtop;
+  FusedSim sim;
+  uint64_t rng = 0xabcdef0123456789ULL;
+
+  for (size_t i = 0; i < 4096; ++i) {
+    uint8_t rst = (i < 4 || (i % 500 == 0)) ? 1 : 0;
+    uint32_t enq_req = static_cast<uint32_t>(xorshift(rng) & 0x1FFFFULL);
+    uint8_t deq_ready = static_cast<uint8_t>(xorshift(rng) & 1ULL);
+
+    vtop.clk_rst = rst; vtop.enq_req = enq_req; vtop.deq_ready = deq_ready;
+    vtop.clk = 0; vtop.eval();
+    vtop.clk = 1; vtop.eval();
+
+    sim.clk_rst = rst; sim.enq_req = enq_req; sim.deq_ready = deq_ready;
+    sim.step_checked();
+
+    if (sim.enq_ready != vtop.enq_ready || sim.deq_req != vtop.deq_req || sim.count != vtop.count) {
+      std::fprintf(stderr, "fifo mismatch at cycle %zu: v=(%u,%u,%u) s=(%u,%u,%u)\n",
+                   i, (unsigned)vtop.enq_ready, (unsigned)vtop.deq_req, (unsigned)vtop.count,
+                   (unsigned)sim.enq_ready, (unsigned)sim.deq_req, (unsigned)sim.count);
+      return 1;
+    }
+  }
+  std::printf("OK sync_fifo\n");
+  return 0;
+}
+"#;
+    let out = run_verilator_compare("sync_fifo", "Top", &sv, &fused_hpp, &ref_hpp, harness);
+    assert!(out.contains("OK sync_fifo"), "{out}");
+}
+
+#[test]
+fn equiv_multi_clock_against_verilator() {
+    let path = repo_root().join("examples/advanced/multi_clock/multi_clock.neo");
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_file(&path);
+    assert_eq!(report.num_clocks, 2);
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VDualClockTop.h"
+#include "fused.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  VDualClockTop vtop;
+  FusedSim sim;
+  vtop.clk_a = 0; vtop.clk_b = 0;
+  vtop.eval();
+
+  uint64_t rng = 0x9988776655443322ULL;
+  for (size_t i = 0; i < 4096; ++i) {
+    uint64_t r = xorshift(rng);
+    uint8_t en_a = r & 1;
+    uint16_t in_a = (r >> 1) & 0xFFFF;
+    uint8_t en_b = (r >> 17) & 1;
+    uint8_t in_b = (r >> 18) & 0xFF;
+    uint8_t tick_which = (r >> 26) & 3; // 0: a, 1: b, 2: both, 3: a then b
+
+    vtop.en_a = en_a; vtop.in_a = in_a; vtop.en_b = en_b; vtop.in_b = in_b;
+    sim.en_a = en_a; sim.in_a = in_a; sim.en_b = en_b; sim.in_b = in_b;
+
+    if (tick_which == 0 || tick_which == 2 || tick_which == 3) {
+      vtop.clk_a = 0; vtop.eval();
+      vtop.clk_a = 1; vtop.eval();
+      sim.step_clk_a();
+    }
+    if (tick_which == 1 || tick_which == 2 || tick_which == 3) {
+      vtop.clk_b = 0; vtop.eval();
+      vtop.clk_b = 1; vtop.eval();
+      sim.step_clk_b();
+    }
+
+    if (sim.out_a != vtop.out_a || sim.out_b != vtop.out_b) {
+      std::fprintf(stderr, "multi_clock mismatch at step %zu: v=(%u,%u) s=(%u,%u)\n",
+                   i, (unsigned)vtop.out_a, (unsigned)vtop.out_b,
+                   (unsigned)sim.out_a, (unsigned)sim.out_b);
+      return 1;
+    }
+  }
+  std::printf("OK multi_clock\n");
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "multi_clock",
+        "DualClockTop",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK multi_clock"), "{out}");
+}
+
+#[test]
+fn equiv_resettable_fused_pipeline_and_wide_bitvec() {
+    // Tests BOTH:
+    // 1. AllConstReset fused pipeline with mid-simulation sync resets (non-zero reset values!),
+    // 2. Wide >128-bit arithmetic/shifts/slices via BitVec<192>.
+    let src = r#"
+@top
+module ResetWidePipe(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Int(192);
+  output y(Dynamic(clk)): Int(192);
+} {
+  mod p = WidePipe4(Dynamic(clk));
+  assign p.in_v = x;
+  assign y = p.out_v;
+}
+
+module WidePipe4(t: Timing) {
+  input in_v(t): Int(192);
+  output reg out_v(t + 4): Int(192) = 7#192;
+} {
+  reg s1(t + 1): Int(192) = 1#192;
+  reg s2(t + 2): Int(192) = 2#192;
+  reg s3(t + 3): Int(192) = 3#192;
+
+  seq t.clock {
+    s1 = in_v + 11#192;
+    s2 = (s1 ^ (s1 >> 13#8)) + 23#192;
+    s3 = (s2 + (s2 << 7#8)) ^ 0x5555#192;
+    out_v = s3 + 37#192;
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.max_fused_depth, 4);
+    assert_eq!(report.eliminated_regs, 3);
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VResetWidePipe.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  VResetWidePipe vtop;
+  FusedSim fused;
+  RefSim ref;
+
+  uint64_t rng = 0x1122334455667788ULL;
+  for (size_t i = 0; i < 1024; ++i) {
+    uint8_t rst = (i < 2 || i == 50 || i == 51 || i == 200) ? 1 : 0;
+    uint64_t w0 = xorshift(rng), w1 = xorshift(rng), w2 = xorshift(rng);
+
+    vtop.clk_rst = rst;
+    vtop.x[0] = static_cast<uint32_t>(w0);
+    vtop.x[1] = static_cast<uint32_t>(w0 >> 32);
+    vtop.x[2] = static_cast<uint32_t>(w1);
+    vtop.x[3] = static_cast<uint32_t>(w1 >> 32);
+    vtop.x[4] = static_cast<uint32_t>(w2);
+    vtop.x[5] = static_cast<uint32_t>(w2 >> 32);
+    vtop.clk = 0; vtop.eval();
+    vtop.clk = 1; vtop.eval();
+
+    auto bv = neo_sim::BitVec<192>::from_words({w0, w1, w2});
+    fused.clk_rst = rst; fused.x = bv; fused.step_checked();
+    ref.clk_rst = rst; ref.x = bv; ref.step_checked();
+
+    auto vw0 = uint64_t(vtop.y[0]) | (uint64_t(vtop.y[1]) << 32);
+    auto vw1 = uint64_t(vtop.y[2]) | (uint64_t(vtop.y[3]) << 32);
+    auto vw2 = uint64_t(vtop.y[4]) | (uint64_t(vtop.y[5]) << 32);
+    if (fused.y.w[0] != vw0 || fused.y.w[1] != vw1 || fused.y.w[2] != vw2 ||
+        ref.y.w[0] != vw0 || ref.y.w[1] != vw1 || ref.y.w[2] != vw2) {
+      std::fprintf(stderr, "wide reset mismatch at cycle %zu (rst=%u)\n", i, (unsigned)rst);
+      return 1;
+    }
+  }
+  std::printf("OK reset_wide_pipe\n");
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "reset_wide",
+        "ResetWidePipe",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK reset_wide_pipe"), "{out}");
+}

@@ -8,6 +8,7 @@ use neo_diag::{Diagnostic, DiagnosticFormatter, Severity, SourceDb};
 use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
+use neo_sim::{SimOptions, emit_sim};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
 use neo_workspace::{
     MANIFEST_FILE_NAME, PhysicalSourceProvider, Workspace, normalize_lexical_path,
@@ -56,6 +57,7 @@ pub enum BuildFormat {
     Sv,
     Firrtl,
     Dyno,
+    Sim,
     Ir,
     #[value(name = "rohd-stub")]
     RohdStub,
@@ -67,6 +69,7 @@ impl BuildFormat {
             BuildFormat::Sv => "sv",
             BuildFormat::Firrtl => "fir",
             BuildFormat::Dyno => "dyno",
+            BuildFormat::Sim => "sim.hpp",
             BuildFormat::Ir => "neo.ir.json",
             BuildFormat::RohdStub => "rohd.dart",
         }
@@ -147,6 +150,10 @@ pub struct BuildArgs {
     /// Emit one `.sv` file per module into `--out <DIR>` (requires `--format sv` and `--out`).
     #[arg(long)]
     pub split_files: bool,
+
+    /// Disable `SingleCycle` pipeline stage fusion when emitting `--format sim` (reference mode).
+    #[arg(long)]
+    pub sim_no_fuse: bool,
 
     /// Control ANSI color output for diagnostics.
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
@@ -548,6 +555,19 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         },
         BuildFormat::Dyno => match emit_dyno(&design, &DynoOptions::default()) {
             Ok(dyno) => dyno,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        },
+        BuildFormat::Sim => match emit_sim(
+            &design,
+            &SimOptions {
+                fuse_pipelines: !args.sim_no_fuse,
+                class_name: None,
+            },
+        ) {
+            Ok(cpp) => cpp,
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");
                 return 1;

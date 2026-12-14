@@ -311,14 +311,73 @@ pub struct ElabClock {
     pub reset: Option<(neo_ir::IrResetKind, bool)>,
 }
 
+/// Concrete cycle timing tracked during elaboration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElabTiming {
+    Constant,
+    SingleCycle {
+        trigger: u32,
+        offset: i64,
+        clock: ElabClock,
+    },
+    Dynamic {
+        clock: ElabClock,
+    },
+}
+
+impl ElabTiming {
+    pub fn clock(&self) -> Option<&ElabClock> {
+        match self {
+            Self::Constant => None,
+            Self::SingleCycle { clock, .. } | Self::Dynamic { clock } => Some(clock),
+        }
+    }
+
+    pub fn add_cycles(&self, delta: i64) -> Self {
+        match self {
+            Self::Constant => Self::Constant,
+            Self::Dynamic { clock } => Self::Dynamic {
+                clock: clock.clone(),
+            },
+            Self::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => Self::SingleCycle {
+                trigger: *trigger,
+                offset: offset.saturating_add(delta),
+                clock: clock.clone(),
+            },
+        }
+    }
+
+    pub fn to_ir(&self) -> neo_ir::IrTiming {
+        match self {
+            Self::Constant => neo_ir::IrTiming::Constant,
+            Self::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => neo_ir::IrTiming::SingleCycle {
+                trigger: *trigger,
+                offset: *offset,
+                clock: clock.port.clone(),
+            },
+            Self::Dynamic { clock } => neo_ir::IrTiming::Dynamic {
+                clock: clock.port.clone(),
+            },
+        }
+    }
+}
+
 /// Full concrete argument including `Timing` and `Clock` (for binding module/struct/union/interface params).
 #[derive(Debug, Clone)]
 pub enum CallArg {
     UInt(i128),
     Bool(bool),
     LogicType(ElabType),
-    /// A timing argument and the caller-side clock it is on.
-    Timing(Option<ElabClock>),
+    /// A concrete timing argument on the caller side.
+    Timing(ElabTiming),
     /// A caller-side clock argument.
     Clock(ElabClock),
 }
@@ -338,7 +397,7 @@ impl CallArg {
             Self::UInt(n) => Val::UInt(*n),
             Self::Bool(b) => Val::Bool(*b),
             Self::LogicType(t) => Val::LogicType(t.clone()),
-            Self::Timing(c) => Val::Timing(c.clone()),
+            Self::Timing(t) => Val::Timing(t.clone()),
             Self::Clock(c) => Val::Clock(c.clone()),
         }
     }
@@ -529,7 +588,7 @@ pub struct InterfaceRefField {
     pub name: String,
     pub is_output: bool,
     pub ty: ElabType,
-    pub clock: Option<ElabClock>,
+    pub timing: ElabTiming,
 }
 
 #[derive(Debug, Clone)]
@@ -602,8 +661,8 @@ pub enum Val {
         end: i128,
         inclusive: bool,
     },
-    /// A timing value and the clock it is on.
-    Timing(Option<ElabClock>),
+    /// A concrete timing value (Constant, SingleCycle, or Dynamic).
+    Timing(ElabTiming),
     /// A compile-time clock of the current module.
     Clock(ElabClock),
     LogicType(ElabType),
@@ -612,8 +671,8 @@ pub enum Val {
     Builtin(Box<Builtin>),
     Lambda(Box<LambdaVal>),
     /// A module specialization plus the caller-side clock passed to each of its `Clock` and
-    /// `Timing` parameters (keyed by parameter name).
-    ModuleSpec(ModuleId, HashMap<String, ElabClock>),
+    /// `Timing` parameters, and the caller-side timing passed to each `Timing` parameter.
+    ModuleSpec(ModuleId, HashMap<String, ElabClock>, HashMap<String, ElabTiming>),
     ModuleInst(Box<ModuleInstVal>),
     InterfaceRef(Box<InterfaceRefVal>),
     InterfaceInst(Box<InterfaceInstVal>),

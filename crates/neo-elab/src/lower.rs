@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use neo_diag::{FileId, Span};
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, InterfaceFieldPort, InterfacePortMeta, LValue,
-    ModuleId, PortDir, SignalId, SignalKind, Stmt,
+    BitConst, CaseItem, ClockEdge, Expr, InterfaceFieldPort, InterfacePortMeta, IrTimingBinding,
+    LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
 };
 use neo_syntax::{
     AssignBody, BlockExpr, CasePattern, Expr as AstExpr, MatchPattern, ModuleIo, Stmt as AstStmt,
@@ -15,8 +15,8 @@ use crate::eval::{
     emit_assign_target_to_builder, emit_assign_target_to_stmts, eval_const_bits, make_slice,
 };
 use crate::value::{
-    AssignTarget, Builtin, CallArg, ConcreteArg, ElabClock, ElabType, HwExpr, InterfaceFieldVal,
-    InterfaceInstVal, ModuleInstVal, ModulePortInfo, Scope, Val,
+    AssignTarget, Builtin, CallArg, ConcreteArg, ElabClock, ElabTiming, ElabType, HwExpr,
+    InterfaceFieldVal, InterfaceInstVal, ModuleInstVal, ModulePortInfo, Scope, Val,
 };
 use crate::{ElaboratedIfaceMeta, ElaboratedModMeta, Elaborator, MAX_ELAB_DEPTH, MAX_EVAL_DEPTH};
 
@@ -143,7 +143,9 @@ impl<'a> Elaborator<'a> {
         if let Some(meta) = self.module_meta.get_mut(&mod_id) {
             meta.clock_ports = finalized.clock_ports;
             meta.reset_ports = finalized.reset_ports;
+            meta.param_triggers = finalized.param_triggers;
         }
+        self.module_timing.insert(mod_id, finalized.timing);
         self.modules.push(finalized.module);
     }
 
@@ -176,16 +178,15 @@ impl<'a> Elaborator<'a> {
                     else {
                         continue;
                     };
-                    let clock = self.eval_timing_clock(timing, mod_scope, Some(builder));
+                    let sig_timing = self.eval_timing(timing, mod_scope, Some(builder));
+                    let clock = sig_timing.clock().cloned();
                     let dir = if *is_output {
                         PortDir::Output
                     } else {
                         PortDir::Input
                     };
                     let sig_id = builder.add_port(&name.name, dir, lty.to_hw_type());
-                    if let Some(ref c) = clock {
-                        builder.set_signal_clock(sig_id, &c.port);
-                    }
+                    builder.set_signal_timing(sig_id, sig_timing.to_ir());
                     let sig_expr = Expr::Signal {
                         id: sig_id,
                         width: lty.width(),
@@ -232,9 +233,7 @@ impl<'a> Elaborator<'a> {
                         };
                         let flat_name = format!("{}_{}", name.name, f.name);
                         let sig_id = builder.add_port(&flat_name, dir, f.ty.to_hw_type());
-                        if let Some(ref c) = f.clock {
-                            builder.set_signal_clock(sig_id, &c.port);
-                        }
+                        builder.set_signal_timing(sig_id, f.timing.to_ir());
                         inst_fields.push(InterfaceFieldVal {
                             name: f.name.clone(),
                             is_output: f.is_output,
@@ -252,7 +251,7 @@ impl<'a> Elaborator<'a> {
                             f.is_output,
                             f.ty.clone(),
                             flat_name,
-                            f.clock.as_ref().map(|c| c.param.clone()),
+                            f.timing.clock().map(|c| c.param.clone()),
                         ));
                     }
 
@@ -284,6 +283,7 @@ impl<'a> Elaborator<'a> {
             interfaces: meta_ifaces,
             clock_ports: Vec::new(),
             reset_ports: Vec::new(),
+            param_triggers: Vec::new(),
         }
     }
 
@@ -312,9 +312,8 @@ impl<'a> Elaborator<'a> {
                     return;
                 };
                 let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-                if let Some(c) = self.eval_timing_clock(timing, scope, Some(builder)) {
-                    builder.set_signal_clock(sig_id, &c.port);
-                }
+                let sig_timing = self.eval_timing(timing, scope, Some(builder));
+                builder.set_signal_timing(sig_id, sig_timing.to_ir());
                 let sig_hw = HwExpr::assignable(
                     Expr::Signal {
                         id: sig_id,
@@ -389,13 +388,14 @@ impl<'a> Elaborator<'a> {
             }
 
             AstStmt::ModInst { name, expr, .. } => {
-                if let Val::ModuleSpec(child_id, child_clocks) =
+                if let Val::ModuleSpec(child_id, child_clocks, child_timings) =
                     self.eval_expr(expr, scope, None, Some(builder))
                 {
                     let inst_val = self.instantiate_child_module(
                         &name.name,
                         child_id,
                         &child_clocks,
+                        &child_timings,
                         expr.span(),
                         builder,
                     );
@@ -568,7 +568,13 @@ impl<'a> Elaborator<'a> {
                     let c = own_clock(true);
                     builder.declare_clock_port(&c.port, &c.param, c.reset);
                     builder.bind_param_clock(name, &c.port);
-                    Val::Timing(Some(c))
+                    let trigger = builder.alloc_trigger();
+                    builder.bind_param_trigger(name, trigger);
+                    Val::Timing(ElabTiming::SingleCycle {
+                        trigger,
+                        offset: 0,
+                        clock: c,
+                    })
                 }
                 _ => arg.to_val(),
             };
@@ -592,9 +598,8 @@ impl<'a> Elaborator<'a> {
             return;
         };
         let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-        if let Some(c) = self.eval_timing_clock(timing, scope, Some(builder)) {
-            builder.set_signal_clock(sig_id, &c.port);
-        }
+        let sig_timing = self.eval_timing(timing, scope, Some(builder));
+        builder.set_signal_timing(sig_id, sig_timing.to_ir());
         scope.insert(
             name.name.clone(),
             Val::HwExpr(HwExpr::assignable(
@@ -609,6 +614,22 @@ impl<'a> Elaborator<'a> {
         self.plan_reg_reset(sig_id, &lty, timing, reset, span, scope, builder);
     }
 
+    /// Evaluates a timing annotation into its concrete [`ElabTiming`].
+    pub(crate) fn eval_timing(
+        &mut self,
+        timing: &neo_syntax::TimingExpr,
+        scope: &Scope,
+        builder: Option<&mut ModuleBuilder>,
+    ) -> ElabTiming {
+        let neo_syntax::TimingExpr::SingleCycle { expr, .. } = timing else {
+            return ElabTiming::Constant;
+        };
+        match self.eval_expr(expr, scope, None, builder) {
+            Val::Timing(t) => t,
+            _ => ElabTiming::Constant,
+        }
+    }
+
     /// Evaluates a timing annotation and returns the clock it runs on, if any.
     pub(crate) fn eval_timing_clock(
         &mut self,
@@ -616,13 +637,7 @@ impl<'a> Elaborator<'a> {
         scope: &Scope,
         builder: Option<&mut ModuleBuilder>,
     ) -> Option<ElabClock> {
-        let neo_syntax::TimingExpr::SingleCycle { expr, .. } = timing else {
-            return None;
-        };
-        match self.eval_expr(expr, scope, None, builder) {
-            Val::Timing(Some(clock)) => Some(clock),
-            _ => None,
-        }
+        self.eval_timing(timing, scope, builder).clock().cloned()
     }
 
     /// Records the reset of a register declared with `timing` (§6.2–§6.3).
@@ -649,6 +664,7 @@ impl<'a> Elaborator<'a> {
         inst_name: &str,
         child_id: ModuleId,
         child_clocks: &HashMap<String, ElabClock>,
+        child_timings: &HashMap<String, ElabTiming>,
         span: Span,
         builder: &mut ModuleBuilder,
     ) -> ModuleInstVal {
@@ -657,6 +673,19 @@ impl<'a> Elaborator<'a> {
         let mut connections: Vec<(String, SignalId)> = Vec::new();
         let mut ports = HashMap::new();
         let mut interfaces = HashMap::new();
+
+        // Record caller-side timing bindings for each of the child's local Timing triggers.
+        let bindings: Vec<IrTimingBinding> = self.module_meta[&child_id]
+            .param_triggers
+            .iter()
+            .filter_map(|(param_name, child_trigger)| {
+                child_timings.get(param_name).map(|t| IrTimingBinding {
+                    child_trigger: *child_trigger,
+                    caller_timing: t.to_ir(),
+                })
+            })
+            .collect();
+        builder.add_instance_bindings(inst_name, bindings);
 
         // Connect each clock port the child uses to the caller's clock for that parameter, and
         // each reset port to that clock's (active-high) reset.
@@ -816,9 +845,8 @@ impl<'a> Elaborator<'a> {
                     {
                         let sig_id =
                             builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-                        if let Some(c) = self.eval_timing_clock(timing, &child, Some(builder)) {
-                            builder.set_signal_clock(sig_id, &c.port);
-                        }
+                        let sig_timing = self.eval_timing(timing, &child, Some(builder));
+                        builder.set_signal_timing(sig_id, sig_timing.to_ir());
                         let sig_hw = HwExpr::assignable(
                             Expr::Signal {
                                 id: sig_id,
@@ -1031,9 +1059,8 @@ impl<'a> Elaborator<'a> {
                             };
                             let sig_id =
                                 builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-                            if let Some(c) = self.eval_timing_clock(timing, &child, Some(builder)) {
-                                builder.set_signal_clock(sig_id, &c.port);
-                            }
+                            let sig_timing = self.eval_timing(timing, &child, Some(builder));
+                            builder.set_signal_timing(sig_id, sig_timing.to_ir());
                             if mode == LogicMode::Seq {
                                 builder.mark_seq_local(sig_id);
                             }
@@ -1670,9 +1697,11 @@ fn arg_resets(
     let resets: Vec<Option<(neo_ir::IrResetKind, bool)>> = args
         .iter()
         .map(|a| match a {
-            CallArg::Clock(c) | CallArg::Timing(Some(c)) => {
-                c.reset.map(|(kind, low)| (kind, low && is_top))
-            }
+            CallArg::Clock(c) => c.reset.map(|(kind, low)| (kind, low && is_top)),
+            CallArg::Timing(t) => t
+                .clock()
+                .and_then(|c| c.reset)
+                .map(|(kind, low)| (kind, low && is_top)),
             _ => None,
         })
         .collect();

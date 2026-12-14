@@ -20,6 +20,82 @@ pub struct ModuleId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SignalId(pub u32);
 
+/// Concrete cycle timing of a signal within an [`IrModule`], preserved from elaboration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IrTiming {
+    Constant,
+    SingleCycle {
+        trigger: u32,
+        offset: i64,
+        clock: String,
+    },
+    Dynamic {
+        clock: String,
+    },
+}
+
+impl IrTiming {
+    /// Returns the clock port name associated with this timing, if non-constant.
+    pub fn clock_port(&self) -> Option<&str> {
+        match self {
+            IrTiming::Constant => None,
+            IrTiming::SingleCycle { clock, .. } | IrTiming::Dynamic { clock } => Some(clock),
+        }
+    }
+
+    /// Advances a `SingleCycle` timing by `delta` cycles (`Constant` and `Dynamic` unchanged).
+    pub fn add_cycles(&self, delta: i64) -> Self {
+        match self {
+            IrTiming::Constant => IrTiming::Constant,
+            IrTiming::Dynamic { clock } => IrTiming::Dynamic {
+                clock: clock.clone(),
+            },
+            IrTiming::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => IrTiming::SingleCycle {
+                trigger: *trigger,
+                offset: offset.saturating_add(delta),
+                clock: clock.clone(),
+            },
+        }
+    }
+}
+
+/// Caller-side timing binding for a child module's local trigger at an instantiation site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrTimingBinding {
+    pub child_trigger: u32,
+    pub caller_timing: IrTiming,
+}
+
+/// Metadata describing a clock port (and its optional bound reset) on an [`IrModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrClockMeta {
+    pub clock_port: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_kind: Option<IrResetKind>,
+    #[serde(default)]
+    pub reset_active_low: bool,
+}
+
+/// Clock and timing metadata preserved from elaboration for a single [`IrModule`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrModuleTiming {
+    /// Concrete timing per [`SignalId`] within this module.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signal_timings: BTreeMap<SignalId, IrTiming>,
+    /// Per-instance caller-side timing bindings, keyed by [`IrInstance::name`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_bindings: BTreeMap<String, Vec<IrTimingBinding>>,
+    /// Declared clock ports (and their bound reset metadata, if any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clocks: Vec<IrClockMeta>,
+}
+
 /// Top-level concrete hardware IR container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrDesign {
@@ -28,6 +104,8 @@ pub struct IrDesign {
     pub modules: Vec<IrModule>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub module_locs: BTreeMap<ModuleId, IrLoc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_timing: BTreeMap<ModuleId, IrModuleTiming>,
 }
 
 impl IrDesign {
@@ -38,6 +116,7 @@ impl IrDesign {
             top_modules: Vec::new(),
             modules: Vec::new(),
             module_locs: BTreeMap::new(),
+            module_timing: BTreeMap::new(),
         }
     }
 

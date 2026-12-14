@@ -252,6 +252,7 @@ fn verifier_allows_comb_only_module_without_clock_port() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -359,6 +360,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
@@ -500,6 +502,7 @@ fn verifier_rejects_module_instantiation_cycles() {
         top_modules: vec![ModuleId(0)],
         modules: vec![self_rec],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     let errs = verify_design(&design_self).unwrap_err();
     assert!(
@@ -548,6 +551,7 @@ fn verifier_rejects_module_instantiation_cycles() {
         top_modules: vec![ModuleId(0)],
         modules: vec![mod_a, mod_b],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     let errs = verify_design(&design_mutual).unwrap_err();
     assert!(
@@ -581,6 +585,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m_self],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -635,6 +640,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m_mut],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -706,6 +712,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         top_modules: vec![ModuleId(0)],
         modules: vec![buf_mod, top_inst_loop],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -757,6 +764,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
             top_modules: vec![ModuleId(0)],
             modules: vec![m_slice_ok],
                     module_locs: Default::default(),
+        module_timing: Default::default(),
         }),
         Ok(())
     );
@@ -858,6 +866,7 @@ fn verifier_checks_select_index_width_bounds() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -926,6 +935,7 @@ fn verifier_allows_disjoint_slice_assigns() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -938,6 +948,7 @@ fn verifier_catches_errors() {
         top_modules: vec![ModuleId(42)],
         modules: vec![],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     assert!(errs.iter().any(|e| e.message.contains("schema_version")));
@@ -1070,6 +1081,7 @@ fn verifier_catches_errors() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
 
     let errs = verify_design(&design).unwrap_err();
@@ -1147,6 +1159,7 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
@@ -1214,6 +1227,7 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m_ok],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .expect("Slice(Concat(...)) selecting only non-cyclic part must pass");
 
@@ -1253,6 +1267,7 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m_bad],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1398,6 +1413,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         top_modules: vec![ModuleId(0)],
         modules: vec![child.clone(), top_ok],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .expect("bit-accurate cross-instance feedthrough must allow disjoint nibble feedback");
 
@@ -1461,6 +1477,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         top_modules: vec![ModuleId(0)],
         modules: vec![child.clone(), top_loop],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1489,6 +1506,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         top_modules: vec![ModuleId(0)],
         modules: vec![child, top_missing],
             module_locs: Default::default(),
+        module_timing: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1524,6 +1542,7 @@ fn iterative_verify_handles_deep_2000_node_expr_without_stack_overflow() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
         module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -1597,6 +1616,7 @@ fn optimize_design_folds_constants_propagates_aliases_and_prunes_dead_wires() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
         module_locs: Default::default(),
+        module_timing: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 

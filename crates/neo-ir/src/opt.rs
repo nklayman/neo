@@ -22,6 +22,10 @@ pub fn fold_const_expr(expr: &Expr) -> Option<BitConst> {
 pub fn optimize_design(design: &mut IrDesign) {
     for module in &mut design.modules {
         optimize_module(module);
+        if let Some(meta) = design.module_timing.get_mut(&module.id) {
+            let live: HashSet<SignalId> = module.signals.iter().map(|s| s.id).collect();
+            meta.signal_timings.retain(|sid, _| live.contains(sid));
+        }
     }
 }
 

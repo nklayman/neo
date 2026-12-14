@@ -244,6 +244,7 @@ dependencies = [
  "neo-firrtl",
  "neo-ir",
  "neo-lsp",
+ "neo-sim",
  "neo-sv",
  "neo-workspace",
  "serde_json",
@@ -301,6 +302,18 @@ dependencies = [
  "neo-workspace",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "neo-sim"
+version = "0.1.0"
+dependencies = [
+ "neo-check",
+ "neo-diag",
+ "neo-elab",
+ "neo-ir",
+ "neo-sv",
+ "neo-workspace",
 ]
 
 [[package]]
