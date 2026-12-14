@@ -1,37 +1,62 @@
 export interface SignalInlineValue {
+	/** Declared signal or port name inside its module (e.g. `req`, `s1_result`). */
 	name: string;
+	/** Source module name owning this declaration (e.g. `Top`, `PipelinedAlu`). */
+	module: string;
+	/** Instance path from root to this scope (empty for top-level module). */
+	scopePath: string[];
 	summary: string;
 	isBubble?: boolean;
 	kind?: string;
 }
 
+export interface InlineValueIndex {
+	get(moduleName: string, declaredName: string): SignalInlineValue | undefined;
+	readonly size: number;
+}
+
 /**
- * Indexes simulated signals by the name they are declared with in `.neo` source.
+ * Indexes simulated signals by `(sourceModule, declaredName)` using the `.neowave` module hierarchy.
  *
- * The simulator flattens the instance tree, so register `acc` of instance `u0` is named
- * `u0__acc`. Such a signal is also indexed by its declared name (`acc`), unless:
- * - a top-level signal has that name, which then takes precedence; or
- * - several nested signals share it (e.g. two instances of one module). No single value is
- *   right for that declaration, so it gets none.
+ * - Signals in different modules never collide even when they share a declared name
+ *   (e.g. `Top.req` and `PipelinedAlu.req`, or `ModA.count` and `ModB.count`).
+ * - If a module has multiple instances in the design (e.g. `u0` and `u1` of `LeafStage`),
+ *   no single value is right for its source declarations, so lookups for that module return `undefined`.
  */
-export function indexByDeclaredName(values: SignalInlineValue[]): Map<string, SignalInlineValue> {
-	const nested = new Map<string, SignalInlineValue | undefined>();
+export function buildInlineValueIndex(values: SignalInlineValue[]): InlineValueIndex {
+	const instancesByModule = new Map<string, Set<string>>();
 	for (const v of values) {
-		// Split at the start of the last run of underscores: `alu___reg_0` declares `_reg_0`.
-		const leaf = /^.*[^_]__(.+)$/.exec(v.name)?.[1];
-		if (leaf !== undefined) {
-			nested.set(leaf, nested.has(leaf) ? undefined : v);
+		const instKey = v.scopePath.join('.');
+		let insts = instancesByModule.get(v.module);
+		if (!insts) {
+			insts = new Set();
+			instancesByModule.set(v.module, insts);
 		}
+		insts.add(instKey);
 	}
 
-	const index = new Map<string, SignalInlineValue>();
-	for (const [leaf, v] of nested) {
-		if (v) {
-			index.set(leaf, v);
-		}
-	}
+	const byModuleAndName = new Map<string, Map<string, SignalInlineValue>>();
+	let total = 0;
 	for (const v of values) {
-		index.set(v.name, v);
+		const insts = instancesByModule.get(v.module);
+		if (!insts || insts.size !== 1) {
+			continue;
+		}
+		let modMap = byModuleAndName.get(v.module);
+		if (!modMap) {
+			modMap = new Map();
+			byModuleAndName.set(v.module, modMap);
+		}
+		if (!modMap.has(v.name)) {
+			total++;
+		}
+		modMap.set(v.name, v);
 	}
-	return index;
+
+	return {
+		get(moduleName: string, declaredName: string): SignalInlineValue | undefined {
+			return byModuleAndName.get(moduleName)?.get(declaredName);
+		},
+		size: total,
+	};
 }

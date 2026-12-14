@@ -113,12 +113,12 @@ test('handles >128-bit composite values losslessly via BigInt', () => {
 	assert.equal(dec.children?.[2].value.summary, '0xffffffffffffffff');
 });
 
-test('parseNeoWave, buildFullTimeline, and neowaveToVcd', () => {
+test('parseNeoWave, buildFullTimeline, and hierarchical neowaveToVcd', () => {
 	const sample = [
 		JSON.stringify({
 			format: 'neowave',
 			version: 1,
-			top: 'AluPipe',
+			top: 'Top',
 			fused: false,
 			clocks: [{ id: 0, name: 'clk', reset: 'rst' }],
 			signals: [
@@ -138,26 +138,84 @@ test('parseNeoWave, buildFullTimeline, and neowaveToVcd', () => {
 					hw_type: { Int: { width: 8 } },
 					timing: { kind: 'SingleCycle', trigger: 0, offset: 2, clock: 0 },
 				},
+				{
+					id: 2,
+					name: 'alu.s1',
+					kind: 'Reg',
+					width: 8,
+					hw_type: { Int: { width: 8 } },
+					timing: { kind: 'SingleCycle', trigger: 0, offset: 1, clock: 0 },
+				},
 			],
+			hierarchy: {
+				name: 'Top',
+				module: 'Top',
+				signals: [
+					{ name: 'req', kind: 'PortInput', signal: 0 },
+					{ name: 'res', kind: 'PortOutput', signal: 1 },
+				],
+				children: [
+					{
+						name: 'alu',
+						module: 'AluPipe_8',
+						source_module: 'AluPipe',
+						signals: [
+							{ name: 'req', kind: 'PortInput', signal: 0 },
+							{ name: 'res', kind: 'PortOutput', signal: 1 },
+							{ name: 's1', kind: 'Reg', signal: 2 },
+						],
+						children: [],
+					},
+				],
+			},
 		}),
-		JSON.stringify({ c: 0, d: [[0, '0'], [1, '0']] }),
+		JSON.stringify({ c: 0, d: [[0, '0'], [1, '0'], [2, '0']] }),
 		JSON.stringify({ c: 1, clk: 'clk', d: [[0, encodeHwValue({ variant: 'Valid', payload: { op: 'Add', a: '10', b: '-3' } }, optReqUnion)]] }),
-		JSON.stringify({ c: 2, clk: 'clk', d: [[0, '0']] }),
+		JSON.stringify({ c: 2, clk: 'clk', d: [[0, '0'], [2, '7']] }),
 		JSON.stringify({ c: 3, clk: 'clk', d: [[1, '7']] }),
 	].join('\n');
 
 	const parsed = parseNeoWave(sample);
-	assert.equal(parsed.header.top, 'AluPipe');
+	assert.equal(parsed.header.top, 'Top');
+	assert.equal(parsed.header.hierarchy.children?.length, 1);
+	assert.equal(parsed.header.hierarchy.children?.[0].name, 'alu');
+	assert.equal(parsed.header.hierarchy.children?.[0].source_module, 'AluPipe');
 	assert.equal(parsed.frames.length, 4);
 
 	const tl = buildFullTimeline(parsed);
 	assert.equal(decodeHwValue(tl[1][0], optReqUnion).summary, '.Valid({ op: .Add, a: 10, b: -3 })');
 	assert.equal(decodeHwValue(tl[2][0], optReqUnion).summary, '.Invalid');
+	assert.equal(decodeHwValue(tl[2][2], parsed.header.signals[2].hw_type).summary, '7');
 	assert.equal(decodeHwValue(tl[3][1], parsed.header.signals[1].hw_type).summary, '7');
 
 	const vcd = neowaveToVcd(parsed);
-	assert.ok(vcd.includes('$scope module AluPipe $end'));
-	assert.ok(vcd.includes('$var wire 19 ! req $end'));
-	assert.ok(vcd.includes('$var wire 8 " res $end'));
+	assert.ok(vcd.includes('$scope module Top $end\n$var wire 19 ! req $end\n$var wire 8 " res $end\n$scope module alu $end\n$var wire 19 ! req $end\n$var wire 8 " res $end\n$var reg 8 # s1 $end\n$upscope $end\n$upscope $end'));
 	assert.ok(vcd.includes('#30\nb00000111 "'));
+});
+
+test('parseNeoWave rejects missing hierarchy or out-of-range hierarchy signal id', () => {
+	const missingHier = JSON.stringify({
+		format: 'neowave',
+		version: 1,
+		top: 'Top',
+		fused: false,
+		clocks: [],
+		signals: [],
+	});
+	assert.throws(() => parseNeoWave(missingHier), /hierarchy/);
+
+	const badRef = JSON.stringify({
+		format: 'neowave',
+		version: 1,
+		top: 'Top',
+		fused: false,
+		clocks: [],
+		signals: [],
+		hierarchy: {
+			name: 'Top',
+			module: 'Top',
+			signals: [{ name: 'x', kind: 'Wire', signal: 0 }],
+		},
+	});
+	assert.throws(() => parseNeoWave(badRef), /out-of-range/);
 });

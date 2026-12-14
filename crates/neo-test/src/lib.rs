@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use neo_sim::{
-    NeoWaveHeader, RustBindgenOptions, RustBindings, emit_rust_bindings, format_neowave_table,
-    neowave_to_vcd, parse_neowave,
+    NeoWaveHeader, NeoWaveScope, NeoWaveScopeSignal, RustBindgenOptions, RustBindings,
+    emit_rust_bindings, format_neowave_table, neowave_to_vcd, parse_neowave,
 };
 pub use neo_test_macros::neo_dut;
 

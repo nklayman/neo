@@ -20,12 +20,13 @@ pub use analysis::{
     AnalyzedDesign, BatchStrategy, InvalidGuard, IslandResetPolicy, PipelineIsland,
 };
 pub use emit::SimOptions;
-pub use flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
+pub use flatten::{ClockId, FlatDesign, FlatScope, FlatScopeSignal, FlatSigId, FlatTiming};
 pub use interactive::emit_interactive_cpp;
 pub use rust_bindgen::{RustBindgenOptions, RustBindings, emit_rust_bindings};
 pub use trace::{
-    NeoWaveClock, NeoWaveFrame, NeoWaveHeader, NeoWaveSignal, NeoWaveTiming, format_neowave_table,
-    format_typed_value, neowave_to_vcd, parse_neowave,
+    NeoWaveClock, NeoWaveFrame, NeoWaveHeader, NeoWaveScope, NeoWaveScopeSignal, NeoWaveSignal,
+    NeoWaveTiming, format_neowave_table, format_typed_value, format_vcd_definitions,
+    neowave_to_vcd, parse_neowave,
 };
 
 /// Error returned when a design cannot be compiled to a `neo-sim` C++20 simulator.

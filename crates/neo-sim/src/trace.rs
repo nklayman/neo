@@ -1,19 +1,21 @@
 //! `.neowave` rich typed waveform format, value decoder, and IEEE-1364 `.vcd` exporter.
 //!
 //! `.neowave` is a lightweight NDJSON format designed for Neo:
-//! - Line 1 (header): full design metadata including every signal's `HwType` (structs, enums,
-//!   tagged unions, `Option(T)`, tuples, arrays), clock domains, and `SingleCycle` timing offsets.
+//! - Line 1 (header): full design metadata including every traced signal's `HwType` (structs,
+//!   enums, tagged unions, `Option(T)`, tuples, arrays), clock domains, `SingleCycle` timing
+//!   offsets, and the full module instance `hierarchy` tree (preserving submodule ports via
+//!   zero-cost signal aliasing, monomorphized/source module names, and source locations).
 //! - Subsequent lines (frames): delta-compressed per-cycle snapshots carrying minimal lowercase
 //!   hex strings (lossless for arbitrary bit widths).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use neo_ir::HwType;
+use neo_ir::{HwType, IrLoc};
 use serde::{Deserialize, Serialize};
 
 use crate::SimError;
-use crate::flatten::{FlatDesign, FlatTiming};
+use crate::flatten::{FlatDesign, FlatScope, FlatSigId, FlatTiming};
 
 /// Header line (line 1) of a `.neowave` trace file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +26,47 @@ pub struct NeoWaveHeader {
     pub fused: bool,
     pub clocks: Vec<NeoWaveClock>,
     pub signals: Vec<NeoWaveSignal>,
+    pub hierarchy: NeoWaveScope,
+}
+
+/// A signal reference within a [`NeoWaveScope`] (local signal or aliased module port).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeoWaveScopeSignal {
+    /// Exact unmangled declared signal or port name within this module.
+    pub name: String,
+    /// Signal role within this module (`PortInput`, `PortOutput`, `Reg`, or `Wire`).
+    pub kind: String,
+    /// Index into [`NeoWaveHeader::signals`] (the underlying traced value stream).
+    /// Multiple scope entries (e.g. parent wire + child port) may alias the same `signal` ID.
+    pub signal: u32,
+}
+
+/// Hierarchical module instance node preserved in a `.neowave` header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeoWaveScope {
+    /// Instance name in parent module (equals `NeoWaveHeader::top` for the root scope).
+    pub name: String,
+    /// Elaborated/monomorphized module name (e.g. `PipelinedAlu_16`).
+    pub module: String,
+    /// Original `.neo` source module name (e.g. `PipelinedAlu`), omitted when equal to `module`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_module: Option<String>,
+    /// Optional source declaration location of this module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc: Option<IrLoc>,
+    /// Ports and local signals declared in this module instance, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<NeoWaveScopeSignal>,
+    /// Child module instances instantiated by this module, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<NeoWaveScope>,
+}
+
+impl NeoWaveScope {
+    /// Returns the original `.neo` source module name (falling back to [`Self::module`]).
+    pub fn source_module_name(&self) -> &str {
+        self.source_module.as_deref().unwrap_or(&self.module)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,10 +129,13 @@ pub fn build_header(flat: &FlatDesign, traced_signal_ids: &[u32], fused: bool) -
         })
         .collect();
 
+    let mut flat_to_trace: HashMap<FlatSigId, u32> = HashMap::with_capacity(traced_signal_ids.len());
     let signals = traced_signal_ids
         .iter()
         .enumerate()
         .map(|(trace_idx, &flat_id)| {
+            let trace_id = trace_idx as u32;
+            flat_to_trace.insert(FlatSigId(flat_id), trace_id);
             let s = &flat.signals[flat_id as usize];
             let timing = s.timing.as_ref().map(|t| match t {
                 FlatTiming::Constant => NeoWaveTiming {
@@ -115,9 +161,14 @@ pub fn build_header(flat: &FlatDesign, traced_signal_ids: &[u32], fused: bool) -
                     clock: Some(clock.0),
                 },
             });
+            let canonical_name = if s.path.is_empty() {
+                s.name.clone()
+            } else {
+                s.path.join(".")
+            };
             NeoWaveSignal {
-                id: trace_idx as u32,
-                name: s.name.clone(),
+                id: trace_id,
+                name: canonical_name,
                 kind: format!("{:?}", s.kind),
                 width: s.width,
                 hw_type: s.hw_type.clone(),
@@ -126,6 +177,8 @@ pub fn build_header(flat: &FlatDesign, traced_signal_ids: &[u32], fused: bool) -
         })
         .collect();
 
+    let hierarchy = build_scope(&flat.hierarchy, &flat_to_trace);
+
     NeoWaveHeader {
         format: "neowave".to_string(),
         version: 1,
@@ -133,7 +186,56 @@ pub fn build_header(flat: &FlatDesign, traced_signal_ids: &[u32], fused: bool) -
         fused,
         clocks,
         signals,
+        hierarchy,
     }
+}
+
+fn build_scope(scope: &FlatScope, flat_to_trace: &HashMap<FlatSigId, u32>) -> NeoWaveScope {
+    let signals = scope
+        .signals
+        .iter()
+        .filter_map(|ss| {
+            let &trace_id = flat_to_trace.get(&ss.signal)?;
+            Some(NeoWaveScopeSignal {
+                name: ss.name.clone(),
+                kind: format!("{:?}", ss.kind),
+                signal: trace_id,
+            })
+        })
+        .collect();
+    let children = scope
+        .children
+        .iter()
+        .map(|c| build_scope(c, flat_to_trace))
+        .collect();
+    let source_module = if scope.source_module != scope.module {
+        Some(scope.source_module.clone())
+    } else {
+        None
+    };
+    NeoWaveScope {
+        name: scope.name.clone(),
+        module: scope.module.clone(),
+        source_module,
+        loc: scope.loc.clone(),
+        signals,
+        children,
+    }
+}
+
+fn validate_scope(scope: &NeoWaveScope, num_signals: usize) -> Result<(), SimError> {
+    for ss in &scope.signals {
+        if (ss.signal as usize) >= num_signals {
+            return Err(SimError::new(format!(
+                "invalid .neowave hierarchy: signal `{}` in scope `{}` references out-of-range signal id {} (signals: {})",
+                ss.name, scope.name, ss.signal, num_signals
+            )));
+        }
+    }
+    for child in &scope.children {
+        validate_scope(child, num_signals)?;
+    }
+    Ok(())
 }
 
 /// Parses a `.neowave` text document into its header and delta frames.
@@ -150,6 +252,13 @@ pub fn parse_neowave(text: &str) -> Result<(NeoWaveHeader, Vec<NeoWaveFrame>), S
             header.format
         )));
     }
+    if header.version != 1 {
+        return Err(SimError::new(format!(
+            "unsupported .neowave version {} (expected 1)",
+            header.version
+        )));
+    }
+    validate_scope(&header.hierarchy, header.signals.len())?;
     let mut frames = Vec::new();
     for (idx, line) in lines.enumerate() {
         let frame: NeoWaveFrame = serde_json::from_str(line).map_err(|e| {
@@ -160,27 +269,49 @@ pub fn parse_neowave(text: &str) -> Result<(NeoWaveHeader, Vec<NeoWaveFrame>), S
     Ok((header, frames))
 }
 
+fn emit_vcd_scope(
+    scope: &NeoWaveScope,
+    header: &NeoWaveHeader,
+    codes: &[String],
+    out: &mut String,
+) {
+    let _ = writeln!(out, "$scope module {} $end", scope.name);
+    for ssig in &scope.signals {
+        if let Some(sig) = header.signals.get(ssig.signal as usize) {
+            let var_kind = if ssig.kind == "Reg" { "reg" } else { "wire" };
+            let code = &codes[ssig.signal as usize];
+            let _ = writeln!(
+                out,
+                "$var {var_kind} {} {code} {} $end",
+                sig.width, ssig.name
+            );
+        }
+    }
+    for child in &scope.children {
+        emit_vcd_scope(child, header, codes, out);
+    }
+    out.push_str("$upscope $end\n");
+}
+
+/// Formats the hierarchical IEEE-1364 VCD `$scope`/`$var`/`$upscope`/`$enddefinitions` block
+/// for `header`. Shared by [`neowave_to_vcd`] and `neo-sim` C++ `open_vcd` emission.
+pub fn format_vcd_definitions(header: &NeoWaveHeader) -> String {
+    let codes: Vec<String> = (0..header.signals.len()).map(vcd_id).collect();
+    let mut out = String::new();
+    emit_vcd_scope(&header.hierarchy, header, &codes, &mut out);
+    out.push_str("$enddefinitions $end\n");
+    out
+}
+
 /// Converts a `.neowave` document to standard IEEE-1364 `.vcd` text.
 pub fn neowave_to_vcd(text: &str) -> Result<String, SimError> {
     let (header, frames) = parse_neowave(text)?;
     let mut out = String::with_capacity(text.len() * 2);
     out.push_str("$version neo-sim neowave->vcd $end\n");
     out.push_str("$timescale 1ns $end\n");
-    let _ = writeln!(out, "$scope module {} $end", header.top);
+    out.push_str(&format_vcd_definitions(&header));
 
-    let mut codes: Vec<String> = Vec::with_capacity(header.signals.len());
-    for (idx, sig) in header.signals.iter().enumerate() {
-        let code = vcd_id(idx);
-        let var_kind = if sig.kind == "Reg" { "reg" } else { "wire" };
-        let _ = writeln!(
-            out,
-            "$var {var_kind} {} {code} {} $end",
-            sig.width, sig.name
-        );
-        codes.push(code);
-    }
-    out.push_str("$upscope $end\n");
-    out.push_str("$enddefinitions $end\n");
+    let codes: Vec<String> = (0..header.signals.len()).map(vcd_id).collect();
 
     let mut cur_vals: Vec<String> = header
         .signals
@@ -441,18 +572,36 @@ pub fn format_neowave_table(
         let clk_str = frame.clk.as_deref().unwrap_or("init");
         let rst_str = if frame.rst { " [RST]" } else { "" };
         let _ = writeln!(out, "── cycle {} ({clk_str}){rst_str} ──", frame.c);
-        for sig in &header.signals {
-            let hex = cur.get(&sig.id).map(String::as_str).unwrap_or("0");
-            let decoded = format_typed_value(hex, &sig.hw_type);
-            let timing_tag = match &sig.timing {
-                Some(t) if t.kind == "SingleCycle" => {
-                    format!(" [t+{}]", t.offset.unwrap_or(0))
-                }
-                _ => String::new(),
-            };
-            let _ = writeln!(out, "  {:<24}{:<8} = {decoded}", sig.name, timing_tag);
-        }
+        format_scope_table(&header.hierarchy, &header, &cur, 1, &mut out);
         shown += 1;
     }
     Ok(out)
+}
+
+fn format_scope_table(
+    scope: &NeoWaveScope,
+    header: &NeoWaveHeader,
+    cur: &HashMap<u32, String>,
+    depth: usize,
+    out: &mut String,
+) {
+    let indent = "  ".repeat(depth);
+    for ssig in &scope.signals {
+        let Some(sig) = header.signals.get(ssig.signal as usize) else {
+            continue;
+        };
+        let hex = cur.get(&sig.id).map(String::as_str).unwrap_or("0");
+        let decoded = format_typed_value(hex, &sig.hw_type);
+        let timing_tag = match &sig.timing {
+            Some(t) if t.kind == "SingleCycle" => {
+                format!(" [t+{}]", t.offset.unwrap_or(0))
+            }
+            _ => String::new(),
+        };
+        let _ = writeln!(out, "{indent}{:<24}{:<8} = {decoded}", ssig.name, timing_tag);
+    }
+    for child in &scope.children {
+        let _ = writeln!(out, "{indent}{} [{}]:", child.name, child.module);
+        format_scope_table(child, header, cur, depth + 1, out);
+    }
 }

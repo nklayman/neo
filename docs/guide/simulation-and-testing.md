@@ -42,14 +42,15 @@ Standard `.vcd` files flatten every signal into raw bitstrings (`b100110101...`)
 
 Neo's **`.neowave`** format is a lightweight newline-delimited JSON (NDJSON) trace format:
 
-- **Line 1 (header)**: full design metadata, clock domains, every signal's complete `HwType` (`Struct`, `Enum`, tagged `Union`/`Option`, `Tuple`, `Array`, signed `Int(w)`, unsigned `Bits(w)`), and `SingleCycle` stage offsets.
+- **Line 1 (header)**: full design metadata, clock domains, every traced signal's complete `HwType` (`Struct`, `Enum`, tagged `Union`/`Option`, `Tuple`, `Array`, signed `Int(w)`, unsigned `Bits(w)`), `SingleCycle` stage offsets, and the full module instance `hierarchy` tree (instance names, elaborated and source module names, source locations, and per-scope ports and local signals aliasing the underlying value streams without duplicating frame data).
 - **Lines 2+ (frames)**: delta-compressed per-cycle value updates encoded as minimal lowercase hex strings (lossless for arbitrary bit widths, including `>128`-bit buses).
 
-Because the format preserves Neo's type and timing metadata:
+Because the format preserves Neo's hierarchy, type, and timing metadata:
 
+- **Full module hierarchy**: viewers and `.vcd` exports preserve nested module instances (`Top` → `alu : PipelinedAlu_16`), exact unmangled signal/port names, and aliased submodule ports without duplicating per-cycle deltas.
 - **Empty union variants hide stale payload bits**: when an `Option(Req)` or `Packet` signal is `.Invalid` / `.Idle`, decoders show only the variant name instead of misleading leftover register bits.
 - **Pipeline-Aligned (`SingleCycle`) view**: viewers know that `req` is at `t + 0`, `s1` is at `t + 1`, and `out` is at `t + 2`, so toggling **Align Pipeline** shifts stage rows left by `-offset` to line up each transaction vertically.
-- **100% `.vcd` interoperability**: convert any `.neowave` file to standard IEEE-1364 `.vcd` for GTKWave, Surfer, or other tools at any time:
+- **100% `.vcd` interoperability**: convert any `.neowave` file to standard hierarchical IEEE-1364 `.vcd` (with nested `$scope` / `$upscope` blocks) for GTKWave, Surfer, or other tools at any time:
 
 ```bash
 # Pretty-print typed decoded values in your terminal
@@ -66,7 +67,7 @@ neo wave build/alu.neowave --to-vcd build/alu.vcd
 The Neo VS Code extension (`vscode-extension/`) integrates `.neowave` viewing and live stepping directly into the editor:
 
 - **`.neowave` Custom Waveform Viewer**: opening any `*.neowave` file launches a native VS Code viewer featuring:
-  - Expandable composite signal trees (`Struct`, `Union`/`Option`, `Tuple`, `Array`)
+  - Collapsible module instance hierarchy alongside expandable composite signal trees (`Struct`, `Union`/`Option`, `Tuple`, `Array`)
   - Color-coded tagged unions, with `.Invalid` hatched and dimmed for `Option(T)`. Variants of your own unions, such as `.Idle`, are shown like any other value
   - One-click **Align Pipeline (`SingleCycle`)** toggle
   - Cycle scrubbing (`←`/`→` or click), zoom, signal search, radix picker (`Auto`/`Dec`/`Hex`/`Bin`), and **Export `.vcd`**
@@ -74,7 +75,7 @@ The Neo VS Code extension (`vscode-extension/`) integrates `.neowave` viewing an
   - Click the play button in the `.neo` editor title bar (or run **Neo: Start Interactive Simulation** from the Command Palette) to spawn `neo sim <file.neo> --interactive`.
   - Edit inputs using auto-generated typed controls (variant dropdowns for `Enum`/`Union`/`Option`, labeled fields for `Struct`, signed decimal/hex/binary for `Int`/`Bits`).
   - Step `+1`, `+10`, `Reset`, or **time-travel backwards and forwards** (`◀ Back` / `Fwd ▶`) via in-memory POD state snapshots — even branching history from an earlier cycle — and save the session to `.neowave` or `.vcd`.
-- **Live Inline `.neo` Overlays**: as you scrub cycles in either the `.neowave` viewer or live debugger, open `.neo` editors automatically display trailing inline value annotations (e.g. `[UnionPipe c=4] = .Valid(-15)`) on matching port, register, and `logic` declarations, including those inside submodules. If several instances share a declaration, it shows no value, since each instance has its own. Clear them anytime with **Neo: Clear Inline Simulation Values**.
+- **Live Inline `.neo` Overlays**: as you scrub cycles in either the `.neowave` viewer or live debugger, open `.neo` editors automatically display trailing inline value annotations (e.g. `[UnionPipe c=4] = .Valid(-15)`) on matching port, register, and `logic` declarations scoped to their enclosing module. Different modules with the same signal name resolve independently; if a module has multiple instances, its declarations show no value since each instance has its own. Clear them anytime with **Neo: Clear Inline Simulation Values**.
 
 ---
 

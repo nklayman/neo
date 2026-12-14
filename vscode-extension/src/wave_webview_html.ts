@@ -171,6 +171,13 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   }
   .sig-row:hover { background: var(--hover-bg); }
   .sig-row.selected { background: rgba(55, 148, 255, 0.14); }
+  .sig-row.scope-row {
+    background: rgba(128,128,128,0.06); font-weight: 600;
+  }
+  .sig-row.scope-row:hover { background: var(--hover-bg); }
+  .scope-mod-tag {
+    color: var(--muted); font-weight: 400; font-size: 10.5px; margin-left: 5px;
+  }
   .sig-toggle {
     width: 16px; display: inline-flex; align-items: center; justify-content: center;
     color: var(--muted); user-select: none; flex-shrink: 0;
@@ -186,6 +193,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   .kind-dot {
     width: 6px; height: 6px; border-radius: 50%; margin-right: 5px; flex-shrink: 0;
   }
+  .kind-Scope { width: 7px; height: 7px; border-radius: 2px; background: #c084fc; }
   .kind-PortInput { background: #38bdf8; }
   .kind-PortOutput { background: #4ade80; }
   .kind-Reg { background: #f59e0b; }
@@ -222,6 +230,9 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     height: 28px; position: relative;
     border-bottom: 1px solid rgba(128,128,128,0.12);
     display: flex; align-items: center;
+  }
+  .wave-row.scope-wave-row {
+    background: rgba(128,128,128,0.04);
   }
   .wave-cell {
     position: absolute; top: 3px; height: 22px;
@@ -594,6 +605,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   let radix = 'auto';
   let filterText = '';
   let expanded = new Set();
+  let collapsedScopes = new Set();
   let selectedRowKey = null;
 
   const $ = id => document.getElementById(id);
@@ -621,14 +633,42 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   }
 
   function buildRows() {
-    if (!header) return [];
+    if (!header || !header.hierarchy) return [];
     const q = filterText.trim().toLowerCase();
     const rows = [];
-    function pushChildren(sig, path, depth, ty) {
+
+    function sigMatchesFilter(ssig, scopePath) {
+      if (!q) return true;
+      const fullPath = scopePath.length > 0 ? scopePath.join('.') + '.' + ssig.name : ssig.name;
+      return ssig.name.toLowerCase().includes(q) || fullPath.toLowerCase().includes(q);
+    }
+
+    function scopeMatchesFilter(scope, scopePath) {
+      if (!q) return true;
+      const pathStr = scopePath.join('.').toLowerCase();
+      if (
+        scope.name.toLowerCase().includes(q) ||
+        (scope.module || '').toLowerCase().includes(q) ||
+        (scope.source_module || '').toLowerCase().includes(q) ||
+        pathStr.includes(q)
+      ) {
+        return true;
+      }
+      for (const ssig of (scope.signals || [])) {
+        if (sigMatchesFilter(ssig, scopePath)) return true;
+      }
+      for (const child of (scope.children || [])) {
+        if (scopeMatchesFilter(child, scopePath.concat(child.name))) return true;
+      }
+      return false;
+    }
+
+    function pushChildren(sigRowKey, sig, path, depth, ty) {
       const kids = getSchemaChildren(ty);
       for (const k of kids) {
-        const key = sig.id + ':' + path.concat(k.key).join('/');
+        const key = sigRowKey + ':' + path.concat(k.key).join('/');
         rows.push({
+          rowKind: 'field',
           key, sig, path: path.concat(k.key), depth,
           label: k.label, hwType: k.hwType, kind: 'Field',
           timingOffset: sig.timing && sig.timing.kind === 'SingleCycle' ? (sig.timing.offset || 0) : 0,
@@ -636,24 +676,61 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
           expandable: isExpandable(k.hwType)
         });
         if (expanded.has(key)) {
-          pushChildren(sig, path.concat(k.key), depth + 1, k.hwType);
+          pushChildren(sigRowKey, sig, path.concat(k.key), depth + 1, k.hwType);
         }
       }
     }
-    for (const sig of header.signals) {
-      if (q && !sig.name.toLowerCase().includes(q)) continue;
-      const key = String(sig.id);
-      rows.push({
-        key, sig, path: [], depth: 0,
-        label: sig.name, hwType: sig.hw_type, kind: sig.kind,
-        timingOffset: sig.timing && sig.timing.kind === 'SingleCycle' ? (sig.timing.offset || 0) : 0,
-        hasTiming: Boolean(sig.timing && sig.timing.kind === 'SingleCycle'),
-        expandable: isExpandable(sig.hw_type)
-      });
-      if (expanded.has(key)) {
-        pushChildren(sig, [], 1, sig.hw_type);
+
+    function pushScopeContents(scope, scopePath, depth, forceShowAll) {
+      for (const ssig of (scope.signals || [])) {
+        const sig = header.signals[ssig.signal];
+        if (!sig) continue;
+        if (!forceShowAll && !sigMatchesFilter(ssig, scopePath)) continue;
+        const key = 'sig:' + scopePath.concat(ssig.name).join('/');
+        const fullPath = scopePath.length > 0 ? scopePath.join('.') + '.' + ssig.name : ssig.name;
+        rows.push({
+          rowKind: 'signal',
+          key, sig, path: [], depth,
+          label: ssig.name, fullPath, hwType: sig.hw_type, kind: ssig.kind,
+          timingOffset: sig.timing && sig.timing.kind === 'SingleCycle' ? (sig.timing.offset || 0) : 0,
+          hasTiming: Boolean(sig.timing && sig.timing.kind === 'SingleCycle'),
+          expandable: isExpandable(sig.hw_type)
+        });
+        if (expanded.has(key)) {
+          pushChildren(key, sig, [], depth + 1, sig.hw_type);
+        }
+      }
+      for (const child of (scope.children || [])) {
+        const childPath = scopePath.concat(child.name);
+        const childSelfMatches = q && (
+          child.name.toLowerCase().includes(q) ||
+          (child.module || '').toLowerCase().includes(q) ||
+          (child.source_module || '').toLowerCase().includes(q)
+        );
+        if (!forceShowAll && !scopeMatchesFilter(child, childPath)) continue;
+        const scopeKey = 'scope:' + childPath.join('/');
+        const isCollapsed = !q && collapsedScopes.has(scopeKey);
+        const modLabel = child.source_module && child.source_module !== child.module
+          ? child.source_module + ' (' + child.module + ')'
+          : child.module;
+        rows.push({
+          rowKind: 'scope',
+          key: scopeKey,
+          depth,
+          label: child.name,
+          fullPath: childPath.join('.'),
+          modLabel,
+          kind: 'Scope',
+          expandable: true,
+          collapsed: isCollapsed
+        });
+        if (!isCollapsed) {
+          pushScopeContents(child, childPath, depth + 1, forceShowAll || Boolean(childSelfMatches));
+        }
       }
     }
+
+    pushScopeContents(header.hierarchy, [], 0, false);
     return rows;
   }
 
@@ -678,16 +755,41 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
   }
 
   function notifyHostCursor() {
-    if (!header || timeline.length === 0) return;
-    const vals = header.signals.map(sig => {
-      const offset = (alignPipeline && sig.timing && sig.timing.kind === 'SingleCycle') ? (sig.timing.offset || 0) : 0;
-      const idx = cursor + offset;
-      if (idx < 0 || idx >= timeline.length) {
-        return { name: sig.name, summary: '—', isBubble: true, kind: sig.kind };
+    if (!header || !header.hierarchy || timeline.length === 0) return;
+    const vals = [];
+    function collectScope(scope, scopePath) {
+      const sourceModule = scope.source_module || scope.module;
+      for (const ssig of (scope.signals || [])) {
+        const sig = header.signals[ssig.signal];
+        if (!sig) continue;
+        const offset = (alignPipeline && sig.timing && sig.timing.kind === 'SingleCycle') ? (sig.timing.offset || 0) : 0;
+        const idx = cursor + offset;
+        if (idx < 0 || idx >= timeline.length) {
+          vals.push({
+            name: ssig.name,
+            module: sourceModule,
+            scopePath,
+            summary: '—',
+            isBubble: true,
+            kind: ssig.kind
+          });
+        } else {
+          const d = decodeBig(hexToBig(timeline[idx][sig.id] || '0'), sig.hw_type, radix);
+          vals.push({
+            name: ssig.name,
+            module: sourceModule,
+            scopePath,
+            summary: d.summary,
+            isBubble: Boolean(d.isBubble),
+            kind: ssig.kind
+          });
+        }
       }
-      const d = decodeBig(hexToBig(timeline[idx][sig.id] || '0'), sig.hw_type, radix);
-      return { name: sig.name, summary: d.summary, isBubble: Boolean(d.isBubble), kind: sig.kind };
-    });
+      for (const child of (scope.children || [])) {
+        collectScope(child, scopePath.concat(child.name));
+      }
+    }
+    collectScope(header.hierarchy, []);
     vscode.postMessage({ type: 'cursorChanged', cycle: cursor, values: vals });
   }
 
@@ -714,6 +816,40 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     sigList.innerHTML = '';
     for (const row of rows) {
       const div = document.createElement('div');
+      if (row.rowKind === 'scope') {
+        div.className = 'sig-row scope-row' + (row.key === selectedRowKey ? ' selected' : '');
+        div.style.paddingLeft = (6 + row.depth * 14) + 'px';
+
+        const tog = document.createElement('span');
+        tog.className = 'sig-toggle';
+        tog.textContent = row.collapsed ? '▸' : '▾';
+        div.appendChild(tog);
+
+        const dot = document.createElement('span');
+        dot.className = 'kind-dot kind-Scope';
+        div.appendChild(dot);
+
+        const nm = document.createElement('span');
+        nm.className = 'sig-name';
+        nm.textContent = row.label;
+        const modTag = document.createElement('span');
+        modTag.className = 'scope-mod-tag';
+        modTag.textContent = ': ' + row.modLabel;
+        nm.appendChild(modTag);
+        nm.title = row.fullPath + ' : ' + row.modLabel;
+        div.appendChild(nm);
+
+        div.addEventListener('click', () => {
+          if (collapsedScopes.has(row.key)) collapsedScopes.delete(row.key);
+          else collapsedScopes.add(row.key);
+          selectedRowKey = row.key;
+          $('statusDetail').textContent = 'module instance ' + row.fullPath + ' : ' + row.modLabel;
+          render();
+        });
+        sigList.appendChild(div);
+        continue;
+      }
+
       div.className = 'sig-row' + (row.key === selectedRowKey ? ' selected' : '');
       div.style.paddingLeft = (6 + row.depth * 14) + 'px';
 
@@ -737,13 +873,14 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
       const nm = document.createElement('span');
       nm.className = 'sig-name';
       nm.textContent = row.label;
-      if (row.depth === 0 && row.hasTiming) {
+      if (row.rowKind === 'signal' && row.hasTiming) {
         const sb = document.createElement('span');
         sb.className = 'badge stage';
         sb.textContent = (row.timingOffset >= 0 ? '+' : '') + row.timingOffset;
         nm.appendChild(sb);
       }
-      nm.title = row.label + ' : ' + shortTypeName(row.hwType);
+      const displayPath = row.fullPath || row.label;
+      nm.title = displayPath + ' : ' + shortTypeName(row.hwType);
       div.appendChild(nm);
 
       const dec = decodeRowAt(row, cursor);
@@ -755,7 +892,7 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
 
       div.addEventListener('click', () => {
         selectedRowKey = row.key;
-        $('statusDetail').textContent = row.label + ' : ' + shortTypeName(row.hwType) + ' = ' + dec.summary;
+        $('statusDetail').textContent = displayPath + ' : ' + shortTypeName(row.hwType) + ' = ' + dec.summary;
         render();
       });
       sigList.appendChild(div);
@@ -784,6 +921,12 @@ export function buildWaveWebviewHtml(mode: WebviewMode, title: string): string {
     // Wave rows with run-length coalescing for readable multi-cycle spans!
     for (const row of rows) {
       const rDiv = document.createElement('div');
+      if (row.rowKind === 'scope') {
+        rDiv.className = 'wave-row scope-wave-row';
+        rDiv.style.width = totalW + 'px';
+        inner.appendChild(rDiv);
+        continue;
+      }
       rDiv.className = 'wave-row';
       rDiv.style.width = totalW + 'px';
 

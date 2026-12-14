@@ -2323,30 +2323,17 @@ impl<'a> CppEmitter<'a> {
             .collect();
 
         // `open_vcd` / `close_vcd`
+        let vcd_defs = trace::format_vcd_definitions(&header);
         self.line("bool open_vcd(const char* path) {");
         self.indent += 1;
         self.line("close_vcd();");
         self.line("vcd_fp_ = std::fopen(path, \"w\");");
         self.line("if (!vcd_fp_) return false;");
         self.line("std::fputs(\"$version neo-sim $end\\n$timescale 1ns $end\\n\", vcd_fp_);");
-        self.line(&format!(
-            "std::fputs(\"$scope module {} $end\\n\", vcd_fp_);",
-            self.flat.top_name
-        ));
-        for (idx, &sig) in self.traced_signals.clone().iter().enumerate() {
-            let fs = self.flat.signal(sig);
-            let kind = if fs.kind == SignalKind::Reg {
-                "reg"
-            } else {
-                "wire"
-            };
-            let code_escaped = escape_c_str(&vcd_codes[idx]);
-            self.line(&format!(
-                "std::fputs(\"$var {kind} {} {code_escaped} {} $end\\n\", vcd_fp_);",
-                fs.width, fs.name
-            ));
+        for def_line in vcd_defs.lines() {
+            let escaped = escape_c_str(def_line);
+            self.line(&format!("std::fputs(\"{escaped}\\n\", vcd_fp_);"));
         }
-        self.line("std::fputs(\"$upscope $end\\n$enddefinitions $end\\n\", vcd_fp_);");
         self.line("read_traced_bin(last_vcd_bin_);");
         self.line("std::fprintf(vcd_fp_, \"#%llu\\n$dumpvars\\n\", (unsigned long long)(trace_cycle * 10ULL));");
         self.line("for (size_t i = 0; i < NUM_TRACED; ++i) emit_vcd_entry_(i, last_vcd_bin_[i]);");

@@ -40,6 +40,27 @@ export interface NeoWaveSignal {
   timing?: NeoWaveTiming
 }
 
+export interface NeoWaveLoc {
+  file: string
+  line: number
+  col: number
+}
+
+export interface NeoWaveScopeSignal {
+  name: string
+  kind: string
+  signal: number
+}
+
+export interface NeoWaveScope {
+  name: string
+  module: string
+  source_module?: string
+  loc?: NeoWaveLoc
+  signals?: NeoWaveScopeSignal[]
+  children?: NeoWaveScope[]
+}
+
 export interface NeoWaveHeader {
   format: string
   version: number
@@ -47,6 +68,7 @@ export interface NeoWaveHeader {
   fused: boolean
   clocks: { id: number; name: string; reset?: string | null }[]
   signals: NeoWaveSignal[]
+  hierarchy: NeoWaveScope
 }
 
 export interface NeoWaveFrame {
@@ -353,15 +375,23 @@ export function neowaveToVcd(parsed: ParsedNeoWave): string {
   const lines: string[] = [
     '$version neo-sim neowave->vcd $end',
     '$timescale 1ns $end',
-    `$scope module ${parsed.header.top} $end`,
   ]
   const codes = parsed.header.signals.map((_, i) => vcdId(i))
-  for (let i = 0; i < parsed.header.signals.length; i++) {
-    const sig = parsed.header.signals[i]
-    const kind = sig.kind === 'Reg' ? 'reg' : 'wire'
-    lines.push(`$var ${kind} ${sig.width} ${codes[i]} ${sig.name} $end`)
+  const emitScope = (scope: NeoWaveScope): void => {
+    lines.push(`$scope module ${scope.name} $end`)
+    for (const ssig of scope.signals ?? []) {
+      const sig = parsed.header.signals[ssig.signal]
+      if (!sig) continue
+      const kind = ssig.kind === 'Reg' ? 'reg' : 'wire'
+      lines.push(`$var ${kind} ${sig.width} ${codes[ssig.signal]} ${ssig.name} $end`)
+    }
+    for (const child of scope.children ?? []) {
+      emitScope(child)
+    }
+    lines.push('$upscope $end')
   }
-  lines.push('$upscope $end', '$enddefinitions $end')
+  emitScope(parsed.header.hierarchy)
+  lines.push('$enddefinitions $end')
   const curBin = parsed.header.signals.map((s) => '0'.repeat(Math.max(1, s.width)))
   for (let fi = 0; fi < parsed.frames.length; fi++) {
     const f = parsed.frames[fi]

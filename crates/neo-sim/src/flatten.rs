@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use neo_ir::{
-    CaseItem, ClockEdge, Expr, HwType, IrAssign, IrCombBlock, IrDesign, IrModule, IrReset,
+    CaseItem, ClockEdge, Expr, HwType, IrAssign, IrCombBlock, IrDesign, IrLoc, IrModule, IrReset,
     IrResetKind, IrTiming, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
     module_port_names, sanitize_ident,
 };
@@ -107,11 +107,43 @@ pub struct FlatPort {
 #[derive(Debug, Clone)]
 pub struct FlatSignal {
     pub id: FlatSigId,
+    /// Unique sanitized flat identifier for C++ codegen (e.g. `alu__s1_result`).
     pub name: String,
+    /// Exact unmangled hierarchical path from the top scope to the declaring scope and signal
+    /// name (e.g. `["req"]`, `["alu", "s1_result"]`, `["core", "alu", "_reg_0"]`).
+    pub path: Vec<String>,
     pub kind: SignalKind,
     pub width: u32,
     pub hw_type: HwType,
     pub timing: Option<FlatTiming>,
+}
+
+/// A signal reference within a [`FlatScope`] (either a local signal or an aliased module port).
+#[derive(Debug, Clone)]
+pub struct FlatScopeSignal {
+    /// Exact unmangled declared name in this module (e.g. `req`, `s1_result`, `_reg_0`).
+    pub name: String,
+    /// Role of this signal in this module (`PortInput`, `PortOutput`, `Reg`, or `Wire`).
+    pub kind: SignalKind,
+    /// Underlying flattened signal ID holding the simulated value.
+    pub signal: FlatSigId,
+}
+
+/// Hierarchical module instance node preserved during flattening.
+#[derive(Debug, Clone)]
+pub struct FlatScope {
+    /// Instance name in parent module (or `top_name` for the root scope).
+    pub name: String,
+    /// Elaborated/monomorphized module name (`IrModule::name`).
+    pub module: String,
+    /// Original `.neo` source module name (`IrModule::source_name`).
+    pub source_module: String,
+    /// Optional source declaration location from `IrDesign::module_locs`.
+    pub loc: Option<IrLoc>,
+    /// Ports and local signals declared in this module instance, in declaration order.
+    pub signals: Vec<FlatScopeSignal>,
+    /// Child module instances instantiated by this module, in declaration order.
+    pub children: Vec<FlatScope>,
 }
 
 /// Flattened sequential block (already mapped to a root [`ClockId`]).
@@ -134,6 +166,7 @@ pub struct FlatReset {
 #[derive(Debug, Clone)]
 pub struct FlatDesign {
     pub top_name: String,
+    pub hierarchy: FlatScope,
     pub clocks: Vec<FlatClock>,
     pub ports: Vec<FlatPort>,
     pub signals: Vec<FlatSignal>,
@@ -214,12 +247,19 @@ impl<'a> Flattener<'a> {
         }
     }
 
-    fn alloc_signal(&mut self, name: String, kind: SignalKind, hw_type: HwType) -> FlatSigId {
+    fn alloc_signal(
+        &mut self,
+        name: String,
+        path: Vec<String>,
+        kind: SignalKind,
+        hw_type: HwType,
+    ) -> FlatSigId {
         let id = FlatSigId(self.signals.len() as u32);
         let width = hw_type.width();
         self.signals.push(FlatSignal {
             id,
             name,
+            path,
             kind,
             width,
             hw_type,
@@ -271,7 +311,12 @@ impl<'a> Flattener<'a> {
                 .cloned()
                 .unwrap_or_else(|| sanitize_ident(&port.name));
             let flat_name = self.alloc_name(&sanitized);
-            let flat_id = self.alloc_signal(flat_name.clone(), sig.kind, sig.hw_type.clone());
+            let flat_id = self.alloc_signal(
+                flat_name.clone(),
+                vec![port.name.clone()],
+                sig.kind,
+                sig.hw_type.clone(),
+            );
             top_sig_map.insert(port.signal, flat_id);
 
             let is_clock =
@@ -358,11 +403,13 @@ impl<'a> Flattener<'a> {
             }
         }
 
-        // Flatten top module body recursively.
+        // Flatten top module body recursively while preserving the module hierarchy tree.
         let mut top_triggers: HashMap<u32, FlatTiming> = HashMap::new();
-        self.flatten_module_body(
+        let hierarchy = self.flatten_module_body(
             top_id,
+            &top_name,
             "",
+            &[],
             top_sig_map,
             clock_port_to_id,
             &mut top_triggers,
@@ -387,6 +434,7 @@ impl<'a> Flattener<'a> {
 
         Ok(FlatDesign {
             top_name,
+            hierarchy,
             clocks: std::mem::take(&mut self.clocks),
             ports: std::mem::take(&mut self.ports),
             signals: std::mem::take(&mut self.signals),
@@ -445,21 +493,57 @@ impl<'a> Flattener<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flatten_module_body(
         &mut self,
         mod_id: ModuleId,
+        scope_name: &str,
         prefix: &str,
+        scope_path: &[String],
         mut sig_map: HashMap<SignalId, FlatSigId>,
         mut clock_map: HashMap<String, ClockId>,
         trigger_map: &mut HashMap<u32, FlatTiming>,
         is_top: bool,
-    ) -> Result<(), SimError> {
+    ) -> Result<FlatScope, SimError> {
         let m = *self
             .module_map
             .get(&mod_id)
             .ok_or_else(|| SimError::new(format!("module {:?} not found", mod_id)))?;
 
-        // 1. Allocate all non-port local signals (wires and regs).
+        let mut scope_signals: Vec<FlatScopeSignal> = Vec::new();
+
+        // 1a. Record module ports in declaration order (allocating any unconnected child ports).
+        for port in &m.ports {
+            let port_kind = match port.dir {
+                PortDir::Input => SignalKind::PortInput,
+                PortDir::Output => SignalKind::PortOutput,
+            };
+            let flat_id = if let Some(&existing) = sig_map.get(&port.signal) {
+                existing
+            } else {
+                let sig = m.signal(port.signal).ok_or_else(|| {
+                    SimError::new(format!("unknown port signal {:?}", port.signal))
+                })?;
+                let raw_name = if prefix.is_empty() {
+                    port.name.clone()
+                } else {
+                    format!("{prefix}__{}", port.name)
+                };
+                let flat_name = self.alloc_name(&raw_name);
+                let mut path = scope_path.to_vec();
+                path.push(port.name.clone());
+                let fid = self.alloc_signal(flat_name, path, SignalKind::Wire, sig.hw_type.clone());
+                sig_map.insert(port.signal, fid);
+                fid
+            };
+            scope_signals.push(FlatScopeSignal {
+                name: port.name.clone(),
+                kind: port_kind,
+                signal: flat_id,
+            });
+        }
+
+        // 1b. Allocate all non-port local signals (wires and regs).
         for sig in &m.signals {
             if sig_map.contains_key(&sig.id) {
                 continue;
@@ -470,12 +554,19 @@ impl<'a> Flattener<'a> {
                 format!("{prefix}__{}", sig.name)
             };
             let flat_name = self.alloc_name(&raw_name);
+            let mut path = scope_path.to_vec();
+            path.push(sig.name.clone());
             let kind = match sig.kind {
                 SignalKind::Reg => SignalKind::Reg,
                 _ => SignalKind::Wire,
             };
-            let flat_id = self.alloc_signal(flat_name, kind, sig.hw_type.clone());
+            let flat_id = self.alloc_signal(flat_name, path, kind, sig.hw_type.clone());
             sig_map.insert(sig.id, flat_id);
+            scope_signals.push(FlatScopeSignal {
+                name: sig.name.clone(),
+                kind,
+                signal: flat_id,
+            });
         }
 
         // Complete clock_map from connected clock ports (for submodules).
@@ -571,6 +662,7 @@ impl<'a> Flattener<'a> {
             .map(|mt| mt.instance_bindings.clone())
             .unwrap_or_default();
 
+        let mut children: Vec<FlatScope> = Vec::with_capacity(m.instances.len());
         for inst in &m.instances {
             let child = *self.module_map.get(&inst.module).ok_or_else(|| {
                 SimError::new(format!("child module {:?} not found", inst.module))
@@ -580,6 +672,8 @@ impl<'a> Flattener<'a> {
             } else {
                 format!("{prefix}__{}", inst.name)
             };
+            let mut child_scope_path = scope_path.to_vec();
+            child_scope_path.push(inst.name.clone());
 
             let conn_by_port: HashMap<&str, SignalId> = inst
                 .connections
@@ -642,17 +736,27 @@ impl<'a> Flattener<'a> {
                 }
             }
 
-            self.flatten_module_body(
+            let child_scope = self.flatten_module_body(
                 inst.module,
+                &inst.name,
                 &child_prefix,
+                &child_scope_path,
                 child_sig_map,
                 child_clock_map,
                 &mut child_trigger_map,
                 false,
             )?;
+            children.push(child_scope);
         }
 
-        Ok(())
+        Ok(FlatScope {
+            name: scope_name.to_string(),
+            module: m.name.clone(),
+            source_module: m.source_name.clone(),
+            loc: self.design.module_locs.get(&mod_id).cloned(),
+            signals: scope_signals,
+            children,
+        })
     }
 
     /// Infers `FlatTiming` for any untimed internal wires (such as compiler-generated

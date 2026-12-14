@@ -359,7 +359,328 @@ fn interactive_driver_supports_live_set_step_time_travel_goto_and_export() {
     let vcd_text = fs::read_to_string(&exp_vcd).unwrap();
     let (hdr, frms) = parse_neowave(&nw_text).unwrap();
     assert_eq!(hdr.top, "OptionAluPipe");
+    assert_eq!(hdr.hierarchy.name, "OptionAluPipe");
+    assert_eq!(hdr.hierarchy.module, "OptionAluPipe");
     assert_eq!(frms.len(), 3);
     assert!(vcd_text.contains("$scope module OptionAluPipe $end"));
     assert!(vcd_text.contains("$dumpvars"));
+}
+
+const HIERARCHICAL_DESIGN_NEO: &str = r#"
+module LeafStage(w: UInt, t: Timing)
+  where w >= 2 {
+  input x(t): Int(w);
+  output y(t + 1): Int(w);
+} {
+  reg _pipe_reg(t + 1): Int(w);
+  logic inner__sum(t): Int(w) = x + 1#w;
+  seq t.clock {
+    _pipe_reg = inner__sum;
+  }
+  assign y = _pipe_reg;
+}
+
+module Core(t: Timing) {
+  input a(t): Int(8);
+  input b(t): Int(8);
+  output out(t + 1): Int(8);
+} {
+  mod u0 = LeafStage(8, t);
+  mod u1 = LeafStage(8, t);
+  assign {
+    u0.x = a;
+    u1.x = b;
+    out = u0.y + u1.y;
+  }
+}
+
+@top
+module Top(t: Timing) {
+  input a(t): Int(8);
+  input b(t): Int(8);
+  output out(t + 1): Int(8);
+} {
+  mod core = Core(t);
+  assign {
+    core.a = a;
+    core.b = b;
+    out = core.out;
+  }
+}
+"#;
+
+#[test]
+fn neowave_and_vcd_preserve_multi_level_module_hierarchy_and_port_aliasing() {
+    let design = elaborate_inline(HIERARCHICAL_DESIGN_NEO);
+    let traced_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("TopSim".to_string()),
+            enable_trace: true,
+        },
+    )
+    .expect("emit_sim hierarchical");
+
+    let dir = TempDir::new("neowave_hier");
+    let hpp_path = dir.0.join("dut.sim.hpp");
+    let main_path = dir.0.join("main.cpp");
+    let bin_path = dir.0.join("runner");
+    let nw_path = dir.0.join("out.neowave");
+    let vcd_path = dir.0.join("out.vcd");
+
+    fs::write(&hpp_path, &traced_hpp).unwrap();
+
+    let driver = format!(
+        r#"#include "dut.sim.hpp"
+#include <cassert>
+
+int main() {{
+  TopSim sim;
+  assert(sim.open_neowave("{nw}"));
+  assert(sim.open_vcd("{vcd}"));
+
+  sim.a = 10;
+  sim.b = 20;
+  sim.step();
+
+  sim.a = static_cast<uint8_t>(static_cast<int8_t>(-5));
+  sim.b = 3;
+  sim.step();
+
+  sim.close_neowave();
+  sim.close_vcd();
+  return 0;
+}}
+"#,
+        nw = nw_path.display(),
+        vcd = vcd_path.display()
+    );
+    fs::write(&main_path, driver).unwrap();
+    compile_cpp(&main_path, &bin_path);
+
+    let run = Command::new(&bin_path).output().expect("run");
+    assert!(run.status.success(), "runner failed");
+
+    let nw_text = fs::read_to_string(&nw_path).expect("read .neowave");
+    let direct_vcd = fs::read_to_string(&vcd_path).expect("read .vcd");
+
+    let (header, frames) = parse_neowave(&nw_text).expect("parse_neowave");
+    assert_eq!(header.version, 1);
+    assert_eq!(header.top, "Top");
+    assert_eq!(frames.len(), 3);
+
+    // 1. Verify root -> core -> (u0, u1) module tree structure and metadata.
+    let root = &header.hierarchy;
+    assert_eq!(root.name, "Top");
+    assert_eq!(root.module, "Top");
+    assert_eq!(root.source_module_name(), "Top");
+    assert!(root.loc.is_some(), "root scope should carry source loc");
+    assert_eq!(root.children.len(), 1);
+
+    let core = &root.children[0];
+    assert_eq!(core.name, "core");
+    assert_eq!(core.module, "Core");
+    assert_eq!(core.source_module_name(), "Core");
+    assert_eq!(core.children.len(), 2);
+
+    let u0 = &core.children[0];
+    let u1 = &core.children[1];
+    assert_eq!(u0.name, "u0");
+    assert_eq!(u1.name, "u1");
+    assert_eq!(u0.module, "LeafStage_8");
+    assert_eq!(u0.source_module.as_deref(), Some("LeafStage"));
+    assert_eq!(u0.source_module_name(), "LeafStage");
+    assert_eq!(u1.module, "LeafStage_8");
+    assert_eq!(u1.source_module_name(), "LeafStage");
+
+    // 2. Verify exact unmangled local signal names (including leading `_` and embedded `__`).
+    let u0_names: Vec<&str> = u0.signals.iter().map(|s| s.name.as_str()).collect();
+    assert!(u0_names.contains(&"x"), "u0 should expose input port x");
+    assert!(u0_names.contains(&"y"), "u0 should expose output port y");
+    assert!(
+        u0_names.contains(&"_pipe_reg"),
+        "u0 should preserve leading underscore in _pipe_reg"
+    );
+    assert!(
+        u0_names.contains(&"inner__sum"),
+        "u0 should preserve embedded __ in inner__sum"
+    );
+
+    // Canonical signal paths use `.` rather than ambiguous `__`.
+    assert!(
+        header.signals.iter().any(|s| s.name == "core.u0._pipe_reg"),
+        "canonical signal path should be core.u0._pipe_reg"
+    );
+    assert!(
+        header
+            .signals
+            .iter()
+            .any(|s| s.name == "core.u0.inner__sum"),
+        "canonical signal path should be core.u0.inner__sum"
+    );
+
+    // 3. Verify submodule port aliasing: `core.a` (PortInput) aliases `Top.core_a` (Wire) with the
+    //    exact same value stream ID (zero duplication in frame deltas).
+    let top_core_a = root
+        .signals
+        .iter()
+        .find(|s| s.name == "core_a")
+        .expect("Top.core_a");
+    let core_port_a = core
+        .signals
+        .iter()
+        .find(|s| s.name == "a")
+        .expect("core.a");
+    assert_eq!(core_port_a.kind, "PortInput");
+    assert_eq!(top_core_a.signal, core_port_a.signal);
+
+    let u0_port_x = u0.signals.iter().find(|s| s.name == "x").expect("u0.x");
+    let u0_port_y = u0.signals.iter().find(|s| s.name == "y").expect("u0.y");
+    assert_eq!(u0_port_x.kind, "PortInput");
+    assert_eq!(u0_port_y.kind, "PortOutput");
+
+    // 4. Verify decoded signal values through aliased ports and internal registers.
+    let mut cur = vec!["0".to_string(); header.signals.len()];
+    let mut timeline = Vec::new();
+    for f in &frames {
+        for (sid, hex) in &f.d {
+            cur[*sid as usize] = hex.clone();
+        }
+        timeline.push(cur.clone());
+    }
+    let u0_reg = u0
+        .signals
+        .iter()
+        .find(|s| s.name == "_pipe_reg")
+        .expect("u0._pipe_reg");
+    let u1_reg = u1
+        .signals
+        .iter()
+        .find(|s| s.name == "_pipe_reg")
+        .expect("u1._pipe_reg");
+    // After cycle 1: u0._pipe_reg = 10 + 1 = 11, u1._pipe_reg = 20 + 1 = 21, out = 32
+    assert_eq!(
+        format_typed_value(
+            &timeline[1][u0_reg.signal as usize],
+            &header.signals[u0_reg.signal as usize].hw_type
+        ),
+        "11"
+    );
+    assert_eq!(
+        format_typed_value(
+            &timeline[1][u1_reg.signal as usize],
+            &header.signals[u1_reg.signal as usize].hw_type
+        ),
+        "21"
+    );
+    // After cycle 2: u0._pipe_reg = -5 + 1 = -4, u1._pipe_reg = 3 + 1 = 4
+    assert_eq!(
+        format_typed_value(
+            &timeline[2][u0_reg.signal as usize],
+            &header.signals[u0_reg.signal as usize].hw_type
+        ),
+        "-4"
+    );
+    assert_eq!(
+        format_typed_value(
+            &timeline[2][u1_reg.signal as usize],
+            &header.signals[u1_reg.signal as usize].hw_type
+        ),
+        "4"
+    );
+
+    // 5. Verify direct C++ VCD and neowave->VCD emit identical nested $scope blocks.
+    let converted_vcd = neowave_to_vcd(&nw_text).expect("neowave_to_vcd");
+    assert!(converted_vcd.contains("$scope module Top $end"));
+    assert!(converted_vcd.contains("$scope module core $end"));
+    assert!(converted_vcd.contains("$scope module u0 $end"));
+    assert!(converted_vcd.contains("$scope module u1 $end"));
+    assert!(converted_vcd.contains("_pipe_reg $end"));
+    assert!(converted_vcd.contains("inner__sum $end"));
+    let strip_version = |s: &str| -> Vec<String> {
+        s.lines()
+            .filter(|l| !l.starts_with("$version"))
+            .map(ToString::to_string)
+            .collect()
+    };
+    assert_eq!(strip_version(&converted_vcd), strip_version(&direct_vcd));
+
+    // 6. Verify terminal table renders module scopes cleanly.
+    let table = format_neowave_table(&nw_text, 0, 5).expect("table");
+    assert!(table.contains("core [Core]:"));
+    assert!(table.contains("u0 [LeafStage_8]:"));
+    assert!(table.contains("_pipe_reg"));
+}
+
+#[test]
+fn neowave_hierarchy_survives_pipeline_fusion_without_dangling_ids() {
+    // 2-stage pipeline inside a submodule so fusion eliminates stage-1 register.
+    let src = r#"
+module Pipe2(t: Timing) {
+  input x(t): Int(8);
+  output y(t + 2): Int(8);
+} {
+  reg s1(t + 1): Int(8);
+  reg s2(t + 2): Int(8);
+  seq t.clock {
+    s1 = x + 1#8;
+    s2 = s1 + 1#8;
+  }
+  assign y = s2;
+}
+
+@top
+module Top(t: Timing) {
+  input x(t): Int(8);
+  output y(t + 2): Int(8);
+} {
+  mod p = Pipe2(t);
+  assign {
+    p.x = x;
+    y = p.y;
+  }
+}
+"#;
+    let design = elaborate_inline(src);
+    let flat = neo_sim::flatten::flatten_design(&design).expect("flatten");
+    let analyzed = neo_sim::analysis::analyze_design(&flat, true).expect("analyze");
+    assert!(
+        !analyzed.eliminated_regs.is_empty(),
+        "expected pipeline fusion to eliminate stage-1 reg"
+    );
+
+    let hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FusedTopSim".to_string()),
+            enable_trace: true,
+        },
+    )
+    .expect("emit_sim fused traced");
+
+    // Extract embedded header JSON and parse it through parse_neowave to verify all IDs are valid.
+    let start = hpp
+        .find("R\"NEOWAVE(")
+        .expect("embedded header start")
+        + "R\"NEOWAVE(".len();
+    let end = hpp[start..].find(")NEOWAVE\"").expect("embedded header end") + start;
+    let header_json = &hpp[start..end];
+    let (header, _) = parse_neowave(header_json).expect("parse fused header");
+    assert!(header.fused);
+    assert_eq!(header.hierarchy.children.len(), 1);
+    assert_eq!(header.hierarchy.children[0].name, "p");
+    assert_eq!(header.hierarchy.children[0].module, "Pipe2");
+}
+
+#[test]
+fn parse_neowave_rejects_dangling_hierarchy_signal_id_and_bad_version() {
+    let dangling = r#"{"format":"neowave","version":1,"top":"Top","fused":false,"clocks":[],"signals":[],"hierarchy":{"name":"Top","module":"Top","signals":[{"name":"x","kind":"Wire","signal":0}]}}"#;
+    let err = parse_neowave(dangling).unwrap_err();
+    assert!(err.message.contains("out-of-range signal id"));
+
+    let bad_ver = r#"{"format":"neowave","version":99,"top":"Top","fused":false,"clocks":[],"signals":[],"hierarchy":{"name":"Top","module":"Top"}}"#;
+    let err = parse_neowave(bad_ver).unwrap_err();
+    assert!(err.message.contains("unsupported .neowave version"));
 }
