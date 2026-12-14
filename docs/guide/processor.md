@@ -13,7 +13,15 @@ neo build examples/advanced/processor --format layout --out layout.json
 
 The bench compares every retirement against a sequential model, including the PC, destination, result and redirect. A directed sequence exercises dependent instructions, repeated destinations, stores, loads and a taken branch. A deterministic generated program adds stalls and repeatedly reuses tags. The bench requires a dual issue, a younger issue ahead of an unfinished head and a redirect. A cycle limit catches deadlock.
 
-For a size sweep, build the debug binary with `cargo build --bin neo` and run `python3 scripts/check-processor.py 4 6 8 16`. The script modifies a temporary copy of the project. It checks each configuration with Verilator, Icarus and Yosys and reports build time, emitted bytes and generic cell counts. Cell counts depend on tool versions and do not predict clock speed.
+### Compare native simulation with Icarus
+
+Run `cargo test -p neo-cli --test cli_tests native_processor_matches_icarus_every_cycle` with Icarus and a C++20 compiler (`c++`) on your path. The test enables `NEO_CPU_TRACE` in `tb.sv`. The bench logs the instruction, fetch validity and observable outputs at each rising edge before state updates. The [native simulator](/guide/simulation-and-testing) replays those inputs through `tests/compare.cpp` after the same three reset edges.
+
+The fast simulator fuses the three payload stages in the multiplier's `FlushPipe`. It still updates each validity bit on every edge so a redirect can cancel all in-flight products immediately. The replay also runs `step_batch` with the same inputs and checks every post-edge output against scalar stepping.
+
+The comparison with Icarus checks the PC, fetch readiness, dual issue, out-of-order issue, commit and redirect every cycle. It also checks the retiring PC, destination and value whenever commit is high. A mismatch prints both rows and fails the test. The bench still checks each retirement against its sequential model.
+
+For a size sweep, build the debug binary with `cargo build --bin neo` and run `python3 scripts/check-processor.py 4 6 8 16`. The script modifies a temporary copy of the project. It repeats the native comparison for each configuration, runs Verilator lint and Yosys synthesis, and reports build time, emitted bytes, generic cell counts and the longest combinational path in logic levels. Yosys measures the path with `ltp -noff` after flattened synthesis. Use the same tool versions when comparing changes. Estimating clock speed requires timing analysis for a specific target.
 
 ## Reusable modules
 

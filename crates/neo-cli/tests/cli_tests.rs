@@ -829,3 +829,83 @@ module Flip(t:Timing) { input x(t):Pair;output y(t):Pair; } { external(); }
         .unwrap();
     assert_eq!(q["fields"][1], json!({"path":"q.high","lo":4,"width":4}));
 }
+
+#[test]
+fn native_processor_matches_icarus_every_cycle() {
+    let tmp = TempDir::new("cpu_native");
+    let cpu = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/advanced/processor");
+    let design = cpu.to_str().unwrap();
+    let bench = tmp.write_file(
+        "tb.sv",
+        &format!(
+            "`define NEO_CPU_TRACE 1\n{}",
+            std::fs::read_to_string(cpu.join("tb.sv")).unwrap()
+        ),
+    );
+    let (status, trace, err) =
+        run_cli_capture(&["neo", "test", design, "--tb", bench.to_str().unwrap()]);
+    assert_eq!(status, 0, "{trace}\n{err}");
+    let vectors = tmp.write_file("trace.txt", &trace);
+    let (status, header, err) = run_cli_capture(&["neo", "build", design, "--format", "sim"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(
+        header.contains("depth=3, eliminated_regs=2"),
+        "multiplier payload should fuse"
+    );
+    tmp.write_file("Top.sim.hpp", &header);
+    let exe = tmp.path().join("check-native");
+    let status = std::process::Command::new("c++")
+        .args(["-std=c++20", "-O1", "-I"])
+        .arg(tmp.path())
+        .arg(cpu.join("tests/compare.cpp"))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .expect("compile CPU comparison");
+    assert!(status.success());
+    let status = std::process::Command::new(exe)
+        .stdin(std::fs::File::open(vectors).unwrap())
+        .status()
+        .expect("compare CPU trace");
+    assert!(status.success());
+}
+
+#[test]
+fn native_clocked_assertion_reports_the_failing_edge() {
+    let tmp = TempDir::new("assert_native");
+    let design = tmp.write_file(
+        "guard.neo",
+        r#"
+@top module Top(clk: Clock(reset: sync, active: low)) {
+  output count(Dynamic(clk)): Int(4);
+} {
+  reg counter(Dynamic(clk)): Int(4) = 0;
+  assign count = counter;
+  seq clk {
+    counter = counter + 1#4;
+    if counter != 0#4 {
+      assert(counter == 1#4, "counter reached 2");
+    };
+  }
+}
+"#,
+    );
+    for (cycles, expected) in [("2", 0), ("3", 1)] {
+        let (status, _, err) = run_cli_capture(&[
+            "neo",
+            "sim",
+            design.to_str().unwrap(),
+            "--cycles",
+            cycles,
+            "--reset-cycles",
+            "3",
+        ]);
+        assert_eq!(status, expected, "{err}");
+        if expected != 0 {
+            assert!(
+                err.contains("guard.neo:10:7:") && err.contains("counter reached 2"),
+                "{err}"
+            );
+        }
+    }
+}

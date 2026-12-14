@@ -49,6 +49,13 @@ module tb;
 
   always @(posedge clk) if (!clk_rst) begin
     cycles++;
+`ifdef NEO_CPU_TRACE
+    // Sample the same pre-edge inputs and outputs as the reference model.
+    $display("TRACE %0d %08x %0d %08x %0d %0d %0d %0d %0d %08x %02x %08x",
+             cycles, pc, fetch_valid, insn, fetch_ready, dual_issue, out_of_order,
+             commit, redirect, commit ? commit_pc : 32'd0,
+             commit ? commit_rd : 5'd0, commit ? commit_data : 32'd0);
+`endif
     if (cycles > 2500) $fatal(1, "timeout at pc %0d", ref_pc);
     if (dual_issue) dual++;
     if (out_of_order) early++;
