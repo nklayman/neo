@@ -235,8 +235,7 @@ impl<'a> Flattener<'a> {
             .ok_or_else(|| SimError::new(format!("top module {:?} not found", top_id)))?;
 
         let top_name = sanitize_ident(&top.name);
-        let port_names: HashMap<SignalId, String> =
-            module_port_names(top).into_iter().collect();
+        let port_names: HashMap<SignalId, String> = module_port_names(top).into_iter().collect();
 
         // Collect declared clock/reset metadata for the top module.
         let top_timing = self.design.module_timing.get(&top_id);
@@ -275,8 +274,8 @@ impl<'a> Flattener<'a> {
             let flat_id = self.alloc_signal(flat_name.clone(), sig.kind, sig.hw_type.clone());
             top_sig_map.insert(port.signal, flat_id);
 
-            let is_clock = matches!(sig.hw_type, HwType::Clock)
-                || clock_meta_by_port.contains_key(&port.name);
+            let is_clock =
+                matches!(sig.hw_type, HwType::Clock) || clock_meta_by_port.contains_key(&port.name);
             let is_reset = reset_port_to_clock_name.contains_key(&port.name);
 
             if is_clock {
@@ -405,9 +404,9 @@ impl<'a> Flattener<'a> {
     ) -> Option<FlatTiming> {
         match timing {
             IrTiming::Constant => Some(FlatTiming::Constant),
-            IrTiming::Dynamic { clock } => {
-                clock_map.get(clock).map(|&c| FlatTiming::Dynamic { clock: c })
-            }
+            IrTiming::Dynamic { clock } => clock_map
+                .get(clock)
+                .map(|&c| FlatTiming::Dynamic { clock: c }),
             IrTiming::SingleCycle {
                 trigger,
                 offset,
@@ -573,10 +572,9 @@ impl<'a> Flattener<'a> {
             .unwrap_or_default();
 
         for inst in &m.instances {
-            let child = *self
-                .module_map
-                .get(&inst.module)
-                .ok_or_else(|| SimError::new(format!("child module {:?} not found", inst.module)))?;
+            let child = *self.module_map.get(&inst.module).ok_or_else(|| {
+                SimError::new(format!("child module {:?} not found", inst.module))
+            })?;
             let child_prefix = if prefix.is_empty() {
                 inst.name.clone()
             } else {
@@ -708,9 +706,10 @@ fn infer_expr_timing(expr: &Expr, signals: &[FlatSignal]) -> Option<FlatTiming> 
         | Expr::Repeat { operand, .. }
         | Expr::ZeroExtend { operand, .. }
         | Expr::SignExtend { operand, .. } => infer_expr_timing(operand, signals),
-        Expr::Binary { lhs, rhs, .. } => {
-            join_opt(infer_expr_timing(lhs, signals), infer_expr_timing(rhs, signals))
-        }
+        Expr::Binary { lhs, rhs, .. } => join_opt(
+            infer_expr_timing(lhs, signals),
+            infer_expr_timing(rhs, signals),
+        ),
         Expr::Concat { parts, .. } => parts.iter().fold(Some(FlatTiming::Constant), |acc, p| {
             join_opt(acc, infer_expr_timing(p, signals))
         }),

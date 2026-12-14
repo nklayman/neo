@@ -56,7 +56,9 @@ fn compile_source(source: &str) -> (IrDesign, String, String, String, SimReport)
 fn compile_file(path: &Path) -> (IrDesign, String, String, String, SimReport) {
     let provider = PhysicalSourceProvider;
     let mut ws = Workspace::new();
-    let (_cfg, prog) = ws.load_project(path, &provider, None).expect("load_project");
+    let (_cfg, prog) = ws
+        .load_project(path, &provider, None)
+        .expect("load_project");
     compile_loaded(&ws, &prog)
 }
 
@@ -1074,4 +1076,224 @@ int main() {
         harness,
     );
     assert!(out.contains("OK multitap_split_superstep"), "{out}");
+}
+
+#[test]
+fn equiv_deep_split_rejoin_8stage_against_verilator() {
+    // Ported from `experiments/sim/deep.neo`: splits `x` into two stage-1 registers (`a = x * x`,
+    // `b = x + x`), rejoins them at stage 2 (`c = a - b`), then chains dependent multiply-adds
+    // across 8 stages total (ending with anonymous `Reg(h * h - h)`).
+    let src = r#"
+@top
+module Pipe(t: Timing) {
+  input x(t): Int(32);
+  output y(t + 8): Int(32);
+} {
+  reg a(t + 1): Int(32);
+  reg b(t + 1): Int(32);
+  reg c(t + 2): Int(32);
+  reg d(t + 3): Int(32);
+  reg e(t + 4): Int(32);
+  reg f(t + 5): Int(32);
+  reg g(t + 6): Int(32);
+  reg h(t + 7): Int(32);
+  seq t.clock {
+    a = x * x;
+    b = x + x;
+    c = a - b;
+    d = c * c + c;
+    e = d * d - d;
+    f = e * e + e;
+    g = f * f - f;
+    h = g * g + g;
+  }
+  assign y = Reg(h * h - h);
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.max_fused_depth, 8);
+    assert_eq!(report.eliminated_regs, 8); // a, b, c, d, e, f, g, h eliminated; Reg(h*h-h) is ring output
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::OpenLoopVectorized {
+            island_id: 0,
+            depth: 8
+        }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VPipe.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint32_t rng32(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s);
+}
+
+int main() {
+  constexpr size_t N = 2048;
+  VPipe vtop;
+  FusedSim fused, batch_soa;
+  RefSim ref;
+
+  std::vector<uint32_t> xs(N), vout(N), bout(N);
+  uint64_t rng = 0x20261214deadbeefULL;
+  for (size_t i = 0; i < N; ++i) xs[i] = rng32(rng);
+
+  for (size_t i = 0; i < N; ++i) {
+    vtop.x = xs[i];
+    vtop.t_clk = 0; vtop.eval();
+    vtop.t_clk = 1; vtop.eval();
+    vout[i] = vtop.y;
+
+    fused.x = xs[i]; fused.step();
+    ref.x = xs[i]; ref.step();
+    if (fused.y != vout[i] || ref.y != vout[i]) {
+      std::fprintf(stderr, "deep.neo scalar mismatch at %zu: v=%u f=%u r=%u\n",
+                   i, vout[i], fused.y, ref.y);
+      return 1;
+    }
+  }
+
+  batch_soa.step_batch_soa(xs.data(), bout.data(), 5);
+  batch_soa.step_batch_soa(xs.data() + 5, bout.data() + 5, 257);
+  batch_soa.step_batch_soa(xs.data() + 262, bout.data() + 262, N - 262);
+  for (size_t i = 0; i < N; ++i) {
+    if (bout[i] != vout[i]) {
+      std::fprintf(stderr, "deep.neo batch mismatch at %zu: v=%u b=%u\n",
+                   i, vout[i], bout[i]);
+      return 1;
+    }
+  }
+  std::printf("OK deep_split_rejoin_8stage (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+    let out = run_verilator_compare("deep_rejoin", "Pipe", &sv, &fused_hpp, &ref_hpp, harness);
+    assert!(out.contains("OK deep_split_rejoin_8stage"), "{out}");
+}
+
+#[test]
+fn equiv_comb_bypass_and_nonzero_union_guard_against_verilator() {
+    // Verifies bit-for-bit against Verilator:
+    // (a) a single fused pipeline alongside a direct combinational input-to-output bypass,
+    // (b) a custom union whose payload-less variant (`Idle`) has non-zero tag 1.
+    let src = r#"
+union Packet {
+  Data(Int(32)),
+  @reset Idle,
+}
+
+module Stage(t: Timing) {
+  input req(t): Packet;
+  output reg resp(t + 1): Packet;
+} {
+  seq t.clock {
+    resp = match req {
+      Data(x) => .Data((x + 7#32) ^ (x << 3#5)),
+      Idle => .Idle,
+    };
+  }
+}
+
+@top
+module BypassAndUnion(t: Timing) {
+  input req(t): Packet;
+  output bypass_tag(t): Bits(1);
+  output resp(t + 3): Packet;
+} {
+  mod s0 = Stage(t);
+  mod s1 = Stage(t + 1);
+  mod s2 = Stage(t + 2);
+  assign {
+    s0.req = req;
+    s1.req = s0.resp;
+    s2.req = s1.resp;
+    resp = s2.resp;
+  }
+  comb {
+    bypass_tag = match req {
+      Data(_) => 1#1,
+      Idle => 0#1,
+    };
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(src);
+    assert_eq!(report.fused_islands, 1);
+    assert_eq!(report.invalid_guarded_islands, 1);
+    assert_eq!(
+        report.batch_strategies[0].1,
+        BatchStrategy::ClosedLoopSuperStep { k_min: 3 }
+    );
+
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VBypassAndUnion.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t rng64(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  constexpr size_t N = 1024;
+  VBypassAndUnion vtop;
+  FusedSim fused, batch_soa;
+  RefSim ref;
+
+  std::vector<uint64_t> reqs(N), vresp(N), bresp(N);
+  std::vector<uint8_t> vtag(N), btag(N);
+  uint64_t rng = 0x55aa123498765432ULL;
+  for (size_t i = 0; i < N; ++i) {
+    uint64_t payload = rng64(rng) & 0xFFFFFFFFULL;
+    uint64_t tag = (i % 3 == 0) ? 1 : 0; // tag 1 == Idle (with random garbage payload bits!)
+    reqs[i] = (payload << 1) | tag;
+  }
+
+  for (size_t i = 0; i < N; ++i) {
+    vtop.req = reqs[i];
+    vtop.t_clk = 0; vtop.eval();
+    vtop.t_clk = 1; vtop.eval();
+    vtag[i] = vtop.bypass_tag;
+    vresp[i] = vtop.resp;
+
+    fused.req = reqs[i]; fused.step();
+    ref.req = reqs[i]; ref.step();
+    if (fused.bypass_tag != vtag[i] || fused.resp != vresp[i] ||
+        ref.bypass_tag != vtag[i] || ref.resp != vresp[i]) {
+      std::fprintf(stderr, "bypass/union scalar mismatch at %zu\n", i);
+      return 1;
+    }
+  }
+
+  batch_soa.step_batch_soa(reqs.data(), btag.data(), bresp.data(), N);
+  for (size_t i = 0; i < N; ++i) {
+    if (btag[i] != vtag[i] || bresp[i] != vresp[i]) {
+      std::fprintf(stderr, "bypass/union batch mismatch at %zu: v=(%u,%llx) b=(%u,%llx)\n",
+                   i, (unsigned)vtag[i], (unsigned long long)vresp[i],
+                   (unsigned)btag[i], (unsigned long long)bresp[i]);
+      return 1;
+    }
+  }
+  std::printf("OK bypass_and_nonzero_union (%zu cycles)\n", N);
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "bypass_union",
+        "BypassAndUnion",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK bypass_and_nonzero_union"), "{out}");
 }

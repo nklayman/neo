@@ -1,4 +1,16 @@
-//! Head-to-head throughput & compile-time benchmark: `neo-sim` vs Verilator 5.032.
+//! Rigorous head-to-head throughput, vectorization, and compile-time benchmark:
+//! `neo-sim` vs Verilator 5.032.
+//!
+//! Methodology (ported from `experiments/sim/check.cpp`):
+//! - Both Verilator 5.032 and `neo-sim` are compiled with the exact same compiler
+//!   (`clang++ -O3 -std=c++20 -march=native -DNDEBUG`).
+//! - 1 warmup round + 9 measured trials with rotating kernel execution order per size.
+//! - Output buffers are poisoned with `~reference[i]` before every run; ONLY the
+//!   simulation kernel executes inside the timer (no checksum accumulation inside the
+//!   timed window); every output element is verified against Verilator after timing stops.
+//! - Reports medians (Mcyc/s and ns/cycle) across batch sizes `1, 257, 16384, 1048576`.
+//! - Prints Clang's `-Rpass=loop-vectorize` remarks for each `step_batch_*` kernel so
+//!   vectorization claims are backed directly by compiler diagnostics.
 //!
 //! Run with:
 //!   cargo run --release -p neo-sim --example bench_vs_verilator
@@ -32,7 +44,9 @@ fn compile_source(source: &str) -> (String, String, String, SimReport) {
 fn compile_file(path: &Path) -> (String, String, String, SimReport) {
     let provider = PhysicalSourceProvider;
     let mut ws = Workspace::new();
-    let (_cfg, prog) = ws.load_project(path, &provider, None).expect("load_project");
+    let (_cfg, prog) = ws
+        .load_project(path, &provider, None)
+        .expect("load_project");
     compile_loaded(&ws, &prog)
 }
 
@@ -78,6 +92,7 @@ fn run_bench(
     fused_hpp: &str,
     ref_hpp: &str,
     report: &SimReport,
+    vec_probe_cpp: &str,
     bench_cpp: &str,
 ) {
     let dir = std::env::temp_dir().join(format!("neo_bench_{name}_{}", std::process::id()));
@@ -88,39 +103,42 @@ fn run_bench(
     let fused_path = dir.join("fused.sim.hpp");
     let ref_path = dir.join("ref.sim.hpp");
     let main_path = dir.join("bench.cpp");
+    let vec_probe_path = dir.join("vec_probe.cpp");
     let v_obj = dir.join("vobj");
 
     fs::write(&sv_path, sv).unwrap();
     fs::write(&fused_path, fused_hpp).unwrap();
     fs::write(&ref_path, ref_hpp).unwrap();
     fs::write(&main_path, bench_cpp).unwrap();
+    fs::write(&vec_probe_path, vec_probe_cpp).unwrap();
 
-    // Measure standalone neo-sim clang++ compile time.
-    let neo_only_cpp = dir.join("neo_only.cpp");
-    fs::write(
-        &neo_only_cpp,
-        "#include \"fused.sim.hpp\"\nint main(){ FusedSim s; s.eval_comb(); return 0; }\n",
-    )
-    .unwrap();
+    // 1. Measure standalone neo-sim clang++ compile time AND collect `-Rpass=loop-vectorize` report.
     let t_neo = Instant::now();
     let neo_build = Command::new("clang++")
         .arg("-O3")
         .arg("-std=c++20")
         .arg("-march=native")
         .arg("-DNDEBUG")
-        .arg(&neo_only_cpp)
+        .arg("-Rpass=loop-vectorize")
+        .arg("-c")
+        .arg(&vec_probe_path)
         .arg("-o")
-        .arg(dir.join("neo_only"))
+        .arg(dir.join("vec_probe.o"))
         .output()
         .expect("clang++");
     assert!(
         neo_build.status.success(),
-        "neo-sim clang++ failed: {}",
+        "neo-sim clang++ failed for {name}: {}",
         String::from_utf8_lossy(&neo_build.stderr)
     );
     let neo_compile_ms = t_neo.elapsed().as_secs_f64() * 1000.0;
+    let vec_remarks: Vec<String> = String::from_utf8_lossy(&neo_build.stderr)
+        .lines()
+        .filter(|l| l.contains("vectorized loop"))
+        .map(|l| l.trim().to_string())
+        .collect();
 
-    // Build combined Verilator + neo-sim benchmark binary using clang++ -O3 -march=native!
+    // 2. Build combined Verilator + neo-sim benchmark binary using clang++ -O3 -march=native.
     let t_ver = Instant::now();
     let v_build = Command::new("verilator")
         .current_dir(&dir)
@@ -176,9 +194,9 @@ fn run_bench(
         String::from_utf8_lossy(&run.stderr)
     );
 
-    println!("========================================================================");
+    println!("================================================================================");
     println!(
-        "BENCH: {name} | clocks={} fused_islands={} inv_guarded={} max_depth={} elim_regs={} stateful={}",
+        "BENCH: {name} | clocks={} fused={} inv_guard={} max_L={} elim_regs={} stateful={}",
         report.num_clocks,
         report.fused_islands,
         report.invalid_guarded_islands,
@@ -188,9 +206,16 @@ fn run_bench(
     );
     println!("  strategy: {:?}", report.batch_strategies);
     println!(
-        "  compile:  Verilator={ver_compile_ms:.0} ms | neo-sim={neo_compile_ms:.0} ms ({:.1}x faster compile)",
+        "  compile:  Verilator={ver_compile_ms:.0} ms | neo-sim={neo_compile_ms:.0} ms ({:.1}x faster)",
         ver_compile_ms / neo_compile_ms.max(1.0)
     );
+    if vec_remarks.is_empty() {
+        println!("  clang vec: (none — scalar loop)");
+    } else {
+        for r in &vec_remarks {
+            println!("  clang vec: {r}");
+        }
+    }
     print!("{}", String::from_utf8_lossy(&run.stdout));
 
     let _ = fs::remove_dir_all(&dir);
@@ -205,111 +230,253 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn main() {
-    // 1. alu_pipeline (2-stage)
-    {
-        let path = repo_root().join("examples/advanced/alu_pipeline/alu_pipeline.neo");
-        let (sv, fused, ref_h, rep) = compile_file(&path);
-        let cpp = r#"
+/// Shared C++20 timing harness macro header embedded in each benchmark TU:
+/// 1 warmup + 9 measured trials, rotating kernel order, poisoned outputs, full verification
+/// outside the timer, reporting median Mcyc/s (ns/cyc) and speedup vs Verilator.
+const HARNESS_COMMON: &str = r#"
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <vector>
+
+using Clock = std::chrono::steady_clock;
+
+template <size_t K>
+struct BenchSuite {
+  static constexpr size_t TRIALS = 9;
+  std::array<const char*, K> names;
+  // Each runner(n) executes kernel k on size n, writing into its output buffer(s).
+  // `poison()` corrupts output buffers before each timed run; `verify(k, n)` checks every
+  // element against the Verilator reference outside the timer.
+  std::array<std::function<void(size_t)>, K> runners;
+  std::function<void(size_t)> poison;
+  std::function<bool(size_t, size_t)> verify;
+
+  int run_sizes(std::initializer_list<size_t> sizes) {
+    for (size_t n : sizes) {
+      // Run kernel 0 (Verilator reference) once to populate reference arrays, then run
+      // round 0 (warmup) + TRIALS measured rounds in rotating order.
+      std::array<std::array<double, TRIALS>, K> ns_per_cyc{};
+      for (size_t round = 0; round <= TRIALS; ++round) {
+        for (size_t j = 0; j < K; ++j) {
+          const size_t k = (round + j) % K;
+          poison(n);
+          const auto t0 = Clock::now();
+          runners[k](n);
+          const auto t1 = Clock::now();
+          if (round > 0) {
+            ns_per_cyc[k][round - 1] =
+                std::chrono::duration<double, std::nano>(t1 - t0).count() / double(n);
+          }
+          if (!verify(k, n)) {
+            std::fprintf(stderr, "MISMATCH in kernel %s at n=%zu (round %zu)\n",
+                         names[k], n, round);
+            return 1;
+          }
+        }
+      }
+      std::array<double, K> med_ns{};
+      for (size_t k = 0; k < K; ++k) {
+        auto s = ns_per_cyc[k];
+        std::sort(s.begin(), s.end());
+        med_ns[k] = s[TRIALS / 2];
+      }
+      const double v_ns = med_ns[0];
+      std::printf("  n=%-7zu |", n);
+      for (size_t k = 0; k < K; ++k) {
+        const double mcyc = 1000.0 / med_ns[k];
+        if (k == 0) {
+          std::printf(" %s: %6.2f M/s (%5.2fns)", names[k], mcyc, med_ns[k]);
+        } else {
+          std::printf(" | %s: %6.2f M/s (%5.2fx)", names[k], mcyc, v_ns / med_ns[k]);
+        }
+      }
+      std::printf("\n");
+    }
+    return 0;
+  }
+};
+"#;
+
+fn main() {
+    // 1. deep.neo (8-stage split-and-rejoin multiply-add pipeline)
+    {
+        let src = r#"
+@top
+module Pipe(t: Timing) {
+  input x(t): Int(32);
+  output y(t + 8): Int(32);
+} {
+  reg a(t + 1): Int(32);
+  reg b(t + 1): Int(32);
+  reg c(t + 2): Int(32);
+  reg d(t + 3): Int(32);
+  reg e(t + 4): Int(32);
+  reg f(t + 5): Int(32);
+  reg g(t + 6): Int(32);
+  reg h(t + 7): Int(32);
+  seq t.clock {
+    a = x * x;
+    b = x + x;
+    c = a - b;
+    d = c * c + c;
+    e = d * d - d;
+    f = e * e + e;
+    g = f * f - f;
+    h = g * g + g;
+  }
+  assign y = Reg(h * h - h);
+}
+"#;
+        let (sv, fused, ref_h, rep) = compile_source(src);
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint32_t* x, uint32_t* y, size_t n) { s.step_batch_soa(x, y, n); }
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
+#include "VPipe.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+[[gnu::noinline]] static void run_v(const uint32_t* x, uint32_t* y, size_t n) {{
+  VPipe v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.x = x[i];
+    v.t_clk = 0; v.eval();
+    v.t_clk = 1; v.eval();
+    y[i] = v.y;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint32_t* x, uint32_t* y, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.x = x[i]; s.step(); y[i] = s.y; }}
+}}
+[[gnu::noinline]] static void run_fused(const uint32_t* x, uint32_t* y, size_t n) {{
+  FusedSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.x = x[i]; s.step(); y[i] = s.y; }}
+}}
+[[gnu::noinline]] static void run_batch(const uint32_t* x, uint32_t* y, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(x, y, n);
+}}
+
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint32_t> x(MAX_N), ref_y(MAX_N), out_y(MAX_N);
+  uint64_t rng = 0x20261214deadbeefULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    x[i] = uint32_t(rng);
+  }}
+  run_v(x.data(), ref_y.data(), MAX_N);
+
+  BenchSuite<4> suite{{
+    {{"verilator", "ref", "fused", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(x.data(), out_y.data(), n); }},
+      [&](size_t n) {{ run_ref(x.data(), out_y.data(), n); }},
+      [&](size_t n) {{ run_fused(x.data(), out_y.data(), n); }},
+      [&](size_t n) {{ run_batch(x.data(), out_y.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) out_y[i] = ~ref_y[i]; }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (out_y[i] != ref_y[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{1, 257, 16384, MAX_N}});
+}}
+"#
+        );
+        run_bench(
+            "deep_rejoin_8stage",
+            "Pipe",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
+    }
+
+    // 2. alu_pipeline (2-stage real Neo example)
+    {
+        let path = repo_root().join("examples/advanced/alu_pipeline/alu_pipeline.neo");
+        let (sv, fused, ref_h, rep) = compile_file(&path);
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint64_t* r, uint32_t* o, size_t n) { s.step_batch_soa(r, o, n); }
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VTop.h"
 #include "fused.sim.hpp"
 #include "ref.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint64_t* r, uint32_t* o, size_t n) {{
+  VTop v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.req = r[i]; v.t_clk = 0; v.eval(); v.t_clk = 1; v.eval(); o[i] = v.resp;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint64_t* r, uint32_t* o, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.req = r[i]; s.step(); o[i] = s.resp; }}
+}}
+[[gnu::noinline]] static void run_fused(const uint64_t* r, uint32_t* o, size_t n) {{
+  FusedSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.req = r[i]; s.step(); o[i] = s.resp; }}
+}}
+[[gnu::noinline]] static void run_batch(const uint64_t* r, uint32_t* o, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(r, o, n);
+}}
 
-int main() {
-  constexpr size_t N = 20'000'000;
-  constexpr size_t B = 4096;
-  std::vector<uint64_t> in_req(B);
-  std::vector<uint32_t> out_resp(B);
-  uint64_t s = 0x123456789abcdef0ULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-    in_req[i] = s & ((1ULL << 39) - 1);
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint64_t> req(MAX_N);
+  std::vector<uint32_t> ref_o(MAX_N), out_o(MAX_N);
+  uint64_t rng = 0x123456789abcdef0ULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    req[i] = rng & ((1ULL << 39) - 1);
+  }}
+  run_v(req.data(), ref_o.data(), MAX_N);
 
-  // Verilator
-  VTop vtop;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.req = in_req[i];
-      vtop.t_clk = 0; vtop.eval();
-      vtop.t_clk = 1; vtop.eval();
-      cv += vtop.resp;
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  // neo-sim ref (unfused)
-  RefSim rsim;
-  uint64_t cr = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      rsim.req = in_req[i];
-      rsim.step();
-      cr += rsim.resp;
-    }
-  }
-  double tr = secs(t0, clk_t::now());
-
-  // neo-sim fused scalar
-  FusedSim fsim;
-  uint64_t cf = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      fsim.req = in_req[i];
-      fsim.step();
-      cf += fsim.resp;
-    }
-  }
-  double tf = secs(t0, clk_t::now());
-
-  // neo-sim fused batch SoA
-  FusedSim bsim;
-  uint64_t cb = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim.step_batch_soa(in_req.data(), out_resp.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) cb += out_resp[i];
-  }
-  double tb = secs(t0, clk_t::now());
-
-  if (cv != cr || cv != cf || cv != cb) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH: v=%llu r=%llu f=%llu b=%llu\n",
-                 (unsigned long long)cv, (unsigned long long)cr,
-                 (unsigned long long)cf, (unsigned long long)cb);
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mr = (N / 1e6) / tr;
-  double mf = (N / 1e6) / tf;
-  double mb = (N / 1e6) / tb;
-  std::printf("  Verilator:     %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim ref:   %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
-  std::printf("  neo-sim fused: %8.2f Mcyc/s (%.2fx)\n", mf, mf / mv);
-  std::printf("  neo-sim batch: %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
-  return 0;
-}
-"#;
-        run_bench("alu_pipeline_2stage", "Top", &sv, &fused, &ref_h, &rep, cpp);
+  BenchSuite<4> suite{{
+    {{"verilator", "ref", "fused", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(req.data(), out_o.data(), n); }},
+      [&](size_t n) {{ run_ref(req.data(), out_o.data(), n); }},
+      [&](size_t n) {{ run_fused(req.data(), out_o.data(), n); }},
+      [&](size_t n) {{ run_batch(req.data(), out_o.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) out_o[i] = ~ref_o[i]; }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (out_o[i] != ref_o[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{1, 257, 16384, MAX_N}});
+}}
+"#
+        );
+        run_bench(
+            "alu_pipeline_2stage",
+            "Top",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
     }
 
-    // 2. Deep 16-stage 64-bit mixing pipeline (crypto / DSP style)
+    // 3. Deep 16-stage 64-bit mixing pipeline
     {
         let src = r#"
 module MixStage(k: UInt, t: Timing)
@@ -334,138 +501,101 @@ module DeepPipe16(t: Timing) {
   output out_x(t + 16): Int(32);
   output out_y(t + 16): Int(32);
 } {
-  mod s0 = MixStage(0, t);
-  mod s1 = MixStage(1, t + 1);
-  mod s2 = MixStage(2, t + 2);
-  mod s3 = MixStage(3, t + 3);
-  mod s4 = MixStage(4, t + 4);
-  mod s5 = MixStage(5, t + 5);
-  mod s6 = MixStage(6, t + 6);
-  mod s7 = MixStage(7, t + 7);
-  mod s8 = MixStage(8, t + 8);
-  mod s9 = MixStage(9, t + 9);
-  mod s10 = MixStage(10, t + 10);
-  mod s11 = MixStage(11, t + 11);
-  mod s12 = MixStage(12, t + 12);
-  mod s13 = MixStage(13, t + 13);
-  mod s14 = MixStage(14, t + 14);
-  mod s15 = MixStage(15, t + 15);
+  mod s0 = MixStage(0, t); mod s1 = MixStage(1, t + 1);
+  mod s2 = MixStage(2, t + 2); mod s3 = MixStage(3, t + 3);
+  mod s4 = MixStage(4, t + 4); mod s5 = MixStage(5, t + 5);
+  mod s6 = MixStage(6, t + 6); mod s7 = MixStage(7, t + 7);
+  mod s8 = MixStage(8, t + 8); mod s9 = MixStage(9, t + 9);
+  mod s10 = MixStage(10, t + 10); mod s11 = MixStage(11, t + 11);
+  mod s12 = MixStage(12, t + 12); mod s13 = MixStage(13, t + 13);
+  mod s14 = MixStage(14, t + 14); mod s15 = MixStage(15, t + 15);
   assign {
     s0.x = a; s0.y = b;
-    s1.x = s0.ox; s1.y = s0.oy;
-    s2.x = s1.ox; s2.y = s1.oy;
-    s3.x = s2.ox; s3.y = s2.oy;
-    s4.x = s3.ox; s4.y = s3.oy;
-    s5.x = s4.ox; s5.y = s4.oy;
-    s6.x = s5.ox; s6.y = s5.oy;
-    s7.x = s6.ox; s7.y = s6.oy;
-    s8.x = s7.ox; s8.y = s7.oy;
-    s9.x = s8.ox; s9.y = s8.oy;
-    s10.x = s9.ox; s10.y = s9.oy;
-    s11.x = s10.ox; s11.y = s10.oy;
-    s12.x = s11.ox; s12.y = s11.oy;
-    s13.x = s12.ox; s13.y = s12.oy;
-    s14.x = s13.ox; s14.y = s13.oy;
+    s1.x = s0.ox; s1.y = s0.oy; s2.x = s1.ox; s2.y = s1.oy;
+    s3.x = s2.ox; s3.y = s2.oy; s4.x = s3.ox; s4.y = s3.oy;
+    s5.x = s4.ox; s5.y = s4.oy; s6.x = s5.ox; s6.y = s5.oy;
+    s7.x = s6.ox; s7.y = s6.oy; s8.x = s7.ox; s8.y = s7.oy;
+    s9.x = s8.ox; s9.y = s8.oy; s10.x = s9.ox; s10.y = s9.oy;
+    s11.x = s10.ox; s11.y = s10.oy; s12.x = s11.ox; s12.y = s11.oy;
+    s13.x = s12.ox; s13.y = s12.oy; s14.x = s13.ox; s14.y = s13.oy;
     s15.x = s14.ox; s15.y = s14.oy;
-    out_x = s15.ox;
-    out_y = s15.oy;
+    out_x = s15.ox; out_y = s15.oy;
   }
 }
 "#;
         let (sv, fused, ref_h, rep) = compile_source(src);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <vector>
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint32_t* a, const uint32_t* b, uint32_t* x, uint32_t* y, size_t n) {
+  s.step_batch_soa(a, b, x, y, n);
+}
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VDeepPipe16.h"
 #include "fused.sim.hpp"
 #include "ref.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint32_t* a, const uint32_t* b, uint32_t* ox, uint32_t* oy, size_t n) {{
+  VDeepPipe16 v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.a = a[i]; v.b = b[i]; v.t_clk = 0; v.eval(); v.t_clk = 1; v.eval();
+    ox[i] = v.out_x; oy[i] = v.out_y;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint32_t* a, const uint32_t* b, uint32_t* ox, uint32_t* oy, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.a = a[i]; s.b = b[i]; s.step(); ox[i] = s.out_x; oy[i] = s.out_y; }}
+}}
+[[gnu::noinline]] static void run_fused(const uint32_t* a, const uint32_t* b, uint32_t* ox, uint32_t* oy, size_t n) {{
+  FusedSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.a = a[i]; s.b = b[i]; s.step(); ox[i] = s.out_x; oy[i] = s.out_y; }}
+}}
+[[gnu::noinline]] static void run_batch(const uint32_t* a, const uint32_t* b, uint32_t* ox, uint32_t* oy, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(a, b, ox, oy, n);
+}}
 
-int main() {
-  constexpr size_t N = 40'000'000;
-  constexpr size_t B = 4096;
-  std::vector<uint32_t> va(B), vb(B), ox(B), oy(B);
-  uint64_t s = 0xdeadbeefcafebabeULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; va[i] = uint32_t(s);
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; vb[i] = uint32_t(s);
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint32_t> a(MAX_N), b(MAX_N), rx(MAX_N), ry(MAX_N), ox(MAX_N), oy(MAX_N);
+  uint64_t rng = 0xdeadbeefcafebabeULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; a[i] = uint32_t(rng);
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; b[i] = uint32_t(rng);
+  }}
+  run_v(a.data(), b.data(), rx.data(), ry.data(), MAX_N);
 
-  VDeepPipe16 vtop;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.a = va[i]; vtop.b = vb[i];
-      vtop.t_clk = 0; vtop.eval();
-      vtop.t_clk = 1; vtop.eval();
-      cv += uint64_t(vtop.out_x) ^ uint64_t(vtop.out_y);
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  RefSim rsim;
-  uint64_t cr = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      rsim.a = va[i]; rsim.b = vb[i]; rsim.step();
-      cr += uint64_t(rsim.out_x) ^ uint64_t(rsim.out_y);
-    }
-  }
-  double tr = secs(t0, clk_t::now());
-
-  FusedSim fsim;
-  uint64_t cf = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      fsim.a = va[i]; fsim.b = vb[i]; fsim.step();
-      cf += uint64_t(fsim.out_x) ^ uint64_t(fsim.out_y);
-    }
-  }
-  double tf = secs(t0, clk_t::now());
-
-  FusedSim bsim;
-  uint64_t cb = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim.step_batch_soa(va.data(), vb.data(), ox.data(), oy.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) {
-      cb += uint64_t(ox[i]) ^ uint64_t(oy[i]);
-    }
-  }
-  double tb = secs(t0, clk_t::now());
-
-  if (cv != cr || cv != cf || cv != cb) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mr = (N / 1e6) / tr;
-  double mf = (N / 1e6) / tf;
-  double mb = (N / 1e6) / tb;
-  std::printf("  Verilator:     %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim ref:   %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
-  std::printf("  neo-sim fused: %8.2f Mcyc/s (%.2fx)\n", mf, mf / mv);
-  std::printf("  neo-sim batch: %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
-  return 0;
-}
-"#;
-        run_bench("deep_pipe_16stage", "DeepPipe16", &sv, &fused, &ref_h, &rep, cpp);
+  BenchSuite<4> suite{{
+    {{"verilator", "ref", "fused", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(a.data(), b.data(), ox.data(), oy.data(), n); }},
+      [&](size_t n) {{ run_ref(a.data(), b.data(), ox.data(), oy.data(), n); }},
+      [&](size_t n) {{ run_fused(a.data(), b.data(), ox.data(), oy.data(), n); }},
+      [&](size_t n) {{ run_batch(a.data(), b.data(), ox.data(), oy.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) {{ ox[i] = ~rx[i]; oy[i] = ~ry[i]; }} }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (ox[i] != rx[i] || oy[i] != ry[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{1, 257, 16384, MAX_N}});
+}}
+"#
+        );
+        run_bench(
+            "deep_pipe_16stage",
+            "DeepPipe16",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
     }
 
-    // 3. Closed-loop hybrid: Dynamic FSM + 8-stage SingleCycle pipeline (8-lane super-step!)
+    // 4. Closed-loop hybrid: Dynamic FSM + 8-stage SingleCycle pipeline (8-lane super-step)
     {
         let src = r#"
 module Stage(k: UInt, t: Timing)
@@ -483,14 +613,8 @@ module Pipe8(t: Timing) {
   input x(t): Int(32);
   output y(t + 8): Int(32);
 } {
-  mod s0 = Stage(0, t);
-  mod s1 = Stage(1, t + 1);
-  mod s2 = Stage(2, t + 2);
-  mod s3 = Stage(3, t + 3);
-  mod s4 = Stage(4, t + 4);
-  mod s5 = Stage(5, t + 5);
-  mod s6 = Stage(6, t + 6);
-  mod s7 = Stage(7, t + 7);
+  mod s0 = Stage(0, t); mod s1 = Stage(1, t + 1); mod s2 = Stage(2, t + 2); mod s3 = Stage(3, t + 3);
+  mod s4 = Stage(4, t + 4); mod s5 = Stage(5, t + 5); mod s6 = Stage(6, t + 6); mod s7 = Stage(7, t + 7);
   assign {
     s0.x = x; s1.x = s0.y; s2.x = s1.y; s3.x = s2.y;
     s4.x = s3.y; s5.x = s4.y; s6.x = s5.y; s7.x = s6.y;
@@ -506,106 +630,71 @@ module HybridClosedLoop(clk: Clock(reset: sync)) {
 } {
   reg acc(Dynamic(clk)): Int(32) = 0#32;
   mod pipe = Pipe8(Dynamic(clk));
-
   assign pipe.x = acc ^ din;
   assign acc_out = acc;
   assign pipe_out = pipe.y;
-
-  seq clk {
-    acc = acc + pipe.y + din;
-  }
+  seq clk { acc = acc + pipe.y + din; }
 }
 "#;
         let (sv, fused, ref_h, rep) = compile_source(src);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <vector>
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint32_t* d, uint32_t* a, uint32_t* p, size_t n) {
+  s.step_batch_soa(d, a, p, n);
+}
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VHybridClosedLoop.h"
 #include "fused.sim.hpp"
 #include "ref.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint32_t* d, uint32_t* a, uint32_t* p, size_t n) {{
+  VHybridClosedLoop v; v.clk_rst = 0;
+  for (size_t i = 0; i < n; ++i) {{
+    v.din = d[i]; v.clk = 0; v.eval(); v.clk = 1; v.eval();
+    a[i] = v.acc_out; p[i] = v.pipe_out;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint32_t* d, uint32_t* a, uint32_t* p, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.din = d[i]; s.step(); a[i] = s.acc_out; p[i] = s.pipe_out; }}
+}}
+[[gnu::noinline]] static void run_fused(const uint32_t* d, uint32_t* a, uint32_t* p, size_t n) {{
+  FusedSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.din = d[i]; s.step(); a[i] = s.acc_out; p[i] = s.pipe_out; }}
+}}
+[[gnu::noinline]] static void run_batch(const uint32_t* d, uint32_t* a, uint32_t* p, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(d, a, p, n);
+}}
 
-int main() {
-  constexpr size_t N = 20'000'000;
-  constexpr size_t B = 4096;
-  std::vector<uint32_t> din(B), oacc(B), opipe(B);
-  uint64_t s = 0xfeedface12345678ULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; din[i] = uint32_t(s);
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint32_t> d(MAX_N), ra(MAX_N), rp(MAX_N), oa(MAX_N), op(MAX_N);
+  uint64_t rng = 0xfeedface12345678ULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; d[i] = uint32_t(rng);
+  }}
+  run_v(d.data(), ra.data(), rp.data(), MAX_N);
 
-  VHybridClosedLoop vtop;
-  vtop.clk_rst = 0;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.din = din[i];
-      vtop.clk = 0; vtop.eval();
-      vtop.clk = 1; vtop.eval();
-      cv += uint64_t(vtop.acc_out) ^ uint64_t(vtop.pipe_out);
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  RefSim rsim;
-  uint64_t cr = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      rsim.din = din[i]; rsim.step();
-      cr += uint64_t(rsim.acc_out) ^ uint64_t(rsim.pipe_out);
-    }
-  }
-  double tr = secs(t0, clk_t::now());
-
-  FusedSim fsim;
-  uint64_t cf = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      fsim.din = din[i]; fsim.step();
-      cf += uint64_t(fsim.acc_out) ^ uint64_t(fsim.pipe_out);
-    }
-  }
-  double tf = secs(t0, clk_t::now());
-
-  FusedSim bsim;
-  uint64_t cb = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim.step_batch_soa(din.data(), oacc.data(), opipe.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) {
-      cb += uint64_t(oacc[i]) ^ uint64_t(opipe[i]);
-    }
-  }
-  double tb = secs(t0, clk_t::now());
-
-  if (cv != cr || cv != cf || cv != cb) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mr = (N / 1e6) / tr;
-  double mf = (N / 1e6) / tf;
-  double mb = (N / 1e6) / tb;
-  std::printf("  Verilator:     %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim ref:   %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
-  std::printf("  neo-sim fused: %8.2f Mcyc/s (%.2fx)\n", mf, mf / mv);
-  std::printf("  neo-sim batch: %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
-  return 0;
-}
-"#;
+  BenchSuite<4> suite{{
+    {{"verilator", "ref", "fused", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(d.data(), oa.data(), op.data(), n); }},
+      [&](size_t n) {{ run_ref(d.data(), oa.data(), op.data(), n); }},
+      [&](size_t n) {{ run_fused(d.data(), oa.data(), op.data(), n); }},
+      [&](size_t n) {{ run_batch(d.data(), oa.data(), op.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) {{ oa[i] = ~ra[i]; op[i] = ~rp[i]; }} }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (oa[i] != ra[i] || op[i] != rp[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{1, 257, 16384, MAX_N}});
+}}
+"#
+        );
         run_bench(
             "hybrid_closed_loop_8stage",
             "HybridClosedLoop",
@@ -613,82 +702,81 @@ int main() {
             &fused,
             &ref_h,
             &rep,
-            cpp,
+            probe,
+            &cpp,
         );
     }
 
-    // 4. Pure Dynamic(clk) stateful baseline: sync_fifo
+    // 5. Pure Dynamic(clk) baseline: sync_fifo
     {
         let path = repo_root().join("examples/advanced/sync_fifo/sync_fifo.neo");
         let (sv, fused, ref_h, rep) = compile_file(&path);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <vector>
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint32_t* er, const uint8_t* dr, uint8_t* eq, uint32_t* dq, uint8_t* c, size_t n) {
+  s.step_batch_soa(er, dr, eq, dq, c, n);
+}
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VTop.h"
 #include "fused.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint32_t* er, const uint8_t* dr, uint32_t* out, size_t n) {{
+  VTop v; v.clk_rst = 0;
+  for (size_t i = 0; i < n; ++i) {{
+    v.enq_req = er[i]; v.deq_ready = dr[i]; v.clk = 0; v.eval(); v.clk = 1; v.eval();
+    out[i] = uint32_t(v.deq_req) | (uint32_t(v.enq_ready) << 20) | (uint32_t(v.count) << 24);
+  }}
+}}
+[[gnu::noinline]] static void run_neo(const uint32_t* er, const uint8_t* dr, uint32_t* out, size_t n) {{
+  FusedSim s;
+  for (size_t i = 0; i < n; ++i) {{
+    s.enq_req = er[i]; s.deq_ready = dr[i]; s.step();
+    out[i] = uint32_t(s.deq_req) | (uint32_t(s.enq_ready) << 20) | (uint32_t(s.count) << 24);
+  }}
+}}
 
-int main() {
-  constexpr size_t N = 20'000'000;
-  constexpr size_t B = 65536;
-  std::vector<uint32_t> enq_req(B), deq_req(B);
-  std::vector<uint8_t> deq_ready(B), enq_ready(B), cnt(B);
-  uint64_t s = 0xabcdef0123456789ULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-    enq_req[i] = uint32_t(s & 0x1FFFFULL);
-    deq_ready[i] = uint8_t((s >> 17) & 1ULL);
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint32_t> er(MAX_N), ref_o(MAX_N), out_o(MAX_N);
+  std::vector<uint8_t> dr(MAX_N);
+  uint64_t rng = 0xabcdef0123456789ULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    er[i] = uint32_t(rng & 0x1FFFFULL);
+    dr[i] = uint8_t((rng >> 17) & 1ULL);
+  }}
+  run_v(er.data(), dr.data(), ref_o.data(), MAX_N);
 
-  VTop vtop;
-  vtop.clk_rst = 0;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.enq_req = enq_req[i]; vtop.deq_ready = deq_ready[i];
-      vtop.clk = 0; vtop.eval();
-      vtop.clk = 1; vtop.eval();
-      cv = (cv * 1315423911ULL) ^ (uint64_t(vtop.deq_req) ^ (uint64_t(vtop.enq_ready) << 20) ^ (uint64_t(vtop.count) << 24));
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  FusedSim fsim;
-  uint64_t cf = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      fsim.enq_req = enq_req[i]; fsim.deq_ready = deq_ready[i];
-      fsim.step();
-      cf = (cf * 1315423911ULL) ^ (uint64_t(fsim.deq_req) ^ (uint64_t(fsim.enq_ready) << 20) ^ (uint64_t(fsim.count) << 24));
-    }
-  }
-  double tf = secs(t0, clk_t::now());
-
-  if (cv != cf) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mf = (N / 1e6) / tf;
-  std::printf("  Verilator:     %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim:       %8.2f Mcyc/s (%.2fx)\n", mf, mf / mv);
-  return 0;
-}
-"#;
-        run_bench("sync_fifo_dynamic", "Top", &sv, &fused, &ref_h, &rep, cpp);
+  BenchSuite<2> suite{{
+    {{"verilator", "neo-sim"}},
+    {{
+      [&](size_t n) {{ run_v(er.data(), dr.data(), out_o.data(), n); }},
+      [&](size_t n) {{ run_neo(er.data(), dr.data(), out_o.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) out_o[i] = ~ref_o[i]; }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (out_o[i] != ref_o[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{1, 257, 16384, MAX_N}});
+}}
+"#
+        );
+        run_bench(
+            "sync_fifo_dynamic",
+            "Top",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
     }
 
-    // 5. Dual-clock independent 8-stage pipelines (single-thread AND 2-thread zero-barrier!)
+    // 6. Dual-clock independent 8-stage pipelines (1-thread AND 2-thread zero-barrier)
     {
         let src = r#"
 module Stage(k: UInt, t: Timing)
@@ -706,14 +794,8 @@ module Pipe8(t: Timing) {
   input x(t): Int(32);
   output y(t + 8): Int(32);
 } {
-  mod s0 = Stage(0, t);
-  mod s1 = Stage(1, t + 1);
-  mod s2 = Stage(2, t + 2);
-  mod s3 = Stage(3, t + 3);
-  mod s4 = Stage(4, t + 4);
-  mod s5 = Stage(5, t + 5);
-  mod s6 = Stage(6, t + 6);
-  mod s7 = Stage(7, t + 7);
+  mod s0 = Stage(0, t); mod s1 = Stage(1, t + 1); mod s2 = Stage(2, t + 2); mod s3 = Stage(3, t + 3);
+  mod s4 = Stage(4, t + 4); mod s5 = Stage(5, t + 5); mod s6 = Stage(6, t + 6); mod s7 = Stage(7, t + 7);
   assign {
     s0.x = x; s1.x = s0.y; s2.x = s1.y; s3.x = s2.y;
     s4.x = s3.y; s5.x = s4.y; s6.x = s5.y; s7.x = s6.y;
@@ -737,98 +819,64 @@ module DualClockPipes(clk_a: Clock, clk_b: Clock) {
 }
 "#;
         let (sv, fused, ref_h, rep) = compile_source(src);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
+        let probe = r#"#include "fused.sim.hpp"
+void probe_a(FusedSim& s, const uint32_t* a, uint32_t* o, size_t n) { s.step_batch_clk_a_domain_soa(a, o, n); }
+void probe_b(FusedSim& s, const uint32_t* b, uint32_t* o, size_t n) { s.step_batch_clk_b_domain_soa(b, o, n); }
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include <thread>
-#include <vector>
 #include "VDualClockPipes.h"
 #include "fused.sim.hpp"
-#include "ref.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint32_t* a, const uint32_t* b, uint32_t* oa, uint32_t* ob, size_t n) {{
+  VDualClockPipes v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.in_a = a[i]; v.in_b = b[i];
+    v.clk_a = 0; v.clk_b = 0; v.eval();
+    v.clk_a = 1; v.clk_b = 1; v.eval();
+    oa[i] = v.out_a; ob[i] = v.out_b;
+  }}
+}}
+[[gnu::noinline]] static void run_b1(const uint32_t* a, const uint32_t* b, uint32_t* oa, uint32_t* ob, size_t n) {{
+  FusedSim s;
+  s.step_batch_clk_a_domain_soa(a, oa, n);
+  s.step_batch_clk_b_domain_soa(b, ob, n);
+}}
+[[gnu::noinline]] static void run_b2(const uint32_t* a, const uint32_t* b, uint32_t* oa, uint32_t* ob, size_t n) {{
+  FusedSim s;
+  std::thread ta([&]() {{ s.step_batch_clk_a_domain_soa(a, oa, n); }});
+  s.step_batch_clk_b_domain_soa(b, ob, n);
+  ta.join();
+}}
 
-int main() {
-  constexpr size_t N = 20'000'000; // N cycles on clk_a AND N cycles on clk_b!
-  constexpr size_t B = 4096;
-  std::vector<uint32_t> ina(B), inb(B), oa(B), ob(B);
-  uint64_t s = 0x5566778899aabbccULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; ina[i] = uint32_t(s);
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; inb[i] = uint32_t(s);
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint32_t> ina(MAX_N), inb(MAX_N), ra(MAX_N), rb(MAX_N), oa(MAX_N), ob(MAX_N);
+  uint64_t rng = 0x5566778899aabbccULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; ina[i] = uint32_t(rng);
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; inb[i] = uint32_t(rng);
+  }}
+  run_v(ina.data(), inb.data(), ra.data(), rb.data(), MAX_N);
 
-  VDualClockPipes vtop;
-  uint64_t cva = 0, cvb = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.in_a = ina[i]; vtop.in_b = inb[i];
-      vtop.clk_a = 0; vtop.clk_b = 0; vtop.eval();
-      vtop.clk_a = 1; vtop.clk_b = 1; vtop.eval();
-      cva += vtop.out_a;
-      cvb += vtop.out_b;
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  // 1-thread vectorized domain batch
-  FusedSim bsim1;
-  uint64_t c1a = 0, c1b = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim1.step_batch_clk_a_domain_soa(ina.data(), oa.data(), chunk);
-    bsim1.step_batch_clk_b_domain_soa(inb.data(), ob.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) { c1a += oa[i]; c1b += ob[i]; }
-  }
-  double t1 = secs(t0, clk_t::now());
-
-  // 2-thread zero-barrier parallel execution (clk_a || clk_b on separate cores!)
-  FusedSim bsim2;
-  uint64_t c2a = 0, c2b = 0;
-  t0 = clk_t::now();
-  std::thread ta([&]() {
-    std::vector<uint32_t> lo_a(B);
-    uint64_t acc = 0;
-    for (size_t done = 0; done < N; done += B) {
-      size_t chunk = (N - done < B) ? (N - done) : B;
-      bsim2.step_batch_clk_a_domain_soa(ina.data(), lo_a.data(), chunk);
-      for (size_t i = 0; i < chunk; ++i) acc += lo_a[i];
-    }
-    c2a = acc;
-  });
-  std::thread tb_thr([&]() {
-    std::vector<uint32_t> lo_b(B);
-    uint64_t acc = 0;
-    for (size_t done = 0; done < N; done += B) {
-      size_t chunk = (N - done < B) ? (N - done) : B;
-      bsim2.step_batch_clk_b_domain_soa(inb.data(), lo_b.data(), chunk);
-      for (size_t i = 0; i < chunk; ++i) acc += lo_b[i];
-    }
-    c2b = acc;
-  });
-  ta.join(); tb_thr.join();
-  double t2 = secs(t0, clk_t::now());
-
-  if (cva != c1a || cvb != c1b || cva != c2a || cvb != c2b) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double m1 = (N / 1e6) / t1;
-  double m2 = (N / 1e6) / t2;
-  std::printf("  Verilator:              %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim batch (1-thr):  %8.2f Mcyc/s (%.2fx)\n", m1, m1 / mv);
-  std::printf("  neo-sim batch (2-thr):  %8.2f Mcyc/s (%.2fx)\n", m2, m2 / mv);
-  return 0;
-}
-"#;
+  BenchSuite<3> suite{{
+    {{"verilator", "batch-1t", "batch-2t"}},
+    {{
+      [&](size_t n) {{ run_v(ina.data(), inb.data(), oa.data(), ob.data(), n); }},
+      [&](size_t n) {{ run_b1(ina.data(), inb.data(), oa.data(), ob.data(), n); }},
+      [&](size_t n) {{ run_b2(ina.data(), inb.data(), oa.data(), ob.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) {{ oa[i] = ~ra[i]; ob[i] = ~rb[i]; }} }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (oa[i] != ra[i] || ob[i] != rb[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{257, 16384, MAX_N}});
+}}
+"#
+        );
         run_bench(
             "dual_clock_pipes_2x8",
             "DualClockPipes",
@@ -836,11 +884,12 @@ int main() {
             &fused,
             &ref_h,
             &rep,
-            cpp,
+            probe,
+            &cpp,
         );
     }
 
-    // 6. Sparse & Dense Option(Int(32)) 16-stage valid-guarded pipeline
+    // 7. Sparse & Dense Option(Int(32)) 16-stage valid-guarded pipeline
     {
         let src = r#"
 module OptMixStage(k: UInt, t: Timing)
@@ -881,81 +930,75 @@ module OptPipe16(t: Timing) {
 }
 "#;
         let (sv, fused, ref_h, rep) = compile_source(src);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <vector>
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint64_t* r, uint64_t* o, size_t n) { s.step_batch_soa(r, o, n); }
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VOptPipe16.h"
 #include "fused.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint64_t* r, uint64_t* o, size_t n) {{
+  VOptPipe16 v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.req = r[i]; v.t_clk = 0; v.eval(); v.t_clk = 1; v.eval(); o[i] = v.resp;
+  }}
+}}
+[[gnu::noinline]] static void run_batch(const uint64_t* r, uint64_t* o, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(r, o, n);
+}}
 
-static int run_regime(const char* label, int mode) {
-  constexpr size_t N = 20'000'000;
-  constexpr size_t B = 4096;
-  std::vector<uint64_t> reqs(B), out(B);
-  uint64_t s = 0x7766554433221100ULL + uint64_t(mode);
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-    uint64_t payload = s & 0xFFFFFFFFULL;
+static int run_regime(const char* label, int mode) {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint64_t> req(MAX_N), ref_o(MAX_N), out_o(MAX_N);
+  uint64_t rng = 0x7766554433221100ULL + uint64_t(mode);
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    uint64_t payload = rng & 0xFFFFFFFFULL;
     uint64_t valid = 1;
-    if (mode == 0) valid = ((i % 160) < 16) ? 1 : 0;      // 10% bursty
-    else if (mode == 1) valid = ((s % 10) == 0) ? 1 : 0;  // 10% uniform random
-    else valid = 1;                                        // 100% dense
-    reqs[i] = (payload << 1) | valid;
-  }
+    if (mode == 0) valid = ((i % 160) < 16) ? 1 : 0;
+    else if (mode == 1) valid = ((rng % 10) == 0) ? 1 : 0;
+    req[i] = (payload << 1) | valid;
+  }}
+  run_v(req.data(), ref_o.data(), MAX_N);
+  std::printf("  -- regime: %s --\n", label);
+  BenchSuite<2> suite{{
+    {{"verilator", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(req.data(), out_o.data(), n); }},
+      [&](size_t n) {{ run_batch(req.data(), out_o.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) out_o[i] = ~ref_o[i]; }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (out_o[i] != ref_o[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{16384, MAX_N}});
+}}
 
-  VOptPipe16 vtop;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.req = reqs[i];
-      vtop.t_clk = 0; vtop.eval();
-      vtop.t_clk = 1; vtop.eval();
-      cv += vtop.resp;
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  FusedSim bsim;
-  uint64_t cb = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim.step_batch_soa(reqs.data(), out.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) cb += out[i];
-  }
-  double tb = secs(t0, clk_t::now());
-
-  if (cv != cb) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH (%s): v=%llu b=%llu\n",
-                 label, (unsigned long long)cv, (unsigned long long)cb);
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mb = (N / 1e6) / tb;
-  std::printf("  [%-11s] Verilator: %7.2f Mcyc/s | neo-sim batch: %8.2f Mcyc/s (%.2fx)\n",
-              label, mv, mb, mb / mv);
-  return 0;
-}
-
-int main() {
+int main() {{
   if (run_regime("10% bursty", 0)) return 1;
   if (run_regime("10% random", 1)) return 1;
   if (run_regime("100% dense", 2)) return 1;
   return 0;
-}
-"#;
-        run_bench("option_pipe_16stage", "OptPipe16", &sv, &fused, &ref_h, &rep, cpp);
+}}
+"#
+        );
+        run_bench(
+            "option_pipe_16stage",
+            "OptPipe16",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
     }
 
-    // 7. Multi-tap split pipeline (Dynamic FSM + 12-stage pipe tapped at stage 4 & 12 -> k_min = 4)
+    // 8. Multi-tap split 12-stage pipeline + Dynamic FSM (2 islands, 4-lane super-step)
     {
         let src = r#"
 module Stage(k: UInt, t: Timing)
@@ -999,87 +1042,66 @@ module MultiTapClosedLoop(clk: Clock(reset: sync)) {
   assign acc_out = acc;
   assign early_out = pipe.early;
   assign late_out = pipe.late;
-  seq clk {
-    acc = (acc + pipe.early) ^ (pipe.late + din);
-  }
+  seq clk { acc = (acc + pipe.early) ^ (pipe.late + din); }
 }
 "#;
         let (sv, fused, ref_h, rep) = compile_source(src);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <vector>
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint32_t* d, uint32_t* a, uint32_t* e, uint32_t* l, size_t n) {
+  s.step_batch_soa(d, a, e, l, n);
+}
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VMultiTapClosedLoop.h"
 #include "fused.sim.hpp"
 #include "ref.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint32_t* d, uint32_t* a, uint32_t* e, uint32_t* l, size_t n) {{
+  VMultiTapClosedLoop v; v.clk_rst = 0;
+  for (size_t i = 0; i < n; ++i) {{
+    v.din = d[i]; v.clk = 0; v.eval(); v.clk = 1; v.eval();
+    a[i] = v.acc_out; e[i] = v.early_out; l[i] = v.late_out;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint32_t* d, uint32_t* a, uint32_t* e, uint32_t* l, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{
+    s.din = d[i]; s.step(); a[i] = s.acc_out; e[i] = s.early_out; l[i] = s.late_out;
+  }}
+}}
+[[gnu::noinline]] static void run_batch(const uint32_t* d, uint32_t* a, uint32_t* e, uint32_t* l, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(d, a, e, l, n);
+}}
 
-int main() {
-  constexpr size_t N = 20'000'000;
-  constexpr size_t B = 4096;
-  std::vector<uint32_t> din(B), oacc(B), oearly(B), olate(B);
-  uint64_t s = 0x3141592653589793ULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; din[i] = uint32_t(s);
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint32_t> d(MAX_N), ra(MAX_N), re(MAX_N), rl(MAX_N), oa(MAX_N), oe(MAX_N), ol(MAX_N);
+  uint64_t rng = 0x3141592653589793ULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; d[i] = uint32_t(rng);
+  }}
+  run_v(d.data(), ra.data(), re.data(), rl.data(), MAX_N);
 
-  VMultiTapClosedLoop vtop;
-  vtop.clk_rst = 0;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.din = din[i];
-      vtop.clk = 0; vtop.eval();
-      vtop.clk = 1; vtop.eval();
-      cv += uint64_t(vtop.acc_out) ^ uint64_t(vtop.early_out) ^ uint64_t(vtop.late_out);
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  RefSim rsim;
-  uint64_t cr = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      rsim.din = din[i]; rsim.step();
-      cr += uint64_t(rsim.acc_out) ^ uint64_t(rsim.early_out) ^ uint64_t(rsim.late_out);
-    }
-  }
-  double tr = secs(t0, clk_t::now());
-
-  FusedSim bsim;
-  uint64_t cb = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim.step_batch_soa(din.data(), oacc.data(), oearly.data(), olate.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) {
-      cb += uint64_t(oacc[i]) ^ uint64_t(oearly[i]) ^ uint64_t(olate[i]);
-    }
-  }
-  double tb = secs(t0, clk_t::now());
-
-  if (cv != cr || cv != cb) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mr = (N / 1e6) / tr;
-  double mb = (N / 1e6) / tb;
-  std::printf("  Verilator:           %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim ref:         %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
-  std::printf("  neo-sim superstep4:  %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
-  return 0;
-}
-"#;
+  BenchSuite<3> suite{{
+    {{"verilator", "ref", "superstep4"}},
+    {{
+      [&](size_t n) {{ run_v(d.data(), oa.data(), oe.data(), ol.data(), n); }},
+      [&](size_t n) {{ run_ref(d.data(), oa.data(), oe.data(), ol.data(), n); }},
+      [&](size_t n) {{ run_batch(d.data(), oa.data(), oe.data(), ol.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) {{ oa[i] = ~ra[i]; oe[i] = ~re[i]; ol[i] = ~rl[i]; }} }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i)
+        if (oa[i] != ra[i] || oe[i] != re[i] || ol[i] != rl[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{257, 16384, MAX_N}});
+}}
+"#
+        );
         run_bench(
             "multitap_split_12stage",
             "MultiTapClosedLoop",
@@ -1087,23 +1109,19 @@ int main() {
             &fused,
             &ref_h,
             &rep,
-            cpp,
+            probe,
+            &cpp,
         );
     }
 
-    // 8. Wide 256-bit (4x64-bit) 16-stage datapath pipeline (4096 bits of pipeline state!)
+    // 9. Wide 256-bit (4x64-bit) 16-stage datapath pipeline
     {
         let src = r#"
 module WideStage(k: UInt, t: Timing)
 where k < 64 {
-  input w0(t): Int(64);
-  input w1(t): Int(64);
-  input w2(t): Int(64);
-  input w3(t): Int(64);
-  output reg o0(t + 1): Int(64);
-  output reg o1(t + 1): Int(64);
-  output reg o2(t + 1): Int(64);
-  output reg o3(t + 1): Int(64);
+  input w0(t): Int(64); input w1(t): Int(64); input w2(t): Int(64); input w3(t): Int(64);
+  output reg o0(t + 1): Int(64); output reg o1(t + 1): Int(64);
+  output reg o2(t + 1): Int(64); output reg o3(t + 1): Int(64);
 } {
   seq t.clock {
     logic c(t): Int(64) = (k * 0x9e3779b9 + 0x10001).toInt(64);
@@ -1117,14 +1135,9 @@ where k < 64 {
 
 @top
 module WidePipe256(t: Timing) {
-  input w0(t): Int(64);
-  input w1(t): Int(64);
-  input w2(t): Int(64);
-  input w3(t): Int(64);
-  output o0(t + 16): Int(64);
-  output o1(t + 16): Int(64);
-  output o2(t + 16): Int(64);
-  output o3(t + 16): Int(64);
+  input w0(t): Int(64); input w1(t): Int(64); input w2(t): Int(64); input w3(t): Int(64);
+  output o0(t + 16): Int(64); output o1(t + 16): Int(64);
+  output o2(t + 16): Int(64); output o3(t + 16): Int(64);
 } {
   mod s0 = WideStage(0, t); mod s1 = WideStage(1, t + 1);
   mod s2 = WideStage(2, t + 2); mod s3 = WideStage(3, t + 3);
@@ -1156,83 +1169,82 @@ module WidePipe256(t: Timing) {
 }
 "#;
         let (sv, fused, ref_h, rep) = compile_source(src);
-        let cpp = r#"
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <vector>
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint64_t* a, const uint64_t* b, const uint64_t* c, const uint64_t* d,
+           uint64_t* e, uint64_t* f, uint64_t* g, uint64_t* h, size_t n) {
+  s.step_batch_soa(a, b, c, d, e, f, g, h, n);
+}
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
 #include "VWidePipe256.h"
 #include "fused.sim.hpp"
 #include "ref.sim.hpp"
 
-using clk_t = std::chrono::steady_clock;
-static double secs(clk_t::time_point a, clk_t::time_point b) {
-  return std::chrono::duration<double>(b - a).count();
-}
+[[gnu::noinline]] static void run_v(const uint64_t* i0, const uint64_t* i1, const uint64_t* i2, const uint64_t* i3,
+                                    uint64_t* o0, uint64_t* o1, uint64_t* o2, uint64_t* o3, size_t n) {{
+  VWidePipe256 v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.w0 = i0[i]; v.w1 = i1[i]; v.w2 = i2[i]; v.w3 = i3[i];
+    v.t_clk = 0; v.eval(); v.t_clk = 1; v.eval();
+    o0[i] = v.o0; o1[i] = v.o1; o2[i] = v.o2; o3[i] = v.o3;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint64_t* i0, const uint64_t* i1, const uint64_t* i2, const uint64_t* i3,
+                                      uint64_t* o0, uint64_t* o1, uint64_t* o2, uint64_t* o3, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{
+    s.w0 = i0[i]; s.w1 = i1[i]; s.w2 = i2[i]; s.w3 = i3[i]; s.step();
+    o0[i] = s.o0; o1[i] = s.o1; o2[i] = s.o2; o3[i] = s.o3;
+  }}
+}}
+[[gnu::noinline]] static void run_batch(const uint64_t* i0, const uint64_t* i1, const uint64_t* i2, const uint64_t* i3,
+                                        uint64_t* o0, uint64_t* o1, uint64_t* o2, uint64_t* o3, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(i0, i1, i2, i3, o0, o1, o2, o3, n);
+}}
 
-int main() {
-  constexpr size_t N = 10'000'000;
-  constexpr size_t B = 2048;
-  std::vector<uint64_t> i0(B), i1(B), i2(B), i3(B), o0(B), o1(B), o2(B), o3(B);
-  uint64_t s = 0x1020304050607080ULL;
-  for (size_t i = 0; i < B; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i0[i] = s;
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i1[i] = s;
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i2[i] = s;
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17; i3[i] = s;
-  }
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint64_t> i0(MAX_N), i1(MAX_N), i2(MAX_N), i3(MAX_N);
+  std::vector<uint64_t> r0(MAX_N), r1(MAX_N), r2(MAX_N), r3(MAX_N);
+  std::vector<uint64_t> o0(MAX_N), o1(MAX_N), o2(MAX_N), o3(MAX_N);
+  uint64_t rng = 0x1020304050607080ULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; i0[i] = rng;
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; i1[i] = rng;
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; i2[i] = rng;
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; i3[i] = rng;
+  }}
+  run_v(i0.data(), i1.data(), i2.data(), i3.data(), r0.data(), r1.data(), r2.data(), r3.data(), MAX_N);
 
-  VWidePipe256 vtop;
-  uint64_t cv = 0;
-  auto t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      vtop.w0 = i0[i]; vtop.w1 = i1[i]; vtop.w2 = i2[i]; vtop.w3 = i3[i];
-      vtop.t_clk = 0; vtop.eval();
-      vtop.t_clk = 1; vtop.eval();
-      cv += vtop.o0 ^ vtop.o1 ^ vtop.o2 ^ vtop.o3;
-    }
-  }
-  double tv = secs(t0, clk_t::now());
-
-  RefSim rsim;
-  uint64_t cr = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    for (size_t i = 0; i < chunk; ++i) {
-      rsim.w0 = i0[i]; rsim.w1 = i1[i]; rsim.w2 = i2[i]; rsim.w3 = i3[i];
-      rsim.step();
-      cr += rsim.o0 ^ rsim.o1 ^ rsim.o2 ^ rsim.o3;
-    }
-  }
-  double tr = secs(t0, clk_t::now());
-
-  FusedSim bsim;
-  uint64_t cb = 0;
-  t0 = clk_t::now();
-  for (size_t done = 0; done < N; done += B) {
-    size_t chunk = (N - done < B) ? (N - done) : B;
-    bsim.step_batch_soa(i0.data(), i1.data(), i2.data(), i3.data(),
-                        o0.data(), o1.data(), o2.data(), o3.data(), chunk);
-    for (size_t i = 0; i < chunk; ++i) cb += o0[i] ^ o1[i] ^ o2[i] ^ o3[i];
-  }
-  double tb = secs(t0, clk_t::now());
-
-  if (cv != cr || cv != cb) {
-    std::fprintf(stderr, "CHECKSUM MISMATCH\n");
-    return 1;
-  }
-  double mv = (N / 1e6) / tv;
-  double mr = (N / 1e6) / tr;
-  double mb = (N / 1e6) / tb;
-  std::printf("  Verilator:     %8.2f Mcyc/s (1.00x)\n", mv);
-  std::printf("  neo-sim ref:   %8.2f Mcyc/s (%.2fx)\n", mr, mr / mv);
-  std::printf("  neo-sim batch: %8.2f Mcyc/s (%.2fx)\n", mb, mb / mv);
-  return 0;
-}
-"#;
-        run_bench("wide_256bit_16stage", "WidePipe256", &sv, &fused, &ref_h, &rep, cpp);
+  BenchSuite<3> suite{{
+    {{"verilator", "ref", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(i0.data(), i1.data(), i2.data(), i3.data(), o0.data(), o1.data(), o2.data(), o3.data(), n); }},
+      [&](size_t n) {{ run_ref(i0.data(), i1.data(), i2.data(), i3.data(), o0.data(), o1.data(), o2.data(), o3.data(), n); }},
+      [&](size_t n) {{ run_batch(i0.data(), i1.data(), i2.data(), i3.data(), o0.data(), o1.data(), o2.data(), o3.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) {{ o0[i] = ~r0[i]; o1[i] = ~r1[i]; o2[i] = ~r2[i]; o3[i] = ~r3[i]; }} }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i)
+        if (o0[i] != r0[i] || o1[i] != r1[i] || o2[i] != r2[i] || o3[i] != r3[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{257, 16384, MAX_N}});
+}}
+"#
+        );
+        run_bench(
+            "wide_256bit_16stage",
+            "WidePipe256",
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
     }
 }

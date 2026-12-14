@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use neo_ir::{BitConst, ClockEdge, Expr, HwType, LValue, PortDir, SignalKind, Stmt, fold_const_expr};
+use neo_ir::{
+    BitConst, ClockEdge, Expr, HwType, LValue, PortDir, SignalKind, Stmt, fold_const_expr,
+};
 
 use crate::SimError;
 use crate::flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
@@ -38,12 +40,17 @@ pub struct PipelineStage {
     pub reset_stmts: Vec<Stmt>,
 }
 
-/// Formally verified input tag short-circuit for a [`PipelineIsland`].
+/// Statically proved input-tag short-circuit for a [`PipelineIsland`].
 ///
-/// Proved via abstract interpretation over all stages of the island: whenever
-/// `input_signals[input_idx]` has its low `tag_width` bits equal to `invalid_tag`
-/// (e.g., `Option::Invalid` with tag `0`), every output register in `output_regs`
-/// is guaranteed to equal `output_consts[slot]` regardless of payload bits!
+/// Proved by a conservative partial-constant abstract interpretation over all stages of the
+/// island: whenever `input_signals[input_idx]` has its low `tag_width` bits equal to
+/// `invalid_tag` (e.g., `Option::Invalid` with tag `0`, or any payload-less union variant),
+/// every output register in `output_regs` evaluates to `output_consts[slot]` regardless of
+/// upper payload bits or other inputs.
+///
+/// Because the analysis is conservative, expressions where only one operand is constant
+/// (such as `unknown & 0`) are treated as `Unknown`, so it may miss valid short-circuits
+/// but will never accept an unsound one.
 #[derive(Debug, Clone)]
 pub struct InvalidGuard {
     pub input_idx: usize,
@@ -54,8 +61,13 @@ pub struct InvalidGuard {
     pub output_consts: Vec<BitConst>,
 }
 
-/// A formally verified, pure feed-forward `SingleCycle` pipeline island eligible for
+/// A structurally verified, pure feed-forward `SingleCycle` pipeline island eligible for
 /// stage fusion (temporal collapse) and time-parallel SIMD batching.
+///
+/// Although `IrTiming` metadata carried from elaboration guides candidate grouping,
+/// [`analyze_design`] independently re-verifies every stage-by-stage structural precondition
+/// (unconditional full-width writes, previous-stage-only reads, zero external consumers of
+/// internal stages, and consistent reset policy) before creating a [`PipelineIsland`].
 #[derive(Debug, Clone)]
 pub struct PipelineIsland {
     pub id: usize,
@@ -87,9 +99,19 @@ pub enum BatchStrategy {
     /// with all island inputs coming from top-level input ports and a clean set of domain outputs:
     /// enables a pure vectorizable map loop `out[i + L - 1] = eval_pipe(in[i])`.
     OpenLoopVectorized { island_id: usize, depth: usize },
-    /// One or more fused pipeline islands (coupled with stateful `Dynamic` registers or split
-    /// across intermediate taps): enables a `k_min`-lane super-step where `k_min = min(depth)`
-    /// across all fused islands on this clock!
+    /// One or more fused pipeline islands (coupled with stateful `Dynamic` registers, split
+    /// across intermediate taps, or paired with direct combinational input-to-output bypasses):
+    /// enables a `k_min`-lane super-step where `k_min = min(depth)` across all fused islands on
+    /// this clock.
+    ///
+    /// **Why `k_min = min(depth)` is always a sound batch bound even across chained or parallel
+    /// islands:** every fused island `j` has been verified by `has_external_consumer` to have zero
+    /// external consumers of its internal stages `0 .. L_j - 2`. Therefore, no value entering
+    /// island `j` at cycle `cur + lane` (`0 <= lane < k_min`) can become observable outside island
+    /// `j` before cycle `cur + lane + L_j >= cur + k_min` — strictly after the entire `k_min`-cycle
+    /// Phase-1 window completes. Meanwhile, all non-fused `stateful_regs` and combinational
+    /// feedthroughs are evaluated cycle-by-cycle during Phase 1 using the pre-buffered outputs
+    /// already sitting in each island's ring buffer.
     ClosedLoopSuperStep { k_min: usize },
     /// Standard tight batched loop (hoisted reset, zero convergence overhead).
     StandardLoop,
@@ -432,14 +454,15 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     let mut stage_seq: HashMap<i64, Vec<Stmt>> = HashMap::new();
 
                     for off in run_start..=run_end {
-                        let regs: HashSet<FlatSigId> =
-                            by_offset[&off].iter().copied().collect();
+                        let regs: HashSet<FlatSigId> = by_offset[&off].iter().copied().collect();
                         let mut stmts_all = Vec::new();
                         let mut direct_reads = HashSet::new();
                         for &r in &by_offset[&off] {
                             let sbi = reg_seq_blocks[&r][0];
-                            let filtered =
-                                filter_stmts_for_regs(&flat.seq_blocks[sbi].stmts, &HashSet::from([r]));
+                            let filtered = filter_stmts_for_regs(
+                                &flat.seq_blocks[sbi].stmts,
+                                &HashSet::from([r]),
+                            );
                             let mut dummy_w = HashSet::new();
                             collect_stmt_sig_io(&filtered, &mut dummy_w, &mut direct_reads);
                             stmts_all.extend(filtered);
@@ -482,8 +505,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                             let prev_norst = by_offset[&(off - 1)]
                                 .iter()
                                 .all(|r| !reg_full_const_reset[r]);
-                            let cur_rst =
-                                by_offset[&off].iter().all(|r| reg_full_const_reset[r]);
+                            let cur_rst = by_offset[&off].iter().all(|r| reg_full_const_reset[r]);
                             let cur_norst =
                                 by_offset[&off].iter().all(|r| !reg_full_const_reset[r]);
                             let compatible = (prev_rst && cur_rst) || (prev_norst && cur_norst);
@@ -536,12 +558,10 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 .all(|l| !all_island_regs.contains(l));
 
                             // Check consistent reset policy across the whole sub-run.
-                            let all_const_rst = all_island_regs
-                                .iter()
-                                .all(|r| reg_full_const_reset[r]);
-                            let all_no_rst = all_island_regs
-                                .iter()
-                                .all(|r| !reg_full_const_reset[r]);
+                            let all_const_rst =
+                                all_island_regs.iter().all(|r| reg_full_const_reset[r]);
+                            let all_no_rst =
+                                all_island_regs.iter().all(|r| !reg_full_const_reset[r]);
                             let reset_policy = if all_no_rst {
                                 Some(IslandResetPolicy::None)
                             } else if all_const_rst {
@@ -552,9 +572,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 None
                             };
 
-                            if stage0_clean
-                                && let Some(reset_policy) = reset_policy
-                            {
+                            if stage0_clean && let Some(reset_policy) = reset_policy {
                                 let island_id = next_island_id;
                                 next_island_id += 1;
 
@@ -563,17 +581,16 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 let mut owned_comb_nodes = HashSet::new();
                                 for o in sub_start..=sub_end {
                                     let regs = by_offset[&o].clone();
-                                    let comb_nodes: Vec<CombNode> = stage_comb[&o]
-                                        .iter()
-                                        .map(|&i| all_nodes[i])
-                                        .collect();
+                                    let comb_nodes: Vec<CombNode> =
+                                        stage_comb[&o].iter().map(|&i| all_nodes[i]).collect();
                                     if o > sub_start {
                                         owned_comb_nodes.extend(comb_nodes.iter().copied());
                                     }
                                     if o < sub_end {
                                         internal_regs.extend(regs.iter().copied());
                                     }
-                                    let reset_stmts = if reset_policy == IslandResetPolicy::AllConstReset
+                                    let reset_stmts = if reset_policy
+                                        == IslandResetPolicy::AllConstReset
                                     {
                                         regs.iter()
                                             .flat_map(|r| {
@@ -681,7 +698,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut seq_read_seeds: HashSet<FlatSigId> = HashSet::new();
         let mut dummy_w = HashSet::new();
         collect_stmt_sig_io(&stateful_reset_seq_stmts, &mut dummy_w, &mut seq_read_seeds);
-        collect_stmt_sig_io(&stateful_unreset_seq_stmts, &mut dummy_w, &mut seq_read_seeds);
+        collect_stmt_sig_io(
+            &stateful_unreset_seq_stmts,
+            &mut dummy_w,
+            &mut seq_read_seeds,
+        );
         for island in &fused_islands {
             for &cnode in &island.stages[0].comb_nodes {
                 let idx = match cnode {
@@ -692,7 +713,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     seq_read_seeds.insert(rsig);
                 }
             }
-            collect_stmt_sig_io(&island.stages[0].seq_stmts, &mut dummy_w, &mut seq_read_seeds);
+            collect_stmt_sig_io(
+                &island.stages[0].seq_stmts,
+                &mut dummy_w,
+                &mut seq_read_seeds,
+            );
         }
         let (pre_seq_indices, _) = backward_cone(&seq_read_seeds);
         let pre_seq_comb_nodes: Vec<CombNode> = pre_seq_indices
@@ -741,8 +766,10 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             if stateful_regs.is_empty() && all_inputs_are_ports && isl.depth >= 2 {
                 // Find all top-level output ports driven exclusively by this island's output_regs.
                 let mut dom_out_seeds = HashSet::new();
+                let mut total_nonzero_outputs = 0usize;
                 for p in &flat.ports {
                     if p.dir == PortDir::Output && p.width > 0 {
+                        total_nonzero_outputs += 1;
                         let (_, leaves) = backward_cone(&HashSet::from([p.signal]));
                         if !leaves.is_empty() && leaves.iter().all(|l| out_reg_set.contains(l)) {
                             domain_output_ports.push(p.signal);
@@ -750,7 +777,17 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                         }
                     }
                 }
-                if !domain_output_ports.is_empty() {
+                // For single-clock designs, `step_batch_soa` writes EVERY top-level output port,
+                // so `OpenLoopVectorized` is valid iff ALL non-zero outputs come solely from this
+                // island (no direct combinational input-to-output bypasses). For multi-clock
+                // designs, `step_batch_<clk>_domain_soa` writes only `domain_output_ports`.
+                let open_loop_ok = if flat.clocks.len() == 1 {
+                    !domain_output_ports.is_empty()
+                        && domain_output_ports.len() == total_nonzero_outputs
+                } else {
+                    !domain_output_ports.is_empty()
+                };
+                if open_loop_ok {
                     let (dom_comb_idx, _) = backward_cone(&dom_out_seeds);
                     domain_output_comb_nodes = dom_comb_idx
                         .into_iter()
@@ -761,6 +798,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                         island_id: isl.id,
                         depth: isl.depth,
                     }
+                } else if flat.clocks.len() == 1 && isl.depth >= 2 {
+                    // Single-clock design with combinational input-to-output feedthrough alongside
+                    // a fused island: `ClosedLoopSuperStep` evaluates the combinational outputs
+                    // cycle-by-cycle in Phase 1 while still batch-vectorizing the fused island!
+                    BatchStrategy::ClosedLoopSuperStep { k_min: isl.depth }
                 } else {
                     BatchStrategy::StandardLoop
                 }
@@ -1281,8 +1323,8 @@ pub fn collect_expr_sigs(expr: &Expr, out: &mut HashSet<FlatSigId>) {
     }
 }
 
-/// Abstract bit-vector value used to formally prove `Option(T)` / tagged-union
-/// invalid-token short-circuiting across a [`PipelineIsland`].
+/// Abstract bit-vector value used by the conservative partial-constant analysis that checks
+/// `Option(T)` / tagged-union invalid-token short-circuiting across a [`PipelineIsland`].
 #[derive(Debug, Clone)]
 enum AbsVal {
     /// Every bit is known to equal this exact 2-state constant.
@@ -1294,9 +1336,10 @@ enum AbsVal {
     Unknown,
 }
 
-/// Attempts to formally prove that whenever an `Option(T)` / tagged-union input has a
-/// payload-less tag (such as `Option::Invalid` = 0), every output register of the pipeline
-/// island evaluates to a compile-time constant independent of all payload bits and other inputs.
+/// Conservatively checks via partial-constant abstract interpretation whether a payload-less
+/// union variant (such as `Option::Invalid` = 0, or a non-zero payload-less variant) on an
+/// input forces every output register of the pipeline island to a compile-time constant
+/// independent of all payload bits and other inputs.
 fn prove_invalid_guard(
     input_signals: &[FlatSigId],
     output_regs: &[FlatSigId],
@@ -1480,7 +1523,8 @@ fn abs_exec_stmts(
                 ..
             } => match abs_eval_expr(scrutinee, read_env) {
                 AbsVal::Const(c) => {
-                    if let Some(matched) = items.iter().find(|it| it.patterns.iter().any(|p| p == &c))
+                    if let Some(matched) =
+                        items.iter().find(|it| it.patterns.iter().any(|p| p == &c))
                     {
                         abs_exec_stmts(&matched.stmts, read_env, write_env, flat);
                     } else {
@@ -1506,7 +1550,10 @@ fn abs_exec_stmts(
 fn abs_eval_expr(expr: &Expr, env: &HashMap<FlatSigId, AbsVal>) -> AbsVal {
     match expr {
         Expr::Const(c) => AbsVal::Const(c.clone()),
-        Expr::Signal { id, .. } => env.get(&FlatSigId(id.0)).cloned().unwrap_or(AbsVal::Unknown),
+        Expr::Signal { id, .. } => env
+            .get(&FlatSigId(id.0))
+            .cloned()
+            .unwrap_or(AbsVal::Unknown),
         Expr::Slice { operand, hi, lo } => match abs_eval_expr(operand, env) {
             AbsVal::Const(c) => {
                 let sw = hi.saturating_sub(*lo).saturating_add(1);

@@ -1,8 +1,9 @@
 //! Neo-native compiled C++20 hardware simulator backend (`neo-sim`).
 //!
-//! Exploits Neo's compile-time clock domains and Z3-verified `SingleCycle` pipeline handoffs
-//! to eliminate convergence loops, hoist reset logic, collapse feed-forward pipeline stages
-//! into stateless kernels + compact ring buffers, and emit time-parallel SIMD batch loops.
+//! Uses Neo's compile-time clock domains and elaboration-preserved `SingleCycle` timing
+//! metadata — independently re-verified structurally stage-by-stage in [`analysis`] —
+//! to eliminate convergence loops, hoist reset logic, collapse pure feed-forward pipeline
+//! stages into stateless kernels + compact ring buffers, and emit vectorized batch loops.
 
 pub mod analysis;
 pub mod emit;
@@ -12,7 +13,9 @@ use std::fmt;
 
 use neo_ir::IrDesign;
 
-pub use analysis::{AnalyzedDesign, BatchStrategy, InvalidGuard, IslandResetPolicy, PipelineIsland};
+pub use analysis::{
+    AnalyzedDesign, BatchStrategy, InvalidGuard, IslandResetPolicy, PipelineIsland,
+};
 pub use emit::SimOptions;
 pub use flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
 
