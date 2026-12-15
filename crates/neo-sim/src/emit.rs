@@ -1328,10 +1328,6 @@ impl<'a> CppEmitter<'a> {
             "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
         ));
         self.indent += 1;
-        self.line("uint64_t _it = 0;");
-        self.line("for (; _it < n; ++_it) {");
-        self.indent += 1;
-        self.emit_eval_state_comb_body(true)?;
         let outs: Vec<String> = self
             .data_outputs
             .iter()
@@ -1342,16 +1338,20 @@ impl<'a> CppEmitter<'a> {
             .iter()
             .map(|p| cpp_ident(&p.name))
             .collect();
-        self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
         self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+        self.line("uint64_t _it = 0;");
+        self.line("for (; _it < n; ++_it) {");
+        self.indent += 1;
+        self.emit_eval_state_comb_body(true)?;
+        self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
         self.line("if (!io(_o, _in)) break;");
-        for name in &ins {
-            self.line(&format!("{name} = _in.{name};"));
-        }
         self.assert_exit_label = Some(label.clone());
         self.assert_exit_used = false;
         self.line("{");
         self.indent += 1;
+        for name in &ins {
+            self.line(&format!("const auto& {name} = _in.{name};"));
+        }
         let body = self.emit_domain_step_body(dom, false);
         self.indent -= 1;
         self.assert_exit_label = None;
@@ -1361,6 +1361,9 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
         if self.assert_exit_used {
             self.line(&format!("{label}:"));
+        }
+        for name in &ins {
+            self.line(&format!("{name} = _in.{name};"));
         }
         self.line("eval_state_comb();");
         self.line("return _it;");
