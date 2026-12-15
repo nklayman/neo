@@ -6,11 +6,15 @@
 //! stages into stateless kernels + compact ring buffers, and emit vectorized batch loops.
 
 pub mod analysis;
+pub(crate) mod array_opt;
+pub(crate) mod comb_opt;
 mod delay;
 pub mod emit;
 pub mod flatten;
 pub mod interactive;
+pub(crate) mod patterns;
 pub mod rust_bindgen;
+pub(crate) mod seq_opt;
 pub mod trace;
 
 use std::fmt;

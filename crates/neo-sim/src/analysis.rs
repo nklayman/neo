@@ -158,6 +158,14 @@ pub struct AnalyzedDesign {
     pub comb_topo: Vec<CombNode>,
     /// Combinational nodes needed to compute top-level outputs (excluding fused-internal nodes).
     pub output_comb_nodes: Vec<CombNode>,
+    /// Subset of `output_comb_nodes` depending solely on register/sync-RAM state (never on top-level
+    /// inputs), evaluated once after each state transition (`eval_state_comb`).
+    pub state_output_comb_nodes: Vec<CombNode>,
+    /// Remaining input-dependent nodes in `output_comb_nodes` (`eval_comb`).
+    pub input_output_comb_nodes: Vec<CombNode>,
+    /// Internal wire signals produced by `state_output_comb_nodes` and consumed by either
+    /// `input_output_comb_nodes` or any clock domain's `step_*` body; cached as `c_<name>` fields.
+    pub cached_state_wires: Vec<FlatSigId>,
     /// Per-clock-domain analysis (aligned with `FlatDesign.clocks`).
     pub domains: Vec<ClockDomainAnalysis>,
     /// Set of all registers eliminated from model state by pipeline stage fusion.
@@ -796,26 +804,53 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             .filter(|n| !all_owned_comb_nodes.contains(n))
             .collect();
 
-        // Compute which stateful regs need NBA shadow copies (any stateful reg that is read
-        // anywhere in the stateful seq blocks or their pre-seq combinational cone).
-        let mut stateful_read_regs: HashSet<FlatSigId> = HashSet::new();
-        for &s in &seq_read_seeds {
-            if stateful_set.contains(&s) {
-                stateful_read_regs.insert(s);
-            }
+        // Reorder independent top-level seq statements so readers of wide registers run before
+        // writers whenever WAW order allows (eliminating NBA shadow copies like `_old_rename`).
+        reorder_seq_stmts_to_reduce_shadows(&mut stateful_reset_seq_stmts, flat, &stateful_set);
+        reorder_seq_stmts_to_reduce_shadows(&mut stateful_unreset_seq_stmts, flat, &stateful_set);
+
+        // Compute which stateful regs genuinely need NBA shadow copies: only those where a
+        // stateful register bit is read after an earlier write to overlapping bits in seq order
+        // (never counting `pre_seq_comb_nodes`, which already execute before snapshots are taken).
+        let mut shadow_set: HashSet<FlatSigId> = HashSet::new();
+        {
+            let mut written: HashMap<FlatSigId, Vec<(u32, u32)>> = HashMap::new();
+            collect_seq_shadow_needs(
+                &stateful_reset_seq_stmts,
+                &mut written,
+                &mut shadow_set,
+                flat,
+                &stateful_set,
+            );
+            collect_seq_shadow_needs(
+                &stateful_unreset_seq_stmts,
+                &mut written,
+                &mut shadow_set,
+                flat,
+                &stateful_set,
+            );
         }
-        for &n in &pre_seq_comb_nodes {
-            let idx = comb_topo_indices[topo_pos[&n]];
-            for &(rsig, _, _) in &node_reads[idx] {
-                if stateful_set.contains(&rsig) {
-                    stateful_read_regs.insert(rsig);
-                }
-            }
+        {
+            let mut written: HashMap<FlatSigId, Vec<(u32, u32)>> = HashMap::new();
+            collect_seq_shadow_needs(
+                &stateful_reset_stmts,
+                &mut written,
+                &mut shadow_set,
+                flat,
+                &stateful_set,
+            );
+            collect_seq_shadow_needs(
+                &stateful_unreset_seq_stmts,
+                &mut written,
+                &mut shadow_set,
+                flat,
+                &stateful_set,
+            );
         }
         let mut needs_shadow_regs: Vec<FlatSigId> = stateful_regs
             .iter()
             .copied()
-            .filter(|r| stateful_read_regs.contains(r))
+            .filter(|r| shadow_set.contains(r))
             .collect();
         needs_shadow_regs.sort();
 
@@ -920,9 +955,162 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         .filter(|n| !all_owned_comb_nodes.contains(n))
         .collect();
 
+    // 4. Partition `output_comb_nodes` into state-only (`eval_state_comb`) vs. input-dependent
+    //    (`eval_comb`) so state-only logic is evaluated once per cycle instead of twice.
+    let mut input_dep_sigs: HashSet<FlatSigId> = flat
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::PortInput)
+        .map(|s| s.id)
+        .collect();
+    let mut state_only_set: HashSet<CombNode> = HashSet::new();
+    for &cnode in &comb_topo {
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        let reads_input = match cnode {
+            CombNode::MemoryRead { memory, .. } if flat.memories[memory].synchronous => false,
+            _ => node_reads[idx]
+                .iter()
+                .any(|(rsig, _, _)| input_dep_sigs.contains(rsig)),
+        };
+        if reads_input {
+            for &(wsig, _, _) in &node_writes[idx] {
+                input_dep_sigs.insert(wsig);
+            }
+        } else {
+            state_only_set.insert(cnode);
+        }
+    }
+
+    // Count all non-owned writers per signal so we only hoist a node into `state_output_comb_nodes`
+    // if every writer of every signal it writes is also hoisted (avoiding partial-slice splits).
+    let out_set: HashSet<CombNode> = output_comb_nodes.iter().copied().collect();
+    let mut total_writers: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut state_out_writers: HashMap<FlatSigId, usize> = HashMap::new();
+    for &cnode in &comb_topo {
+        if all_owned_comb_nodes.contains(&cnode) {
+            continue;
+        }
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        let mut ws: Vec<FlatSigId> = node_writes[idx].iter().map(|(s, _, _)| *s).collect();
+        ws.sort();
+        ws.dedup();
+        let is_cand = out_set.contains(&cnode) && state_only_set.contains(&cnode);
+        for s in ws {
+            *total_writers.entry(s).or_insert(0) += 1;
+            if is_cand {
+                *state_out_writers.entry(s).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut eligible_state_out: HashSet<CombNode> = output_comb_nodes
+        .iter()
+        .copied()
+        .filter(|cnode| {
+            if !state_only_set.contains(cnode) {
+                return false;
+            }
+            let idx = comb_topo_indices[topo_pos[cnode]];
+            node_writes[idx]
+                .iter()
+                .all(|(s, _, _)| state_out_writers.get(s) == total_writers.get(s))
+        })
+        .collect();
+    // Fixed-point prune: if a node reads a wire whose writer wasn't eligible, demote it too.
+    loop {
+        let mut demoted = false;
+        let mut eligible_sigs: HashSet<FlatSigId> = HashSet::new();
+        for &cnode in &eligible_state_out {
+            let idx = comb_topo_indices[topo_pos[&cnode]];
+            for &(wsig, _, _) in &node_writes[idx] {
+                eligible_sigs.insert(wsig);
+            }
+        }
+        eligible_state_out.retain(|cnode| {
+            let idx = comb_topo_indices[topo_pos[cnode]];
+            let ok = match cnode {
+                CombNode::MemoryRead { memory, .. } if flat.memories[*memory].synchronous => true,
+                _ => node_reads[idx].iter().all(|(rsig, _, _)| {
+                    let k = flat.signal(*rsig).kind;
+                    k == SignalKind::Reg || eligible_sigs.contains(rsig)
+                }),
+            };
+            if !ok {
+                demoted = true;
+            }
+            ok
+        });
+        if !demoted {
+            break;
+        }
+    }
+
+    let mut state_output_comb_nodes = Vec::new();
+    let mut input_output_comb_nodes = Vec::new();
+    for &cnode in &output_comb_nodes {
+        if eligible_state_out.contains(&cnode) {
+            state_output_comb_nodes.push(cnode);
+        } else {
+            input_output_comb_nodes.push(cnode);
+        }
+    }
+
+    // Identify internal wires produced by `state_output_comb_nodes` that are read outside it.
+    let mut state_out_written_wires: HashSet<FlatSigId> = HashSet::new();
+    for &cnode in &state_output_comb_nodes {
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        for &(wsig, _, _) in &node_writes[idx] {
+            if flat.signal(wsig).kind == SignalKind::Wire {
+                state_out_written_wires.insert(wsig);
+            }
+        }
+    }
+    let mut external_reads: HashSet<FlatSigId> = HashSet::new();
+    for &cnode in &input_output_comb_nodes {
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        for &(rsig, _, _) in &node_reads[idx] {
+            external_reads.insert(rsig);
+        }
+    }
+    for dom in &domains {
+        for &cnode in &dom.pre_seq_comb_nodes {
+            if eligible_state_out.contains(&cnode) {
+                continue;
+            }
+            let idx = comb_topo_indices[topo_pos[&cnode]];
+            for &(rsig, _, _) in &node_reads[idx] {
+                external_reads.insert(rsig);
+            }
+        }
+        let mut dummy_w = HashSet::new();
+        collect_stmt_sig_io(&dom.stateful_reset_seq_stmts, &mut dummy_w, &mut external_reads);
+        collect_stmt_sig_io(&dom.stateful_unreset_seq_stmts, &mut dummy_w, &mut external_reads);
+        for isl in &dom.fused_islands {
+            for &s in &isl.input_signals {
+                external_reads.insert(s);
+            }
+        }
+    }
+    for check in &flat.assertions {
+        external_reads.insert(check.predicate);
+    }
+    for ram in &flat.memories {
+        external_reads.insert(ram.raddr);
+        external_reads.insert(ram.waddr);
+        external_reads.insert(ram.wdata);
+        external_reads.insert(ram.wmask);
+    }
+    let mut cached_state_wires: Vec<FlatSigId> = state_out_written_wires
+        .intersection(&external_reads)
+        .copied()
+        .collect();
+    cached_state_wires.sort();
+
     Ok(AnalyzedDesign {
         comb_topo,
         output_comb_nodes,
+        state_output_comb_nodes,
+        input_output_comb_nodes,
+        cached_state_wires,
         domains,
         eliminated_regs: all_eliminated_regs,
         ring_output_regs: all_ring_output_regs,
@@ -1196,6 +1384,216 @@ pub fn filter_stmts_for_regs(stmts: &[Stmt], keep_regs: &HashSet<FlatSigId>) -> 
         }
     }
     out
+}
+
+/// Reorders top-level `seq` statements to move readers of stateful registers ahead of writers
+/// whenever no overlapping WAW (write-after-write) dependency is violated. This preserves exact
+/// sequential last-write-wins semantics while eliminating unnecessary NBA shadow copies.
+fn reorder_seq_stmts_to_reduce_shadows(
+    stmts: &mut Vec<Stmt>,
+    flat: &FlatDesign,
+    stateful_set: &HashSet<FlatSigId>,
+) {
+    let n = stmts.len();
+    if n < 2 || n > 512 {
+        return;
+    }
+
+    let mut stmt_writes: Vec<Vec<(FlatSigId, u32, u32)>> = Vec::with_capacity(n);
+    let mut stmt_reads: Vec<Vec<(FlatSigId, u32, u32)>> = Vec::with_capacity(n);
+    for s in stmts.iter() {
+        let mut ws = Vec::new();
+        let mut rs = Vec::new();
+        collect_stmt_comb_io(std::slice::from_ref(s), flat, &mut ws, &mut rs);
+        ws.retain(|(sig, _, _)| stateful_set.contains(sig));
+        rs.retain(|(sig, _, _)| stateful_set.contains(sig));
+        stmt_writes.push(ws);
+        stmt_reads.push(rs);
+    }
+
+    let intervals_overlap = |a: &[(FlatSigId, u32, u32)], b: &[(FlatSigId, u32, u32)]| -> bool {
+        for &(sa, la, ha) in a {
+            for &(sb, lb, hb) in b {
+                if sa == sb && la < hb && lb < ha {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    // Hard WAW edges: if i < j write overlapping bits of the same reg, i must precede j.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if intervals_overlap(&stmt_writes[i], &stmt_writes[j]) {
+                adj[i].push(j);
+            }
+        }
+    }
+
+    // Check if `dst` is reachable from `src` in `adj`.
+    let is_reachable = |adj: &[Vec<usize>], src: usize, dst: usize| -> bool {
+        let mut vis = vec![false; n];
+        let mut stack = vec![src];
+        vis[src] = true;
+        while let Some(u) = stack.pop() {
+            if u == dst {
+                return true;
+            }
+            for &v in &adj[u] {
+                if !vis[v] {
+                    vis[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        false
+    };
+
+    // Soft WAR edges: if i < j, i writes bits that j reads (and j doesn't reach i), prefer j before i.
+    // Process wider written registers first so wide BitVec shadows get priority.
+    let mut war_pairs: Vec<(u32, usize, usize)> = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let mut max_w = 0u32;
+            for &(sw, lw, hw) in &stmt_writes[i] {
+                for &(sr, lr, hr) in &stmt_reads[j] {
+                    if sw == sr && lw < hr && lr < hw {
+                        max_w = max_w.max(flat.signal(sw).width);
+                    }
+                }
+            }
+            if max_w > 0 {
+                war_pairs.push((max_w, i, j));
+            }
+        }
+    }
+    if war_pairs.is_empty() {
+        return;
+    }
+    war_pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for (_, i, j) in war_pairs {
+        // Add soft edge j -> i iff i cannot reach j (would form a cycle).
+        if !is_reachable(&adj, i, j) && !adj[j].contains(&i) {
+            adj[j].push(i);
+        }
+    }
+
+    // Deterministic Kahn's topological sort (tie-breaking by original index so unchanged groups stay adjacent).
+    let mut indeg = vec![0usize; n];
+    for edges in &adj {
+        for &v in edges {
+            indeg[v] += 1;
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+    if order.len() == n {
+        let mut orig: Vec<Option<Stmt>> = stmts.drain(..).map(Some).collect();
+        for idx in order {
+            stmts.push(orig[idx].take().unwrap());
+        }
+    }
+}
+
+/// Bit-accurate NBA shadow hazard detector across sequential statements.
+/// Tracks written bit intervals along mutually exclusive `if`/`case` branches independently
+/// and marks a stateful register for snapshotting only if a read overlaps an earlier write.
+fn collect_seq_shadow_needs(
+    stmts: &[Stmt],
+    written: &mut HashMap<FlatSigId, Vec<(u32, u32)>>,
+    shadowed: &mut HashSet<FlatSigId>,
+    flat: &FlatDesign,
+    stateful_set: &HashSet<FlatSigId>,
+) {
+    let check_expr = |expr: &Expr,
+                      written: &HashMap<FlatSigId, Vec<(u32, u32)>>,
+                      shadowed: &mut HashSet<FlatSigId>| {
+        let mut reads = Vec::new();
+        collect_expr_intervals(expr, flat, &mut reads);
+        for (sig, lo, hi) in reads {
+            if stateful_set.contains(&sig)
+                && !shadowed.contains(&sig)
+                && let Some(ranges) = written.get(&sig)
+                && ranges.iter().any(|&(wlo, whi)| lo < whi && wlo < hi)
+            {
+                shadowed.insert(sig);
+            }
+        }
+    };
+
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, rhs } => {
+                check_expr(rhs, written, shadowed);
+                if let Some((sig, lo, hi)) = lvalue_interval(lhs, flat)
+                    && stateful_set.contains(&sig)
+                {
+                    let entry = written.entry(sig).or_default();
+                    entry.push((lo, hi));
+                    *entry = merge_ranges(std::mem::take(entry));
+                }
+            }
+            Stmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                check_expr(cond, written, shadowed);
+                let mut w_then = written.clone();
+                let mut w_else = written.clone();
+                collect_seq_shadow_needs(then_stmts, &mut w_then, shadowed, flat, stateful_set);
+                collect_seq_shadow_needs(else_stmts, &mut w_else, shadowed, flat, stateful_set);
+                for (sig, ranges) in w_then {
+                    let entry = written.entry(sig).or_default();
+                    entry.extend(ranges);
+                    *entry = merge_ranges(std::mem::take(entry));
+                }
+                for (sig, ranges) in w_else {
+                    let entry = written.entry(sig).or_default();
+                    entry.extend(ranges);
+                    *entry = merge_ranges(std::mem::take(entry));
+                }
+            }
+            Stmt::Case {
+                scrutinee,
+                items,
+                default,
+                ..
+            } => {
+                check_expr(scrutinee, written, shadowed);
+                let base = written.clone();
+                for item in items {
+                    let mut w_arm = base.clone();
+                    collect_seq_shadow_needs(&item.stmts, &mut w_arm, shadowed, flat, stateful_set);
+                    for (sig, ranges) in w_arm {
+                        let entry = written.entry(sig).or_default();
+                        entry.extend(ranges);
+                        *entry = merge_ranges(std::mem::take(entry));
+                    }
+                }
+                if !default.is_empty() {
+                    let mut w_def = base;
+                    collect_seq_shadow_needs(default, &mut w_def, shadowed, flat, stateful_set);
+                    for (sig, ranges) in w_def {
+                        let entry = written.entry(sig).or_default();
+                        entry.extend(ranges);
+                        *entry = merge_ranges(std::mem::take(entry));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn lvalue_interval(lv: &LValue, flat: &FlatDesign) -> Option<(FlatSigId, u32, u32)> {
