@@ -1,5 +1,5 @@
-//! Exhaustive bit-accurate tests for wide `neo_sim::slice`, `set_slice`, and
-//! `set_slice_in_place` across aligned, unaligned, word-straddling, and top-bit
+//! Exhaustive bit-accurate tests for wide `neo_sim::slice`, `set_slice`, `set_slice_in_place`,
+//! and `ashr` across aligned, unaligned, word-straddling, and top-bit
 //! boundaries.
 
 use std::fs;
@@ -58,7 +58,7 @@ fn emit_runtime_header() -> String {
 }
 
 #[test]
-fn wide_slice_and_set_slice_match_bit_reference() {
+fn wide_slices_and_arithmetic_shifts_match_bit_reference() {
     let hpp = emit_runtime_header();
     let dir = TempDir::new("wide_slices");
     fs::write(dir.0.join("Dummy.sim.hpp"), hpp).expect("write header");
@@ -187,6 +187,24 @@ static void check_offsets() {
   }
 }
 
+template <uint32_t W>
+static void check_ashr() {
+  for (bool negative : {false, true}) {
+    auto src = pattern<W>(42);
+    src.set_bit(W - 1, negative);
+    for (uint64_t sh = 0; sh <= W + 1; ++sh) {
+      BitVec<W> expected{};
+      for (uint32_t bit = 0; bit < W; ++bit) {
+        expected.set_bit(bit, bit + sh < W ? src.get_bit(bit + sh) : negative);
+      }
+      if (ashr<W>(src, sh) != expected) {
+        std::cerr << "ashr mismatch W=" << W << " sh=" << sh << " negative=" << negative << "\n";
+        std::exit(5);
+      }
+    }
+  }
+}
+
 // Verify constexpr usability.
 constexpr bool check_constexpr() {
   BitVec<257> v{};
@@ -197,6 +215,12 @@ constexpr bool check_constexpr() {
 static_assert(check_constexpr());
 
 int main() {
+  check_ashr<129>();
+  check_ashr<191>();
+  check_ashr<192>();
+  check_ashr<256>();
+  check_ashr<257>();
+  check_ashr<1120>();
   check_offsets<257, 1>();
   check_offsets<257, 5>();
   check_offsets<257, 32>();

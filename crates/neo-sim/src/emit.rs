@@ -4961,19 +4961,24 @@ constexpr storage_t<W> ashr(param_t<W> a, const ShT& sh_in) noexcept {
     if (sh >= W) return mask<W>(s < 0 ? ~u128_t(0) : u128_t(0));
     return mask<W>(static_cast<u128_t>(s >> sh));
   } else {
-    bool neg = a.sign_bit();
-    if (sh >= W) {
-      BitVec<W> r{};
-      if (neg) {
-        for (size_t i = 0; i < BitVec<W>::NW; ++i) r.w[i] = ~uint64_t(0);
-        r.mask_top();
-      }
-      return r;
+    // Sign-extend the partial top word before shifting across word boundaries.
+    // Shifting by W-1 already produces the all-sign-bits result for larger shifts.
+    constexpr size_t top = BitVec<W>::NW - 1;
+    constexpr uint32_t pad = BitVec<W>::NW * 64 - W;
+    const int64_t high = static_cast<int64_t>(a.w[top] << pad) >> pad;
+    if (sh >= W) sh = W - 1;
+    const size_t ws = sh / 64;
+    const unsigned bs = sh % 64;
+    const size_t last = top - ws;
+    BitVec<W> r{};
+    for (size_t i = 0; i < last; ++i) {
+      const size_t j = i + ws;
+      const uint64_t upper = j + 1 == top ? static_cast<uint64_t>(high) : a.w[j + 1];
+      r.w[i] = static_cast<uint64_t>(make_u128(upper, a.w[j]) >> bs);
     }
-    BitVec<W> r = lshr<W>(a, sh);
-    if (neg && sh > 0) {
-      for (uint32_t b = W - static_cast<uint32_t>(sh); b < W; ++b) r.set_bit(b, true);
-    }
+    r.w[last] = static_cast<uint64_t>(high >> bs);
+    for (size_t i = last + 1; i <= top; ++i) r.w[i] = static_cast<uint64_t>(high >> 63);
+    r.mask_top();
     return r;
   }
 }
