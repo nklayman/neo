@@ -1,0 +1,59 @@
+pub let XLen = 32;
+pub let Word = Int(XLen);
+pub let Depth = 16;
+pub let Tag = Int(clog2(Depth));
+pub let RegId = Int(5);
+pub let OpCode = Int(6);
+
+// Internal 6-bit operation codes (UInt constants; convert with .toInt(6)).
+// Immediate ALU ops share OP_ADD..OP_AND / OP_SRA with a 1-bit `is_imm` flag,
+// and each funct3-indexed group is laid out as `base + funct3` for branchless decode:
+//   0      : NOP
+//   1..8   : ALU reg/imm base (1 + funct3)
+//   9..15  : SUB, SRA/SRAI, LUI, AUIPC, HALT, JAL, JALR
+//   16..21 : Loads (16 + funct3; issued strictly at ROB head)
+//   24..26 : Stores (24 + funct3; address/data computed OoO, committed at ROB head)
+//   32..39 : Conditional branches (32 + funct3)
+//   40..47 : RV32M multiply/divide/remainder (40 + funct3; 3-stage FlushPipe)
+pub let OP_NOP    = 0;
+pub let OP_ADD    = 1;
+pub let OP_SLL    = 2;
+pub let OP_SLT    = 3;
+pub let OP_SLTU   = 4;
+pub let OP_XOR    = 5;
+pub let OP_SRL    = 6;
+pub let OP_OR     = 7;
+pub let OP_AND    = 8;
+pub let OP_SUB    = 9;
+pub let OP_SRA    = 10;
+pub let OP_LUI    = 11;
+pub let OP_AUIPC  = 12;
+pub let OP_HALT   = 13;
+pub let OP_JAL    = 14;
+pub let OP_JALR   = 15;
+
+pub let OP_LB     = 16;
+pub let OP_LH     = 17;
+pub let OP_LW     = 18;
+pub let OP_LBU    = 20;
+pub let OP_LHU    = 21;
+
+pub let OP_SB     = 24;
+pub let OP_SH     = 25;
+pub let OP_SW     = 26;
+
+pub let OP_BEQ    = 32;
+pub let OP_BNE    = 33;
+pub let OP_BLT    = 36;
+pub let OP_BGE    = 37;
+pub let OP_BLTU   = 38;
+pub let OP_BGEU   = 39;
+
+pub let OP_MUL    = 40;
+pub let OP_MULH   = 41;
+pub let OP_MULHSU = 42;
+pub let OP_MULHU  = 43;
+pub let OP_DIV    = 44;
+pub let OP_DIVU   = 45;
+pub let OP_REM    = 46;
+pub let OP_REMU   = 47;

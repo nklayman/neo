@@ -24,6 +24,7 @@ export default defineConfig({
       { text: 'Home', link: '/' },
       { text: 'Guide', link: '/guide/', activeMatch: '/guide/' },
       { text: 'Language Reference', link: '/language-reference/', activeMatch: '/language-reference/' },
+      { text: 'Doom Demo', link: '/doom' },
     ],
 
     sidebar: {

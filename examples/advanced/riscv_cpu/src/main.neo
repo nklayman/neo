@@ -1,0 +1,464 @@
+import config::{
+  Word, Depth, Tag, RegId, OpCode,
+  OP_ADD, OP_SUB, OP_SLL, OP_SLT, OP_SLTU, OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND,
+  OP_LUI, OP_AUIPC, OP_HALT, OP_JAL, OP_JALR,
+  OP_BEQ, OP_BGEU,
+  OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU,
+  OP_SB, OP_SH, OP_SW,
+  OP_MUL, OP_MULH, OP_MULHSU, OP_MULHU, OP_DIV, OP_DIVU, OP_REM, OP_REMU,
+};
+import blocks::{AgeArbiter, FlushPipe, RegFile};
+import decode::Decode;
+
+struct Product {
+  tag: Tag,
+  value: Word,
+}
+
+// Synthesizable RV32IM Out-of-Order CPU.
+// Single-issue dispatch and in-order retirement, dual out-of-order issue
+// (Lane 0: ALU/Branch/Jump/Load/Store, Lane 1: 3-stage RV32M Mul/Div pipe).
+// All memory and bus outputs are purely state-only combinational.
+@top module Top(clk: Clock(reset: sync)) {
+  // Instruction fetch interface
+  output pc(Dynamic(clk)): Word;
+  input  fetch_valid(Dynamic(clk));
+  input  insn(Dynamic(clk)): Word;
+  output fetch_ready(Dynamic(clk));
+
+  // External byte-addressed data memory bus (aligned and unaligned)
+  output dmem_re(Dynamic(clk));
+  output dmem_raddr(Dynamic(clk)): Word;
+  input  dmem_rdata(Dynamic(clk)): Word;
+  output dmem_we(Dynamic(clk));
+  output dmem_waddr(Dynamic(clk)): Word;
+  output dmem_wdata(Dynamic(clk)): Word;
+  output dmem_wmask(Dynamic(clk)): Bits(4);
+
+  // Observability / status outputs
+  output commit(Dynamic(clk));
+  output commit_pc(Dynamic(clk)): Word;
+  output commit_rd(Dynamic(clk)): RegId;
+  output commit_data(Dynamic(clk)): Word;
+  output redirect(Dynamic(clk));
+  output halted(Dynamic(clk));
+  output dual_issue(Dynamic(clk));
+  output out_of_order(Dynamic(clk));
+} {
+  let t = Dynamic(clk);
+
+  // Core PC, halt state, and ROB pointers
+  reg next_pc(t): Word = 0;
+  reg halted_reg(t) = 0;
+  reg head(t): Tag = 0;
+  reg tail(t): Tag = 0;
+  reg count(t): Int(clog2(Depth + 1)) = 0;
+
+  // ROB storage in Structure-of-Arrays (SoA) layout (every element <= 32 bits)
+  reg rob_pc(t): Array(Word, Depth) = 0;
+  reg rob_op(t): Array(OpCode, Depth) = 0;
+  reg destinations(t): Array(RegId, Depth) = 0;
+  reg offsets(t): Array(Word, Depth) = 0;
+  // Holds predicted next_pc before execute; overwritten with actual_next_pc
+  // (for branches/jumps) or 32-bit byte store_addr (for stores) at execute.
+  reg pred_pc(t): Array(Word, Depth) = 0;
+  reg result(t): Array(Word, Depth) = 0;
+  reg waiting(t): Bits(Depth) = 0;
+  reg done(t): Array(Bits(1), Depth) = 0;
+  reg mispred(t): Array(Bits(1), Depth) = 0;
+  reg br_taken(t): Array(Bits(1), Depth) = 0;
+  reg is_ras_pop(t): Array(Bits(1), Depth) = 0;
+  reg rob_is_load(t): Bits(Depth) = 0;
+  reg rob_is_mul(t): Bits(Depth) = 0;
+  reg rob_is_imm(t): Array(Bits(1), Depth) = 0;
+
+  // Branch & jump predictors:
+  // - 64-entry 2-bit saturating BHT stored as two 64-bit bitmasks
+  //   (MSB inverted so all-0 reset = 2#2 weakly taken)
+  // - 8-entry Return Address Stack (RAS) with architectural checkpoint
+  // - 16-entry indirect BTB (iBTB) for non-return JALR targets
+  reg bht_msb(t): Array(Bits(1), 64) = 0;
+  reg bht_lsb(t): Array(Bits(1), 64) = 0;
+  reg ras(t): Array(Word, 8) = 0;
+  reg ras_sp(t): Int(3) = 0;
+  reg arch_ras_sp(t): Int(3) = 0;
+  reg ibtb(t): Array(Word, 16) = 0;
+
+  // Architectural register file and register rename table
+  mod rf = RegFile(Word, 32, 2, true, clk);
+  reg busy(t): Array(Bits(1), 32) = 0;
+  reg rename(t): Array(Tag, 32) = 0;
+
+  // Combinational RV32IM decoder (only feeds sequential dispatch)
+  mod dec = Decode(clk);
+  assign dec.insn = insn;
+
+  // Retirement head signals (purely state-only)
+  logic oldest_pc(t): Word = rob_pc.select(head);
+  logic oldest_op(t): OpCode = rob_op.select(head);
+  logic retiring_rd(t): RegId = destinations.select(head);
+  logic value(t): Word = result.select(head);
+  logic oldest_target(t): Word = pred_pc.select(head);
+  logic retire(t) = (count != 0.toInt(clog2(Depth + 1))) && done.select(head);
+  logic flush(t) = retire && mispred.select(head);
+  logic halt_retire(t) = retire && (oldest_op == OP_HALT.toInt(6));
+  logic clear_rob(t) = flush || halt_retire;
+  logic oldest_is_branch(t) = (oldest_op >= OP_BEQ.toInt(6)) && (oldest_op <= OP_BGEU.toInt(6));
+  logic oldest_is_store(t) = (oldest_op >= OP_SB.toInt(6)) && (oldest_op <= OP_SW.toInt(6));
+
+  logic room(t) = (count < Depth.toInt(clog2(Depth + 1))) && (!clear_rob) && (!halted_reg);
+  logic dispatch(t) = fetch_valid && room;
+
+  // Dispatch-stage branch/jump prediction (lazily reads predictors only for control ops)
+  logic disp_pc_plus4(t): Word = next_pc + 4#32;
+  logic disp_pred_pc(t): Word =
+    if dec.is_jal {
+      next_pc + dec.imm
+    } else if dec.is_jalr {
+      if dec.ras_pop { ras.select(ras_sp - 1#3) } else { ibtb.select(next_pc{5:2}.asInt()) }
+    } else if dec.is_branch {
+      if !bht_msb.select(next_pc{7:2}.asInt()) { next_pc + dec.imm } else { disp_pc_plus4 }
+    } else {
+      disp_pc_plus4
+    };
+
+  // Retirement-stage BHT and RAS update computation
+  logic ret_bht_idx(t): Int(6) = oldest_pc{7:2}.asInt();
+  logic ret_bht_cnt(t): Int(2) = ((!bht_msb.select(ret_bht_idx)) ## bht_lsb.select(ret_bht_idx)).asInt();
+  logic ret_taken(t) = br_taken.select(head);
+  logic ret_bht_next(t): Int(2) =
+    if ret_taken {
+      if ret_bht_cnt == 3#2 { 3#2 } else { ret_bht_cnt + 1#2 }
+    } else {
+      if ret_bht_cnt == 0#2 { 0#2 } else { ret_bht_cnt - 1#2 }
+    };
+  logic ret_is_ras_push(t) =
+    retire &&
+    ((oldest_op == OP_JAL.toInt(6)) || (oldest_op == OP_JALR.toInt(6))) &&
+    ((retiring_rd == 1#5) || (retiring_rd == 5#5));
+  logic ret_is_ras_pop(t) = retire && is_ras_pop.select(head);
+  logic next_arch_sp(t): Int(3) =
+    if ret_is_ras_push {
+      arch_ras_sp + 1#3
+    } else if ret_is_ras_pop {
+      arch_ras_sp - 1#3
+    } else {
+      arch_ras_sp
+    };
+
+  // Store retirement outputs (purely state-only)
+  logic store_mask(t): Bits(4) =
+    if oldest_op == OP_SW.toInt(6) {
+      "1111"
+    } else if oldest_op == OP_SH.toInt(6) {
+      "0011"
+    } else if oldest_op == OP_SB.toInt(6) {
+      "0001"
+    } else {
+      "0000"
+    };
+
+  assign {
+    pc          = next_pc;
+    fetch_ready = room;
+    dmem_we     = retire && oldest_is_store;
+    dmem_waddr  = if retire && oldest_is_store { oldest_target } else { 0#32 };
+    dmem_wdata  = if retire && oldest_is_store { value } else { 0#32 };
+    dmem_wmask  = if retire && oldest_is_store { store_mask } else { "0000" };
+    commit      = retire;
+    commit_pc   = oldest_pc;
+    commit_rd   = retiring_rd;
+    commit_data = value;
+    redirect    = flush;
+    halted      = halted_reg;
+  }
+
+  // Core sequential state: PC, ROB pointers, rename, predictors, halt latch
+  seq clk {
+    assert(count <= Depth.toInt(clog2(Depth + 1)), "ROB overflow");
+
+    if halt_retire {
+      halted_reg = 1;
+    };
+
+    if retire && oldest_is_branch {
+      bht_msb.write(ret_bht_idx, !(ret_bht_next{1}));
+      bht_lsb.write(ret_bht_idx, ret_bht_next{0});
+    };
+
+    if retire && (oldest_op == OP_JALR.toInt(6)) && (!is_ras_pop.select(head)) {
+      ibtb.write(oldest_pc{5:2}.asInt(), oldest_target);
+    };
+
+    arch_ras_sp = next_arch_sp;
+
+    if clear_rob {
+      if flush {
+        next_pc = oldest_target;
+        ras_sp = next_arch_sp;
+        if ret_is_ras_push {
+          ras.write(arch_ras_sp, oldest_pc + 4#32);
+        };
+      };
+      head = 0.toInt(clog2(Depth));
+      tail = 0.toInt(clog2(Depth));
+      count = 0.toInt(clog2(Depth + 1));
+    } else {
+      if dispatch {
+        next_pc = disp_pred_pc;
+        tail = tail + 1.toInt(clog2(Depth));
+        rob_pc.write(tail, next_pc);
+        rob_op.write(tail, dec.op);
+        destinations.write(tail, dec.rd);
+        offsets.write(tail, dec.imm);
+        is_ras_pop.write(tail, dec.ras_pop);
+        rob_is_load = (rob_is_load & (~tail.oneHot(Depth))) | (if dec.is_load { tail.oneHot(Depth) } else { 0#Depth });
+        rob_is_mul = (rob_is_mul & (~tail.oneHot(Depth))) | (if dec.is_mul { tail.oneHot(Depth) } else { 0#Depth });
+        rob_is_imm.write(tail, dec.is_imm);
+        if dec.ras_push {
+          ras.write(ras_sp, disp_pc_plus4);
+          ras_sp = ras_sp + 1#3;
+        } else if dec.ras_pop {
+          ras_sp = ras_sp - 1#3;
+        };
+      };
+      if retire {
+        head = head + 1.toInt(clog2(Depth));
+      };
+      count = count + dispatch.zextend(clog2(Depth + 1)).asInt() - retire.zextend(clog2(Depth + 1)).asInt();
+    };
+
+    if dispatch && (dec.rd != 0#5) {
+      rename.write(dec.rd, tail);
+    };
+  }
+
+  // Register rename busy bits (younger rename wins over same-cycle retirement)
+  for r in 0..32 {
+    seq clk {
+      if clear_rob {
+        busy[r] = 0;
+      } else if dispatch && (dec.rd == r.toInt(5)) && (dec.rd != 0#5) {
+        busy[r] = 1;
+      } else if retire && (retiring_rd == r.toInt(5)) && (rename[r] == head) {
+        busy[r] = 0;
+      };
+    }
+  }
+
+  // Source operand tracking with execute-time broadcast capture (Tomasulo reservation station)
+  logic source(t): Array(RegId, 2);
+  assign source[0] = dec.rs1;
+  assign source[1] = dec.rs2;
+  assign rf.we = retire && (retiring_rd != 0#5);
+  assign rf.wa = retiring_rd;
+  assign rf.wd = value;
+
+  reg pending(t): Array(Bits(Depth), 2) = 0;
+  reg producer(t): Array(Array(Tag, Depth), 2) = 0;
+  reg saved(t): Array(Array(Word, Depth), 2) = 0;
+
+  // Dual oldest-first issue arbiters (purely state-only, 16-bit bitwise parallel wakeup)
+  mod alu = AgeArbiter(Depth, clk);
+  mod mul = AgeArbiter(Depth, clk);
+  assign alu.head = head;
+  assign mul.head = head;
+
+  logic ready_mask(t): Bits(Depth) =
+    if clear_rob { 0#Depth } else { waiting & (~pending[0]) & (~pending[1]) };
+  logic load_ok(t): Bits(Depth) = (~rob_is_load) | head.oneHot(Depth);
+  assign alu.request = ready_mask & (~rob_is_mul) & load_ok;
+  assign mul.request = ready_mask & rob_is_mul;
+
+  assign dual_issue = alu.valid && mul.valid;
+  assign out_of_order =
+    (alu.valid && (alu.index != head) && (!done.select(head))) ||
+    (mul.valid && (mul.index != head) && (!done.select(head)));
+
+  // Direct operand reads for Lane 0 and Lane 1 (all ready operands already captured in `saved`)
+  logic a(t): Word = saved[0].select(alu.index);
+  logic b(t): Word = saved[1].select(alu.index);
+  logic ma(t): Word = saved[0].select(mul.index);
+  logic mb(t): Word = saved[1].select(mul.index);
+
+  // Lane 1: 3-stage RV32M Multiply / Divide / Remainder pipeline
+  // Shares one 32x32->64 multiplier across MUL, MULH, MULHSU, MULHU.
+  logic mul_op(t): OpCode = rob_op.select(mul.index);
+  logic safe_mb(t): Word = if mb == 0#32 { 1#32 } else { mb };
+  logic mul_a_signed(t) = (mul_op == OP_MULH.toInt(6)) || (mul_op == OP_MULHSU.toInt(6));
+  logic mul_b_signed(t) = mul_op == OP_MULH.toInt(6);
+  logic mul_a_64(t): Int(64) = if mul_a_signed { ma.sextend(64) } else { ma.zextend(64) };
+  logic mul_b_64(t): Int(64) = if mul_b_signed { mb.sextend(64) } else { mb.zextend(64) };
+  logic mul_prod(t): Int(64) = mul_a_64 * mul_b_64;
+  logic mul_val(t): Word = if mul.valid {
+    case mul_op {
+      OP_MUL.toInt(6)    => mul_prod{31:0}.asInt(),
+      OP_MULH.toInt(6)   => mul_prod{63:32}.asInt(),
+      OP_MULHSU.toInt(6) => mul_prod{63:32}.asInt(),
+      OP_MULHU.toInt(6)  => mul_prod{63:32}.asInt(),
+      OP_DIV.toInt(6)    => if mb == 0#32 { 0xFFFFFFFF#32 } else { ma.sdiv(safe_mb) },
+      OP_DIVU.toInt(6)   => if mb == 0#32 { 0xFFFFFFFF#32 } else { ma / safe_mb },
+      OP_REM.toInt(6)    => if mb == 0#32 { ma } else { ma.srem(safe_mb) },
+      OP_REMU.toInt(6)   => if mb == 0#32 { ma } else { ma % safe_mb },
+      _                  => 0#32,
+    }
+  } else {
+    0#32
+  };
+
+  mod pipe = FlushPipe(Product, 3, clk);
+  assign pipe.flush = clear_rob;
+  assign pipe.valid = mul.valid;
+  assign pipe.payload = .{
+    tag: mul.index,
+    value: mul_val,
+  };
+
+  // Lane 0: ALU, Branches, Jumps, Loads, Store-address/data capture
+  logic inst_pc(t): Word = rob_pc.select(alu.index);
+  logic inst_op(t): OpCode = rob_op.select(alu.index);
+  logic old_pred_pc(t): Word = pred_pc.select(alu.index);
+  logic offset(t): Word = offsets.select(alu.index);
+
+  logic inst_is_imm_alu(t) = rob_is_imm.select(alu.index);
+  logic inst_is_branch(t) = (inst_op >= OP_BEQ.toInt(6)) && (inst_op <= OP_BGEU.toInt(6));
+  logic inst_is_load(t) = |(rob_is_load & alu.grant);
+  logic inst_is_store(t) = (inst_op >= OP_SB.toInt(6)) && (inst_op <= OP_SW.toInt(6));
+  logic inst_is_ctrl(t) = (inst_op == OP_JAL.toInt(6)) || (inst_op == OP_JALR.toInt(6)) || inst_is_branch;
+
+  logic rhs(t): Word = if inst_is_imm_alu { offset } else { b };
+  logic shamt(t): Int(5) = rhs{4:0}.asInt();
+  logic eff_addr(t): Word = a + offset;
+  logic pc_plus4(t): Word = inst_pc + 4#32;
+
+  // External load bus outputs (purely state-only)
+  assign dmem_re = alu.valid && inst_is_load;
+  assign dmem_raddr = if alu.valid && inst_is_load { eff_addr } else { 0#32 };
+
+  // Branchless 3-comparator RV32I branch unit: op{2:1} selects == / <s / <u, op{0} inverts.
+  logic br_op2(t) = inst_op{2};
+  logic br_op1(t) = inst_op{1};
+  logic br_base(t) =
+    if !br_op2 { a == b }
+    else if !br_op1 { a.slt(b) }
+    else { a < b };
+  logic br_cond(t) = inst_is_branch && (br_base ^ inst_op{0});
+
+  logic actual_next_pc(t): Word =
+    if inst_op == OP_JAL.toInt(6) {
+      inst_pc + offset
+    } else if inst_op == OP_JALR.toInt(6) {
+      eff_addr & 0xFFFFFFFE#32
+    } else if br_cond {
+      inst_pc + offset
+    } else {
+      pc_plus4
+    };
+
+  logic slot_mispred(t) = inst_is_ctrl && (actual_next_pc != old_pred_pc);
+  logic new_pred_pc(t): Word = if inst_is_store { eff_addr } else { actual_next_pc };
+
+  logic computed(t): Word = case inst_op {
+    OP_ADD.toInt(6)   => a + rhs,
+    OP_SUB.toInt(6)   => a - b,
+    OP_SLL.toInt(6)   => a << shamt,
+    OP_SLT.toInt(6)   => if a.slt(rhs) { 1#32 } else { 0#32 },
+    OP_SLTU.toInt(6)  => if a < rhs { 1#32 } else { 0#32 },
+    OP_XOR.toInt(6)   => a ^ rhs,
+    OP_SRL.toInt(6)   => a >> shamt,
+    OP_SRA.toInt(6)   => a >>> shamt,
+    OP_OR.toInt(6)    => a | rhs,
+    OP_AND.toInt(6)   => a & rhs,
+    OP_LUI.toInt(6)   => offset,
+    OP_AUIPC.toInt(6) => inst_pc + offset,
+    OP_JAL.toInt(6)   => pc_plus4,
+    OP_JALR.toInt(6)  => pc_plus4,
+    OP_LB.toInt(6)    => dmem_rdata{7:0}.asInt().sextend(32),
+    OP_LH.toInt(6)    => dmem_rdata{15:0}.asInt().sextend(32),
+    OP_LW.toInt(6)    => dmem_rdata,
+    OP_LBU.toInt(6)   => dmem_rdata{7:0}.asInt().zextend(32),
+    OP_LHU.toInt(6)   => dmem_rdata{15:0}.asInt().zextend(32),
+    OP_SB.toInt(6)    => b,
+    OP_SH.toInt(6)    => b,
+    OP_SW.toInt(6)    => b,
+    _                 => 0#32,
+  };
+
+  // Broadcast-capture operand update (dispatch + Lane 0/Lane 1 execute writeback)
+  logic alu_wb(t) = alu.valid && (destinations.select(alu.index) != 0#5);
+  logic mul_wb(t) = pipe.ready;
+
+  for s in 0..2 {
+    logic tag(t): Tag = rename.select(source[s]);
+    logic bypass(t) = retire && (retiring_rd != 0#5) && (source[s] == retiring_rd);
+    logic from_rob(t) = busy.select(source[s]) && (!(bypass && (tag == head)));
+    logic hit_done(t) = done.select(tag);
+    logic hit_alu(t)  = alu_wb && (tag == alu.index);
+    logic hit_mul(t)  = mul_wb && (tag == pipe.result.tag);
+    logic disp_pending(t) = from_rob && (!hit_done) && (!hit_alu) && (!hit_mul);
+    logic disp_val(t): Word =
+      if !from_rob {
+        rf.rd[s]
+      } else if hit_done {
+        result.select(tag)
+      } else if hit_alu {
+        computed
+      } else if hit_mul {
+        pipe.result.value
+      } else {
+        0#32
+      };
+    assign rf.ra[s] = source[s];
+    for i in 0..Depth {
+      seq clk {
+        if clear_rob {
+          pending[s]{i} = 0;
+        } else if dispatch && (tail == i.toInt(clog2(Depth))) {
+          pending[s]{i} = disp_pending;
+          producer[s][i] = tag;
+          saved[s][i] = disp_val;
+        } else if alu_wb && (pending[s]{i}) && (producer[s][i] == alu.index) {
+          pending[s]{i} = 0;
+          saved[s][i] = computed;
+        } else if mul_wb && (pending[s]{i}) && (producer[s][i] == pipe.result.tag) {
+          pending[s]{i} = 0;
+          saved[s][i] = pipe.result.value;
+        };
+      }
+    }
+  }
+
+  // Per-slot ROB execution & writeback state
+  for i in 0..Depth {
+    logic allocated(t) = dispatch && (tail == i.toInt(clog2(Depth)));
+    logic product_ready(t) = pipe.ready && (pipe.result.tag == i.toInt(clog2(Depth)));
+    seq clk {
+      if clear_rob {
+        waiting{i} = 0;
+        done[i] = 0;
+        mispred[i] = 0;
+        br_taken[i] = 0;
+      } else if allocated {
+        waiting{i} = 1;
+        done[i] = 0;
+        mispred[i] = 0;
+        br_taken[i] = 0;
+        pred_pc[i] = disp_pred_pc;
+      } else {
+        if (alu.grant{i} || mul.grant{i}) {
+          waiting{i} = 0;
+        };
+        if (alu.grant{i}) {
+          result[i] = computed;
+          mispred[i] = slot_mispred;
+          br_taken[i] = br_cond;
+          pred_pc[i] = new_pred_pc;
+          done[i] = 1;
+        } else if product_ready {
+          result[i] = pipe.result.value;
+          done[i] = 1;
+        };
+      };
+    }
+  }
+}

@@ -9,12 +9,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use neo_ir::{BinaryOp, Expr, LValue, Stmt, UnaryOp};
+use neo_ir::{BinaryOp, Expr, LValue, SignalKind, Stmt, UnaryOp};
 
 use crate::analysis::{CombNode, collect_expr_sigs, collect_stmt_sig_io};
 use crate::flatten::{FlatDesign, FlatSigId};
 use crate::patterns::{match_priority_encode, match_strided_select};
-use crate::seq_opt::{IndexedAction, IndexedExpr, IndexedGuard, WireDefs};
+use crate::seq_opt::{IndexedAction, IndexedExpr, IndexedGuard, IndexedStmt, WireDefs};
 
 /// A slot-parameterized combinational expression over loop index `i` (`0 <= i < count`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,26 +97,38 @@ pub fn find_sparse_comb_loops(
     let mut writer_counts: HashMap<FlatSigId, usize> = HashMap::new();
     let mut bit_assign_nodes: HashMap<FlatSigId, Vec<(u32, usize, CombNode, &Expr)>> =
         HashMap::new();
+    let mut whole_read_sigs: HashSet<FlatSigId> = HashSet::new();
 
     for (pos, &node) in nodes.iter().enumerate() {
-        let CombNode::Assign(ai) = node else {
-            continue;
-        };
-        let a = &flat.assigns[ai];
-        let sig = FlatSigId(a.lhs.signal().0);
-        *writer_counts.entry(sig).or_insert(0) += 1;
-        match a.lhs {
-            LValue::Whole { .. } => {
-                whole_defs.insert(sig, (pos, &a.rhs));
+        match node {
+            CombNode::Assign(ai) => {
+                let a = &flat.assigns[ai];
+                collect_non_single_bit_reads(&a.rhs, &mut whole_read_sigs);
+                let sig = FlatSigId(a.lhs.signal().0);
+                *writer_counts.entry(sig).or_insert(0) += 1;
+                match a.lhs {
+                    LValue::Whole { .. } => {
+                        whole_defs.insert(sig, (pos, &a.rhs));
+                    }
+                    LValue::Slice { lo, width: 1, .. } => {
+                        bit_defs.insert((sig, lo), (pos, &a.rhs));
+                        bit_assign_nodes
+                            .entry(sig)
+                            .or_default()
+                            .push((lo, pos, node, &a.rhs));
+                    }
+                    _ => {}
+                }
             }
-            LValue::Slice { lo, width: 1, .. } => {
-                bit_defs.insert((sig, lo), (pos, &a.rhs));
-                bit_assign_nodes
-                    .entry(sig)
-                    .or_default()
-                    .push((lo, pos, node, &a.rhs));
+            CombNode::CombBlock(bi) => {
+                let mut w = HashSet::new();
+                collect_stmt_sig_io(&flat.comb_blocks[bi].stmts, &mut w, &mut whole_read_sigs);
             }
-            _ => {}
+            CombNode::MemoryRead { memory, .. } => {
+                if !flat.memories[memory].synchronous {
+                    whole_read_sigs.insert(flat.memories[memory].raddr);
+                }
+            }
         }
     }
     // Only keep single-writer whole definitions for inlining.
@@ -147,12 +159,13 @@ pub fn find_sparse_comb_loops(
         // with N >= 4 bits (skip small 2-3 bit masks where straight-line is already tiny).
         let entries = &bit_assign_nodes[&dst_sig];
         let n = entries.len();
-        if n < 4 || n > 64 || writer_counts.get(&dst_sig) != Some(&n) {
+        if !(4..=64).contains(&n) || writer_counts.get(&dst_sig) != Some(&n) {
             continue;
         }
-        // Only target signals that are externally needed (e.g. `c_alu_request`, `c_mul_request`),
-        // not intermediate wires like `w_ready` which will be inlined into their consumers!
-        if !external_live.contains(&dst_sig) {
+        // Target signals that are either externally live (ports / cached state wires) OR read as
+        // a whole/multi-bit mask by another node in `nodes` (e.g. local `w_alu_request` feeding an
+        // `AgeArbiter`), skipping purely bit-by-bit intermediates like `w_ready` which inline!
+        if !external_live.contains(&dst_sig) && !whole_read_sigs.contains(&dst_sig) {
             continue;
         }
         let mut sorted_entries = entries.clone();
@@ -332,14 +345,28 @@ pub fn find_sparse_comb_loops(
             }
         }
 
-        // Ensure `emit_at_index` is valid and all signals read by this loop are written BEFORE `emit_at_index`.
+        // Ensure `emit_at_index` is valid: all signals read by this loop are written BEFORE
+        // `emit_at_index`, and no remaining consumer of any target appears at/before `emit_at_index`.
+        let target_sigs: HashSet<FlatSigId> = targets.iter().map(|t| t.dst_sig).collect();
         let all_reads_ready = nodes.iter().enumerate().all(|(pos, &node)| {
-            if absorbed_nodes.contains(&node) || pos < emit_at_index {
+            if absorbed_nodes.contains(&node) {
                 return true;
             }
-            let mut ws = Vec::new();
-            collect_comb_node_written(node, flat, &mut ws);
-            ws.iter().all(|s| !loop_reads.contains(s))
+            if pos >= emit_at_index {
+                let mut ws = Vec::new();
+                collect_comb_node_written(node, flat, &mut ws);
+                if ws.iter().any(|s| loop_reads.contains(s)) {
+                    return false;
+                }
+            }
+            if pos <= emit_at_index {
+                let mut rs = HashSet::new();
+                collect_comb_node_read_sigs(node, flat, &mut rs);
+                if rs.iter().any(|s| target_sigs.contains(s)) {
+                    return false;
+                }
+            }
+            true
         });
         if all_reads_ready {
             loops.push(SparseCombLoop {
@@ -356,6 +383,57 @@ pub fn find_sparse_comb_loops(
         }
     }
     loops
+}
+
+fn collect_non_single_bit_reads(expr: &Expr, out: &mut HashSet<FlatSigId>) {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Const(_) => {}
+            Expr::Signal { id, .. } => {
+                out.insert(FlatSigId(id.0));
+            }
+            Expr::Slice { operand, hi, lo } => {
+                if hi == lo && matches!(operand.as_ref(), Expr::Signal { .. }) {
+                    // Single-bit slice read of a signal: skip so bit-by-bit intermediates
+                    // like `w_ready[i]` are inlined rather than treated as bitmask targets.
+                } else {
+                    stack.push(operand);
+                }
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            Expr::Concat { parts, .. } => {
+                for p in parts {
+                    stack.push(p);
+                }
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(cond);
+                stack.push(then_val);
+                stack.push(else_val);
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.push(index);
+                for el in elements {
+                    stack.push(el);
+                }
+            }
+        }
+    }
 }
 
 fn inline_local_expr(
@@ -708,10 +786,10 @@ fn collect_comb_node_read_sigs(node: CombNode, flat: &FlatDesign, out: &mut Hash
 pub struct PreSeqGuardPlan {
     /// Local signals that are dead (zero remaining uses after `seq_opt` expansion) and can be skipped.
     pub dead_sigs: HashSet<FlatSigId>,
-    /// Optional 1-bit guard signal `g` for each `CombNode` in `pre_seq_comb_nodes`.
-    /// When `g == 0`, either the node's outputs are never read, or they are provably `0`
+    /// Ordered stack of guard signals `[g0, g1, ...]` for each `CombNode` in `pre_seq_comb_nodes`.
+    /// When any `gi == 0`, either the node's outputs are never read, or they are provably `0`
     /// (matching their zero-initialization).
-    pub node_guard: HashMap<CombNode, FlatSigId>,
+    pub node_guards: HashMap<CombNode, Vec<FlatSigId>>,
 }
 
 /// Computes dead local wires and sound 1-bit execution guards for `pre_seq_comb_nodes`.
@@ -797,13 +875,50 @@ pub fn plan_pre_seq_guards(
         }
     }
 
+    // Collect single-writer whole-wire aliases across `flat.assigns` (including state-only comb
+    // wires like `c_alu_grant = w_alu__pick`) so `zero_when_guard_false` propagates across them!
+    let mut flat_writer_counts: HashMap<FlatSigId, usize> = HashMap::new();
+    for a in &flat.assigns {
+        *flat_writer_counts
+            .entry(FlatSigId(a.lhs.signal().0))
+            .or_insert(0) += 1;
+    }
+    for cb in &flat.comb_blocks {
+        let mut ws = HashSet::new();
+        let mut rs = HashSet::new();
+        collect_stmt_sig_io(&cb.stmts, &mut ws, &mut rs);
+        for s in ws {
+            *flat_writer_counts.entry(s).or_insert(0) += 1;
+        }
+    }
+    let mut wire_aliases: Vec<(FlatSigId, FlatSigId)> = Vec::new();
+    for a in &flat.assigns {
+        if let LValue::Whole { signal } = a.lhs
+            && let Expr::Signal { id, .. } = &a.rhs
+            && flat_writer_counts.get(&FlatSigId(signal.0)) == Some(&1)
+        {
+            wire_aliases.push((FlatSigId(signal.0), FlatSigId(id.0)));
+        }
+    }
+
     // Forward zero-propagation: for each candidate guard `g` with `g = red_or(x)`, find all signals
-    // in `pre_nodes` provably equal to 0 whenever `g == 0`!
+    // provably equal to 0 whenever `g == 0`!
     let mut zero_when_guard_false: HashMap<FlatSigId, HashSet<FlatSigId>> = HashMap::new();
     for (&src_sig, &g) in &red_or_of {
         let mut zeros: HashSet<FlatSigId> = HashSet::new();
         zeros.insert(g);
         zeros.insert(src_sig);
+        loop {
+            let mut changed = false;
+            for &(dst, src) in &wire_aliases {
+                if zeros.contains(&src) && zeros.insert(dst) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         for &node in pre_nodes {
             match node {
                 CombNode::Assign(ai) => {
@@ -811,9 +926,9 @@ pub fn plan_pre_seq_guards(
                     let dst = FlatSigId(a.lhs.signal().0);
                     if expr_is_zero_when(&a.rhs, &zeros) {
                         // Only mark `dst` zero if all writers of `dst` in `pre_nodes` are zero.
-                        if matches!(a.lhs, LValue::Whole { .. }) {
-                            zeros.insert(dst);
-                        } else if all_pre_writers_zero(pre_nodes, dst, &zeros, flat) {
+                        if matches!(a.lhs, LValue::Whole { .. })
+                            || all_pre_writers_zero(pre_nodes, dst, &zeros, flat)
+                        {
                             zeros.insert(dst);
                         }
                     }
@@ -863,7 +978,7 @@ pub fn plan_pre_seq_guards(
     //    - dead local signals (no uses at all!)
     //    - effective guard intersection per signal/node!
     let mut dead_sigs: HashSet<FlatSigId> = HashSet::new();
-    let mut node_guard: HashMap<CombNode, FlatSigId> = HashMap::new();
+    let mut node_guards: HashMap<CombNode, Vec<FlatSigId>> = HashMap::new();
 
     // Compute the latest definition position of every signal in `pre_nodes` so we NEVER guard a
     // node by a signal `g` that is defined at or AFTER that node!
@@ -897,9 +1012,11 @@ pub fn plan_pre_seq_guards(
         for &s in &ws {
             if let Some(sites) = use_guards.get(&s) {
                 for gs in sites {
+                    let mut enriched = gs.clone();
+                    enrich_guards(&mut enriched);
                     common = Some(match common {
-                        None => gs.clone(),
-                        Some(prev) => prev.intersection(gs).copied().collect(),
+                        None => enriched,
+                        Some(prev) => prev.intersection(&enriched).copied().collect(),
                     });
                 }
             }
@@ -912,45 +1029,129 @@ pub fn plan_pre_seq_guards(
                 eff_guards.insert(g);
             }
         }
-        // Filter out any guard `g` that is NOT available strictly before `pos` (or is written by this node).
-        eff_guards.retain(|g| {
+        // Filter out any guard `g` that is NOT available strictly before `pos`, is wider than 64 bits,
+        // or is written by this node.
+        let is_valid_guard = |g: &FlatSigId| {
             !ws.contains(g)
+                && flat.signal(*g).width <= 64
                 && match sig_def_pos.get(g) {
                     Some(&gpos) => gpos < pos,
                     None => true, // cached state wire / port / reg: already available before pre_nodes!
                 }
-        });
+        };
+        eff_guards.retain(is_valid_guard);
         enrich_guards(&mut eff_guards);
-        eff_guards.retain(|g| {
-            !ws.contains(g)
-                && match sig_def_pos.get(g) {
-                    Some(&gpos) => gpos < pos,
-                    None => true,
-                }
-        });
+        eff_guards.retain(is_valid_guard);
 
-        // Pick one canonical guard for this node (preferring `w_dispatch` / `c_alu_valid` / `c_mul_valid`,
-        // i.e. lowest `FlatSigId` among `cand_guards`, else lowest `FlatSigId`).
+        // Build a minimal, deterministically-ordered nested guard stack from `eff_guards`:
+        // drop components implied by a combined guard (e.g. drop `a, b` if `g = a & b` is present,
+        // and drop `src` if `g = red_or(src)` is present).
         if !eff_guards.is_empty() {
-            let chosen = eff_guards
-                .iter()
-                .copied()
-                .min_by_key(|g| (!cand_guards.contains(g), g.0))
-                .unwrap();
-            node_guard.insert(node, chosen);
+            let mut pruned = eff_guards.clone();
+            for &(g, l, r) in &bitand_aliases {
+                if pruned.contains(&g) {
+                    pruned.remove(&l);
+                    pruned.remove(&r);
+                }
+            }
+            for (&src, &g) in &red_or_of {
+                if pruned.contains(&g) {
+                    pruned.remove(&src);
+                    for &(dst, asrc) in &wire_aliases {
+                        if asrc == src {
+                            pruned.remove(&dst);
+                        }
+                    }
+                }
+            }
+            let mut ordered: Vec<FlatSigId> = pruned.into_iter().collect();
+            ordered.sort_by_key(|g| {
+                let def_ord = sig_def_pos.get(g).map(|&p| p + 1).unwrap_or(0);
+                (def_ord, !cand_guards.contains(g), g.0)
+            });
+            // Cap nesting depth at 3 (keeping outermost + most specific) to avoid over-nesting.
+            if ordered.len() > 3 {
+                let last = ordered[ordered.len() - 1];
+                ordered.truncate(2);
+                ordered.push(last);
+            }
+            // Mark every chosen guard as used under its enclosing prefix so it is never pruned dead.
+            let mut prefix = HashSet::new();
+            for &g in &ordered {
+                use_guards.entry(g).or_default().push(prefix.clone());
+                prefix.insert(g);
+            }
+            node_guards.insert(node, ordered);
         }
 
-        // Propagate `eff_guards` back to all signals read by this node!
-        let mut reads = HashSet::new();
-        collect_comb_node_read_sigs(node, flat, &mut reads);
-        for r in reads {
-            use_guards.entry(r).or_default().push(eff_guards.clone());
+        // Propagate `eff_guards` back to all signals read by this node (respecting `Expr::Mux`
+        // short-circuiting so `cond ? then_val : else_val` guards `then_val` by `cond`!).
+        match node {
+            CombNode::Assign(ai) => {
+                collect_expr_guarded_reads(&flat.assigns[ai].rhs, &eff_guards, &mut use_guards);
+            }
+            _ => {
+                let mut reads = HashSet::new();
+                collect_comb_node_read_sigs(node, flat, &mut reads);
+                for r in reads {
+                    use_guards.entry(r).or_default().push(eff_guards.clone());
+                }
+            }
         }
     }
 
     PreSeqGuardPlan {
         dead_sigs,
-        node_guard,
+        node_guards,
+    }
+}
+
+fn collect_expr_guarded_reads(
+    expr: &Expr,
+    gs: &HashSet<FlatSigId>,
+    ug: &mut HashMap<FlatSigId, Vec<HashSet<FlatSigId>>>,
+) {
+    match expr {
+        Expr::Const(_) => {}
+        Expr::Signal { id, .. } => {
+            ug.entry(FlatSigId(id.0)).or_default().push(gs.clone());
+        }
+        Expr::Mux {
+            cond,
+            then_val,
+            else_val,
+            ..
+        } => {
+            collect_expr_guarded_reads(cond, gs, ug);
+            let mut then_g = gs.clone();
+            collect_positive_guard_sigs(cond, &mut then_g);
+            collect_expr_guarded_reads(then_val, &then_g, ug);
+            collect_expr_guarded_reads(else_val, gs, ug);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Slice { operand, .. }
+        | Expr::Repeat { operand, .. }
+        | Expr::ZeroExtend { operand, .. }
+        | Expr::SignExtend { operand, .. } => {
+            collect_expr_guarded_reads(operand, gs, ug);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_guarded_reads(lhs, gs, ug);
+            collect_expr_guarded_reads(rhs, gs, ug);
+        }
+        Expr::Concat { parts, .. } => {
+            for p in parts {
+                collect_expr_guarded_reads(p, gs, ug);
+            }
+        }
+        Expr::Select {
+            index, elements, ..
+        } => {
+            collect_expr_guarded_reads(index, gs, ug);
+            for el in elements {
+                collect_expr_guarded_reads(el, gs, ug);
+            }
+        }
     }
 }
 
@@ -1233,9 +1434,39 @@ fn collect_indexed_expr_reads(
         IndexedExpr::StridedSlice { sig, .. } => {
             ug.entry(*sig).or_default().push(gs.clone());
         }
+        IndexedExpr::Unary { operand, .. } => {
+            collect_indexed_expr_reads(operand, gs, ug);
+        }
         IndexedExpr::Binary { lhs, rhs, .. } => {
             collect_indexed_expr_reads(lhs, gs, ug);
             collect_indexed_expr_reads(rhs, gs, ug);
+        }
+    }
+}
+
+fn collect_indexed_stmts_reads(
+    stmts: &[IndexedStmt],
+    gs: &HashSet<FlatSigId>,
+    ug: &mut HashMap<FlatSigId, Vec<HashSet<FlatSigId>>>,
+) {
+    for s in stmts {
+        match s {
+            IndexedStmt::Write(w) => {
+                collect_indexed_expr_reads(&w.rhs, gs, ug);
+            }
+            IndexedStmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                collect_indexed_expr_reads(cond, gs, ug);
+                let mut then_g = gs.clone();
+                if let IndexedExpr::Invariant(e) = cond {
+                    collect_positive_guard_sigs(e, &mut then_g);
+                }
+                collect_indexed_stmts_reads(then_stmts, &then_g, ug);
+                collect_indexed_stmts_reads(else_stmts, gs, ug);
+            }
         }
     }
 }
@@ -1272,7 +1503,7 @@ fn collect_action_guarded_reads(
         }
         IndexedAction::Guarded {
             guard,
-            then_writes,
+            then_stmts,
             else_actions,
             ..
         } => {
@@ -1327,12 +1558,183 @@ fn collect_action_guarded_reads(
                     }
                 }
             }
-            for w in then_writes {
-                collect_indexed_expr_reads(&w.rhs, &body_g, ug);
-            }
+            collect_indexed_stmts_reads(then_stmts, &body_g, ug);
             for ea in else_actions {
                 collect_action_guarded_reads(ea, cur_guards, ug);
             }
         }
     }
+}
+
+// ============================================================================
+// 5C: Single-Consumer Case-Arm Sinking (nested switches & per-opcode expressions)
+// ============================================================================
+
+/// Plan for sinking single-consumer local `CombNode`s directly into the specific `Stmt::Case`
+/// arm(s) that read them (e.g. decoder sub-switches and immediate unpackers inside `case opcode`).
+#[derive(Debug, Default)]
+pub struct CaseSinkPlan {
+    /// Nodes absorbed into an enclosing `Stmt::Case` arm (skip at top level).
+    pub sunk_nodes: HashSet<CombNode>,
+    /// `(case_comb_node, arm_idx) -> ordered prefix nodes` to emit at the start of that arm
+    /// (`arm_idx == items.len()` denotes the `default` arm).
+    pub arm_prefix_nodes: HashMap<(CombNode, usize), Vec<CombNode>>,
+}
+
+/// Identifies local single-writer `CombNode`s whose sole consumer is one (or up to 3 for simple
+/// `Assign`s) arm(s) of a `Stmt::Case` `CombBlock`, sinking them lazily into those arms.
+pub fn find_case_sinks(
+    nodes: &[CombNode],
+    external_uses: &HashSet<FlatSigId>,
+    skip_nodes: &HashSet<CombNode>,
+    flat: &FlatDesign,
+) -> CaseSinkPlan {
+    let mut plan = CaseSinkPlan::default();
+    let mut node_pos: HashMap<CombNode, usize> = HashMap::new();
+    let mut writer_count: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut max_write_pos: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut consumers: HashMap<FlatSigId, Vec<CombNode>> = HashMap::new();
+
+    for (pos, &node) in nodes.iter().enumerate() {
+        if skip_nodes.contains(&node) {
+            continue;
+        }
+        node_pos.insert(node, pos);
+        let mut ws = Vec::new();
+        collect_comb_node_written(node, flat, &mut ws);
+        ws.sort();
+        ws.dedup();
+        for &w in &ws {
+            *writer_count.entry(w).or_insert(0) += 1;
+            max_write_pos
+                .entry(w)
+                .and_modify(|p| *p = (*p).max(pos))
+                .or_insert(pos);
+        }
+        let mut rs = HashSet::new();
+        collect_comb_node_read_sigs(node, flat, &mut rs);
+        for r in rs {
+            consumers.entry(r).or_default().push(node);
+        }
+    }
+
+    for (pos, &node) in nodes.iter().enumerate() {
+        if skip_nodes.contains(&node) || matches!(node, CombNode::MemoryRead { .. }) {
+            continue;
+        }
+        if let CombNode::Assign(ai) = node
+            && !matches!(flat.assigns[ai].lhs, LValue::Whole { .. })
+        {
+            continue;
+        }
+        let mut ws = Vec::new();
+        collect_comb_node_written(node, flat, &mut ws);
+        ws.sort();
+        ws.dedup();
+        if ws.len() != 1 {
+            continue;
+        }
+        let w = ws[0];
+        if writer_count.get(&w) != Some(&1)
+            || external_uses.contains(&w)
+            || flat.signal(w).kind != SignalKind::Wire
+        {
+            continue;
+        }
+        let Some(cons) = consumers.get(&w) else {
+            continue;
+        };
+        if cons.len() != 1 {
+            continue;
+        }
+        let target = cons[0];
+        let Some(&target_pos) = node_pos.get(&target) else {
+            continue;
+        };
+        if pos >= target_pos {
+            continue;
+        }
+        let CombNode::CombBlock(bi) = target else {
+            continue;
+        };
+        let cb = &flat.comb_blocks[bi];
+        if cb.stmts.len() != 1 {
+            continue;
+        }
+        let Stmt::Case {
+            scrutinee,
+            items,
+            default,
+            ..
+        } = &cb.stmts[0]
+        else {
+            continue;
+        };
+        if scrutinee.width() > 64 {
+            continue;
+        }
+        // Keep 1-bit 2-arm branchless ternary fast path untouched.
+        if scrutinee.width() == 1 && items.len() == 2 && default.is_empty() {
+            continue;
+        }
+        let mut scrut_reads = HashSet::new();
+        collect_expr_sigs(scrutinee, &mut scrut_reads);
+        if scrut_reads.contains(&w) {
+            continue;
+        }
+
+        // Find which case arms read `w`.
+        let mut arms_reading_w: Vec<usize> = Vec::new();
+        for (arm_idx, item) in items.iter().enumerate() {
+            let mut aw = HashSet::new();
+            let mut ar = HashSet::new();
+            collect_stmt_sig_io(&item.stmts, &mut aw, &mut ar);
+            if ar.contains(&w) {
+                arms_reading_w.push(arm_idx);
+            }
+        }
+        if !default.is_empty() {
+            let mut aw = HashSet::new();
+            let mut ar = HashSet::new();
+            collect_stmt_sig_io(default, &mut aw, &mut ar);
+            if ar.contains(&w) {
+                arms_reading_w.push(items.len());
+            }
+        }
+        if arms_reading_w.is_empty() {
+            continue;
+        }
+        // Zero duplication for CombBlocks (sub-switches); allow up to 3 arms for simple Assigns.
+        let max_arms = match node {
+            CombNode::Assign(_) => 3,
+            CombNode::CombBlock(_) => 1,
+            CombNode::MemoryRead { .. } => 0,
+        };
+        if arms_reading_w.len() > max_arms {
+            continue;
+        }
+
+        // Soundness: ensure every signal read by `node` has no writer at or after `pos`.
+        let mut node_reads = HashSet::new();
+        collect_comb_node_read_sigs(node, flat, &mut node_reads);
+        let reads_stable = node_reads
+            .iter()
+            .all(|r| max_write_pos.get(r).is_none_or(|&wp| wp < pos));
+        if !reads_stable {
+            continue;
+        }
+
+        plan.sunk_nodes.insert(node);
+        for arm_idx in arms_reading_w {
+            plan.arm_prefix_nodes
+                .entry((target, arm_idx))
+                .or_default()
+                .push(node);
+        }
+    }
+
+    for prefix in plan.arm_prefix_nodes.values_mut() {
+        prefix.sort_by_key(|n| node_pos.get(n).copied().unwrap_or(0));
+    }
+    plan
 }

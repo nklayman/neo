@@ -4,6 +4,7 @@
     "build": "vitepress build",
     "preview": "vitepress preview",
     "build:wasm": "bash ../scripts/build-wasm.sh",
+    "build:doom": "bash ../examples/advanced/riscv_cpu/doom/build-wasm.sh",
     "generate:examples": "node ../scripts/generate-playground-examples.mjs"
   },
   "devDependencies": {

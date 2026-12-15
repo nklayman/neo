@@ -237,7 +237,7 @@ Record `.neowave` or `.vcd` traces, step forward and backward in VS Code, and vi
 
 <div class="neo-sim-footnote">
 
-Medians of 9 rotating-order trials compiled with identical `-O3 -std=c++20 -march=native -DNDEBUG` flags and verified cycle-by-cycle against Icarus or Verilator. See the [processor benchmarks](/guide/processor#benchmark-simulation-speed) for the full ROB 4–32 tables and reproduction commands.
+Medians of 9 rotating-order trials compiled with identical `-O3 -std=c++20 -march=native -DNDEBUG` flags and verified cycle-by-cycle against Icarus or Verilator. See the [processor benchmarks](/guide/processor#benchmark-simulation-speed) for the full ROB 4–32 tables and reproduction commands, or [play Doom live in your browser](/doom) running on the exact same Neo RV32IM out-of-order CPU compiled with `neo-sim` vs Verilator side by side.
 
 </div>
 

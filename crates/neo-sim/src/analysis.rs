@@ -1395,7 +1395,7 @@ fn reorder_seq_stmts_to_reduce_shadows(
     stateful_set: &HashSet<FlatSigId>,
 ) {
     let n = stmts.len();
-    if n < 2 || n > 512 {
+    if !(2..=512).contains(&n) {
         return;
     }
 
@@ -1454,11 +1454,11 @@ fn reorder_seq_stmts_to_reduce_shadows(
     // Soft WAR edges: if i < j, i writes bits that j reads (and j doesn't reach i), prefer j before i.
     // Process wider written registers first so wide BitVec shadows get priority.
     let mut war_pairs: Vec<(u32, usize, usize)> = Vec::new();
-    for i in 0..n {
-        for j in (i + 1)..n {
+    for (i, writes_i) in stmt_writes.iter().enumerate() {
+        for (j, reads_j) in stmt_reads.iter().enumerate().skip(i + 1) {
             let mut max_w = 0u32;
-            for &(sw, lw, hw) in &stmt_writes[i] {
-                for &(sr, lr, hr) in &stmt_reads[j] {
+            for &(sw, lw, hw) in writes_i {
+                for &(sr, lr, hr) in reads_j {
                     if sw == sr && lw < hr && lr < hw {
                         max_w = max_w.max(flat.signal(sw).width);
                     }

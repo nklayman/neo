@@ -1,0 +1,79 @@
+// Lowest numbered request wins. The grant is zero when idle.
+pub module Arbiter(n: UInt, clk: Clock) where n >= 1 {
+  input request(Dynamic(clk)): Bits(n);
+  output grant(Dynamic(clk)): Bits(n);
+  output index(Dynamic(clk)): Int(clog2(n));
+  output valid(Dynamic(clk));
+} {
+  assign grant = request.firstOne();
+  assign valid = |request;
+  assign index = match request.priorityEncode() {
+    Valid(i) => i.asInt(),
+    Invalid => 0.toInt(clog2(n)),
+  };
+}
+
+// Oldest-first circular ROB arbiter starting from `head`.
+pub module AgeArbiter(n: UInt, clk: Clock) where n >= 2 {
+  input head(Dynamic(clk)): Int(clog2(n));
+  input request(Dynamic(clk)): Bits(n);
+  output grant(Dynamic(clk)): Bits(n);
+  output index(Dynamic(clk)): Int(clog2(n));
+  output valid(Dynamic(clk));
+} {
+  let t = Dynamic(clk);
+  logic head_oh(t): Bits(n) = head.oneHot(n);
+  logic ge_head(t): Bits(n) = ~(head_oh.asInt() - 1#n);
+  logic upper(t): Bits(n) = request & ge_head;
+  logic pick(t): Bits(n) = if |upper { upper.firstOne() } else { request.firstOne() };
+  assign grant = pick;
+  assign valid = |pick;
+  assign index = match pick.priorityEncode() {
+    Valid(i) => i.asInt(),
+    Invalid => 0.toInt(clog2(n)),
+  };
+}
+
+// Flushing invalidates every stage on the same edge, including the input.
+pub module FlushPipe(T: LogicType, n: UInt, clk: Clock) where n >= 1, clk.hasReset {
+  input flush(Dynamic(clk));
+  input valid(Dynamic(clk));
+  input payload(Dynamic(clk)): T;
+  output ready(Dynamic(clk));
+  output result(Dynamic(clk)): T;
+} {
+  reg active(Dynamic(clk)): Bits(n) = 0;
+  reg data(Dynamic(clk)): Array(T, n) = 0;
+  assign ready = active{n-1};
+  assign result = data[n-1];
+  seq clk {
+    active = if flush { 0#n } else { (active << 1#1) | valid.zextend(n) };
+    data[0] = payload;
+    for i in 1..n {
+      data[i] = data[i-1];
+    }
+  }
+}
+
+// Multi-read, single-write register file with optional same-cycle forwarding.
+pub module RegFile(T: LogicType, n: UInt, readers: UInt, bypass: Bool, clk: Clock)
+where n >= 1, readers >= 1, clk.hasReset {
+  input ra(Dynamic(clk)): Array(Bits(clog2(n)), readers);
+  output rd(Dynamic(clk)): Array(T, readers);
+  input we(Dynamic(clk));
+  input wa(Dynamic(clk)): Bits(clog2(n));
+  input wd(Dynamic(clk)): T;
+} {
+  reg data(Dynamic(clk)): Array(T, n) = 0;
+  seq clk {
+    if we { data.write(wa, wd); };
+  }
+  for i in 0..readers {
+    if bypass {
+      logic hit(Dynamic(clk)) = we && (ra[i] == wa);
+      assign rd[i] = if hit { wd } else { data.select(ra[i]) };
+    } else {
+      assign rd[i] = data.select(ra[i]);
+    }
+  }
+}

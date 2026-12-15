@@ -52,12 +52,21 @@ jobs:
           path: ${{ env.Z3_OUT_DIR }}
           key: wasm-z3-${{ runner.os }}-z3-${{ env.Z3_VERSION }}-emsdk-${{ env.EMSDK_VERSION }}-${{ hashFiles('scripts/build-wasm-z3.sh') }}
 
-      - name: Install Ninja (on Z3 cache miss)
-        if: steps.cache-z3.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install build dependencies (Z3, libclang, Clang 22 + lld, Verilator, Freedoom, Ninja)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libz3-dev libclang-dev verilator freedoom lsb-release wget software-properties-common gnupg
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 22
+          rm -f /tmp/llvm.sh
+          sudo apt-get install -y lld-22 libc++-22-dev libc++abi-22-dev
 
       - name: Build Neo WASM bundle (compiler + LSP + Z3)
         run: ./scripts/build-wasm.sh
+
+      - name: Build RV32IM Doom WASM bundles (neo-sim + Verilator)
+        run: ./examples/advanced/riscv_cpu/doom/build-wasm.sh
 
       - name: Setup Node
         uses: actions/setup-node@v4

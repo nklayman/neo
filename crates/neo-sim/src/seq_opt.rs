@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use neo_ir::{BinaryOp, BitConst, Expr, LValue, SignalId, Stmt};
+use neo_ir::{BinaryOp, BitConst, Expr, LValue, SignalId, Stmt, UnaryOp};
 
 use crate::analysis::collect_stmt_sig_io;
 use crate::flatten::{FlatDesign, FlatSigId};
@@ -368,6 +368,12 @@ pub enum IndexedExpr {
         stride: u32,
         elem_w: u32,
     },
+    /// Unary op over an `IndexedExpr`.
+    Unary {
+        op: UnaryOp,
+        operand: Box<IndexedExpr>,
+        width: u32,
+    },
     /// Binary op over two `IndexedExpr`s.
     Binary {
         op: BinaryOp,
@@ -375,6 +381,16 @@ pub enum IndexedExpr {
         rhs: Box<IndexedExpr>,
         width: u32,
     },
+}
+
+impl IndexedExpr {
+    pub fn width(&self) -> u32 {
+        match self {
+            IndexedExpr::Invariant(e) => e.width(),
+            IndexedExpr::StridedSlice { elem_w, .. } => *elem_w,
+            IndexedExpr::Unary { width, .. } | IndexedExpr::Binary { width, .. } => *width,
+        }
+    }
 }
 
 /// A slot-parameterized slice assignment `sig[base_lo + i * stride .. +elem_w] = rhs(i)`.
@@ -385,6 +401,17 @@ pub struct IndexedWrite {
     pub stride: u32,
     pub elem_w: u32,
     pub rhs: IndexedExpr,
+}
+
+/// A slot-parameterized statement inside a lifted `IndexedAction::Guarded` body.
+#[derive(Debug, Clone)]
+pub enum IndexedStmt {
+    Write(IndexedWrite),
+    If {
+        cond: IndexedExpr,
+        then_stmts: Vec<IndexedStmt>,
+        else_stmts: Vec<IndexedStmt>,
+    },
 }
 
 /// How an indexed condition `P(i)` selects active indices `i in 0..N`.
@@ -435,11 +462,11 @@ pub enum IndexedAction {
         inv_guards: Vec<Expr>,
         idx_expr: Expr,
     },
-    /// Guarded indexed write block: `if (guard(i)) { writes(i) } else { else_actions }`.
+    /// Guarded indexed write block: `if (guard(i)) { then_stmts(i) } else { else_actions }`.
     Guarded {
         count: u32,
         guard: IndexedGuard,
-        then_writes: Vec<IndexedWrite>,
+        then_stmts: Vec<IndexedStmt>,
         /// Sub-actions executed in the `else` branch (all parameterized over the same `0..count`).
         else_actions: Vec<IndexedAction>,
     },
@@ -603,7 +630,7 @@ fn parse_parallel_if_run(
     flat: &FlatDesign,
 ) -> Option<IndexedAction> {
     let n = stmts.len();
-    if n < 2 || n > 64 {
+    if !(2..=64).contains(&n) {
         return None;
     }
 
@@ -636,17 +663,12 @@ fn parse_parallel_if_run(
     // Parse condition into an `IndexedGuard`.
     let guard = parse_indexed_guard(&conds, wire_defs, guaranteed_onehot)?;
 
-    // Reject BitmaskScan with non-empty else_actions (fallback to standard emission).
-    if matches!(guard, IndexedGuard::BitmaskScan { .. }) && !elses[0].is_empty() {
-        return None;
-    }
-
-    // Parse `then` statements: must be pure slice assignments to slot `i`.
+    // Parse `then` statements: slice assignments or nested `if` statements over slot `i`.
     let then_len = thens[0].len();
-    let mut then_writes = Vec::with_capacity(then_len);
+    let mut then_stmts = Vec::with_capacity(then_len);
     for k in 0..then_len {
         let col: Vec<&Stmt> = thens.iter().map(|t| &t[k]).collect();
-        then_writes.push(parse_indexed_write(&col, &conds, wire_defs, flat)?);
+        then_stmts.push(parse_indexed_stmt(&col, &conds, wire_defs, flat)?);
     }
 
     // Parse `else` statements (may be 0, 1, or more parallel `Stmt::If`s!).
@@ -657,27 +679,17 @@ fn parse_parallel_if_run(
         else_actions.push(parse_parallel_if_run(&col, wire_defs, guaranteed_onehot, flat)?);
     }
 
-    // Soundness check: verify that no statement in `stmts` reads a register that another slot writes
-    // (Wait: since `then_writes` and `else_actions` only touch slot `i` and all reads are either
-    // invariant or slot `i` of registers not written in this run, check that no read inside `guard`
-    // or `then_writes` or `else_actions` aliases a register written in `else_actions` unless it's
-    // the same slot `i` in `BitmaskScan` — specifically, `BitmaskScan` runs `else` BEFORE `then`!).
-    // Actually, for `if (G_0 && idx_0 == i) { A_0(i) } else { B(i) }`:
-    //   If we run `B` FIRST (skipping `idx_0` when `G_0` is true) and `A_0(idx_0)` SECOND:
-    //   Any slot `i != idx_0` only runs `B(i)` (reading/writing slot `i` only, untouched by other slots!).
-    //   Slot `idx_0` skips `B` and runs `A_0(idx_0)` (reading pre-block values!).
-    //   The ONLY requirement for running `B` then `A_0` to be 100% identical to running `0..N` is:
-    //   1) `A_0(idx_0)` does NOT read any signal written by `B` at slots `j != idx_0`!
-    //   2) `B` at slot `j` does NOT read any signal written by `B` at slots `k != j`!
-    // Both hold automatically because every read in `IndexedExpr` is either a non-written invariant
-    // or a slot-`i` slice! Let's explicitly verify no invariant read overlaps any written signal!
-    let mut all_written_sigs = HashSet::new();
-    collect_action_written_sigs_from_writes(&then_writes, &mut all_written_sigs);
+    let mut then_written_sigs = HashSet::new();
+    collect_action_written_sigs_from_stmts(&then_stmts, &mut then_written_sigs);
+    let mut all_written_sigs = then_written_sigs.clone();
     for ea in &else_actions {
         collect_action_written_sigs(ea, &mut all_written_sigs);
     }
     if guard_inv_reads_any(&guard, &all_written_sigs)
-        || writes_inv_reads_any(&then_writes, &all_written_sigs)
+        || stmts_inv_reads_any(&then_stmts, &all_written_sigs)
+        || else_actions
+            .iter()
+            .any(|ea| action_inv_reads_any(ea, &then_written_sigs))
     {
         return None;
     }
@@ -685,14 +697,26 @@ fn parse_parallel_if_run(
     Some(IndexedAction::Guarded {
         count: n as u32,
         guard,
-        then_writes,
+        then_stmts,
         else_actions,
     })
 }
 
-fn collect_action_written_sigs_from_writes(writes: &[IndexedWrite], out: &mut HashSet<FlatSigId>) {
-    for w in writes {
-        out.insert(w.sig);
+fn collect_action_written_sigs_from_stmts(stmts: &[IndexedStmt], out: &mut HashSet<FlatSigId>) {
+    for s in stmts {
+        match s {
+            IndexedStmt::Write(w) => {
+                out.insert(w.sig);
+            }
+            IndexedStmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                collect_action_written_sigs_from_stmts(then_stmts, out);
+                collect_action_written_sigs_from_stmts(else_stmts, out);
+            }
+        }
     }
 }
 
@@ -703,11 +727,11 @@ pub fn collect_action_written_sigs(action: &IndexedAction, out: &mut HashSet<Fla
             out.insert(*sig);
         }
         IndexedAction::Guarded {
-            then_writes,
+            then_stmts,
             else_actions,
             ..
         } => {
-            collect_action_written_sigs_from_writes(then_writes, out);
+            collect_action_written_sigs_from_stmts(then_stmts, out);
             for ea in else_actions {
                 collect_action_written_sigs(ea, out);
             }
@@ -745,17 +769,56 @@ fn guard_inv_reads_any(guard: &IndexedGuard, written: &HashSet<FlatSigId>) -> bo
     }
 }
 
-fn writes_inv_reads_any(writes: &[IndexedWrite], written: &HashSet<FlatSigId>) -> bool {
-    fn check_ie(ie: &IndexedExpr, written: &HashSet<FlatSigId>) -> bool {
-        match ie {
-            IndexedExpr::Invariant(e) => expr_reads_any_in(e, written),
-            IndexedExpr::StridedSlice { .. } => false,
-            IndexedExpr::Binary { lhs, rhs, .. } => {
-                check_ie(lhs, written) || check_ie(rhs, written)
-            }
+fn indexed_expr_inv_reads_any(ie: &IndexedExpr, written: &HashSet<FlatSigId>) -> bool {
+    match ie {
+        IndexedExpr::Invariant(e) => expr_reads_any_in(e, written),
+        IndexedExpr::StridedSlice { .. } => false,
+        IndexedExpr::Unary { operand, .. } => indexed_expr_inv_reads_any(operand, written),
+        IndexedExpr::Binary { lhs, rhs, .. } => {
+            indexed_expr_inv_reads_any(lhs, written) || indexed_expr_inv_reads_any(rhs, written)
         }
     }
-    writes.iter().any(|w| check_ie(&w.rhs, written))
+}
+
+fn stmts_inv_reads_any(stmts: &[IndexedStmt], written: &HashSet<FlatSigId>) -> bool {
+    stmts.iter().any(|s| match s {
+        IndexedStmt::Write(w) => indexed_expr_inv_reads_any(&w.rhs, written),
+        IndexedStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            indexed_expr_inv_reads_any(cond, written)
+                || stmts_inv_reads_any(then_stmts, written)
+                || stmts_inv_reads_any(else_stmts, written)
+        }
+    })
+}
+
+fn action_inv_reads_any(action: &IndexedAction, written: &HashSet<FlatSigId>) -> bool {
+    match action {
+        IndexedAction::BitmaskConstUpdate { .. } => false,
+        IndexedAction::OneHotBitAssign {
+            inv_guards,
+            idx_expr,
+            ..
+        } => {
+            expr_reads_any_in(idx_expr, written)
+                || inv_guards.iter().any(|e| expr_reads_any_in(e, written))
+        }
+        IndexedAction::Guarded {
+            guard,
+            then_stmts,
+            else_actions,
+            ..
+        } => {
+            guard_inv_reads_any(guard, written)
+                || stmts_inv_reads_any(then_stmts, written)
+                || else_actions
+                    .iter()
+                    .any(|ea| action_inv_reads_any(ea, written))
+        }
+    }
 }
 
 /// Parses `if (m1[base1+i] || m2[base2+i] || ...) { sig[base+i] = C; }` across `i = 0..n`.
@@ -766,8 +829,8 @@ fn try_parse_bitmask_const_update(
 ) -> Option<IndexedAction> {
     let n = conds.len() as u32;
     let (sig0, lo0, v0) = extract_const_bit_assign(&thens[0][0])?;
-    for i in 1..conds.len() {
-        let (sig, lo, v) = extract_const_bit_assign(&thens[i][0])?;
+    for (i, then_i) in thens.iter().enumerate().take(conds.len()).skip(1) {
+        let (sig, lo, v) = extract_const_bit_assign(&then_i[0])?;
         if sig != sig0 || lo != lo0 + i as u32 || v != v0 {
             return None;
         }
@@ -783,9 +846,9 @@ fn try_parse_bitmask_const_update(
     for l in &leaves0 {
         masks.push(extract_bit_slice(l)?);
     }
-    for i in 1..conds.len() {
+    for (i, cond_i) in conds.iter().enumerate().skip(1) {
         let mut leaves = Vec::new();
-        collect_bitor_cond_leaves(conds[i], &mut leaves);
+        collect_bitor_cond_leaves(cond_i, &mut leaves);
         if leaves.len() != masks.len() {
             return None;
         }
@@ -1024,6 +1087,68 @@ fn parse_indexed_guard(
     }
 }
 
+fn parse_indexed_stmt(
+    col: &[&Stmt],
+    conds: &[&Expr],
+    wire_defs: &WireDefs<'_>,
+    flat: &FlatDesign,
+) -> Option<IndexedStmt> {
+    match col[0] {
+        Stmt::Assign { .. } => {
+            parse_indexed_write(col, conds, wire_defs, flat).map(IndexedStmt::Write)
+        }
+        Stmt::If {
+            then_stmts: t0,
+            else_stmts: e0,
+            ..
+        } => {
+            let n = col.len();
+            let tlen = t0.len();
+            let elen = e0.len();
+            let mut sub_conds: Vec<&Expr> = Vec::with_capacity(n);
+            let mut sub_thens: Vec<&[Stmt]> = Vec::with_capacity(n);
+            let mut sub_elses: Vec<&[Stmt]> = Vec::with_capacity(n);
+            for s in col {
+                let Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } = s
+                else {
+                    return None;
+                };
+                if then_stmts.len() != tlen || else_stmts.len() != elen {
+                    return None;
+                }
+                sub_conds.push(cond);
+                sub_thens.push(then_stmts);
+                sub_elses.push(else_stmts);
+            }
+            let cond = if (0..n).all(|i| sub_conds[i] == conds[i] && conds[i].width() == 1) {
+                IndexedExpr::Invariant(Expr::Const(BitConst::from_u64(1, 1)))
+            } else {
+                parse_indexed_expr_with_wires(&sub_conds, wire_defs)?
+            };
+            let mut then_stmts = Vec::with_capacity(tlen);
+            for k in 0..tlen {
+                let sub_col: Vec<&Stmt> = sub_thens.iter().map(|t| &t[k]).collect();
+                then_stmts.push(parse_indexed_stmt(&sub_col, conds, wire_defs, flat)?);
+            }
+            let mut else_stmts = Vec::with_capacity(elen);
+            for k in 0..elen {
+                let sub_col: Vec<&Stmt> = sub_elses.iter().map(|e| &e[k]).collect();
+                else_stmts.push(parse_indexed_stmt(&sub_col, conds, wire_defs, flat)?);
+            }
+            Some(IndexedStmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn parse_indexed_write(
     col: &[&Stmt],
     conds: &[&Expr],
@@ -1157,6 +1282,30 @@ fn parse_indexed_expr(col: &[&Expr]) -> Option<IndexedExpr> {
                 });
             }
         }
+    }
+    // Unary op over an indexed sub-expression (e.g. `!flag[i]`).
+    if let Expr::Unary {
+        op: op0,
+        width: w0,
+        ..
+    } = col[0]
+    {
+        let mut op_col = Vec::with_capacity(n);
+        for e in col {
+            let Expr::Unary { op, operand, width } = e else {
+                return None;
+            };
+            if op != op0 || width != w0 {
+                return None;
+            }
+            op_col.push(operand.as_ref());
+        }
+        let operand = parse_indexed_expr(&op_col)?;
+        return Some(IndexedExpr::Unary {
+            op: *op0,
+            operand: Box::new(operand),
+            width: *w0,
+        });
     }
     // Binary op over indexed sub-expressions (e.g. `rename[i] == head`, `producer[i] == head`).
     if let Expr::Binary {

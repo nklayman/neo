@@ -98,8 +98,16 @@
   margin-left: calc(50% - var(--neo-wide) / 2);
 }
 
-.Layout .VPHome {
+.Layout .VPHome,
+.Layout .neo-doom-page {
   overflow-x: clip;
+}
+
+.neo-doom-page .VPDoc .container,
+.neo-doom-page .VPDoc .content,
+.neo-doom-page .VPDoc .content-container {
+  max-width: 920px;
+  margin-inline: auto;
 }
 
 @media (max-width: 639px) {
@@ -108,7 +116,8 @@
   }
 
   .neo-playground-card.neo-wide,
-  .neo-wide .showcase-card {
+  .neo-wide .showcase-card,
+  .neo-wide .doom-shell {
     border-inline: 0;
     border-radius: 0;
   }

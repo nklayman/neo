@@ -13,14 +13,17 @@ use crate::analysis::{
     PipelineIsland, collect_stmt_sig_io,
 };
 use crate::array_opt::{UnpackedArrayInfo, find_unpacked_array_regs};
-use crate::comb_opt::{CombIdxExpr, SparseCombLoop, find_sparse_comb_loops, plan_pre_seq_guards};
+use crate::comb_opt::{
+    CaseSinkPlan, CombIdxExpr, SparseCombLoop, find_case_sinks, find_sparse_comb_loops,
+    plan_pre_seq_guards,
+};
 use crate::flatten::{FlatClock, FlatDesign, FlatMemory, FlatPort, FlatSigId};
 use crate::patterns::{
     PriorityKind, find_guaranteed_onehot_signals, match_decoded_slice_writes,
     match_priority_encode, match_select_onehot, match_strided_select,
 };
 use crate::seq_opt::{
-    IndexedAction, IndexedExpr, IndexedGuard, IndexedWrite, WireDefs, collect_action_written_sigs,
+    IndexedAction, IndexedExpr, IndexedGuard, IndexedStmt, WireDefs, collect_action_written_sigs,
     collect_safe_wire_defs, match_indexed_seq_run, optimize_seq_stmts,
 };
 use crate::trace;
@@ -62,6 +65,12 @@ pub fn emit_cpp(
 }
 
 /// How a signal reference is resolved in a given codegen scope.
+#[derive(Clone)]
+enum IndexedSkip {
+    Single { hit: String, idx: String },
+    Mask(String),
+}
+
 enum ReadScope<'a> {
     /// Top-level / `eval_comb` / `step`: reads ports from `this->`, stateful regs from `r_`,
     /// ring outputs from `pipe_ring_k[pipe_head_k].o_slot`, comb wires from locals `w_`.
@@ -848,14 +857,15 @@ impl<'a> CppEmitter<'a> {
                 dst_map.insert(sig, vname);
             }
         }
+        let case_sinks = find_case_sinks(&nodes, &external_live, &all_absorbed, self.flat);
         let empty_ring = HashMap::new();
         for (pos, &cnode) in nodes.iter().enumerate() {
-            if !all_absorbed.contains(&cnode) {
+            if !all_absorbed.contains(&cnode) && !case_sinks.sunk_nodes.contains(&cnode) {
                 let scope = ReadScope::Member {
                     overrides: &local_wires,
                     ring_elem_overrides: &empty_ring,
                 };
-                self.emit_comb_node(cnode, &scope, &dst_map)?;
+                self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
             }
             if let Some(lps) = loops_at.get(&pos) {
                 let scope = ReadScope::Member {
@@ -990,49 +1000,96 @@ impl<'a> CppEmitter<'a> {
             "const uint64_t {iv} = static_cast<uint64_t>(std::countr_zero({mv}));"
         ));
         self.line(&format!("{mv} &= ({mv} - 1ULL);"));
+        let all_small_dst = lp
+            .targets
+            .iter()
+            .all(|t| self.flat.signal(t.dst_sig).width <= 128);
         let has_common = !lp.common_slot_guards.is_empty();
-        if has_common {
-            let mut parts = Vec::with_capacity(lp.common_slot_guards.len());
-            for cg in &lp.common_slot_guards {
-                let s = self.emit_comb_idx_expr(cg, &iv, lp.count, scope)?;
-                parts.push(format!("(({s}) != 0)"));
-            }
-            self.line(&format!("if ({}) {{", parts.join(" && ")));
-            self.indent += 1;
-        }
-        for t in &lp.targets {
-            let dst = dst_map[&t.dst_sig].clone();
-            let dst_w = self.flat.signal(t.dst_sig).width;
-            let set_stmt = if dst_w <= 128 {
-                let ty = cpp_type(dst_w);
-                if t.dst_base_lo == 0 {
-                    format!("{dst} = static_cast<{ty}>({dst} | (static_cast<{ty}>(1) << {iv}));")
-                } else {
-                    format!(
-                        "{dst} = static_cast<{ty}>({dst} | (static_cast<{ty}>(1) << ({} + {iv})));",
-                        t.dst_base_lo
-                    )
+        if all_small_dst {
+            // Branchless bit-accumulate inside the sparse active-bit scan to avoid
+            // data-dependent branch mispredictions on wakeup/ready predicates.
+            let cg_var = if has_common {
+                let cv = self.fresh_tmp("cg");
+                let mut parts = Vec::with_capacity(lp.common_slot_guards.len());
+                for cg in &lp.common_slot_guards {
+                    let s = self.emit_comb_idx_expr(cg, &iv, lp.count, scope)?;
+                    parts.push(format!("uint8_t(({s}) != 0)"));
                 }
+                self.line(&format!("const uint8_t {cv} = static_cast<uint8_t>({});", parts.join(" & ")));
+                Some(cv)
             } else {
-                format!(
-                    "neo_sim::set_slice_strided<{dst_w}, {}, 1, 1, {}>({dst}, {iv}, static_cast<uint8_t>(1ULL));",
-                    t.dst_base_lo, lp.count
-                )
+                None
             };
-            if t.extra_conds.is_empty() {
-                self.line(&set_stmt);
-            } else {
-                let mut parts = Vec::with_capacity(t.extra_conds.len());
+            for t in &lp.targets {
+                let dst = dst_map[&t.dst_sig].clone();
+                let dst_w = self.flat.signal(t.dst_sig).width;
+                let ty = cpp_type(dst_w);
+                let mut cond_parts = Vec::new();
+                if let Some(cv) = &cg_var {
+                    cond_parts.push(cv.clone());
+                }
                 for ec in &t.extra_conds {
                     let s = self.emit_comb_idx_expr(ec, &iv, lp.count, scope)?;
+                    cond_parts.push(format!("uint8_t(({s}) != 0)"));
+                }
+                let bit_val = if cond_parts.is_empty() {
+                    format!("static_cast<{ty}>(1)")
+                } else {
+                    format!("static_cast<{ty}>({})", cond_parts.join(" & "))
+                };
+                if t.dst_base_lo == 0 {
+                    self.line(&format!("{dst} = static_cast<{ty}>({dst} | ({bit_val} << {iv}));"));
+                } else {
+                    self.line(&format!(
+                        "{dst} = static_cast<{ty}>({dst} | ({bit_val} << ({} + {iv})));",
+                        t.dst_base_lo
+                    ));
+                }
+            }
+        } else {
+            if has_common {
+                let mut parts = Vec::with_capacity(lp.common_slot_guards.len());
+                for cg in &lp.common_slot_guards {
+                    let s = self.emit_comb_idx_expr(cg, &iv, lp.count, scope)?;
                     parts.push(format!("(({s}) != 0)"));
                 }
-                self.line(&format!("if ({}) {set_stmt}", parts.join(" && ")));
+                self.line(&format!("if ({}) {{", parts.join(" && ")));
+                self.indent += 1;
             }
-        }
-        if has_common {
-            self.indent -= 1;
-            self.line("}");
+            for t in &lp.targets {
+                let dst = dst_map[&t.dst_sig].clone();
+                let dst_w = self.flat.signal(t.dst_sig).width;
+                let set_stmt = if dst_w <= 128 {
+                    let ty = cpp_type(dst_w);
+                    if t.dst_base_lo == 0 {
+                        format!("{dst} = static_cast<{ty}>({dst} | (static_cast<{ty}>(1) << {iv}));")
+                    } else {
+                        format!(
+                            "{dst} = static_cast<{ty}>({dst} | (static_cast<{ty}>(1) << ({} + {iv})));",
+                            t.dst_base_lo
+                        )
+                    }
+                } else {
+                    format!(
+                        "neo_sim::set_slice_strided<{dst_w}, {}, 1, 1, {}>({dst}, {iv}, static_cast<uint8_t>(1ULL));",
+                        t.dst_base_lo, lp.count
+                    )
+                };
+                if t.extra_conds.is_empty() {
+                    self.line(&set_stmt);
+                } else {
+                    let mut parts = Vec::with_capacity(t.extra_conds.len());
+                    for ec in &t.extra_conds {
+                        let s = self.emit_comb_idx_expr(ec, &iv, lp.count, scope)?;
+                        parts.push(format!("(({s}) != 0)"));
+                    }
+                    self.line(&format!("if ({}) {set_stmt}", parts.join(" && ")));
+                }
+            }
+            if has_common {
+                self.indent -= 1;
+                self.line("}");
+            }
         }
         self.indent -= 1;
         self.line("}");
@@ -1302,38 +1359,59 @@ impl<'a> CppEmitter<'a> {
             local_wires.insert(sig, vname.clone());
             dst_map.insert(sig, vname);
         }
-        let empty_ring = HashMap::new();
-        let mut active_guard: Option<FlatSigId> = None;
+        let mut seq_external_uses = unconditional_reads.clone();
+        {
+            let mut sw = HashSet::new();
+            collect_stmt_sig_io(&combined_seq, &mut sw, &mut seq_external_uses);
+        }
+        for gs in guard_plan.node_guards.values() {
+            seq_external_uses.extend(gs.iter().copied());
+        }
+        let mut dead_nodes: HashSet<CombNode> = HashSet::new();
         for &cnode in &pre_nodes {
             let mut ws = Vec::new();
             collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
             if !ws.is_empty() && ws.iter().all(|s| guard_plan.dead_sigs.contains(s)) {
+                dead_nodes.insert(cnode);
+            }
+        }
+        let case_sinks = find_case_sinks(&pre_nodes, &seq_external_uses, &dead_nodes, self.flat);
+
+        let empty_ring = HashMap::new();
+        let mut active_guards: Vec<FlatSigId> = Vec::new();
+        let empty_guards: Vec<FlatSigId> = Vec::new();
+        for &cnode in &pre_nodes {
+            if dead_nodes.contains(&cnode) || case_sinks.sunk_nodes.contains(&cnode) {
                 continue;
             }
-            let desired_guard = guard_plan.node_guard.get(&cnode).copied();
-            if desired_guard != active_guard {
-                if active_guard.is_some() {
-                    self.indent -= 1;
-                    self.line("}");
-                }
-                if let Some(g) = desired_guard {
-                    let gscope = ReadScope::Member {
-                        overrides: &local_wires,
-                        ring_elem_overrides: &empty_ring,
-                    };
-                    let gs = self.read_sig(g, &gscope);
-                    self.line(&format!("if (({gs}) != 0) {{"));
-                    self.indent += 1;
-                }
-                active_guard = desired_guard;
+            let desired_guards = guard_plan.node_guards.get(&cnode).unwrap_or(&empty_guards);
+            let common_len = active_guards
+                .iter()
+                .zip(desired_guards.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while active_guards.len() > common_len {
+                active_guards.pop();
+                self.indent -= 1;
+                self.line("}");
+            }
+            for &g in &desired_guards[common_len..] {
+                let gscope = ReadScope::Member {
+                    overrides: &local_wires,
+                    ring_elem_overrides: &empty_ring,
+                };
+                let gs = self.read_sig(g, &gscope);
+                self.line(&format!("if (({gs}) != 0) {{"));
+                self.indent += 1;
+                active_guards.push(g);
             }
             let scope = ReadScope::Member {
                 overrides: &local_wires,
                 ring_elem_overrides: &empty_ring,
             };
-            self.emit_comb_node(cnode, &scope, &dst_map)?;
+            self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
         }
-        if active_guard.is_some() {
+        while active_guards.pop().is_some() {
             self.indent -= 1;
             self.line("}");
         }
@@ -2371,6 +2449,66 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
+    fn emit_comb_node_with_sinks(
+        &mut self,
+        node: CombNode,
+        read_scope: &ReadScope<'_>,
+        dst_map: &HashMap<FlatSigId, String>,
+        sinks: &CaseSinkPlan,
+    ) -> Result<(), SimError> {
+        if let CombNode::CombBlock(bi) = node {
+            let cb = &self.flat.comb_blocks[bi];
+            if cb.stmts.len() == 1
+                && let Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } = &cb.stmts[0]
+                && scrutinee.width() <= 64
+                && (0..=items.len()).any(|arm| sinks.arm_prefix_nodes.contains_key(&(node, arm)))
+            {
+                let sc = self.emit_expr(scrutinee, read_scope)?;
+                self.line(&format!("switch ({sc}) {{"));
+                self.indent += 1;
+                for (arm_idx, item) in items.iter().enumerate() {
+                    for pat in &item.patterns {
+                        let v = pat.as_u64().unwrap_or(0);
+                        self.line(&format!("case {v}ULL:"));
+                    }
+                    self.line("{");
+                    self.indent += 1;
+                    if let Some(prefix) = sinks.arm_prefix_nodes.get(&(node, arm_idx)) {
+                        for &pn in prefix {
+                            self.emit_comb_node_with_sinks(pn, read_scope, dst_map, sinks)?;
+                        }
+                    }
+                    self.emit_stmts(&item.stmts, read_scope, dst_map)?;
+                    self.line("break;");
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                if !default.is_empty() {
+                    self.line("default: {");
+                    self.indent += 1;
+                    if let Some(prefix) = sinks.arm_prefix_nodes.get(&(node, items.len())) {
+                        for &pn in prefix {
+                            self.emit_comb_node_with_sinks(pn, read_scope, dst_map, sinks)?;
+                        }
+                    }
+                    self.emit_stmts(default, read_scope, dst_map)?;
+                    self.line("break;");
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                self.indent -= 1;
+                self.line("}");
+                return Ok(());
+            }
+        }
+        self.emit_comb_node(node, read_scope, dst_map)
+    }
+
     fn fresh_tmp(&mut self, prefix: &str) -> String {
         let id = self.tmp_id;
         self.tmp_id += 1;
@@ -2424,14 +2562,16 @@ impl<'a> CppEmitter<'a> {
                 {
                     let idx_s = self.emit_expr(idx_expr, read_scope)?;
                     let rhs_s = self.emit_expr(rhs_expr, read_scope)?;
+                    let ep2 = idx_expr.width() < 32 && count == (1u32 << idx_expr.width());
+                    let ep2_s = if ep2 { ", true" } else { "" };
                     if let Some(&ua) = self.unpacked_arrays.get(&sig) {
                         self.line(&format!(
-                            "neo_sim::set_array_strided<{}, {base_lo}, {stride}, {elem_w}, {count}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});",
+                            "neo_sim::set_array_strided<{}, {base_lo}, {stride}, {elem_w}, {count}{ep2_s}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});",
                             ua.elem_w
                         ));
                     } else {
                         self.line(&format!(
-                            "neo_sim::set_slice_strided<{dst_w}, {base_lo}, {stride}, {elem_w}, {count}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});"
+                            "neo_sim::set_slice_strided<{dst_w}, {base_lo}, {stride}, {elem_w}, {count}{ep2_s}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});"
                         ));
                     }
                     idx += consumed;
@@ -2530,6 +2670,17 @@ impl<'a> CppEmitter<'a> {
                     ))
                 }
             }
+            IndexedExpr::Unary { op, operand, width } => {
+                let ow = operand.width();
+                let a = self.emit_indexed_expr(operand, idx_var, count, read_scope)?;
+                Ok(match op {
+                    UnaryOp::BitNot => format!("neo_sim::bit_not<{width}>({a})"),
+                    UnaryOp::LogNot => format!("neo_sim::log_not<{ow}>({a})"),
+                    UnaryOp::RedAnd => format!("neo_sim::red_and<{ow}>({a})"),
+                    UnaryOp::RedOr => format!("neo_sim::red_or<{ow}>({a})"),
+                    UnaryOp::RedXor => format!("neo_sim::red_xor<{ow}>({a})"),
+                })
+            }
             IndexedExpr::Binary {
                 op,
                 lhs,
@@ -2557,28 +2708,63 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_indexed_writes(
+    fn emit_indexed_stmts(
         &mut self,
-        writes: &[IndexedWrite],
+        stmts: &[IndexedStmt],
         idx_var: &str,
         count: u32,
         read_scope: &ReadScope<'_>,
         dst_map: &HashMap<FlatSigId, String>,
     ) -> Result<(), SimError> {
-        for w in writes {
-            let dst_w = self.flat.signal(w.sig).width;
-            let dst = dst_map[&w.sig].clone();
-            let rhs_s = self.emit_indexed_expr(&w.rhs, idx_var, count, read_scope)?;
-            if let Some(&ua) = self.unpacked_arrays.get(&w.sig) {
-                self.line(&format!(
-                    "neo_sim::set_array_strided<{}, {}, {}, {}, {count}>({dst}, {idx_var}, {rhs_s});",
-                    ua.elem_w, w.base_lo, w.stride, w.elem_w
-                ));
-            } else {
-                self.line(&format!(
-                    "neo_sim::set_slice_strided<{dst_w}, {}, {}, {}, {count}>({dst}, {idx_var}, {rhs_s});",
-                    w.base_lo, w.stride, w.elem_w
-                ));
+        for s in stmts {
+            match s {
+                IndexedStmt::Write(w) => {
+                    let dst_w = self.flat.signal(w.sig).width;
+                    let dst = dst_map[&w.sig].clone();
+                    let rhs_s = self.emit_indexed_expr(&w.rhs, idx_var, count, read_scope)?;
+                    let ep2_s = if count.is_power_of_two() { ", true" } else { "" };
+                    if let Some(&ua) = self.unpacked_arrays.get(&w.sig) {
+                        self.line(&format!(
+                            "neo_sim::set_array_strided<{}, {}, {}, {}, {count}{ep2_s}>({dst}, {idx_var}, {rhs_s});",
+                            ua.elem_w, w.base_lo, w.stride, w.elem_w
+                        ));
+                    } else {
+                        self.line(&format!(
+                            "neo_sim::set_slice_strided<{dst_w}, {}, {}, {}, {count}{ep2_s}>({dst}, {idx_var}, {rhs_s});",
+                            w.base_lo, w.stride, w.elem_w
+                        ));
+                    }
+                }
+                IndexedStmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    if let IndexedExpr::Invariant(Expr::Const(c)) = cond
+                        && let Some(v) = c.as_u128()
+                    {
+                        if v != 0 {
+                            self.emit_indexed_stmts(then_stmts, idx_var, count, read_scope, dst_map)?;
+                        } else {
+                            self.emit_indexed_stmts(else_stmts, idx_var, count, read_scope, dst_map)?;
+                        }
+                        continue;
+                    }
+                    let cond_s = self.emit_indexed_expr(cond, idx_var, count, read_scope)?;
+                    self.line(&format!("if (({cond_s}) != 0) {{"));
+                    self.indent += 1;
+                    self.emit_indexed_stmts(then_stmts, idx_var, count, read_scope, dst_map)?;
+                    self.indent -= 1;
+                    if else_stmts.is_empty() {
+                        self.line("}");
+                    } else {
+                        self.line("} else {");
+                        self.indent += 1;
+                        self.emit_indexed_stmts(else_stmts, idx_var, count, read_scope, dst_map)?;
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                }
             }
         }
         Ok(())
@@ -2589,7 +2775,7 @@ impl<'a> CppEmitter<'a> {
         action: &IndexedAction,
         read_scope: &ReadScope<'_>,
         dst_map: &HashMap<FlatSigId, String>,
-        skips: &[(String, String)],
+        skips: &[IndexedSkip],
     ) -> Result<(), SimError> {
         match action {
             IndexedAction::BitmaskConstUpdate {
@@ -2613,8 +2799,15 @@ impl<'a> CppEmitter<'a> {
                 }
                 let bm = self.fresh_tmp("bm");
                 self.line(&format!("uint64_t {bm} = {};", terms.join(" | ")));
-                for (sh, si) in skips {
-                    self.line(&format!("if ({sh}) {bm} &= ~(uint64_t(1) << {si});"));
+                for sk in skips {
+                    match sk {
+                        IndexedSkip::Single { hit, idx } => {
+                            self.line(&format!("if ({hit}) {bm} &= ~(uint64_t(1) << {idx});"));
+                        }
+                        IndexedSkip::Mask(m) => {
+                            self.line(&format!("{bm} &= ~({m});"));
+                        }
+                    }
                 }
                 let ty = cpp_type(dst_w);
                 if *val_bit == 0 {
@@ -2666,7 +2859,7 @@ impl<'a> CppEmitter<'a> {
             IndexedAction::Guarded {
                 count,
                 guard,
-                then_writes,
+                then_stmts,
                 else_actions,
             } => match guard {
                 IndexedGuard::SingleIndex {
@@ -2705,18 +2898,28 @@ impl<'a> CppEmitter<'a> {
                     }
                     if !else_actions.is_empty() {
                         let mut child_skips = skips.to_vec();
-                        child_skips.push((hv.clone(), iv.clone()));
+                        child_skips.push(IndexedSkip::Single {
+                            hit: hv.clone(),
+                            idx: iv.clone(),
+                        });
                         for ea in else_actions {
                             self.emit_indexed_action(ea, read_scope, dst_map, &child_skips)?;
                         }
                     }
                     let mut run_cond = vec![hv.clone()];
-                    for (sh, si) in skips {
-                        run_cond.push(format!("!({sh} && ({iv} == {si}))"));
+                    for sk in skips {
+                        match sk {
+                            IndexedSkip::Single { hit, idx } => {
+                                run_cond.push(format!("!({hit} && ({iv} == {idx}))"));
+                            }
+                            IndexedSkip::Mask(m) => {
+                                run_cond.push(format!("((({m} >> {iv}) & 1ULL) == 0ULL)"));
+                            }
+                        }
                     }
                     self.line(&format!("if ({}) {{", run_cond.join(" && ")));
                     self.indent += 1;
-                    self.emit_indexed_writes(then_writes, &iv, *count, read_scope, dst_map)?;
+                    self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
                     self.indent -= 1;
                     self.line("}");
                     Ok(())
@@ -2753,18 +2956,28 @@ impl<'a> CppEmitter<'a> {
                     }
                     if !else_actions.is_empty() {
                         let mut child_skips = skips.to_vec();
-                        child_skips.push((hv.clone(), iv.clone()));
+                        child_skips.push(IndexedSkip::Single {
+                            hit: hv.clone(),
+                            idx: iv.clone(),
+                        });
                         for ea in else_actions {
                             self.emit_indexed_action(ea, read_scope, dst_map, &child_skips)?;
                         }
                     }
                     let mut run_cond = vec![hv.clone()];
-                    for (sh, si) in skips {
-                        run_cond.push(format!("!({sh} && ({iv} == {si}))"));
+                    for sk in skips {
+                        match sk {
+                            IndexedSkip::Single { hit, idx } => {
+                                run_cond.push(format!("!({hit} && ({iv} == {idx}))"));
+                            }
+                            IndexedSkip::Mask(m) => {
+                                run_cond.push(format!("((({m} >> {iv}) & 1ULL) == 0ULL)"));
+                            }
+                        }
                     }
                     self.line(&format!("if ({}) {{", run_cond.join(" && ")));
                     self.indent += 1;
-                    self.emit_indexed_writes(then_writes, &iv, *count, read_scope, dst_map)?;
+                    self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
                     self.indent -= 1;
                     self.line("}");
                     Ok(())
@@ -2776,6 +2989,14 @@ impl<'a> CppEmitter<'a> {
                     inv_guards,
                     slot_guards,
                 } => {
+                    let has_else = !else_actions.is_empty();
+                    let taken_var = if has_else {
+                        let tv = self.fresh_tmp("tk");
+                        self.line(&format!("uint64_t {tv} = 0ULL;"));
+                        Some(tv)
+                    } else {
+                        None
+                    };
                     let has_inv = !inv_guards.is_empty();
                     if has_inv {
                         let mut inv_parts = Vec::new();
@@ -2790,8 +3011,15 @@ impl<'a> CppEmitter<'a> {
                     let iv = self.fresh_tmp("bi");
                     let sl = self.read_packed_slice(*mask_sig, *mask_w, *mask_lo, *count, read_scope);
                     self.line(&format!("uint64_t {mv} = static_cast<uint64_t>({sl});"));
-                    for (sh, si) in skips {
-                        self.line(&format!("if ({sh}) {mv} &= ~(uint64_t(1) << {si});"));
+                    for sk in skips {
+                        match sk {
+                            IndexedSkip::Single { hit, idx } => {
+                                self.line(&format!("if ({hit}) {mv} &= ~(uint64_t(1) << {idx});"));
+                            }
+                            IndexedSkip::Mask(m) => {
+                                self.line(&format!("{mv} &= ~({m});"));
+                            }
+                        }
                     }
                     self.line(&format!("while ({mv}) {{"));
                     self.indent += 1;
@@ -2805,17 +3033,30 @@ impl<'a> CppEmitter<'a> {
                         }
                         self.line(&format!("if ({}) {{", sg_parts.join(" && ")));
                         self.indent += 1;
-                        self.emit_indexed_writes(then_writes, &iv, *count, read_scope, dst_map)?;
+                        if let Some(tv) = &taken_var {
+                            self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                        }
+                        self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
                         self.indent -= 1;
                         self.line("}");
                     } else {
-                        self.emit_indexed_writes(then_writes, &iv, *count, read_scope, dst_map)?;
+                        if let Some(tv) = &taken_var {
+                            self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                        }
+                        self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
                     }
                     self.indent -= 1;
                     self.line("}");
                     if has_inv {
                         self.indent -= 1;
                         self.line("}");
+                    }
+                    if let Some(tv) = taken_var {
+                        let mut child_skips = skips.to_vec();
+                        child_skips.push(IndexedSkip::Mask(tv));
+                        for ea in else_actions {
+                            self.emit_indexed_action(ea, read_scope, dst_map, &child_skips)?;
+                        }
                     }
                     Ok(())
                 }
@@ -2858,14 +3099,16 @@ impl<'a> CppEmitter<'a> {
                 {
                     let idx_s = self.emit_expr(idx_expr, read_scope)?;
                     let rhs_s = self.emit_expr(rhs_expr, read_scope)?;
+                    let ep2 = idx_expr.width() < 32 && count == (1u32 << idx_expr.width());
+                    let ep2_s = if ep2 { ", true" } else { "" };
                     if let Some(&ua) = self.unpacked_arrays.get(&sig) {
                         self.line(&format!(
-                            "neo_sim::set_array_strided<{}, {base_lo}, {stride}, {elem_w}, {count}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});",
+                            "neo_sim::set_array_strided<{}, {base_lo}, {stride}, {elem_w}, {count}{ep2_s}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});",
                             ua.elem_w
                         ));
                     } else {
                         self.line(&format!(
-                            "neo_sim::set_slice_strided<{dst_w}, {base_lo}, {stride}, {elem_w}, {count}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});"
+                            "neo_sim::set_slice_strided<{dst_w}, {base_lo}, {stride}, {elem_w}, {count}{ep2_s}>({dst}, static_cast<uint64_t>({idx_s}), {rhs_s});"
                         ));
                     }
                     idx += consumed;
@@ -3794,7 +4037,10 @@ fn island_has_comb_work(isl: &PipelineIsland) -> bool {
         }
         for stmt in &stage.seq_stmts {
             match stmt {
-                Stmt::Assign { rhs, .. } if matches!(rhs, Expr::Signal { .. } | Expr::Const(_)) => {}
+                Stmt::Assign {
+                    rhs: Expr::Signal { .. } | Expr::Const(_),
+                    ..
+                } => {}
                 _ => return true,
             }
         }
@@ -4629,9 +4875,11 @@ constexpr storage_t<ElemW> select_strided(param_t<W> base, uint64_t idx) noexcep
   }
 }
 
-template <uint32_t DstW, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N>
+template <uint32_t DstW, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N, bool ExactPow2 = false>
 constexpr void set_slice_strided(storage_t<DstW>& dst, uint64_t idx, param_t<ElemW> val) noexcept {
-  if (idx >= N) return;
+  if constexpr (!ExactPow2) {
+    if (idx >= N) return;
+  }
   if constexpr (DstW <= 128) {
     constexpr storage_t<DstW> elem_mask = (ElemW >= DstW) ? ~storage_t<DstW>(0)
         : ((storage_t<DstW>(1) << ElemW) - 1);
@@ -4695,7 +4943,9 @@ template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint3
     constexpr uint32_t Elem0 = BaseLo / ElemW;
     constexpr uint32_t ElemStride = Stride / ElemW;
     constexpr uint32_t FieldLo = BaseLo % ElemW;
-    const auto v = arr[Elem0 + static_cast<uint32_t>(idx) * ElemStride];
+    const uint32_t safe_idx = ExactPow2 ? (static_cast<uint32_t>(idx) & (Count - 1u))
+                                        : static_cast<uint32_t>(idx);
+    const auto v = arr[Elem0 + safe_idx * ElemStride];
     if constexpr (FieldLo == 0 && SubW == ElemW) {
       return v;
     } else {
@@ -4709,10 +4959,12 @@ template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint3
   }
 }
 
-template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint32_t Count, size_t N>
+template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint32_t Count, bool ExactPow2 = false, size_t N>
 [[gnu::always_inline]] inline constexpr void set_array_strided(
     std::array<storage_t<ElemW>, N>& arr, uint64_t idx, param_t<SubW> val) noexcept {
-  if (idx >= Count) return;
+  if constexpr (!ExactPow2) {
+    if (idx >= Count) return;
+  }
   if constexpr (Stride % ElemW == 0) {
     constexpr uint32_t Elem0 = BaseLo / ElemW;
     constexpr uint32_t ElemStride = Stride / ElemW;

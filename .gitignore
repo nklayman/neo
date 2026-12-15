@@ -5,5 +5,9 @@ examples/**/*.fir
 vscode-extension/node_modules/
 vscode-extension/out/
 docs/public/wasm/
+docs/public/doom/
+examples/advanced/riscv_cpu/doom/build/
+examples/advanced/riscv_cpu/doom/freedoom_demo.wad
 !examples/advanced/processor/tb.sv
 !examples/advanced/processor/tests/*_tb.sv
+!examples/advanced/riscv_cpu/tb.sv

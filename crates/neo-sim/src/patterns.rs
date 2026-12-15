@@ -6,9 +6,9 @@
 //! (shift/word-indexed loads, `std::countr_zero`, one-hot indexed reads, and dynamic
 //! slice writes) while preserving 100% bit-exact 2-state semantics.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use neo_ir::{BinaryOp, Expr, LValue, SignalId, Stmt, UnaryOp};
+use neo_ir::{BinaryOp, Expr, LValue, SignalId, SignalKind, Stmt, UnaryOp};
 
 use crate::flatten::{FlatDesign, FlatSigId};
 
@@ -126,7 +126,7 @@ pub fn match_priority_encode(expr: &Expr) -> Option<PriorityEncodeMatch<'_>> {
     // Root must split on RedOr(Slice(operand, mid - 1, lo)) so we can identify `operand` and `lo`.
     let (operand, lo, mid) = extract_red_or_slice(cond)?;
     let op_w = operand.width();
-    if op_w < 2 || op_w > 64 || mid <= lo || mid > op_w {
+    if !(2..=64).contains(&op_w) || mid <= lo || mid > op_w {
         return None;
     }
     // Check if the full tree covers `[lo, end)` for `end = lo + 2*(mid - lo)` or `end = op_w`.
@@ -358,54 +358,97 @@ fn collect_bitor_leaves<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// Identifies signals statically guaranteed to have at most one set bit (e.g. `firstOne()` = `x & (0 - x)`
-/// or `oneHot()` = `1 << idx`).
+/// or `oneHot()` = `1 << idx`), propagating through `Mux`, `BitAnd`, shifts, slices, and wire aliases.
 pub fn find_guaranteed_onehot_signals(flat: &FlatDesign) -> HashSet<FlatSigId> {
-    let mut out = HashSet::new();
+    let mem_rdatas: HashSet<FlatSigId> = flat.memories.iter().map(|m| m.rdata).collect();
+    let mut writer_counts: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut single_exprs: Vec<(FlatSigId, &Expr)> = Vec::new();
+
     for a in &flat.assigns {
-        if let LValue::Whole { signal } = a.lhs
-            && is_at_most_one_hot(&a.rhs)
-        {
-            out.insert(FlatSigId(signal.0));
+        let sig = FlatSigId(a.lhs.signal().0);
+        *writer_counts.entry(sig).or_insert(0) += 1;
+        if let LValue::Whole { .. } = a.lhs {
+            single_exprs.push((sig, &a.rhs));
         }
     }
     for cb in &flat.comb_blocks {
+        let mut ws = HashSet::new();
+        let mut rs = HashSet::new();
+        crate::analysis::collect_stmt_sig_io(&cb.stmts, &mut ws, &mut rs);
+        for sig in ws {
+            *writer_counts.entry(sig).or_insert(0) += 1;
+        }
         if cb.stmts.len() == 1
             && let Stmt::Assign {
                 lhs: LValue::Whole { signal },
                 rhs,
             } = &cb.stmts[0]
-            && is_at_most_one_hot(rhs)
         {
-            out.insert(FlatSigId(signal.0));
+            single_exprs.push((FlatSigId(signal.0), rhs));
         }
     }
+
+    single_exprs.retain(|(sig, _)| {
+        writer_counts.get(sig) == Some(&1)
+            && !mem_rdatas.contains(sig)
+            && matches!(
+                flat.signal(*sig).kind,
+                SignalKind::Wire | SignalKind::PortOutput
+            )
+    });
+
+    let mut out = HashSet::new();
+    loop {
+        let mut changed = false;
+        for &(sig, rhs) in &single_exprs {
+            if out.contains(&sig) {
+                continue;
+            }
+            if is_at_most_one_hot(rhs, &out) {
+                out.insert(sig);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out.retain(|sig| flat.signal(*sig).width >= 2);
     out
 }
 
-fn is_at_most_one_hot(expr: &Expr) -> bool {
+fn is_at_most_one_hot(expr: &Expr, known: &HashSet<FlatSigId>) -> bool {
     match expr {
-        // `x & (0 - x)` or `(0 - x) & x` (from `firstOne()`)
+        // Zero or any single-bit constant.
+        Expr::Const(c) => c.as_u128().is_some_and(|v| v.count_ones() <= 1),
+        // 1-bit signals or signals already proven at-most-one-hot.
+        Expr::Signal { id, width } => *width <= 1 || known.contains(&FlatSigId(id.0)),
+        // Zero-extension or slicing preserves at-most-one-hot.
+        Expr::ZeroExtend { operand, .. } | Expr::Slice { operand, .. } => {
+            is_at_most_one_hot(operand, known)
+        }
+        // `x & (0 - x)` / `(0 - x) & x` (from `firstOne()`), or masking an at-most-one-hot value.
         Expr::Binary {
             op: BinaryOp::BitAnd,
             lhs,
             rhs,
             ..
-        } => is_neg_of(rhs, lhs) || is_neg_of(lhs, rhs),
-        // `1 << idx` (from `oneHot()`)
+        } => {
+            is_neg_of(rhs, lhs)
+                || is_neg_of(lhs, rhs)
+                || is_at_most_one_hot(lhs, known)
+                || is_at_most_one_hot(rhs, known)
+        }
+        // Shifting an at-most-one-hot value left/right preserves at-most-one-hot (subsumes `1 << idx`).
         Expr::Binary {
-            op: BinaryOp::Shl,
+            op: BinaryOp::Shl | BinaryOp::LShr,
             lhs,
             ..
-        } => matches!(lhs.as_ref(), Expr::Const(c) if c.as_u128() == Some(1)),
-        // `Mux(cond, onehot, 0)`
+        } => is_at_most_one_hot(lhs, known),
+        // `Mux(cond, a, b)` when both branches are at-most-one-hot (subsumes `Mux(c, oh, 0)`).
         Expr::Mux {
             then_val, else_val, ..
-        } => {
-            (is_at_most_one_hot(then_val)
-                && matches!(else_val.as_ref(), Expr::Const(c) if c.as_u128() == Some(0)))
-                || (is_at_most_one_hot(else_val)
-                    && matches!(then_val.as_ref(), Expr::Const(c) if c.as_u128() == Some(0)))
-        }
+        } => is_at_most_one_hot(then_val, known) && is_at_most_one_hot(else_val, known),
         _ => false,
     }
 }
@@ -426,9 +469,9 @@ fn is_neg_of(expr: &Expr, target: &Expr) -> bool {
 /// `if (idx == 0) sig[base..base+E] = val; ... if (idx == N-1) sig[base+(N-1)*E..base+N*E] = val;`
 /// Returns `(consumed_len, sig, base_lo, stride, elem_w, count, idx_expr, rhs_expr)`.
 #[allow(clippy::type_complexity)]
-pub fn match_decoded_slice_writes<'a>(
-    stmts: &'a [Stmt],
-) -> Option<(usize, FlatSigId, u32, u32, u32, u32, &'a Expr, &'a Expr)> {
+pub fn match_decoded_slice_writes(
+    stmts: &[Stmt],
+) -> Option<(usize, FlatSigId, u32, u32, u32, u32, &Expr, &Expr)> {
     if stmts.len() < 2 {
         return None;
     }
