@@ -621,3 +621,93 @@ int main() {
 "#;
     compile_and_run_cpp("fused_run", &hpp, harness);
 }
+
+#[test]
+fn fused_run_does_not_reference_uncached_state_wires() {
+    // State-only wires (`pick`, `pick_valid`) live inside `eval_state_comb()` and are not
+    // cached unless directly read outside it. Neither `plan_pre_seq_guards` (via `red_or`)
+    // nor `seq_opt` (via `wire_defs` expansion) may emit references to those uncached wires
+    // inside `step_clk()` / `run_clk()`.
+    let src = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input in_en(Dynamic(clk));
+  input in_mask(Dynamic(clk)): Bits(8);
+  input in_val(Dynamic(clk)): Int(8);
+  output any_valid(Dynamic(clk));
+  output acc_out(Dynamic(clk)): Int(8);
+} {
+  let t = Dynamic(clk);
+  reg mask(t): Bits(8) = 0;
+  reg slots(t): Array(Int(8), 8) = 0;
+  reg acc(t): Int(8) = 0;
+
+  logic pick(t): Bits(8) = mask.firstOne();
+  logic pick_valid(t) = |pick;
+  logic grant(t): Bits(8) = pick;
+  logic grant_valid(t) = pick_valid;
+
+  // Input-dependent pre-seq logic that reads `grant` (cached) so guard analysis considers
+  // `pick_valid = red_or(pick)` as a candidate guard.
+  logic picked_val(t): Int(8) = slots.selectOneHot(grant);
+  logic masked_val(t): Int(8) = if in_en && grant_valid { picked_val ^ in_val } else { 0#8 };
+
+  assign any_valid = pick_valid;
+  assign acc_out = acc;
+
+  for i in 0..8 {
+    seq clk {
+      if grant_valid && (grant{i}) {
+        mask{i} = 0;
+      } else if in_en && (in_mask{i}) {
+        mask{i} = 1;
+        slots[i] = in_val;
+      };
+    }
+  }
+  seq clk {
+    if in_en && grant_valid {
+      acc = acc + masked_val;
+    };
+  }
+}
+"#;
+    let hpp = emit_from_neo(src, SimOptions::default());
+    assert!(
+        hpp.contains("uint64_t run_clk("),
+        "expected fused run_clk() for state-only outputs"
+    );
+
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim a, b;
+  a.step_reset();
+  b.step_reset();
+  for (uint32_t c = 0; c < 64; ++c) {
+    uint8_t en = (c & 1) ? 1 : 0;
+    uint8_t m = uint8_t(1u << (c & 7));
+    uint8_t v = uint8_t((c * 37u + 11u) & 0xFFu);
+    a.in_en = en; a.in_mask = m; a.in_val = v;
+    a.step();
+  }
+  uint32_t cyc = 0;
+  b.run([&](const TopSim::Outputs&, TopSim::Inputs& in) -> bool {
+    in.in_en = (cyc & 1) ? 1 : 0;
+    in.in_mask = uint8_t(1u << (cyc & 7));
+    in.in_val = uint8_t((cyc * 37u + 11u) & 0xFFu);
+    ++cyc;
+    return true;
+  }, 64);
+  if (a.any_valid != b.any_valid || a.acc_out != b.acc_out) {
+    std::fprintf(stderr, "mismatch: step=(%u,%u) run=(%u,%u)\n",
+                 a.any_valid, a.acc_out, b.any_valid, b.acc_out);
+    return 1;
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("fused_run_uncached_state_wire", &hpp, harness);
+}

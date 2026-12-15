@@ -113,6 +113,8 @@ struct CppEmitter<'a> {
     state_output_comb_set: HashSet<CombNode>,
     /// Internal wire signals cached in `c_<name>` members by `eval_state_comb()`.
     cached_state_wire_set: HashSet<FlatSigId>,
+    /// Output port signals computed by `eval_state_comb()` (already up to date before `step_clk()`).
+    cached_state_output_set: HashSet<FlatSigId>,
     /// Stateful `HwType::Array` registers unpacked to `std::array<storage_t<ElemW>, Count>`.
     unpacked_arrays: HashMap<FlatSigId, UnpackedArrayInfo>,
     /// Counter for unique local temporary names inside compressed seq blocks.
@@ -231,6 +233,18 @@ impl<'a> CppEmitter<'a> {
         } else {
             HashSet::new()
         };
+        let mut cached_state_output_set: HashSet<FlatSigId> = HashSet::new();
+        if use_state_cache {
+            let mut state_written = Vec::new();
+            for &cnode in &analyzed.state_output_comb_nodes {
+                collect_comb_node_written_sigs(cnode, flat, &mut state_written);
+            }
+            for sig in state_written {
+                if flat.signal(sig).kind == SignalKind::PortOutput {
+                    cached_state_output_set.insert(sig);
+                }
+            }
+        }
         let unpacked_arrays = if options.enable_trace {
             HashMap::new()
         } else {
@@ -253,6 +267,7 @@ impl<'a> CppEmitter<'a> {
             use_state_cache,
             state_output_comb_set,
             cached_state_wire_set,
+            cached_state_output_set,
             unpacked_arrays,
             tmp_id: 0,
             assert_exit_label: None,
@@ -1394,6 +1409,34 @@ impl<'a> CppEmitter<'a> {
         dom: &ClockDomainAnalysis,
         reset_active: bool,
     ) -> Result<(), SimError> {
+        // Compute pre_seq_comb_nodes (skipping nodes already cached by `eval_state_comb`)
+        // first so `collect_safe_wire_defs` only expands into wires/outputs available in scope.
+        let pre_nodes: Vec<CombNode> = dom
+            .pre_seq_comb_nodes
+            .iter()
+            .copied()
+            .filter(|n| !self.state_output_comb_set.contains(n))
+            .collect();
+        let mut available_wires = self.cached_state_wire_set.clone();
+        let mut available_outputs = self.cached_state_output_set.clone();
+        {
+            let mut pre_written = Vec::new();
+            for &cnode in &pre_nodes {
+                collect_comb_node_written_sigs(cnode, self.flat, &mut pre_written);
+            }
+            for sig in pre_written {
+                match self.flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        available_wires.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        available_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+
         // Pre-optimize sequential statements so guard analysis sees the exact compressed reads.
         let shadow_set: HashSet<FlatSigId> = dom.needs_shadow_regs.iter().copied().collect();
         let unshadowed_written: HashSet<FlatSigId> = dom
@@ -1402,7 +1445,12 @@ impl<'a> CppEmitter<'a> {
             .copied()
             .filter(|r| !shadow_set.contains(r))
             .collect();
-        let wire_defs = collect_safe_wire_defs(self.flat, &unshadowed_written);
+        let wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &unshadowed_written,
+            &available_wires,
+            &available_outputs,
+        );
         let opt_reset_seq = if reset_active {
             Vec::new()
         } else {
@@ -1411,14 +1459,7 @@ impl<'a> CppEmitter<'a> {
         let opt_unreset_seq =
             optimize_seq_stmts(&dom.stateful_unreset_seq_stmts, &wire_defs, self.flat);
 
-        // Compute pre_seq_comb_nodes (skipping nodes already cached by `eval_state_comb`)
-        // and plan dead-wire pruning + demand-driven 1-bit guards.
-        let pre_nodes: Vec<CombNode> = dom
-            .pre_seq_comb_nodes
-            .iter()
-            .copied()
-            .filter(|n| !self.state_output_comb_set.contains(n))
-            .collect();
+        // Plan dead-wire pruning + demand-driven 1-bit guards.
         let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
         for check in &self.flat.assertions {
             if check.clock == dom.clock && !(reset_active && check.disabled_on_reset) {
@@ -1451,6 +1492,8 @@ impl<'a> CppEmitter<'a> {
             &wire_defs,
             &self.guaranteed_onehot,
             &unconditional_reads,
+            &self.cached_state_wire_set,
+            &self.cached_state_output_set,
             self.flat,
         );
 
@@ -2805,7 +2848,27 @@ impl<'a> CppEmitter<'a> {
                 .copied()
                 .filter(|r| !shadow_set.contains(r))
                 .collect();
-            collect_safe_wire_defs(self.flat, &unshadowed_written)
+            let mut available_wires = self.cached_state_wire_set.clone();
+            let mut available_outputs = self.cached_state_output_set.clone();
+            if let ReadScope::Member { overrides, .. } = read_scope {
+                for &sig in overrides.keys() {
+                    match self.flat.signal(sig).kind {
+                        SignalKind::Wire => {
+                            available_wires.insert(sig);
+                        }
+                        SignalKind::PortOutput => {
+                            available_outputs.insert(sig);
+                        }
+                        SignalKind::PortInput | SignalKind::Reg => {}
+                    }
+                }
+            }
+            collect_safe_wire_defs(
+                self.flat,
+                &unshadowed_written,
+                &available_wires,
+                &available_outputs,
+            )
         } else {
             HashMap::new()
         };

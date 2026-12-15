@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use neo_ir::{BinaryOp, BitConst, Expr, LValue, SignalId, Stmt, UnaryOp};
+use neo_ir::{BinaryOp, BitConst, Expr, LValue, SignalId, SignalKind, Stmt, UnaryOp};
 
 use crate::analysis::collect_stmt_sig_io;
 use crate::flatten::{FlatDesign, FlatSigId};
@@ -21,10 +21,13 @@ use crate::patterns::extract_eq_const;
 pub type WireDefs<'a> = HashMap<FlatSigId, &'a Expr>;
 
 /// Builds a map of simple single-whole-assign combinational wires in `flat` whose RHS does not
-/// read any unshadowed register that could be mutated during `seq` execution.
+/// read any unshadowed register that could be mutated during `seq` execution and only references
+/// wires and output ports that are in scope at the expansion site.
 pub fn collect_safe_wire_defs<'a>(
     flat: &'a FlatDesign,
     unshadowed_written_regs: &HashSet<FlatSigId>,
+    available_wires: &HashSet<FlatSigId>,
+    available_outputs: &HashSet<FlatSigId>,
 ) -> WireDefs<'a> {
     let mut counts: HashMap<FlatSigId, usize> = HashMap::new();
     let mut defs: HashMap<FlatSigId, &Expr> = HashMap::new();
@@ -49,7 +52,14 @@ pub fn collect_safe_wire_defs<'a>(
         }
         let mut rs = HashSet::new();
         crate::analysis::collect_expr_sigs(rhs, &mut rs);
-        rs.iter().all(|r| !unshadowed_written_regs.contains(r))
+        rs.iter().all(|r| {
+            !unshadowed_written_regs.contains(r)
+                && match flat.signal(*r).kind {
+                    SignalKind::Wire => available_wires.contains(r),
+                    SignalKind::PortOutput => available_outputs.contains(r),
+                    SignalKind::PortInput | SignalKind::Reg => true,
+                }
+        })
     });
     defs
 }

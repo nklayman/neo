@@ -793,12 +793,15 @@ pub struct PreSeqGuardPlan {
 }
 
 /// Computes dead local wires and sound 1-bit execution guards for `pre_seq_comb_nodes`.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_pre_seq_guards(
     pre_nodes: &[CombNode],
     optimized_seq_stmts: &[Stmt],
     wire_defs: &WireDefs<'_>,
     guaranteed_onehot: &HashSet<FlatSigId>,
     unconditional_reads: &HashSet<FlatSigId>,
+    cached_state_wires: &HashSet<FlatSigId>,
+    cached_state_outputs: &HashSet<FlatSigId>,
     flat: &FlatDesign,
 ) -> PreSeqGuardPlan {
     // 1. Collect guarded reads from `optimized_seq_stmts` (matching what `emit_stmts_with_seq_opt`
@@ -1030,13 +1033,17 @@ pub fn plan_pre_seq_guards(
             }
         }
         // Filter out any guard `g` that is NOT available strictly before `pos`, is wider than 64 bits,
-        // or is written by this node.
+        // is an uncached wire/output omitted from `pre_nodes`, or is written by this node.
         let is_valid_guard = |g: &FlatSigId| {
             !ws.contains(g)
                 && flat.signal(*g).width <= 64
                 && match sig_def_pos.get(g) {
                     Some(&gpos) => gpos < pos,
-                    None => true, // cached state wire / port / reg: already available before pre_nodes!
+                    None => match flat.signal(*g).kind {
+                        SignalKind::Wire => cached_state_wires.contains(g),
+                        SignalKind::PortOutput => cached_state_outputs.contains(g),
+                        SignalKind::PortInput | SignalKind::Reg => true,
+                    },
                 }
         };
         eff_guards.retain(is_valid_guard);
