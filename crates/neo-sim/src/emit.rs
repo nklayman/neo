@@ -10,7 +10,7 @@ use neo_ir::{
 use crate::SimError;
 use crate::analysis::{
     AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
-    PipelineIsland, collect_stmt_sig_io,
+    PipelineIsland, collect_expr_sigs, collect_stmt_sig_io,
 };
 use crate::array_opt::{UnpackedArrayInfo, find_unpacked_array_regs};
 use crate::comb_opt::{
@@ -1436,6 +1436,11 @@ impl<'a> CppEmitter<'a> {
         for isl in &dom.fused_islands {
             if !(reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset) {
                 unconditional_reads.extend(isl.input_signals.iter().copied());
+                if let Some(gate) = &isl.gate {
+                    let mut sigs = HashSet::new();
+                    collect_expr_sigs(gate, &mut sigs);
+                    unconditional_reads.extend(sigs);
+                }
             }
         }
         let mut combined_seq = opt_reset_seq.clone();
@@ -1545,13 +1550,22 @@ impl<'a> CppEmitter<'a> {
                 .iter()
                 .map(|&s| self.read_sig(s, &scope))
                 .collect();
-            self.line(&format!(
-                "PipeOut_{} _pipe_next_{} = eval_pipe_{}({});",
-                isl.id,
-                isl.id,
-                isl.id,
-                args.join(", ")
-            ));
+            let id = isl.id;
+            if let Some(gate) = &isl.gate {
+                // A stalled pipeline keeps every stage, so its ring neither fills nor rotates.
+                let en = self.emit_cond_bool(gate, &scope)?;
+                self.line(&format!("const bool _pipe_en_{id} = {en};"));
+                self.line(&format!("PipeOut_{id} _pipe_next_{id}{{}};"));
+                self.line(&format!(
+                    "if (_pipe_en_{id}) _pipe_next_{id} = eval_pipe_{id}({});",
+                    args.join(", ")
+                ));
+            } else {
+                self.line(&format!(
+                    "PipeOut_{id} _pipe_next_{id} = eval_pipe_{id}({});",
+                    args.join(", ")
+                ));
+            }
             evaluated_islands.push(isl);
         }
 
@@ -1595,14 +1609,22 @@ impl<'a> CppEmitter<'a> {
             if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {
                 self.line(&format!("init_pipe_{}(true);", isl.id));
             } else if evaluated_islands.iter().any(|e| e.id == isl.id) {
+                let id = isl.id;
+                if isl.gate.is_some() {
+                    self.line(&format!("if (_pipe_en_{id}) {{"));
+                    self.indent += 1;
+                }
                 self.line(&format!(
-                    "pipe_ring_{}[pipe_head_{}] = _pipe_next_{};",
-                    isl.id, isl.id, isl.id
+                    "pipe_ring_{id}[pipe_head_{id}] = _pipe_next_{id};"
                 ));
                 self.line(&format!(
-                    "if (++pipe_head_{} == {}) pipe_head_{} = 0;",
-                    isl.id, isl.depth, isl.id
+                    "if (++pipe_head_{id} == {}) pipe_head_{id} = 0;",
+                    isl.depth
                 ));
+                if isl.gate.is_some() {
+                    self.indent -= 1;
+                    self.line("}");
+                }
             }
         }
 
@@ -1810,6 +1832,17 @@ impl<'a> CppEmitter<'a> {
                 .map(|p| cpp_ident(&p.name))
                 .collect()
         };
+
+        if let Some(gate) = &isl.gate {
+            return self.emit_gated_open_loop_batch_body(
+                isl,
+                gate,
+                depth,
+                soa,
+                &dom_inputs,
+                &dom_outputs,
+            );
+        }
 
         // Fallback for n < depth: just run scalar ring advance.
         self.line(&format!("if (n < {depth}) {{"));
@@ -2111,6 +2144,138 @@ impl<'a> CppEmitter<'a> {
             self.emit_call_post_state_comb();
         }
         Ok(())
+    }
+
+    /// Batch body for a single-clock stallable pipeline whose inputs and enable are ports.
+    /// Only enabled edges feed the pipeline, so each chunk packs their inputs, runs the
+    /// kernel over the packed lanes as a pure map, and gives edge `i` the result selected by
+    /// the number of enabled edges so far. Lanes before the chunk come from the ring.
+    fn emit_gated_open_loop_batch_body(
+        &mut self,
+        isl: &PipelineIsland,
+        gate: &Expr,
+        depth: usize,
+        soa: bool,
+        dom_inputs: &[String],
+        dom_outputs: &[String],
+    ) -> Result<(), SimError> {
+        const CHUNK: usize = 256;
+        let id = isl.id;
+        let at = |name: &str, idx: &str| {
+            if soa {
+                format!("in_{name}[{idx}]")
+            } else {
+                format!("in[{idx}].{name}")
+            }
+        };
+        // The kernel inputs and the gate's logic read only data input ports.
+        let lane_reads: HashMap<FlatSigId, String> = self
+            .data_inputs
+            .iter()
+            .map(|p| (p.signal, at(&cpp_ident(&p.name), "_i")))
+            .collect();
+
+        self.line(&format!("constexpr size_t _CH = {CHUNK};"));
+        self.line("for (size_t _base = 0; _base < n; _base += _CH) {");
+        self.indent += 1;
+        self.line("const size_t _m = (n - _base < _CH) ? (n - _base) : _CH;");
+        for (k, &s) in isl.input_signals.iter().enumerate() {
+            let w = self.flat.signal(s).width;
+            self.line(&format!("{} _cin_{k}[_CH];", cpp_type(w)));
+        }
+        self.line("size_t _cnt = 0;");
+        self.line("for (size_t j = 0; j < _m; ++j) {");
+        self.indent += 1;
+        self.line("const size_t _i = _base + j;");
+        let en = self.emit_gate_lane(isl, gate, &lane_reads)?;
+        self.line(&format!("const bool _e = {en};"));
+        for (k, &s) in isl.input_signals.iter().enumerate() {
+            self.line(&format!("_cin_{k}[_cnt] = {};", lane_reads[&s]));
+        }
+        self.line("_cnt += _e;");
+        self.indent -= 1;
+        self.line("}");
+        // Every slot is written before it is read; skip `PipeOut`'s zero-initialization.
+        self.line(&format!(
+            "union _ResBuf {{ _ResBuf() {{}} PipeOut_{id} v[_CH + {depth}]; }} _rb;"
+        ));
+        self.line(&format!("PipeOut_{id}* const _res = _rb.v;"));
+        self.line(&format!(
+            "for (size_t j = 0; j < {depth}; ++j) _res[j] = pipe_ring_{id}[(pipe_head_{id} + j) % {depth}];"
+        ));
+        self.line("#if defined(__clang__)");
+        self.line("#pragma clang loop vectorize(enable) interleave(enable)");
+        self.line("#elif defined(__GNUC__)");
+        self.line("#pragma GCC ivdep");
+        self.line("#endif");
+        let args: Vec<String> = (0..isl.input_signals.len())
+            .map(|k| format!("_cin_{k}[j]"))
+            .collect();
+        self.line(&format!(
+            "for (size_t j = 0; j < _cnt; ++j) _res[{depth} + j] = eval_pipe_{id}({});",
+            args.join(", ")
+        ));
+        self.line("size_t _c = 0;");
+        self.line("for (size_t j = 0; j < _m; ++j) {");
+        self.indent += 1;
+        // Re-evaluating the enable beats storing it: the lane loop stays store-free.
+        self.line("const size_t _i = _base + j;");
+        let en = self.emit_gate_lane(isl, gate, &lane_reads)?;
+        self.line(&format!("_c += {en};"));
+        self.line(&format!(
+            "const Outputs _o = materialize_out_{id}(_res[_c]);"
+        ));
+        for pname in dom_outputs {
+            if soa {
+                self.line(&format!("out_{pname}[_base + j] = _o.{pname};"));
+            } else {
+                self.line(&format!("out[_base + j].{pname} = _o.{pname};"));
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.line(&format!(
+            "for (size_t j = 0; j < {depth}; ++j) pipe_ring_{id}[j] = _res[_cnt + j];"
+        ));
+        self.line(&format!("pipe_head_{id} = 0;"));
+        self.indent -= 1;
+        self.line("}");
+        self.line("if (n == 0) return;");
+        for pname in dom_inputs {
+            self.line(&format!("{pname} = {};", at(pname, "n - 1")));
+        }
+        self.emit_call_post_state_comb();
+        Ok(())
+    }
+
+    /// Evaluates a gated island's enable for the lane whose inputs `lane_reads` names,
+    /// declaring the gate's wires as lane locals. Returns the C++ condition.
+    fn emit_gate_lane(
+        &mut self,
+        isl: &PipelineIsland,
+        gate: &Expr,
+        lane_reads: &HashMap<FlatSigId, String>,
+    ) -> Result<String, SimError> {
+        let mut locals = lane_reads.clone();
+        let mut wires = Vec::new();
+        for &cnode in &isl.gate_comb_nodes {
+            collect_comb_node_written_sigs(cnode, self.flat, &mut wires);
+        }
+        wires.sort();
+        wires.dedup();
+        for w in wires {
+            let vname = format!("_g_{}", self.sig_names[w.0 as usize]);
+            self.line(&format!(
+                "{} {vname} = {{}};",
+                cpp_type(self.flat.signal(w).width)
+            ));
+            locals.insert(w, vname);
+        }
+        for &cnode in &isl.gate_comb_nodes {
+            let scope = ReadScope::PureLocal { locals: &locals };
+            self.emit_comb_node(cnode, &scope, &locals)?;
+        }
+        self.emit_cond_bool(gate, &ReadScope::PureLocal { locals: &locals })
     }
 
     fn emit_scalar_batch_loop(&mut self, cname: &str, soa: bool) {

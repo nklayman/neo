@@ -74,6 +74,8 @@ Each top-level clock `clk` emits:
 ### 4.2 Pipeline Stage Fusion (Temporal Collapse)
 The simulator groups `SingleCycle` registers by trigger and offset. For `Dynamic` registers it follows single-predecessor dependencies through combinational logic, stopping at branches and skipping cycles. In fast models, `delay.rs` first exposes the elements of a packed shift register if only the last element is observed. Both paths use the same full-write, reset and external-consumer checks.
 
+A register written only as `if gate { <full write> }`, with no else, is checked as its inner write and keeps `gate` as its enable. Adjacent stages join an island only if their enables are structurally identical, and the enable may not read the island's registers. A gated island samples its enable before the edge and evaluates the kernel and rotates its ring only when it is true, so the ring holds the next $L$ outputs in enabled edges rather than in cycles. Open-loop batching of a gated island packs the inputs of enabled edges into a chunk, maps the kernel over them, and gives each edge the entry indexed by its running enable count. A gated island never uses closed-loop super-stepping, which assumes every ring rotates on every edge.
+
 RAM outputs are sampled inputs to a pure kernel. RAM address, data and mask inputs and assertion predicates act as external consumers. A domain with these effects uses an ordered loop for the effects, including the first phase of a single-clock super-step. Captured assertions use scalar stepping so that a failure leaves all earlier edges committed.
 
 For each structurally verified `PipelineIsland` of depth $L \ge 2$:
@@ -95,7 +97,7 @@ For each structurally verified `PipelineIsland` of depth $L \ge 2$:
 
 **Guaranteed by `neo-sim`:**
 - Exact 2-state cycle-by-cycle equivalence with `neo-sv` + Verilator (`--x-initial 0 --x-assign 0`) on all top-level output ports from cycle 0 onward, including startup warmup cycles, synchronous/asynchronous resets, and arbitrary mixes of scalar `step()` and batched `step_batch_*()` calls.
-- Fusion soundness does not rely on `IrTiming` being valid: `analysis.rs` rejects or splits any island with feedback, skip edges, mid-stage inputs, conditional hold-state registers, external taps, or mixed reset policies even under forged IR timing metadata.
+- Fusion soundness does not rely on `IrTiming` being valid: `analysis.rs` rejects or splits any island with feedback, skip edges, mid-stage inputs, conditional holds other than a shared enable, external taps, or mixed reset policies even under forged IR timing metadata.
 
 **Outside the contract / current limitations:**
 - **Internal observability & waveforms:** In fused mode (`SimOptions::fuse_pipelines = true`), eliminated intermediate registers do not exist in the simulator struct and cannot be inspected or dumped to VCD/FST. Use reference mode (`--sim-no-fuse` / `fuse_pipelines = false`) for full internal observability.

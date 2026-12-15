@@ -96,6 +96,14 @@ pub struct PipelineIsland {
     pub owned_comb_nodes: HashSet<CombNode>,
     /// Optional statically-proved `Option(T)` / tagged-union invalid-token short-circuit.
     pub invalid_guard: Option<InvalidGuard>,
+    /// Shared enable of a stallable pipeline. Every stage is written as `if gate { .. }` with
+    /// no else, so the island advances (and its ring rotates) only on edges where the gate,
+    /// read before the edge, is true. The gate never reads the island's own registers.
+    pub gate: Option<Expr>,
+    /// Combinational nodes computing the gate's wires, in topological order.
+    pub gate_comb_nodes: Vec<CombNode>,
+    /// The gate depends only on top-level inputs (through `gate_comb_nodes`).
+    pub gate_reads_only_ports: bool,
 }
 
 /// Execution strategy for a clock domain's `step_batch_<clk>` kernel.
@@ -435,6 +443,8 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut candidates: BTreeMap<u32, BTreeMap<i64, Vec<FlatSigId>>> = BTreeMap::new();
         let mut dynamic = BTreeSet::new();
         let mut reg_full_const_reset: HashMap<FlatSigId, bool> = HashMap::new();
+        // Enables of registers written only as `if gate { <full write> }`.
+        let mut reg_gate: HashMap<FlatSigId, Expr> = HashMap::new();
 
         for &r in &regs_on_clk {
             let sig = flat.signal(r);
@@ -452,9 +462,18 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             if sb.edge != ClockEdge::Posedge {
                 continue;
             }
-            // Must be unconditionally overwritten on every path covering all bits [0..width).
+            // Must be unconditionally overwritten on every path covering all bits [0..width),
+            // or fully overwritten under a single enable that otherwise holds the register.
+            // A gated stage is checked as its inner write; the island keeps the gate.
             if !is_unconditionally_assigned(&sb.stmts, r, sig.width) {
-                continue;
+                let key = (sbis[0], r);
+                let Some((gate, inner)) = split_gate(&updates[&key].0, r, sig.width) else {
+                    continue;
+                };
+                let mut reads = HashSet::new();
+                collect_stmt_sig_io(&inner, &mut HashSet::new(), &mut reads);
+                updates.insert(key, (inner, reads));
+                reg_gate.insert(r, gate);
             }
             // Check reset status: either no reset, or full constant reset covering [0..width).
             let has_rst = reg_has_reset.contains_key(&r);
@@ -549,6 +568,14 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                     let clk_has_reset =
                         clk.reset_active_high_signal.is_some() || clk.reset_port_signal.is_some();
 
+                    // A stage's shared enable: `Some(None)` when ungated, `None` when its
+                    // registers disagree (such a stage cannot join an island).
+                    let stage_gate = |off: i64| -> Option<Option<&Expr>> {
+                        let mut gates = by_offset[&off].iter().map(|r| reg_gate.get(r));
+                        let first = gates.next()?;
+                        gates.all(|g| g == first).then_some(first)
+                    };
+
                     let mut cut_after: HashSet<i64> = HashSet::new();
                     let mut stage_owned = HashMap::new();
                     for off in (run_start + 1)..=run_end {
@@ -559,6 +586,13 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                         // Condition 1: stage `off` reads ONLY regs from `off - 1`.
                         let inputs_only_prev = leaves.iter().all(|l| prev_regs.contains(l));
                         if !inputs_only_prev {
+                            cut_after.insert(off - 1);
+                            continue;
+                        }
+
+                        // Condition 4: both stages advance on the same edges.
+                        let prev_gate = stage_gate(off - 1);
+                        if prev_gate.is_none() || prev_gate != stage_gate(off) {
                             cut_after.insert(off - 1);
                             continue;
                         }
@@ -622,6 +656,24 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 .iter()
                                 .all(|l| !all_island_regs.contains(l));
 
+                            // The enable is sampled before the edge, outside the kernel, so it
+                            // cannot depend on the registers the kernel eliminates.
+                            let gate = stage_gate(sub_start).flatten().cloned();
+                            let mut gate_sigs = HashSet::new();
+                            if let Some(g) = &gate {
+                                collect_expr_sigs(g, &mut gate_sigs);
+                            }
+                            let (gate_node_idx, gate_leaves) = backward_cone(&gate_sigs, false);
+                            let gate_clean = gate_sigs
+                                .iter()
+                                .chain(gate_leaves.iter())
+                                .all(|s| !all_island_regs.contains(s));
+                            let gate_comb_nodes: Vec<CombNode> =
+                                gate_node_idx.iter().map(|&i| all_nodes[i]).collect();
+                            let gate_reads_only_ports = gate_leaves
+                                .iter()
+                                .all(|&s| flat.signal(s).kind == SignalKind::PortInput);
+
                             // Check consistent reset policy across the whole sub-run.
                             let all_const_rst =
                                 all_island_regs.iter().all(|r| reg_full_const_reset[r]);
@@ -637,7 +689,10 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                 None
                             };
 
-                            if stage0_clean && let Some(reset_policy) = reset_policy {
+                            if stage0_clean
+                                && gate_clean
+                                && let Some(reset_policy) = reset_policy
+                            {
                                 let island_id = next_island_id;
                                 next_island_id += 1;
 
@@ -720,6 +775,9 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                                     internal_regs,
                                     owned_comb_nodes,
                                     invalid_guard,
+                                    gate,
+                                    gate_comb_nodes,
+                                    gate_reads_only_ports,
                                 });
                             }
                         }
@@ -796,6 +854,9 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                 &mut dummy_w,
                 &mut seq_read_seeds,
             );
+            if let Some(gate) = &island.gate {
+                collect_expr_sigs(gate, &mut seq_read_seeds);
+            }
         }
         let (pre_seq_indices, _) = backward_cone(&seq_read_seeds, false);
         let pre_seq_comb_nodes: Vec<CombNode> = pre_seq_indices
@@ -859,10 +920,12 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut domain_output_comb_nodes = Vec::new();
         let batch_strategy = if fused_islands.len() == 1 {
             let isl = &fused_islands[0];
+            // A gated kernel batches only in single-clock designs, where it owns every port.
             let all_inputs_are_ports = isl
                 .input_signals
                 .iter()
-                .all(|&s| flat.signal(s).kind == SignalKind::PortInput);
+                .all(|&s| flat.signal(s).kind == SignalKind::PortInput)
+                && (isl.gate.is_none() || (isl.gate_reads_only_ports && flat.clocks.len() == 1));
             let out_reg_set: HashSet<FlatSigId> = isl.output_regs.iter().copied().collect();
 
             if !has_edge_effects
@@ -929,6 +992,16 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             }
         } else {
             BatchStrategy::StandardLoop
+        };
+
+        // Super-stepping assumes every ring rotates on every edge; a gated ring does not.
+        let batch_strategy = match batch_strategy {
+            BatchStrategy::ClosedLoopSuperStep { .. }
+                if fused_islands.iter().any(|i| i.gate.is_some()) =>
+            {
+                BatchStrategy::StandardLoop
+            }
+            other => other,
         };
 
         domains.push(ClockDomainAnalysis {
@@ -1088,6 +1161,9 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             for &s in &isl.input_signals {
                 external_reads.insert(s);
             }
+            if let Some(gate) = &isl.gate {
+                collect_expr_sigs(gate, &mut external_reads);
+            }
         }
     }
     for check in &flat.assertions {
@@ -1200,6 +1276,23 @@ fn exclusive_consumers(
     }
 
     Some(owned)
+}
+
+/// Splits a register's update `if gate { body }` (no else) into `(gate, body)` when `body`
+/// overwrites every bit of `reg`, so the register either fully updates or holds.
+fn split_gate(stmts: &[Stmt], reg: FlatSigId, width: u32) -> Option<(Expr, Vec<Stmt>)> {
+    let [
+        Stmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        },
+    ] = stmts
+    else {
+        return None;
+    };
+    (else_stmts.is_empty() && is_unconditionally_assigned(then_stmts, reg, width))
+        .then(|| (cond.clone(), then_stmts.clone()))
 }
 
 /// Checks if `reg` has all bits `[0..width)` unconditionally overwritten on every path through `stmts`.

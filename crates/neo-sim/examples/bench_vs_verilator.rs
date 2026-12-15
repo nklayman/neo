@@ -1240,4 +1240,115 @@ int main() {{
             &cpp,
         );
     }
+
+    // 10. Stallable 8-stage pipeline: every stage holds under one shared enable.
+    for (tag, density) in [
+        ("dense", 0),
+        ("random50", 1),
+        ("random10", 2),
+        ("bursty10", 3),
+    ] {
+        let src = r#"
+@top
+module StallPipe(clk: Clock) {
+  input en(Dynamic(clk));
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+} {
+  reg a(Dynamic(clk)): Int(32);
+  reg b(Dynamic(clk)): Int(32);
+  reg c(Dynamic(clk)): Int(32);
+  reg d(Dynamic(clk)): Int(32);
+  reg e(Dynamic(clk)): Int(32);
+  reg f(Dynamic(clk)): Int(32);
+  reg g(Dynamic(clk)): Int(32);
+  reg h(Dynamic(clk)): Int(32);
+  seq clk {
+    if en {
+      a = x * x + x;
+      b = a * a - a;
+      c = b * b + b;
+      d = c * c - c;
+      e = d * d + d;
+      f = e * e - e;
+      g = f * f + f;
+      h = g * g - g;
+    }
+  }
+  assign y = h;
+}
+"#;
+        let (sv, fused, ref_h, rep) = compile_source(src);
+        let probe = r#"#include "fused.sim.hpp"
+void probe(FusedSim& s, const uint8_t* e, const uint32_t* x, uint32_t* y, size_t n) { s.step_batch_soa(e, x, y, n); }
+"#;
+        let cpp = format!(
+            r#"{HARNESS_COMMON}
+#include "VStallPipe.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+[[gnu::noinline]] static void run_v(const uint8_t* e, const uint32_t* x, uint32_t* y, size_t n) {{
+  VStallPipe v;
+  for (size_t i = 0; i < n; ++i) {{
+    v.en = e[i]; v.x = x[i];
+    v.clk = 0; v.eval();
+    v.clk = 1; v.eval();
+    y[i] = v.y;
+  }}
+}}
+[[gnu::noinline]] static void run_ref(const uint8_t* e, const uint32_t* x, uint32_t* y, size_t n) {{
+  RefSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.en = e[i]; s.x = x[i]; s.step(); y[i] = s.y; }}
+}}
+[[gnu::noinline]] static void run_fused(const uint8_t* e, const uint32_t* x, uint32_t* y, size_t n) {{
+  FusedSim s;
+  for (size_t i = 0; i < n; ++i) {{ s.en = e[i]; s.x = x[i]; s.step(); y[i] = s.y; }}
+}}
+[[gnu::noinline]] static void run_batch(const uint8_t* e, const uint32_t* x, uint32_t* y, size_t n) {{
+  FusedSim s;
+  s.step_batch_soa(e, x, y, n);
+}}
+
+int main() {{
+  constexpr size_t MAX_N = 1 << 20;
+  std::vector<uint8_t> en(MAX_N);
+  std::vector<uint32_t> x(MAX_N), ref_y(MAX_N), out_y(MAX_N);
+  uint64_t rng = 0x20261215deadbeefULL;
+  for (size_t i = 0; i < MAX_N; ++i) {{
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    x[i] = uint32_t(rng);
+    const uint32_t r = uint32_t(rng >> 40) % 100;
+    en[i] = {density} == 0 ? 1 : {density} == 1 ? (r < 50) : {density} == 2 ? (r < 10) : ((i / 64) % 10 == 0);
+  }}
+  run_v(en.data(), x.data(), ref_y.data(), MAX_N);
+
+  BenchSuite<4> suite{{
+    {{"verilator", "ref", "fused", "batch"}},
+    {{
+      [&](size_t n) {{ run_v(en.data(), x.data(), out_y.data(), n); }},
+      [&](size_t n) {{ run_ref(en.data(), x.data(), out_y.data(), n); }},
+      [&](size_t n) {{ run_fused(en.data(), x.data(), out_y.data(), n); }},
+      [&](size_t n) {{ run_batch(en.data(), x.data(), out_y.data(), n); }},
+    }},
+    [&](size_t n) {{ for (size_t i = 0; i < n; ++i) out_y[i] = ~ref_y[i]; }},
+    [&](size_t, size_t n) {{
+      for (size_t i = 0; i < n; ++i) if (out_y[i] != ref_y[i]) return false;
+      return true;
+    }},
+  }};
+  return suite.run_sizes({{1, 257, 16384, MAX_N}});
+}}
+"#
+        );
+        run_bench(
+            &format!("gated_pipe_8stage_{tag}"),
+            &sv,
+            &fused,
+            &ref_h,
+            &rep,
+            probe,
+            &cpp,
+        );
+    }
 }

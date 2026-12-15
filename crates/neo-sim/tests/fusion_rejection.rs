@@ -619,6 +619,13 @@ fn dynamic_chains_require_independent_unconditional_stages() {
         ("a = x; if !flush { b = next; };", 0),
         ("a = x; b = if flush { 0#8 } else { next };", 0),
         ("a = x; b = next; assert(next != 0#8, \"tap\");", 0),
+        // Stages that hold under one shared enable stall together, so they fuse.
+        ("if flush { a = x; b = next; };", 1),
+        ("if flush { a = x; }; if flush { b = next; };", 1),
+        // Different enables, or an enable that reads the pipeline itself, do not.
+        ("if flush { a = x; }; if !flush { b = next; };", 0),
+        ("if (b{0} == \"1\") { a = x; b = next; };", 0),
+        ("if flush { a = x; b = next; } else { a = x; };", 0),
     ] {
         let design = compile_neo(&template.replace("UPDATE", update));
         let (_, report) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();

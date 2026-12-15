@@ -588,6 +588,211 @@ int main() {
     assert!(out.contains("OK hybrid_closed_loop"), "{out}");
 }
 
+/// Stallable pipelines (`if go { a = f(x); b = g(a); .. }`) fuse into a ring that rotates only
+/// on enabled edges. Covers reset constants under a gate driven through a comb wire (open-loop
+/// batch kernel), a gate that reads FSM state (scalar batch), and unreset stages that keep
+/// advancing under their gate while the clock's reset is asserted.
+#[test]
+fn equiv_gated_pipelines_against_verilator() {
+    let template = r#"
+@top
+module TOP(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input hold(Dynamic(clk));
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+  output z(Dynamic(clk)): Int(8);
+} {
+  reg a(Dynamic(clk)): Int(32) INIT_A;
+  reg b(Dynamic(clk)): Int(32) INIT_B;
+  reg c(Dynamic(clk)): Int(32) INIT_C;
+  reg d(Dynamic(clk)): Int(32) INIT_D;
+  reg e(Dynamic(clk)): Int(32) INIT_E;
+  KDECL
+  logic go(Dynamic(clk)) = GATE;
+  seq clk {
+    COUNT
+    if go {
+      a = x * 3#32 + 1#32;
+      b = (a ^ 0x5a5a5a5a#32) + a;
+      c = b * b - 7#32;
+      d = (c >> 3#5) ^ c;
+      e = d + 0x1234#32;
+    }
+  }
+  assign y = e;
+  assign z = ZEXPR;
+}
+"#;
+    let counter = "reg k(Dynamic(clk)): Int(8) = 0#8;";
+    let reset_inits = ["= 7#32", "= 1#32", "= 2#32", "= 3#32", "= 4#32"];
+    let no_inits = ["noreset"; 5];
+    let cases = [
+        // (top, inits, gate, has counter, open-loop batch)
+        ("GatedOpen", reset_inits, "en && !hold", false, true),
+        (
+            "GatedByState",
+            reset_inits,
+            "en && !hold && (k{1:0} != \"11\")",
+            true,
+            false,
+        ),
+        ("GatedNoReset", no_inits, "en && !hold", true, false),
+    ];
+    for (top, inits, gate, has_counter, open_loop) in cases {
+        let mut src = template
+            .replace("TOP", top)
+            .replace("GATE", gate)
+            .replace("KDECL", if has_counter { counter } else { "" })
+            .replace("COUNT", if has_counter { "k = k + 1#8;" } else { "" })
+            .replace("ZEXPR", if has_counter { "k" } else { "e{7:0}.asInt()" });
+        for (name, init) in ["INIT_A", "INIT_B", "INIT_C", "INIT_D", "INIT_E"]
+            .iter()
+            .zip(inits)
+        {
+            src = src.replace(name, init);
+        }
+        let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(&src);
+        assert_eq!(report.fused_islands, 1, "{top}");
+        assert_eq!(report.eliminated_regs, 4, "{top}");
+        assert_eq!(
+            report.batch_strategies[0].1,
+            if open_loop {
+                BatchStrategy::OpenLoopVectorized {
+                    island_id: 0,
+                    depth: 5,
+                }
+            } else {
+                BatchStrategy::StandardLoop
+            },
+            "{top}"
+        );
+
+        let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "VTOP.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint32_t rng32(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s);
+}
+
+int main() {
+  constexpr size_t N = 6000;
+  std::vector<uint8_t> en(N), hold(N), rst(N);
+  std::vector<uint32_t> x(N), vy(N);
+  std::vector<uint8_t> vz(N);
+  uint64_t rng = 0x0123456789abcdefULL;
+  for (size_t i = 0; i < N; ++i) {
+    const uint32_t r = rng32(rng);
+    // Dense, half, sparse and bursty enables in turn.
+    const size_t seg = (i / 512) % 4;
+    en[i] = seg == 0 ? 1 : seg == 1 ? (r & 1) : seg == 2 ? ((r % 10) == 0) : ((i / 37) % 3 == 0);
+    hold[i] = (r >> 8) % 7 == 0;
+    x[i] = rng32(rng);
+    rst[i] = i < 3 || i % 1500 == 0;
+  }
+
+  // 1. Scalar stepping with reset pulses: Verilator vs fused vs reference.
+  {
+    VTOP vtop;
+    FusedSim fused;
+    RefSim ref;
+    for (size_t i = 0; i < N; ++i) {
+      vtop.clk_rst = rst[i]; vtop.en = en[i]; vtop.hold = hold[i]; vtop.x = x[i];
+      vtop.clk = 0; vtop.eval();
+      vtop.clk = 1; vtop.eval();
+      fused.clk_rst = rst[i]; fused.en = en[i]; fused.hold = hold[i]; fused.x = x[i];
+      fused.step_checked();
+      ref.clk_rst = rst[i]; ref.en = en[i]; ref.hold = hold[i]; ref.x = x[i];
+      ref.step_checked();
+      if (fused.y != vtop.y || ref.y != vtop.y || fused.z != vtop.z || ref.z != vtop.z) {
+        std::fprintf(stderr, "scalar cycle %zu: v=(%u,%u) f=(%u,%u) r=(%u,%u)\n", i,
+                     vtop.y, vtop.z, fused.y, fused.z, ref.y, ref.z);
+        return 1;
+      }
+    }
+  }
+
+  // Reference trace with a single initial reset, for the batch and run() checks.
+  {
+    VTOP vtop;
+    for (size_t i = 0; i < N; ++i) {
+      vtop.clk_rst = i < 3; vtop.en = en[i]; vtop.hold = hold[i]; vtop.x = x[i];
+      vtop.clk = 0; vtop.eval();
+      vtop.clk = 1; vtop.eval();
+      vy[i] = vtop.y; vz[i] = vtop.z;
+    }
+  }
+
+  // 2. Batches of awkward sizes, alternating SoA and AoS, continuing across calls.
+  {
+    FusedSim s;
+    for (size_t i = 0; i < 3; ++i) {
+      s.clk_rst = 1; s.en = en[i]; s.hold = hold[i]; s.x = x[i]; s.step_checked();
+    }
+    s.clk_rst = 0;
+    std::vector<uint32_t> by(N);
+    std::vector<uint8_t> bz(N);
+    std::vector<FusedSim::Inputs> ain(N);
+    std::vector<FusedSim::Outputs> aout(N);
+    const size_t sizes[] = {1, 4, 5, 6, 255, 256, 257, 513, 1000};
+    size_t i = 3, k = 0;
+    while (i < N) {
+      const size_t m = std::min(sizes[k % 9], N - i);
+      if (k % 2 == 0) {
+        s.step_batch_soa(en.data() + i, hold.data() + i, x.data() + i, by.data() + i, bz.data() + i, m);
+      } else {
+        for (size_t j = 0; j < m; ++j) ain[j] = {en[i + j], hold[i + j], x[i + j]};
+        s.step_batch(ain.data(), aout.data(), m);
+        for (size_t j = 0; j < m; ++j) { by[i + j] = aout[j].y; bz[i + j] = aout[j].z; }
+      }
+      if (s.y != by[i + m - 1]) { std::fprintf(stderr, "stale member y after batch at %zu\n", i); return 1; }
+      i += m; ++k;
+    }
+    for (size_t j = 3; j < N; ++j) {
+      if (by[j] != vy[j] || bz[j] != vz[j]) {
+        std::fprintf(stderr, "batch cycle %zu: v=(%u,%u) b=(%u,%u)\n", j, vy[j], vz[j], by[j], bz[j]);
+        return 1;
+      }
+    }
+  }
+
+  // 3. run(): the callback sees each edge's pre-edge outputs.
+  {
+    FusedSim s;
+    for (size_t i = 0; i < 3; ++i) {
+      s.clk_rst = 1; s.en = en[i]; s.hold = hold[i]; s.x = x[i]; s.step_checked();
+    }
+    s.clk_rst = 0;
+    size_t i = 3;
+    bool ok = true;
+    s.run([&](const FusedSim::Outputs& o, FusedSim::Inputs& in) {
+      if (o.y != vy[i - 1] || o.z != vz[i - 1]) {
+        std::fprintf(stderr, "run cycle %zu: v=(%u,%u) r=(%u,%u)\n", i - 1, vy[i - 1], vz[i - 1], o.y, o.z);
+        ok = false;
+        return false;
+      }
+      in.en = en[i]; in.hold = hold[i]; in.x = x[i];
+      ++i;
+      return true;
+    }, N - 3);
+    if (!ok || s.y != vy[N - 1]) return 1;
+  }
+
+  std::printf("OK TOP\n");
+  return 0;
+}
+"#
+        .replace("TOP", top);
+        let out = run_verilator_compare(top, top, &sv, &fused_hpp, &ref_hpp, &harness);
+        assert!(out.contains(&format!("OK {top}")), "{out}");
+    }
+}
+
 #[test]
 fn equiv_sync_fifo_against_verilator() {
     let path = repo_root().join("examples/advanced/sync_fifo/sync_fifo.neo");

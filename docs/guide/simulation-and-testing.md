@@ -30,6 +30,17 @@ seq clk {
 }
 ```
 
+A stallable pipeline can also fuse when every stage holds under the same enable. Each stage must be written only inside `if go { ... }` with no `else`, the conditions must be identical, and `go` must not read the pipeline's own registers. The fused pipeline then advances only on edges where `go` is true. When `go` and the pipeline's inputs come from input ports, `step_batch` and `step_batch_soa` run the stages only for enabled edges, as a vectorizable loop.
+
+```neo
+seq clk {
+  if go {
+    a = x;
+    b = a ^ 5#8;
+  }
+}
+```
+
 Fast simulation also recognizes packed arrays that unconditionally shift by one element each edge and expose only the final element. Tracing keeps the packed representation. Use `--sim-no-fuse` to inspect all individual registers.
 
 ### RAM and clocked assertions
