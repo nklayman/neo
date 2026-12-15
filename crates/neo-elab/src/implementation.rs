@@ -36,15 +36,9 @@ impl Elaborator<'_> {
         let Val::Clock(c) = self.eval_expr(clk, scope, None, Some(builder)) else {
             return;
         };
-        if c.gated {
-            self.emit_error(
-                "elab_gated_clock_unsupported",
-                clk.span(),
-                "Memories can't run on a gated clock yet. Gate the writes with an enable instead.",
-            );
-            return;
-        }
         let clock = builder.ensure_clock_port(&c.port);
+        // On a gated clock, writes and synchronous reads happen only on enabled edges.
+        let enable = builder.clock_enable(&c);
         let Some(nval) = self.eval_uint(n, scope, Some(builder)) else {
             return;
         };
@@ -106,6 +100,7 @@ impl Elaborator<'_> {
             writes,
             synchronous,
             initial,
+            enable,
         };
     }
 }

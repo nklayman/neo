@@ -716,5 +716,9 @@ pub enum Implementation {
         writes: u32,
         synchronous: bool,
         initial: Option<BitConst>,
+        /// On a gated clock, the 1-bit enable: writes and synchronous reads happen only on
+        /// edges where it is 1, and a synchronous read output holds otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enable: Option<SignalId>,
     },
 }

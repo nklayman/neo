@@ -278,10 +278,13 @@ impl<'a> ModuleEmitter<'a> {
             writes,
             synchronous,
             initial,
+            enable,
         } = &self.module.implementation
         else {
             return;
         };
+        // On a gated clock, every update is conditional on the enable.
+        let guard = enable.map_or(String::new(), |en| format!("if ({}) ", self.sig_name(en)));
         let (width, depth) = (*width, *depth);
         let aw = u32::BITS - (depth - 1).leading_zeros();
         let clock = self.sig_name(*clock);
@@ -316,12 +319,16 @@ impl<'a> ModuleEmitter<'a> {
         for i in 0..*reads {
             let dst = part("rdata", i * width, width, *reads * width);
             if *synchronous {
-                let _ = writeln!(out, "  always @(posedge {clock}) {dst} <= {};", read(i));
+                let _ = writeln!(
+                    out,
+                    "  always @(posedge {clock}) {guard}{dst} <= {};",
+                    read(i)
+                );
             } else {
                 let _ = writeln!(out, "  assign {dst} = {};", read(i));
             }
         }
-        let _ = writeln!(out, "  always @(posedge {clock}) begin");
+        let _ = writeln!(out, "  always @(posedge {clock}) {guard}begin");
         for i in 0..*writes {
             let idx = part("waddr", i * aw, aw, *writes * aw);
             let valid = if depth.is_power_of_two() {

@@ -302,6 +302,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
     let mut observed = top_output_sigs.clone();
     for ram in &flat.memories {
         observed.extend([ram.raddr, ram.waddr, ram.wmask, ram.wdata]);
+        observed.extend(ram.enable);
     }
     observed.extend(flat.assertions.iter().map(|a| a.predicate));
     let memory_outputs: HashSet<_> = flat.memories.iter().map(|m| m.rdata).collect();
@@ -828,6 +829,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut seq_read_seeds: HashSet<FlatSigId> = HashSet::new();
         for ram in flat.memories.iter().filter(|m| m.clock == clk_id) {
             seq_read_seeds.extend([ram.waddr, ram.wdata, ram.wmask]);
+            seq_read_seeds.extend(ram.enable);
             if ram.synchronous {
                 seq_read_seeds.insert(ram.raddr);
             }
@@ -1174,6 +1176,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         external_reads.insert(ram.waddr);
         external_reads.insert(ram.wdata);
         external_reads.insert(ram.wmask);
+        external_reads.extend(ram.enable);
     }
     let mut cached_state_wires: Vec<FlatSigId> = state_out_written_wires
         .intersection(&external_reads)

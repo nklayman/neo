@@ -1849,7 +1849,7 @@ module Top(clk: Clock(reset: sync)) {
 }
 
 #[test]
-fn memory_on_gated_clock_is_rejected() {
+fn memory_on_gated_clock_gets_an_enable() {
     let src = r#"
 module Ram(clk: Clock) {
   input raddr(Dynamic(clk)): Array(Bits(2), 1);
@@ -1877,15 +1877,30 @@ module Top(clk: Clock) {
   assign d = ram.rdata[0];
 }
 "#;
-    let (_ws, prog, checked) = load_and_check_single(src);
-    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
-    let res = elaborate(&prog, &checked);
+    let design = elaborate_ok(src);
+    let ram = design
+        .modules
+        .iter()
+        .find(|m| m.name.starts_with("Ram"))
+        .expect("Ram module");
+    let en = ram
+        .ports
+        .iter()
+        .find(|p| p.name == "clk_en")
+        .expect("enable port");
     assert!(
-        res.diagnostics
-            .iter()
-            .any(|d| d.code == "elab_gated_clock_unsupported"),
+        matches!(ram.implementation, neo_ir::Implementation::Memory { enable: Some(sig), .. } if sig == en.signal),
         "{:?}",
-        res.diagnostics
+        ram.implementation
+    );
+    let sv = emit_sv(&design, &SvOptions::default());
+    assert!(
+        sv.contains("always @(posedge clk) if (clk_en) rdata <="),
+        "{sv}"
+    );
+    assert!(
+        sv.contains("always @(posedge clk) if (clk_en) begin"),
+        "{sv}"
     );
 }
 

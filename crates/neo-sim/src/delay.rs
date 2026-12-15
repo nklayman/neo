@@ -110,10 +110,9 @@ fn recognize(flat: &FlatDesign, id: FlatSigId, width: u32, length: u32) -> Optio
         writes.contains(&id) || reads.contains(&id)
     };
     if flat.ports.iter().any(|p| p.signal == id)
-        || flat
-            .memories
-            .iter()
-            .any(|m| [m.raddr, m.rdata, m.waddr, m.wdata, m.wmask].contains(&id))
+        || flat.memories.iter().any(|m| {
+            [m.raddr, m.rdata, m.waddr, m.wdata, m.wmask].contains(&id) || m.enable == Some(id)
+        })
         || flat.assertions.iter().any(|a| a.predicate == id)
         || flat.comb_blocks.iter().any(|b| touches(&b.stmts))
     {

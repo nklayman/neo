@@ -72,7 +72,7 @@ See [Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing) for fu
 
 Writes the fully specialized hardware as JSON (`.neo.ir.json`). Check the top-level `schema_version` before consuming this file. Version 4 records two additions to each module.
 
-- `implementation` identifies ordinary `Rtl`, an `External` definition or a `Memory` description with a clock, depth, word width, port counts, read mode and optional initial word.
+- `implementation` identifies ordinary `Rtl`, an `External` definition or a `Memory` description with a clock, depth, word width, port counts, read mode, optional initial word and, on a gated clock, the enable signal.
 - `properties` records the check kind, predicate and clock signal IDs, optional reset, message and source location. The field is omitted when the module has no properties.
 
 ### Signal layout (`--format layout`)

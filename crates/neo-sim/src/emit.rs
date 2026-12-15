@@ -1472,6 +1472,7 @@ impl<'a> CppEmitter<'a> {
         for ram in &self.flat.memories {
             if ram.clock == dom.clock {
                 unconditional_reads.extend([ram.waddr, ram.wdata, ram.wmask]);
+                unconditional_reads.extend(ram.enable);
                 if ram.synchronous {
                     unconditional_reads.insert(ram.raddr);
                 }
@@ -2659,6 +2660,21 @@ impl<'a> CppEmitter<'a> {
     }
 
     fn emit_memory_edge(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
+        // On a gated clock, the RAM updates (and its synchronous reads sample) only on
+        // enabled edges.
+        if let Some(en) = ram.enable {
+            let en = self.read_sig(en, scope);
+            self.line(&format!("if ({en}) {{"));
+            self.indent += 1;
+            self.emit_memory_edge_updates(i, ram, scope);
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            self.emit_memory_edge_updates(i, ram, scope);
+        }
+    }
+
+    fn emit_memory_edge_updates(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
         if ram.synchronous {
             for port in 0..ram.reads {
                 let word = self.memory_read(i, ram, port, scope);

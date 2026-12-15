@@ -49,6 +49,8 @@ Neo checks the read mode at each RAM instance. For a synchronous read, the outpu
 - When several writers target one word, the highest numbered enabled port wins **for each byte**. For example, port 0 writing `0xAABBCCDD` with mask `1110` and port 1 writing `0x11223344` with mask `0011` produce `0xAABB3344`.
 - Unused address codes read as zero and ignore writes. A one-word memory uses zero-width addresses. The SystemVerilog emitter omits those ports.
 
+A memory can run on a [gated clock](/language-reference/timing#gated-clocks), for example `Ram(16, 4, 1, 1, true, clk.gate(go))`. It then writes, and a synchronous read samples its address, only on edges where `go` is 1; on other edges the read output holds. Asynchronous reads are unaffected.
+
 Native simulation supports both read modes. With no initializer, the two-state simulator starts each word at zero. Specify an explicit initial value when the design depends on startup contents. A reset edge still performs enabled writes. Use SystemVerilog for external modules.
 
 The SystemVerilog emitter generates an unpacked word array. The synthesis tool decides how to implement that array on the target. The processor's memory bench exercises both read modes and byte collisions.

@@ -196,7 +196,7 @@ A clock and the clocks gated from it are synchronous, since every edge of a gate
 
 ### Hardware
 
-A gated clock is generated in *enable mode*: its registers run on the source clock and update under `if (en)`, so no gated clock net or latch is created. A module that receives a gated clock is specialized with one extra input per gated clock, `<clock port>_en` (for example `t_clk_en` in `Stages_gated_t_sync`), and its instances are connected to the caller's enable. A `memory` or `external` module can't run on a gated clock yet.
+A gated clock is generated in *enable mode*: its registers run on the source clock and update under `if (en)`, so no gated clock net or latch is created. A module that receives a gated clock is specialized with one extra input per gated clock, `<clock port>_en` (for example `t_clk_en` in `Stages_gated_t_sync`), and its instances are connected to the caller's enable. A [memory](/language-reference/hardware-modules#memory) on a gated clock writes and samples synchronous reads only on enabled edges. An `external` module can't run on a gated clock yet.
 
 The [native simulator](/guide/simulation-and-testing#which-pipelines-can-fuse) fuses a pipeline on a gated clock, and in batch mode evaluates its stages only for enabled edges.
 

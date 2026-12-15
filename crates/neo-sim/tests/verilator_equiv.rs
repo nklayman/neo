@@ -1605,3 +1605,144 @@ int main() {
     );
     assert!(out.contains("OK bypass_and_nonzero_union"), "{out}");
 }
+
+#[test]
+fn equiv_gated_memories_against_verilator() {
+    // A RAM on `clk.gate(go)` must behave like an ungated RAM whose writes are masked by `go`
+    // and whose synchronous read is captured only when `go` is 1 (an asynchronous-read RAM
+    // read before the edge gives the old word, as a synchronous read does).
+    let ram = r#"
+module Ram(depth: UInt, bytes: UInt, reads: UInt, writes: UInt, sync_read: Bool, clk: Clock)
+where depth >= 1, bytes >= 1, reads >= 1, writes >= 1 {
+  input raddr(Dynamic(clk)): Array(Bits(clog2(depth)), reads);
+  output rdata(Dynamic(clk)): Array(Bits(8 * bytes), reads);
+  input waddr(Dynamic(clk)): Array(Bits(clog2(depth)), writes);
+  input wdata(Dynamic(clk)): Array(Bits(8 * bytes), writes);
+  input wmask(Dynamic(clk)): Array(Bits(bytes), writes);
+} {
+  memory(clk, depth, sync_read, 0);
+}
+"#;
+    let top = r#"
+@top
+module TOP(clk: Clock) {
+  input go(Dynamic(clk));
+  input ra(Dynamic(clk)): Bits(3);
+  input wa0(Dynamic(clk)): Bits(3);
+  input wa1(Dynamic(clk)): Bits(3);
+  input wd0(Dynamic(clk)): Bits(16);
+  input wd1(Dynamic(clk)): Bits(16);
+  input wm0(Dynamic(clk)): Bits(2);
+  input wm1(Dynamic(clk)): Bits(2);
+  output q(Dynamic(clk)): Bits(16);
+} {
+  BODY
+}
+"#;
+    let gated = r#"
+  mod ram = Ram(6, 2, 1, 2, SYNC, clk.gate(go));
+  comb {
+    ram.raddr[0] = ra;
+    ram.waddr[0] = wa0;
+    ram.waddr[1] = wa1;
+    ram.wdata[0] = wd0;
+    ram.wdata[1] = wd1;
+    ram.wmask[0] = wm0;
+    ram.wmask[1] = wm1;
+  }
+  assign q = ram.rdata[0];
+"#;
+    let by_hand = r#"
+  mod ram = Ram(6, 2, 1, 2, false, clk);
+  comb {
+    ram.raddr[0] = ra;
+    ram.waddr[0] = wa0;
+    ram.waddr[1] = wa1;
+    ram.wdata[0] = wd0;
+    ram.wdata[1] = wd1;
+    ram.wmask[0] = if go { wm0 } else { "00" };
+    ram.wmask[1] = if go { wm1 } else { "00" };
+  }
+  OUT
+"#;
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VTOP.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint32_t rng32(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s);
+}
+
+int main() {
+  VTOP v;
+  FusedSim f;
+  RefSim r;
+  uint64_t rng = 0x9e3779b97f4a7c15ULL, trace = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i < 20000; ++i) {
+    const uint32_t a = rng32(rng), b = rng32(rng);
+    // Dense, half, sparse and bursty enables in turn.
+    const size_t seg = (i / 512) % 4;
+    const uint8_t go = seg == 0 ? 1 : seg == 1 ? (a & 1) : seg == 2 ? ((a % 10) == 0) : ((i / 37) % 3 == 0);
+    const uint8_t ra = (a >> 1) & 7, wa0 = (a >> 4) & 7, wa1 = (a >> 7) & 7;
+    const uint16_t wd0 = b & 0xffff, wd1 = b >> 16;
+    const uint8_t wm0 = (a >> 10) & 3, wm1 = (a >> 12) & 3;
+#define DRIVE(m) m.go = go; m.ra = ra; m.wa0 = wa0; m.wa1 = wa1; m.wd0 = wd0; m.wd1 = wd1; m.wm0 = wm0; m.wm1 = wm1;
+    DRIVE(v) DRIVE(f) DRIVE(r)
+    v.clk = 0; v.eval();
+    f.eval_comb(); r.eval_comb();
+    if (f.q != v.q || r.q != v.q) {
+      std::fprintf(stderr, "cycle %zu: v=%u f=%u r=%u\n", i, v.q, f.q, r.q);
+      return 1;
+    }
+    trace = (trace ^ v.q) * 0x100000001b3ULL;
+    v.clk = 1; v.eval();
+    f.step();
+    r.step();
+  }
+  std::printf("TRACE %016llx\n", static_cast<unsigned long long>(trace));
+  std::printf("OK TOP\n");
+  return 0;
+}
+"#;
+    for sync in [true, false] {
+        let out_by_hand = if sync {
+            "reg held(Dynamic(clk)): Bits(16) noreset; seq clk { if go { held = ram.rdata[0]; }; } assign q = held;"
+        } else {
+            "assign q = ram.rdata[0];"
+        };
+        let mut traces = Vec::new();
+        for (form, body) in [("Gated", gated), ("ByHand", by_hand)] {
+            let name = format!("{form}Ram{}", if sync { "Sync" } else { "Async" });
+            let body = body
+                .replace("SYNC", if sync { "true" } else { "false" })
+                .replace("OUT", out_by_hand);
+            let src = format!("{ram}{}", top.replace("TOP", &name).replace("BODY", &body));
+            let (_design, sv, fused_hpp, ref_hpp, _report) = compile_source(&src);
+            if form == "Gated" {
+                assert!(sv.contains("_en)"), "{sv}");
+            }
+            let out = run_verilator_compare(
+                &name,
+                &name,
+                &sv,
+                &fused_hpp,
+                &ref_hpp,
+                &harness.replace("TOP", &name),
+            );
+            assert!(out.contains(&format!("OK {name}")), "{out}");
+            traces.push(
+                out.lines()
+                    .find_map(|l| l.strip_prefix("TRACE "))
+                    .expect("trace hash")
+                    .to_string(),
+            );
+        }
+        assert_eq!(
+            traces[0], traces[1],
+            "gated RAM (sync = {sync}) differs from gating by hand"
+        );
+    }
+}

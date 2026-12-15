@@ -756,6 +756,7 @@ fn verify_module(
         reads,
         writes,
         initial,
+        enable,
         ..
     } = &m.implementation
     {
@@ -787,6 +788,7 @@ fn verify_module(
             || !valid_port("wdata", *writes, *width)
             || !valid_port("wmask", *writes, *width / 8)
             || initial.as_ref().is_some_and(|v| v.width != *width)
+            || enable.is_some_and(|en| !sig_map.get(&en).is_some_and(|s| s.width == 1))
         {
             errors.push(VerifyError::in_module(
                 &m.name,

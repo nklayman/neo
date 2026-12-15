@@ -227,7 +227,7 @@ where slow: slow == fast.divide(2) {
 
   Checked behavior is identical in both modes.
 - **Gating** has the same two modes:
-  - **Enable mode** (implemented, the only mode for now): registers on `c.gate(en)` run on `c` and update under `if (en)`. Resets are not gated. A module that receives a gated clock is specialized (`M_gated_<param>`) with one extra input per gated clock, `<clock port>_en`, connected at each instance to the caller's enable. Gating a gated clock ANDs the enables. Clocked properties on a gated clock are checked only on enabled edges. `memory` and `external` implementations reject gated clocks.
+  - **Enable mode** (implemented, the only mode for now): registers on `c.gate(en)` run on `c` and update under `if (en)`. Resets are not gated. A module that receives a gated clock is specialized (`M_gated_<param>`) with one extra input per gated clock, `<clock port>_en`, connected at each instance to the caller's enable. Gating a gated clock ANDs the enables. Clocked properties on a gated clock are checked only on enabled edges. A `memory` on a gated clock records the enable (`Implementation::Memory { enable }`): it writes and samples synchronous reads only on enabled edges, so a synchronous read output holds otherwise. `external` implementations reject gated clocks.
   - **Clock mode** (not implemented): emits a named primitive module, `neo_clock_gate`, which users can replace with their library's clock-gating cell. The standard implementation contains a latch, so it would be the one place where Neo's output is not latch-free. Its enable must be forced on during a synchronous reset to keep resets ungated.
 
 ## 5. Resets

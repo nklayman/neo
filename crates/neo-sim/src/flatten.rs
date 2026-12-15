@@ -177,6 +177,8 @@ pub struct FlatMemory {
     pub waddr: FlatSigId,
     pub wdata: FlatSigId,
     pub wmask: FlatSigId,
+    /// On a gated clock, the 1-bit enable of writes and synchronous reads.
+    pub enable: Option<FlatSigId>,
 }
 
 impl FlatMemory {
@@ -671,6 +673,7 @@ impl<'a> Flattener<'a> {
                 writes,
                 synchronous,
                 initial,
+                enable,
             } => {
                 let port = |name: &str| {
                     let p = m
@@ -691,6 +694,7 @@ impl<'a> Flattener<'a> {
                     waddr: port("waddr")?,
                     wdata: port("wdata")?,
                     wmask: port("wmask")?,
+                    enable: enable.map(signal).transpose()?,
                 });
             }
         }

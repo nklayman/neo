@@ -49,6 +49,7 @@ pub fn find_unpacked_array_regs(
     let mut forbidden: HashSet<FlatSigId> = HashSet::new();
     for ram in &flat.memories {
         forbidden.extend([ram.raddr, ram.rdata, ram.waddr, ram.wdata, ram.wmask]);
+        forbidden.extend(ram.enable);
     }
     for check in &flat.assertions {
         forbidden.insert(check.predicate);
