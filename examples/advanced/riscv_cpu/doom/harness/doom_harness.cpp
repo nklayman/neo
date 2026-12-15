@@ -329,8 +329,59 @@ struct DoomMachine {
         uint32_t ooo = ooo_issues;
         frame_presented = false;
 
-        m.fetch_valid = 1;
         int status = 0;
+
+#ifndef SIM_VERILATOR
+        // neo-sim's fused driver: one inlined loop over the CPU's clock edges. The callback
+        // sees the outputs of the current state and supplies this edge's inputs, so the
+        // model's state-only logic stays in registers and outputs read here alone survive.
+        uint32_t rdata = m.dmem_rdata;
+        uint32_t stepped = 0;
+        m.run([&](const Model::Outputs& o, Model::Inputs& in) -> bool {
+            if (__builtin_expect(frame_presented, 0)) {
+                status = 1;
+                return false;
+            }
+            if (stepped == max_cycles) return false;
+            if (__builtin_expect(o.halted != 0, 0)) {
+                halted = true;
+                status = 2;
+                return false;
+            }
+
+            // 1. Provide instruction at current PC.
+            const uint32_t pc = o.pc;
+            uint32_t insn = 0x00000013u;
+            if (__builtin_expect(pc <= kRamSize - 4u, 1)) std::memcpy(&insn, ram_ptr + pc, 4);
+            in.fetch_valid = 1;
+            in.insn = insn;
+
+            // 2. Provide combinational data load if ROB head is issuing a load.
+            if (__builtin_expect(o.dmem_re != 0, 0)) rdata = load32(o.dmem_raddr, cyc);
+            in.dmem_rdata = rdata;
+
+            // 3. Commit retiring store on this rising edge.
+            if (__builtin_expect(o.dmem_we != 0, 0)) {
+                store(o.dmem_waddr, o.dmem_wdata, static_cast<uint8_t>(o.dmem_wmask));
+            }
+
+            // 4. Sample retirement / issue metrics on this rising edge.
+            ret += static_cast<uint64_t>(o.commit & 1u);
+            redir += static_cast<uint32_t>(o.redirect & 1u);
+            dual += static_cast<uint32_t>(o.dual_issue & 1u);
+            ooo += static_cast<uint32_t>(o.out_of_order & 1u);
+            ++cyc;
+            ++stepped;
+            return true;
+        }, uint64_t(max_cycles) + 1u);
+        // The loop also ends after `max_cycles` edges; report a frame or halt from the last one.
+        if (status == 0 && frame_presented) status = 1;
+        if (status == 0 && m.halted != 0) {
+            halted = true;
+            status = 2;
+        }
+#else
+        m.fetch_valid = 1;
 
         for (uint32_t i = 0; i < max_cycles; ++i) {
             // 1. Provide instruction at current PC (state-only output).
@@ -360,14 +411,10 @@ struct DoomMachine {
             ooo += static_cast<uint32_t>(m.out_of_order & 1u);
 
             // 5. Advance RTL clock by one cycle.
-#ifdef SIM_VERILATOR
             m.clk = 0;
             m.eval();
             m.clk = 1;
             m.eval();
-#else
-            m.step();
-#endif
             ++cyc;
 
             if (__builtin_expect(frame_presented, 0)) {
@@ -380,6 +427,7 @@ struct DoomMachine {
                 break;
             }
         }
+#endif
 
         cycles = cyc;
         retired = ret;

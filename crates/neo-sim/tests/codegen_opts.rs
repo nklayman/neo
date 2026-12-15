@@ -6,6 +6,7 @@
 //! - State-only combinational caching (`eval_state_comb` + mixed input-dependent `eval_comb`)
 //! - Compressed `seq` loops & priority preservation (simultaneous outer/inner same-slot write)
 //! - Unpacked `Array(Struct, N)` registers (sub-field read/write, non-zero reset, disqualification)
+//! - Fused `run()` driver (matches `step()`, early stop, captured assertion exit)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -502,4 +503,121 @@ int main() {
 }
 "#;
     compile_and_run_cpp("array_reset_and_disq", &hpp, harness);
+}
+
+#[test]
+fn fused_run_matches_step_with_early_stop_and_assertion_exit() {
+    let src = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input wa(Dynamic(clk)): Int(3);
+  input wd(Dynamic(clk)): Int(8);
+  output front(Dynamic(clk)): Int(8);
+  output total(Dynamic(clk)): Int(8);
+  output ptr_out(Dynamic(clk)): Int(3);
+} {
+  let t = Dynamic(clk);
+  reg mem(t): Array(Int(8), 8) = 0;
+  reg ptr(t): Int(3) = 0;
+  reg acc(t): Int(8) = 0;
+  logic cur(t): Int(8) = mem.select(ptr);
+  assign front = cur;
+  assign total = acc;
+  assign ptr_out = ptr;
+  seq clk {
+    assert(acc != 77#8, "acc hit 77");
+    if en { mem.write(wa, wd); };
+    ptr = ptr + 1#3;
+    acc = acc + cur;
+  }
+}
+"#;
+
+    let hpp = emit_from_neo(src, SimOptions::default());
+    assert!(
+        hpp.contains("inline uint64_t run_clk(IO&& io, uint64_t n)"),
+        "expected fused run_clk() driver"
+    );
+    assert!(
+        hpp.contains("goto _run_exit_clk;"),
+        "expected the captured assertion to leave the fused loop"
+    );
+
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+struct Stim { uint8_t en, wa, wd; };
+
+static Stim stim(uint32_t cyc) {
+  uint32_t r = cyc * 2654435761u;
+  r ^= r >> 13;
+  return Stim{uint8_t(r & 1), uint8_t((r >> 1) & 7), uint8_t((r >> 4) & 0x3F)};
+}
+
+int main() {
+  TopSim a, b;
+  a.neo_capture_assertions = b.neo_capture_assertions = true;
+  a.step_reset();
+  b.step_reset();
+
+  // Reference: step() one cycle at a time until the assertion fires.
+  uint32_t ref_cycles = 0;
+  uint8_t ref_front[4096], ref_total[4096], ref_ptr[4096];
+  while (ref_cycles < 4096) {
+    ref_front[ref_cycles] = a.front;
+    ref_total[ref_cycles] = a.total;
+    ref_ptr[ref_cycles] = a.ptr_out;
+    Stim s = stim(ref_cycles);
+    a.en = s.en; a.wa = s.wa; a.wd = s.wd;
+    a.step();
+    if (a.neo_assertion_failure) break;
+    ++ref_cycles;
+  }
+  if (!a.neo_assertion_failure) {
+    std::fprintf(stderr, "stimulus never reached the assertion\n");
+    return 1;
+  }
+
+  // Fused driver in chunks, including a callback that stops early.
+  uint32_t cyc = 0, seen = 0;
+  bool bad = false;
+  auto io = [&](const TopSim::Outputs& o, TopSim::Inputs& in) -> bool {
+    if (seen == 5) return false;
+    const uint32_t c = cyc + seen;
+    if (o.front != ref_front[c] || o.total != ref_total[c] || o.ptr_out != ref_ptr[c]) {
+      std::fprintf(stderr, "cyc %u outputs %u/%u %u/%u %u/%u\n", c, o.front, ref_front[c],
+                   o.total, ref_total[c], o.ptr_out, ref_ptr[c]);
+      bad = true;
+      return false;
+    }
+    Stim s = stim(c);
+    in.en = s.en; in.wa = s.wa; in.wd = s.wd;
+    ++seen;
+    return true;
+  };
+  while (!b.neo_assertion_failure && !bad && cyc <= ref_cycles) {
+    seen = 0;
+    uint64_t stepped = b.run(io, 7);
+    if (stepped > 5) { std::fprintf(stderr, "stepped %llu > 5\n", (unsigned long long)stepped); return 1; }
+    cyc += uint32_t(stepped);
+    if (!b.neo_assertion_failure && (b.front != ref_front[cyc] || b.total != ref_total[cyc])) {
+      std::fprintf(stderr, "members stale after run at cyc %u\n", cyc);
+      return 1;
+    }
+  }
+  if (bad) return 1;
+  if (!b.neo_assertion_failure || cyc != ref_cycles) {
+    std::fprintf(stderr, "assertion exit mismatch: fused stopped at %u, step at %u\n", cyc, ref_cycles);
+    return 1;
+  }
+  if (b.front != a.front || b.total != a.total || b.ptr_out != a.ptr_out) {
+    std::fprintf(stderr, "final outputs differ after assertion exit\n");
+    return 1;
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("fused_run", &hpp, harness);
 }

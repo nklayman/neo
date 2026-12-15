@@ -117,6 +117,11 @@ struct CppEmitter<'a> {
     unpacked_arrays: HashMap<FlatSigId, UnpackedArrayInfo>,
     /// Counter for unique local temporary names inside compressed seq blocks.
     tmp_id: usize,
+    /// When set, a captured assertion failure leaves the step body with `goto <label>;`
+    /// instead of `return;` (used inside the fused `run_<clk>()` driver loop).
+    assert_exit_label: Option<String>,
+    /// Set once an assertion exit `goto` has been emitted for `assert_exit_label`.
+    assert_exit_used: bool,
 }
 
 impl<'a> CppEmitter<'a> {
@@ -250,6 +255,8 @@ impl<'a> CppEmitter<'a> {
             cached_state_wire_set,
             unpacked_arrays,
             tmp_id: 0,
+            assert_exit_label: None,
+            assert_exit_used: false,
         }
     }
 
@@ -501,6 +508,11 @@ impl<'a> CppEmitter<'a> {
             self.line(&format!(
                 "inline void step_batch(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{ step_batch_{cname}(in, out, n); }}"
             ));
+            if self.fused_run_eligible() {
+                self.line(&format!(
+                    "template <class IO> [[gnu::always_inline]] inline uint64_t run(IO&& io, uint64_t n) noexcept {{ return run_{cname}(io, n); }}"
+                ));
+            }
             // SoA alias
             let soa_params = self.soa_param_list();
             let soa_args = self.soa_arg_list();
@@ -811,6 +823,16 @@ impl<'a> CppEmitter<'a> {
     fn emit_eval_state_comb(&mut self) -> Result<(), SimError> {
         self.line("void eval_state_comb() noexcept {");
         self.indent += 1;
+        self.emit_eval_state_comb_body(false)?;
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
+    /// Emits the statements of `eval_state_comb()`. With `as_locals`, output ports and cached
+    /// `c_*` wires are declared as block-local variables that shadow the members of the same
+    /// name, so the fused `run_<clk>()` loop keeps them in registers and drops unread outputs.
+    fn emit_eval_state_comb_body(&mut self, as_locals: bool) -> Result<(), SimError> {
         let nodes = self.analyzed.state_output_comb_nodes.clone();
         let mut external_live: HashSet<FlatSigId> = self.cached_state_wire_set.clone();
         for p in &self.data_outputs {
@@ -842,12 +864,17 @@ impl<'a> CppEmitter<'a> {
         let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
         for &sig in &written {
             let fs = self.flat.signal(sig);
+            let decl = if as_locals {
+                format!("{} ", cpp_type(fs.width))
+            } else {
+                String::new()
+            };
             if fs.kind == SignalKind::PortOutput {
                 dst_map.insert(sig, cpp_ident(&fs.name));
-                self.line(&format!("{} = {{}};", cpp_ident(&fs.name)));
+                self.line(&format!("{decl}{} = {{}};", cpp_ident(&fs.name)));
             } else if self.cached_state_wire_set.contains(&sig) {
                 let cname = format!("c_{}", self.sig_names[sig.0 as usize]);
-                self.line(&format!("{cname} = {{}};"));
+                self.line(&format!("{decl}{cname} = {{}};"));
                 local_wires.insert(sig, cname.clone());
                 dst_map.insert(sig, cname);
             } else {
@@ -877,8 +904,6 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
-        self.indent -= 1;
-        self.line("}");
         Ok(())
     }
 
@@ -1193,6 +1218,11 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
         self.blank();
 
+        if self.fused_run_eligible() {
+            self.emit_fused_run(&cname, dom)?;
+            self.blank();
+        }
+
         // --- 2. Reset step `step_<clk>_reset()` + `step_<clk>_checked()` ---
         if let Some(rst_port_name) = &clk.reset_port_name {
             let rident = cpp_ident(rst_port_name);
@@ -1253,6 +1283,77 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
+    /// The fused driver needs every output to be a function of state alone, so that `io` can
+    /// read this cycle's outputs before it supplies the inputs for the edge.
+    fn fused_run_eligible(&self) -> bool {
+        self.use_state_cache
+            && self.analyzed.input_output_comb_nodes.is_empty()
+            && !self.options.enable_trace
+            && self.flat.clocks.len() == 1
+    }
+
+    /// Emits `run_<clk>(io, n)`: `n` steady-state cycles of `step_<clk>()` in one inlined loop.
+    /// Each iteration computes the state-only combinational logic into locals (shadowing the
+    /// `c_*` cache and output members), hands the outputs to `io(const Outputs&, Inputs&)`,
+    /// copies the inputs it wrote into the input members, and runs the clock edge. The cache
+    /// members are refreshed once when the loop ends.
+    fn emit_fused_run(&mut self, cname: &str, dom: &ClockDomainAnalysis) -> Result<(), SimError> {
+        let label = format!("_run_exit_{cname}");
+        self.line(
+            "// Runs up to `n` steady-state cycles without sampling reset. Before each edge,",
+        );
+        self.line(
+            "// `io(const Outputs&, Inputs&) -> bool` sees the outputs of the current state and",
+        );
+        self.line(
+            "// sets the inputs; returning false stops before that edge. Returns cycles stepped.",
+        );
+        self.line("template <class IO>");
+        self.line(&format!(
+            "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
+        ));
+        self.indent += 1;
+        self.line("uint64_t _it = 0;");
+        self.line("for (; _it < n; ++_it) {");
+        self.indent += 1;
+        self.emit_eval_state_comb_body(true)?;
+        let outs: Vec<String> = self
+            .data_outputs
+            .iter()
+            .map(|p| cpp_ident(&p.name))
+            .collect();
+        let ins: Vec<String> = self
+            .data_inputs
+            .iter()
+            .map(|p| cpp_ident(&p.name))
+            .collect();
+        self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
+        self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+        self.line("if (!io(_o, _in)) break;");
+        for name in &ins {
+            self.line(&format!("{name} = _in.{name};"));
+        }
+        self.assert_exit_label = Some(label.clone());
+        self.assert_exit_used = false;
+        self.line("{");
+        self.indent += 1;
+        let body = self.emit_domain_step_body(dom, false);
+        self.indent -= 1;
+        self.assert_exit_label = None;
+        body?;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        if self.assert_exit_used {
+            self.line(&format!("{label}:"));
+        }
+        self.line("eval_state_comb();");
+        self.line("return _it;");
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
     fn emit_edge_effects(
         &mut self,
         dom: &ClockDomainAnalysis,
@@ -1271,7 +1372,12 @@ impl<'a> CppEmitter<'a> {
                 let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
                 self.line(&format!("  if (trace_enabled && (nw_fp_ || vcd_fp_)) {{ eval_comb(); trace_record(\"{cname}\", false); }}"));
             }
-            self.line("  if (neo_capture_assertions) return;");
+            if let Some(label) = self.assert_exit_label.clone() {
+                self.line(&format!("  if (neo_capture_assertions) goto {label};"));
+                self.assert_exit_used = true;
+            } else {
+                self.line("  if (neo_capture_assertions) return;");
+            }
             self.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
             self.line("  std::exit(EXIT_FAILURE);");
             self.line("}");

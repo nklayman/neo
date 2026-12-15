@@ -40,6 +40,22 @@ The simulator evaluates [clocked assertions](/language-reference/verification#cl
 
 Pipelines can fuse on the same clock as RAM and assertions. A pipeline can sample RAM data at its input. If a RAM address, write mask, write value or assertion depends on an intermediate stage, the simulator keeps that stage observable. Batch stepping processes checks and memory accesses in clock order on every edge, including edges inside a batch. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) and [simulation benchmarks](/guide/processor#benchmark-simulation-speed) for Icarus verification and Verilator throughput comparisons.
 
+### Driving the model in a loop (`run`)
+
+A design with one clock whose outputs depend only on registers also gets `run(io, n)` (and `run_<clk>(io, n)`). It steps up to `n` edges in a single inlined loop. Before each edge it calls `io(const Outputs&, Inputs&)` with the outputs of the current state; the callback writes that edge's inputs and returns `false` to stop before stepping. `run` returns the number of edges stepped. Reset is not sampled, so use `step_reset()` for reset cycles.
+
+```cpp
+TopSim m;
+m.step_reset();
+uint64_t edges = m.run([&](const TopSim::Outputs& o, TopSim::Inputs& in) {
+  in.insn = fetch(o.pc);
+  if (o.dmem_we) store(o.dmem_waddr, o.dmem_wdata, o.dmem_wmask);
+  return !o.halted;
+}, max_cycles);
+```
+
+Unlike a `step()` loop, the model keeps its intermediate values in registers between edges, and the compiler drops any output the callback does not read. The [RV32IM Doom harness](/doom) runs 11–18% faster natively and about 9% faster in WebAssembly this way. The output members are refreshed when `run` returns. A clocked assertion captured with `neo_capture_assertions` also ends the loop.
+
 ### Running a Quick Simulation from the CLI
 
 ```bash
