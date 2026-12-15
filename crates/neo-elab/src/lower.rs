@@ -26,8 +26,21 @@ pub(crate) enum LogicMode {
     Seq,
 }
 
+/// A module whose elaboration `Elaborator::begin_module` has started: it is on
+/// `active_modules` and `eval_depth` is reset, until `elaborate_module` finishes it.
+struct ModuleStart<'a> {
+    decl: &'a neo_syntax::ModuleDecl,
+    mod_id: ModuleId,
+    scope: Scope,
+    builder: Box<ModuleBuilder>,
+    saved_eval_depth: usize,
+}
+
 impl<'a> Elaborator<'a> {
     /// Elaborates (or returns cached) concrete `IrModule` for `(file_id, item_idx, args)`.
+    ///
+    /// This frame is on the stack once per level of module nesting (it recurses through
+    /// `lower_module_stmt`), so everything but the body walk lives in `#[inline(never)]` helpers.
     pub(crate) fn elaborate_module(
         &mut self,
         file_id: FileId,
@@ -36,9 +49,48 @@ impl<'a> Elaborator<'a> {
         is_top: bool,
         span: Span,
     ) -> Option<ModuleId> {
+        let ModuleStart {
+            decl,
+            mod_id,
+            mut scope,
+            mut builder,
+            saved_eval_depth,
+        } = match self.begin_module(file_id, item_idx, args, is_top, span) {
+            Ok(start) => start,
+            Err(done) => return done,
+        };
+
+        // 2. Elaborate module body statements.
+        if let Some((kind, args)) = decl.implementation() {
+            self.lower_implementation(kind, args, &scope, &mut builder);
+        } else {
+            for stmt in &decl.body.stmts {
+                self.lower_module_stmt(stmt, &mut scope, &mut builder);
+            }
+        }
+
+        self.eval_depth = saved_eval_depth;
+        self.active_modules.pop();
+
+        self.finish_module(mod_id, builder);
+        Some(mod_id)
+    }
+
+    /// Everything in `elaborate_module` before the body: the specialization key, cache and
+    /// recursion checks, naming, and binding the parameters and IO. `Err` is a final result
+    /// (cached, or an error); `Ok` means the module is now active and its body is to be lowered.
+    #[inline(never)]
+    fn begin_module(
+        &mut self,
+        file_id: FileId,
+        item_idx: usize,
+        args: &[CallArg],
+        is_top: bool,
+        span: Span,
+    ) -> Result<ModuleStart<'a>, Option<ModuleId>> {
         let TopLevelItem::Module(decl) = self.get_item(file_id, item_idx) else {
             self.emit_error("elab_not_a_module", span, "Expected a module declaration.");
-            return None;
+            return Err(None);
         };
         let non_timing_args: Vec<ConcreteArg> = args.iter().filter_map(CallArg::to_concrete).collect();
         let (arg_resets, reset_kinds) = if is_top || module_may_depend_on_reset(decl) {
@@ -62,7 +114,7 @@ impl<'a> Elaborator<'a> {
                 span,
                 format!("Recursive module instantiation cycle detected involving `{name}`."),
             );
-            return None;
+            return Err(None);
         }
 
         if let Some(&existing_id) = self.spec_cache.get(&cache_key) {
@@ -72,7 +124,7 @@ impl<'a> Elaborator<'a> {
                     m.is_top = true;
                 }
             }
-            return Some(existing_id);
+            return Err(Some(existing_id));
         }
 
         if self.active_modules.len() >= MAX_ELAB_DEPTH {
@@ -84,7 +136,7 @@ impl<'a> Elaborator<'a> {
                     "Maximum module elaboration depth ({MAX_ELAB_DEPTH}) exceeded while elaborating `{name}`."
                 ),
             );
-            return None;
+            return Err(None);
         }
 
         let source_name = decl.name.name.clone();
@@ -148,20 +200,13 @@ impl<'a> Elaborator<'a> {
         // Record metadata early so sibling lookups see port signatures.
         self.module_meta.insert(mod_id, mod_meta);
 
-        // 2. Elaborate module body statements.
-        if let Some((kind, args)) = decl.implementation() {
-            self.lower_implementation(kind, args, &mod_scope, &mut builder);
-        } else {
-            for stmt in &decl.body.stmts {
-                self.lower_module_stmt(stmt, &mut mod_scope, &mut builder);
-            }
-        }
-
-        self.eval_depth = saved_eval_depth;
-        self.active_modules.pop();
-
-        self.finish_module(mod_id, builder);
-        Some(mod_id)
+        Ok(ModuleStart {
+            decl,
+            mod_id,
+            scope: mod_scope,
+            builder,
+            saved_eval_depth,
+        })
     }
 
     #[inline(never)]
@@ -318,7 +363,46 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    /// Lowers one module body statement. A module instantiation recurses into
+    /// `elaborate_module`, so it bypasses the large frame of `lower_module_stmt_inner`, which
+    /// would otherwise be on the stack once per level of module nesting.
     fn lower_module_stmt(
+        &mut self,
+        stmt: &AstStmt,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        match stmt {
+            AstStmt::ModInst { name, expr, .. } => self.lower_mod_inst(name, expr, scope, builder),
+            _ => self.lower_module_stmt_inner(stmt, scope, builder),
+        }
+    }
+
+    #[inline(never)]
+    fn lower_mod_inst(
+        &mut self,
+        name: &neo_syntax::Ident,
+        expr: &AstExpr,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        if let Val::ModuleSpec(child_id, child_clocks, child_timings) =
+            self.eval_expr(expr, scope, None, Some(builder))
+        {
+            let inst_val = self.instantiate_child_module(
+                &name.name,
+                child_id,
+                &child_clocks,
+                &child_timings,
+                expr.span(),
+                builder,
+            );
+            scope.insert(name.name.clone(), Val::ModuleInst(Box::new(inst_val)));
+        }
+    }
+
+    #[inline(never)]
+    fn lower_module_stmt_inner(
         &mut self,
         stmt: &AstStmt,
         scope: &mut Scope,
@@ -469,21 +553,7 @@ impl<'a> Elaborator<'a> {
                 builder.push_seq_block(&clk_port, ClockEdge::Posedge, enable, seq_stmts);
             }
 
-            AstStmt::ModInst { name, expr, .. } => {
-                if let Val::ModuleSpec(child_id, child_clocks, child_timings) =
-                    self.eval_expr(expr, scope, None, Some(builder))
-                {
-                    let inst_val = self.instantiate_child_module(
-                        &name.name,
-                        child_id,
-                        &child_clocks,
-                        &child_timings,
-                        expr.span(),
-                        builder,
-                    );
-                    scope.insert(name.name.clone(), Val::ModuleInst(Box::new(inst_val)));
-                }
-            }
+            AstStmt::ModInst { name, expr, .. } => self.lower_mod_inst(name, expr, scope, builder),
 
             AstStmt::Let { name, expr, .. } => {
                 let val = self.eval_expr(expr, scope, None, Some(builder));

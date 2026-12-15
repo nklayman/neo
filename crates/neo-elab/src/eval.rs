@@ -470,9 +470,33 @@ impl<'a> Elaborator<'a> {
             return Val::Invalid;
         }
         self.eval_depth += 1;
-        let result = self.eval_expr_inner(expr, scope, expected_ty, builder);
+        // A call can elaborate a module, recursing once per level of module nesting, so it
+        // bypasses the large frame of `eval_expr_inner`.
+        let result = match expr {
+            AstExpr::Call { callee, args, span } => {
+                self.eval_call_expr(callee, args, *span, scope, expected_ty, builder)
+            }
+            _ => self.eval_expr_inner(expr, scope, expected_ty, builder),
+        };
         self.eval_depth -= 1;
         result
+    }
+
+    #[inline(never)]
+    fn eval_call_expr(
+        &mut self,
+        callee: &AstExpr,
+        args: &[AstExpr],
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&ElabType>,
+        mut builder: Option<&mut ModuleBuilder>,
+    ) -> Val {
+        let callee_hint = matches!(callee, AstExpr::FieldAccess { base: None, .. })
+            .then_some(expected_ty)
+            .flatten();
+        let callee_val = self.eval_expr(callee, scope, callee_hint, builder.as_deref_mut());
+        self.eval_call(callee_val, args, span, scope, builder)
     }
 
     fn eval_expr_inner(
@@ -568,12 +592,7 @@ impl<'a> Elaborator<'a> {
             }
 
             AstExpr::Call { callee, args, span } => {
-                let callee_hint = matches!(callee.as_ref(), AstExpr::FieldAccess { base: None, .. })
-                    .then_some(expected_ty)
-                    .flatten();
-                let callee_val =
-                    self.eval_expr(callee, scope, callee_hint, builder.as_deref_mut());
-                self.eval_call(callee_val, args, *span, scope, builder)
+                self.eval_call_expr(callee, args, *span, scope, expected_ty, builder)
             }
 
             AstExpr::LogicCall { callee, args, span } => {
