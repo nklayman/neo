@@ -207,13 +207,13 @@ Because Neo knows every clock domain, reset policy, array layout, and pipeline s
 
 <div class="neo-sim-stats">
 <div class="neo-sim-stat">
-<div class="neo-sim-metric">10×–56× faster</div>
+<div class="neo-sim-metric">9×–52× faster</div>
 
-than Verilator on Neo's out-of-order CPU (4–32 ROB slots, GCC 13 and Clang 22), with **5×–17× shorter build times**.
+than Verilator on Neo's out-of-order CPU (4–32 ROB slots, GCC 13 and Clang 22), with **5×–19× shorter build times**.
 
 </div>
 <div class="neo-sim-stat">
-<div class="neo-sim-metric">Up to 41× faster</div>
+<div class="neo-sim-metric">Up to 60× faster</div>
 
 on fused pipelines with AVX2 batching and valid-guarded `Option(T)` skipping, while matching Verilator bit-for-bit from cycle 0.
 
@@ -228,12 +228,12 @@ Record `.neowave` or `.vcd` traces, step forward and backward in VS Code, and vi
 
 | Design | Verilator | `neo-sim` | Speedup | Build speedup |
 | --- | ---: | ---: | ---: | ---: |
-| Out-of-order CPU (8 ROB slots, GCC 13) | 2.35 Mcyc/s | **37.9 Mcyc/s** | **16.1×** | **9.6×** (0.82 s vs 7.84 s) |
-| Out-of-order CPU (16 ROB slots, Clang 22) | 1.77 Mcyc/s | **44.4 Mcyc/s** | **25.1×** | **8.8×** (1.11 s vs 9.72 s) |
-| Out-of-order CPU (32 ROB slots, GCC 13) | 0.82 Mcyc/s | **45.7 Mcyc/s** | **55.9×** | **17.4×** (0.98 s vs 17.09 s) |
-| 2-stage ALU pipeline (`alu_pipeline.neo`) | 17.9 Mcyc/s | **102.2 Mcyc/s** | **5.7×** | **34×** (0.21 s vs 7.31 s) |
-| 8-stage fused pipeline (`OpenLoopVectorized`) | 26.3 Mcyc/s | **829.4 Mcyc/s** | **31.5×** | **34×** (0.21 s vs 7.22 s) |
-| 16-stage `Option` pipeline (10% bursty) | 18.2 Mcyc/s | **757.5 Mcyc/s** | **41.5×** | **13.5×** (0.52 s vs 7.08 s) |
+| Out-of-order CPU (8 ROB slots, GCC 13) | 3.22 Mcyc/s | **53.2 Mcyc/s** | **16.5×** | **8.0×** (0.71 s vs 5.67 s) |
+| Out-of-order CPU (16 ROB slots, Clang 22) | 2.05 Mcyc/s | **45.7 Mcyc/s** | **22.3×** | **9.4×** (0.79 s vs 7.45 s) |
+| Out-of-order CPU (32 ROB slots, GCC 13) | 1.00 Mcyc/s | **51.2 Mcyc/s** | **51.3×** | **19.1×** (0.73 s vs 13.91 s) |
+| 2-stage ALU pipeline (`alu_pipeline.neo`) | 30.4 Mcyc/s | **160.7 Mcyc/s** | **5.3×** | **60×** (0.08 s vs 4.52 s) |
+| 8-stage fused pipeline (`OpenLoopVectorized`) | 33.2 Mcyc/s | **1987.3 Mcyc/s** | **59.8×** | **28×** (0.16 s vs 4.45 s) |
+| 16-stage `Option` pipeline (10% bursty) | 30.6 Mcyc/s | **1000.2 Mcyc/s** | **32.7×** | **19.5×** (0.24 s vs 4.66 s) |
 
 <div class="neo-sim-footnote">
 
