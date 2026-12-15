@@ -134,17 +134,17 @@ Steady-state medians at `n = 1,048,576` (`1M`) cycles (`n = 16,384` shown in par
 
 ### Out-of-Order Processor Benchmark
 
-End-to-end stateful CPU benchmark via `python3 scripts/bench-processor.py` (`examples/advanced/processor`, Intel Core i9-13900 on Linux WSL2, Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating trials × 64 replays, every post-edge output verified against Icarus). Only the 3-stage multiplier pipeline fuses (`depth = 3`, 2 eliminated regs); wide ROB combinational logic dominates per-cycle cost.
+End-to-end stateful CPU benchmark via `python3 scripts/bench-processor.py` (`examples/advanced/processor`, Intel Core i9-13900 on Linux WSL2 pinned with `taskset -c 2`, Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating trials × 64 replays, every post-edge output verified against Icarus). State-only combinational caching (`eval_state_comb`), O(1) strided/priority/one-hot lowering, sparse `ctz` bit-scan loops, demand-driven pre-seq guards, WAR-reducing shadow minimization, and native `std::array` register unpacking keep `neo-sim` throughput and compile time nearly flat as ROB depth scales from 4 to 32.
 
 | ROB Depth | Compiler | Verilator 5.020 | `neo-sim` Unfused | `neo-sim` Fused Scalar | `neo-sim` Batch | Build Time (Fused vs V) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 (770 cyc) | GCC 13.3 | 4.334 M/s | 6.624 M/s (1.53×) | **6.892 M/s (1.59×)** | 6.388 M/s (1.47×) | **1.39s** vs 6.54s (4.7×) |
-| 8 (721 cyc) | GCC 13.3 | 2.647 M/s | 3.873 M/s (1.46×) | **4.000 M/s (1.51×)** | 3.796 M/s (1.43×) | **1.89s** vs 7.16s (3.8×) |
-| 16 (693 cyc) | GCC 13.3 | 1.402 M/s | 2.128 M/s (1.52×) | **2.186 M/s (1.56×)** | 2.114 M/s (1.51×) | **4.02s** vs 12.47s (3.1×) |
-| 32 (693 cyc) | GCC 13.3 | 0.814 M/s | **1.032 M/s (1.27×)** | 1.027 M/s (1.26×) | 1.003 M/s (1.23×) | **7.06s** vs 17.06s (2.4×) |
-| 4 (770 cyc) | Clang 22.1 | 4.991 M/s | 5.469 M/s (1.10×) | **5.556 M/s (1.11×)** | **5.556 M/s (1.11×)** | **1.46s** vs 5.94s (4.1×) |
-| 8 (721 cyc) | Clang 22.1 | 3.283 M/s | 3.969 M/s (1.21×) | **4.072 M/s (1.24×)** | 3.884 M/s (1.18×) | **1.94s** vs 6.01s (3.1×) |
-| 16 (693 cyc) | Clang 22.1 | 1.872 M/s | 2.585 M/s (1.38×) | 2.641 M/s (1.41×) | **2.645 M/s (1.41×)** | **2.65s** vs 8.89s (3.4×) |
-| 32 (693 cyc) | Clang 22.1 | 0.896 M/s | **1.056 M/s (1.18×)** | 1.041 M/s (1.16×) | 1.045 M/s (1.17×) | **4.08s** vs 12.09s (3.0×) |
+| 4 (770 cyc) | GCC 13.3 | 4.787 M/s | **56.072 M/s (11.71×)** | 54.494 M/s (11.38×) | 54.169 M/s (11.31×) | **0.87s** vs 6.50s (7.5×) |
+| 8 (721 cyc) | GCC 13.3 | 2.351 M/s | **39.577 M/s (16.83×)** | 37.917 M/s (16.13×) | 34.453 M/s (14.65×) | **0.82s** vs 7.84s (9.6×) |
+| 16 (693 cyc) | GCC 13.3 | 1.282 M/s | 39.976 M/s (31.18×) | **40.642 M/s (31.70×)** | 38.018 M/s (29.65×) | **1.07s** vs 13.37s (12.5×) |
+| 32 (693 cyc) | GCC 13.3 | 0.819 M/s | 39.848 M/s (48.68×) | 41.993 M/s (51.30×) | **45.720 M/s (55.85×)** | **0.98s** vs 17.09s (17.4×) |
+| 4 (770 cyc) | Clang 22.1 | 4.716 M/s | **47.830 M/s (10.14×)** | 46.772 M/s (9.92×) | 47.438 M/s (10.06×) | **1.16s** vs 6.23s (5.4×) |
+| 8 (721 cyc) | Clang 22.1 | 3.096 M/s | 44.211 M/s (14.28×) | 41.882 M/s (13.53×) | **45.906 M/s (14.83×)** | **1.11s** vs 6.59s (5.9×) |
+| 16 (693 cyc) | Clang 22.1 | 1.773 M/s | 43.004 M/s (24.25×) | 42.598 M/s (24.03×) | **44.438 M/s (25.06×)** | **1.07s** vs 9.72s (9.1×) |
+| 32 (693 cyc) | Clang 22.1 | 0.886 M/s | 43.804 M/s (49.46×) | 44.086 M/s (49.78×) | **44.358 M/s (50.09×)** | **1.15s** vs 12.89s (11.2×) |
 
 See [docs/guide/processor.md](../docs/guide/processor.md#benchmark-simulation-speed) for full build/runtime memory figures and reproduction steps.
