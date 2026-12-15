@@ -30,16 +30,19 @@ seq clk {
 }
 ```
 
-A stallable pipeline can also fuse when every stage holds under the same enable. Each stage must be written only inside `if go { ... }` with no `else`, the conditions must be identical, and `go` must not read the pipeline's own registers. The fused pipeline then advances only on edges where `go` is true. When `go` and the pipeline's inputs come from input ports, `step_batch` and `step_batch_soa` run the stages only for enabled edges, as a vectorizable loop.
+A stallable pipeline can also fuse when every stage holds under the same enable. The simplest way to write one is on a [gated clock](/language-reference/timing#gated-clocks), which applies one enable to every register on it:
 
 ```neo
-seq clk {
-  if go {
-    a = x;
-    b = a ^ 5#8;
-  }
+let g = clk.gate(go);
+reg a(Dynamic(g)): Bits(8) = 0;
+reg b(Dynamic(g)): Bits(8) = 0;
+seq g {
+  a = x;
+  b = a ^ 5#8;
 }
 ```
+
+The same holds for a cycle-timed pipeline module instantiated on the gated clock, such as `Stages(Dynamic(clk.gate(go)))`. An equivalent `if go { ... }` around the stages fuses too, as long as each stage is written only inside it, with no `else`, and every stage tests the same condition. In either form, `go` must not read the pipeline's own registers. The fused pipeline then advances only on edges where `go` is true. When `go` and the pipeline's inputs come from input ports, `step_batch` and `step_batch_soa` run the stages only for enabled edges, as a vectorizable loop.
 
 Fast simulation also recognizes packed arrays that unconditionally shift by one element each edge and expose only the final element. Tracing keeps the packed representation. Use `--sim-no-fuse` to inspect all individual registers.
 

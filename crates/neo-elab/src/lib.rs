@@ -52,7 +52,15 @@ pub fn elaborate_with_top(
 
 /// `(file, item, concrete args, reset of each clock parameter)`. A clock's reset kind changes
 /// the generated registers, so it is part of the specialization.
-pub(crate) type SpecKey = (FileId, usize, Vec<ConcreteArg>, Vec<Option<neo_ir::IrResetKind>>);
+/// A module specialization: the module, its concrete arguments, the reset kind of each clock
+/// argument, and whether each clock argument is gated.
+pub(crate) type SpecKey = (
+    FileId,
+    usize,
+    Vec<ConcreteArg>,
+    Vec<Option<neo_ir::IrResetKind>>,
+    Vec<bool>,
+);
 
 pub(crate) const MAX_ELAB_DEPTH: usize = 128;
 pub(crate) const MAX_EVAL_DEPTH: usize = 256;
@@ -72,6 +80,8 @@ pub(crate) struct ElaboratedModMeta {
     pub(crate) clock_ports: Vec<(String, String)>,
     /// Generated reset input ports the module uses, as `(port name, providing parameter)`.
     pub(crate) reset_ports: Vec<(String, String)>,
+    /// Generated enable ports of gated clocks: `(enable port name, providing parameter)`.
+    pub(crate) enable_ports: Vec<(String, String)>,
     /// Local trigger IDs allocated for each `Timing` parameter of this module.
     pub(crate) param_triggers: Vec<(String, u32)>,
 }
@@ -328,6 +338,8 @@ impl<'a> Elaborator<'a> {
                             port: p.name.name.clone(),
                             param: p.name.name.clone(),
                             reset: if p.ty.name == "Clock" { reset } else { None },
+                            gated: false,
+                            gate: None,
                         };
                         if p.ty.name == "Clock" {
                             CallArg::Clock(clk)

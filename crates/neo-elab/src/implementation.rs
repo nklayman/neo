@@ -17,6 +17,13 @@ impl Elaborator<'_> {
         if kind == "external" {
             for arg in args {
                 if let Val::Clock(c) = self.eval_expr(arg, scope, None, Some(builder)) {
+                    if c.gated {
+                        self.emit_error(
+                            "elab_gated_clock_unsupported",
+                            arg.span(),
+                            "External modules can't run on a gated clock yet. Pass the ungated clock and an enable instead.",
+                        );
+                    }
                     builder.ensure_clock_port(&c.port);
                 }
             }
@@ -29,6 +36,14 @@ impl Elaborator<'_> {
         let Val::Clock(c) = self.eval_expr(clk, scope, None, Some(builder)) else {
             return;
         };
+        if c.gated {
+            self.emit_error(
+                "elab_gated_clock_unsupported",
+                clk.span(),
+                "Memories can't run on a gated clock yet. Gate the writes with an enable instead.",
+            );
+            return;
+        }
         let clock = builder.ensure_clock_port(&c.port);
         let Some(nval) = self.eval_uint(n, scope, Some(builder)) else {
             return;

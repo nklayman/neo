@@ -3339,7 +3339,7 @@ impl Checker<'_> {
             }
             if let Some(ref seq_clk) = self.logic_ctx.active_seq_clock
                 && let Some(read_clk) = r.timing.clock_domain()
-                && !ClockDomain::compatible(seq_clk, read_clk)
+                && !ClockDomain::readable_in(seq_clk, read_clk)
             {
                 let seq_clk_str = seq_clk.describe_clock();
                 let read_clk_str = read_clk.describe_domain();
@@ -3353,7 +3353,7 @@ impl Checker<'_> {
                 );
             } else if let Some(tt) = target_timing
                 && let (Some(tc), Some(rc)) = (tt.clock_domain(), r.timing.clock_domain())
-                && !ClockDomain::compatible(tc, rc)
+                && !ClockDomain::readable_in(tc, rc)
             {
                 let tc_str = tc.describe_domain();
                 let rc_str = rc.describe_domain();
@@ -4233,7 +4233,7 @@ impl Checker<'_> {
                             target_timing = target_timing.with_clock(ClockDomain::Any);
                         }
                         if let Some(src_clk) = source_timing.clock_domain()
-                            && !ClockDomain::compatible(&seq_clk, src_clk)
+                            && !ClockDomain::readable_in(&seq_clk, src_clk)
                         {
                             let seq_clk_str = seq_clk.describe_clock();
                             let src_clk_str = src_clk.describe_domain();

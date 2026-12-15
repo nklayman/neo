@@ -16,6 +16,7 @@ A clock comes from:
 | --- | --- |
 | A `Clock` parameter | `module M(clk: Clock)` |
 | A timing's clock | `t.clock` |
+| A [gated clock](#gated-clocks) | `clk.gate(en)` |
 
 Input clocks are always parameters. Writing `input clk: Clock` is an error.
 
@@ -144,6 +145,61 @@ module Top(clk_a: Clock, clk_b: Clock) {
 
 `sa`'s ports are on `clk_a` and `sb`'s are on `clk_b`, so connecting one to the other is a clock-domain crossing error. A module can have cycle-timed ports on any number of clocks, one per timing parameter.
 
+## Gated Clocks
+
+`c.gate(en)` is the clock `c`, ticking only on the edges where the 1-bit signal `en` is 1. Registers on a gated clock hold their value on every other edge, so one gated clock stalls a whole pipeline:
+
+```neo
+module Stages(t: Timing) {
+  input x(t): Int(32);
+  output y(t + 2): Int(32);
+} {
+  reg a(t + 1): Int(32);
+  reg b(t + 2): Int(32);
+  seq t.clock {
+    a = x * 3#32;
+    b = a + 1#32;
+  }
+  assign y = b;
+}
+
+@top
+module Stallable(clk: Clock(reset: sync)) {
+  input stall(Dynamic(clk)): Bits(1);
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+} {
+  logic go(Dynamic(clk)) = !stall;
+  mod p = Stages(Dynamic(clk.gate(go))); // `p` advances only when `go` is 1
+  assign p.x = x;
+  assign y = p.y;
+}
+```
+
+`Stages` is checked once against its own signature, as for any clock: `y` is two edges of `t.clock` after `x`. On a gated clock those are two *enabled* edges.
+
+- `en` must be a named 1-bit signal on `c` (a port, `logic` or register). For an expression, declare a `logic` first, as `go` above. Its value just before an edge decides whether that edge ticks.
+- `c.gate(en)` written twice is the same clock. Gating different signals gives different clocks. A gated clock can be gated again: `c.gate(a).gate(b)` ticks when both are 1.
+- A gated clock has its source's reset, and reset is not gated: while it is active, registers on the gated clock reset on every edge of the source.
+- The enable is a control decision for the [reset rules](/language-reference/registers-and-resets), so a register that drives it needs a reset value or `noreset`.
+- A [clocked assertion](/language-reference/verification#clocked-properties) in `seq c.gate(en)` is checked only on enabled edges.
+- `let g = clk.gate(go);` names a gated clock for reuse.
+
+### Crossing between a clock and its gated clocks
+
+A clock and the clocks gated from it are synchronous, since every edge of a gated clock is an edge of its source. Neo doesn't know *which* edges tick, so cycle offsets on one can't be compared with offsets on another:
+
+- A `Dynamic` target on either clock accepts a value from the other, of any timing. In the example, `p.x` (`Dynamic` on the gated clock) is driven from `x` (`Dynamic(clk)`), and `p.y` drives `y`.
+- A `SingleCycle` target never accepts a value from the other clock (`clock_domain_mismatch`).
+- Combining values of different clocks in one family, such as `p.y + x`, gives a `Dynamic` value on the ungated source clock.
+- A `seq` block on either clock may read values of the other. The assignment rules above still apply.
+
+### Hardware
+
+A gated clock is generated in *enable mode*: its registers run on the source clock and update under `if (en)`, so no gated clock net or latch is created. A module that receives a gated clock is specialized with one extra input per gated clock, `<clock port>_en` (for example `t_clk_en` in `Stages_gated_t_sync`), and its instances are connected to the caller's enable. A `memory` or `external` module can't run on a gated clock yet.
+
+The [native simulator](/guide/simulation-and-testing#which-pipelines-can-fuse) fuses a pipeline on a gated clock, and in batch mode evaluates its stages only for enabled edges.
+
 ## Generated Clock Ports
 
 Each clock a module actually uses becomes an input port of the generated hardware:
@@ -184,4 +240,4 @@ module DualClock(clk_a: Clock, clk_b: Clock) {
 }
 ```
 
-Every crossing between different clocks is currently rejected. Synchronizers for legitimate crossings are planned (see `design/clocks-and-resets.md`).
+Every crossing between unrelated clocks is currently rejected; a clock and its [gated clocks](#crossing-between-a-clock-and-its-gated-clocks) follow their own rules. Synchronizers for legitimate crossings are planned (see `design/clocks-and-resets.md`).

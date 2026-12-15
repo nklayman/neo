@@ -594,7 +594,9 @@ int main() {
 /// advancing under their gate while the clock's reset is asserted.
 #[test]
 fn equiv_gated_pipelines_against_verilator() {
-    let template = r#"
+    // Each design is written three ways: an `if go` around the stages, a `seq` on the gated
+    // clock `clk.gate(go)`, and a cycle-timed submodule instantiated on that clock.
+    let if_form = r#"
 @top
 module TOP(clk: Clock(reset: sync)) {
   input en(Dynamic(clk));
@@ -624,11 +626,81 @@ module TOP(clk: Clock(reset: sync)) {
   assign z = ZEXPR;
 }
 "#;
+    let gate_form = r#"
+@top
+module TOP(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input hold(Dynamic(clk));
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+  output z(Dynamic(clk)): Int(8);
+} {
+  KDECL
+  logic go(Dynamic(clk)) = GATE;
+  let g = clk.gate(go);
+  reg a(Dynamic(g)): Int(32) INIT_A;
+  reg b(Dynamic(g)): Int(32) INIT_B;
+  reg c(Dynamic(g)): Int(32) INIT_C;
+  reg d(Dynamic(g)): Int(32) INIT_D;
+  reg e(Dynamic(g)): Int(32) INIT_E;
+  seq clk {
+    COUNT
+  }
+  seq g {
+    a = x * 3#32 + 1#32;
+    b = (a ^ 0x5a5a5a5a#32) + a;
+    c = b * b - 7#32;
+    d = (c >> 3#5) ^ c;
+    e = d + 0x1234#32;
+  }
+  assign y = e;
+  assign z = ZEXPR;
+}
+"#;
+    let submodule_form = r#"
+module Stages(t: Timing) {
+  input x(t): Int(32);
+  output y(t + 5): Int(32);
+} {
+  reg a(t + 1): Int(32) INIT_A;
+  reg b(t + 2): Int(32) INIT_B;
+  reg c(t + 3): Int(32) INIT_C;
+  reg d(t + 4): Int(32) INIT_D;
+  reg e(t + 5): Int(32) INIT_E;
+  seq t.clock {
+    a = x * 3#32 + 1#32;
+    b = (a ^ 0x5a5a5a5a#32) + a;
+    c = b * b - 7#32;
+    d = (c >> 3#5) ^ c;
+    e = d + 0x1234#32;
+  }
+  assign y = e;
+}
+
+@top
+module TOP(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input hold(Dynamic(clk));
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+  output z(Dynamic(clk)): Int(8);
+} {
+  KDECL
+  logic go(Dynamic(clk)) = GATE;
+  mod p = Stages(Dynamic(clk.gate(go)));
+  assign p.x = x;
+  seq clk {
+    COUNT
+  }
+  assign y = p.y;
+  assign z = ZEXPR;
+}
+"#;
     let counter = "reg k(Dynamic(clk)): Int(8) = 0#8;";
     let reset_inits = ["= 7#32", "= 1#32", "= 2#32", "= 3#32", "= 4#32"];
     let no_inits = ["noreset"; 5];
-    let cases = [
-        // (top, inits, gate, has counter, open-loop batch)
+    let designs = [
+        // (name, inits, gate, has counter, open-loop batch)
         ("GatedOpen", reset_inits, "en && !hold", false, true),
         (
             "GatedByState",
@@ -639,36 +711,46 @@ module TOP(clk: Clock(reset: sync)) {
         ),
         ("GatedNoReset", no_inits, "en && !hold", true, false),
     ];
-    for (top, inits, gate, has_counter, open_loop) in cases {
-        let mut src = template
-            .replace("TOP", top)
-            .replace("GATE", gate)
-            .replace("KDECL", if has_counter { counter } else { "" })
-            .replace("COUNT", if has_counter { "k = k + 1#8;" } else { "" })
-            .replace("ZEXPR", if has_counter { "k" } else { "e{7:0}.asInt()" });
-        for (name, init) in ["INIT_A", "INIT_B", "INIT_C", "INIT_D", "INIT_E"]
-            .iter()
-            .zip(inits)
-        {
-            src = src.replace(name, init);
-        }
-        let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(&src);
-        assert_eq!(report.fused_islands, 1, "{top}");
-        assert_eq!(report.eliminated_regs, 4, "{top}");
-        assert_eq!(
-            report.batch_strategies[0].1,
-            if open_loop {
-                BatchStrategy::OpenLoopVectorized {
-                    island_id: 0,
-                    depth: 5,
-                }
-            } else {
-                BatchStrategy::StandardLoop
-            },
-            "{top}"
-        );
+    let forms = [("If", if_form), ("Clk", gate_form), ("Sub", submodule_form)];
+    let mut traces: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for (form, template) in forms {
+        for (name, inits, gate, has_counter, open_loop) in designs {
+            let top = format!("{name}{form}");
+            let top = top.as_str();
+            let zexpr = match (has_counter, form) {
+                (true, _) => "k",
+                (false, "Sub") => "p.y{7:0}.asInt()",
+                (false, _) => "e{7:0}.asInt()",
+            };
+            let mut src = template
+                .replace("TOP", top)
+                .replace("GATE", gate)
+                .replace("KDECL", if has_counter { counter } else { "" })
+                .replace("COUNT", if has_counter { "k = k + 1#8;" } else { "" })
+                .replace("ZEXPR", zexpr);
+            for (name, init) in ["INIT_A", "INIT_B", "INIT_C", "INIT_D", "INIT_E"]
+                .iter()
+                .zip(inits)
+            {
+                src = src.replace(name, init);
+            }
+            let (_design, sv, fused_hpp, ref_hpp, report) = compile_source(&src);
+            assert_eq!(report.fused_islands, 1, "{top}");
+            assert_eq!(report.eliminated_regs, 4, "{top}");
+            assert_eq!(
+                report.batch_strategies[0].1,
+                if open_loop {
+                    BatchStrategy::OpenLoopVectorized {
+                        island_id: 0,
+                        depth: 5,
+                    }
+                } else {
+                    BatchStrategy::StandardLoop
+                },
+                "{top}"
+            );
 
-        let harness = r#"
+            let harness = r#"
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -696,6 +778,10 @@ int main() {
     rst[i] = i < 3 || i % 1500 == 0;
   }
 
+  // Hash of the Verilator outputs, compared across the three ways of writing each design.
+  uint64_t trace = 0xcbf29ce484222325ULL;
+  auto mix = [&](uint64_t v) { trace = (trace ^ v) * 0x100000001b3ULL; };
+
   // 1. Scalar stepping with reset pulses: Verilator vs fused vs reference.
   {
     VTOP vtop;
@@ -709,6 +795,7 @@ int main() {
       fused.step_checked();
       ref.clk_rst = rst[i]; ref.en = en[i]; ref.hold = hold[i]; ref.x = x[i];
       ref.step_checked();
+      mix(vtop.y); mix(vtop.z);
       if (fused.y != vtop.y || ref.y != vtop.y || fused.z != vtop.z || ref.z != vtop.z) {
         std::fprintf(stderr, "scalar cycle %zu: v=(%u,%u) f=(%u,%u) r=(%u,%u)\n", i,
                      vtop.y, vtop.z, fused.y, fused.z, ref.y, ref.z);
@@ -783,13 +870,27 @@ int main() {
     if (!ok || s.y != vy[N - 1]) return 1;
   }
 
+  std::printf("TRACE %016llx\n", static_cast<unsigned long long>(trace));
   std::printf("OK TOP\n");
   return 0;
 }
 "#
         .replace("TOP", top);
-        let out = run_verilator_compare(top, top, &sv, &fused_hpp, &ref_hpp, &harness);
-        assert!(out.contains(&format!("OK {top}")), "{out}");
+            let out = run_verilator_compare(top, top, &sv, &fused_hpp, &ref_hpp, &harness);
+            assert!(out.contains(&format!("OK {top}")), "{out}");
+            let trace = out
+                .lines()
+                .find_map(|l| l.strip_prefix("TRACE "))
+                .expect("trace hash")
+                .to_string();
+            // The `if go` form is the reference: the gated-clock forms must behave identically.
+            match traces.get(name) {
+                Some(expected) => assert_eq!(&trace, expected, "{top} differs from {name}If"),
+                None => {
+                    traces.insert(name, trace);
+                }
+            }
+        }
     }
 }
 

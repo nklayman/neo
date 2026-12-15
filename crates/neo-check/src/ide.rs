@@ -413,11 +413,18 @@ impl Checker<'_> {
                 None => Vec::new(),
             },
 
-            MetaVal::Clock(_) => vec![CompletionItemInfo {
-                label: "hasReset".to_string(),
-                kind: CompletionKind::Field,
-                detail: Some("Bool".to_string()),
-            }],
+            MetaVal::Clock(_) => vec![
+                CompletionItemInfo {
+                    label: "hasReset".to_string(),
+                    kind: CompletionKind::Field,
+                    detail: Some("Bool".to_string()),
+                },
+                CompletionItemInfo {
+                    label: "gate".to_string(),
+                    kind: CompletionKind::Function,
+                    detail: Some("gate(en) -> Clock".to_string()),
+                },
+            ],
 
             MetaVal::ModuleInst(inst) => {
                 let mut members = Vec::new();
@@ -785,6 +792,10 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
         BuiltinKind::Connect => (
             "connect(a, b)".to_string(),
             "connects matching provider and consumer interfaces".to_string(),
+        ),
+        BuiltinKind::ClockGate { clock } => (
+            "gate(en: Bits(1)) -> Clock".to_string(),
+            format!("`{clock}` gated: ticks only on edges where `en` is 1"),
         ),
         BuiltinKind::LogicValMethod { method, .. } => {
             let sig = match method {

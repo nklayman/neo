@@ -5,10 +5,12 @@ use neo_z3::{BoolExpr, IntExpr, Validity, Z3Solver};
 
 /// Clock domain associated with a signal's timing, or a compile-time `Clock` value.
 ///
-/// Every clock in Phase 1 is a *root*: a `clk: Clock` parameter or the clock of a `t: Timing`
-/// parameter. Two clocks are the same domain iff they have the same `id`. Parameters whose
-/// clocks a `where` clause proves equal are canonicalized to a single id when the module is
-/// bound, so `id` equality is exactly provable equality.
+/// A clock is either a *root* (a `clk: Clock` parameter or the clock of a `t: Timing`
+/// parameter) or a gated clock `c.gate(en)` derived from one, which belongs to its root's family.
+/// Two clocks are the same domain iff they have the same `id`. Parameters whose clocks a `where`
+/// clause proves equal are canonicalized to a single id when the module is bound, and repeated
+/// `c.gate(en)` of the same clock and enable signal reuse one id, so `id` equality is exactly
+/// provable equality.
 #[derive(Debug, Clone)]
 pub enum ClockDomain {
     Clock {
@@ -23,6 +25,8 @@ pub enum ClockDomain {
         /// Whether the clock carries a reset (`c.hasReset`): concrete for `@top` clocks,
         /// symbolic for clock parameters of other modules.
         has_reset: BoolExpr,
+        /// For a derived clock (`c.gate(en)`), the root of its family. `None` for a root clock.
+        root: Option<Box<ClockDomain>>,
     },
     /// Error-recovery wildcard used after a clock-domain error has been reported, so the same
     /// crossing isn't reported again downstream. Never produced by user code.
@@ -48,6 +52,35 @@ impl ClockDomain {
             (Self::Any, _) | (_, Self::Any) => true,
             (Self::Clock { id: id1, .. }, Self::Clock { id: id2, .. }) => id1 == id2,
         }
+    }
+
+    /// The root clock of this clock's family (itself for a root clock).
+    pub fn family_root(&self) -> &Self {
+        match self {
+            Self::Clock {
+                root: Some(root), ..
+            } => root,
+            _ => self,
+        }
+    }
+
+    /// Returns `true` if `a` and `b` are different clocks of the same family, at least one of
+    /// them gated (§4.2 of the clocks spec). Such clocks are synchronous: `Dynamic` values cross
+    /// freely between them, and single-cycle values only into `Dynamic` targets.
+    pub fn same_family(a: &Self, b: &Self) -> bool {
+        match (a.family_root(), b.family_root()) {
+            (Self::Clock { id: ra, .. }, Self::Clock { id: rb, .. }) => {
+                ra == rb && !Self::compatible(a, b)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if a value on clock `value` may be read in logic clocked by `clock`:
+    /// the same clock, or another clock of its family. Timing rules then restrict where a
+    /// value read across a gated clock may go.
+    pub fn readable_in(clock: &Self, value: &Self) -> bool {
+        Self::compatible(clock, value) || Self::same_family(clock, value)
     }
 
     /// Merges two compatible clock domains, preferring a concrete domain over `Any`.
@@ -228,7 +261,8 @@ impl TimingVal {
     /// - `Invalid` accepts and is accepted by anything (suppresses cascades).
     /// - `Constant` is accepted by any timing in any clock domain.
     /// - `Constant` target accepts only `Constant`.
-    /// - Non-constant signals must have compatible clock domains (else [`TimingAssign::ClockMismatch`]).
+    /// - Non-constant signals must have compatible clock domains (else [`TimingAssign::ClockMismatch`]),
+    ///   except that a `Dynamic` target accepts a value from another clock of its family.
     /// - `Dynamic` accepts any timing in a compatible clock domain.
     /// - `SingleCycle(t1, o1, c1)` accepts `Constant`, or `SingleCycle(t2, o2, c2)` when `t1 == t2`,
     ///   `c1` and `c2` are compatible, and Z3 proves `o1 == o2`. `SingleCycle <- Dynamic` is forbidden.
@@ -241,6 +275,7 @@ impl TimingVal {
             (target, src) => {
                 if let (Some(tc), Some(sc)) = (target.clock_domain(), src.clock_domain())
                     && !ClockDomain::compatible(tc, sc)
+                    && !(ClockDomain::same_family(tc, sc) && matches!(target, Self::Dynamic { .. }))
                 {
                     return TimingAssign::ClockMismatch {
                         target: tc.clone(),
@@ -283,7 +318,8 @@ impl TimingVal {
     /// Computes the least upper bound (LUB) of two timings in the lattice.
     ///
     /// - `Constant` is bottom (`Constant <= SingleCycle <= Dynamic`) and crosses all clock domains.
-    /// - Non-constant timings from incompatible clock domains return [`TimingJoin::ClockMismatch`].
+    /// - Non-constant timings from incompatible clock domains return [`TimingJoin::ClockMismatch`],
+    ///   except that timings on different clocks of one family join to `Dynamic` on its root.
     /// - `Dynamic` is top within a compatible clock domain.
     /// - Two `SingleCycle` timings join iff they share compatible clocks, the same trigger,
     ///   and Z3 proves their offsets equal.
@@ -295,6 +331,13 @@ impl TimingVal {
                 let (Some(ca), Some(cb)) = (a.clock_domain(), b.clock_domain()) else {
                     unreachable!()
                 };
+                if ClockDomain::same_family(ca, cb) {
+                    // Values on different clocks of one family change only on edges of the
+                    // family's root, so combining them gives a `Dynamic` root-clock value.
+                    return TimingJoin::Joined(Self::Dynamic {
+                        clock: ca.family_root().clone(),
+                    });
+                }
                 let Some(merged_clock) = ClockDomain::merge(ca, cb) else {
                     return TimingJoin::ClockMismatch {
                         lhs: ca.clone(),

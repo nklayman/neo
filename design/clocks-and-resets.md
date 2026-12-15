@@ -1,6 +1,6 @@
 # Clocks, Resets, and Registers
 
-**Status:** Phases 1 (clocks) and 2 (registers and resets) implemented. Phases 3–5 not started.
+**Status:** Phases 1 (clocks) and 2 (registers and resets) implemented. From phase 4, `c.gate(en)` is implemented in enable mode (§4.6); the rest of phases 3–5 is not started.
 **Date:** 2026-11-30
 
 This spec replaces Neo's implicit default clock with explicit compile-time clocks. It adds derived clocks whose relationships Neo checks with Z3, resets bundled with clocks, and explicit register declarations.
@@ -154,7 +154,7 @@ Every clock belongs to a **family** with a **root** clock, and has a known relat
 | `c.gate(en)` | Gated | Unknown subset of `c`'s edges | Clock-gating primitive (§4.6) |
 
 - `k: Pos`, `p: UInt`, and `p < k` is checked.
-- `en` must be a 1-bit value on `c`.
+- `en` must be a named 1-bit signal on `c` (a port, `logic` or register), so that `c.gate(en)` written twice is the same clock. The enable is a control decision for §6.4.
 
 Relationships compose:
 
@@ -226,7 +226,9 @@ where slow: slow == fast.divide(2) {
   - **Enable mode** (typical for FPGAs): the divided domain runs on the source clock with a generated clock enable, so no extra clock net is created.
 
   Checked behavior is identical in both modes.
-- **Gating** emits a named primitive module, `neo_clock_gate`, which users can replace with their library's clock-gating cell. The standard implementation contains a latch, so it is the one place where Neo's output is not latch-free.
+- **Gating** has the same two modes:
+  - **Enable mode** (implemented, the only mode for now): registers on `c.gate(en)` run on `c` and update under `if (en)`. Resets are not gated. A module that receives a gated clock is specialized (`M_gated_<param>`) with one extra input per gated clock, `<clock port>_en`, connected at each instance to the caller's enable. Gating a gated clock ANDs the enables. Clocked properties on a gated clock are checked only on enabled edges. `memory` and `external` implementations reject gated clocks.
+  - **Clock mode** (not implemented): emits a named primitive module, `neo_clock_gate`, which users can replace with their library's clock-gating cell. The standard implementation contains a latch, so it would be the one place where Neo's output is not latch-free. Its enable must be forced on during a synchronous reset to keep resets ungated.
 
 ## 5. Resets
 
@@ -450,5 +452,5 @@ All examples, playground examples, docs pages, and the landing page need updatin
 1. **Clocks** (done). Compile-time `Clock`, `t.clock`, independent timing-parameter clocks, `where` on clocks, removing the default clock, `seq c`, `Dynamic(c)`, `Decoupled(T, c)`, `@top` clock parameters, and clock-port generation. Migrate examples and docs.
 2. **Registers and resets** (done). `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
 3. **Crossings.** `Synchronize` and `withResetFrom`.
-4. **Clock families.** `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation, and trusted PLL relationships.
+4. **Clock families.** `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation, and trusted PLL relationships. `gate` is done, with enable-mode code generation; clock-mode gating and the rest remain.
 5. **Later:** validity windows and the other §9 items.

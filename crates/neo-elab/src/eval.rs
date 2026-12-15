@@ -11,8 +11,8 @@ use neo_syntax::{
 use crate::builder::ModuleBuilder;
 use crate::lower::LogicMode;
 use crate::value::{
-    AssignTarget, BoolMethod, Builtin, CallArg, ConcreteArg, ElabTiming, ElabType, HwExpr,
-    HwMethod, InterfaceInstVal, InterfaceRefField, InterfaceRefVal, LambdaVal, LogicFnVal,
+    AssignTarget, BoolMethod, Builtin, CallArg, ConcreteArg, ElabClock, ElabTiming, ElabType,
+    HwExpr, HwMethod, InterfaceInstVal, InterfaceRefField, InterfaceRefVal, LambdaVal, LogicFnVal,
     MAX_HW_WIDTH, Scope, UIntMethod, Val,
 };
 use crate::{Elaborator, MAX_EVAL_DEPTH};
@@ -961,11 +961,14 @@ impl<'a> Elaborator<'a> {
 
             Val::Clock(c) => match field {
                 FieldName::Named(ident) if ident.name == "hasReset" => Val::Bool(c.reset.is_some()),
+                FieldName::Named(ident) if ident.name == "gate" => {
+                    Val::builtin(Builtin::ClockGate { clock: c })
+                }
                 _ => {
                     self.emit_error(
                         "elab_type_error",
                         field.span(),
-                        "Only `.hasReset` can be read from a `Clock`.",
+                        "Only `.hasReset` and `.gate(en)` can be used on a `Clock`.",
                     );
                     Val::Invalid
                 }
@@ -2059,6 +2062,9 @@ impl<'a> Elaborator<'a> {
                 let Some(cycles) = self.reg_cycles(&args[1..], span, scope, b) else {
                     return Val::Invalid;
                 };
+                // `Reg(x)` on a gated clock updates only on enabled edges.
+                let reg_clock = b.expr_clock(&v.expr, &clock_port, &clock_port);
+                let enable = b.clock_enable(&reg_clock);
                 // One register per cycle, each fed by the previous one and reset the same way.
                 let base_timing = b.expr_timing(&v.expr).unwrap_or_else(|| {
                     neo_ir::IrTiming::Dynamic {
@@ -2069,12 +2075,14 @@ impl<'a> Elaborator<'a> {
                 for step in 1..=cycles {
                     let reg_id = b.add_temp_reg("_reg_", v.ty.to_hw_type());
                     b.set_signal_timing(reg_id, base_timing.add_cycles(step as i64));
+                    b.set_signal_gate(reg_id, Some(&reg_clock));
                     self.plan_anon_reg_reset(
                         reg_id, &v.ty, &clock_port, &args[1..], span, scope, b,
                     );
                     b.push_seq_block(
                         &clock_port,
                         ClockEdge::Posedge,
+                        enable,
                         vec![Stmt::Assign {
                             lhs: LValue::Whole { signal: reg_id },
                             rhs: out,
@@ -2086,6 +2094,29 @@ impl<'a> Elaborator<'a> {
                     };
                 }
                 Val::HwExpr(HwExpr::rvalue(out, v.ty))
+            }
+            Builtin::ClockGate { clock } => {
+                // `c.gate(en)`: `c`, updating its registers only on edges where `en` is 1.
+                let Some(en) = args.first().and_then(|a| {
+                    self.eval_hw(a, scope, Some(&ElabType::Bits(1)), builder.as_deref_mut())
+                }) else {
+                    return Val::Invalid;
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        span,
+                        "`c.gate(en)` can only be used inside a module body.",
+                    );
+                    return Val::Invalid;
+                };
+                let en = b.gate_enable_signal(en.expr);
+                let gate = b.gate_signal(&clock, en);
+                Val::Clock(ElabClock {
+                    gated: true,
+                    gate: Some(gate),
+                    ..clock
+                })
             }
             Builtin::Connect => {
                 if args.len() != 2 {
@@ -2676,8 +2707,12 @@ impl<'a> Elaborator<'a> {
                 Val::Timing(t.add_cycles(n as i64))
             }
 
-            (Val::Clock(a), Val::Clock(b)) if op == Operator::Eq => Val::Bool(a.port == b.port),
-            (Val::Clock(a), Val::Clock(b)) if op == Operator::Ne => Val::Bool(a.port != b.port),
+            (Val::Clock(a), Val::Clock(b)) if op == Operator::Eq => {
+                Val::Bool(a.port == b.port && a.gate == b.gate && a.gated == b.gated)
+            }
+            (Val::Clock(a), Val::Clock(b)) if op == Operator::Ne => {
+                Val::Bool(a.port != b.port || a.gate != b.gate || a.gated != b.gated)
+            }
 
             (Val::HwExpr(a), Val::HwExpr(b)) => self.eval_hw_binary(op, a, b, span),
 
@@ -2880,6 +2915,7 @@ impl<'a> Elaborator<'a> {
                         let sig_id =
                             b.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
                         b.set_signal_timing(sig_id, sig_timing.to_ir());
+                        b.set_signal_gate(sig_id, sig_timing.clock());
                         let sig_hw = HwExpr::assignable(
                             Expr::Signal {
                                 id: sig_id,

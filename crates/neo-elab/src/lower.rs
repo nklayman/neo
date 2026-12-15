@@ -46,7 +46,14 @@ impl<'a> Elaborator<'a> {
         } else {
             (vec![None; args.len()], vec![None; args.len()])
         };
-        let cache_key = (file_id, item_idx, non_timing_args.clone(), reset_kinds.clone());
+        let arg_gated: Vec<bool> = args.iter().map(arg_is_gated).collect();
+        let cache_key = (
+            file_id,
+            item_idx,
+            non_timing_args.clone(),
+            reset_kinds.clone(),
+            arg_gated.clone(),
+        );
 
         if self.active_modules.contains(&cache_key) {
             let name = decl.name.name.as_str();
@@ -88,7 +95,13 @@ impl<'a> Elaborator<'a> {
         } else if is_top {
             self.alloc_module_name(&source_name, true)
         } else {
-            let raw = spec_name(&source_name, decl, &non_timing_args, &reset_kinds);
+            let raw = spec_name(
+                &source_name,
+                decl,
+                &non_timing_args,
+                &reset_kinds,
+                &arg_gated,
+            );
             self.alloc_module_name(&raw, false)
         };
 
@@ -117,7 +130,17 @@ impl<'a> Elaborator<'a> {
         let mut mod_scope = self.file_scopes[&file_id].child();
         mod_scope.insert("connect", Val::builtin(Builtin::Connect));
 
-        self.bind_module_params(file_id, item_idx, decl, args, &arg_resets, span, &mut mod_scope, &mut builder);
+        self.bind_module_params(
+            file_id,
+            item_idx,
+            decl,
+            args,
+            &arg_resets,
+            &arg_gated,
+            span,
+            &mut mod_scope,
+            &mut builder,
+        );
 
         // 1. Elaborate module IO (scalar ports & flattened interfaces) in a separate stack frame.
         let mod_meta = self.elaborate_module_io(&decl.io, &mut mod_scope, &mut builder);
@@ -147,6 +170,7 @@ impl<'a> Elaborator<'a> {
         if let Some(meta) = self.module_meta.get_mut(&mod_id) {
             meta.clock_ports = finalized.clock_ports;
             meta.reset_ports = finalized.reset_ports;
+            meta.enable_ports = finalized.enable_ports;
             meta.param_triggers = finalized.param_triggers;
         }
         self.module_timing.insert(mod_id, finalized.timing);
@@ -191,6 +215,7 @@ impl<'a> Elaborator<'a> {
                     };
                     let sig_id = builder.add_port(&name.name, dir, lty.to_hw_type());
                     builder.set_signal_timing(sig_id, sig_timing.to_ir());
+                    builder.set_signal_gate(sig_id, sig_timing.clock());
                     let sig_expr = Expr::Signal {
                         id: sig_id,
                         width: lty.width(),
@@ -238,6 +263,7 @@ impl<'a> Elaborator<'a> {
                         let flat_name = format!("{}_{}", name.name, f.name);
                         let sig_id = builder.add_port(&flat_name, dir, f.ty.to_hw_type());
                         builder.set_signal_timing(sig_id, f.timing.to_ir());
+                        builder.set_signal_gate(sig_id, f.timing.clock());
                         inst_fields.push(InterfaceFieldVal {
                             name: f.name.clone(),
                             is_output: f.is_output,
@@ -287,6 +313,7 @@ impl<'a> Elaborator<'a> {
             interfaces: meta_ifaces,
             clock_ports: Vec::new(),
             reset_ports: Vec::new(),
+            enable_ports: Vec::new(),
             param_triggers: Vec::new(),
         }
     }
@@ -318,6 +345,7 @@ impl<'a> Elaborator<'a> {
                 let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
                 let sig_timing = self.eval_timing(timing, scope, Some(builder));
                 builder.set_signal_timing(sig_id, sig_timing.to_ir());
+                builder.set_signal_gate(sig_id, sig_timing.clock());
                 let sig_hw = HwExpr::assignable(
                     Expr::Signal {
                         id: sig_id,
@@ -362,8 +390,8 @@ impl<'a> Elaborator<'a> {
             }
 
             AstStmt::Seq { clock, body, span } => {
-                let clk_port = match self.eval_expr(clock, scope, None, Some(builder)) {
-                    Val::Clock(c) => c.port,
+                let seq_clock = match self.eval_expr(clock, scope, None, Some(builder)) {
+                    Val::Clock(c) => c,
                     Val::Invalid => return,
                     _ => {
                         self.emit_error(
@@ -375,6 +403,8 @@ impl<'a> Elaborator<'a> {
                     }
                 };
                 let _ = span;
+                let clk_port = seq_clock.port.clone();
+                let enable = builder.clock_enable(&seq_clock);
                 builder.property_clock = clk_port.clone();
                 let first_property = builder.properties.len();
                 let mut seq_stmts = Vec::new();
@@ -402,8 +432,41 @@ impl<'a> Elaborator<'a> {
                         )),
                     });
                 comb_stmts.splice(..0, defaults);
+                // On a gated clock, properties are only checked on enabled edges: each property
+                // checks a wire combining its predicate with the enable.
+                if let Some(en) = enable {
+                    for i in first_property..builder.properties.len() {
+                        let (kind, raw) =
+                            (builder.properties[i].kind, builder.properties[i].predicate);
+                        let pred = Expr::Signal { id: raw, width: 1 };
+                        let en = Expr::Signal { id: en, width: 1 };
+                        let rhs = if kind == neo_ir::PropertyKind::Cover {
+                            Expr::Binary {
+                                op: neo_ir::BinaryOp::BitAnd,
+                                lhs: Box::new(pred),
+                                rhs: Box::new(en),
+                                width: 1,
+                            }
+                        } else {
+                            Expr::Binary {
+                                op: neo_ir::BinaryOp::BitOr,
+                                lhs: Box::new(pred),
+                                rhs: Box::new(Expr::Unary {
+                                    op: neo_ir::UnaryOp::BitNot,
+                                    operand: Box::new(en),
+                                    width: 1,
+                                }),
+                                width: 1,
+                            }
+                        };
+                        let gated =
+                            builder.add_temp_wire("_property_", neo_ir::HwType::Bits { width: 1 });
+                        builder.push_assign(LValue::Whole { signal: gated }, rhs);
+                        builder.properties[i].predicate = gated;
+                    }
+                }
                 builder.push_comb_block(None, comb_stmts);
-                builder.push_seq_block(&clk_port, ClockEdge::Posedge, seq_stmts);
+                builder.push_seq_block(&clk_port, ClockEdge::Posedge, enable, seq_stmts);
             }
 
             AstStmt::ModInst { name, expr, .. } => {
@@ -540,6 +603,7 @@ impl<'a> Elaborator<'a> {
         decl: &neo_syntax::ModuleDecl,
         args: &[CallArg],
         arg_resets: &[Option<(neo_ir::IrResetKind, bool)>],
+        arg_gated: &[bool],
         span: Span,
         mod_scope: &mut Scope,
         builder: &mut ModuleBuilder,
@@ -552,7 +616,14 @@ impl<'a> Elaborator<'a> {
             .zip(arg_resets.iter())
             .map(|(p, r)| (p.name.name.as_str(), *r))
             .collect();
-        for ((param, arg), reset) in decl.params.params.iter().zip(args.iter()).zip(arg_resets) {
+        for (((param, arg), reset), &gated) in decl
+            .params
+            .params
+            .iter()
+            .zip(args.iter())
+            .zip(arg_resets)
+            .zip(arg_gated)
+        {
             self.validate_param_arg(&param.name.name, &param.ty.name, arg, span);
             let name = &param.name.name;
             let own_clock = |is_timing: bool| -> ElabClock {
@@ -567,24 +638,34 @@ impl<'a> Elaborator<'a> {
                             port: c.port.clone(),
                             param: c.canonical_param.clone(),
                             reset: canon_reset,
+                            gated,
+                            gate: None,
                         }
                     }
                     None => ElabClock {
                         port: if is_timing { format!("{name}_clk") } else { name.clone() },
                         param: name.clone(),
                         reset: *reset,
+                        gated,
+                        gate: None,
                     },
                 }
             };
             let val = match param.ty.name.as_str() {
                 "Clock" => {
                     let c = own_clock(false);
+                    if gated {
+                        builder.mark_gated_port(&c.port);
+                    }
                     builder.declare_clock_port(&c.port, &c.param, c.reset);
                     builder.bind_param_clock(name, &c.port);
                     Val::Clock(c)
                 }
                 "Timing" => {
                     let c = own_clock(true);
+                    if gated {
+                        builder.mark_gated_port(&c.port);
+                    }
                     builder.declare_clock_port(&c.port, &c.param, c.reset);
                     builder.bind_param_clock(name, &c.port);
                     let trigger = builder.alloc_trigger();
@@ -619,6 +700,7 @@ impl<'a> Elaborator<'a> {
         let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
         let sig_timing = self.eval_timing(timing, scope, Some(builder));
         builder.set_signal_timing(sig_id, sig_timing.to_ir());
+        builder.set_signal_gate(sig_id, sig_timing.clock());
         scope.insert(
             name.name.clone(),
             Val::HwExpr(HwExpr::assignable(
@@ -722,6 +804,22 @@ impl<'a> Elaborator<'a> {
                 ),
             }
         }
+        let child_enable_ports = self.module_meta[&child_id].enable_ports.clone();
+        for (port, param) in &child_enable_ports {
+            match child_clocks
+                .get(param)
+                .and_then(|clk| builder.clock_enable(clk))
+            {
+                Some(sig) => connections.push((port.clone(), sig)),
+                None => self.emit_error(
+                    "elab_invalid_clock",
+                    span,
+                    format!(
+                        "No gated clock is bound to parameter `{param}` of instance `{inst_name}`."
+                    ),
+                ),
+            }
+        }
         let child_reset_ports = self.module_meta[&child_id].reset_ports.clone();
         for (port, param) in &child_reset_ports {
             match child_clocks.get(param).and_then(|clk| builder.ensure_reset(&clk.port)) {
@@ -742,6 +840,7 @@ impl<'a> Elaborator<'a> {
                 && let Some(clk) = child_clocks.get(param)
             {
                 builder.set_signal_clock(wire_id, &clk.port);
+                builder.set_signal_gate(wire_id, Some(clk));
             }
             connections.push((pname.clone(), wire_id));
             ports.insert(
@@ -763,6 +862,7 @@ impl<'a> Elaborator<'a> {
                     && let Some(clk) = child_clocks.get(param)
                 {
                     builder.set_signal_clock(wire_id, &clk.port);
+                    builder.set_signal_gate(wire_id, Some(clk));
                 }
                 connections.push((flat_port_name.clone(), wire_id));
                 fields.push(InterfaceFieldVal {
@@ -866,6 +966,7 @@ impl<'a> Elaborator<'a> {
                             builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
                         let sig_timing = self.eval_timing(timing, &child, Some(builder));
                         builder.set_signal_timing(sig_id, sig_timing.to_ir());
+                        builder.set_signal_gate(sig_id, sig_timing.clock());
                         let sig_hw = HwExpr::assignable(
                             Expr::Signal {
                                 id: sig_id,
@@ -1169,6 +1270,7 @@ impl<'a> Elaborator<'a> {
                                 builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
                             let sig_timing = self.eval_timing(timing, &child, Some(builder));
                             builder.set_signal_timing(sig_id, sig_timing.to_ir());
+                            builder.set_signal_gate(sig_id, sig_timing.clock());
                             if mode == LogicMode::Seq {
                                 builder.mark_seq_local(sig_id);
                             }
@@ -1800,6 +1902,15 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
     }
 }
 
+/// Whether a clock or timing argument is on a gated clock (part of the specialization key).
+fn arg_is_gated(arg: &CallArg) -> bool {
+    match arg {
+        CallArg::Clock(c) => c.gated,
+        CallArg::Timing(t) => t.clock().is_some_and(|c| c.gated),
+        _ => false,
+    }
+}
+
 /// The reset of each clock argument, and just their kinds (part of the specialization key).
 /// Below `@top`, resets are active high.
 #[inline(never)]
@@ -1831,8 +1942,18 @@ fn spec_name(
     decl: &neo_syntax::ModuleDecl,
     non_timing_args: &[ConcreteArg],
     reset_kinds: &[Option<neo_ir::IrResetKind>],
+    arg_gated: &[bool],
 ) -> String {
     let mut suffix: Vec<String> = non_timing_args.iter().map(ConcreteArg::mangle).collect();
+    // Gated clock parameters: `gated_<param>` for each (§4.6 of the clocks spec, enable mode).
+    suffix.extend(
+        decl.params
+            .params
+            .iter()
+            .zip(arg_gated)
+            .filter(|(_, g)| **g)
+            .map(|(p, _)| format!("gated_{}", p.name.name)),
+    );
     if reset_kinds.iter().any(Option::is_some) {
         suffix.extend(decl.params.params.iter().zip(reset_kinds).filter_map(|(p, r)| {
             match p.ty.name.as_str() {

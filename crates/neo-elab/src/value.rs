@@ -309,6 +309,13 @@ pub struct ElabClock {
     /// The clock's reset: `(kind, active low)`. Only `@top` clocks have active-low resets;
     /// inside other modules resets are active high.
     pub reset: Option<(neo_ir::IrResetKind, bool)>,
+    /// Whether the clock is gated (§4.2 of the clocks spec): its registers update only on edges
+    /// where its enable is 1. Gated clocks are lowered in enable mode: they run on `port`.
+    pub gated: bool,
+    /// For a gated clock created in this module (`c.gate(en)`), its 1-bit enable signal.
+    /// `None` with `gated` set means the caller passes a gated clock for `port`, whose enable
+    /// is the module's generated `<port>_en` input.
+    pub gate: Option<neo_ir::SignalId>,
 }
 
 /// Concrete cycle timing tracked during elaboration.
@@ -565,6 +572,10 @@ pub enum Builtin {
     Dynamic,
     Reg,
     Connect,
+    /// `c.gate`: derives a gated clock from `c`.
+    ClockGate {
+        clock: ElabClock,
+    },
     UnionVariantCtor {
         union_ty: ElabType,
         tag: u64,

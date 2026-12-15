@@ -1557,6 +1557,7 @@ fn clock_domain_and_timing_display() {
             expr: ctx.fresh_int("clk_a"),
             param: Some("clk_a".to_string()),
             has_reset: ctx.bool_val(false),
+            root: None,
         };
         let clk_b = ClockDomain::Clock {
             id: 2,
@@ -1564,6 +1565,7 @@ fn clock_domain_and_timing_display() {
             expr: ctx.fresh_int("clk_b"),
             param: Some("clk_b".to_string()),
             has_reset: ctx.bool_val(false),
+            root: None,
         };
         assert_eq!(clk_a.to_string(), "clk_a");
         assert_eq!(clk_a.describe_domain(), "clock domain `clk_a`");
@@ -5763,4 +5765,136 @@ fn packed_array_reset_checks_every_element_tag() {
             checked.diagnostics
         );
     }
+}
+
+// =============================================================================
+// Gated clocks (`c.gate(en)`, §4.2 of the clocks spec)
+// =============================================================================
+
+#[test]
+fn gated_clocks_cross_only_into_dynamic_targets() {
+    let ok = r#"
+module Stage(t: Timing) {
+  input x(t): Int(8);
+  output reg y(t + 1): Int(8) noreset;
+} {
+  seq t.clock { y = x; }
+}
+
+@top
+module Top(t: Timing) {
+  input en(Dynamic(t.clock)): Bits(1);
+  input a(t): Int(8);
+  output o1(Dynamic(t.clock)): Int(8);
+  output o2(Dynamic(t.clock)): Int(8);
+} {
+  let g = t.clock.gate(en);
+  reg r(Dynamic(t.clock.gate(en))): Int(8) noreset;  // `t.clock.gate(en)` written twice is `g`
+  seq g { r = a; }                                  // single-cycle source into a Dynamic target
+  mod s = Stage(Dynamic(g));
+  assign s.x = a;
+  assign o1 = r;                                    // gated into a Dynamic source-clock target
+  assign o2 = s.y + a;                              // mixing gives a Dynamic source-clock value
+}
+"#;
+    let checked = check_single(ok);
+    assert!(
+        error_codes(&checked).is_empty(),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let header = r#"
+module Stage(t: Timing) {
+  input x(t): Int(8);
+  output reg y(t + 1): Int(8) noreset;
+} {
+  seq t.clock { y = x; }
+}
+
+@top
+module Top(t: Timing, other: Clock) {
+  input en(Dynamic(t.clock)): Bits(1);
+  input wide(Dynamic(t.clock)): Bits(2);
+  input eo(Dynamic(other)): Bits(1);
+  input a(t): Int(8);
+  output o(t + 1): Int(8);
+} {
+  let g = t.clock.gate(en);
+  let tg = Timing(g);
+  BODY
+}
+"#;
+    let cases = [
+        // A single-cycle value can't cross into a single-cycle register on the gated clock...
+        (
+            "reg r(tg + 1): Int(8) noreset; seq g { r = a; } assign o = 0#8;",
+            "clock_domain_mismatch",
+        ),
+        // ... or out of it into a single-cycle target on the source clock...
+        (
+            "reg r(tg + 1): Int(8) noreset; seq g { r = 0#8; } assign o = r;",
+            "clock_domain_mismatch",
+        ),
+        // ... or into a module instantiated on a gated timing.
+        (
+            "mod s = Stage(tg); assign s.x = a; assign o = 0#8;",
+            "clock_domain_mismatch",
+        ),
+        // A register on the source clock is not on the gated clock.
+        (
+            "reg r(Dynamic(t.clock)): Int(8) noreset; seq g { r = a; } assign o = 0#8;",
+            "seq_block_clock_mismatch",
+        ),
+        // The enable must be a named 1-bit signal on the source clock.
+        (
+            "reg r(Dynamic(t.clock.gate(!en))): Int(8) noreset; assign o = 0#8;",
+            "clock_gate_enable",
+        ),
+        (
+            "reg r(Dynamic(t.clock.gate(wide))): Int(8) noreset; assign o = 0#8;",
+            "type_mismatch",
+        ),
+        (
+            "reg r(Dynamic(t.clock.gate(eo))): Int(8) noreset; assign o = 0#8;",
+            "clock_domain_mismatch",
+        ),
+        // Different enables give different clocks.
+        (
+            "reg r(Dynamic(g)): Int(8) noreset; seq t.clock.gate(eo) { r = a; } assign o = 0#8;",
+            "clock_domain_mismatch",
+        ),
+    ];
+    for (body, code) in cases {
+        let checked = check_single(&header.replace("BODY", body));
+        assert!(
+            error_codes(&checked).contains(&code),
+            "expected `{code}` for `{body}`, got {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn clock_gate_enable_is_a_control_decision() {
+    // An unreset register that gates a clock decides when registers update (§6.4).
+    let src = r#"
+@top
+module Top(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Int(8);
+  output y(Dynamic(clk)): Int(8);
+} {
+  reg toggle(Dynamic(clk)): Bits(1);
+  reg r(Dynamic(clk.gate(toggle))): Int(8) noreset;
+  seq clk { toggle = !toggle; }
+  seq clk.gate(toggle) { r = x; }
+  assign y = r;
+}
+"#;
+    let checked = check_single(src);
+    assert!(
+        error_codes(&checked).contains(&"unreset_control_register"),
+        "expected `unreset_control_register`, got {:?}",
+        checked.diagnostics
+    );
 }

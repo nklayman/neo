@@ -122,6 +122,10 @@ pub(crate) struct ModuleCheckCtx {
     /// distinct hardware instances/wires.
     pub(crate) root_loop_vars: HashMap<AssignRoot, Vec<neo_z3::IntExpr>>,
     pub(crate) ctrl: CtrlState,
+    /// Gated clocks created in this module, keyed by source clock id and enable signal (name and
+    /// declaration), so `c.gate(en)` written twice is the same clock.
+    #[allow(clippy::type_complexity)]
+    pub(crate) gated_clocks: Vec<((u32, String, Option<Span>), ClockDomain)>,
 }
 
 /// What a control decision reads (§6.4): the tag of a matched union, or a whole value.
@@ -132,6 +136,7 @@ pub(crate) enum DecisionKind {
     Address,
     Case,
     Match,
+    ClockGate,
 }
 
 impl DecisionKind {
@@ -142,6 +147,7 @@ impl DecisionKind {
             Self::Ternary => "the `?:` condition",
             Self::Case => "the `case`",
             Self::Match => "the `match`",
+            Self::ClockGate => "the clock gate",
         }
     }
 }

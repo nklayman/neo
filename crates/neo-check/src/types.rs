@@ -554,6 +554,10 @@ pub enum BuiltinKind {
     Dynamic,
     Reg,
     Connect,
+    /// `c.gate`: derives a gated clock from `c` (§4.2 of the clocks spec).
+    ClockGate {
+        clock: ClockDomain,
+    },
     LogicValMethod {
         receiver: Box<LogicValInfo>,
         method: ValueMethodKind,

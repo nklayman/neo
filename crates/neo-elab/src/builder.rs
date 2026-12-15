@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use neo_ir::opt::collect_expr_signals;
 use neo_ir::{
     BitConst, CaseItem, ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrClockMeta,
     IrCombBlock, IrInstance, IrModule, IrModuleTiming, IrPort, IrReset, IrResetKind, IrSeqBlock,
@@ -7,10 +8,14 @@ use neo_ir::{
     UnaryOp,
 };
 
+use crate::value::ElabClock;
+
 pub(crate) struct FinalizedModule {
     pub(crate) module: IrModule,
     pub(crate) clock_ports: Vec<(String, String)>,
     pub(crate) reset_ports: Vec<(String, String)>,
+    /// Generated enable ports of gated clocks, as `(enable port name, providing parameter)`.
+    pub(crate) enable_ports: Vec<(String, String)>,
     pub(crate) param_triggers: Vec<(String, u32)>,
     pub(crate) timing: IrModuleTiming,
 }
@@ -55,6 +60,17 @@ pub(crate) struct ModuleBuilder {
     clock_resets: HashMap<String, (IrResetKind, bool)>,
     /// Reset ports created so far, keyed by clock port: `(active-high signal, port)`.
     reset_ports: HashMap<String, (SignalId, IrPort)>,
+    /// Clock ports whose caller passes a gated clock: the module receives the gate's enable on
+    /// a generated input (§4.6 of the clocks spec, enable mode).
+    gated_ports: HashSet<String>,
+    /// Enable ports created so far, keyed by clock port.
+    enable_ports: HashMap<String, IrPort>,
+    /// The local gate signal of each signal on a gated clock (`c.gate(en)`), for `Reg(x)`.
+    signal_gates: HashMap<SignalId, SignalId>,
+    /// `en && <port enable>` wires already built, keyed by `(clock port, en)`.
+    gate_ands: HashMap<(String, SignalId), SignalId>,
+    /// Wires holding gate enables that are expressions rather than signals.
+    gate_wires: Vec<(Expr, SignalId)>,
     /// Reset statements of each register that is reset, keyed by register signal, with the
     /// clock port it runs on.
     reg_resets: HashMap<SignalId, (String, Vec<Stmt>)>,
@@ -93,6 +109,11 @@ impl ModuleBuilder {
             clock_ports: HashMap::new(),
             clock_resets: HashMap::new(),
             reset_ports: HashMap::new(),
+            gated_ports: HashSet::new(),
+            enable_ports: HashMap::new(),
+            signal_gates: HashMap::new(),
+            gate_ands: HashMap::new(),
+            gate_wires: Vec::new(),
             reg_resets: HashMap::new(),
             ports: Vec::new(),
             interfaces: Vec::new(),
@@ -437,6 +458,118 @@ impl ModuleBuilder {
         self.clock_resets.contains_key(port)
     }
 
+    /// Records that the caller passes a gated clock for clock port `port`.
+    pub(crate) fn mark_gated_port(&mut self, port: &str) {
+        self.gated_ports.insert(port.to_string());
+    }
+
+    /// Whether the caller passes a gated clock for clock port `port`.
+    pub(crate) fn is_gated_port(&self, port: &str) -> bool {
+        self.gated_ports.contains(port)
+    }
+
+    /// Returns the generated enable input of gated clock port `port`, creating it on first use.
+    fn ensure_port_enable(&mut self, port: &str) -> SignalId {
+        if let Some(p) = self.enable_ports.get(port) {
+            return p.signal;
+        }
+        let name = self.alloc_unique_name(&format!("{port}_en"));
+        let sig = self.push_signal(&name, SignalKind::PortInput, HwType::Bits { width: 1 });
+        self.enable_ports.insert(
+            port.to_string(),
+            IrPort {
+                signal: sig,
+                name,
+                dir: PortDir::Input,
+            },
+        );
+        sig
+    }
+
+    /// The 1-bit enable of `clock`, or `None` if it is not gated.
+    pub(crate) fn clock_enable(&mut self, clock: &ElabClock) -> Option<SignalId> {
+        match clock.gate {
+            Some(sig) => Some(sig),
+            None if clock.gated => Some(self.ensure_port_enable(&clock.port)),
+            None => None,
+        }
+    }
+
+    /// The gate signal of `source.gate(en)`: `en`, or `en` and the enable of `source` when
+    /// `source` is itself gated.
+    pub(crate) fn gate_signal(&mut self, source: &ElabClock, en: SignalId) -> SignalId {
+        let Some(outer) = self.clock_enable(source) else {
+            return en;
+        };
+        let key = (source.port.clone(), en);
+        if let Some(&sig) = self.gate_ands.get(&key) {
+            return sig;
+        }
+        let wire = self.add_temp_wire("_gate_", HwType::Bits { width: 1 });
+        let bit = |id| Expr::Signal { id, width: 1 };
+        self.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: wire },
+            rhs: Expr::Binary {
+                op: neo_ir::BinaryOp::BitAnd,
+                lhs: Box::new(bit(outer)),
+                rhs: Box::new(bit(en)),
+                width: 1,
+            },
+        });
+        self.gate_ands.insert(key, wire);
+        wire
+    }
+
+    /// A 1-bit signal carrying gate enable `expr`: the signal itself, or a wire assigned it
+    /// (one per distinct expression).
+    pub(crate) fn gate_enable_signal(&mut self, expr: Expr) -> SignalId {
+        if let Expr::Signal { id, width: 1 } = expr {
+            return id;
+        }
+        if let Some((_, sig)) = self.gate_wires.iter().find(|(e, _)| *e == expr) {
+            return *sig;
+        }
+        let wire = self.add_temp_wire("_gate_en_", HwType::Bits { width: 1 });
+        self.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: wire },
+            rhs: expr.clone(),
+        });
+        self.gate_wires.push((expr, wire));
+        wire
+    }
+
+    /// Records the local gate of `sig` if it runs on a gated clock created in this module.
+    pub(crate) fn set_signal_gate(&mut self, sig: SignalId, clock: Option<&ElabClock>) {
+        if let Some(gate) = clock.and_then(|c| c.gate) {
+            self.signal_gates.insert(sig, gate);
+        }
+    }
+
+    /// The clock `Reg(expr)` registers on, given the clock port of `expr`: the local gated
+    /// clock its signals share, or else the port's own clock. Mixing values of a gated clock
+    /// and its source gives a value on the source (as the checker's timing join does).
+    pub(crate) fn expr_clock(&self, expr: &Expr, port: &str, param: &str) -> ElabClock {
+        let mut sigs = Vec::new();
+        collect_expr_signals(expr, &mut sigs);
+        let mut gates = sigs
+            .iter()
+            .filter(|s| self.signal_clocks.get(s).is_some_and(|p| p == port))
+            .map(|s| self.signal_gates.get(s).copied());
+        let first = gates.next().flatten();
+        let gate = if gates.all(|g| g == first) {
+            first
+        } else {
+            None
+        };
+        ElabClock {
+            port: port.to_string(),
+            param: param.to_string(),
+            reset: self.clock_resets.get(port).copied(),
+            gated: self.is_gated_port(port) || gate.is_some(),
+            gate,
+        }
+    }
+
     /// Records the reset statements of register `sig`, which runs on clock `port`.
     pub(crate) fn set_reg_reset(&mut self, sig: SignalId, port: &str, stmts: Vec<Stmt>) {
         if !stmts.is_empty() {
@@ -664,11 +797,28 @@ impl ModuleBuilder {
 
     /// Queues sequential register updates clocked by `clock_port`. Merging by `(clock, edge)`,
     /// register promotion, and splitting reset vs. unreset registers/slices happen in `finalize`.
-    pub(crate) fn push_seq_block(&mut self, clock_port: &str, edge: ClockEdge, stmts: Vec<Stmt>) {
+    ///
+    /// On a gated clock (`enable` is its 1-bit enable), the updates are made only on edges where
+    /// `enable` is 1. Resets are not gated.
+    pub(crate) fn push_seq_block(
+        &mut self,
+        clock_port: &str,
+        edge: ClockEdge,
+        enable: Option<SignalId>,
+        stmts: Vec<Stmt>,
+    ) {
         if stmts.is_empty() {
             return;
         }
         self.ensure_clock_port(clock_port);
+        let stmts = match enable {
+            Some(en) => vec![Stmt::If {
+                cond: Expr::Signal { id: en, width: 1 },
+                then_stmts: stmts,
+                else_stmts: Vec::new(),
+            }],
+            None => stmts,
+        };
         self.pending_seq
             .push((clock_port.to_string(), edge, stmts));
     }
@@ -941,6 +1091,15 @@ impl ModuleBuilder {
 
         let used_clocks = self.used_clock_ports();
         let used_resets = self.used_reset_ports();
+        let used_enables: Vec<(String, String)> = self
+            .declared_clocks
+            .iter()
+            .filter_map(|(p, param)| {
+                self.enable_ports
+                    .get(p)
+                    .map(|port| (port.name.clone(), param.clone()))
+            })
+            .collect();
 
         // Clock ports first, in parameter order, each followed by its reset port.
         let mut ports = Vec::with_capacity(self.ports.len() + 2 * self.declared_clocks.len());
@@ -954,6 +1113,9 @@ impl ModuleBuilder {
             }
             if let Some((_, rst_port)) = self.reset_ports.get(port) {
                 ports.push(rst_port.clone());
+            }
+            if let Some(en_port) = self.enable_ports.get(port) {
+                ports.push(en_port.clone());
             }
         }
         ports.append(&mut self.ports);
@@ -1005,6 +1167,7 @@ impl ModuleBuilder {
             module: ir_mod,
             clock_ports: used_clocks,
             reset_ports: used_resets,
+            enable_ports: used_enables,
             param_triggers: self.param_triggers,
             timing,
         }

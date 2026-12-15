@@ -1708,3 +1708,280 @@ module Top(t: Timing) {
     let (sv, _, _) = assert_full_pipeline(&design);
     assert!(sv.contains("bus_strb"), "{sv}");
 }
+
+// =============================================================================
+// Gated clocks (`c.gate(en)`), lowered in enable mode
+// =============================================================================
+
+/// The statements of a module's sequential blocks, flattened.
+fn seq_stmts(m: &IrModule) -> Vec<&Stmt> {
+    m.seq_blocks.iter().flat_map(|b| b.stmts.iter()).collect()
+}
+
+/// The 1-bit signal an `if` statement tests, if it tests one directly.
+fn if_signal(stmt: &Stmt) -> Option<neo_ir::SignalId> {
+    match stmt {
+        Stmt::If {
+            cond: Expr::Signal { id, .. },
+            ..
+        } => Some(*id),
+        _ => None,
+    }
+}
+
+fn signal_named(m: &IrModule, name: &str) -> neo_ir::SignalId {
+    m.signals
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no signal `{name}` in `{}`", m.name))
+        .id
+}
+
+#[test]
+fn gated_clocks_lower_to_enables_and_enable_ports() {
+    let src = r#"
+module Inner(t: Timing) {
+  input a(t): Int(8);
+  input b(Dynamic(t.clock)): Bits(1);
+  output y(t + 1): Int(8);
+  output w(Dynamic(t.clock)): Int(8);
+} {
+  assign y = Reg(a);
+  let h = t.clock.gate(b);
+  reg c(Dynamic(h)): Int(8) noreset;
+  seq h {
+    c = c + 1#8;
+  }
+  assign w = c;
+}
+
+@top
+module Top(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  input b(Dynamic(clk)): Bits(1);
+  input x(Dynamic(clk)): Int(8);
+  output y1(Dynamic(clk)): Int(8);
+  output y2(Dynamic(clk)): Int(8);
+  output w(Dynamic(clk)): Int(8);
+  output v(Dynamic(clk)): Int(8);
+} {
+  let g = clk.gate(en);
+  mod gated = Inner(Dynamic(g));
+  mod plain = Inner(Dynamic(clk));
+  assign gated.a = x;
+  assign gated.b = b;
+  assign plain.a = x;
+  assign plain.b = b;
+  assign y1 = gated.y;
+  assign y2 = plain.y;
+  assign w = gated.w + plain.w;
+  reg q(Dynamic(g)): Int(8) = 0#8;
+  seq g { q = x; }
+  assign v = Reg(q, noreset);
+}
+"#;
+    let design = elaborate_ok(src);
+    assert_full_pipeline(&design);
+    let module = |name: &str| {
+        design
+            .modules
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("no module `{name}`"))
+    };
+
+    // A gated caller clock specializes the module with an enable input; the ungated
+    // instance keeps the plain module.
+    let gated = module("Inner_gated_t_sync");
+    let plain = module("Inner_sync");
+    let port_names = |m: &IrModule| m.ports.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert!(port_names(gated).contains(&"t_clk_en".to_string()));
+    assert!(!port_names(plain).iter().any(|p| p.ends_with("_en")));
+
+    // In the gated module, `Reg(a)` updates under the port enable and `seq h` under
+    // `t_clk_en & b`; in the plain one `seq h` is gated by `b` alone.
+    let en = signal_named(gated, "t_clk_en");
+    let conds: Vec<_> = seq_stmts(gated).into_iter().filter_map(if_signal).collect();
+    assert!(conds.contains(&en), "Reg(a) must be gated by t_clk_en");
+    assert!(
+        gated.assigns.iter().any(|a| matches!(
+            &a.rhs,
+            Expr::Binary { op: neo_ir::BinaryOp::BitAnd, lhs, rhs, .. }
+                if matches!(**lhs, Expr::Signal { id, .. } if id == en)
+                    && matches!(**rhs, Expr::Signal { .. })
+        )),
+        "nested gate must combine the port enable with `b`"
+    );
+    let plain_b = signal_named(plain, "b");
+    let plain_conds: Vec<_> = seq_stmts(plain).into_iter().filter_map(if_signal).collect();
+    assert_eq!(plain_conds, vec![plain_b]);
+
+    // The gated instance's enable port is driven by `en`.
+    let top = module("Top");
+    let top_en = signal_named(top, "en");
+    let inst = top
+        .instances
+        .iter()
+        .find(|i| i.name == "gated")
+        .expect("gated instance");
+    assert!(
+        inst.connections
+            .iter()
+            .any(|(port, sig)| port == "t_clk_en" && *sig == top_en),
+        "gated instance must connect t_clk_en to en: {:?}",
+        inst.connections
+    );
+
+    // In `Top`, `q`'s reset stays ungated, its update and `Reg(q)` run under `en`.
+    for block in &top.seq_blocks {
+        for stmt in &block.stmts {
+            assert_eq!(
+                if_signal(stmt),
+                Some(top_en),
+                "unexpected ungated update: {stmt:?}"
+            );
+        }
+        if let Some(reset) = &block.reset {
+            assert!(reset.stmts.iter().all(|s| matches!(s, Stmt::Assign { .. })));
+        }
+    }
+    assert!(top.seq_blocks.iter().any(|b| b.reset.is_some()));
+}
+
+#[test]
+fn memory_on_gated_clock_is_rejected() {
+    let src = r#"
+module Ram(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(2), 1);
+  output rdata(Dynamic(clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(clk)): Array(Bits(2), 1);
+  input wdata(Dynamic(clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(clk)): Array(Bits(1), 1);
+} {
+  memory(clk, 4, true, 0);
+}
+
+@top
+module Top(clk: Clock) {
+  input en(Dynamic(clk)): Bits(1);
+  input a(Dynamic(clk)): Bits(2);
+  output d(Dynamic(clk)): Bits(8);
+} {
+  mod ram = Ram(clk.gate(en));
+  comb {
+    ram.raddr[0] = a;
+    ram.waddr[0] = a;
+    ram.wdata[0] = 0#8;
+    ram.wmask[0] = "1";
+  }
+  assign d = ram.rdata[0];
+}
+"#;
+    let (_ws, prog, checked) = load_and_check_single(src);
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let res = elaborate(&prog, &checked);
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "elab_gated_clock_unsupported"),
+        "{:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn properties_on_gated_clock_check_only_enabled_edges() {
+    let src = r#"
+@top
+module Top(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  output w(Dynamic(clk)): Int(8);
+} {
+  reg c(Dynamic(clk.gate(en))): Int(8) = 0#8;
+  seq clk.gate(en) {
+    c = c + 1#8;
+    assert(c != 0xff#8, "c saturates");
+    cover(c == 0x10#8, "c reaches 16");
+  }
+  assign w = c;
+}
+"#;
+    let design = elaborate_ok(src);
+    let sv = emit_sv(&design, &SvOptions::default());
+    let top = &design.modules[0];
+    let en = signal_named(top, "en");
+    assert_eq!(top.properties.len(), 2);
+    for p in &top.properties {
+        let assign = top
+            .assigns
+            .iter()
+            .find(|a| a.lhs.signal() == p.predicate)
+            .unwrap_or_else(|| panic!("property predicate is not a gated wire:\n{sv}"));
+        let reads_en = |e: &Expr| matches!(e, Expr::Signal { id, .. } if *id == en);
+        match (&p.kind, &assign.rhs) {
+            // An assertion passes on disabled edges: `pred | ~en`.
+            (
+                neo_ir::PropertyKind::Assert,
+                Expr::Binary {
+                    op: neo_ir::BinaryOp::BitOr,
+                    rhs,
+                    ..
+                },
+            ) => assert!(
+                matches!(&**rhs, Expr::Unary { operand, .. } if reads_en(operand)),
+                "{sv}"
+            ),
+            // A cover only counts enabled edges: `pred & en`.
+            (
+                neo_ir::PropertyKind::Cover,
+                Expr::Binary {
+                    op: neo_ir::BinaryOp::BitAnd,
+                    rhs,
+                    ..
+                },
+            ) => assert!(reads_en(rhs), "{sv}"),
+            other => panic!("unexpected property gating {other:?}:\n{sv}"),
+        }
+    }
+}
+
+#[test]
+fn gating_a_gated_clock_ands_the_enables() {
+    let src = r#"
+@top
+module Chain(clk: Clock) {
+  input a(Dynamic(clk)): Bits(1);
+  input b(Dynamic(clk)): Bits(1);
+  input x(Dynamic(clk)): Int(8);
+  output y(Dynamic(clk)): Int(8);
+} {
+  let h = clk.gate(a).gate(b);
+  reg r(Dynamic(h)): Int(8) noreset;
+  seq h { r = x; }
+  assign y = r;
+}
+"#;
+    let design = elaborate_ok(src);
+    assert_full_pipeline(&design);
+    let top = &design.modules[0];
+    let (a, b) = (signal_named(top, "a"), signal_named(top, "b"));
+    let gate = seq_stmts(top)
+        .into_iter()
+        .find_map(if_signal)
+        .expect("gated update");
+    let and = top
+        .assigns
+        .iter()
+        .find(|x| x.lhs.signal() == gate)
+        .expect("gate wire");
+    assert!(
+        matches!(
+            &and.rhs,
+            Expr::Binary { op: neo_ir::BinaryOp::BitAnd, lhs, rhs, .. }
+                if matches!(**lhs, Expr::Signal { id, .. } if id == a)
+                    && matches!(**rhs, Expr::Signal { id, .. } if id == b)
+        ),
+        "{:?}",
+        and.rhs
+    );
+}

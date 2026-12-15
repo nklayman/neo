@@ -874,11 +874,18 @@ impl Checker<'_> {
                         m
                     }
                     (ClockDomain::Any, "hasReset") => MetaVal::Invalid,
+                    (_, "gate") => {
+                        let m = MetaVal::BuiltinFn(BuiltinKind::ClockGate { clock });
+                        if let FieldName::Named(ident) = field {
+                            self.record_meta_val_hover(ident.span, &ident.name, &m);
+                        }
+                        m
+                    }
                     _ => {
                         self.emit_error(
                             "unknown_field",
                             field.span(),
-                            format!("`Clock` has no property named `{name}`. Did you mean `hasReset`?"),
+                            format!("`Clock` has no property or method named `{name}`. Did you mean `hasReset` or `gate`?"),
                         );
                         MetaVal::Invalid
                     }
@@ -3501,7 +3508,7 @@ impl Checker<'_> {
             return;
         };
         if let Some(sig_clk) = lv.timing.clock_domain()
-            && !ClockDomain::compatible(seq_clk, sig_clk)
+            && !ClockDomain::readable_in(seq_clk, sig_clk)
         {
             let seq_clk_str = seq_clk.describe_clock();
             let sig_clk_str = sig_clk.describe_domain();
@@ -3530,11 +3537,16 @@ impl Checker<'_> {
                 target: target_clk,
                 source: source_clk,
             } => {
+                let hint = if ClockDomain::same_family(&target_clk, &source_clk) {
+                    " A gated clock ticks on an unknown subset of its source's edges, so a value crossing between them can only go to a `Dynamic` target."
+                } else {
+                    ""
+                };
                 self.emit_error(
                     "clock_domain_mismatch",
                     span,
                     format!(
-                        "Clock domain mismatch: target expects {}, but source is in {}.",
+                        "Clock domain mismatch: target expects {}, but source is in {}.{hint}",
                         target_clk.describe_domain(),
                         source_clk.describe_domain()
                     ),

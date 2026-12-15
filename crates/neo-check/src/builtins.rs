@@ -53,6 +53,9 @@ impl Checker<'_> {
             BuiltinKind::Dynamic => self.builtin_dynamic(args, call_span, scope),
             BuiltinKind::Reg => self.builtin_reg(args, call_span, scope),
             BuiltinKind::Connect => self.builtin_connect(args, call_span, scope),
+            BuiltinKind::ClockGate { clock } => {
+                self.builtin_clock_gate(&clock, args, call_span, scope)
+            }
             BuiltinKind::UnionVariantCtor {
                 union_ty,
                 variant_name,
@@ -373,6 +376,68 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         };
         MetaVal::Timing(TimingVal::Dynamic { clock })
+    }
+
+    /// `c.gate(en)`: the clock `c`, ticking only on edges where the 1-bit signal `en` is 1
+    /// (§4.2 of the clocks spec). `en` is named, so `c.gate(en)` written twice is one clock.
+    fn builtin_clock_gate(
+        &mut self,
+        clock: &ClockDomain,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let arg = &args[0];
+        let one_bit = LogicTy::Bits(self.ctx.int_val(1));
+        let (val, reads) =
+            self.collect_ctrl_reads(|this| this.expect_logic_val_arg(arg, scope, Some(&one_bit)));
+        let Some(val) = val else {
+            return MetaVal::Invalid;
+        };
+        self.record_decision(&reads, crate::context::DecisionKind::ClockGate, arg.span());
+        self.require_one_bit_condition(&val.ty, arg.span());
+        let Expr::Ident(ident) = arg else {
+            self.emit_error(
+                "clock_gate_enable",
+                arg.span(),
+                "The enable of `c.gate(en)` must be a named signal. Declare it first, for example `logic en(Dynamic(clk)) = ...;`.",
+            );
+            return MetaVal::Invalid;
+        };
+        match val.timing.clock_domain() {
+            Some(en_clock) if ClockDomain::readable_in(clock, en_clock) => {}
+            Some(ClockDomain::Any) => {}
+            Some(en_clock) => {
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    arg.span(),
+                    format!(
+                        "The enable of a gate on {} must be on that clock, but `{}` is in {}.",
+                        clock.describe_clock(),
+                        ident.name,
+                        en_clock.describe_domain()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+            None => {
+                self.emit_error(
+                    "clock_gate_enable",
+                    arg.span(),
+                    format!(
+                        "`{}` is a constant. The enable of `c.gate(en)` must be a signal on {}.",
+                        ident.name,
+                        clock.describe_clock()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        }
+        let def_span = scope.lookup(&ident.name).and_then(|b| b.def_span);
+        MetaVal::Clock(self.gated_clock(clock, (ident.name.clone(), def_span)))
     }
 
     fn builtin_reg(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {

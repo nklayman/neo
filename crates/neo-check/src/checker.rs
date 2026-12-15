@@ -299,7 +299,43 @@ impl<'a> Checker<'a> {
             expr,
             param,
             has_reset,
+            root: None,
         }
+    }
+
+    /// Returns the gated clock `source.gate(enable)` (§4.2 of the clocks spec), creating it on
+    /// first use in the current module. `enable` identifies the enable signal: its name and
+    /// declaration. A gated clock keeps its source's parameter (its port) and reset.
+    pub(crate) fn gated_clock(
+        &mut self,
+        source: &ClockDomain,
+        enable: (String, Option<Span>),
+    ) -> ClockDomain {
+        let ClockDomain::Clock {
+            id: source_id,
+            name: source_name,
+            param,
+            has_reset,
+            ..
+        } = source
+        else {
+            return ClockDomain::Any;
+        };
+        let key = (*source_id, enable.0.clone(), enable.1);
+        if let Some((_, clock)) = self.mod_ctx.gated_clocks.iter().find(|(k, _)| *k == key) {
+            return clock.clone();
+        }
+        let name = format!("{source_name}.gate({})", enable.0);
+        let clock = ClockDomain::Clock {
+            id: self.ids.fresh_clock_id(),
+            expr: self.ctx.fresh_int(&name),
+            name,
+            param: param.clone(),
+            has_reset: has_reset.clone(),
+            root: Some(Box::new(source.family_root().clone())),
+        };
+        self.mod_ctx.gated_clocks.push((key, clock.clone()));
+        clock
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
