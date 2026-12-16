@@ -1,10 +1,78 @@
-# neo
+<p align="center">
+  <img src="docs/public/logo.svg" alt="" width="72" height="72" />
+</p>
 
-`neo` is a statically-checked hardware description language with symbolic Z3 validation of parameters, bit widths, pipeline timing, clock domains, gated clocks, and reset coverage. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), **Dyno-IR** (for [Dyno](https://github.com/dyno-ir/dyno)), **ROHD** `ExternalSystemVerilogModule` interop stubs, or a standalone **C++20 native simulator** (`neo-sim`, 10×–49× faster than Verilator on out-of-order CPUs and up to 60× faster on fused/gated pipelines), alongside typed `.neowave` waveforms, type-safe Rust unit tests (`neo-test`), an integrated **LSP server** + VS Code debugger, a WebAssembly browser playground, and a live browser **RV32IM Doom** demo.
+<h1 align="center">Neo</h1>
+
+<p align="center"><strong>A modern HDL for building hardware you can trust</strong></p>
+
+<p align="center">
+  <a href="https://neo-hdl.dev">Website</a> ·
+  <a href="https://neo-hdl.dev/guide/">Guide</a> ·
+  <a href="https://neo-hdl.dev/language-reference/">Language Reference</a> ·
+  <a href="https://neo-hdl.dev/playground">Playground</a> ·
+  <a href="https://neo-hdl.dev/doom">Doom Demo</a> ·
+  <a href="https://neo-hdl.dev/guide/comparison">Comparison With Other HDLs</a>
+</p>
+
+Neo is a standalone hardware description language for writing safe, parameterized RTL. A symbolic Z3 checker validates every parameterized module once for **every** valid set of parameters, catching width, timing, clock-domain, and reset bugs as you type. Neo then compiles the design to readable SystemVerilog, FIRRTL, or a native C++20 simulator.
+
+```neo
+@top
+module PipelinedAdd(t: Timing) {
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output reg sum(t + 1): Int(32);
+} {
+  seq t.clock {
+    sum = a + b;
+  }
+}
+```
+
+```sh
+neo build main.neo --format sv --out PipelinedAdd.sv
+```
+
+## Why Neo?
+
+- **Validate parameterized designs up front.** Modules, structs, unions, and interfaces are checked against all parameter values that satisfy their constraints. Width mismatches, underflows, division by zero, out-of-bounds indexing, and generate-loop driver collisions are reported where the declaration is written, not where it happens to be instantiated.
+- **Cycle-accurate timing and clock domains.** Signals carry their cycle timing (`t`, `t + 1`, `Dynamic(clk)`) and clock domain in their types, so pipeline misalignment and accidental clock-domain crossings are compile errors. This includes stallable pipelines on gated clocks (`clk.gate(en)`).
+- **Latch-free, reset-checked 2-state RTL.** No `x` or `z`. Neo enforces complete drivers and exhaustive matches, prevents inferred latches in `comb`, and requires resets on control registers without forcing reset fanout onto wide datapaths.
+- **Readable output, no lock-in.** Emit synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT), **Dyno-IR**, versioned hardware IR JSON, signal layout JSON, or **ROHD** wrapper stubs. Module hierarchy, reset policies, and signal names are preserved.
+- **Fast native simulation and Rust tests.** `neo-sim` compiles designs to standalone C++20 headers that run **10×–49× faster than Verilator** on Neo's out-of-order CPU (up to **60×** on fused pipelines). Waveforms are typed `.neowave` traces, and unit tests are written in Rust with `neo-test`.
+- **Editor support built in.** `neo lsp` provides live diagnostics, hovers, go-to-definition, rename, and inlay hints. The VS Code extension adds a typed waveform viewer and a live interactive simulator.
+
+### Bugs Neo catches before you simulate
+
+This bank swizzle works for every power of two, so typical tests miss the bug. When `n` is a multiple of 3, two iterations drive the same output. Neo checks every valid `n` and reports a concrete colliding pair:
+
+```neo
+module BankSwizzle(T: LogicType, n: UInt, t: Timing)
+where n >= 2 {
+  input inp(t): Array(T, n);
+  output out(t): Array(T, n);
+} {
+  for i in 0..n {
+    assign out[(i * 3) % n] = inp[i];
+  }
+}
+```
+
+```text
+error[multi_assignment]: Signal `out[3 * i % n]` may be assigned by multiple iterations of `for` loop.
+ --> main.neo:6:3
+  |
+6 |   for i in 0..n {
+  |   ^^^^^^^^^^^^^^^
+  = note: for example, when `n = 3`, `i = 1`, `i' = 2`
+```
+
+Unreset control registers, forgotten handshake signals, and clock-domain crossings get the same treatment. See [Static Validation](https://neo-hdl.dev/language-reference/verification) for the full list of checks.
 
 ## Installation
 
-Install the latest prebuilt `neo` binary with automatic updates enabled:
+Install the latest prebuilt `neo` binary. Z3 and Dyno are statically bundled, so there's nothing else to install.
 
 ```sh
 # Linux, macOS, and Windows (Git Bash / WSL)
@@ -16,97 +84,127 @@ curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
 irm https://raw.githubusercontent.com/nklayman/neo/main/install.ps1 | iex
 ```
 
-Manage updates anytime with `neo update` (`--check`, `--version <tag>`, `--auto on|off`), or see the [Installation & CLI guide](docs/guide/installation.md) for all installer options.
+The installer puts `neo` in `~/.neo/bin`, adds it to your `PATH`, and turns on automatic background updates. Run `neo update` to update manually (`--check`, `--version <tag>`, `--auto on|off`). Projects can pin a CLI version in `neo.toml` or a `.neo-version` file. See [Installation & CLI](https://neo-hdl.dev/guide/installation) for installer options and version pinning.
 
-## Building from Source Prerequisites
-- Rust toolchain (`cargo` / `rustc`)
-- Z3 development library and `libclang` (`sudo apt-get install libz3-dev libclang-dev` on Ubuntu/Debian)
-- Clang 22+ with `libc++` (`clang-22 libc++-22-dev libc++abi-22-dev`) for building the embedded [Dyno](https://github.com/dyno-ir/dyno) C++ IR builder/printer (`third_party/dyno` git submodule; override compiler with `NEO_DYNO_CXX`)
-- Optional simulation & RTL tools: Icarus Verilog (`iverilog` / `vvp` for `neo test`), a C++20 compiler (`clang++` or `c++` for `neo sim` and `neo-test`), Verilator, and Yosys
+You can also try Neo without installing anything in the [browser playground](https://neo-hdl.dev/playground).
 
-## Building & Testing
-```bash
-git submodule update --init third_party/dyno
-cargo test --workspace
-cargo build --release --bin neo
+## Quick Start
+
+```sh
+neo init my-project && cd my-project   # neo.toml + src/main.neo
+neo check                              # validate types, widths, timing, clocks, and resets
+neo build --format sv --out build/     # emit SystemVerilog
+neo sim --cycles 16                    # simulate natively and print a typed waveform table
 ```
 
-## Key Highlights & Examples
+## CLI Overview
 
-- **[Out-of-Order Processor](examples/advanced/processor/src/main.neo)** ([guide](docs/guide/processor.md)): 32-bit core with register renaming, dual issue, reorder buffer, in-order retirement, byte-enabled `Ram`, and clocked assertions. Includes native-vs-Icarus cycle verification and ROB 4–32 Verilator benchmarks:
-  ```bash
-  cargo build --bin neo
-  target/debug/neo test examples/advanced/processor --tb examples/advanced/processor/tb.sv
-  python3 scripts/check-processor.py 4 6 8 16
-  ```
-- **[RV32IM Out-of-Order CPU & Doom](examples/advanced/riscv_cpu/src/main.neo)** ([guide](docs/guide/riscv-cpu.md)): 16-entry SoA ROB, `AgeArbiter`, 3-stage RV32M Mul/Div `FlushPipe`, BHT/RAS/iBTB branch predictors, and a bare-metal Doom WASM harness comparing `neo-sim` vs Verilator:
-  ```bash
-  target/debug/neo test examples/advanced/riscv_cpu --tb examples/advanced/riscv_cpu/tb.sv
-  ./examples/advanced/riscv_cpu/doom/build-wasm.sh
-  ```
-- **[2-Stage Pipelined ALU](examples/advanced/alu_pipeline/alu_pipeline.neo)** & **[Sync FIFO](examples/advanced/sync_fifo/sync_fifo.neo)**: Showcase cycle-accurate `SingleCycle` pipelines, `clog2`, tagged `Option(T)` / `Decoupled(T, clk)` handshakes, and decoded register writes (`array.write` / `array.select`).
-- **Symbolic Static Checks**: Parameterized modules, structs, unions, interfaces, and `for` generate loops are checked once for every allowed parameter configuration—catching width mismatches, [reset gaps](docs/guide/registers-and-resets.md), incomplete drivers, [clock-domain crossings](docs/guide/timing-and-clocks.md), and [loop collisions](docs/guide/parameterization.md#generate-loops-for) before simulation.
-- **Native Simulation & Waveforms** ([guide](docs/guide/simulation-and-testing.md)): `neo-sim` emits standalone C++20 headers with gated-clock coalescing (`clk.gate(en)`), pipeline fusion, valid-guarded `Option(T)` skipping, and fused `run()` loops, paired with `.neowave` traces, `neo-test` panic-replay waveforms, and the [VS Code extension](vscode-extension/README.md).
+| Command | Description |
+| --- | --- |
+| `neo init [path]` | Create a project with a `neo.toml` manifest and `src/main.neo`. |
+| `neo check [path]` | Validate a file or project without generating output. |
+| `neo build [path] --format <fmt>` | Validate, then compile to hardware output (see below). |
+| `neo sim [path]` | Compile and run a native C++20 simulation, optionally writing `.neowave` / `.vcd` traces or starting an interactive session. |
+| `neo wave <trace.neowave>` | Print a typed waveform in the terminal or convert it to `.vcd`. |
+| `neo test [path] --tb <bench.sv>` | Run a self-checking SystemVerilog testbench with Icarus Verilog. |
+| `neo lsp` | Start the language server over stdio. |
+| `neo update` | Update the installed binary or configure automatic updates. |
 
-## Usage
-```bash
-# Scaffold a new Neo project (neo.toml + src/main.neo)
-cargo run --bin neo -- init my-project
+`neo check` and `neo build` accept `--deny-warnings`, `--message-format json` for CI, and `--z3-timeout <ms>` / `--z3-rlimit <n>` to tune solver limits.
 
-# Type-, width-, timing-, reset-, and clock-check a file or neo.toml project
-cargo run --bin neo -- check examples/simple/imports/src/main.neo
-cargo run --bin neo -- check examples/advanced/alu_pipeline/alu_pipeline.neo --deny-warnings --message-format json
+### Output formats
 
-# Build SystemVerilog (default), FIRRTL 3.3.0, Dyno-IR, C++20 simulator, Rust test bindings, HW-IR JSON, layout JSON, or ROHD stubs
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --format sv --split-files --out build/
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --format firrtl
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --format dyno
-cargo run --bin neo -- build examples/advanced/alu_pipeline/alu_pipeline.neo --format sim --sim-trace --out build/alu.sim.hpp
-cargo run --bin neo -- build examples/advanced/alu_pipeline/alu_pipeline.neo --format rust-test --out build/alu.sim.rs
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --format ir
-cargo run --bin neo -- build examples/advanced/processor --format layout --out layout.json
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --format rohd-stub
+| `--format` | Output |
+| --- | --- |
+| `sv` (default) | Readable, synthesizable SystemVerilog (`--split-files` for one file per module) |
+| `firrtl` | FIRRTL 3.3.0 for CIRCT / `firtool` |
+| `dyno` | Textual [Dyno](https://github.com/dyno-ir/dyno) IR |
+| `sim` | Self-contained C++20 simulator header (`--sim-trace` adds waveform hooks) |
+| `rust-test` | Typed Rust bindings for `neo-test` |
+| `ir` | Concrete hardware IR as JSON |
+| `layout` | Generated signal names with packed leaf paths, offsets, and widths |
+| `rohd-stub` | Dart wrapper stubs for [ROHD](https://intel.github.io/rohd-website/) |
 
-# Run native C++20 simulation and inspect/convert typed .neowave waveforms
-cargo run --bin neo -- sim examples/advanced/alu_pipeline/alu_pipeline.neo --cycles 16 --wave build/alu.neowave
-cargo run --bin neo -- wave build/alu.neowave --start 0 --count 16
-cargo run --bin neo -- wave build/alu.neowave --to-vcd build/alu.vcd
+See [Code Generation](https://neo-hdl.dev/language-reference/code-generation) for details on each format.
 
-# Run a self-checking SystemVerilog testbench with Icarus Verilog
-cargo run --bin neo -- test examples/advanced/processor --tb examples/advanced/processor/tb.sv
+## Simulation & Testing
 
-# Override @top selection or tune Z3 solver limits
-cargo run --bin neo -- build examples/simple/imports/src/main.neo --top Top --z3-timeout 5000
+Neo knows every clock domain, reset policy, array layout, and pipeline stage at compile time, so `neo-sim` compiles designs directly to compact C++20 headers. It skips Verilator's multi-pass settle loops and bit-flattening overhead, fuses `SingleCycle` pipeline stages, coalesces gated clocks, and skips idle `Option(T)` cycles. The headers build in under a second and match Verilator bit-for-bit.
 
-# Start the Language Server (stdio JSON-RPC 2.0)
-cargo run --bin neo -- lsp
+```sh
+neo sim design.neo --cycles 1000 --wave build/trace.neowave
+neo wave build/trace.neowave --start 0 --count 16
+neo wave build/trace.neowave --to-vcd build/trace.vcd
+```
+
+`neo-test` generates Rust types that mirror your structs, enums, and tagged unions, so you can unit-test hardware with ordinary `#[test]` functions. When an assertion fails, it replays the stimulus and writes a typed waveform of the failure. See [Simulation, Waveforms & Rust Testing](https://neo-hdl.dev/guide/simulation-and-testing).
+
+## Editor Support
+
+Any LSP-capable editor can run `neo lsp`. The [VS Code extension](vscode-extension/README.md) adds syntax highlighting, automatic language server setup, a `.neowave` waveform viewer that decodes structs, enums, and unions, and a live interactive simulator that shows signal values inline in your source.
+
+## Examples
+
+| Example | Highlights |
+| --- | --- |
+| [Out-of-order processor](examples/advanced/processor/src/main.neo) | 32-bit core with register renaming, dual issue, a reorder buffer, and clocked assertions. [Guide](https://neo-hdl.dev/guide/processor) |
+| [RV32IM CPU & Doom](examples/advanced/riscv_cpu/src/main.neo) | Out-of-order RISC-V core with branch prediction and a pipelined multiply/divide unit that runs Doom. [Guide](https://neo-hdl.dev/guide/riscv-cpu) · [Live demo](https://neo-hdl.dev/doom) |
+| [Pipelined ALU](examples/advanced/alu_pipeline/alu_pipeline.neo) | Two-stage cycle-timed pipeline (`t -> t + 2`) with generic structs and enums |
+| [Sync FIFO](examples/advanced/sync_fifo/sync_fifo.neo) | `Decoupled` ready/valid handshakes and register arrays |
+| [Multi-clock](examples/advanced/multi_clock/multi_clock.neo) | Explicit clock domains |
+| [`examples/simple`](examples/simple) | Small, focused examples of each language feature |
+
+```sh
+neo test examples/advanced/processor --tb examples/advanced/processor/tb.sv
+neo sim examples/advanced/alu_pipeline/alu_pipeline.neo --cycles 16
 ```
 
 ## Documentation
 
-The full user guide, language reference, interactive browser playground, and live RV32IM Doom comparison live in [`docs/`](docs/index.md) (built with VitePress):
+The [guide](https://neo-hdl.dev/guide/) walks through the language, starting with [Modules](https://neo-hdl.dev/guide/modules), [Timing & Clock Domains](https://neo-hdl.dev/guide/timing-and-clocks), and [Registers & Resets](https://neo-hdl.dev/guide/registers-and-resets). The [language reference](https://neo-hdl.dev/language-reference/) covers exact bit layouts and static check rules. If you're coming from SystemVerilog, Chisel, ROHD, or Filament, start with [Comparison With Other HDLs](https://neo-hdl.dev/guide/comparison).
 
-```bash
+Full documentation lives at [neo-hdl.dev](https://neo-hdl.dev). The site, playground, and Doom demo are built with VitePress from [`docs/`](docs). To run it locally:
+
+```sh
 cd docs
 npm install
 npm run dev
 ```
 
-## Workspace Crates
-- `neo-diag`: Unified diagnostics, spans, and CLI rendering
-- `neo-syntax`: UTF-8 lexer, partial-order precedence parser, and AST
-- `neo-z3`: Safe RAII wrapper over `z3-sys`
-- `neo-workspace`: `SourceProvider`, `neo.toml` manifests, module-path resolution, and incremental dependency graph
-- `neo-check`: Unified symbolic type, width, timing, clock, assignability, reset, and exhaustiveness checker
-- `neo-ir`: Versioned post-monomorphization Concrete Hardware IR (`schema_version = 4`) + verifier
-- `neo-elab`: Compile-time evaluator and monomorphizer lowering to `neo-ir`
-- `neo-sv`: IEEE 1800-2012/2017 SystemVerilog emitter + ROHD `ExternalSystemVerilogModule` stub generator
-- `neo-firrtl`: FIRRTL 3.3.0 emitter with partial-LValue bit splitting
-- `neo-dyno`: Dyno-IR (`.dyno`) backend built directly on [Dyno](https://github.com/dyno-ir/dyno)'s C++ `HWInstrBuilder`, `CheckPass`, and `HWCtxPrinter`
-- `neo-sim`: Native C++20 compiled simulator emitter, pipeline fusion, `.neowave`/`.vcd` trace runtime, and Rust binding generator
-- `neo-test`: Type-safe Rust unit-testing runtime with in-process `dlopen` simulation and automatic panic-triggered `.neowave`/`.vcd` replay
-- `neo-test-macros`: `neo_test::neo_dut!` proc-macro generating Rust types and DUT handles from `.neo` files or inline RTL
-- `neo-lsp`: JSON-RPC 2.0 Language Server Protocol implementation
-- `neo-wasm`: In-memory compiler and LSP C-ABI facade for Emscripten WebAssembly (used by the browser playground)
-- `neo-cli`: Unified `neo` CLI driver
+## Building From Source
+
+Prerequisites:
+
+- Rust toolchain (`rustc` and `cargo`)
+- Z3 and libclang (`libz3-dev`, `libclang-dev`)
+- Clang 22+ with `libc++` (`clang-22`, `libc++-22-dev`, `libc++abi-22-dev`) to compile the embedded Dyno C++ library. Set `NEO_DYNO_CXX` to override the compiler.
+
+```sh
+git clone https://github.com/nklayman/neo
+cd neo
+git submodule update --init third_party/dyno
+cargo build --release --bin neo      # binary at target/release/neo
+cargo test --workspace
+```
+
+Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-test`, Icarus Verilog (`iverilog`, `vvp`) for `neo test`, and Verilator, Yosys, or CIRCT (`firtool`) for working with generated output.
+
+### Workspace crates
+
+| Crate | Purpose |
+| --- | --- |
+| `neo-cli` | The `neo` command-line driver |
+| `neo-syntax` | Lexer, parser, and AST |
+| `neo-diag` | Diagnostics, spans, and terminal rendering |
+| `neo-workspace` | `neo.toml` manifests, module resolution, and the incremental dependency graph |
+| `neo-check` | Symbolic type, width, timing, clock, reset, and exhaustiveness checker |
+| `neo-z3` | Safe wrapper over `z3-sys` |
+| `neo-elab` | Compile-time evaluation and monomorphization into `neo-ir` |
+| `neo-ir` | Versioned concrete hardware IR and verifier |
+| `neo-sv` | SystemVerilog emitter and ROHD stub generator |
+| `neo-firrtl` | FIRRTL 3.3.0 emitter |
+| `neo-dyno` | Dyno-IR backend built on Dyno's C++ builder |
+| `neo-sim` | C++20 simulator emitter, `.neowave` / `.vcd` trace runtime, and Rust binding generator |
+| `neo-test` / `neo-test-macros` | Rust unit-testing runtime and the `neo_dut!` macro |
+| `neo-lsp` | Language server |
+| `neo-wasm` | WebAssembly build of the compiler and language server for the browser playground |
