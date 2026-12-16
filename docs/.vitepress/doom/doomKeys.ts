@@ -112,12 +112,28 @@ export const PREVENT_DEFAULT_CODES: ReadonlySet<string> = new Set([
   'Space',
   'Tab',
   'Backspace',
+  'AltLeft',
+  'AltRight',
   'F1',
   'F3',
   'F5',
   'F6',
   'F7',
   'F10',
+])
+
+export const ALT_ALLOWED_CODES: ReadonlySet<string> = new Set([
+  'AltLeft',
+  'AltRight',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'ShiftLeft',
+  'ShiftRight',
+  'ControlLeft',
+  'ControlRight',
+  'Space',
 ])
 
 export function mapKeyboardCodeToDoomKey(code: string): number | null {

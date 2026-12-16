@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { withBase } from 'vitepress'
-import { mapKeyboardCodeToDoomKey, PREVENT_DEFAULT_CODES } from './doomKeys'
+import { ALT_ALLOWED_CODES, mapKeyboardCodeToDoomKey, PREVENT_DEFAULT_CODES } from './doomKeys'
 import {
   emptyDoomStats,
   type DoomStats,
@@ -255,23 +255,29 @@ function handleWorkerMessage(id: EngineId, msg: DoomWorkerResponse): void {
   }
 }
 
+function terminateWorker(id: EngineId): void {
+  const worker = workers[id]
+  if (!worker) return
+  workers[id] = null
+  worker.onmessage = null
+  worker.onerror = null
+  try {
+    worker.postMessage({ type: 'dispose' } satisfies DoomWorkerRequest)
+  } catch {
+    // Ignore post errors while shutting down
+  }
+  worker.terminate()
+}
+
 function terminateWorkers(): void {
   for (const id of engineOrder) {
-    const worker = workers[id]
-    if (worker) {
-      try {
-        worker.postMessage({ type: 'dispose' } satisfies DoomWorkerRequest)
-      } catch {
-        // Ignore post errors while shutting down
-      }
-      worker.terminate()
-      workers[id] = null
-    }
+    terminateWorker(id)
   }
 }
 
 function spawnEngineWorker(id: EngineId): void {
   if (!romCache || !wadCache) return
+  terminateWorker(id)
   const state = engines[id]
   state.status = 'downloading'
   state.error = null
@@ -286,10 +292,12 @@ function spawnEngineWorker(id: EngineId): void {
   })
 
   worker.onmessage = (event: MessageEvent<DoomWorkerResponse>) => {
+    if (workers[id] !== worker) return
     handleWorkerMessage(id, event.data)
   }
 
   worker.onerror = (event: ErrorEvent) => {
+    if (workers[id] !== worker) return
     state.status = 'error'
     state.error = event.message || `Worker crashed (${id})`
   }
@@ -527,7 +535,8 @@ function focusViewport(id: EngineId): void {
 }
 
 function onViewportKeyDown(id: EngineId, event: KeyboardEvent): void {
-  if (event.metaKey || event.altKey) return
+  if (event.metaKey) return
+  if (event.altKey && !ALT_ALLOWED_CODES.has(event.code)) return
   const doomKey = mapKeyboardCodeToDoomKey(event.code)
   if (doomKey === null) return
 

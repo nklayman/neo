@@ -1164,7 +1164,11 @@ export function registerNeoLspProviders(
               },
             )
 
-          if (!result || token.isCancellationRequested) {
+          if (
+            !result ||
+            token.isCancellationRequested ||
+            ('defaultBehavior' in result && !result.defaultBehavior)
+          ) {
             return {
               range: {
                 startLineNumber: position.lineNumber,

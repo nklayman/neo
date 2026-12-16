@@ -1,5 +1,4 @@
 import {
-  emptyDoomStats,
   type DoomStats,
   type DoomWorkerRequest,
   type DoomWorkerResponse,
@@ -400,7 +399,8 @@ function handleReset(req: Extract<DoomWorkerRequest, { type: 'reset' }>): void {
   resetTimingWindows(true)
 
   if (!mod) {
-    post({ type: 'ready', stats: emptyDoomStats() })
+    // In-flight handleInit will call loadRomAndWad(instance) with the updated
+    // wadData/cyclesPerMs and emit the single 'ready' once WASM is initialized.
     return
   }
 

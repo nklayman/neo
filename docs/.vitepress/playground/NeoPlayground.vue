@@ -74,6 +74,7 @@ let compileTimer: ReturnType<typeof setTimeout> | null = null
 let compileRequestSeq = 0
 let suppressModelChange = false
 let copyTimer: ReturnType<typeof setTimeout> | null = null
+let isUnmounted = false
 
 const errorCount = computed(
   () =>
@@ -141,7 +142,7 @@ function handleDiagnostics(uri: string, diagnostics: LspDiagnostic[]): void {
 }
 
 async function runLiveCompile(formatOverride?: OutputFormat): Promise<void> {
-  if (wasmStatus.value !== 'ready' || !client || !sourceModel) return
+  if (isUnmounted || wasmStatus.value !== 'ready' || !client || !sourceModel) return
 
   const format = formatOverride ?? selectedFormat.value
   const source = sourceModel.getValue()
@@ -154,7 +155,7 @@ async function runLiveCompile(formatOverride?: OutputFormat): Promise<void> {
       source,
       format,
     )
-    if (seq !== compileRequestSeq) return
+    if (isUnmounted || seq !== compileRequestSeq) return
 
     if (result.ok) {
       compileErrorText.value = null
@@ -170,11 +171,11 @@ async function runLiveCompile(formatOverride?: OutputFormat): Promise<void> {
         'Compilation failed.'
     }
   } catch (err) {
-    if (seq !== compileRequestSeq) return
+    if (isUnmounted || seq !== compileRequestSeq) return
     compileErrorText.value =
       err instanceof Error ? err.message : String(err)
   } finally {
-    if (seq === compileRequestSeq) {
+    if (!isUnmounted && seq === compileRequestSeq) {
       isCompiling.value = false
     }
   }
@@ -191,6 +192,7 @@ function scheduleLiveCompile(): void {
 }
 
 async function enableLiveWasm(): Promise<void> {
+  if (isUnmounted) return
   if (wasmStatus.value === 'loading' || wasmStatus.value === 'ready') return
   if (!monacoMod || !sourceModel) return
 
@@ -211,12 +213,14 @@ async function enableLiveWasm(): Promise<void> {
     await client.enable(
       wasmBaseUrl,
       (progress) => {
-        loadProgress.value = progress
+        if (!isUnmounted) loadProgress.value = progress
       },
       (uri, diagnostics) => {
-        handleDiagnostics(uri, diagnostics)
+        if (!isUnmounted) handleDiagnostics(uri, diagnostics)
       },
     )
+
+    if (isUnmounted || !monacoMod || !sourceModel || !client) return
 
     if (lspProviderDisposables.length === 0) {
       lspProviderDisposables = registerNeoLspProviders(
@@ -231,6 +235,7 @@ async function enableLiveWasm(): Promise<void> {
     client.didOpen(ACTIVE_DOC_URI, sourceModel.getValue(), docVersion)
     await runLiveCompile()
   } catch (err) {
+    if (isUnmounted) return
     wasmStatus.value = 'error'
     wasmError.value =
       err instanceof Error ? err.message : 'Failed to initialize compiler.'
@@ -295,6 +300,7 @@ async function copyOutput(): Promise<void> {
   if (!text) return
   try {
     await navigator.clipboard.writeText(text)
+    if (isUnmounted) return
     copied.value = true
     if (copyTimer !== null) clearTimeout(copyTimer)
     copyTimer = setTimeout(() => {
@@ -319,6 +325,7 @@ onMounted(async () => {
     import('monaco-editor/editor/editor.worker.js?worker'),
     import('monaco-editor/language/json/json.worker.js?worker'),
   ])
+  if (isUnmounted || !sourceContainerRef.value || !outputContainerRef.value) return
   monacoMod = monaco
   configureNeoMonaco(monaco, {
     EditorWorker: editorWorkerMod.default,
@@ -402,6 +409,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   if (compileTimer !== null) clearTimeout(compileTimer)
   if (copyTimer !== null) clearTimeout(copyTimer)
 
@@ -415,9 +423,13 @@ onBeforeUnmount(() => {
   client = null
 
   sourceEditor?.dispose()
+  sourceEditor = null
   outputEditor?.dispose()
+  outputEditor = null
   sourceModel?.dispose()
+  sourceModel = null
   outputModel?.dispose()
+  outputModel = null
 })
 </script>
 
