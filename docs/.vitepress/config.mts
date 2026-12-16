@@ -1,8 +1,12 @@
+import { copyFileSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { defineConfig } from 'vitepress'
 import neoSyntax from "../../vscode-extension/syntaxes/neo.tmLanguage.json"
 import neoDiagSyntax from "./theme/neoDiag.tmLanguage.json"
-import { initNeoHoverBackend } from "./theme/neoHoverBackend.mts"
+import { findRepoRoot, initNeoHoverBackend } from "./theme/neoHoverBackend.mts"
 import { createNeoDocHoverTransformer } from "./theme/neoHoverTransformer.mts"
+
+const installScripts = ['install.sh', 'install.ps1'] as const
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
@@ -21,12 +25,44 @@ export default defineConfig({
     ],
   ],
   vite: {
+    plugins: [
+      {
+        name: 'neo-install-scripts',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            if (req.method !== 'GET' && req.method !== 'HEAD') {
+              return next()
+            }
+            const pathname = (req.url ?? '').split('?')[0]
+            const scriptName = installScripts.find((name) => pathname === '/' + name)
+            if (!scriptName) {
+              return next()
+            }
+            try {
+              const content = readFileSync(resolve(findRepoRoot(), scriptName))
+              res.statusCode = 200
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+              res.setHeader('Content-Length', String(content.byteLength))
+              res.end(req.method === 'HEAD' ? undefined : content)
+            } catch (err) {
+              next(err)
+            }
+          })
+        }
+      }
+    ],
     worker: {
       format: 'es'
     },
     server: {
       // The waveform demo runs code from ../vscode-extension
       fs: { allow: ['..'] }
+    }
+  },
+  buildEnd(siteConfig) {
+    const repoRoot = findRepoRoot()
+    for (const scriptName of installScripts) {
+      copyFileSync(resolve(repoRoot, scriptName), resolve(siteConfig.outDir, scriptName))
     }
   },
   markdown: {

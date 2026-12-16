@@ -76,12 +76,12 @@ Install the latest prebuilt `neo` binary. Z3 and Dyno are statically bundled, so
 
 ```sh
 # Linux, macOS, and Windows (Git Bash / WSL)
-curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
+curl -fsSL https://neo-hdl.dev/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/nklayman/neo/main/install.ps1 | iex
+irm https://neo-hdl.dev/install.ps1 | iex
 ```
 
 The installer puts `neo` in `~/.neo/bin`, adds it to your `PATH`, and turns on automatic background updates. Run `neo update` to update manually (`--check`, `--version <tag>`, `--auto on|off`). Projects can pin a CLI version in `neo.toml` or a `.neo-version` file. See [Installation & CLI](https://neo-hdl.dev/guide/installation) for installer options and version pinning.

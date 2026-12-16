@@ -7,7 +7,7 @@ import OutputShowcase from './OutputShowcase.vue'
 import SimBenchmarks from './SimBenchmarks.vue'
 import NeoSimShowcase from './NeoSimShowcase.vue'
 
-const cliSnippet = `curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
+const cliSnippet = `curl -fsSL https://neo-hdl.dev/install.sh | sh
 neo init my-project && cd my-project
 neo check && neo build`
 

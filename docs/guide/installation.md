@@ -9,13 +9,13 @@ Install the latest prebuilt `neo` binary with a single command (all dependencies
 **Linux, macOS, and Windows (Git Bash / WSL):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
+curl -fsSL https://neo-hdl.dev/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/nklayman/neo/main/install.ps1 | iex
+irm https://neo-hdl.dev/install.ps1 | iex
 ```
 
 The installer:
@@ -40,7 +40,7 @@ Both installers support flags (`install.sh`) and environment variables to custom
 For example, to install a pinned version without modifying your shell profile:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh -s -- --version v0.1.0 --no-modify-path
+curl -fsSL https://neo-hdl.dev/install.sh | sh -s -- --version v0.1.0 --no-modify-path
 ```
 
 ## Automatic Updates
