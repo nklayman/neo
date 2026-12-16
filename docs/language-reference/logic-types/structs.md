@@ -47,22 +47,23 @@ struct Pair {
 }
 
 @top
-module PassPair(t: Timing) {
+module SwapPair(t: Timing) {
   input in(t): Pair;
   output out(t): Pair;
 } {
-  assign out = .{ a: in.a, b: in.b };
+  assign out = .{ a: in.b, b: in.a };
 }
 ```
 
 Generated SystemVerilog:
 
 ```verilog
-module PassPair (
-  input logic [63:0] in,
-  output logic [63:0] out
+// source: swap_pair.neo:6:1
+module SwapPair (
+  input logic [63:0] in,  // Pair { a[31:0], b[63:32] }
+  output logic [63:0] out  // Pair { a[31:0], b[63:32] }
 );
-  assign out = {in[63:32], in[31:0]};
+  assign out = {in[31:0], in[63:32]};  // in.a, in.b
 endmodule
 ```
 

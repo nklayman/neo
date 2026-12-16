@@ -28,4 +28,4 @@ pub enum State {
 
 ## Hardware Output
 
-In generated SystemVerilog and FIRRTL, enum signals lower to packed bit vectors of width `State.width`, and variant references lower to sized constant literals.
+In generated SystemVerilog and FIRRTL, enum signals lower to packed bit vectors of width `State.width`. Referenced variant constants emit `localparam` definitions in SystemVerilog and sized constant literals with variant name comments in FIRRTL.

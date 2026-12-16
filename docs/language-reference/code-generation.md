@@ -106,6 +106,6 @@ For teams using [Intel's ROHD](https://intel.github.io/rohd-website/) for simula
 
 - Declares each input and output with its exact bit width.
 - Documents the bit layout of each port in comments.
-- Generates helper methods for packing struct-typed ports.
+- Generates helper classes for packing struct-typed ports and defining enum variant constants.
 
 Each class is a ROHD `ExternalSystemVerilogModule`, so use it together with the SystemVerilog from `--format sv`.

@@ -84,4 +84,4 @@ module UnionMux(t: Timing) {
 In generated SystemVerilog:
 
 - `in` has width `2 + 32 = 34` bits: `in[1:0]` is the tag (`A = 0`, `B = 1`, `C = 2`) and `in[33:2]` is the data region (`B`'s payload is `in[33:2]`, `C`'s 1-bit payload is `in[2]`).
-- `match` becomes a `case (in[1:0])` statement inside `always_comb`.
+- `match` becomes a `case (in[1:0])` statement inside `always_comb`, with referenced union tag encodings emitted as `localparam` constants in SystemVerilog.
