@@ -11,7 +11,6 @@ use neo_workspace::SourceProvider;
 
 use crate::convert::offset_from_position;
 use crate::server::LspServer;
-use crate::uri::lsp_uri_to_path;
 
 /// Callable declaration signature extracted from an AST or builtin table.
 #[derive(Debug, Clone)]
@@ -53,10 +52,8 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         &mut self,
         params: TextDocumentPositionParams,
     ) -> Option<SignatureHelp> {
-        let path = lsp_uri_to_path(params.text_document.uri.as_str())?;
-        let key = self.ensure_checked(&path)?;
-        let cached = self.cached_checks.get(&key)?;
-        let file = self.workspace.source_db().get(cached.file_id)?;
+        let key = self.ensure_checked_uri(params.text_document.uri.as_str())?;
+        let (cached, file) = self.checked_doc(&key)?;
         let offset = offset_from_position(file, params.position).min(file.text.len());
         let ctx = find_call_context(&file.text[..offset])?;
         build_signature_help(&ctx, &cached.decl_sigs)

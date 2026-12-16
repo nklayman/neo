@@ -10,7 +10,6 @@ use serde_json::json;
 
 use crate::convert::{location, range_from_span, severity_to_lsp};
 use crate::server::{LspServer, build_cached_check};
-use crate::uri::path_to_uri;
 use crate::worker::CheckOutput;
 
 impl<W: Write, P: SourceProvider> LspServer<W, P> {
@@ -148,6 +147,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         let dep_versions = self.register_program_live_spans(&program);
         let cached = build_cached_check(&config, &program, dep_versions, checked);
         self.cached_checks.insert(path.to_path_buf(), cached);
+        self.prune_live_span_versions();
 
         self.publish_diagnostics(&uri, entry_diags)?;
         for (dep_uri, dep_diags) in closed_dep_publishes {
@@ -229,11 +229,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
                 .iter()
                 .filter_map(|rel| {
                     let rel_file = db.get(rel.span.file)?;
-                    let rel_uri = rel_file
-                        .path
-                        .as_deref()
-                        .map(|p| self.uri_for_path(p))
-                        .unwrap_or_else(|| path_to_uri(Path::new(&rel_file.name)));
+                    let rel_uri = self.uri_for_source_file(rel_file);
                     Some(DiagnosticRelatedInformation {
                         location: location(&rel_uri, range_from_span(rel_file, rel.span))?,
                         message: rel.message.clone(),

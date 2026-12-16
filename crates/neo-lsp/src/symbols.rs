@@ -10,7 +10,6 @@ use neo_workspace::SourceProvider;
 
 use crate::convert::{location, range_from_span};
 use crate::server::{LspServer, canonical_key_with_provider};
-use crate::uri::lsp_uri_to_path;
 
 impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_document_symbol(
@@ -27,16 +26,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         };
 
         let uri = params.text_document.uri.as_str();
-        let Some(path) = lsp_uri_to_path(uri) else {
+        let Some(key) = self.ensure_checked_uri(uri) else {
             return empty();
         };
-        let Some(key) = self.ensure_checked(&path) else {
-            return empty();
-        };
-        let Some(cached) = self.cached_checks.get(&key) else {
-            return empty();
-        };
-        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+        let Some((cached, file)) = self.checked_doc(&key) else {
             return empty();
         };
 

@@ -890,6 +890,20 @@ fn native_clocked_assertion_reports_the_failing_edge() {
 }
 "#,
     );
+    let cache_dir = std::env::temp_dir().join("neo-sim-cache");
+    let pid_prefix = format!("tmp_{}_", std::process::id());
+    let list_pid_waves = || -> std::collections::HashSet<String> {
+        std::fs::read_dir(&cache_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&pid_prefix) && name.ends_with(".neowave"))
+            .collect()
+    };
+
+    let before_waves = list_pid_waves();
     for (cycles, expected) in [("2", 0), ("3", 1)] {
         let (status, _, err) = run_cli_capture(&[
             "neo",
@@ -908,4 +922,163 @@ fn native_clocked_assertion_reports_the_failing_edge() {
             );
         }
     }
+    let after_waves = list_pid_waves();
+    let leaked: Vec<_> = after_waves.difference(&before_waves).collect();
+    assert!(
+        leaked.is_empty(),
+        "leaked temporary .neowave files on non-zero simulator exit: {leaked:?}"
+    );
+
+    // Concurrent `neo sim` invocations without `--wave`/`--vcd` must not collide on temp wavefiles.
+    let design_str = design.to_str().unwrap().to_string();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let d = design_str.clone();
+        handles.push(std::thread::spawn(move || {
+            run_cli_capture(&["neo", "sim", &d, "--cycles", "2", "--reset-cycles", "3"])
+        }));
+    }
+    for h in handles {
+        let (status, out, err) = h.join().expect("thread join");
+        assert_eq!(status, 0, "stdout: {out}\nstderr: {err}");
+        assert!(out.contains("count"), "{out}");
+    }
+    let after_concurrent_waves = list_pid_waves();
+    let leaked_concurrent: Vec<_> = after_concurrent_waves.difference(&before_waves).collect();
+    assert!(
+        leaked_concurrent.is_empty(),
+        "leaked temporary .neowave files after concurrent sim: {leaked_concurrent:?}"
+    );
+}
+
+fn sim_cache_hash_for_neo(path: &Path) -> u64 {
+    let provider = neo_workspace::PhysicalSourceProvider::new();
+    let mut workspace = neo_workspace::Workspace::new();
+    let (_cfg, program) = workspace
+        .load_project(path, &provider, None)
+        .expect("load project");
+    let checked = neo_check::check_program(&program);
+    let elab = neo_elab::elaborate_with_top(&program, &checked, None);
+    let design = elab.design.expect("elaborate design");
+    let cpp = neo_sim::emit_interactive_cpp(&design).expect("emit interactive cpp");
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in cpp.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[test]
+fn sim_cache_concurrent_compile_and_install_error() {
+    struct CleanupFile(PathBuf);
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempDir::new("sim_cache_concurrent");
+    let cache_dir = std::env::temp_dir().join("neo-sim-cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    let pid = std::process::id();
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mod_name = format!("ConcurrentSim_{pid}_{seq}");
+    let design = tmp.write_file(
+        "concurrent.neo",
+        &format!(
+            "@top module {mod_name}(t: Timing) {{\n  input a(t): Int(8);\n  output y(t): Int(8);\n}} {{\n  assign y = a + 1#8;\n}}\n"
+        ),
+    );
+    let hash = sim_cache_hash_for_neo(&design);
+    let bin_path = cache_dir.join(format!("sim_{hash:016x}{}", std::env::consts::EXE_SUFFIX));
+    let _ = std::fs::remove_file(&bin_path);
+    let _bin_guard = CleanupFile(bin_path.clone());
+
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let d = design.to_str().unwrap().to_string();
+        let w = tmp.path().join(format!("wave_{i}.neowave"));
+        handles.push(std::thread::spawn(move || {
+            run_cli_capture(&[
+                "neo",
+                "sim",
+                &d,
+                "--cycles",
+                "2",
+                "--wave",
+                w.to_str().unwrap(),
+            ])
+        }));
+    }
+    for h in handles {
+        let (status, out, err) = h.join().expect("thread join");
+        assert_eq!(status, 0, "stdout: {out}\nstderr: {err}");
+    }
+    assert!(bin_path.is_file(), "expected cached binary at {}", bin_path.display());
+
+    let prefix = format!("sim_{hash:016x}_");
+    let leftovers: Vec<String> = std::fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && (name.ends_with(".cpp") || name.contains(".tmp")))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover temp compiler artifacts in neo-sim-cache: {leftovers:?}"
+    );
+
+    // Part 2: when cache binary target is an existing directory, rename must fail cleanly
+    // instead of reporting success or leaking temporary `.cpp`/`.tmp` artifacts.
+    let fail_seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fail_mod = format!("RenameFailSim_{pid}_{fail_seq}");
+    let fail_design = tmp.write_file(
+        "rename_fail.neo",
+        &format!(
+            "@top module {fail_mod}(t: Timing) {{\n  input a(t): Int(8);\n  output y(t): Int(8);\n}} {{\n  assign y = a + 2#8;\n}}\n"
+        ),
+    );
+    let fail_hash = sim_cache_hash_for_neo(&fail_design);
+    let fail_bin_dir = cache_dir.join(format!("sim_{fail_hash:016x}{}", std::env::consts::EXE_SUFFIX));
+    let _ = std::fs::remove_file(&fail_bin_dir);
+    let _ = std::fs::remove_dir_all(&fail_bin_dir);
+    std::fs::create_dir_all(&fail_bin_dir).expect("create blocking directory at bin_path");
+    let _dir_guard = CleanupDir(fail_bin_dir.clone());
+
+    let fail_wave = tmp.path().join("fail_wave.neowave");
+    let (status, _, err) = run_cli_capture(&[
+        "neo",
+        "sim",
+        fail_design.to_str().unwrap(),
+        "--cycles",
+        "1",
+        "--wave",
+        fail_wave.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 1, "expected rename failure exit code 1, stderr: {err}");
+    assert!(
+        err.contains("failed to install compiled simulator"),
+        "expected install failure message, got: {err}"
+    );
+    let fail_prefix = format!("sim_{fail_hash:016x}_");
+    let fail_leftovers: Vec<String> = std::fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            name.starts_with(&fail_prefix) && (name.ends_with(".cpp") || name.contains(".tmp"))
+        })
+        .collect();
+    assert!(
+        fail_leftovers.is_empty(),
+        "leftover temp compiler artifacts after failed install: {fail_leftovers:?}"
+    );
 }

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::io::{BufReader, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -557,25 +558,57 @@ fn run_init<W1: Write, W2: Write>(args: &InitArgs, stdout: &mut W1, stderr: &mut
     0
 }
 
-fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
-    let use_color = should_use_color(args.color);
+static SIM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn sim_table_max_rows(cycles: u64, reset_cycles: u64) -> usize {
+    usize::try_from(cycles.saturating_add(reset_cycles).saturating_add(1)).unwrap_or(usize::MAX)
+}
+
+struct FrontendConfig<'a> {
+    path: &'a Path,
+    root: Option<&'a Path>,
+    color: ColorChoice,
+    message_format: MessageFormat,
+    deny_warnings: bool,
+    z3_timeout: u32,
+    z3_rlimit: Option<u32>,
+}
+
+fn load_and_check<W: Write>(
+    cfg: &FrontendConfig<'_>,
+    stderr: &mut W,
+) -> Option<(Workspace, neo_workspace::LoadedProgram, neo_check::CheckedProgram, bool)> {
+    let use_color = should_use_color(cfg.color);
     let provider = PhysicalSourceProvider::new();
     let mut workspace = Workspace::new();
 
-    let (_config, program) =
-        match workspace.load_project(&args.path, &provider, args.root.as_deref()) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let _ = writeln!(stderr, "error: {err}");
-                return 1;
-            }
-        };
+    let (_config, program) = match workspace.load_project(cfg.path, &provider, cfg.root) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return None;
+        }
+    };
 
     let checked = neo_check::check_program_with_options(
         &program,
         &neo_check::CheckOptions {
-            z3_timeout_ms: args.z3_timeout,
-            z3_rlimit: args.z3_rlimit,
+            z3_timeout_ms: cfg.z3_timeout,
+            z3_rlimit: cfg.z3_rlimit,
             collect_ide_info: false,
         },
     );
@@ -584,13 +617,49 @@ fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
         &checked.diagnostics,
         &workspace,
         use_color,
-        args.message_format,
+        cfg.message_format,
     );
+    if has_blocking_diagnostics(&checked.diagnostics, cfg.deny_warnings) {
+        return None;
+    }
+    Some((workspace, program, checked, use_color))
+}
 
-    if has_blocking_diagnostics(&checked.diagnostics, args.deny_warnings) {
-        1
-    } else {
+fn load_check_and_elaborate<W: Write>(
+    cfg: &FrontendConfig<'_>,
+    top: Option<&str>,
+    stderr: &mut W,
+) -> Option<(neo_workspace::LoadedProgram, IrDesign)> {
+    let (workspace, program, checked, use_color) = load_and_check(cfg, stderr)?;
+    let elab = neo_elab::elaborate_with_top(&program, &checked, top);
+    write_diagnostics(
+        stderr,
+        &elab.diagnostics,
+        &workspace,
+        use_color,
+        cfg.message_format,
+    );
+    let design = elab.design?;
+    if has_blocking_diagnostics(&elab.diagnostics, cfg.deny_warnings) {
+        return None;
+    }
+    Some((program, design))
+}
+
+fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
+    let cfg = FrontendConfig {
+        path: &args.path,
+        root: args.root.as_deref(),
+        color: args.color,
+        message_format: args.message_format,
+        deny_warnings: args.deny_warnings,
+        z3_timeout: args.z3_timeout,
+        z3_rlimit: args.z3_rlimit,
+    };
+    if load_and_check(&cfg, stderr).is_some() {
         0
+    } else {
+        1
     }
 }
 
@@ -609,52 +678,18 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         }
     }
 
-    let use_color = should_use_color(args.color);
-    let provider = PhysicalSourceProvider::new();
-    let mut workspace = Workspace::new();
-
-    let (_config, program) =
-        match workspace.load_project(&args.path, &provider, args.root.as_deref()) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let _ = writeln!(stderr, "error: {err}");
-                return 1;
-            }
-        };
-
-    let checked = neo_check::check_program_with_options(
-        &program,
-        &neo_check::CheckOptions {
-            z3_timeout_ms: args.z3_timeout,
-            z3_rlimit: args.z3_rlimit,
-            collect_ide_info: false,
-        },
-    );
-    write_diagnostics(
-        stderr,
-        &checked.diagnostics,
-        &workspace,
-        use_color,
-        args.message_format,
-    );
-    if has_blocking_diagnostics(&checked.diagnostics, args.deny_warnings) {
-        return 1;
-    }
-
-    let elab = neo_elab::elaborate_with_top(&program, &checked, args.top.as_deref());
-    write_diagnostics(
-        stderr,
-        &elab.diagnostics,
-        &workspace,
-        use_color,
-        args.message_format,
-    );
-    let Some(design) = elab.design else {
+    let cfg = FrontendConfig {
+        path: &args.path,
+        root: args.root.as_deref(),
+        color: args.color,
+        message_format: args.message_format,
+        deny_warnings: args.deny_warnings,
+        z3_timeout: args.z3_timeout,
+        z3_rlimit: args.z3_rlimit,
+    };
+    let Some((program, design)) = load_check_and_elaborate(&cfg, args.top.as_deref(), stderr) else {
         return 1;
     };
-    if has_blocking_diagnostics(&elab.diagnostics, args.deny_warnings) {
-        return 1;
-    }
 
     if args.split_files {
         let out_dir = args.out.as_ref().expect("checked above");
@@ -854,52 +889,18 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
-    let use_color = should_use_color(args.color);
-    let provider = PhysicalSourceProvider::new();
-    let mut workspace = Workspace::new();
-
-    let (_config, program) =
-        match workspace.load_project(&args.path, &provider, args.root.as_deref()) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let _ = writeln!(stderr, "error: {err}");
-                return 1;
-            }
-        };
-
-    let checked = neo_check::check_program_with_options(
-        &program,
-        &neo_check::CheckOptions {
-            z3_timeout_ms: args.z3_timeout,
-            z3_rlimit: args.z3_rlimit,
-            collect_ide_info: false,
-        },
-    );
-    write_diagnostics(
-        stderr,
-        &checked.diagnostics,
-        &workspace,
-        use_color,
-        args.message_format,
-    );
-    if has_blocking_diagnostics(&checked.diagnostics, args.deny_warnings) {
-        return 1;
-    }
-
-    let elab = neo_elab::elaborate_with_top(&program, &checked, args.top.as_deref());
-    write_diagnostics(
-        stderr,
-        &elab.diagnostics,
-        &workspace,
-        use_color,
-        args.message_format,
-    );
-    let Some(design) = elab.design else {
+    let cfg = FrontendConfig {
+        path: &args.path,
+        root: args.root.as_deref(),
+        color: args.color,
+        message_format: args.message_format,
+        deny_warnings: args.deny_warnings,
+        z3_timeout: args.z3_timeout,
+        z3_rlimit: args.z3_rlimit,
+    };
+    let Some((_program, design)) = load_check_and_elaborate(&cfg, args.top.as_deref(), stderr) else {
         return 1;
     };
-    if has_blocking_diagnostics(&elab.diagnostics, args.deny_warnings) {
-        return 1;
-    }
 
     let cpp_source = match emit_interactive_cpp(&design) {
         Ok(src) => src,
@@ -915,11 +916,13 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
         let _ = writeln!(stderr, "error: failed to create cache dir: {err}");
         return 1;
     }
-    let cpp_path = cache_dir.join(format!("sim_{hash:016x}.cpp"));
     let bin_path = cache_dir.join(format!("sim_{hash:016x}{}", std::env::consts::EXE_SUFFIX));
 
-    if !bin_path.exists() {
-        if let Err(err) = std::fs::write(&cpp_path, cpp_source.as_bytes()) {
+    if !bin_path.is_file() {
+        let pid = std::process::id();
+        let seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cpp_guard = TempFileGuard(cache_dir.join(format!("sim_{hash:016x}_{pid}_{seq}.cpp")));
+        if let Err(err) = std::fs::write(cpp_guard.path(), cpp_source.as_bytes()) {
             let _ = writeln!(stderr, "error: failed to write simulator source: {err}");
             return 1;
         }
@@ -930,21 +933,32 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
         let mut compiled = false;
         let mut last_err = String::new();
         for cxx in candidates {
-            let tmp_bin = cache_dir.join(format!("sim_{hash:016x}.{}.tmp", std::process::id()));
+            let tmp_seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_bin = TempFileGuard(cache_dir.join(format!(
+                "sim_{hash:016x}_{pid}_{tmp_seq}.tmp{}",
+                std::env::consts::EXE_SUFFIX
+            )));
             let res = std::process::Command::new(cxx)
                 .args(["-O2", "-std=c++20"])
-                .arg(&cpp_path)
+                .arg(cpp_guard.path())
                 .arg("-o")
-                .arg(&tmp_bin)
+                .arg(tmp_bin.path())
                 .output();
             match res {
                 Ok(out) if out.status.success() => {
-                    let _ = std::fs::rename(&tmp_bin, &bin_path);
+                    if let Err(err) = std::fs::rename(tmp_bin.path(), &bin_path)
+                        && !bin_path.is_file()
+                    {
+                        last_err = format!(
+                            "failed to install compiled simulator `{}`: {err}",
+                            bin_path.display()
+                        );
+                        break;
+                    }
                     compiled = true;
                     break;
                 }
                 Ok(out) => {
-                    let _ = std::fs::remove_file(&tmp_bin);
                     last_err = format!("{cxx} failed:\n{}", String::from_utf8_lossy(&out.stderr));
                     break;
                 }
@@ -990,7 +1004,11 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
     }
 
     let temp_wave = if args.wave.is_none() && args.vcd.is_none() {
-        Some(cache_dir.join(format!("tmp_{}.neowave", std::process::id())))
+        let seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        Some(TempFileGuard(cache_dir.join(format!(
+            "tmp_{}_{seq}.neowave",
+            std::process::id()
+        ))))
     } else {
         None
     };
@@ -998,7 +1016,7 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
     if let Some(ref wave_path) = args.wave {
         cmd.arg("--wave").arg(wave_path);
     } else if let Some(ref tmp) = temp_wave {
-        cmd.arg("--wave").arg(tmp);
+        cmd.arg("--wave").arg(tmp.path());
     }
     if let Some(ref vcd_path) = args.vcd {
         cmd.arg("--vcd").arg(vcd_path);
@@ -1017,15 +1035,14 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
     }
 
     if let Some(ref tmp) = temp_wave {
-        let text = match std::fs::read_to_string(tmp) {
+        let text = match std::fs::read_to_string(tmp.path()) {
             Ok(t) => t,
             Err(err) => {
                 let _ = writeln!(stderr, "error: failed to read waveform: {err}");
                 return 1;
             }
         };
-        let _ = std::fs::remove_file(tmp);
-        match format_neowave_table(&text, 0, (args.cycles + args.reset_cycles + 1) as usize) {
+        match format_neowave_table(&text, 0, sim_table_max_rows(args.cycles, args.reset_cycles)) {
             Ok(table) => {
                 let _ = write!(stdout, "{table}");
             }
@@ -1082,5 +1099,18 @@ fn run_wave<W1: Write, W2: Write>(args: &WaveArgs, stdout: &mut W1, stderr: &mut
             let _ = writeln!(stderr, "error: {err}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sim_table_max_rows;
+
+    #[test]
+    fn sim_table_max_rows_saturates_without_overflow() {
+        assert_eq!(sim_table_max_rows(u64::MAX, 0), usize::MAX);
+        assert_eq!(sim_table_max_rows(u64::MAX, 1), usize::MAX);
+        assert_eq!(sim_table_max_rows(u64::MAX - 1, 1), usize::MAX);
+        assert_eq!(sim_table_max_rows(16, 3), 20);
     }
 }

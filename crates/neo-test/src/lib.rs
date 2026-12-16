@@ -437,6 +437,7 @@ impl<const W: u32> fmt::Display for WideInt<W> {
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
     fn dlerror() -> *const c_char;
 }
 
@@ -573,6 +574,17 @@ impl SimLibrary {
 
     #[cfg(unix)]
     fn load_shared(path: &Path) -> Result<Self, String> {
+        struct DlGuard(*mut c_void);
+        impl Drop for DlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        dlclose(self.0);
+                    }
+                }
+            }
+        }
+
         let c_path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| "invalid shared library path".to_string())?;
         unsafe {
@@ -586,10 +598,11 @@ impl SimLibrary {
                 };
                 return Err(format!("dlopen({}) failed: {msg}", path.display()));
             }
+            let mut guard = DlGuard(handle);
             macro_rules! load_sym {
                 ($name:literal, $ty:ty) => {{
                     let cname = CString::new($name).unwrap();
-                    let ptr = dlsym(handle, cname.as_ptr());
+                    let ptr = dlsym(guard.0, cname.as_ptr());
                     if ptr.is_null() {
                         return Err(format!("missing symbol `{}` in {}", $name, path.display()));
                     }
@@ -597,22 +610,40 @@ impl SimLibrary {
                 }};
             }
             // Only models containing clocked assertions export this symbol.
-            let take = dlsym(handle, c"neo_sim_take_assertion".as_ptr());
+            let take = dlsym(guard.0, c"neo_sim_take_assertion".as_ptr());
+            let sim_new = load_sym!("neo_sim_new", FnNew);
+            let sim_free = load_sym!("neo_sim_free", FnFree);
+            let sim_set_port = load_sym!("neo_sim_set_port", FnSetPort);
+            let sim_get_port = load_sym!("neo_sim_get_port", FnGetPort);
+            let sim_eval_comb = load_sym!("neo_sim_eval_comb", FnEvalComb);
+            let sim_step = load_sym!("neo_sim_step", FnStep);
+            let sim_step_reset = load_sym!("neo_sim_step_reset", FnStep);
+            let sim_step_checked = load_sym!("neo_sim_step_checked", FnStep);
+            let sim_replay_trace = load_sym!("neo_sim_replay_trace", FnReplayTrace);
+            let raw_handle = std::mem::replace(&mut guard.0, std::ptr::null_mut());
             Ok(Self {
                 sim_take_assertion: (!take.is_null())
                     .then(|| std::mem::transmute::<*mut c_void, FnTakeAssertion>(take)),
-                _dl_handle: handle,
-                sim_new: load_sym!("neo_sim_new", FnNew),
-                sim_free: load_sym!("neo_sim_free", FnFree),
-                sim_set_port: load_sym!("neo_sim_set_port", FnSetPort),
-                sim_get_port: load_sym!("neo_sim_get_port", FnGetPort),
-                sim_eval_comb: load_sym!("neo_sim_eval_comb", FnEvalComb),
-                sim_step: load_sym!("neo_sim_step", FnStep),
-                sim_step_reset: load_sym!("neo_sim_step_reset", FnStep),
-                sim_step_checked: load_sym!("neo_sim_step_checked", FnStep),
-                sim_replay_trace: load_sym!("neo_sim_replay_trace", FnReplayTrace),
+                _dl_handle: raw_handle,
+                sim_new,
+                sim_free,
+                sim_set_port,
+                sim_get_port,
+                sim_eval_comb,
+                sim_step,
+                sim_step_reset,
+                sim_step_checked,
+                sim_replay_trace,
             })
         }
+    }
+
+    #[cfg(not(unix))]
+    fn load_shared(path: &Path) -> Result<Self, String> {
+        Err(format!(
+            "loading native simulator shared library `{}` is only supported on Unix targets",
+            path.display()
+        ))
     }
 }
 
@@ -1004,5 +1035,59 @@ impl Builder {
             println!("cargo:rerun-if-changed={}", self.path.display());
         }
         Ok(dest)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    #[test]
+    fn load_shared_returns_err_and_closes_handle_on_missing_symbol() {
+        let dir = std::env::temp_dir().join("neo-test-unit");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let stub_path = dir.join(format!("missing_syms_{}.{ext}", std::process::id()));
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _guard = RemoveOnDrop(stub_path.clone());
+
+        let mut child = Command::new("c++")
+            .args(["-shared", "-x", "c++", "-", "-o"])
+            .arg(&stub_path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn c++");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"extern \"C\" int dummy_sym() { return 0; }\n")
+            .expect("write stub");
+        let output = child.wait_with_output().expect("wait c++");
+        assert!(
+            output.status.success(),
+            "c++ failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let err = SimLibrary::load_shared(&stub_path)
+            .err()
+            .expect("expected missing symbol error");
+        assert!(
+            err.contains("missing symbol `neo_sim_new`"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -18,7 +18,6 @@ use crate::convert::{
 };
 use crate::navigation::is_valid_neo_ident;
 use crate::server::{CachedFileCheck, LspServer};
-use crate::uri::lsp_uri_to_path;
 use crate::workspace_index::is_ignored_dir_name;
 
 const BUILTIN_COMPLETIONS: &[(&str, CompletionKind, &str)] = &[
@@ -95,16 +94,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         &mut self,
         params: TextDocumentPositionParams,
     ) -> Vec<CompletionItem> {
-        let Some(path) = lsp_uri_to_path(params.text_document.uri.as_str()) else {
+        let Some(key) = self.ensure_checked_uri(params.text_document.uri.as_str()) else {
             return Vec::new();
         };
-        let Some(key) = self.ensure_checked(&path) else {
-            return Vec::new();
-        };
-        let Some(cached) = self.cached_checks.get(&key) else {
-            return Vec::new();
-        };
-        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+        let Some((cached, file)) = self.checked_doc(&key) else {
             return Vec::new();
         };
 

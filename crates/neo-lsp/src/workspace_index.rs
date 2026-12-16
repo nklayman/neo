@@ -100,12 +100,7 @@ impl WorkspaceIndex {
             return;
         }
 
-        let sf = SourceFile::new(
-            FileId(0),
-            key.to_string_lossy().into_owned(),
-            Some(key.clone()),
-            text.to_string(),
-        );
+        let sf = SourceFile::new(FileId(0), String::new(), None, text.to_string());
         let parsed = parse_file(FileId(0), text);
         let symbols = parsed
             .ast
@@ -127,7 +122,7 @@ impl WorkspaceIndex {
             key,
             IndexedFile {
                 content_hash,
-                text: text.to_string(),
+                text: sf.text,
                 has_imports: !parsed.ast.imports.is_empty(),
                 symbols,
             },

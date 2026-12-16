@@ -5,13 +5,30 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn create_scratch_dir() -> io::Result<Scratch> {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "neo-test-{}-{unique}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir(&path)?;
+    Ok(Scratch(path))
 }
 
 pub(crate) fn run(
@@ -21,13 +38,7 @@ pub(crate) fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> io::Result<i32> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("neo-test-{}-{unique}", std::process::id()));
-    fs::create_dir(&path)?;
-    let dir = Scratch(path);
+    let dir = create_scratch_dir()?;
     let dut = dir.0.join("dut.sv");
     let program = dir.0.join("test.vvp");
     fs::write(&dut, sv)?;
@@ -111,4 +122,36 @@ pub(crate) fn layout(design: &IrDesign) -> String {
         }
     }
     serde_json::to_string_pretty(&rows).unwrap() + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_scratch_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn create_scratch_dir_is_unique_across_concurrent_threads_and_cleans_up() {
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            handles.push(std::thread::spawn(|| {
+                let mut created = Vec::with_capacity(64);
+                for _ in 0..64 {
+                    let scratch = create_scratch_dir().expect("create unique scratch dir");
+                    assert!(scratch.0.is_dir());
+                    created.push(scratch.0.clone());
+                }
+                created
+            }));
+        }
+        let mut all_paths: Vec<PathBuf> = Vec::new();
+        for h in handles {
+            all_paths.extend(h.join().expect("thread join"));
+        }
+        for p in &all_paths {
+            assert!(!p.exists(), "scratch dir not removed on drop: {}", p.display());
+        }
+        all_paths.sort();
+        all_paths.dedup();
+        assert_eq!(all_paths.len(), 16 * 64);
+    }
 }

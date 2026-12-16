@@ -31,6 +31,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         self.overlay_texts.insert(key.clone(), text);
 
         let targets = self.collect_affected_open_docs(&key, true);
+        self.invalidate_closed_affected_caches(&key);
         self.workspace.invalidate(&key);
         self.recheck_targets(&targets)
     }
@@ -85,6 +86,12 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         self.overlay_texts.remove(&key);
         self.cached_checks.remove(&key);
         self.last_good_dots.remove(&key);
+        for p in &affected {
+            if !self.open_docs.contains_key(p) {
+                self.cached_checks.remove(p);
+                self.last_good_dots.remove(p);
+            }
+        }
         self.workspace.invalidate(&key);
         if let Some(base_text) = self.provider.read_to_string(&key) {
             self.workspace_index
@@ -176,12 +183,17 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             if is_deleted {
                 self.workspace_index.remove_file(&key);
                 self.cached_checks.remove(&key);
+                self.last_good_dots.remove(&key);
+                if let Some(fid) = self.workspace.source_db().file_id_for_path(&key) {
+                    self.live_spans.remove_file(fid);
+                }
             } else if !is_open
                 && let Some(disk_text) = self.provider.read_to_string(&key)
             {
                 self.workspace_index
                     .upsert_file(key.clone(), path_to_uri(&key), &disk_text);
                 self.cached_checks.remove(&key);
+                self.last_good_dots.remove(&key);
             }
             if is_open {
                 self.check_and_publish(&key)?;
@@ -201,6 +213,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             {
                 continue;
             }
+            self.invalidate_closed_affected_caches(&key);
 
             for dep in dependents {
                 if !already_checked.contains(&dep) && dep_seen.insert(dep.clone()) {
@@ -213,6 +226,15 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         self.recheck_targets(&dep_targets)
     }
 
+    fn invalidate_closed_affected_caches(&mut self, key: &Path) {
+        for affected in self.workspace.affected_files(key) {
+            if !self.open_docs.contains_key(&affected) {
+                self.cached_checks.remove(&affected);
+                self.last_good_dots.remove(&affected);
+            }
+        }
+    }
+
     fn reload_and_recheck_file(&mut self, key: &Path) -> io::Result<()> {
         let old_iface_hash = self.workspace.cached_interface_hash(key);
         let dependents = self.collect_affected_open_docs(key, false);
@@ -220,13 +242,18 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
 
         if self.open_docs.contains_key(key) {
             self.check_and_publish(key)?;
-        } else if let Ok((_, prog)) = self.workspace.load_project(key, &self.provider, None) {
-            self.register_program_live_spans(&prog);
+        } else {
+            self.cached_checks.remove(key);
+            self.last_good_dots.remove(key);
+            if let Ok((_, prog)) = self.workspace.load_project(key, &self.provider, None) {
+                self.register_program_live_spans(&prog);
+            }
         }
 
         if old_iface_hash.is_some() && old_iface_hash == self.workspace.cached_interface_hash(key) {
             return Ok(());
         }
+        self.invalidate_closed_affected_caches(key);
         self.recheck_targets(&dependents)
     }
 
@@ -248,6 +275,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
     }
 
     fn recheck_all_open_docs(&mut self) -> io::Result<()> {
+        self.cached_checks
+            .retain(|p, _| self.open_docs.contains_key(p));
+        self.last_good_dots
+            .retain(|p, _| self.open_docs.contains_key(p));
         let mut targets: Vec<PathBuf> = self.open_docs.keys().cloned().collect();
         targets.sort();
         for p in &targets {
@@ -306,6 +337,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         self.record_last_good_dots(&key, entry_file, &checked);
         let cached = build_cached_check(&config, &program, dep_versions, checked);
         self.cached_checks.insert(key.clone(), cached);
+        self.prune_live_span_versions();
         Some(key)
     }
 

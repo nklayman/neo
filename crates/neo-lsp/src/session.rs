@@ -61,6 +61,9 @@ impl LspSession {
             self.server.cached_checks.remove(&affected);
         }
         self.server.provider.base_mut().remove(&norm);
+        if let Some(fid) = self.server.workspace.source_db().file_id_for_path(&key) {
+            self.server.live_spans.remove_file(fid);
+        }
         self.server.workspace.invalidate(&key);
         self.server.cached_checks.remove(&key);
         if !self.server.open_docs.contains_key(&key) {

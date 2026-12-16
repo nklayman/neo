@@ -15,6 +15,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use neo_diag::DiagnosticFormatter;
 use neo_sim::{RustBindgenOptions, emit_rust_bindings};
@@ -84,6 +85,32 @@ impl Parse for NeoDutArgs {
     }
 }
 
+static INLINE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn write_inline_temp_file(src: &str) -> Result<TempFileGuard, String> {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in src.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let dir = std::env::temp_dir().join("neo-test-macro-inline");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("neo_dut!: failed to create temp dir: {e}"))?;
+    let seq = INLINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("inline_{hash:016x}_{}_{seq}.neo", std::process::id()));
+    fs::write(&tmp, src.as_bytes())
+        .map_err(|e| format!("neo_dut!: failed to write inline source: {e}"))?;
+    Ok(TempFileGuard(tmp))
+}
+
 fn compile_error(msg: impl AsRef<str>) -> TokenStream {
     let s = msg.as_ref();
     quote! { compile_error!(#s); }.into()
@@ -95,10 +122,7 @@ fn compile_error(msg: impl AsRef<str>) -> TokenStream {
 pub fn neo_dut(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as NeoDutArgs);
 
-    let mut temp_file_to_clean: Option<PathBuf> = None;
-    let mut tracked_path: Option<String> = None;
-
-    let entry_path = if let Some(rel) = args.path {
+    let (entry_path, temp_guard, tracked_path) = if let Some(rel) = args.path {
         let p = PathBuf::from(&rel);
         let resolved = if p.is_absolute() {
             p
@@ -106,27 +130,15 @@ pub fn neo_dut(input: TokenStream) -> TokenStream {
             let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
             PathBuf::from(manifest).join(p)
         };
-        if resolved.is_file() {
-            tracked_path = Some(resolved.to_string_lossy().into_owned());
-        }
-        resolved
+        let tracked = resolved.is_file().then(|| resolved.to_string_lossy().into_owned());
+        (resolved, None, tracked)
     } else {
         let src = args.inline.unwrap();
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &b in src.as_bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let dir = std::env::temp_dir().join("neo-test-macro-inline");
-        if let Err(e) = fs::create_dir_all(&dir) {
-            return compile_error(format!("neo_dut!: failed to create temp dir: {e}"));
-        }
-        let tmp = dir.join(format!("inline_{hash:016x}_{}.neo", std::process::id()));
-        if let Err(e) = fs::write(&tmp, src.as_bytes()) {
-            return compile_error(format!("neo_dut!: failed to write inline source: {e}"));
-        }
-        temp_file_to_clean = Some(tmp.clone());
-        tmp
+        let guard = match write_inline_temp_file(&src) {
+            Ok(g) => g,
+            Err(msg) => return compile_error(msg),
+        };
+        (guard.0.clone(), Some(guard), None)
     };
 
     let result = (|| -> Result<String, String> {
@@ -158,9 +170,7 @@ pub fn neo_dut(input: TokenStream) -> TokenStream {
         Ok(bindings.rust_code)
     })();
 
-    if let Some(tmp) = temp_file_to_clean {
-        let _ = fs::remove_file(tmp);
-    }
+    drop(temp_guard);
 
     let mut rust_code = match result {
         Ok(code) => code,
@@ -180,4 +190,56 @@ pub fn neo_dut(input: TokenStream) -> TokenStream {
             "neo_dut!: failed to parse generated Rust bindings: {e}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_inline_temp_file;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn write_inline_temp_file_uses_unique_paths_and_cleans_up_on_drop() {
+        let src = "@top module InlineTest(t: Timing) {} {}\n";
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(std::thread::spawn(move || {
+                let guard = write_inline_temp_file(src).expect("write inline temp file");
+                assert!(guard.0.is_file());
+                let path = guard.0.clone();
+                (guard, path)
+            }));
+        }
+
+        let mut paths = Vec::new();
+        for h in handles {
+            let (guard, path) = h.join().expect("thread join");
+            assert!(path.is_file());
+            drop(guard);
+            assert!(!path.exists(), "temp file leaked on drop: {}", path.display());
+            paths.push(path);
+        }
+
+        let unique: HashSet<PathBuf> = paths.into_iter().collect();
+        assert_eq!(unique.len(), 8);
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_on_panic_unwind() {
+        let guard = write_inline_temp_file("@top module UnwindTest(t: Timing) {} {}\n")
+            .expect("write inline temp file");
+        let path = guard.0.clone();
+        assert!(path.is_file());
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = guard;
+            panic!("simulated failure inside macro expansion");
+        }));
+        assert!(res.is_err());
+        assert!(
+            !path.exists(),
+            "temp file leaked after panic unwind: {}",
+            path.display()
+        );
+    }
 }

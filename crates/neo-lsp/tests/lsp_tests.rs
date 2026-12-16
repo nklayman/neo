@@ -2843,3 +2843,267 @@ fn lsp_import_completion_suggests_accessible_paths_subdirs_relative_and_groups()
         assert!(labels_for(13).contains(&exp.to_string()));
     }
 }
+
+#[test]
+fn lsp_live_spans_do_not_collide_when_declaration_replaced_at_same_offset() {
+    let tmp = TempDir::new("lsp_live_span_same_offset");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/user.neo\"\n");
+
+    let dep_v1 = "pub let Foo = 1;\n";
+    let dep_v2 = "pub let Bar = 1;\n";
+    let user_src = concat!(
+        "import dep::Foo;\n",
+        "@top\n",
+        "module UserTop(t: Timing) {\n",
+        "  input x(t): Bits(Foo);\n",
+        "  output y(t): Bits(Foo);\n",
+        "} {\n",
+        "  assign y = x;\n",
+        "}\n",
+    );
+
+    let dep_path = tmp.write_file("src/dep.neo", dep_v1).canonicalize().unwrap();
+    let user_path = tmp.write_file("src/user.neo", user_src).canonicalize().unwrap();
+    let dep_uri = path_to_uri(&dep_path);
+    let user_uri = path_to_uri(&user_path);
+    let root_uri = path_to_uri(&tmp.path().canonicalize().unwrap());
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "rootUri": root_uri, "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "initialized", "params": {}
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": { "textDocument": { "uri": dep_uri, "languageId": "neo", "version": 1, "text": dep_v1 } }
+    })));
+    // Query references on `Foo` while closed `user.neo` imports it.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 9 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    // Replace `Foo` with `Bar` at the exact same byte offset.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": dep_uri, "version": 2 },
+            "contentChanges": [{ "text": dep_v2 }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 9 },
+            "context": { "includeDeclaration": true }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 9 },
+            "newName": "Baz"
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "exit", "params": null
+    })));
+
+    let mut output = Vec::new();
+    assert_eq!(run_lsp_io_with_exit_code(Cursor::new(input), &mut output).unwrap(), 0);
+    let msgs = decode_lsp_messages(&output);
+
+    let refs_foo = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("references array for Foo");
+    assert!(
+        refs_foo.iter().any(|loc| loc.get("uri") == Some(&json!(user_uri))),
+        "expected Foo references in closed user.neo, got: {refs_foo:#?}"
+    );
+
+    let refs_bar = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(3)))
+        .and_then(|m| m.get("result"))
+        .and_then(Value::as_array)
+        .expect("references array for Bar");
+    assert!(
+        !refs_bar.iter().any(|loc| loc.get("uri") == Some(&json!(user_uri))),
+        "Bar references must not include user.neo: {refs_bar:#?}"
+    );
+
+    let rename_bar = msgs
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(4)))
+        .and_then(|m| m.pointer("/result/changes"))
+        .and_then(Value::as_object)
+        .expect("rename changes map for Bar");
+    assert!(rename_bar.contains_key(&dep_uri));
+    assert!(
+        !rename_bar.contains_key(&user_uri),
+        "Bar rename must not modify user.neo: {rename_bar:#?}"
+    );
+}
+
+#[test]
+fn lsp_evicts_closed_dependent_caches_on_did_change_and_did_close() {
+    let tmp = TempDir::new("lsp_evict_closed_dependents");
+    tmp.write_file("neo.toml", "[project]\nroot = \"src\"\nentry = \"src/user.neo\"\n");
+
+    let dep_disk = "pub struct Others { a: Int(8) }\n";
+    let dep_open_pub = "pub struct Shared { a: Int(8) }\n";
+    let dep_open_priv = "struct Shared { a: Int(8) }\n";
+    let user_src = concat!(
+        "import dep::Shared;\n",
+        "@top\n",
+        "module UserTop(t: Timing) {\n",
+        "  input x(t): Shared;\n",
+        "  output y(t): Shared;\n",
+        "} {\n",
+        "  assign y = x;\n",
+        "}\n",
+    );
+
+    let dep_path = tmp.write_file("src/dep.neo", dep_disk).canonicalize().unwrap();
+    let user_path = tmp.write_file("src/user.neo", user_src).canonicalize().unwrap();
+    let dep_uri = path_to_uri(&dep_path);
+    let user_uri = path_to_uri(&user_path);
+    let root_uri = path_to_uri(&tmp.path().canonicalize().unwrap());
+
+    let mut input = Vec::new();
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "rootUri": root_uri, "capabilities": {} }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "initialized", "params": {}
+    })));
+    // 1. Open dep.neo with unsaved overlay exporting `pub struct Shared`.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": { "textDocument": { "uri": dep_uri, "languageId": "neo", "version": 1, "text": dep_open_pub } }
+    })));
+    // 2. Query references on `Shared` so closed `user.neo` is checked and cached.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 13 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    // 3. Remove `pub` via didChange and confirm closed `user.neo` cache was evicted.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": dep_uri, "version": 2 },
+            "contentChanges": [{ "text": dep_open_priv }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 9 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    // 4. Restore `pub struct Shared`, re-populate `user.neo` cache, then close `dep.neo`
+    //    (reverting to on-disk `pub struct Others`) and confirm closed `user.neo` is evicted.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": dep_uri, "version": 3 },
+            "contentChanges": [{ "text": dep_open_pub }]
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 13 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "textDocument/didClose",
+        "params": { "textDocument": { "uri": dep_uri } }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 5, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": dep_uri },
+            "position": { "line": 0, "character": 13 },
+            "context": { "includeDeclaration": false }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 6, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": user_uri },
+            "position": { "line": 3, "character": 15 },
+            "context": { "includeDeclaration": true }
+        }
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null
+    })));
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0", "method": "exit", "params": null
+    })));
+
+    let mut output = Vec::new();
+    assert_eq!(run_lsp_io_with_exit_code(Cursor::new(input), &mut output).unwrap(), 0);
+    let msgs = decode_lsp_messages(&output);
+
+    let refs_for = |id: i64| -> Vec<Value> {
+        msgs.iter()
+            .find(|m| m.get("id") == Some(&json!(id)))
+            .and_then(|m| m.get("result"))
+            .and_then(Value::as_array)
+            .cloned()
+            .expect("references array")
+    };
+
+    assert!(
+        refs_for(2).iter().any(|loc| loc.get("uri") == Some(&json!(user_uri))),
+        "expected closed user.neo reference while Shared is pub: {:?}",
+        refs_for(2)
+    );
+    assert!(
+        refs_for(3).is_empty(),
+        "references after removing pub must not return stale closed user.neo hits: {:?}",
+        refs_for(3)
+    );
+    assert!(
+        refs_for(4).iter().any(|loc| loc.get("uri") == Some(&json!(user_uri))),
+        "expected closed user.neo reference after restoring pub: {:?}",
+        refs_for(4)
+    );
+    assert!(
+        refs_for(5).is_empty(),
+        "references on disk dep.neo after didClose must not hit stale user.neo: {:?}",
+        refs_for(5)
+    );
+    assert!(
+        !refs_for(6)
+            .iter()
+            .any(|loc| loc.get("uri") == Some(&json!(dep_uri))),
+        "references on closed user.neo after didClose must not point to dep.neo: {:?}",
+        refs_for(6)
+    );
+}

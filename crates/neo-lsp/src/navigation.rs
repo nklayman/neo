@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
 
 use lsp_types::{
     DocumentHighlight, DocumentHighlightKind, Hover, HoverContents, InlayHint, InlayHintKind,
@@ -17,7 +16,6 @@ use crate::convert::{
     location, offset_from_position, parse_uri, position_from_offset, range_from_span,
 };
 use crate::server::{CachedFileCheck, LspServer};
-use crate::uri::{lsp_uri_to_path, path_to_uri};
 
 /// Permissive `textDocument/inlayHint` params allowing clients to omit `range`.
 #[derive(Debug, Deserialize)]
@@ -55,11 +53,8 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         &mut self,
         params: TextDocumentPositionParams,
     ) -> Option<Location> {
-        let path = lsp_uri_to_path(params.text_document.uri.as_str())?;
-        let key = self.ensure_checked(&path)?;
-        let cached = self.cached_checks.get(&key)?;
-        let db = self.workspace.source_db();
-        let file = db.get(cached.file_id)?;
+        let key = self.ensure_checked_uri(params.text_document.uri.as_str())?;
+        let (cached, file) = self.checked_doc(&key)?;
         let offset = offset_from_position(file, params.position);
 
         let sym_ref = cached
@@ -71,23 +66,17 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
 
         let live_def_span = self
             .live_spans
-            .resolve_live_span(sym_ref.def_span, &cached.dep_versions);
-        let def_file = db.get(live_def_span.file)?;
+            .resolve_live_span(sym_ref.def_span, &cached.dep_versions)?;
+        let def_file = self.workspace.source_db().get(live_def_span.file)?;
 
-        let def_uri = def_file
-            .path
-            .as_deref()
-            .map(|p| self.uri_for_path(p))
-            .unwrap_or_else(|| path_to_uri(Path::new(&def_file.name)));
+        let def_uri = self.uri_for_source_file(def_file);
 
         location(&def_uri, range_from_span(def_file, live_def_span))
     }
 
     pub(crate) fn handle_hover(&mut self, params: TextDocumentPositionParams) -> Option<Hover> {
-        let path = lsp_uri_to_path(params.text_document.uri.as_str())?;
-        let key = self.ensure_checked(&path)?;
-        let cached = self.cached_checks.get(&key)?;
-        let file = self.workspace.source_db().get(cached.file_id)?;
+        let key = self.ensure_checked_uri(params.text_document.uri.as_str())?;
+        let (cached, file) = self.checked_doc(&key)?;
         let offset = offset_from_position(file, params.position);
 
         let hover = cached
@@ -114,16 +103,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
 
     pub(crate) fn handle_references(&mut self, params: ReferenceParams) -> Vec<Location> {
         let pos = params.text_document_position;
-        let Some(path) = lsp_uri_to_path(pos.text_document.uri.as_str()) else {
+        let Some(key) = self.ensure_checked_uri(pos.text_document.uri.as_str()) else {
             return Vec::new();
         };
-        let Some(key) = self.ensure_checked(&path) else {
-            return Vec::new();
-        };
-        let Some(cached) = self.cached_checks.get(&key) else {
-            return Vec::new();
-        };
-        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+        let Some((cached, file)) = self.checked_doc(&key) else {
             return Vec::new();
         };
         let offset = offset_from_position(file, pos.position);
@@ -142,11 +125,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             .into_iter()
             .filter_map(|span| {
                 let target_file = db.get(span.file)?;
-                let target_uri = target_file
-                    .path
-                    .as_deref()
-                    .map(|p| self.uri_for_path(p))
-                    .unwrap_or_else(|| path_to_uri(Path::new(&target_file.name)));
+                let target_uri = self.uri_for_source_file(target_file);
                 location(&target_uri, range_from_span(target_file, span))
             })
             .collect()
@@ -156,16 +135,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         &mut self,
         params: TextDocumentPositionParams,
     ) -> Vec<DocumentHighlight> {
-        let Some(path) = lsp_uri_to_path(params.text_document.uri.as_str()) else {
+        let Some(key) = self.ensure_checked_uri(params.text_document.uri.as_str()) else {
             return Vec::new();
         };
-        let Some(key) = self.ensure_checked(&path) else {
-            return Vec::new();
-        };
-        let Some(cached) = self.cached_checks.get(&key) else {
-            return Vec::new();
-        };
-        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+        let Some((cached, file)) = self.checked_doc(&key) else {
             return Vec::new();
         };
         let offset = offset_from_position(file, params.position);
@@ -181,9 +154,12 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             highlights.push((def_span.start, def_span.end, DocumentHighlightKind::WRITE));
         }
         for sym_ref in &cached.checked.references {
-            let resolved_def = self
+            let Some(resolved_def) = self
                 .live_spans
-                .resolve_live_span(sym_ref.def_span, &cached.dep_versions);
+                .resolve_live_span(sym_ref.def_span, &cached.dep_versions)
+            else {
+                continue;
+            };
             if resolved_def == def_span
                 && sym_ref.use_span.file == file_id
                 && seen.insert((sym_ref.use_span.start, sym_ref.use_span.end))
@@ -210,10 +186,8 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         &mut self,
         params: TextDocumentPositionParams,
     ) -> Option<PrepareRenameResponse> {
-        let path = lsp_uri_to_path(params.text_document.uri.as_str())?;
-        let key = self.ensure_checked(&path)?;
-        let cached = self.cached_checks.get(&key)?;
-        let file = self.workspace.source_db().get(cached.file_id)?;
+        let key = self.ensure_checked_uri(params.text_document.uri.as_str())?;
+        let (cached, file) = self.checked_doc(&key)?;
         let offset = offset_from_position(file, params.position);
         let (_, cursor_span) = self.resolve_symbol_at_position(cached, offset)?;
         let placeholder = file.text.get(cursor_span.start..cursor_span.end)?;
@@ -234,16 +208,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             return Err(format!("`{}` is not a valid Neo identifier", params.new_name));
         }
         let pos = params.text_document_position;
-        let Some(path) = lsp_uri_to_path(pos.text_document.uri.as_str()) else {
+        let Some(key) = self.ensure_checked_uri(pos.text_document.uri.as_str()) else {
             return Ok(None);
         };
-        let Some(key) = self.ensure_checked(&path) else {
-            return Ok(None);
-        };
-        let Some(cached) = self.cached_checks.get(&key) else {
-            return Ok(None);
-        };
-        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+        let Some((cached, file)) = self.checked_doc(&key) else {
             return Ok(None);
         };
         let offset = offset_from_position(file, pos.position);
@@ -266,11 +234,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
                 continue;
             };
             spans.sort_by_key(|s| (s.start, s.end));
-            let target_uri_str = target_file
-                .path
-                .as_deref()
-                .map(|p| self.uri_for_path(p))
-                .unwrap_or_else(|| path_to_uri(Path::new(&target_file.name)));
+            let target_uri_str = self.uri_for_source_file(target_file);
             let Some(target_uri) = parse_uri(&target_uri_str) else {
                 continue;
             };
@@ -291,16 +255,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         if !self.inlay_hints_enabled {
             return Vec::new();
         }
-        let Some(path) = lsp_uri_to_path(params.text_document.uri.as_str()) else {
+        let Some(key) = self.ensure_checked_uri(params.text_document.uri.as_str()) else {
             return Vec::new();
         };
-        let Some(key) = self.ensure_checked(&path) else {
-            return Vec::new();
-        };
-        let Some(cached) = self.cached_checks.get(&key) else {
-            return Vec::new();
-        };
-        let Some(file) = self.workspace.source_db().get(cached.file_id) else {
+        let Some((cached, file)) = self.checked_doc(&key) else {
             return Vec::new();
         };
 
@@ -351,11 +309,10 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             .filter(|r| span_contains_offset(r.use_span, file_id, offset))
             .min_by_key(|r| span_match_key(r.use_span, offset))
         {
-            return Some((
-                self.live_spans
-                    .resolve_live_span(sym_ref.def_span, &cached.dep_versions),
-                sym_ref.use_span,
-            ));
+            let live_def = self
+                .live_spans
+                .resolve_live_span(sym_ref.def_span, &cached.dep_versions)?;
+            return Some((live_def, sym_ref.use_span));
         }
 
         if let Some(table) = cached.checked.file_symbols.get(&file_id)
@@ -367,14 +324,14 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
         {
             let live = self
                 .live_spans
-                .resolve_live_span(info.name_span, &cached.dep_versions);
+                .resolve_live_span(info.name_span, &cached.dep_versions)?;
             return Some((live, live));
         }
 
         self.cached_checks
             .values()
             .flat_map(|entry| {
-                entry.checked.references.iter().map(|r| {
+                entry.checked.references.iter().filter_map(|r| {
                     self.live_spans
                         .resolve_live_span(r.def_span, &entry.dep_versions)
                 })
@@ -398,19 +355,23 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
 
         for entry in self.cached_checks.values() {
             for sym_ref in &entry.checked.references {
-                let resolved_def = self
+                let Some(resolved_def) = self
                     .live_spans
-                    .resolve_live_span(sym_ref.def_span, &entry.dep_versions);
-                let resolved_use = self
-                    .live_spans
-                    .resolve_live_span(sym_ref.use_span, &entry.dep_versions);
+                    .resolve_live_span(sym_ref.def_span, &entry.dep_versions)
+                else {
+                    continue;
+                };
                 if resolved_def == def_span
                     && self
                         .live_spans
-                        .is_version_live(resolved_use.file, &entry.dep_versions)
-                    && seen.insert((resolved_use.file, resolved_use.start, resolved_use.end))
+                        .is_version_live(sym_ref.use_span.file, &entry.dep_versions)
+                    && seen.insert((
+                        sym_ref.use_span.file,
+                        sym_ref.use_span.start,
+                        sym_ref.use_span.end,
+                    ))
                 {
-                    spans.push(resolved_use);
+                    spans.push(sym_ref.use_span);
                 }
             }
         }

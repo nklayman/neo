@@ -21,7 +21,7 @@ use lsp_types::{
     TextDocumentSyncCapability, TextDocumentSyncKind,
 };
 use neo_check::{CheckOptions, CheckedProgram, DotTargetInfo};
-use neo_diag::FileId;
+use neo_diag::{FileId, SourceFile};
 use neo_syntax::SourceFileAst;
 use neo_workspace::{
     LoadedProgram, OverlaySourceProvider, PhysicalSourceProvider, ProjectConfig, SourceProvider,
@@ -271,6 +271,36 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
 
     pub(crate) fn canonical_key(&self, path: &Path) -> PathBuf {
         canonical_key_with_provider(&self.provider, path)
+    }
+
+    pub(crate) fn ensure_checked_uri(&mut self, uri: &str) -> Option<PathBuf> {
+        let path = lsp_uri_to_path(uri)?;
+        self.ensure_checked(&path)
+    }
+
+    pub(crate) fn checked_doc(&self, key: &Path) -> Option<(&CachedFileCheck, &SourceFile)> {
+        let cached = self.cached_checks.get(key)?;
+        let file = self.workspace.source_db().get(cached.file_id)?;
+        Some((cached, file))
+    }
+
+    pub(crate) fn uri_for_source_file(&self, file: &SourceFile) -> String {
+        file.path
+            .as_deref()
+            .map(|p| self.uri_for_path(p))
+            .unwrap_or_else(|| path_to_uri(Path::new(&file.name)))
+    }
+
+    pub(crate) fn prune_live_span_versions(&mut self) {
+        if !self.pending_jobs.is_empty() {
+            return;
+        }
+        let active: HashSet<(FileId, u64)> = self
+            .cached_checks
+            .values()
+            .flat_map(|c| c.dep_versions.iter().map(|(&f, &v)| (f, v)))
+            .collect();
+        self.live_spans.retain_versions(&active);
     }
 
     pub(crate) fn uri_for_path(&self, path: &Path) -> String {
