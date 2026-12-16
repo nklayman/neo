@@ -99,13 +99,17 @@
 }
 
 .Layout .VPHome,
-.Layout .neo-doom-page {
+.Layout .neo-doom-page,
+.Layout .neo-playground-page {
   overflow-x: clip;
 }
 
 .neo-doom-page .VPDoc .container,
 .neo-doom-page .VPDoc .content,
-.neo-doom-page .VPDoc .content-container {
+.neo-doom-page .VPDoc .content-container,
+.neo-playground-page .VPDoc .container,
+.neo-playground-page .VPDoc .content,
+.neo-playground-page .VPDoc .content-container {
   max-width: 920px;
   margin-inline: auto;
 }
@@ -116,6 +120,7 @@
   }
 
   .neo-playground-card.neo-wide,
+  .neo-wide .neo-playground-card,
   .neo-wide .showcase-card,
   .neo-wide .doom-shell {
     border-inline: 0;
@@ -195,6 +200,13 @@
   }
 }
 
+.vp-doc .neo-catch-link {
+  margin: 12px 0 0;
+  align-self: start;
+  font-size: 14px;
+  font-weight: 500;
+}
+
 .vp-doc .neo-catch-error div[class*='language-'] {
   border-left: 3px solid var(--vp-c-danger-1);
   background-color: var(--vp-c-danger-soft);
@@ -251,24 +263,107 @@
   }
 }
 
-/* Home page: "Learn more" links */
+/* Home page: live RV32IM Doom spotlight callout */
+.neo-doom-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 28px;
+  margin: 24px 0 36px;
+  padding: 20px 24px;
+  border: 1px solid var(--vp-c-divider);
+  border-left: 3px solid var(--vp-c-brand-1);
+  border-radius: 8px;
+  background: var(--vp-c-bg-soft);
+}
+
+.neo-doom-callout-text {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.vp-doc .neo-doom-callout-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--vp-c-text-1);
+}
+
+.vp-doc .neo-doom-callout-body {
+  margin: 6px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+}
+
+.neo-doom-callout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  flex: none;
+}
+
+.vp-doc a.neo-btn-brand {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 18px;
+  border-radius: 20px;
+  background-color: var(--vp-button-brand-bg, var(--vp-c-brand-3));
+  border: 1px solid var(--vp-button-brand-border, transparent);
+  color: var(--vp-button-brand-text, #ffffff);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.vp-doc a.neo-btn-brand:hover {
+  background-color: var(--vp-button-brand-hover-bg, var(--vp-c-brand-2));
+  border-color: var(--vp-button-brand-hover-border, transparent);
+  color: var(--vp-button-brand-hover-text, #ffffff);
+  text-decoration: none;
+}
+
+.vp-doc a.neo-callout-link {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+/* Home page: "Explore Neo" links */
 .neo-learn-grid {
   display: grid;
-  gap: 24px 48px;
+  gap: 20px 32px;
   margin-top: 24px;
 }
 
+.neo-learn-grid > div {
+  padding-top: 16px;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
 .neo-learn-grid a {
-  font-size: 18px;
+  font-size: 17px;
+  font-weight: 600;
 }
 
 .vp-doc .neo-learn-grid p {
   margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
   color: var(--vp-c-text-2);
 }
 
-@media (min-width: 768px) {
+@media (min-width: 640px) {
   .neo-learn-grid {
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (min-width: 960px) {
+  .neo-learn-grid {
+    grid-template-columns: repeat(4, 1fr);
   }
 }

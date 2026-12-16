@@ -76,7 +76,7 @@ export const NEO_MONARCH_LANGUAGE: Monaco.languages.IMonarchLanguage = {
   defaultToken: '',
   tokenPostfix: '.neo',
 
-  controlKeywords: ['if', 'else', 'assign', 'comb', 'seq', 'case', 'match'],
+  controlKeywords: ['if', 'else', 'for', 'assign', 'comb', 'seq', 'case', 'match'],
   declarationKeywords: [
     'module',
     'enum',
@@ -91,6 +91,8 @@ export const NEO_MONARCH_LANGUAGE: Monaco.languages.IMonarchLanguage = {
     'input',
     'output',
     'logic',
+    'reg',
+    'noreset',
     'mod',
     'provides',
     'consumes',
@@ -124,6 +126,9 @@ export const NEO_MONARCH_LANGUAGE: Monaco.languages.IMonarchLanguage = {
 
       // Capitalized type / module identifiers (matching _*[A-Z][a-zA-Z0-9_]*)
       [/_*[A-Z][a-zA-Z0-9_]*\b/, 'type.identifier'],
+
+      // Range operators before single-dot member rules
+      [/\.\.=|\.\./, 'operator.range'],
 
       // Member calls and member fields after '.'
       [

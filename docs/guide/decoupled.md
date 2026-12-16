@@ -38,9 +38,11 @@ module Producer(t: Timing) {
 module Consumer(t: Timing) {
   consumes bus: MemBus(16, 32, t);
 } {
+  reg rdata_q(t + 1): Bits(32);
   seq t.clock {
-    bus.rdata = bus.wdata;
+    rdata_q = bus.wdata;
   }
+  assign bus.rdata = rdata_q;
 }
 ```
 
@@ -66,7 +68,7 @@ module System(t: Timing) {
 }
 ```
 
-Neo checks that both sides are the same interface with the same parameters, that their directions are compatible, and that none of the fields are already driven. Interface fields that are never assigned or connected produce a warning.
+Neo checks that both sides are the same interface with the same parameters, that their directions are compatible, and that none of the fields are already driven. Leaving any assignable interface field undriven or unconnected is a compile-time error (`undriven_interface_field`).
 
 ## Built-In `Decoupled(T, clk)` Interface
 

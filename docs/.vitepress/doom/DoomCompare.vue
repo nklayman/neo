@@ -845,7 +845,7 @@ onBeforeUnmount(() => {
 
               <div class="boot-meta">
                 <span>
-                  {{ formatCompactCount(engines[id].stats.cycles) }} / 12.5M cycles
+                  {{ formatCompactCount(engines[id].stats.cycles) }} / {{ formatCompactCount(BOOT_ESTIMATE_CYCLES) }} cycles
                   ({{ bootProgressPct(engines[id].stats.cycles) }}%)
                 </span>
                 <span>PC {{ formatPc(engines[id].stats.pc) }}</span>

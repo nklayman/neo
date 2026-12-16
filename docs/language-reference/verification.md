@@ -25,15 +25,15 @@ Neo does not check that a module computes the right result. Use simulation or fo
 - Direct or mutual recursion in struct getters, types, or modules is rejected.
 - Enums must be non-empty, have unique variant values, and fit in a 64-bit unsigned integer.
 
-### 3. Array & Bit-Select Bounds
+### 3. Array, Bit-Select & Generate-Loop Bounds
 
-- Static array indexing `arr[i]` verifies `0 <= i < len` for all valid parameters.
-- Dynamic `arr.select(idx)` verifies `len >= 1` and that `idx` has width `clog2(len)`.
+- Static array indexing `arr[i]` verifies `0 <= i < len` for all valid parameters and loop bounds.
+- Dynamic `arr.select(idx)` and `arr.write(idx, val)` verify `len >= 1` and that `idx` has width `clog2(len)`.
 - Bit selections `x{hi:lo}` verify all indices lie within `[0, width - 1]`.
 
 ### 4. Single Assignment & Latch Prevention
 
-- Each hardware location (whole signal, struct field, tuple element, array element, or bit slice) may be assigned at most once. For parameterized array indices and bit slices, Neo verifies that multiple assignments are disjoint.
+- Each hardware location (whole signal, struct field, tuple element, array element, or bit slice) may be assigned at most once. For parameterized array indices, bit slices, and `for` generate loops, Neo verifies via Z3 that assignments across branches and distinct loop iterations (`i < i'`) are disjoint (`multi_assignment`, reporting concrete counterexamples when they collide).
 - Inside `comb` blocks, every branch of an `if`, `case`, or `match` must assign exactly the same set of targets, an `if` that assigns anything must have an `else`, and a signal can't be read before it is assigned later in the same block.
 - Inside `seq` blocks, `else` is optional (unassigned registers hold their previous value). A `logic` declared inside `seq` is a combinational temporary and requires complete assignment in every branch. Branches that write the same register must cover the same locations.
 - `assign`, `comb`, and `seq` blocks can't be nested inside one another.
@@ -48,26 +48,26 @@ Neo does not check that a module computes the right result. Use simulation or fo
 - Different timing and clock parameters are different clocks unless a `where` clause relates them (`where tb.clock == ta.clock`). These clauses are checked at every instantiation.
 - Generated clock and reset port names (`clk`, `t_clk`, `clk_rst`) must not collide with the module's ports.
 
-### 5a. Registers & Resets
+### 6. Registers & Resets
 
 - Only registers (`reg`, `output reg`) are assigned in `seq`, and registers are only assigned in `seq` on their own clock.
-- A register whose type holds state (an enum, or a union with no `@reset` variant) or whose value reaches an `if`/`?:`/`case`/`match` decision or hardware address, including through a module connection, must have a reset value or `noreset`.
+- A register whose type holds state (an enum, or a union with no `@reset` variant) or whose value reaches an `if`/`?:`/`case`/`match` decision, dynamic address/mask, or gated clock enable, including through a module connection, must have a reset value or `noreset`.
 - Reset values must be constants of the register's type; resets are only declared on `@top` clocks, and `where clk.hasReset` is checked at every instantiation.
 
 See [Registers & Resets](/language-reference/registers-and-resets) for the exact rules and their known gaps.
 
-### 6. `match` and `case` Exhaustiveness
+### 7. `match` and `case` Exhaustiveness
 
 - `match` on a `union` or `Option(T)` requires every variant to be covered unless a `_` wildcard is present, rejects duplicate variant arms and multiple wildcards, and checks that payload-less variants don't bind a payload variable.
 - `case` on an `Enum`, `Bits(w)`, or `Int(w)` checks full coverage (all enum variants, or all `2^w` values when `w <= 8`; wider or parameterized widths require `_`).
 - [Masked cases](/guide/logic-values#masked-cases) require constant, disjoint patterns and a final wildcard. Exact values are checked against every mask.
 - In ordinary cases, duplicate patterns, unreachable `_` arms (when all values are already covered), and `_` arms placed before the final arm produce warnings.
 
-### 7. Complete drivers
+### 8. Complete drivers
 
 [Complete assignment](/guide/modules#complete-assignments) is mandatory. A wholly missing driver reports an `undriven_*` error. Missing fields, elements or bits report `incomplete_assignment` with an uncovered path when available. Zero-width values need no driver. There is no warning flag that permits partial assignments.
 
-### 8. Interfaces & Visibility
+### 9. Interfaces & Visibility
 
 - `connect(a, b)` checks that both sides are the same interface with the same parameter values, have compatible directions, are in the same clock domain, and haven't already been driven.
 - Imports enforce `pub` visibility, check that imported names exist, reject duplicate declarations, and forbid circular file imports.

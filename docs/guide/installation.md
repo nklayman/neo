@@ -138,9 +138,11 @@ neo build src/main.neo --format rohd-stub --out build/design.rohd.dart
 Compile and run a Neo design natively using `neo-sim` (compiled binaries are cached by source hash in `<temp>/neo-sim-cache`):
 
 ```bash
-neo sim [path] [--top <module>] [--cycles <n>] [--reset-cycles <n>] [--wave <out.neowave>] [--vcd <out.vcd>] [--interactive]
+neo sim [path] [--top <module>] [--cycles <n>] [--reset-cycles <n>] [--clock <clk>] [--cxx <compiler>] [--wave <out.neowave>] [--vcd <out.vcd>] [--interactive]
 ```
 
+- `--clock <clk>`: Clock domain to step in batch mode (defaults to the first clock domain).
+- `--cxx <compiler>`: C++20 compiler to invoke (defaults to `clang++`, falling back to `c++`).
 - Without `--wave` or `--vcd`, `neo sim` prints a decoded typed waveform table directly to `stdout`.
 - With `--interactive`, `neo sim` starts an NDJSON stdin/stdout interactive session (`info`, `set`, `step`, `reset`, `goto` time-travel, `export`, `quit`) used by the VS Code live debugger.
 
@@ -167,17 +169,28 @@ Use `neo test [path] --tb <source.sv> [--tb <more.sv>] [--bench <root>] [--top <
 
 ### `neo lsp`
 
-Start Neo's language server (over stdio) for editor integration:
+Start Neo's language server over stdio (`--stdio` is also accepted for LSP client compatibility):
 
 ```bash
-neo lsp
+neo lsp [--stdio]
 ```
 
-The VS Code extension starts `neo lsp` automatically and also ships with a built-in `.neowave` typed waveform viewer, live interactive simulation debugger (**Neo: Start Interactive Simulation**), and live inline signal value overlays inside `.neo` editors. Any editor with LSP support can use `neo lsp` directly. It provides:
+Any editor with LSP support can run `neo lsp`. It provides:
 
 - Live errors and warnings as you type, with links to related declarations or constraints
-- Hover information for types, timings, and declarations
-- Go to definition
-- Find all references
-- Document outline
+- Hover information for types, timings, reset defaults, and declarations
+- Go to definition, find all references, and document highlights
+- Rename symbol across files
+- Hierarchical document symbols and workspace symbol search
+- Inlay hints for inferred types and timings
 - Context-aware completions and signature help for vector and collection methods. Register arrays offer `write(idx, value)` for use in `seq`. The checker suggests `select` or `write` if a hardware address appears in brackets.
+
+### VS Code Extension
+
+The extension in `vscode-extension/` (`neo-tooling`) bundles syntax highlighting, automatic `neo lsp` integration, a custom `.neowave` waveform viewer, live interactive simulation (**Neo: Start Interactive Simulation**), and inline signal value overlays inside `.neo` editors (**Neo: Clear Inline Simulation Values**, **Neo: Restart Language Server**).
+
+Key extension settings:
+
+- `neoTooling.binaryPath`: Path to the `neo` executable (defaults to `"neo"` on `PATH`).
+- `neoTooling.options`: Initialization options object, e.g. `{"z3TimeoutMs": 5000, "z3Rlimit": 100000, "inlayHints": true}`.
+- `neoTooling.enable` / `neoTooling.trace.server`: Enablement and JSON-RPC trace verbosity.

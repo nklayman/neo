@@ -1,15 +1,15 @@
 # Language Reference
 
-The **Language Design** section explains Neo's core concepts, static checks, and output formats:
+The **Language Design** section explains Neo's compilation model, type system, control flow, timing and reset semantics, static checks, and code generation:
 
-- [Compilation Overview](/language-reference/compilation): How Neo validates parameterized designs and compiles them to hardware.
-- [Type System](/language-reference/type-system): Compile-time parameter types (`UInt`, `Bool`, `LogicType`, `Timing`, `Clock`) and hardware logic types.
-- [Static Validation](/language-reference/verification): The compile-time checks Neo runs for widths, bounds, assignments, timing, and exhaustiveness.
-- [Code Generation](/language-reference/code-generation): Specialization, bit packing, and output formats (SystemVerilog, FIRRTL, Dyno-IR, JSON IR, layout JSON and ROHD stubs).
-- [Timing & Clock Domains](/language-reference/timing): Cycle-accurate timing rules and static clock-domain crossing (CDC) checks.
-- [Registers & Resets](/language-reference/registers-and-resets) covers assignment, reset requirements and control flow across module boundaries.
-- [Memory & External Modules](/language-reference/hardware-modules) describes typed memory ports and linking external SystemVerilog.
-- [Clocked Properties](/language-reference/verification#clocked-properties) explains assertions, assumptions and coverage.
+- [Compilation Overview](/language-reference/compilation): How Neo validates parameterized designs and compiles them to hardware and native simulation.
+- [Type System](/language-reference/type-system): Compile-time parameter types (`UInt`, `Bool`, `LogicType`, `Timing`, `Clock`, `Range`) and hardware logic types.
+- [Control Flow & Generate Loops](/language-reference/control-flow): `assign`, `comb`, and `seq` blocks, conditionals, `case`/`match` patterns, `for` loops, and operator precedence.
+- [Timing & Clock Domains](/language-reference/timing): Cycle-accurate timing rules, gated clocks, and static clock-domain crossing (CDC) checks.
+- [Registers & Resets](/language-reference/registers-and-resets): Register declarations, clock-bound resets, `@reset` union defaults, and control-reset analysis.
+- [Static Validation](/language-reference/verification): Complete list of compile-time Z3 and structural checks, plus clocked properties (`assert`, `assume`, `cover`).
+- [Memory & External Modules](/language-reference/hardware-modules): Typed `memory` ports and linking `external` SystemVerilog modules.
+- [Code Generation](/language-reference/code-generation): Specialization, bit packing, and output formats (SystemVerilog, FIRRTL, Dyno-IR, C++20 `neo-sim`, Rust `neo-test`, Hardware IR, signal layout, and ROHD stubs).
 
 The **Logic Types Reference** documents exact bit layouts, operators, and methods for every hardware type:
 

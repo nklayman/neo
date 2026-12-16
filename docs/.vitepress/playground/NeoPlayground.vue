@@ -22,13 +22,16 @@ import {
   registerNeoLspProviders,
 } from './lspClient'
 
+const props = withDefaults(defineProps<{ standalone?: boolean }>(), {
+  standalone: false,
+})
+
 const ACTIVE_DOC_URI = 'file:///playground/main.neo'
 const COMPILE_DEBOUNCE_MS = 180
 
 const { isDark } = useData()
 
-// Long enough to show the language, short enough to fit the pane
-const selectedExampleId = ref<string>('tagged-union')
+const selectedExampleId = ref<string>('alu-pipeline')
 const selectedFormat = ref<OutputFormat>('sv')
 
 const currentExample = computed(
@@ -419,9 +422,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="neo-playground-section" aria-labelledby="neo-playground-heading">
+  <section
+    class="neo-playground-section"
+    :class="{ 'is-standalone': props.standalone }"
+    :aria-labelledby="props.standalone ? undefined : 'neo-playground-heading'"
+    :aria-label="props.standalone ? 'Neo interactive playground' : undefined"
+  >
     <div class="neo-pg-container">
-    <div class="neo-pg-intro">
+    <div v-if="!props.standalone" class="neo-pg-intro">
       <h2 id="neo-playground-heading" class="neo-pg-heading">
         Try Neo in your browser
       </h2>
@@ -432,7 +440,7 @@ onBeforeUnmount(() => {
       </p>
     </div>
 
-    <div class="neo-playground-card neo-wide">
+    <div class="neo-playground-card" :class="{ 'neo-wide': !props.standalone }">
       <!-- Gentle prompt if user edits before enabling live compilation -->
       <div
         v-if="isEdited && wasmStatus === 'idle'"
@@ -623,9 +631,18 @@ onBeforeUnmount(() => {
   padding: 0 24px;
 }
 
+.neo-playground-section.is-standalone {
+  margin: 24px 0 32px;
+  padding: 0;
+}
+
 .neo-pg-container {
   margin: 0 auto;
   max-width: 1152px;
+}
+
+.neo-playground-section.is-standalone .neo-pg-container {
+  max-width: none;
 }
 
 .neo-pg-intro {
@@ -885,6 +902,10 @@ onBeforeUnmount(() => {
 @media (min-width: 900px) {
   .neo-pg-editor-wrap {
     height: 480px;
+  }
+
+  .neo-playground-section.is-standalone .neo-pg-editor-wrap {
+    height: clamp(480px, calc(100vh - 260px), 760px);
   }
 }
 

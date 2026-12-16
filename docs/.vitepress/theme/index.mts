@@ -18,7 +18,6 @@ const Layout = defineComponent({
             ? h('p', { class: 'neo-hero-details' }, frontmatter.value.heroDetails)
             : null,
         'home-hero-image': () => h(HeroCode),
-        'home-features-after': () => h(NeoPlayground),
       })
   },
 })
@@ -27,6 +26,7 @@ export default {
   extends: DefaultTheme,
   Layout,
   enhanceApp({ app }: { app: { component: (name: string, comp: unknown) => void } }) {
+    app.component('NeoPlayground', NeoPlayground)
     app.component('NeoSimShowcase', NeoSimShowcase)
     app.component('DoomCompare', DoomCompare)
   },

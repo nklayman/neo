@@ -10,23 +10,23 @@ hero:
       text: Get started
       link: /guide/
     - theme: alt
-      text: Try it in your browser
-      link: "#neo-playground-heading"
+      text: Try Playground
+      link: /playground
 
-heroDetails: Neo checks pipeline timing, clock domains, and resets as you type, and checks parameterized modules for every value their parameters can take. It compiles to readable SystemVerilog, so it fits the tools you already use.
+heroDetails: Neo checks pipeline timing, clock domains, resets, and parameterized modules for every allowed value as you type—then compiles to readable SystemVerilog, FIRRTL, Dyno-IR, or a native C++20 simulator.
 
 features:
   - title: Checked for every parameter
     details: Neo checks a module against every allowed parameter value, not just the ones you instantiate. Width mismatches and out-of-bounds slices are reported in the module itself.
     link: /guide/parameterization
-    linkText: Parameterization
+    linkText: Parameterization & loops
   - title: Timing in the type system
     details: Every signal declares the cycle it is valid on. Mixing values from different pipeline stages is a compile error.
-    link: /language-reference/timing
-    linkText: Timing
+    link: /guide/timing-and-clocks
+    linkText: Timing & clock domains
   - title: Clock-domain safety
     details: Every signal belongs to a clock. Reading it from logic on another clock is a compile error, not a bug you find in silicon.
-    link: /language-reference/timing#catching-clock-domain-crossings
+    link: /guide/timing-and-clocks#clock-domain-safety
     linkText: Clock domains
   - title: Safe ready/valid handshakes
     details: The built-in <code>Decoupled</code> interface won't let you read data without checking that it's valid, or forget to drive <code>ready</code>.
@@ -51,7 +51,9 @@ Rules about resets, handshakes, and clock domains usually live in comments and c
 
 ### A multi-driver bug in a generate loop
 
-This bank swizzle works for every power of two, so typical tests pass. When `n` is a multiple of 3, two iterations drive the same output. Neo checks the loop for all `n` and reports a pair that collides.
+This bank swizzle passes for every power of two, so typical tests miss it. When `n` is a multiple of 3, two loop iterations drive the same output; Neo checks every valid `n` and reports a colliding pair.
+
+<p class="neo-catch-link"><a href="/guide/parameterization#generate-loops-for">Generate loops &amp; symbolic bounds →</a></p>
 
 ```neo
 module BankSwizzle(T: LogicType, n: UInt, t: Timing)
@@ -82,7 +84,9 @@ error[multi_assignment]: Signal `out[3 * i % n]` may be assigned by multiple ite
 
 ### An unreset control register
 
-If `full` powers up as `1`, this skid buffer sends garbage downstream. Neo requires a reset for `full` because it controls an `if`. It leaves `data` alone, so you don't pay for reset fanout on a wide bus.
+If `full` powers up as `1`, this skid buffer sends garbage downstream. Neo requires a reset on `full` because it controls an `if`, while leaving `data` alone so you don't pay for reset fanout on a wide bus.
+
+<p class="neo-catch-link"><a href="/guide/registers-and-resets">Registers &amp; resets →</a></p>
 
 ```neo
 module SkidBuf(T: LogicType, clk: Clock) {
@@ -123,7 +127,9 @@ error[unreset_control_register]: `full` controls the `if` condition on line 9, b
 
 ### A forgotten handshake signal
 
-When `a` has data, this arbiter never drives `b.ready`, so `b` can't tell whether its request was accepted. Neo requires every branch of a `comb` block to drive the same signals.
+When `a` has data, this arbiter never drives `b.ready`, so `b` can't tell whether its request was accepted. Neo enforces latch-free completeness by requiring every `comb` branch to drive the same signals.
+
+<p class="neo-catch-link"><a href="/guide/decoupled">Interfaces &amp; Decoupled →</a></p>
 
 ```neo
 module Arbiter(T: LogicType, clk: Clock) {
@@ -168,7 +174,9 @@ note: `b.ready` is assigned in another arm here
 
 ### An accidental clock-domain crossing
 
-`count` is updated on `fast` and read on `slow` without a synchronizer, which risks metastability and torn reads. Neo tracks the clock domain of every register and rejects the read.
+`count` is updated on `fast` and read on `slow` without a synchronizer, risking metastability and torn reads. Neo tracks the clock domain of every signal and register and rejects the cross-domain read.
+
+<p class="neo-catch-link"><a href="/guide/timing-and-clocks#clock-domain-safety">Timing &amp; clock domains →</a></p>
 
 ```neo
 module EventCounter(fast: Clock, slow: Clock) {
@@ -203,7 +211,7 @@ error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `
 
 ## Fast native simulation, with typed waveforms
 
-Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at compile time, `neo-sim` compiles designs directly to standalone C++20 headers—coalescing gated clock domains, hoisting resets, caching state-only combinational logic, sinking idle logic under runtime guards, folding clocked assertions, compressing sparse bitmask loops, unpacking array registers, fusing verified feed-forward pipelines, and skipping idle `Option(T)` lanes. Pair it with type-safe Rust tests (`neo-test`) and interactive VS Code waveforms that keep enum names, struct fields, and union variants intact. [Read the simulation and testing guide](/guide/simulation-and-testing).
+Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at compile time, `neo-sim` compiles designs directly to standalone C++20 headers without Verilator's convergence loops or bit-flattening overhead. Pair it with type-safe Rust unit tests (`neo-test`) and interactive VS Code waveforms that preserve enum names, struct fields, and union variants. [Read the simulation and testing guide](/guide/simulation-and-testing).
 
 <div class="neo-sim-stats">
 <div class="neo-sim-stat">
@@ -231,45 +239,63 @@ Record `.neowave` or `.vcd` traces, step forward and backward in VS Code, and vi
 | Out-of-order CPU (8 ROB slots, GCC 13) | 3.13 Mcyc/s | **47.6 Mcyc/s** | **15.2×** | **8.2×** (0.70 s vs 5.76 s) |
 | Out-of-order CPU (16 ROB slots, Clang 22) | 2.04 Mcyc/s | **49.8 Mcyc/s** | **24.4×** | **8.6×** (0.87 s vs 7.46 s) |
 | Out-of-order CPU (32 ROB slots, GCC 13) | 0.96 Mcyc/s | **45.8 Mcyc/s** | **47.8×** | **19.6×** (0.70 s vs 13.74 s) |
-| 2-stage ALU pipeline (`alu_pipeline.neo`) | 29.9 Mcyc/s | **157.3 Mcyc/s** | **5.3×** | **57×** (0.08 s vs 4.59 s) |
-| 8-stage fused pipeline (`OpenLoopVectorized`) | 33.5 Mcyc/s | **2019.2 Mcyc/s** | **60.3×** | **56×** (0.08 s vs 4.58 s) |
+| 8-stage fused pipeline (vectorized batch) | 33.5 Mcyc/s | **2019.2 Mcyc/s** | **60.3×** | **56×** (0.08 s vs 4.58 s) |
 | 8-stage gated pipeline (10% bursty) | 34.0 Mcyc/s | **1702.2 Mcyc/s** | **50.0×** | **58×** (0.08 s vs 4.69 s) |
-| 16-stage `Option` pipeline (10% bursty) | 30.2 Mcyc/s | **1168.5 Mcyc/s** | **38.7×** | **19.4×** (0.25 s vs 4.85 s) |
 
 <div class="neo-sim-footnote">
 
-Medians of 9 rotating-order trials compiled with identical `-O3 -std=c++20 -march=native -DNDEBUG` flags and verified cycle-by-cycle against Icarus or Verilator. See the [processor benchmarks](/guide/processor#benchmark-simulation-speed) for the full ROB 4–32 tables and reproduction commands, or [play Doom live in your browser](/doom) running on the exact same Neo RV32IM out-of-order CPU compiled with `neo-sim` vs Verilator side by side.
+Medians of 9 rotating-order trials compiled with identical `-O3 -std=c++20 -march=native -DNDEBUG` flags and verified cycle-by-cycle against Icarus or Verilator. See the [processor benchmarks](/guide/processor#benchmark-simulation-speed) for the full ROB 4–32 tables, 2-stage ALU pipeline (5.3×), 16-stage `Option` pipeline (38.7×), and reproduction commands.
 
 </div>
 
-Click a cycle below to inspect typed waveforms and inline values, just as they appear in Neo's VS Code extension.
+<div class="neo-doom-callout">
+  <div class="neo-doom-callout-text">
+    <p class="neo-doom-callout-title">Play Doom live on Neo RTL in your browser</p>
+    <p class="neo-doom-callout-body">Watch Neo's synthesizable RV32IM out-of-order CPU run real Doom in parallel Web Workers—<code>neo-sim</code> (~25 KB WASM) side by side against Verilator (~132 KB WASM).</p>
+  </div>
+  <div class="neo-doom-callout-actions">
+    <a class="neo-btn-brand" href="/doom">Launch Doom Demo</a>
+    <a class="neo-callout-link" href="/guide/riscv-cpu">RV32IM CPU architecture →</a>
+  </div>
+</div>
+
+### Inspect typed waveforms, not raw bitstrings
+
+Click any cycle below to inspect decoded structs, enums, tagged unions, and inline source values just as they appear in Neo's VS Code extension.
 
 <div class="neo-wide neo-sim">
 <NeoSimShowcase />
 </div>
 
-## Learn more
+## Explore Neo
 
 <div class="neo-learn-grid">
 <div>
 
+[Browser Playground](/playground)
+
+Edit Neo live with Z3 validation, LSP autocomplete, and SystemVerilog, FIRRTL, Dyno-IR, and HW-IR output.
+
+</div>
+<div>
+
 [Guide](/guide/)
 
-Install Neo and learn the language one feature at a time.
+Install Neo and learn modules, timing, resets, parameterization, and simulation step by step.
 
 </div>
 <div>
 
 [Comparison with other HDLs](/guide/comparison)
 
-How Neo relates to SystemVerilog, Chisel, ROHD, and Filament.
+How Neo compares to SystemVerilog, Chisel, SpinalHDL, ROHD, and Filament.
 
 </div>
 <div>
 
-[Language reference](/language-reference/)
+[Language Reference](/language-reference/)
 
-Exact rules, bit layouts, and the complete list of checks.
+Exact syntax, bit layouts, static checks, and code generation backends.
 
 </div>
 </div>

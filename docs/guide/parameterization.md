@@ -11,7 +11,8 @@ Declarations accept the following compile-time parameter types:
 | `UInt` | Non-negative integer (`>= 0`) | Widths, lengths, zero-based indices (`Bits(w)`, `Array(T, n)`, `0#0`) |
 | `Bool` | Compile-time boolean (`true` / `false`) | Conditional hardware generation (`if use_reg { ... } else { ... }`) |
 | `LogicType` | First-class hardware type value | Generic data containers, FIFOs, arbiters, pipelines |
-| `Timing` | A cycle timing chosen by the caller (see [Timing](/language-reference/timing)) | Reusable cycle-accurate pipeline stages |
+| `Timing` | A cycle timing chosen by the caller (see [Timing](/guide/timing-and-clocks)) | Reusable cycle-accurate pipeline stages |
+| `Clock` | A clock domain chosen by the caller | Multi-clock designs, `Dynamic(clk)`, `Decoupled(T, clk)` |
 
 ### `UInt` and `where` Constraints
 
@@ -33,7 +34,7 @@ where len >= 1 {
 
 `Bool` supports `true`, `false`, `!`, `&&`, `||`, `^`, `==`, `!=`, and `.toBits()` (a constant `Bits(1)`). Comparing two `UInt` values also produces a `Bool`.
 
-An `if` on a compile-time `Bool` chooses which hardware to generate; only the selected branch is emitted. Neo still checks both branches, and inside each one it knows whether the condition is true or false:
+An `if` on a compile-time `Bool` chooses which hardware to generate, both inside expressions and at module top level (for example, `if clk.hasReset { ... }`); only the selected branch is emitted. Neo still checks both branches, and inside each one it knows whether the condition is true or false:
 
 ```neo
 module OptionalInvert(invert: Bool, w: UInt, t: Timing) {
@@ -109,7 +110,31 @@ comb {
 }
 ```
 
-Logic functions can also be passed to [`Array.map`](/guide/arrays-and-tuples#functional-mapping-map-fn).
+Logic functions can also be passed to [`Array.map`](/guide/arrays-and-tuples#functional-mapping-map-fn) and other array operations (`mapIndexed`, `reduce`, `fold`).
+
+## Generate Loops (`for`)
+
+Use `for i in start..end { ... }` (half-open) or `for i in start..=end { ... }` (inclusive) to replicate wiring, submodules, or register updates across a compile-time `UInt` range. Generate loops work at module top level as well as inside `assign`, `comb`, and `seq` blocks:
+
+```neo
+module ReverseArray(T: LogicType, n: UInt, t: Timing)
+where n >= 1 {
+  input inp(t): Array(T, n);
+  output out(t): Array(T, n);
+} {
+  for i in 0..n {
+    assign out[n - 1 - i] = inp[i];
+  }
+}
+```
+
+Neo verifies every generate loop symbolically using Z3 for **all** allowed parameter values:
+
+- **Bounds**: Every array index and bit slice stays in bounds across `start..end`.
+- **Single assignment across iterations**: If two distinct iterations `i` and `i'` can write the same array element or bit slice for *any* valid parameter configuration (like `assign out[(i * 3) % n] = inp[i]` when `n = 3`), Neo rejects the loop with `multi_assignment` and reports a concrete colliding `(n, i, i')` counterexample.
+- **Complete coverage**: If a loop leaves any element of an output or array undriven, Neo reports an incomplete assignment error.
+
+See [Control Flow & Generate Loops](/language-reference/control-flow#generate-loops-for) for exact scoping rules.
 
 ## How Parameters Are Compiled
 

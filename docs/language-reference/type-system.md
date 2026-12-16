@@ -2,7 +2,7 @@
 
 Neo has a two-level type system:
 
-1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Bool`, `LogicType`, `Timing`, `Clock`, lambdas, and logic functions.
+1. **Compile-time types** describe parameters and other values that exist only while compiling: `UInt`, `Bool`, `LogicType`, `Timing`, `Clock`, `Range`, lambdas, and logic functions.
 2. **Logic types** describe the signals in your circuit: `Bits(w)`, `Int(w)`, enums, structs, unions, `Option(T)`, `Tuple(...)`, and `Array(T, len)`. A logic type is itself a compile-time value of type `LogicType`.
 
 ## Compile-Time Types
@@ -44,7 +44,19 @@ A cycle timing (`Constant`, `SingleCycle`, or `Dynamic`). Supports `t + n` (`Tim
 
 ### `Clock`
 
-A clock domain. Clocks come from `clk: Clock` parameters and from timings (`t.clock`), and are used by `seq clk { ... }`, `Timing(clk)`, `Dynamic(clk)`, and `Decoupled(T, clk)`. Clocks support `==` and `!=` (producing a `Bool`), so they can be related in `where` clauses. A `Clock` is not a logic type: it can't be stored in a signal or used in an expression. See [Timing & Clock Domains](/language-reference/timing#clocks).
+A clock domain. Clocks come from `clk: Clock` parameters, timings (`t.clock`), and gated clocks (`c.gate(en)`). Clocks are used by `seq clk { ... }`, `Timing(clk)`, `Dynamic(clk)`, and `Decoupled(T, clk)`.
+
+- `c.hasReset`: evaluates to a compile-time `Bool` indicating whether the clock has a reset attached at `@top`.
+- `c.gate(en)`: derives a gated clock enabled by the 1-bit signal `en` on `c`.
+- Clocks support `==` and `!=` (producing a `Bool`), so they can be related in `where` clauses. A `Clock` is not a logic type: it can't be stored in a signal or used in an expression. See [Timing & Clock Domains](/language-reference/timing#clocks).
+
+### `Range`
+
+Compile-time integer ranges over `UInt` bounds used by `for` generate loops:
+
+- `start..end`: half-open range covering `start <= i < end` (empty when `start >= end`).
+- `start..=end`: inclusive range covering `start <= i <= end`.
+- Arithmetic binds tighter than `..` / `..=`, so `0..n + 1` parses as `0..(n + 1)`. See [Control Flow & Generate Loops](/language-reference/control-flow#generate-loops-for).
 
 ### Interfaces, Modules, and Functions
 

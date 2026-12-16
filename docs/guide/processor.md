@@ -2,6 +2,9 @@
 
 The project in `examples/advanced/processor` demonstrates a 32-bit core with a small custom instruction set. It dispatches one instruction per cycle, issues up to two ready instructions and retires in program order. The example focuses on dependencies, speculation and recovery. It has no exceptions, caches, interrupts or virtual memory.
 
+> [!TIP]
+> Looking for a full RISC-V core? Neo also includes a synthesizable **RV32IM out-of-order CPU** in `examples/advanced/riscv_cpu` that boots Doom—see the [RV32IM CPU & Doom guide](/guide/riscv-cpu) or [play it live in your browser](/doom).
+
 ## Running the example
 
 Run these commands from the repository root with Neo and Icarus Verilog on your path.
@@ -144,58 +147,10 @@ Bits 31 through 29 select the opcode, 28 through 24 name the destination, 23 thr
 | 6 | BEQ | Jump to PC + immediate if A equals B |
 | 7 | NOP | Advance the PC |
 
-## Operations
+The core uses vector and array operations (`popCount`, `firstOne`, `priorityEncode`, `oneHot`, `selectOneHot`, `sdiv`, `srem`) documented in [Bits and Int](/guide/bits-and-int) and [Arrays & Tuples](/guide/arrays-and-tuples), and decodes a fixed 3-bit opcode field (for pattern matching with ignored bits, see [Masked cases](/guide/logic-values#masked-cases)).
 
-Use [fixed indices and explicit decoded ports](/guide/arrays-and-tuples#decoded-register-writes) to distinguish elaboration from hardware selection. The following operations are expressions and leave their inputs unchanged.
+## Memory and assertions in this core
 
-| Expression | Hardware semantics |
-| --- | --- |
-| `x.popCount()` | Population count as `Int(clog2(w + 1))` |
-| `x.firstOne()` | Isolate the lowest set bit, or return zero |
-| `x.priorityEncode()` | Lowest set index as `Option(Bits(clog2(w)))`, or `.Invalid` on zero |
-| `i.oneHot(n)` | Decode a `clog2(n)`-bit index, zero for an unused code |
-| `x.selectBit(i)`, `x.selectSlice(i, n)` | Select from low bit `i`, padding past the high end with zeros. Index width is `clog2(w)` |
-| `x.truncate(n)` | Keep the low `n` bits, preserving Bits or Int |
-| `a.wideAdd(b)`, `a.fullMul(b)` | Unsigned equal-width integer operations returning `w + 1` or `2 * w` bits |
-| `a.sdiv(b)`, `a.srem(b)` | Signed division toward zero and signed remainder at the original width. Guard runtime zero divisors |
-| `xs.selectOneHot(mask)` | Bitwise OR of the selected elements, zero for an empty mask. Multiple bits do not imply priority |
-| `xs.zip(ys)` | Pair corresponding elements of equal-length arrays in tuples |
-| `xs.mapIndexed(f)` | Apply a logic function to each index and element. The first argument is `Bits(clog2(len))` |
-| `xs.reduce(f)` | Combine adjacent pairs in a balanced tree. Requires a nonempty array |
-| `xs.fold(init, f)` | Apply `f(accumulator, element)` from element zero upward. An empty array returns `init` |
-
-All three higher-order operations use binary logic functions with an output and no captured writes. Use a reduction for associative operators. A fold creates a dependency chain. See the [array reference](/language-reference/logic-types/collections#indexed-mapping-reduction-and-folding) for function signatures and empty-array behavior.
-
-## Masked instruction decode
-
-The core uses an exact three-bit opcode. For instruction formats with ignored fields, [masked cases](/guide/logic-values#masked-cases) can decode a wider pattern. Inside a `case` pattern, `?` ignores a bit. Patterns must have the scrutinee width and fit in 128 bits. Every pattern in a masked case must be constant and disjoint, including ordinary exact values. End with a wildcard. Hardware values remain two-state.
-
-```neo
-assign kind = case opcode {
-  "0??1" => 1#2,
-  "1?0?" => 2#2,
-  _ => 0#2,
-};
-```
-
-## Memory and external modules
-
-`src/memory.neo` declares a typed RAM with an entire module body of `memory(clk, depth, sync_read, 0);`. Omit the last argument for uninitialized storage. The optional constant initializes every word once. Reset does not clear memory.
-
-The five ports use `Dynamic(clk)` and arrays of Bits. Each read port has a `clog2(depth)`-bit address in `raddr` and a byte-aligned word in `rdata`. Each write port has `waddr`, `wdata` and one `wmask` bit per byte, low bit first. Enabled bytes write on the rising edge. The highest numbered port wins a collision on the same byte. Synchronous reads return the pre-write value at the edge. Asynchronous reads follow the current word. Invalid addresses read zero and ignore writes.
-
-For a complete [external module and testbench](/language-reference/hardware-modules#external-modules), see the module reference. For fixed-layout vendor IP, declare a child module with an ordinary port list and the sole statement `external();`. Pass clock arguments such as `external(clk);` to request physical clock ports. Only timing and clock parameters are supported. Supply the corresponding SystemVerilog module when compiling the design. Use another `--tb` argument to include its simulation model.
-
-## Clocked checks and backend support
-
-```neo
-seq clk {
-  assert(count <= 8#4, "ROB overflow");
-  assume(valid, "input protocol");
-  cover(full, "buffer filled");
-}
-```
-
-These statements sample a one-bit condition at the rising edge under their surrounding guards and are disabled during reset. A failed assertion stops simulation with a source location. Assumptions and coverage use the simulator's SystemVerilog support. Define `SYNTHESIS` to omit these checks.
-
-Memory, external modules and clocked properties require SystemVerilog for hardware output. FIRRTL and Dyno report an error for these features. Concrete IR version 4 retains the implementation and properties. The [layout format](/language-reference/code-generation#signal-layout-format-layout) reports packed leaf offsets from the least significant bit, including overlapping union payloads.
+- **`src/memory.neo`** wraps Neo's built-in `memory(clk, depth, sync_read, 0)` primitive in a reusable `Ram` module with byte write masks (`wmask`) and separate read/write port counts. See [Memory & External Modules](/language-reference/hardware-modules#memory).
+- **`seq clk { assert(count <= Depth.toInt(clog2(Depth + 1)), "ROB overflow"); }`** checks ROB bounds on every rising edge outside reset. See [Clocked properties](/language-reference/verification#clocked-properties).
+- Because `memory` and clocked properties require SystemVerilog (or `neo-sim`), FIRRTL and Dyno reject this project, while `--format ir` (v4) and `--format layout` preserve implementation metadata and packed bit offsets (see [Code Generation](/language-reference/code-generation)).

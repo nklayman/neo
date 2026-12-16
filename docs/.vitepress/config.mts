@@ -20,10 +20,16 @@ export default defineConfig({
   },
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
+    search: {
+      provider: 'local'
+    },
+    outline: {
+      level: [2, 3]
+    },
     nav: [
-      { text: 'Home', link: '/' },
       { text: 'Guide', link: '/guide/', activeMatch: '/guide/' },
       { text: 'Language Reference', link: '/language-reference/', activeMatch: '/language-reference/' },
+      { text: 'Playground', link: '/playground' },
       { text: 'Doom Demo', link: '/doom' },
     ],
 
@@ -34,7 +40,6 @@ export default defineConfig({
           items: [
             { text: 'Introduction', link: '/guide/' },
             { text: 'Installation & CLI', link: '/guide/installation' },
-            { text: 'Simulation, Waveforms & Rust Testing', link: '/guide/simulation-and-testing' },
             { text: 'Comparison With Other HDLs', link: '/guide/comparison' },
           ]
         },
@@ -44,14 +49,28 @@ export default defineConfig({
             { text: 'Modules', link: '/guide/modules' },
             { text: 'Logic Values & Control Flow', link: '/guide/logic-values' },
             { text: 'Bits and Int', link: '/guide/bits-and-int' },
+            { text: 'Timing & Clock Domains', link: '/guide/timing-and-clocks' },
+            { text: 'Registers & Resets', link: '/guide/registers-and-resets' },
             { text: 'Enums', link: '/guide/enums' },
             { text: 'Structs', link: '/guide/structs' },
             { text: 'Unions & Option', link: '/guide/unions' },
             { text: 'Arrays & Tuples', link: '/guide/arrays-and-tuples' },
-            { text: 'Parameterization', link: '/guide/parameterization' },
+            { text: 'Parameterization & Generate Loops', link: '/guide/parameterization' },
             { text: 'Interfaces & Decoupled', link: '/guide/decoupled' },
             { text: 'Projects & Imports', link: '/guide/projects-and-imports' },
+          ]
+        },
+        {
+          text: 'Simulation & Testing',
+          items: [
+            { text: 'Simulation, Waveforms & Rust Testing', link: '/guide/simulation-and-testing' },
+          ]
+        },
+        {
+          text: 'Case Studies & Benchmarks',
+          items: [
             { text: 'Out-of-Order Processor', link: '/guide/processor' },
+            { text: 'RV32IM CPU & Doom', link: '/guide/riscv-cpu' },
           ]
         },
       ],
@@ -59,14 +78,15 @@ export default defineConfig({
         {
           text: 'Language Design',
           items: [
-            { text: 'Introduction', link: '/language-reference/' },
+            { text: 'Overview', link: '/language-reference/' },
             { text: 'Compilation Overview', link: '/language-reference/compilation' },
             { text: 'Type System', link: '/language-reference/type-system' },
-            { text: 'Static Validation', link: '/language-reference/verification' },
-            { text: 'Code Generation', link: '/language-reference/code-generation' },
+            { text: 'Control Flow & Generate Loops', link: '/language-reference/control-flow' },
             { text: 'Timing & Clock Domains', link: '/language-reference/timing' },
             { text: 'Registers & Resets', link: '/language-reference/registers-and-resets' },
+            { text: 'Static Validation', link: '/language-reference/verification' },
             { text: 'Memory & External Modules', link: '/language-reference/hardware-modules' },
+            { text: 'Code Generation', link: '/language-reference/code-generation' },
           ]
         },
         {
