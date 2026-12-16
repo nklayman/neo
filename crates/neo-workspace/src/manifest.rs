@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::source::{SourceProvider, normalize_lexical_path};
 
 pub const MANIFEST_FILE_NAME: &str = "neo.toml";
+pub const VERSION_FILE_NAME: &str = ".neo-version";
 
 /// Checks whether `candidate` (after lexical normalization) stays within `dir`.
 /// When `allow_equal` is `false`, `candidate == dir` is rejected.
@@ -51,6 +52,7 @@ fn validate_manifest_path(
 pub struct ProjectManifest {
     pub root: Option<String>,
     pub entry: Option<String>,
+    pub neo: Option<String>,
 }
 
 /// Discovered project layout for a target file or directory.
@@ -60,6 +62,7 @@ pub struct ProjectConfig {
     pub manifest_path: Option<PathBuf>,
     pub root_dir: PathBuf,
     pub entry_file: Option<PathBuf>,
+    pub neo_version: Option<String>,
 }
 
 /// Errors that can occur while reading or parsing `neo.toml`.
@@ -121,6 +124,130 @@ fn parse_manifest_path_field(
     Ok(Some(raw.to_string()))
 }
 
+/// Validates and normalizes a Neo toolchain version pin (`major.minor.patch[-prerelease]`,
+/// with optional leading `v`/`V`), returning the normalized version without `v`.
+pub fn normalize_neo_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if without_v.is_empty()
+        || without_v.contains(char::is_whitespace)
+        || without_v.contains('/')
+        || without_v.contains('\\')
+        || without_v.contains("..")
+    {
+        return None;
+    }
+
+    let (core, pre_opt) = match without_v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_v, None),
+    };
+
+    let mut core_parts = core.split('.');
+    let major = core_parts.next().and_then(parse_ascii_u64)?;
+    let minor = core_parts.next().and_then(parse_ascii_u64)?;
+    let patch = core_parts.next().and_then(parse_ascii_u64)?;
+    if core_parts.next().is_some() {
+        return None;
+    }
+
+    match pre_opt {
+        None => Some(format!("{major}.{minor}.{patch}")),
+        Some(pre) => {
+            if pre.is_empty() {
+                return None;
+            }
+            for seg in pre.split('.') {
+                if seg.is_empty()
+                    || !seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+            }
+            Some(format!("{major}.{minor}.{patch}-{pre}"))
+        }
+    }
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Parses a `.neo-version` file, ignoring blank lines and `#` comments.
+pub fn parse_version_file(source: &str) -> Result<Option<String>, String> {
+    let mut found: Option<&str> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if found.is_some() {
+            return Err("expected a single version line in .neo-version".to_string());
+        }
+        found = Some(trimmed);
+    }
+
+    let Some(raw) = found else {
+        return Ok(None);
+    };
+    normalize_neo_version(raw)
+        .map(Some)
+        .ok_or_else(|| format!("invalid Neo version `{raw}`; expected SemVer like `0.2.0`"))
+}
+
+fn parse_project_neo_value(
+    path: &Path,
+    project_table: &toml::Table,
+) -> Result<Option<String>, ManifestError> {
+    let Some(val) = project_table.get("neo") else {
+        return Ok(None);
+    };
+    let raw = val.as_str().ok_or_else(|| ManifestError::InvalidSchema {
+        path: path.to_path_buf(),
+        message: "`project.neo` must be a string".to_string(),
+    })?;
+    if raw.trim().is_empty() {
+        return Err(ManifestError::InvalidSchema {
+            path: path.to_path_buf(),
+            message: "`project.neo` must not be empty".to_string(),
+        });
+    }
+    let normalized =
+        normalize_neo_version(raw).ok_or_else(|| ManifestError::InvalidSchema {
+            path: path.to_path_buf(),
+            message: format!(
+                "invalid `project.neo` version `{raw}`; expected SemVer like `0.2.0`"
+            ),
+        })?;
+    Ok(Some(normalized))
+}
+
+/// Extracts and validates `[project].neo` from a `neo.toml` string without failing on
+/// unrelated malformed TOML syntax (which normal workspace loading reports).
+pub fn extract_manifest_neo_version(
+    path: &Path,
+    source: &str,
+) -> Result<Option<String>, ManifestError> {
+    let Ok(table) = toml::from_str::<toml::Table>(source) else {
+        return Ok(None);
+    };
+    let Some(project_val) = table.get("project") else {
+        return Ok(None);
+    };
+    let Some(project_table) = project_val.as_table() else {
+        return Ok(None);
+    };
+    parse_project_neo_value(path, project_table)
+}
+
 impl ProjectManifest {
     /// Parses a `neo.toml` string, rejecting unknown keys, malformed TOML, and escaping paths.
     pub fn parse(path: &Path, source: &str) -> Result<Self, ManifestError> {
@@ -131,7 +258,7 @@ impl ProjectManifest {
             })?;
 
         for key in table.keys() {
-            if matches!(key.as_str(), "root" | "entry") {
+            if matches!(key.as_str(), "root" | "entry" | "neo") {
                 return Err(ManifestError::InvalidSchema {
                     path: path.to_path_buf(),
                     message: format!(
@@ -167,11 +294,11 @@ impl ProjectManifest {
                     })?;
 
             for key in project_table.keys() {
-                if !matches!(key.as_str(), "root" | "entry") {
+                if !matches!(key.as_str(), "root" | "entry" | "neo") {
                     return Err(ManifestError::InvalidSchema {
                         path: path.to_path_buf(),
                         message: format!(
-                            "unknown key `project.{key}` in manifest; supported keys are `root` and `entry`"
+                            "unknown key `project.{key}` in manifest; supported keys are `root`, `entry`, and `neo`"
                         ),
                     });
                 }
@@ -181,6 +308,7 @@ impl ProjectManifest {
                 parse_manifest_path_field(path, &manifest_dir, project_table, "root", true)?;
             manifest.entry =
                 parse_manifest_path_field(path, &manifest_dir, project_table, "entry", false)?;
+            manifest.neo = parse_project_neo_value(path, project_table)?;
         }
 
         Ok(manifest)
@@ -244,7 +372,13 @@ pub fn discover_project(
             .unwrap_or_else(|| normalize_lexical_path(&p))
     };
 
-    let (project_dir, manifest_path, validated_manifest_root, validated_manifest_entry) =
+    let (
+        project_dir,
+        manifest_path,
+        validated_manifest_root,
+        validated_manifest_entry,
+        manifest_neo_version,
+    ) =
         if let Some((manifest_dir, manifest_path)) = found_manifest {
             let text = provider
                 .read_to_string(&manifest_path)
@@ -280,9 +414,10 @@ pub fn discover_project(
                 Some(manifest_path),
                 validated_root,
                 validated_entry,
+                manifest.neo,
             )
         } else {
-            (start_dir, None, None, None)
+            (start_dir, None, None, None, None)
         };
 
     let root_dir = if let Some(override_root) = root_override {
@@ -313,5 +448,6 @@ pub fn discover_project(
         manifest_path,
         root_dir,
         entry_file,
+        neo_version: manifest_neo_version,
     })
 }

@@ -7,7 +7,7 @@ import OutputShowcase from './OutputShowcase.vue'
 import SimBenchmarks from './SimBenchmarks.vue'
 import NeoSimShowcase from './NeoSimShowcase.vue'
 
-const cliSnippet = `cargo install neo-cli
+const cliSnippet = `curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
 neo init my-project && cd my-project
 neo check && neo build`
 
@@ -299,8 +299,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
             <p class="nh-eyebrow">Get started</p>
             <h2 class="nh-title">Build hardware you can trust</h2>
             <p class="nh-qs-lead">
-              Try Neo directly in your browser with zero setup, or install the CLI and language
-              server with Cargo.
+              Try Neo directly in your browser with zero setup, or install the prebuilt CLI and
+              language server with one command.
             </p>
             <div class="nh-hero-actions">
               <a class="nh-btn nh-btn-brand" :href="withBase('/playground')">Open Playground</a>

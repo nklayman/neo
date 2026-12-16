@@ -106,6 +106,21 @@ fn cli_check_passes_on_valid_example_and_fails_on_invalid_file() {
 }
 
 #[test]
+fn cli_version_and_update_help_succeed() {
+    let (code, stdout, stderr) = run_cli_capture(&["neo", "--version"]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(stdout.starts_with("neo "), "unexpected --version:\n{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+
+    let (code, stdout, stderr) = run_cli_capture(&["neo", "update", "--help"]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(stdout.contains("--check"), "missing --check in help:\n{stdout}");
+    assert!(stdout.contains("--version"), "missing --version in help:\n{stdout}");
+    assert!(stdout.contains("--auto"), "missing --auto in help:\n{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+}
+
+#[test]
 fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     let main_neo = examples_imports_main();
     let main_str = main_neo.to_str().unwrap();

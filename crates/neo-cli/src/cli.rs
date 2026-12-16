@@ -19,11 +19,13 @@ use neo_workspace::{
 };
 use serde_json::json;
 
+use crate::update::UpdateArgs;
+
 /// Neo hardware description language compiler and LSP server.
 #[derive(Debug, Parser)]
 #[command(
     name = "neo",
-    version,
+    version = crate::update::VERSION,
     about = "Neo hardware description language compiler and LSP server"
 )]
 pub struct Cli {
@@ -59,6 +61,8 @@ pub enum Command {
     Init(InitArgs),
     /// Start the Neo Language Server Protocol (LSP) server over stdio.
     Lsp(LspArgs),
+    /// Update neo to the latest release or configure automatic updates.
+    Update(UpdateArgs),
     /// Internal build helper exporting compiler hover docs and snippet annotations as JSON.
     #[command(hide = true)]
     DocHovers(DocHoversArgs),
@@ -360,6 +364,7 @@ where
         Command::Sim(sim_args) => run_sim(&sim_args, &mut stdout, &mut stderr),
         Command::Wave(wave_args) => run_wave(&wave_args, &mut stdout, &mut stderr),
         Command::Init(init_args) => run_init(&init_args, &mut stdout, &mut stderr),
+        Command::Update(update_args) => crate::update::run_update(&update_args, &mut stdout, &mut stderr),
         Command::Lsp(_) => {
             let reader = BufReader::new(std::io::stdin());
             match neo_lsp::run_lsp_io_with_exit_code(reader, stdout) {

@@ -247,6 +247,7 @@ dependencies = [
  "neo-sim",
  "neo-sv",
  "neo-workspace",
+ "serde",
  "serde_json",
 ]
 

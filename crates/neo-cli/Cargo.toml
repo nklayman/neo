@@ -19,4 +19,5 @@ neo-dyno.workspace = true
 neo-sim.workspace = true
 neo-lsp.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true

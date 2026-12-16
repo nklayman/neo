@@ -18,7 +18,8 @@ use neo_syntax::{
 };
 
 pub use manifest::{
-    MANIFEST_FILE_NAME, ManifestError, ProjectConfig, ProjectManifest, discover_project,
+    MANIFEST_FILE_NAME, ManifestError, ProjectConfig, ProjectManifest, VERSION_FILE_NAME,
+    discover_project, extract_manifest_neo_version, normalize_neo_version, parse_version_file,
 };
 pub use resolve::{ImportResolveError, resolve_import_dir, resolve_import_path};
 pub use source::{
@@ -1724,5 +1725,64 @@ mod tests {
                 "mutating {label} must change interface_hash"
             );
         }
+    }
+
+    #[test]
+    fn manifest_neo_version_and_version_file_parsing() {
+        let p_valid = MemorySourceProvider::new()
+            .with_file("/p1/neo.toml", "[project]\nneo = \"v0.2.0-rc.1\"\n")
+            .with_file("/p1/src/main.neo", "");
+        let cfg = discover_project(Path::new("/p1"), &p_valid, None).unwrap();
+        assert_eq!(cfg.neo_version.as_deref(), Some("0.2.0-rc.1"));
+
+        let p_plain = MemorySourceProvider::new()
+            .with_file("/p2/neo.toml", "[project]\nneo = \"1.4.2\"\n")
+            .with_file("/p2/src/main.neo", "");
+        let cfg2 = discover_project(Path::new("/p2"), &p_plain, None).unwrap();
+        assert_eq!(cfg2.neo_version.as_deref(), Some("1.4.2"));
+
+        // Invalid `project.neo` values and top-level `neo` must be rejected.
+        for bad_toml in [
+            "neo = \"0.2.0\"\n",
+            "[project]\nneo = \"\"\n",
+            "[project]\nneo = 123\n",
+            "[project]\nneo = \"latest\"\n",
+            "[project]\nneo = \"../0.2.0\"\n",
+        ] {
+            let prov = MemorySourceProvider::new()
+                .with_file("/bad/neo.toml", bad_toml)
+                .with_file("/bad/src/main.neo", "");
+            let err = discover_project(Path::new("/bad"), &prov, None).unwrap_err();
+            assert!(
+                matches!(err, ManifestError::InvalidSchema { .. }),
+                "expected InvalidSchema for `{bad_toml}`, got {err:?}"
+            );
+        }
+
+        // `extract_manifest_neo_version` ignores unrelated malformed TOML but rejects invalid `project.neo`.
+        assert_eq!(
+            extract_manifest_neo_version(Path::new("/m/neo.toml"), "[project\nbroken").unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_manifest_neo_version(Path::new("/m/neo.toml"), "[project]\nneo = \"v1.0.0\"")
+                .unwrap()
+                .as_deref(),
+            Some("1.0.0")
+        );
+        assert!(
+            extract_manifest_neo_version(Path::new("/m/neo.toml"), "[project]\nneo = \"bogus\"")
+                .is_err()
+        );
+
+        // `.neo-version` parsing
+        assert_eq!(parse_version_file("").unwrap(), None);
+        assert_eq!(parse_version_file("# pinned\n\n").unwrap(), None);
+        assert_eq!(
+            parse_version_file("# comment\n  v0.3.1 \n# trailing\n").unwrap(),
+            Some("0.3.1".to_string())
+        );
+        assert!(parse_version_file("0.2.0\n0.3.0\n").is_err());
+        assert!(parse_version_file("invalid").is_err());
     }
 }

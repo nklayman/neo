@@ -10,14 +10,16 @@ Place a `neo.toml` file at the root of your project directory:
 [project]
 root = "src"
 entry = "src/main.neo"
+neo = "0.2.0"
 ```
 
-Both keys are optional:
+All keys are optional:
 
 - `root` (default `"src"`): the directory that import paths are resolved from.
 - `entry` (default `<root>/main.neo`): the file checked or built when you run `neo check` or `neo build` on the project directory.
+- `neo`: optional SemVer version pin for the `neo` CLI and language server (see [Project-Specific Versions](/guide/installation#project-specific-versions)).
 
-When you pass a single file instead (`neo check path/to/file.neo`), Neo looks for a `neo.toml` in that file's directory and its parents and uses its `root`. If there is no manifest, the file's own directory is the root. `--root <dir>` overrides the root in both cases.
+When you pass a single file instead (`neo check path/to/file.neo`), Neo looks for a `neo.toml` in that file's directory and its parents and uses its `root` (and `neo` version pin, if set). If there is no manifest, the file's own directory is the root. `--root <dir>` overrides the root in both cases.
 
 ## Visibility: `pub` and `pub import`
 

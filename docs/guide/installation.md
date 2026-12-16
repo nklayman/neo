@@ -2,9 +2,96 @@
 
 Neo ships as a single command-line tool (`neo`) for creating projects, checking designs, generating hardware output, and running the editor language server.
 
-## Prerequisites
+## Quick Install
 
-To build `neo` from source you need:
+Install the latest prebuilt `neo` binary with a single command (all dependencies, including Z3 and the Dyno-IR C++ library, are bundled statically).
+
+**Linux, macOS, and Windows (Git Bash / WSL):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/nklayman/neo/main/install.ps1 | iex
+```
+
+The installer:
+
+- Detects your OS and CPU architecture (`x86_64` / `aarch64` Linux, Apple Silicon / Intel macOS, `x86_64` / `aarch64` Windows)
+- Verifies the download against `checksums.txt` (SHA-256)
+- Installs `neo` into `~/.neo/bin` (or `%USERPROFILE%\.neo\bin` on Windows) and adds it to your `PATH`
+- Enables automatic background updates
+
+### Installer Options
+
+Both installers support flags (`install.sh`) and environment variables to customize installation:
+
+| Flag (`install.sh`) | Environment Variable | Description |
+| --- | --- | --- |
+| `--version <TAG>` | `NEO_VERSION` | Install a specific release tag (default: `latest`). |
+| `--install-dir <DIR>` | `NEO_INSTALL_DIR` | Override the destination directory (default: `~/.neo/bin`). |
+| `--state-dir <DIR>` | `NEO_STATE_DIR` | Override the update state directory (default: `~/.neo`). |
+| `--no-modify-path` | `NEO_NO_MODIFY_PATH=1` | Skip modifying shell profile files or User `PATH`. |
+| `--no-auto-update` | `NEO_NO_AUTO_UPDATE=1` | Disable automatic background updates after install. |
+
+For example, to install a pinned version without modifying your shell profile:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh -s -- --version v0.1.0 --no-modify-path
+```
+
+## Automatic Updates
+
+Prebuilt `neo` binaries automatically check for new releases in the background at most once every 24 hours:
+
+- The check spawns a detached background process so `neo` commands start with zero network latency.
+- Downloads are SHA-256 verified against the release manifest and smoke-tested (`neo --version`) before replacing the installed binary atomically.
+- Automatic checks are skipped in CI (`CI` environment variable set), when `NEO_NO_AUTO_UPDATE=1` is set, or when running local Cargo builds from `target/`.
+- When a background update finishes, the next interactive terminal invocation prints a short notice to `stderr` (never in `neo lsp`, `--message-format json`, `--interactive`, or piped scripts).
+
+Use [`neo update`](#neo-update) to check manually, install a specific version, or toggle automatic updates:
+
+```bash
+neo update --check
+neo update
+neo update --auto off
+```
+
+## Project-Specific Versions
+
+You can pin a specific `neo` CLI version for a repository or individual project using `neo.toml`, a `.neo-version` file, or the `NEO_VERSION` environment variable:
+
+1. **In `neo.toml`**:
+   ```toml
+   [project]
+   neo = "0.2.0"
+   root = "src"
+   entry = "src/main.neo"
+   ```
+2. **In `.neo-version`** (at a project or monorepo root, blank lines and `#` comments allowed):
+   ```text
+   0.2.0
+   ```
+3. **Via environment variable** (highest precedence):
+   ```bash
+   NEO_VERSION=0.2.0 neo build
+   ```
+
+When you run `neo` (`check`, `build`, `sim`, `test`, `wave`, `--version`, or `neo lsp` from an editor such as VS Code), `neo` walks upward from the target path (or current directory) to find the nearest version pin:
+
+- Precedence order: `NEO_VERSION` -> nearest `.neo-version` -> nearest `neo.toml` `[project].neo` -> global `neo` binary.
+- If the pinned version is not already cached in `~/.neo/versions/v<version>/` (or `%USERPROFILE%\.neo\versions\v<version>\`), `neo` downloads, SHA-256 verifies, caches it automatically, and delegates execution to it.
+- Cached pinned binaries do not auto-update themselves, while your global `neo` binary continues tracking the latest release (and `neo update` always manages the global binary).
+- Set `NEO_VERSION=system` or `NEO_NO_TOOLCHAIN=1` to bypass project version pins temporarily.
+
+## Building from Source
+
+### Prerequisites
+
+You only need these dependencies if you are compiling `neo` from source (prebuilt binaries from the quick installer are self-contained):
 
 - **Rust toolchain** (`rustc` and `cargo`)
 - **Z3** (`libz3-dev`) and **libclang** (`libclang-dev`)
@@ -16,15 +103,6 @@ On Ubuntu / Debian:
 sudo apt-get update
 sudo apt-get install libz3-dev libclang-dev clang-22 libc++-22-dev libc++abi-22-dev
 ```
-
-### Optional Hardware Tooling
-
-To simulate or synthesize Neo's generated output, you may also want:
-
-- **Verilator** or **Icarus Verilog (`iverilog`)** for linting and simulating generated SystemVerilog (`--format sv`)
-- **CIRCT (`firtool`)** for working with generated FIRRTL (`--format firrtl`)
-
-## Building from Source
 
 ```bash
 git clone https://github.com/nklayman/neo
@@ -44,6 +122,13 @@ Verify the installation:
 ```bash
 neo --help
 ```
+
+### Optional Hardware Tooling
+
+To simulate or synthesize Neo's generated output, you may also want:
+
+- **Verilator** or **Icarus Verilog (`iverilog`)** for linting and simulating generated SystemVerilog (`--format sv`)
+- **CIRCT (`firtool`)** for working with generated FIRRTL (`--format firrtl`)
 
 ## CLI Commands
 
@@ -184,6 +269,20 @@ Any editor with LSP support can run `neo lsp`. It provides:
 - Hierarchical document symbols and workspace symbol search
 - Inlay hints for inferred types and timings
 - Context-aware completions and signature help for vector and collection methods. Register arrays offer `write(idx, value)` for use in `seq`. The checker suggests `select` or `write` if a hardware address appears in brackets.
+
+### `neo update`
+
+Update the installed `neo` binary to the latest GitHub release or configure automatic background updates:
+
+```bash
+neo update [--check] [--version <TAG>] [--force] [--quiet] [--auto on|off]
+```
+
+- `--check`: Check whether a newer release is available without modifying the installed binary.
+- `--version <TAG>`: Install a specific release tag or version (for example `v0.2.0` or `0.2.0`).
+- `--force`: Reinstall even if already running the target version.
+- `--quiet`: Suppress non-error status output.
+- `--auto on|off`: Enable or disable automatic 24-hour background updates (also disable temporarily with `NEO_NO_AUTO_UPDATE=1`).
 
 ### VS Code Extension
 

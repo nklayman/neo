@@ -2,7 +2,23 @@
 
 `neo` is a statically-checked hardware description language with symbolic Z3 validation of parameters, bit widths, pipeline timing, clock domains, gated clocks, and reset coverage. It compiles `.neo` designs into a versioned Concrete Hardware IR (`neo-ir`), emitting synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT / `firtool`), **Dyno-IR** (for [Dyno](https://github.com/dyno-ir/dyno)), **ROHD** `ExternalSystemVerilogModule` interop stubs, or a standalone **C++20 native simulator** (`neo-sim`, 10×–49× faster than Verilator on out-of-order CPUs and up to 60× faster on fused/gated pipelines), alongside typed `.neowave` waveforms, type-safe Rust unit tests (`neo-test`), an integrated **LSP server** + VS Code debugger, a WebAssembly browser playground, and a live browser **RV32IM Doom** demo.
 
-## Prerequisites
+## Installation
+
+Install the latest prebuilt `neo` binary with automatic updates enabled:
+
+```sh
+# Linux, macOS, and Windows (Git Bash / WSL)
+curl -fsSL https://raw.githubusercontent.com/nklayman/neo/main/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/nklayman/neo/main/install.ps1 | iex
+```
+
+Manage updates anytime with `neo update` (`--check`, `--version <tag>`, `--auto on|off`), or see the [Installation & CLI guide](docs/guide/installation.md) for all installer options.
+
+## Building from Source Prerequisites
 - Rust toolchain (`cargo` / `rustc`)
 - Z3 development library and `libclang` (`sudo apt-get install libz3-dev libclang-dev` on Ubuntu/Debian)
 - Clang 22+ with `libc++` (`clang-22 libc++-22-dev libc++abi-22-dev`) for building the embedded [Dyno](https://github.com/dyno-ir/dyno) C++ IR builder/printer (`third_party/dyno` git submodule; override compiler with `NEO_DYNO_CXX`)
