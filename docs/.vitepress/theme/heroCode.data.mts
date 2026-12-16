@@ -7,10 +7,11 @@ import { createHighlight } from './highlight.mts'
 //   `{-...-}` text the fix removes
 //   `<<...>>` span the compiler reports in the rejected program
 // Errors come verbatim from `neo check`.
-const examples = [
-  {
-    tab: 'Pipeline timing',
-    source: `// Mult: 2 cycles when fast, 5 otherwise; Adder: 1 cycle
+const example = {
+  file: 'multiply_add.neo',
+  foldRange: [3, 7] as [number, number],
+  foldLabel: '5 port lines',
+  source: `// Mult: 2 cycles when fast, 5 otherwise; Adder: 1 cycle
 module MultiplyAdd(fast: Bool, t: Timing) {
   let latency = if fast { 2 } else { 5 };
   input a(t): Int(32);
@@ -27,47 +28,20 @@ module MultiplyAdd(fast: Bool, t: Timing) {
     out = add.out;
   }
 }`,
-    error: 'error[timing_mismatch]',
-    message: [
-      'Expected timing `t + fast ? 2 : 5`, but got `t + 2`.',
-      'note: for example, when `fast = false`',
-    ],
-    bug: 'You added a smaller 5-cycle multiplier option to save area, but left `c` delayed by 2 cycles. It passes tests on the fast build, then silently mixes operands from different cycles when `fast` is `false`.',
-    fix: '`c` is now delayed by `latency` cycles in both configurations, so it always arrives at `Adder` alongside the multiplier output.',
-  },
-  {
-    tab: 'Symbolic validation',
-    source: `module BankedRead(T: LogicType, n: UInt, t: Timing)
-where n >= 4 {
-  input table(t): Array(T, n);
-  input addr(t): Bits(clog2(n));
-  output out(t): T;
-} {
-  logic even(t): Array(T, (n + 1) / 2);
-  logic odd(t): Array(T, n / 2);
-  for i in 0..(n + 1) / 2 { assign even[i] = table[2 * i]; }
-  for i in 0..n / 2 { assign odd[i] = table[2 * i + 1]; }
-  logic bank(t): Bits(1) = addr{0:0};
-  logic row(t): Bits(clog2(n) - 1) = addr{clog2(n) - 1 : 1};
-  assign out = if bank {
-    odd.select(<<row>>{+{clog2(n / 2) - 1 : 0}+})
-  } else {
-    even.select(row)
-  };
-}`,
-    error: 'error[type_mismatch]',
-    message: [
-      '`select` index must have width `clog2(n / 2)`, got `clog2(n) - 1`.',
-      'note: for example, when `n = 33`',
-    ],
-    bug: 'Splitting a table into even and odd banks works for every power of two — and even odd sizes like 7 — so tests rarely catch it. At `n = 33`, `row` is 5 bits wide while the 16-entry odd bank expects 4.',
-    fix: 'Slicing `row` to `clog2(n / 2)` bits matches the odd bank’s width. Neo proves the slice is in bounds and both `select` calls type-check for every `n >= 4`.',
-  },
-]
+  error: 'error[timing_mismatch]',
+  message: [
+    'Expected timing `t + fast ? 2 : 5`, but got `t + 2`.',
+    'note: for example, when `fast = false`',
+  ],
+  bug: 'You added a smaller 5-cycle multiplier option to save area, but left `c` delayed by 2 cycles. It passes tests on the fast build, then silently mixes operands from different cycles when `fast` is `false`.',
+  fix: '`c` is now delayed by `latency` cycles in both configurations, so it always arrives at `Adder` alongside the multiplier output.',
+}
 
 interface HeroExample {
-  tab: string
-  html: string
+  file: string
+  lines: string[]
+  foldRange: [number, number]
+  foldLabel: string
   /** Length of the longest inserted text. */
   typed: number
   error: string
@@ -76,7 +50,7 @@ interface HeroExample {
   fix: string
 }
 
-declare const data: HeroExample[]
+declare const data: HeroExample
 export { data }
 
 interface Mark {
@@ -225,20 +199,24 @@ function formatDiagnosticLine(line: string) {
 }
 
 export default {
-  async load(): Promise<HeroExample[]> {
+  async load(): Promise<HeroExample> {
     const highlight = await createHighlight()
-
-    return examples.map(({ source, message, bug, fix, ...rest }) => {
-      const { bugText, fixText, marks, typed } = parse(source)
-      const html = mergeHighlighted(highlight(bugText, 'neo'), highlight(fixText, 'neo'), marks)
-      return {
-        ...rest,
-        typed,
-        html,
-        message: message.map(formatDiagnosticLine),
-        bug: formatInlineCode(bug),
-        fix: formatInlineCode(fix),
-      }
-    })
+    const { source, message, bug, fix, ...rest } = example
+    const { bugText, fixText, marks, typed } = parse(source)
+    const rawHtml = mergeHighlighted(highlight(bugText, 'neo'), highlight(fixText, 'neo'), marks)
+    const lines = rawHtml.replace(/^<pre[^>]*><code[^>]*>|<\/code><\/pre>$/g, '').split('\n')
+    if (lines.length !== fixText.split('\n').length) {
+      throw new Error(
+        `Hero example ${rest.file}: line count mismatch (${lines.length} vs ${fixText.split('\n').length})`,
+      )
+    }
+    return {
+      ...rest,
+      typed,
+      lines,
+      message: message.map(formatDiagnosticLine),
+      bug: formatInlineCode(bug),
+      fix: formatInlineCode(fix),
+    }
   },
 }

@@ -15,12 +15,17 @@ import { data as viewerHtml } from './waveViewer.data.mts'
 
 // Hosts the VS Code extension's own waveform viewer, and shows the values it
 // reports beside the source using the extension's own matching rules.
+const props = withDefaults(defineProps<{ compact?: boolean }>(), {
+  compact: false,
+})
+
 const { isDark } = useData()
 
 const activeDemoId = ref(SIM_SHOWCASE_DEMOS[0].id)
 const codePaneTab = ref<'neo' | 'rust'>('neo')
 const failureTriggered = ref(false)
 const hoveredLine = shallowRef<SourceLineMeta | null>(null)
+const showFullControls = ref(!props.compact)
 
 const viewer = ref<HTMLIFrameElement | null>(null)
 const viewerReady = ref(false)
@@ -66,13 +71,30 @@ function openTrace(view: WaveViewOptions) {
 function openDemo() {
   failureTriggered.value = false
   hoveredLine.value = null
-  openTrace({ cursor: 2, expanded: currentDemo.value.expanded })
+  openTrace({
+    cursor: 2,
+    expanded: currentDemo.value.expanded,
+    compact: !showFullControls.value,
+  })
 }
 
 function runFailingTest() {
   const { cycle, signal } = currentDemo.value.failureReplay
   failureTriggered.value = true
-  openTrace({ cursor: cycle, expanded: [...currentDemo.value.expanded, signal] })
+  openTrace({
+    cursor: cycle,
+    expanded: [...currentDemo.value.expanded, signal],
+    compact: !showFullControls.value,
+  })
+}
+
+function toggleCompactControls() {
+  showFullControls.value = !showFullControls.value
+  openTrace({
+    cursor: cycle.value,
+    expanded: currentDemo.value.expanded,
+    compact: !showFullControls.value,
+  })
 }
 
 function onMessage(event: MessageEvent) {
@@ -124,7 +146,7 @@ function downloadNeoWave() {
 </script>
 
 <template>
-  <div class="sim-showcase">
+  <div class="sim-showcase" :class="{ 'is-compact': props.compact && !showFullControls }">
     <div class="showcase-card">
       <div class="top-bar">
         <div class="tabs" role="group" aria-label="Example design">
@@ -140,9 +162,19 @@ function downloadNeoWave() {
           </button>
         </div>
 
-        <button type="button" class="ctrl-btn" @click="downloadNeoWave">
-          Download .neowave
-        </button>
+        <div class="top-actions">
+          <button
+            v-if="props.compact"
+            type="button"
+            class="ctrl-btn"
+            @click="toggleCompactControls"
+          >
+            {{ showFullControls ? 'Compact toolbar' : 'All viewer controls' }}
+          </button>
+          <button type="button" class="ctrl-btn" @click="downloadNeoWave">
+            Download .neowave
+          </button>
+        </div>
       </div>
 
       <div class="split-body">
@@ -326,6 +358,13 @@ function downloadNeoWave() {
   color: var(--vp-c-text-1);
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.top-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .top-bar .ctrl-btn {
@@ -548,6 +587,10 @@ function downloadNeoWave() {
 
   .viewer {
     min-height: 380px;
+  }
+
+  .sim-showcase.is-compact .viewer {
+    min-height: 320px;
   }
 }
 </style>

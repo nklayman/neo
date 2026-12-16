@@ -51,6 +51,7 @@ const wasmError = ref<string | null>(null)
 const loadProgress = ref<WasmLoadProgress | null>(null)
 
 const isEdited = ref(false)
+const hasCustomInitialCode = ref(false)
 const isCompiling = ref(false)
 const copied = ref(false)
 const lspDiagnostics = ref<LspDiagnostic[]>([])
@@ -90,6 +91,9 @@ const activeOutputText = computed(() => {
   if (wasmStatus.value === 'ready') {
     const live = liveOutputs.value[selectedFormat.value]
     if (live !== undefined) return live
+  }
+  if (hasCustomInitialCode.value) {
+    return '// Click "Start live compiler" above to run Z3 checks and inspect generated output for this snippet.\n'
   }
   return currentExample.value?.precompiled[selectedFormat.value] ?? ''
 })
@@ -250,6 +254,7 @@ function applyExample(exampleId: string): void {
   if (!example) return
 
   isEdited.value = false
+  hasCustomInitialCode.value = false
   compileErrorText.value = null
   liveOutputs.value = {}
 
@@ -320,6 +325,25 @@ watch(isDark, () => {
 onMounted(async () => {
   if (!sourceContainerRef.value || !outputContainerRef.value) return
 
+  let initialCodeOverride: string | null = null
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search)
+    const fmt = params.get('format')
+    if (fmt && OUTPUT_FORMATS.some((f) => f.id === fmt)) {
+      selectedFormat.value = fmt as OutputFormat
+    }
+    const ex = params.get('example')
+    if (ex && PLAYGROUND_EXAMPLES.some((item) => item.id === ex)) {
+      selectedExampleId.value = ex
+    }
+    const codeParam = params.get('code')
+    if (codeParam && codeParam.trim().length > 0) {
+      initialCodeOverride = codeParam
+      hasCustomInitialCode.value = true
+      isEdited.value = true
+    }
+  }
+
   const [monaco, editorWorkerMod, jsonWorkerMod] = await Promise.all([
     import('monaco-editor'),
     import('monaco-editor/editor/editor.worker.js?worker'),
@@ -332,9 +356,8 @@ onMounted(async () => {
     JsonWorker: jsonWorkerMod.default,
   })
 
-  const initialCode = currentExample.value?.code ?? ''
-  const initialOutput =
-    currentExample.value?.precompiled[selectedFormat.value] ?? ''
+  const initialCode = initialCodeOverride ?? currentExample.value?.code ?? ''
+  const initialOutput = activeOutputText.value
 
   const docUri = monaco.Uri.parse(ACTIVE_DOC_URI)
   const existingModel = monaco.editor.getModel(docUri)

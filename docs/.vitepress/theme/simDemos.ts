@@ -34,7 +34,7 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
   {
     id: 'union-pipe',
     tab: 'Tagged unions',
-    caption: 'Hatched cells hold no value: an Option is .Invalid, or a field is not part of the current variant. The +n beside a signal is its pipeline stage. Select Align Pipeline to put each transaction in a single column.',
+    caption: 'Hatched cells hold no value (an Option is .Invalid, or a union field is inactive). Labels like +1 and +2 show each signal’s pipeline stage. Click Align Pipeline to shift stages so a single transaction lines up in one column.',
     expanded: ['pkt'],
     neoLines: [
       { code: 'enum Op { Add = 0, Sub = 1 }' },

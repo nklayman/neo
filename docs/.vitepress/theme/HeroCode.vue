@@ -4,35 +4,13 @@ import { data } from './heroCode.data.mts'
 
 const CHAR_MS = 35
 
-const active = ref(0)
 const phase = ref<'bug' | 'typing' | 'fixed'>('bug')
-const tabs = ref<HTMLButtonElement[]>([])
+const expanded = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined
 
 function reset() {
   clearTimeout(timer)
   phase.value = 'bug'
-}
-
-function select(i: number) {
-  if (i === active.value) return
-  reset()
-  active.value = i
-}
-
-function onKey(e: KeyboardEvent) {
-  const n = data.length
-  const targets: Record<string, number> = {
-    ArrowRight: (active.value + 1) % n,
-    ArrowLeft: (active.value + n - 1) % n,
-    Home: 0,
-    End: n - 1,
-  }
-  const next = targets[e.key]
-  if (next === undefined) return
-  e.preventDefault()
-  select(next)
-  tabs.value[next]?.focus()
 }
 
 function toggle() {
@@ -44,7 +22,7 @@ function toggle() {
   phase.value = 'typing'
   timer = setTimeout(
     () => (phase.value = 'fixed'),
-    data[active.value].typed * CHAR_MS + 150,
+    data.typed * CHAR_MS + 150,
   )
 }
 
@@ -52,58 +30,50 @@ onBeforeUnmount(() => clearTimeout(timer))
 </script>
 
 <template>
-  <div class="hero-code" :class="`is-${phase}`" :style="{ '--char': `${CHAR_MS}ms` }">
-    <div class="tabs" role="tablist" aria-label="What Neo checks" @keydown="onKey">
-      <button
-        v-for="(ex, i) in data"
-        :id="`hero-tab-${i}`"
-        :key="ex.tab"
-        ref="tabs"
-        type="button"
-        role="tab"
-        :aria-selected="i === active"
-        :aria-controls="`hero-panel-${i}`"
-        :tabindex="i === active ? 0 : -1"
-        @click="select(i)"
-      >
-        {{ ex.tab }}
-      </button>
+  <div class="hero-code" :class="[`is-${phase}`, { 'is-folded': !expanded }]" :style="{ '--char': `${CHAR_MS}ms` }">
+    <div class="hero-bar">
+      <span class="hero-file">{{ data.file }}</span>
+      <span class="hero-status">
+        <span class="hero-status-dot" aria-hidden="true" />
+        {{ phase === 'fixed' ? 'neo check · passed' : 'neo check · 1 error' }}
+      </span>
     </div>
 
-    <!-- Panels share one grid cell, so switching never moves the page -->
-    <div class="stack">
-      <div
-        v-for="(ex, i) in data"
-        :id="`hero-panel-${i}`"
-        :key="ex.tab"
-        class="panel"
-        :class="{ hidden: i !== active }"
-        role="tabpanel"
-        :aria-labelledby="`hero-tab-${i}`"
-      >
-        <div class="source" tabindex="0" role="region" aria-label="Neo source code">
-          <div class="source-inner" v-html="ex.html" />
+    <div class="panel">
+      <div class="source" tabindex="0" role="region" aria-label="Neo source code">
+        <div class="source-inner">
+          <pre class="shiki"><code><template v-for="(line, li) in data.lines" :key="li"><button
+            v-if="li === data.foldRange[0]"
+            type="button"
+            class="fold-btn"
+            :aria-expanded="expanded"
+            @click="expanded = !expanded"
+          >{{ expanded ? `− Hide ${data.foldLabel}` : `⋯ Show ${data.foldLabel}` }}</button><span
+            class="code-row"
+            :class="{ 'is-foldable': li >= data.foldRange[0] && li <= data.foldRange[1] }"
+            v-html="line"
+          /></template></code></pre>
         </div>
+      </div>
 
-        <div class="diagnostic">
-          <div class="stack">
-            <div :class="{ hidden: phase === 'fixed' }">
-              <p class="diagnostic-title">{{ ex.error }}</p>
-              <p v-for="line in ex.message" :key="line" v-html="line" />
-            </div>
-            <div :class="{ hidden: phase !== 'fixed' }">
-              <p class="diagnostic-title">No errors</p>
-            </div>
+      <div class="diagnostic">
+        <div class="stack">
+          <div :class="{ hidden: phase === 'fixed' }">
+            <p class="diagnostic-title">{{ data.error }}</p>
+            <p v-for="line in data.message" :key="line" v-html="line" />
           </div>
-          <button type="button" class="fix" @click="toggle">
-            {{ phase === 'bug' ? 'Fix it' : 'Undo' }}
-          </button>
+          <div :class="{ hidden: phase !== 'fixed' }">
+            <p class="diagnostic-title">No errors</p>
+          </div>
         </div>
+        <button type="button" class="fix" @click="toggle">
+          {{ phase === 'bug' ? 'Fix it' : 'Undo' }}
+        </button>
+      </div>
 
-        <div class="stack explanation">
-          <p :class="{ hidden: phase === 'fixed' }" v-html="ex.bug" />
-          <p :class="{ hidden: phase !== 'fixed' }" v-html="ex.fix" />
-        </div>
+      <div class="stack explanation">
+        <p :class="{ hidden: phase === 'fixed' }" v-html="data.bug" />
+        <p :class="{ hidden: phase !== 'fixed' }" v-html="data.fix" />
       </div>
     </div>
 
@@ -132,36 +102,39 @@ onBeforeUnmount(() => clearTimeout(timer))
   --state-soft: var(--vp-c-green-soft);
 }
 
-.tabs {
+.hero-bar {
   display: flex;
-  gap: 24px;
-  padding: 0 20px;
-  overflow-x: auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
   border-bottom: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg-soft);
 }
 
-.tabs button {
-  flex: none;
-  padding: 10px 0;
-  border-bottom: 2px solid transparent;
-  font-size: 14px;
-  font-weight: 500;
+.hero-file {
+  font-family: var(--vp-font-family-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--vp-c-text-1);
+}
+
+.hero-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--vp-font-family-mono);
+  font-size: 12px;
   color: var(--vp-c-text-2);
-  cursor: pointer;
-  transition: color 0.15s ease, border-color 0.15s ease;
 }
 
-.tabs button:hover {
-  color: var(--vp-c-text-1);
+.hero-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--state);
 }
 
-.tabs button[aria-selected='true'] {
-  border-bottom-color: var(--vp-c-brand-1);
-  color: var(--vp-c-text-1);
-}
-
-.tabs button:focus-visible,
 .source:focus-visible,
 .fix:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
@@ -215,6 +188,15 @@ onBeforeUnmount(() => clearTimeout(timer))
 
 .dark .source-inner :deep(.shiki span) {
   color: var(--shiki-dark);
+}
+
+.code-row {
+  display: block;
+  min-height: var(--hero-line-h, 24px);
+}
+
+.fold-btn {
+  display: none;
 }
 
 /* Span the compiler reports */
@@ -342,38 +324,73 @@ onBeforeUnmount(() => clearTimeout(timer))
   color: var(--vp-code-color);
 }
 
-@media (max-width: 520px) {
-  .tabs {
-    gap: 16px;
-    padding: 0 14px;
+@media (max-width: 639px) {
+  .hero-code {
+    --hero-line-h: 20px;
   }
 
   .source {
-    padding: 14px 16px;
+    padding: 10px 14px;
   }
 
   .source-inner {
     font-size: 12px;
-    line-height: 21px;
+    line-height: 20px;
+  }
+
+  .is-folded .is-foldable {
+    display: none;
+  }
+
+  .fold-btn {
+    display: inline-flex;
+    align-items: center;
+    margin: 2px 0 3px;
+    padding: 1px 9px;
+    border: 1px dashed var(--vp-c-divider);
+    border-radius: 999px;
+    background: var(--vp-c-bg-soft);
+    font-family: var(--vp-font-family-base);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 18px;
+    color: var(--vp-c-text-2);
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .fold-btn:hover {
+    border-color: var(--vp-c-brand-1);
+    color: var(--vp-c-brand-1);
+  }
+
+  .fold-btn:focus-visible {
+    outline: 2px solid var(--vp-c-brand-1);
+    outline-offset: 1px;
+  }
+}
+
+@media (max-width: 520px) {
+  .hero-bar {
+    padding: 8px 14px;
   }
 
   .diagnostic {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
-    padding: 12px 16px;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
     font-size: 12px;
   }
 
   .fix {
-    align-self: flex-start;
-    padding: 6px 14px;
-    font-size: 13px;
+    min-width: 58px;
+    padding: 5px 10px;
+    font-size: 12.5px;
   }
 
   .explanation {
-    padding: 12px 16px 14px;
-    font-size: 14px;
+    padding: 10px 14px 12px;
+    font-size: 13.5px;
   }
 }
 </style>
