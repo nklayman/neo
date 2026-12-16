@@ -2,19 +2,30 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use neo_ir::{
-    BinaryOp, BitConst, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrLoc, IrModule,
-    IrResetKind, IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
-    alloc_unique_ident, module_port_names, sanitize_ident,
+    BinaryOp, BitConst, ClockEdge, Expr, HwType, IrAssign, IrCombBlock, IrDesign, IrLoc, IrModule,
+    IrModuleDebug, IrModuleTiming, IrResetKind, IrSeqBlock, IrSignal, IrTiming, LValue, ModuleId,
+    PortDir, SignalId, SignalKind, Stmt, UnaryOp, alloc_unique_ident, module_port_names,
+    sanitize_ident,
 };
 
 /// Configuration options for SystemVerilog code generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SvOptions {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvOptions {
+    /// Emit provenance headers, layout/timing comments, and non-obvious annotations.
+    pub emit_comments: bool,
+}
+
+impl Default for SvOptions {
+    fn default() -> Self {
+        Self { emit_comments: true }
+    }
+}
 
 /// Emits synthesizable IEEE 1800-2012/2017 SystemVerilog for all modules in `design`.
-pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
+pub fn emit_sv(design: &IrDesign, opts: &SvOptions) -> String {
     let mod_names = neo_ir::design_module_names(design);
     let child_port_names = build_child_port_name_map(design);
+    let child_signal_names = build_child_signal_name_map(design);
 
     let mut out = String::new();
     for (idx, module) in design.modules.iter().enumerate() {
@@ -22,16 +33,28 @@ pub fn emit_sv(design: &IrDesign, _opts: &SvOptions) -> String {
             out.push('\n');
         }
         let loc = design.module_locs.get(&module.id);
-        let mut emitter = ModuleEmitter::new(module, loc, &mod_names, &child_port_names);
+        let debug = design.module_debug.get(&module.id);
+        let timing = design.module_timing.get(&module.id);
+        let mut emitter = ModuleEmitter::new(
+            module,
+            loc,
+            debug,
+            timing,
+            opts.emit_comments,
+            &mod_names,
+            &child_port_names,
+            &child_signal_names,
+        );
         emitter.emit(&mut out);
     }
     out
 }
 
 /// Emits one SystemVerilog source unit per module in `design`, returning `(module_name, sv_code)` pairs.
-pub fn emit_sv_split(design: &IrDesign, _opts: &SvOptions) -> Vec<(String, String)> {
+pub fn emit_sv_split(design: &IrDesign, opts: &SvOptions) -> Vec<(String, String)> {
     let mod_names = neo_ir::design_module_names(design);
     let child_port_names = build_child_port_name_map(design);
+    let child_signal_names = build_child_signal_name_map(design);
 
     design
         .modules
@@ -43,8 +66,19 @@ pub fn emit_sv_split(design: &IrDesign, _opts: &SvOptions) -> Vec<(String, Strin
                 .cloned()
                 .unwrap_or_else(|| sanitize_ident(&module.name));
             let loc = design.module_locs.get(&module.id);
+            let debug = design.module_debug.get(&module.id);
+            let timing = design.module_timing.get(&module.id);
             let mut out = String::new();
-            let mut emitter = ModuleEmitter::new(module, loc, &mod_names, &child_port_names);
+            let mut emitter = ModuleEmitter::new(
+                module,
+                loc,
+                debug,
+                timing,
+                opts.emit_comments,
+                &mod_names,
+                &child_port_names,
+                &child_signal_names,
+            );
             emitter.emit(&mut out);
             (name, out)
         })
@@ -63,9 +97,87 @@ fn build_child_port_name_map(design: &IrDesign) -> HashMap<ModuleId, HashMap<Str
     all
 }
 
+fn build_child_signal_name_map(design: &IrDesign) -> HashMap<ModuleId, HashSet<String>> {
+    let mut all = HashMap::new();
+    for m in &design.modules {
+        let sigs: HashSet<String> = signal_names(m).into_values().collect();
+        all.insert(m.id, sigs);
+    }
+    all
+}
+
+fn alloc_instance_name(
+    base: &str,
+    used_names: &mut HashSet<String>,
+    child_sigs: Option<&HashSet<String>>,
+) -> String {
+    let collides = |cand: &str| {
+        used_names.contains(cand) || child_sigs.is_some_and(|s| s.contains(cand))
+    };
+    if !collides(base) {
+        used_names.insert(base.to_string());
+        return base.to_string();
+    }
+    // Prefix hierarchical collisions with `u_` first so Verilator `-Wall` does
+    // not report `VARHIDDEN` when an instance shadows a child signal or port.
+    let preferred = if child_sigs.is_some_and(|s| s.contains(base)) {
+        format!("u_{base}")
+    } else {
+        base.to_string()
+    };
+    if !collides(&preferred) {
+        used_names.insert(preferred.clone());
+        return preferred;
+    }
+    let mut idx = 1usize;
+    loop {
+        let cand = format!("{preferred}_{idx}");
+        if !collides(&cand) {
+            used_names.insert(cand.clone());
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Prec {
+    Ternary = 1,
+    BitOr = 2,
+    BitXor = 3,
+    BitAnd = 4,
+    Equality = 5,
+    Relational = 6,
+    Shift = 7,
+    AddSub = 8,
+    MulDiv = 9,
+    Unary = 10,
+    Atom = 11,
+}
+
+impl Prec {
+    fn next(self) -> Self {
+        match self {
+            Self::Ternary => Self::BitOr,
+            Self::BitOr => Self::BitXor,
+            Self::BitXor => Self::BitAnd,
+            Self::BitAnd => Self::Equality,
+            Self::Equality => Self::Relational,
+            Self::Relational => Self::Shift,
+            Self::Shift => Self::AddSub,
+            Self::AddSub => Self::MulDiv,
+            Self::MulDiv => Self::Unary,
+            Self::Unary | Self::Atom => Self::Atom,
+        }
+    }
+}
+
 struct ModuleEmitter<'a> {
     module: &'a IrModule,
     loc: Option<&'a IrLoc>,
+    debug: Option<&'a IrModuleDebug>,
+    timing: Option<&'a IrModuleTiming>,
+    emit_comments: bool,
     mod_names: &'a HashMap<ModuleId, String>,
     child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
     sig_map: HashMap<SignalId, &'a IrSignal>,
@@ -77,6 +189,10 @@ struct ModuleEmitter<'a> {
     hoisted_assigns: Vec<String>,
     hoisted_module_exprs: HashMap<(u32, String), String>,
     hoisted_selects: Vec<String>,
+    localparams: Vec<(String, u32, u64)>,
+    localparam_lookup: HashMap<(String, u32, u64), String>,
+    has_reset_seq: bool,
+    has_unreset_seq: bool,
     expr_depth: usize,
 }
 
@@ -84,26 +200,35 @@ impl<'a> ModuleEmitter<'a> {
     fn new(
         module: &'a IrModule,
         loc: Option<&'a IrLoc>,
+        debug: Option<&'a IrModuleDebug>,
+        timing: Option<&'a IrModuleTiming>,
+        emit_comments: bool,
         mod_names: &'a HashMap<ModuleId, String>,
         child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
+        child_signal_names: &'a HashMap<ModuleId, HashSet<String>>,
     ) -> Self {
         let sig_map = module.signals.iter().map(|s| (s.id, s)).collect();
         let sig_names = signal_names(module);
         let mut used_names = sig_names.values().cloned().collect::<HashSet<_>>();
         // Allocate instance names from the same namespace so instances never collide with
-        // signals or hoisted temporaries (_tN / _selN).
+        // signals, hoisted temporaries (_tN / _selN), or child signal/port names (VARHIDDEN).
         let inst_names: Vec<String> = module
             .instances
             .iter()
             .map(|inst| {
                 let base = sanitize_ident(&inst.name);
-                alloc_unique_ident(&base, &mut used_names)
+                alloc_instance_name(&base, &mut used_names, child_signal_names.get(&inst.module))
             })
             .collect();
+        let has_reset_seq = module.seq_blocks.iter().any(|s| s.reset.is_some());
+        let has_unreset_seq = module.seq_blocks.iter().any(|s| s.reset.is_none());
 
         Self {
             module,
             loc,
+            debug,
+            timing,
+            emit_comments,
             mod_names,
             child_port_names,
             sig_map,
@@ -115,6 +240,10 @@ impl<'a> ModuleEmitter<'a> {
             hoisted_assigns: Vec::new(),
             hoisted_module_exprs: HashMap::new(),
             hoisted_selects: Vec::new(),
+            localparams: Vec::new(),
+            localparam_lookup: HashMap::new(),
+            has_reset_seq,
+            has_unreset_seq,
             expr_depth: 0,
         }
     }
@@ -175,23 +304,70 @@ impl<'a> ModuleEmitter<'a> {
         }
 
         // Module header & ports.
-        if let Some(loc) = self.loc {
-            let _ = writeln!(out, "// source: {}:{}:{}", loc.file, loc.line, loc.col);
+        if self.emit_comments {
+            if let Some(loc) = self.loc {
+                if let Some(summary) = self.debug.and_then(|d| d.spec_summary.as_deref()) {
+                    let _ = writeln!(
+                        out,
+                        "// source: {}:{}:{} ({summary})",
+                        loc.file, loc.line, loc.col
+                    );
+                } else {
+                    let _ = writeln!(out, "// source: {}:{}:{}", loc.file, loc.line, loc.col);
+                }
+            } else if let Some(summary) = self.debug.and_then(|d| d.spec_summary.as_deref()) {
+                let _ = writeln!(out, "// params: {summary}");
+            }
+        }
+        let mut iface_headers: HashMap<SignalId, String> = HashMap::new();
+        if self.emit_comments {
+            for iface in &self.module.interfaces {
+                if let Some(first_sig) = iface
+                    .fields
+                    .iter()
+                    .find(|f| self.sig_map.get(&f.signal).is_some_and(|s| s.width > 0))
+                    .map(|f| f.signal)
+                {
+                    iface_headers.insert(
+                        first_sig,
+                        format!("  // interface {} ({})", iface.name, iface.interface_type),
+                    );
+                }
+            }
         }
         if active_ports.is_empty() {
             let _ = writeln!(out, "module {mod_name};");
         } else {
             let _ = writeln!(out, "module {mod_name} (");
             for (idx, (port, w)) in active_ports.iter().enumerate() {
+                if let Some(hdr) = iface_headers.get(&port.signal) {
+                    let _ = writeln!(out, "{hdr}");
+                }
                 let dir = match port.dir {
                     PortDir::Input => "input",
                     PortDir::Output => "output",
                 };
                 let pname = self.sig_name(port.signal);
                 let comma = if idx + 1 < active_ports.len() { "," } else { "" };
-                let _ = writeln!(out, "  {dir} {}{pname}{comma}", sv_logic_prefix(*w));
+                let comment = self
+                    .sig_map
+                    .get(&port.signal)
+                    .and_then(|sig| self.signal_inline_comment(sig))
+                    .map(|c| format!("  // {c}"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "  {dir} {}{pname}{comma}{comment}", sv_logic_prefix(*w));
             }
             let _ = writeln!(out, ");");
+        }
+
+        // Localparams (only those referenced by this module, avoiding UNUSEDPARAM warnings).
+        for (pname, width, val) in &self.localparams {
+            let decl = sv_bit_const(&BitConst::from_u64(*val, *width));
+            if *width == 1 {
+                let _ = writeln!(out, "  localparam logic {pname} = {decl};");
+            } else {
+                let _ = writeln!(out, "  localparam logic [{}:0] {pname} = {decl};", *width - 1);
+            }
         }
 
         // A feed-forward chain such as carry[i+1] = f(carry[i]) is acyclic
@@ -217,7 +393,11 @@ impl<'a> ModuleEmitter<'a> {
                 } else {
                     ""
                 };
-                let _ = writeln!(out, "  {}{sname}{hint};", sv_logic_prefix(sig.width));
+                let comment = self
+                    .signal_inline_comment(sig)
+                    .map(|c| format!("  // {c}"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "  {}{sname}{hint};{comment}", sv_logic_prefix(sig.width));
             }
         }
 
@@ -349,6 +529,239 @@ impl<'a> ModuleEmitter<'a> {
         let _ = writeln!(out, "  end");
     }
 
+    fn resolve_expr_hw_type(&self, mut expr: &Expr) -> Option<&'a HwType> {
+        let mut off_lo = 0u32;
+        let slice_w = expr.width();
+        while let Expr::Slice { operand, lo, .. } = expr {
+            off_lo = off_lo.checked_add(*lo)?;
+            expr = operand.as_ref();
+        }
+        let Expr::Signal { id, .. } = expr else {
+            return None;
+        };
+        let sig = self.sig_map.get(id)?;
+        if off_lo == 0 && slice_w == sig.width {
+            Some(&sig.hw_type)
+        } else {
+            sig.hw_type
+                .resolve_slice_type(off_lo, slice_w)
+                .or_else(|| sig.hw_type.resolve_union_tag(off_lo, slice_w))
+        }
+    }
+
+    fn resolve_lvalue_hw_type(&self, lhs: &LValue) -> Option<&'a HwType> {
+        match lhs {
+            LValue::Whole { signal } => self.sig_map.get(signal).map(|s| &s.hw_type),
+            LValue::Slice { signal, lo, width } => {
+                let sig = self.sig_map.get(signal)?;
+                if *lo == 0 && *width == sig.width {
+                    Some(&sig.hw_type)
+                } else {
+                    sig.hw_type
+                        .resolve_slice_type(*lo, *width)
+                        .or_else(|| sig.hw_type.resolve_union_tag(*lo, *width))
+                }
+            }
+        }
+    }
+
+    fn try_symbolic_const(&mut self, ty: &HwType, c: &BitConst) -> Option<String> {
+        let val_u128 = c.as_u128()?;
+        let val = u64::try_from(val_u128).ok()?;
+        let (type_name, expected_w, variant_name) = match ty {
+            HwType::Enum {
+                name,
+                width,
+                variants,
+            } => {
+                if *width == 0 || *width != c.width {
+                    return None;
+                }
+                let v = variants.iter().find(|v| v.value == val)?;
+                (name.as_str(), *width, v.name.as_str())
+            }
+            HwType::Union {
+                name,
+                tag_width,
+                variants,
+                ..
+            } => {
+                if name == "Option" || variants.len() < 2 || *tag_width == 0 || *tag_width != c.width {
+                    return None;
+                }
+                let v = variants.iter().find(|v| v.tag == val)?;
+                (name.as_str(), *tag_width, v.name.as_str())
+            }
+            _ => return None,
+        };
+        let raw_param = format!(
+            "{}_{}",
+            type_name.to_ascii_uppercase(),
+            variant_name.to_ascii_uppercase()
+        );
+        let base_ident = sanitize_ident(&raw_param);
+        let key = (base_ident.clone(), expected_w, val);
+        if let Some(existing) = self.localparam_lookup.get(&key) {
+            return Some(existing.clone());
+        }
+        let pname = alloc_unique_ident(&base_ident, &mut self.used_names);
+        self.localparam_lookup.insert(key, pname.clone());
+        self.localparams.push((pname.clone(), expected_w, val));
+        Some(pname)
+    }
+
+    fn signal_inline_comment(&self, sig: &IrSignal) -> Option<String> {
+        if !self.emit_comments {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(layout) = sig.hw_type.describe_layout() {
+            parts.push(layout);
+        }
+        if let Some(IrTiming::SingleCycle { offset, .. }) =
+            self.timing.and_then(|t| t.signal_timings.get(&sig.id))
+            && *offset != 0
+        {
+            if *offset > 0 {
+                parts.push(format!("t+{offset}"));
+            } else {
+                parts.push(format!("t{offset}"));
+            }
+        }
+        if let Some(note) = self.debug.and_then(|d| d.signal_notes.get(&sig.id)) {
+            parts.push(note.clone());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        }
+    }
+
+    fn collect_slice_paths_in_expr(&self, root: &Expr, paths: &mut Vec<String>) {
+        let mut stack = vec![root];
+        while let Some(expr) = stack.pop() {
+            match expr {
+                Expr::Slice { operand, hi, lo } => {
+                    let mut cur = operand.as_ref();
+                    let mut eff_lo = *lo;
+                    let w = hi.saturating_sub(*lo).saturating_add(1);
+                    while let Expr::Slice {
+                        operand: inner,
+                        lo: inner_lo,
+                        ..
+                    } = cur
+                    {
+                        eff_lo = eff_lo.saturating_add(*inner_lo);
+                        cur = inner.as_ref();
+                    }
+                    if let Expr::Signal { id, .. } = cur
+                        && let Some(sig) = self.sig_map.get(id)
+                        && is_comment_aggregate_type(&sig.hw_type)
+                    {
+                        let sname = self.sig_name(*id);
+                        if let Some(path) = sig.hw_type.format_bit_range_path(sname, eff_lo, w)
+                            && !paths.contains(&path)
+                        {
+                            paths.push(path);
+                        }
+                    } else {
+                        stack.push(operand);
+                    }
+                }
+                Expr::Unary { operand, .. }
+                | Expr::Repeat { operand, .. }
+                | Expr::ZeroExtend { operand, .. }
+                | Expr::SignExtend { operand, .. } => stack.push(operand),
+                Expr::Binary { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Expr::Concat { parts, .. } => {
+                    for p in parts.iter().rev() {
+                        stack.push(p);
+                    }
+                }
+                Expr::Mux {
+                    cond,
+                    then_val,
+                    else_val,
+                    ..
+                } => {
+                    stack.push(else_val);
+                    stack.push(then_val);
+                    stack.push(cond);
+                }
+                Expr::Select {
+                    index, elements, ..
+                } => {
+                    for e in elements.iter().rev() {
+                        stack.push(e);
+                    }
+                    stack.push(index);
+                }
+                Expr::Const(_) | Expr::Signal { .. } => {}
+            }
+        }
+    }
+
+    fn format_assign_comment(&self, lhs: &LValue, rhs: &Expr, used_sym: bool) -> String {
+        if !self.emit_comments {
+            return String::new();
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if !used_sym
+            && let Expr::Const(c) = rhs
+            && let Some(ty) = self.resolve_lvalue_hw_type(lhs)
+            && let Some(desc) = describe_const_for_type(ty, c)
+        {
+            notes.push(desc);
+        }
+
+        let mut slice_paths = Vec::new();
+        if let LValue::Slice { signal, lo, width } = lhs
+            && let Some(sig) = self.sig_map.get(signal)
+            && is_comment_aggregate_type(&sig.hw_type)
+        {
+            let sname = self.sig_name(*signal);
+            if let Some(path) = sig.hw_type.format_bit_range_path(sname, *lo, *width) {
+                slice_paths.push(path);
+            }
+        }
+        self.collect_slice_paths_in_expr(rhs, &mut slice_paths);
+        if !slice_paths.is_empty() {
+            let truncated = if slice_paths.len() > 3 {
+                format!("{}, ...", slice_paths[..3].join(", "))
+            } else {
+                slice_paths.join(", ")
+            };
+            notes.push(truncated);
+        }
+
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!("  // {}", notes.join("; "))
+        }
+    }
+
+    fn find_masked_case_patterns(&self, items: &[neo_ir::CaseItem]) -> Option<&'a Vec<String>> {
+        let dbg = self.debug?;
+        if dbg.masked_case_patterns.is_empty() {
+            return None;
+        }
+        for item in items {
+            for s in &item.stmts {
+                if let Stmt::Assign { lhs, .. } = s
+                    && let Some(pats) = dbg.masked_case_patterns.get(&lhs.signal())
+                {
+                    return Some(pats);
+                }
+            }
+        }
+        None
+    }
+
     fn emit_assign(&mut self, assign: &IrAssign, out: &mut String) {
         let Some(lhs_str) = self.format_lvalue(&assign.lhs) else {
             return;
@@ -356,8 +769,18 @@ impl<'a> ModuleEmitter<'a> {
         if assign.rhs.width() == 0 {
             return;
         }
-        let rhs_str = self.lower_expr_module(&assign.rhs, false, false);
-        let _ = writeln!(out, "  assign {lhs_str} = {rhs_str};");
+        let mut used_sym = false;
+        let rhs_str = if let Expr::Const(c) = &assign.rhs
+            && let Some(ty) = self.resolve_lvalue_hw_type(&assign.lhs)
+            && let Some(pname) = self.try_symbolic_const(ty, c)
+        {
+            used_sym = true;
+            pname
+        } else {
+            self.lower_expr_module(&assign.rhs, false, false)
+        };
+        let comment = self.format_assign_comment(&assign.lhs, &assign.rhs, used_sym);
+        let _ = writeln!(out, "  assign {lhs_str} = {rhs_str};{comment}");
     }
 
     fn emit_comb_block(&mut self, block: &IrCombBlock, out: &mut String) {
@@ -369,9 +792,7 @@ impl<'a> ModuleEmitter<'a> {
                 init_temps: &mut init_temps,
                 prep_stmts: &mut prep_stmts,
             };
-            for stmt in &block.stmts {
-                self.emit_stmt(stmt, 2, &mut target, &mut stmts_buf);
-            }
+            self.emit_stmts(&block.stmts, 2, &mut target, &mut stmts_buf);
         }
         if stmts_buf.is_empty() && init_temps.is_empty() {
             return;
@@ -388,7 +809,16 @@ impl<'a> ModuleEmitter<'a> {
             .filter(|(t, _)| all_written.contains(t) && !definitely_written.contains(t))
             .collect();
 
+        if self.emit_comments
+            && let Some(name) = block.name.as_deref()
+            && name != "comb"
+        {
+            let _ = writeln!(out, "  // comb: {name}");
+        }
         let _ = writeln!(out, "  always_comb begin");
+        if self.emit_comments && !cond_inits.is_empty() {
+            let _ = writeln!(out, "    // default zeros to prevent latches");
+        }
         for (target, w) in &cond_inits {
             let _ = writeln!(out, "    {target} = {};", sv_zero_literal(*w));
         }
@@ -496,18 +926,226 @@ impl<'a> ModuleEmitter<'a> {
     fn lower_stmt_expr(
         &mut self,
         expr: &Expr,
-        sensitive_ctx: bool,
+        unsigned_ctx: bool,
         pad: &str,
         target: &mut HoistTarget<'_>,
         out: &mut String,
     ) -> String {
-        let rendered = self.lower_expr(expr, false, sensitive_ctx, target);
+        let rendered = self.lower_expr(expr, false, unsigned_ctx, target, Prec::Ternary);
         if let HoistTarget::Comb { prep_stmts, .. } = target {
             for line in prep_stmts.drain(..) {
                 let _ = writeln!(out, "{pad}{line}");
             }
         }
         rendered
+    }
+
+    fn emit_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        indent: usize,
+        target: &mut HoistTarget<'_>,
+        out: &mut String,
+    ) {
+        let pad = "  ".repeat(indent);
+        let mut i = 0;
+        while i < stmts.len() {
+            if let Some((consumed, run)) = match_decoded_write_run(&stmts[i..]) {
+                self.emit_decoded_write_run(&run, &pad, target, out);
+                i += consumed;
+                continue;
+            }
+            self.emit_stmt(&stmts[i], indent, target, out);
+            i += 1;
+        }
+    }
+
+    fn emit_decoded_write_run(
+        &mut self,
+        run: &DecodedWriteRun<'_>,
+        pad: &str,
+        target: &mut HoistTarget<'_>,
+        out: &mut String,
+    ) {
+        let Some(base_sig) = self.sig_map.get(&run.base_sig) else {
+            return;
+        };
+        let base_w = base_sig.width;
+        let base_name = self.sig_name(run.base_sig).to_string();
+        let assign_op = match target {
+            HoistTarget::Comb { .. } => "=",
+            HoistTarget::Module => "<=",
+        };
+
+        let idx_w = run.index.width();
+        let off_w = clog2(base_w).max(1);
+        let full_cov = idx_w < 31 && (1u32 << idx_w) <= run.count;
+        let need_idx_hoist = !is_simple_sig_or_sig_slice(run.index)
+            && (!full_cov || idx_w > off_w || run.stride > 1);
+        let idx_s = self.lower_expr(
+            run.index,
+            need_idx_hoist,
+            true,
+            target,
+            Prec::Unary,
+        );
+        let rhs_s = self.lower_expr(run.rhs, false, false, target, Prec::Ternary);
+        let mut idx_off = self.format_sized_index(run.index, &idx_s, idx_w, off_w, target);
+        if let HoistTarget::Comb { prep_stmts, .. } = target {
+            for line in prep_stmts.drain(..) {
+                let _ = writeln!(out, "{pad}{line}");
+            }
+        }
+        if idx_off.is_empty() {
+            idx_off = idx_s.clone();
+        }
+        let target_lhs = if run.elem_w == 1 && run.base_lo == 0 && run.stride == 1 {
+            format!("{base_name}[{idx_off}]")
+        } else {
+            let off_expr = format_strided_offset(run.base_lo, run.stride, &idx_off, off_w);
+            format!("{base_name}[{off_expr} +: {}]", run.elem_w)
+        };
+        if full_cov {
+            let _ = writeln!(out, "{pad}{target_lhs} {assign_op} {rhs_s};");
+        } else {
+            let _ = writeln!(out, "{pad}if ({idx_s} < {idx_w}'d{}) begin", run.count);
+            let _ = writeln!(out, "{pad}  {target_lhs} {assign_op} {rhs_s};");
+            let _ = writeln!(out, "{pad}end");
+        }
+    }
+
+    fn emit_1bit_case_as_if(
+        &mut self,
+        scrutinee: &Expr,
+        items: &[neo_ir::CaseItem],
+        default: &[Stmt],
+        indent: usize,
+        target: &mut HoistTarget<'_>,
+        out: &mut String,
+    ) -> bool {
+        if scrutinee.width() != 1 || items.is_empty() || items.len() > 2 {
+            return false;
+        }
+        let mut arm_true: Option<&[Stmt]> = None;
+        let mut arm_false: Option<&[Stmt]> = None;
+        for item in items {
+            if item.patterns.len() != 1 {
+                return false;
+            }
+            match item.patterns[0].as_u128() {
+                Some(1) if arm_true.is_none() => arm_true = Some(&item.stmts),
+                Some(0) if arm_false.is_none() => arm_false = Some(&item.stmts),
+                _ => return false,
+            }
+        }
+        let on_true = arm_true.unwrap_or(default);
+        let on_false = arm_false.unwrap_or(default);
+        let pad = "  ".repeat(indent);
+        if on_true.is_empty() && on_false.is_empty() {
+            return true;
+        }
+        let opt_tags = self.emit_comments.then(|| {
+            if matches!(
+                self.resolve_expr_hw_type(scrutinee),
+                Some(HwType::Union { name, .. }) if name == "Option"
+            ) {
+                Some(("  // Option::Valid", "  // Option::Invalid"))
+            } else {
+                None
+            }
+        }).flatten();
+        if on_true.is_empty() {
+            let neg_cond = Expr::Unary {
+                op: UnaryOp::LogNot,
+                operand: Box::new(scrutinee.clone()),
+                width: 1,
+            };
+            let cond_str = self.lower_stmt_expr(&neg_cond, true, &pad, target, out);
+            let comment = opt_tags.map(|(_, f)| f).unwrap_or("");
+            let _ = writeln!(out, "{pad}if ({cond_str}) begin{comment}");
+            self.emit_stmts(on_false, indent + 1, target, out);
+            let _ = writeln!(out, "{pad}end");
+            return true;
+        }
+        let cond_str = self.lower_stmt_expr(scrutinee, true, &pad, target, out);
+        let then_comment = opt_tags.map(|(t, _)| t).unwrap_or("");
+        let _ = writeln!(out, "{pad}if ({cond_str}) begin{then_comment}");
+        self.emit_stmts(on_true, indent + 1, target, out);
+        if on_false.is_empty() {
+            let _ = writeln!(out, "{pad}end");
+        } else if let [Stmt::If {
+            cond: e_cond,
+            then_stmts: e_then,
+            else_stmts: e_else,
+        }] = on_false
+        {
+            self.emit_else_if_chain(e_cond, e_then, e_else, indent, target, out);
+        } else {
+            let else_comment = opt_tags.map(|(_, f)| f).unwrap_or("");
+            let _ = writeln!(out, "{pad}end else begin{else_comment}");
+            self.emit_stmts(on_false, indent + 1, target, out);
+            let _ = writeln!(out, "{pad}end");
+        }
+        true
+    }
+
+    fn emit_else_if_chain<'b>(
+        &mut self,
+        mut cond: &'b Expr,
+        mut then_stmts: &'b [Stmt],
+        mut else_stmts: &'b [Stmt],
+        indent: usize,
+        target: &mut HoistTarget<'_>,
+        out: &mut String,
+    ) {
+        let pad = "  ".repeat(indent);
+        loop {
+            let cond_str = self.lower_expr(cond, false, true, target, Prec::Ternary);
+            let has_prep = matches!(
+                target,
+                HoistTarget::Comb { prep_stmts, .. } if !prep_stmts.is_empty()
+            );
+            if has_prep {
+                let _ = writeln!(out, "{pad}end else begin");
+                let inner_pad = "  ".repeat(indent + 1);
+                if let HoistTarget::Comb { prep_stmts, .. } = target {
+                    for line in prep_stmts.drain(..) {
+                        let _ = writeln!(out, "{inner_pad}{line}");
+                    }
+                }
+                let _ = writeln!(out, "{inner_pad}if ({cond_str}) begin");
+                self.emit_stmts(then_stmts, indent + 2, target, out);
+                if else_stmts.is_empty() {
+                    let _ = writeln!(out, "{inner_pad}end");
+                } else {
+                    let _ = writeln!(out, "{inner_pad}end else begin");
+                    self.emit_stmts(else_stmts, indent + 2, target, out);
+                    let _ = writeln!(out, "{inner_pad}end");
+                }
+                let _ = writeln!(out, "{pad}end");
+                return;
+            }
+            let _ = writeln!(out, "{pad}end else if ({cond_str}) begin");
+            self.emit_stmts(then_stmts, indent + 1, target, out);
+            if else_stmts.is_empty() {
+                let _ = writeln!(out, "{pad}end");
+                return;
+            } else if let [Stmt::If {
+                cond: next_cond,
+                then_stmts: next_then,
+                else_stmts: next_else,
+            }] = else_stmts
+            {
+                cond = next_cond;
+                then_stmts = next_then;
+                else_stmts = next_else;
+            } else {
+                let _ = writeln!(out, "{pad}end else begin");
+                self.emit_stmts(else_stmts, indent + 1, target, out);
+                let _ = writeln!(out, "{pad}end");
+                return;
+            }
+        }
     }
 
     fn emit_stmt(
@@ -529,30 +1167,43 @@ impl<'a> ModuleEmitter<'a> {
                 // For sequential blocks (HoistTarget::Module), all RHS reads in always_ff observe
                 // pre-edge values, so hoisting temps to combinational wires preserves exact
                 // semantics without blocking '=' in always_ff.
-                let rhs_str = self.lower_stmt_expr(rhs, false, &pad, target, out);
+                let mut used_sym = false;
+                let rhs_str = if let Expr::Const(c) = rhs
+                    && let Some(ty) = self.resolve_lvalue_hw_type(lhs)
+                    && let Some(pname) = self.try_symbolic_const(ty, c)
+                {
+                    used_sym = true;
+                    pname
+                } else {
+                    self.lower_stmt_expr(rhs, false, &pad, target, out)
+                };
                 let assign_op = match target {
                     HoistTarget::Comb { .. } => "=",
                     HoistTarget::Module => "<=",
                 };
-                let _ = writeln!(out, "{pad}{lhs_str} {assign_op} {rhs_str};");
+                let comment = self.format_assign_comment(lhs, rhs, used_sym);
+                let _ = writeln!(out, "{pad}{lhs_str} {assign_op} {rhs_str};{comment}");
             }
             Stmt::If {
                 cond,
                 then_stmts,
                 else_stmts,
             } => {
-                let cond_str = self.lower_stmt_expr(cond, false, &pad, target, out);
+                let cond_str = self.lower_stmt_expr(cond, true, &pad, target, out);
                 let _ = writeln!(out, "{pad}if ({cond_str}) begin");
-                for s in then_stmts {
-                    self.emit_stmt(s, indent + 1, target, out);
-                }
+                self.emit_stmts(then_stmts, indent + 1, target, out);
                 if else_stmts.is_empty() {
                     let _ = writeln!(out, "{pad}end");
+                } else if let [Stmt::If {
+                    cond: e_cond,
+                    then_stmts: e_then,
+                    else_stmts: e_else,
+                }] = else_stmts.as_slice()
+                {
+                    self.emit_else_if_chain(e_cond, e_then, e_else, indent, target, out);
                 } else {
                     let _ = writeln!(out, "{pad}end else begin");
-                    for s in else_stmts {
-                        self.emit_stmt(s, indent + 1, target, out);
-                    }
+                    self.emit_stmts(else_stmts, indent + 1, target, out);
                     let _ = writeln!(out, "{pad}end");
                 }
             }
@@ -562,22 +1213,45 @@ impl<'a> ModuleEmitter<'a> {
                 items,
                 default,
             } => {
+                if self.emit_1bit_case_as_if(scrutinee, items, default, indent, target, out) {
+                    return;
+                }
+                let scr_ty = self.resolve_expr_hw_type(scrutinee);
+                let masked_pats = self
+                    .emit_comments
+                    .then(|| self.find_masked_case_patterns(items))
+                    .flatten();
                 let scr_str = self.lower_stmt_expr(scrutinee, true, &pad, target, out);
                 let kw = if *unique { "unique case" } else { "case" };
                 let _ = writeln!(out, "{pad}{kw} ({scr_str})");
-                for item in items {
-                    let pats: Vec<String> = item.patterns.iter().map(sv_bit_const).collect();
-                    let _ = writeln!(out, "{pad}  {}: begin", pats.join(", "));
-                    for s in &item.stmts {
-                        self.emit_stmt(s, indent + 2, target, out);
-                    }
+                for (arm_idx, item) in items.iter().enumerate() {
+                    let pats: Vec<String> = item
+                        .patterns
+                        .iter()
+                        .map(|pat| {
+                            scr_ty
+                                .and_then(|ty| self.try_symbolic_const(ty, pat))
+                                .unwrap_or_else(|| sv_bit_const(pat))
+                        })
+                        .collect();
+                    let comment = masked_pats
+                        .and_then(|ps| {
+                            let one_pos = item
+                                .patterns
+                                .first()
+                                .and_then(|p| p.bits.chars().position(|c| c == '1'))
+                                .unwrap_or(arm_idx);
+                            ps.get(one_pos)
+                        })
+                        .map(|pat| format!("  // pattern: {pat}"))
+                        .unwrap_or_default();
+                    let _ = writeln!(out, "{pad}  {}: begin{comment}", pats.join(", "));
+                    self.emit_stmts(&item.stmts, indent + 2, target, out);
                     let _ = writeln!(out, "{pad}  end");
                 }
                 if !default.is_empty() {
                     let _ = writeln!(out, "{pad}  default: begin");
-                    for s in default {
-                        self.emit_stmt(s, indent + 2, target, out);
-                    }
+                    self.emit_stmts(default, indent + 2, target, out);
                     let _ = writeln!(out, "{pad}  end");
                 } else if !case_is_full(scrutinee.width(), items, default) {
                     let _ = writeln!(out, "{pad}  default: ;");
@@ -596,11 +1270,12 @@ impl<'a> ModuleEmitter<'a> {
         let mut target = HoistTarget::Module;
         let Some(reset) = &block.reset else {
             let mut stmts_buf = String::new();
-            for stmt in &block.stmts {
-                self.emit_stmt(stmt, 2, &mut target, &mut stmts_buf);
-            }
+            self.emit_stmts(&block.stmts, 2, &mut target, &mut stmts_buf);
             if stmts_buf.is_empty() {
                 return;
+            }
+            if self.emit_comments && self.has_reset_seq && self.has_unreset_seq {
+                let _ = writeln!(out, "  // unreset registers");
             }
             let _ = writeln!(out, "  always_ff @({edge} {clk_name}) begin");
             out.push_str(&stmts_buf);
@@ -608,17 +1283,20 @@ impl<'a> ModuleEmitter<'a> {
             return;
         };
         let mut reset_buf = String::new();
-        for stmt in &reset.stmts {
-            self.emit_stmt(stmt, 3, &mut target, &mut reset_buf);
-        }
+        self.emit_stmts(&reset.stmts, 3, &mut target, &mut reset_buf);
         let mut stmts_buf = String::new();
-        for stmt in &block.stmts {
-            self.emit_stmt(stmt, 3, &mut target, &mut stmts_buf);
-        }
+        self.emit_stmts(&block.stmts, 3, &mut target, &mut stmts_buf);
         if reset_buf.is_empty() && stmts_buf.is_empty() {
             return;
         }
         let rst_name = self.sig_name(reset.signal).to_string();
+        if self.emit_comments && self.has_reset_seq && self.has_unreset_seq {
+            let rkind = match reset.kind {
+                IrResetKind::Sync => "sync",
+                IrResetKind::Async => "async",
+            };
+            let _ = writeln!(out, "  // resettable registers ({rkind} reset: {rst_name})");
+        }
         match reset.kind {
             IrResetKind::Sync => {
                 let _ = writeln!(out, "  always_ff @({edge} {clk_name}) begin");
@@ -700,9 +1378,9 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     /// Lowers an expression in module context (hoists temps to module-level wires).
-    fn lower_expr_module(&mut self, expr: &Expr, need_ident: bool, sensitive_ctx: bool) -> String {
+    fn lower_expr_module(&mut self, expr: &Expr, need_ident: bool, unsigned_ctx: bool) -> String {
         let mut sink = HoistTarget::Module;
-        self.lower_expr(expr, need_ident, sensitive_ctx, &mut sink)
+        self.lower_expr(expr, need_ident, unsigned_ctx, &mut sink, Prec::Ternary)
     }
 
     fn hoist_wire(&mut self, width: u32, rhs: String, sink: &mut HoistTarget<'_>) -> String {
@@ -730,12 +1408,95 @@ impl<'a> ModuleEmitter<'a> {
         tname
     }
 
+    fn try_simple_signal_or_slice(&self, expr: &Expr) -> Option<(String, String)> {
+        let mut cur = expr;
+        let mut eff_lo = 0u32;
+        let mut eff_hi = expr.width().checked_sub(1)?;
+        let mut sliced = false;
+        while let Expr::Slice {
+            operand,
+            lo,
+            hi,
+        } = cur
+        {
+            if !sliced {
+                eff_hi = *hi;
+                eff_lo = *lo;
+                sliced = true;
+            } else {
+                eff_hi = eff_hi.checked_add(*lo)?;
+                eff_lo = eff_lo.checked_add(*lo)?;
+            }
+            cur = operand.as_ref();
+        }
+        let Expr::Signal { id, width } = cur else {
+            return None;
+        };
+        if *width == 0 {
+            return None;
+        }
+        let name = self.sig_name(*id);
+        if !sliced || (eff_lo == 0 && eff_hi + 1 == *width) {
+            Some((name.to_string(), format!("{name}[{}]", width - 1)))
+        } else if eff_hi == eff_lo {
+            Some((format!("{name}[{eff_lo}]"), format!("{name}[{eff_hi}]")))
+        } else {
+            Some((
+                format!("{name}[{eff_hi}:{eff_lo}]"),
+                format!("{name}[{eff_hi}]"),
+            ))
+        }
+    }
+
+    fn format_sized_index(
+        &mut self,
+        index: &Expr,
+        idx_s: &str,
+        idx_w: u32,
+        off_w: u32,
+        sink: &mut HoistTarget<'_>,
+    ) -> String {
+        if idx_w == off_w {
+            return idx_s.to_string();
+        }
+        if idx_w < off_w {
+            return format!("{{{}'d0, {idx_s}}}", off_w - idx_w);
+        }
+        // idx_w > off_w: narrow safely via constant bit-select on a simple signal or slice,
+        // or hoist to a wire if compound.
+        let mut cur = index;
+        let mut base_lo = 0u32;
+        while let Expr::Slice { operand, lo, .. } = cur {
+            base_lo = base_lo.saturating_add(*lo);
+            cur = operand.as_ref();
+        }
+        if let Expr::Signal { id, .. } = cur {
+            let sname = self.sig_name(*id);
+            return if off_w == 1 {
+                format!("{sname}[{base_lo}]")
+            } else {
+                format!("{sname}[{}:{base_lo}]", base_lo + off_w - 1)
+            };
+        }
+        let hoisted = if is_valid_sv_ident(idx_s) {
+            idx_s.to_string()
+        } else {
+            self.hoist_wire(idx_w, idx_s.to_string(), sink)
+        };
+        if off_w == 1 {
+            format!("{hoisted}[0]")
+        } else {
+            format!("{hoisted}[{}:0]", off_w - 1)
+        }
+    }
+
     fn lower_expr(
         &mut self,
         expr: &Expr,
         need_ident: bool,
-        sensitive_ctx: bool,
+        unsigned_ctx: bool,
         sink: &mut HoistTarget<'_>,
+        min_prec: Prec,
     ) -> String {
         let w = expr.width();
         if w == 0 {
@@ -743,22 +1504,25 @@ impl<'a> ModuleEmitter<'a> {
         }
         let depth = self.expr_depth;
         self.expr_depth = depth + 1;
-        let out = self.lower_expr_inner(expr, need_ident, sensitive_ctx, sink, depth);
+        let (out, prec) = self.lower_expr_inner(expr, need_ident, unsigned_ctx, sink, depth);
         self.expr_depth = depth;
-        out
+        if prec < min_prec {
+            format!("({out})")
+        } else {
+            out
+        }
     }
 
     fn lower_expr_inner(
         &mut self,
         expr: &Expr,
         need_ident: bool,
-        sensitive_ctx: bool,
+        unsigned_ctx: bool,
         sink: &mut HoistTarget<'_>,
         depth: usize,
-    ) -> String {
+    ) -> (String, Prec) {
         let w = expr.width();
 
-        // Always hoist Select into a temporary driven by a unique case block.
         if let Expr::Select {
             index,
             elements,
@@ -766,11 +1530,53 @@ impl<'a> ModuleEmitter<'a> {
             width,
         } = expr
         {
-            let idx_str = self.lower_expr(index, false, true, sink);
+            if let Some((base_id, base_w, base_lo, stride)) = match_strided_select(elements, *width)
+            {
+                let count = elements.len() as u32;
+                let idx_w = index.width();
+                let off_w = clog2(base_w).max(1);
+                let full_cov = idx_w < 31 && (1u32 << idx_w) <= count;
+                let base_name = self.sig_name(base_id).to_string();
+                let need_idx_hoist = !is_simple_sig_or_sig_slice(index)
+                    && (!full_cov || idx_w > off_w || stride > 1);
+                let idx_s = self.lower_expr(index, need_idx_hoist, true, sink, Prec::Unary);
+                let idx_off = self.format_sized_index(index, &idx_s, idx_w, off_w, sink);
+                let access = if *width == 1 && base_lo == 0 && stride == 1 {
+                    format!("{base_name}[{idx_off}]")
+                } else {
+                    let off_expr = format_strided_offset(base_lo, stride, &idx_off, off_w);
+                    format!("{base_name}[{off_expr} +: {width}]")
+                };
+                let (raw, prec) = if full_cov {
+                    (access, Prec::Atom)
+                } else {
+                    let def_s = if *default_zero {
+                        sv_zero_literal(*width)
+                    } else {
+                        self.lower_expr(
+                            elements.last().unwrap(),
+                            false,
+                            true,
+                            sink,
+                            Prec::Ternary.next(),
+                        )
+                    };
+                    (
+                        format!("({idx_s} < {idx_w}'d{count}) ? {access} : {def_s}"),
+                        Prec::Ternary,
+                    )
+                };
+                if need_ident || (depth > 0 && depth.is_multiple_of(24)) {
+                    return (self.hoist_wire(w, raw, sink), Prec::Atom);
+                }
+                return (raw, prec);
+            }
+
+            let idx_str = self.lower_expr(index, false, true, sink, Prec::Ternary);
             let idx_w = index.width();
             let elems: Vec<String> = elements
                 .iter()
-                .map(|e| self.lower_expr(e, false, false, sink))
+                .map(|e| self.lower_expr(e, false, false, sink, Prec::Ternary))
                 .collect();
             let (case_arms, default_val) = if *default_zero {
                 (&elems[..], sv_zero_literal(*width))
@@ -806,31 +1612,37 @@ impl<'a> ModuleEmitter<'a> {
                     prep_stmts.push("endcase".to_string());
                 }
             }
-            return tname;
+            return (tname, Prec::Atom);
         }
 
-        // Determine if this expression should be hoisted to preserve SV width rules or satisfy Slice.
         let is_signal = matches!(expr, Expr::Signal { .. });
-        let is_width_sensitive = is_context_width_sensitive(expr);
 
-        let raw = match expr {
-            Expr::Const(c) => sv_bit_const(c),
-            Expr::Signal { id, .. } => self.sig_name(*id).to_string(),
+        let (raw, prec) = match expr {
+            Expr::Const(c) => (sv_bit_const(c), Prec::Atom),
+            Expr::Signal { id, .. } => (self.sig_name(*id).to_string(), Prec::Atom),
             Expr::Unary { op, operand, .. } => {
                 if operand.width() == 0 {
-                    match op {
+                    let s = match op {
                         UnaryOp::LogNot | UnaryOp::RedAnd => "1'b1".to_string(),
                         UnaryOp::RedOr | UnaryOp::RedXor | UnaryOp::BitNot => "1'b0".to_string(),
-                    }
+                    };
+                    (s, Prec::Atom)
+                } else if matches!(op, UnaryOp::LogNot) && operand.width() > 1 {
+                    let op_s = self.lower_expr(operand, false, true, sink, Prec::Shift);
+                    (
+                        format!("{op_s} == {}", sv_zero_literal(operand.width())),
+                        Prec::Equality,
+                    )
                 } else {
-                    let op_s = self.lower_expr(operand, false, true, sink);
-                    match op {
-                        UnaryOp::BitNot => format!("(~{op_s})"),
-                        UnaryOp::LogNot => format!("(!{op_s})"),
-                        UnaryOp::RedAnd => format!("(&{op_s})"),
-                        UnaryOp::RedOr => format!("(|{op_s})"),
-                        UnaryOp::RedXor => format!("(^{op_s})"),
-                    }
+                    let op_s = self.lower_expr(operand, false, true, sink, Prec::Atom);
+                    let tok = match op {
+                        UnaryOp::BitNot => "~",
+                        UnaryOp::LogNot => "!",
+                        UnaryOp::RedAnd => "&",
+                        UnaryOp::RedOr => "|",
+                        UnaryOp::RedXor => "^",
+                    };
+                    (format!("{tok}{op_s}"), Prec::Unary)
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -840,28 +1652,35 @@ impl<'a> ModuleEmitter<'a> {
                     BinaryOp::Eq | BinaryOp::ULte | BinaryOp::UGte | BinaryOp::SLte | BinaryOp::SGte
                         if lw == 0 =>
                     {
-                        "1'b1".to_string()
+                        ("1'b1".to_string(), Prec::Atom)
                     }
                     BinaryOp::Neq | BinaryOp::ULt | BinaryOp::UGt | BinaryOp::SLt | BinaryOp::SGt
                         if lw == 0 =>
                     {
-                        "1'b0".to_string()
+                        ("1'b0".to_string(), Prec::Atom)
                     }
                     BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr if rw == 0 => {
-                        self.lower_expr(lhs, need_ident, sensitive_ctx, sink)
+                        return self.lower_expr_inner(lhs, need_ident, unsigned_ctx, sink, depth);
                     }
                     BinaryOp::AShr => {
-                        // Always hoist AShr into its own typed temporary assignment with a plain
-                        // W-bit LHS identifier so IEEE 1800 context-determined unsignedness from
-                        // enclosing expressions (e.g. `(x >>> s) + y`) can never silently turn
-                        // `>>>` into a logical right shift.
-                        let l = self.lower_expr(lhs, true, true, sink);
-                        let r = self.lower_expr(rhs, false, true, sink);
-                        return self.hoist_wire(w, format!("($signed({l}) >>> {r})"), sink);
+                        let nested_ashr = matches!(
+                            lhs.as_ref(),
+                            Expr::Binary {
+                                op: BinaryOp::AShr,
+                                ..
+                            }
+                        );
+                        let l = self.lower_expr(lhs, false, nested_ashr, sink, Prec::Ternary);
+                        let r = self.lower_expr(rhs, false, true, sink, Prec::Shift.next());
+                        let expr_s = format!("$signed({l}) >>> {r}");
+                        if unsigned_ctx || need_ident {
+                            return (self.hoist_wire(w, expr_s, sink), Prec::Atom);
+                        }
+                        (expr_s, Prec::Shift)
                     }
                     BinaryOp::SLt | BinaryOp::SLte | BinaryOp::SGt | BinaryOp::SGte => {
-                        let l = self.lower_expr(lhs, false, true, sink);
-                        let r = self.lower_expr(rhs, false, true, sink);
+                        let l = self.lower_expr(lhs, false, true, sink, Prec::Ternary);
+                        let r = self.lower_expr(rhs, false, true, sink, Prec::Ternary);
                         let tok = match op {
                             BinaryOp::SLt => "<",
                             BinaryOp::SLte => "<=",
@@ -869,57 +1688,99 @@ impl<'a> ModuleEmitter<'a> {
                             BinaryOp::SGte => ">=",
                             _ => unreachable!(),
                         };
-                        format!("($signed({l}) {tok} $signed({r}))")
+                        (format!("$signed({l}) {tok} $signed({r})"), Prec::Relational)
                     }
-                    BinaryOp::Eq
-                    | BinaryOp::Neq
-                    | BinaryOp::ULt
-                    | BinaryOp::ULte
-                    | BinaryOp::UGt
-                    | BinaryOp::UGte => {
-                        let l = self.lower_expr(lhs, false, true, sink);
-                        let r = self.lower_expr(rhs, false, true, sink);
+                    BinaryOp::Eq | BinaryOp::Neq => {
+                        let sym_rhs = if let Expr::Const(c) = rhs.as_ref()
+                            && let Some(ty) = self.resolve_expr_hw_type(lhs)
+                        {
+                            self.try_symbolic_const(ty, c)
+                        } else {
+                            None
+                        };
+                        let sym_lhs = if sym_rhs.is_none()
+                            && let Expr::Const(c) = lhs.as_ref()
+                            && let Some(ty) = self.resolve_expr_hw_type(rhs)
+                        {
+                            self.try_symbolic_const(ty, c)
+                        } else {
+                            None
+                        };
+                        let l = sym_lhs.unwrap_or_else(|| {
+                            self.lower_expr(lhs, false, true, sink, Prec::Shift)
+                        });
+                        let r = sym_rhs.unwrap_or_else(|| {
+                            self.lower_expr(rhs, false, true, sink, Prec::Shift)
+                        });
+                        let tok = if matches!(op, BinaryOp::Eq) { "==" } else { "!=" };
+                        (format!("{l} {tok} {r}"), Prec::Equality)
+                    }
+                    BinaryOp::ULt | BinaryOp::ULte | BinaryOp::UGt | BinaryOp::UGte => {
+                        let l = self.lower_expr(lhs, false, true, sink, Prec::Shift);
+                        let r = self.lower_expr(rhs, false, true, sink, Prec::Shift);
                         let tok = match op {
-                            BinaryOp::Eq => "==",
-                            BinaryOp::Neq => "!=",
                             BinaryOp::ULt => "<",
                             BinaryOp::ULte => "<=",
                             BinaryOp::UGt => ">",
                             BinaryOp::UGte => ">=",
                             _ => unreachable!(),
                         };
-                        format!("({l} {tok} {r})")
+                        (format!("{l} {tok} {r}"), Prec::Relational)
                     }
-                    BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Add
+                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                        let my_prec = match op {
+                            BinaryOp::BitAnd => Prec::BitAnd,
+                            BinaryOp::BitOr => Prec::BitOr,
+                            BinaryOp::BitXor => Prec::BitXor,
+                            _ => unreachable!(),
+                        };
+                        let child_min = |child: &Expr| {
+                            if matches!(child, Expr::Binary { op: cop, .. } if cop == op) {
+                                my_prec
+                            } else {
+                                Prec::Unary
+                            }
+                        };
+                        let l = self.lower_expr(lhs, false, true, sink, child_min(lhs));
+                        let r = self.lower_expr(rhs, false, true, sink, child_min(rhs));
+                        let tok = match op {
+                            BinaryOp::BitAnd => "&",
+                            BinaryOp::BitOr => "|",
+                            BinaryOp::BitXor => "^",
+                            _ => unreachable!(),
+                        };
+                        (format!("{l} {tok} {r}"), my_prec)
+                    }
+                    BinaryOp::Add
                     | BinaryOp::Sub
                     | BinaryOp::Mul
                     | BinaryOp::Div
                     | BinaryOp::Rem
                     | BinaryOp::Shl
                     | BinaryOp::LShr => {
-                        let child_sens = matches!(
-                            op,
-                            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Shl | BinaryOp::LShr
-                        );
-                        let l = self.lower_expr(lhs, false, child_sens, sink);
-                        let r = self.lower_expr(rhs, false, child_sens, sink);
-                        let tok = match op {
-                            BinaryOp::BitAnd => "&",
-                            BinaryOp::BitOr => "|",
-                            BinaryOp::BitXor => "^",
-                            BinaryOp::Add => "+",
-                            BinaryOp::Sub => "-",
-                            BinaryOp::Mul => "*",
-                            BinaryOp::Div => "/",
-                            BinaryOp::Rem => "%",
-                            BinaryOp::Shl => "<<",
-                            BinaryOp::LShr => ">>",
+                        let (my_prec, tok, right_strict) = match op {
+                            BinaryOp::Add => (Prec::AddSub, "+", false),
+                            BinaryOp::Sub => (Prec::AddSub, "-", true),
+                            BinaryOp::Mul => (Prec::MulDiv, "*", false),
+                            BinaryOp::Div => (Prec::MulDiv, "/", true),
+                            BinaryOp::Rem => (Prec::MulDiv, "%", true),
+                            BinaryOp::Shl => (Prec::Shift, "<<", true),
+                            BinaryOp::LShr => (Prec::Shift, ">>", true),
                             _ => unreachable!(),
                         };
-                        format!("({l} {tok} {r})")
+                        let l_min = if matches!(op, BinaryOp::Shl | BinaryOp::LShr) {
+                            Prec::MulDiv
+                        } else {
+                            my_prec
+                        };
+                        let r_min = if right_strict {
+                            my_prec.next()
+                        } else {
+                            my_prec
+                        };
+                        let l = self.lower_expr(lhs, false, true, sink, l_min);
+                        let r = self.lower_expr(rhs, false, true, sink, r_min);
+                        (format!("{l} {tok} {r}"), my_prec)
                     }
                 }
             }
@@ -939,7 +1800,7 @@ impl<'a> ModuleEmitter<'a> {
                 }
                 let ow = cur_op.width();
                 if eff_lo == 0 && eff_hi + 1 == ow {
-                    self.lower_expr(cur_op, need_ident, sensitive_ctx, sink)
+                    return self.lower_expr_inner(cur_op, need_ident, unsigned_ctx, sink, depth);
                 } else if eff_lo == 0
                     && matches!(
                         cur_op,
@@ -949,63 +1810,74 @@ impl<'a> ModuleEmitter<'a> {
                         }
                     )
                 {
-                    let shifted = self.lower_expr(cur_op, false, false, sink);
-                    format!("{}'({shifted})", eff_hi + 1)
+                    let shifted = self.lower_expr(cur_op, false, false, sink, Prec::Ternary);
+                    (format!("{}'({shifted})", eff_hi + 1), Prec::Atom)
                 } else {
-                    let base = self.lower_expr(cur_op, true, true, sink);
-                    if eff_hi == eff_lo {
+                    let base = self.lower_expr(cur_op, true, true, sink, Prec::Atom);
+                    let s = if eff_hi == eff_lo {
                         format!("{base}[{eff_lo}]")
                     } else {
                         format!("{base}[{eff_hi}:{eff_lo}]")
-                    }
+                    };
+                    (s, Prec::Atom)
                 }
             }
             Expr::Concat { parts, .. } => {
                 let rendered: Vec<String> = parts
                     .iter()
                     .filter(|p| p.width() > 0)
-                    .map(|p| self.lower_expr(p, false, true, sink))
+                    .map(|p| self.lower_expr(p, false, true, sink, Prec::Ternary))
                     .collect();
                 if rendered.len() == 1 {
-                    rendered.into_iter().next().unwrap()
+                    (rendered.into_iter().next().unwrap(), Prec::Atom)
                 } else {
-                    format!("{{{}}}", rendered.join(", "))
+                    (format!("{{{}}}", rendered.join(", ")), Prec::Atom)
                 }
             }
             Expr::Repeat { operand, count, .. } => {
-                let op_s = self.lower_expr(operand, false, true, sink);
                 if *count == 1 {
-                    op_s
+                    return self.lower_expr_inner(operand, need_ident, unsigned_ctx, sink, depth);
                 } else {
-                    format!("{{{count}{{{op_s}}}}}")
+                    let op_s = self.lower_expr(operand, false, true, sink, Prec::Ternary);
+                    (format!("{{{count}{{{op_s}}}}}"), Prec::Atom)
                 }
             }
             Expr::ZeroExtend { operand, width } => {
                 let ow = operand.width();
                 if ow == *width {
-                    self.lower_expr(operand, need_ident, sensitive_ctx, sink)
+                    return self.lower_expr_inner(operand, need_ident, unsigned_ctx, sink, depth);
                 } else if ow == 0 {
-                    sv_zero_literal(*width)
+                    (sv_zero_literal(*width), Prec::Atom)
                 } else {
                     let pad = width - ow;
-                    let op_s = self.lower_expr(operand, false, true, sink);
-                    format!("{{{}, {op_s}}}", sv_zero_literal(pad))
+                    let op_s = self.lower_expr(operand, false, true, sink, Prec::Ternary);
+                    (
+                        format!("{{{}, {op_s}}}", sv_zero_literal(pad)),
+                        Prec::Atom,
+                    )
                 }
             }
             Expr::SignExtend { operand, width } => {
                 let ow = operand.width();
                 if ow == *width {
-                    self.lower_expr(operand, need_ident, sensitive_ctx, sink)
+                    return self.lower_expr_inner(operand, need_ident, unsigned_ctx, sink, depth);
                 } else if ow == 0 {
-                    sv_zero_literal(*width)
+                    (sv_zero_literal(*width), Prec::Atom)
                 } else if ow == 1 {
-                    let op_s = self.lower_expr(operand, false, true, sink);
-                    format!("{{{width}{{{op_s}}}}}")
+                    let op_s = self.lower_expr(operand, false, true, sink, Prec::Ternary);
+                    (format!("{{{width}{{{op_s}}}}}"), Prec::Atom)
                 } else {
                     let pad = width - ow;
-                    let base = self.lower_expr(operand, true, true, sink);
-                    let msb = ow - 1;
-                    format!("{{{{{pad}{{{base}[{msb}]}}}}, {base}}}")
+                    if let Some((base_s, msb_s)) = self.try_simple_signal_or_slice(operand) {
+                        (format!("{{{{{pad}{{{msb_s}}}}}, {base_s}}}"), Prec::Atom)
+                    } else {
+                        let base = self.lower_expr(operand, true, true, sink, Prec::Atom);
+                        let msb = ow - 1;
+                        (
+                            format!("{{{{{pad}{{{base}[{msb}]}}}}, {base}}}"),
+                            Prec::Atom,
+                        )
+                    }
                 }
             }
             Expr::Mux {
@@ -1014,20 +1886,20 @@ impl<'a> ModuleEmitter<'a> {
                 else_val,
                 ..
             } => {
-                let c = self.lower_expr(cond, false, true, sink);
-                let t = self.lower_expr(then_val, false, true, sink);
-                let e = self.lower_expr(else_val, false, true, sink);
-                format!("({c} ? {t} : {e})")
+                let c = self.lower_expr(cond, false, true, sink, Prec::Unary);
+                let t = self.lower_expr(then_val, false, true, sink, Prec::BitOr);
+                let e = self.lower_expr(else_val, false, true, sink, Prec::Ternary);
+                (format!("{c} ? {t} : {e}"), Prec::Ternary)
             }
             Expr::Select { .. } => unreachable!(),
         };
 
         let is_const = matches!(expr, Expr::Const(_));
         let periodic_hoist = depth > 0 && depth.is_multiple_of(24) && !is_signal && !is_const;
-        if (need_ident && !is_signal) || (sensitive_ctx && is_width_sensitive) || periodic_hoist {
-            self.hoist_wire(w, raw, sink)
+        if (need_ident && !is_signal) || periodic_hoist {
+            (self.hoist_wire(w, raw, sink), Prec::Atom)
         } else {
-            raw
+            (raw, prec)
         }
     }
 }
@@ -1040,26 +1912,242 @@ enum HoistTarget<'a> {
     },
 }
 
-fn is_context_width_sensitive(expr: &Expr) -> bool {
-    match expr {
-        Expr::Unary {
-            op: UnaryOp::BitNot,
-            ..
-        } => true,
-        Expr::Binary { op, .. } => matches!(
-            op,
-            BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Rem
-                | BinaryOp::Shl
-                | BinaryOp::LShr
-                | BinaryOp::AShr
-        ),
-        Expr::Mux { .. } | Expr::Select { .. } => true,
-        _ => false,
+struct DecodedWriteRun<'a> {
+    index: &'a Expr,
+    base_sig: SignalId,
+    base_lo: u32,
+    elem_w: u32,
+    stride: u32,
+    count: u32,
+    rhs: &'a Expr,
+}
+
+fn clog2(n: u32) -> u32 {
+    if n <= 1 {
+        0
+    } else {
+        u32::BITS - (n - 1).leading_zeros()
     }
+}
+
+fn is_comment_aggregate_type(ty: &HwType) -> bool {
+    match ty {
+        HwType::Struct { .. } | HwType::Union { .. } | HwType::Tuple { .. } => true,
+        HwType::Array { element, .. } => is_comment_aggregate_type(element),
+        HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock | HwType::Enum { .. } => false,
+    }
+}
+
+fn describe_const_for_type(ty: &HwType, c: &BitConst) -> Option<String> {
+    if c.bits.len() != c.width as usize || c.width == 0 {
+        return None;
+    }
+    match ty {
+        HwType::Union {
+            name,
+            tag_width,
+            data_width,
+            variants,
+        } => {
+            if *tag_width == 0 || c.width != tag_width.saturating_add(*data_width) {
+                return None;
+            }
+            let tag_lo = (c.width - *tag_width) as usize;
+            let tag_val = u64::from_str_radix(&c.bits[tag_lo..], 2).ok()?;
+            let v = variants.iter().find(|v| v.tag == tag_val)?;
+            if name == "Option" {
+                if v.name == "Invalid" {
+                    return Some("Option::Invalid".to_string());
+                }
+                if v.name == "Valid" {
+                    let payload_bits = &c.bits[..tag_lo];
+                    if *data_width > 0 && *data_width <= 64 {
+                        return Some(format!("Option::Valid(0x{})", bin_to_hex(payload_bits)));
+                    }
+                    return Some("Option::Valid".to_string());
+                }
+            }
+            Some(format!("{name}::{}", v.name))
+        }
+        HwType::Struct { name, .. } => {
+            if c.bits.bytes().all(|b| b == b'0') {
+                Some(format!("{name} (zero)"))
+            } else {
+                Some(name.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_valid_sv_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_simple_sig_or_sig_slice(mut expr: &Expr) -> bool {
+    while let Expr::Slice { operand, .. } = expr {
+        expr = operand.as_ref();
+    }
+    matches!(expr, Expr::Signal { .. })
+}
+
+fn format_strided_offset(base_lo: u32, stride: u32, idx_off: &str, off_w: u32) -> String {
+    match (base_lo, stride) {
+        (0, 1) => idx_off.to_string(),
+        (_, 1) => format!("{off_w}'d{base_lo} + {idx_off}"),
+        (0, _) => format!("{idx_off} * {off_w}'d{stride}"),
+        (_, _) => format!("{off_w}'d{base_lo} + {idx_off} * {off_w}'d{stride}"),
+    }
+}
+
+fn resolve_signal_slice(mut expr: &Expr, width: u32) -> Option<(SignalId, u32, u32)> {
+    let mut off_lo = 0u32;
+    while let Expr::Slice { operand, lo, .. } = expr {
+        off_lo = off_lo.checked_add(*lo)?;
+        expr = operand.as_ref();
+    }
+    let Expr::Signal { id, width: sig_w } = expr else {
+        return None;
+    };
+    if off_lo.checked_add(width).is_some_and(|hi| hi <= *sig_w) {
+        Some((*id, *sig_w, off_lo))
+    } else {
+        None
+    }
+}
+
+fn match_strided_select(elements: &[Expr], elem_w: u32) -> Option<(SignalId, u32, u32, u32)> {
+    if elements.len() < 2 || elem_w == 0 {
+        return None;
+    }
+    let (sig_id, sig_w, base_lo) = resolve_signal_slice(&elements[0], elem_w)?;
+    let (sig1, _, lo1) = resolve_signal_slice(&elements[1], elem_w)?;
+    if sig1 != sig_id || lo1 < base_lo.saturating_add(elem_w) {
+        return None;
+    }
+    let stride = lo1 - base_lo;
+    for (i, elem) in elements.iter().enumerate().skip(2) {
+        let expected_lo = base_lo.checked_add((i as u32).checked_mul(stride)?)?;
+        if resolve_signal_slice(elem, elem_w) != Some((sig_id, sig_w, expected_lo)) {
+            return None;
+        }
+    }
+    Some((sig_id, sig_w, base_lo, stride))
+}
+
+fn expr_reads_signal(root: &Expr, target: SignalId) -> bool {
+    let mut reads = Vec::new();
+    neo_ir::opt::collect_expr_signals(root, &mut reads);
+    reads.contains(&target)
+}
+
+fn parse_eq_index_const(cond: &Expr) -> Option<(&Expr, u32)> {
+    let Expr::Binary {
+        op: BinaryOp::Eq,
+        lhs,
+        rhs,
+        ..
+    } = cond
+    else {
+        return None;
+    };
+    let (idx_expr, c) = match (lhs.as_ref(), rhs.as_ref()) {
+        (idx, Expr::Const(c)) | (Expr::Const(c), idx) => (idx, c),
+        _ => return None,
+    };
+    if idx_expr.width() == 0 || c.width != idx_expr.width() {
+        return None;
+    }
+    let val = u32::try_from(c.as_u128()?).ok()?;
+    Some((idx_expr, val))
+}
+
+fn match_decoded_write_run<'a>(stmts: &'a [Stmt]) -> Option<(usize, DecodedWriteRun<'a>)> {
+    if stmts.len() < 2 {
+        return None;
+    }
+    let mut parsed: Option<(&Expr, SignalId, u32, u32, Option<u32>, &Expr, usize)> = None;
+    for (i, stmt) in stmts.iter().enumerate() {
+        let Stmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } = stmt
+        else {
+            break;
+        };
+        if !else_stmts.is_empty() || then_stmts.len() != 1 {
+            break;
+        }
+        let Some((idx_expr, idx_val)) = parse_eq_index_const(cond) else {
+            break;
+        };
+        if idx_val as usize != i {
+            break;
+        }
+        let Stmt::Assign {
+            lhs:
+                LValue::Slice {
+                    signal: base_sig,
+                    lo,
+                    width: elem_w,
+                },
+            rhs,
+        } = &then_stmts[0]
+        else {
+            break;
+        };
+        if *elem_w == 0 || expr_reads_signal(idx_expr, *base_sig) {
+            break;
+        }
+        match &mut parsed {
+            None => {
+                parsed = Some((idx_expr, *base_sig, *lo, *elem_w, None, rhs, 1));
+            }
+            Some((p_idx, p_sig, p_lo, p_w, p_stride, p_rhs, count)) => {
+                if idx_expr != *p_idx || base_sig != p_sig || elem_w != p_w || rhs != *p_rhs {
+                    break;
+                }
+                if *lo < p_lo.saturating_add(*p_w) {
+                    break;
+                }
+                match *p_stride {
+                    None => {
+                        let s = *lo - *p_lo;
+                        if i == 1 {
+                            *p_stride = Some(s);
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(s) => {
+                        if lo.checked_sub(*p_lo) != (i as u32).checked_mul(s) {
+                            break;
+                        }
+                    }
+                }
+                *count += 1;
+            }
+        }
+    }
+    let (index, base_sig, base_lo, elem_w, Some(stride), rhs, count) = parsed? else {
+        return None;
+    };
+    if count < 2 {
+        return None;
+    }
+    Some((
+        count,
+        DecodedWriteRun {
+            index,
+            base_sig,
+            base_lo,
+            elem_w,
+            stride,
+            count: count as u32,
+            rhs,
+        },
+    ))
 }
 
 fn case_is_full(scrutinee_width: u32, items: &[neo_ir::CaseItem], default: &[Stmt]) -> bool {
@@ -1130,10 +2218,16 @@ fn sv_bit_const(c: &BitConst) -> String {
     if c.bits.bytes().all(|b| b == b'0') {
         return sv_zero_literal(c.width);
     }
-    if c.width > 16 {
-        return format!("{}'h{}", c.width, bin_to_hex(&c.bits));
+    if c.width == 1 {
+        return format!("1'b{}", c.bits);
     }
-    format!("{}'b{}", c.width, c.bits)
+    if c.width <= 64
+        && let Some(v) = c.as_u128()
+        && v <= 255
+    {
+        return format!("{}'d{}", c.width, v);
+    }
+    format!("{}'h{}", c.width, bin_to_hex(&c.bits))
 }
 
 fn bin_to_hex(bits: &str) -> String {

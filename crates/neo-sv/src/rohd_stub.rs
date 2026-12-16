@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use neo_ir::{
-    HwType, IrDesign, IrModule, ModuleId, PortDir, alloc_unique_ident, design_module_names,
+    HwType, IrDesign, IrLoc, IrModule, ModuleId, PortDir, alloc_unique_ident, design_module_names,
     module_port_names, sanitize_ident,
 };
 
@@ -24,22 +24,36 @@ pub fn emit_rohd_stubs(design: &IrDesign) -> String {
     let mut used_class_names: HashSet<String> = HashSet::new();
     let mut emitted_helpers: HashSet<(String, String)> = HashSet::new();
     let mut deferred_helpers: Vec<(&str, &HwType)> = Vec::new();
+    let mut emitted_enums: HashSet<String> = HashSet::new();
+    let mut deferred_enums: Vec<&HwType> = Vec::new();
 
     for module in top_modules {
         out.push('\n');
+        let loc = design.module_locs.get(&module.id);
+        let spec_summary = design
+            .module_debug
+            .get(&module.id)
+            .and_then(|d| d.spec_summary.as_deref());
         emit_module_stub(
             module,
+            loc,
+            spec_summary,
             &mod_names,
             &mut used_class_names,
             &mut emitted_helpers,
             &mut deferred_helpers,
+            &mut emitted_enums,
+            &mut deferred_enums,
             &mut out,
         );
     }
 
-    // Emit deduplicated struct packing helper classes once across all `@top` modules.
+    // Emit deduplicated struct packing and enum constant helper classes once across `@top` modules.
     for (sname, ty) in deferred_helpers {
         emit_struct_helper_class(sname, ty, &mut used_class_names, &mut out);
+    }
+    for ety in deferred_enums {
+        emit_enum_helper_class(ety, &mut used_class_names, &mut out);
     }
 
     out
@@ -49,8 +63,18 @@ fn collect_struct_helpers<'a>(
     ty: &'a HwType,
     emitted_helpers: &mut HashSet<(String, String)>,
     deferred_helpers: &mut Vec<(&'a str, &'a HwType)>,
+    emitted_enums: &mut HashSet<String>,
+    deferred_enums: &mut Vec<&'a HwType>,
 ) {
     match ty {
+        HwType::Enum { name, width, .. } => {
+            if *width > 0 {
+                let key = format!("{}:{}:{}", to_pascal_case(&sanitize_ident(name)), width, describe_hw_type(ty));
+                if emitted_enums.insert(key) {
+                    deferred_enums.push(ty);
+                }
+            }
+        }
         HwType::Struct { name, fields } => {
             if fields.iter().any(|f| f.ty.width() > 0) {
                 let key = (to_pascal_case(&sanitize_ident(name)), describe_hw_type(ty));
@@ -59,34 +83,63 @@ fn collect_struct_helpers<'a>(
                 }
             }
             for f in fields {
-                collect_struct_helpers(&f.ty, emitted_helpers, deferred_helpers);
+                collect_struct_helpers(
+                    &f.ty,
+                    emitted_helpers,
+                    deferred_helpers,
+                    emitted_enums,
+                    deferred_enums,
+                );
             }
         }
         HwType::Tuple { elements } => {
             for e in elements {
-                collect_struct_helpers(e, emitted_helpers, deferred_helpers);
+                collect_struct_helpers(
+                    e,
+                    emitted_helpers,
+                    deferred_helpers,
+                    emitted_enums,
+                    deferred_enums,
+                );
             }
         }
         HwType::Array { element, .. } => {
-            collect_struct_helpers(element, emitted_helpers, deferred_helpers);
+            collect_struct_helpers(
+                element,
+                emitted_helpers,
+                deferred_helpers,
+                emitted_enums,
+                deferred_enums,
+            );
         }
         HwType::Union { variants, .. } => {
             for v in variants {
                 if let Some(ref payload) = v.payload {
-                    collect_struct_helpers(payload, emitted_helpers, deferred_helpers);
+                    collect_struct_helpers(
+                        payload,
+                        emitted_helpers,
+                        deferred_helpers,
+                        emitted_enums,
+                        deferred_enums,
+                    );
                 }
             }
         }
-        HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock | HwType::Enum { .. } => {}
+        HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_module_stub<'a>(
     module: &'a IrModule,
+    loc: Option<&IrLoc>,
+    spec_summary: Option<&str>,
     mod_names: &HashMap<ModuleId, String>,
     used_class_names: &mut HashSet<String>,
     emitted_helpers: &mut HashSet<(String, String)>,
     deferred_helpers: &mut Vec<(&'a str, &'a HwType)>,
+    emitted_enums: &mut HashSet<String>,
+    deferred_enums: &mut Vec<&'a HwType>,
     out: &mut String,
 ) {
     let sv_name = mod_names
@@ -146,7 +199,13 @@ fn emit_module_stub<'a>(
             PortDir::Input => inputs.push((sv_port, dart_ident, sig.width, &sig.hw_type)),
             PortDir::Output => outputs.push((sv_port, dart_ident, sig.width, &sig.hw_type)),
         }
-        collect_struct_helpers(&sig.hw_type, emitted_helpers, deferred_helpers);
+        collect_struct_helpers(
+            &sig.hw_type,
+            emitted_helpers,
+            deferred_helpers,
+            emitted_enums,
+            deferred_enums,
+        );
     }
 
     // Class doc comment describing port bit layouts.
@@ -155,6 +214,12 @@ fn emit_module_stub<'a>(
         "/// ROHD wrapper for SystemVerilog module `{sv_name}` (source: `{}`).",
         module.source_name
     );
+    if let Some(l) = loc {
+        let _ = writeln!(out, "/// Source: `{}:{}:{}`.", l.file, l.line, l.col);
+    }
+    if let Some(summary) = spec_summary {
+        let _ = writeln!(out, "/// Specialization: `{summary}`.");
+    }
     if !inputs.is_empty() || !outputs.is_empty() {
         let _ = writeln!(out, "///");
         let _ = writeln!(out, "/// Port bit layouts (LSB-first packing for aggregates):");
@@ -211,6 +276,37 @@ fn emit_module_stub<'a>(
         let _ = writeln!(out, "  Logic get {dart_ident} => output('{sv_port}');");
     }
 
+    let _ = writeln!(out, "}}");
+}
+
+fn emit_enum_helper_class(
+    ty: &HwType,
+    used_class_names: &mut HashSet<String>,
+    out: &mut String,
+) {
+    let HwType::Enum {
+        name,
+        width,
+        variants,
+    } = ty
+    else {
+        return;
+    };
+    if *width == 0 || variants.is_empty() {
+        return;
+    }
+    let pascal = to_pascal_case(&sanitize_ident(name));
+    let helper_class = alloc_unique_ident(&format!("{pascal}Values"), used_class_names);
+
+    let mut used_members: HashSet<String> = HashSet::from(["width".to_string()]);
+    out.push('\n');
+    let _ = writeln!(out, "/// Enum values for `{name}` ({width}b).");
+    let _ = writeln!(out, "abstract final class {helper_class} {{");
+    let _ = writeln!(out, "  static const int width = {width};");
+    for v in variants {
+        let ident = alloc_unique_ident(&to_dart_ident(&sanitize_ident(&v.name)), &mut used_members);
+        let _ = writeln!(out, "  static const int {ident} = {};", v.value);
+    }
     let _ = writeln!(out, "}}");
 }
 

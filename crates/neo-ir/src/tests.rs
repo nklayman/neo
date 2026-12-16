@@ -257,6 +257,7 @@ fn verifier_allows_comb_only_module_without_clock_port() {
         modules: vec![m],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -365,6 +366,7 @@ fn verifier_rejects_four_state_bit_const_and_invalid_seq_clocks() {
         modules: vec![m],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
@@ -511,6 +513,7 @@ fn verifier_rejects_module_instantiation_cycles() {
         modules: vec![self_rec],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     let errs = verify_design(&design_self).unwrap_err();
     assert!(
@@ -564,6 +567,7 @@ fn verifier_rejects_module_instantiation_cycles() {
         modules: vec![mod_a, mod_b],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     let errs = verify_design(&design_mutual).unwrap_err();
     assert!(
@@ -598,6 +602,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         modules: vec![m_self],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -653,6 +658,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         modules: vec![m_mut],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -727,6 +733,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
         modules: vec![buf_mod, top_inst_loop],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -779,6 +786,7 @@ fn verifier_detects_combinational_loops_and_allows_disjoint_slices() {
             modules: vec![m_slice_ok],
                     module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
         }),
         Ok(())
     );
@@ -881,6 +889,7 @@ fn verifier_checks_select_index_width_bounds() {
         modules: vec![m],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -950,6 +959,7 @@ fn verifier_allows_disjoint_slice_assigns() {
         modules: vec![m],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -963,6 +973,7 @@ fn verifier_catches_errors() {
         modules: vec![],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     assert!(errs.iter().any(|e| e.message.contains("schema_version")));
@@ -1096,6 +1107,7 @@ fn verifier_catches_errors() {
         modules: vec![m],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
 
     let errs = verify_design(&design).unwrap_err();
@@ -1178,6 +1190,7 @@ fn verify_rejects_duplicate_module_names_port_signals_and_instance_names() {
         modules: vec![child, top],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     let errs = verify_design(&design).unwrap_err();
     let msgs: Vec<&str> = errs.iter().map(|e| e.message.as_str()).collect();
@@ -1246,6 +1259,7 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         modules: vec![m_ok],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .expect("Slice(Concat(...)) selecting only non-cyclic part must pass");
 
@@ -1286,6 +1300,7 @@ fn verifier_narrows_slice_of_concat_for_comb_loop_detection() {
         modules: vec![m_bad],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1434,6 +1449,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         modules: vec![child.clone(), top_ok],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .expect("bit-accurate cross-instance feedthrough must allow disjoint nibble feedback");
 
@@ -1498,6 +1514,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         modules: vec![child.clone(), top_loop],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1527,6 +1544,7 @@ fn verifier_bit_accurate_cross_instance_feedthrough_and_missing_input_port() {
         modules: vec![child, top_missing],
             module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -1563,6 +1581,7 @@ fn iterative_verify_handles_deep_2000_node_expr_without_stack_overflow() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 }
@@ -1637,6 +1656,7 @@ fn optimize_design_folds_constants_propagates_aliases_and_prunes_dead_wires() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
 
@@ -1908,6 +1928,7 @@ fn optimize_design_preserves_memory_wire_enable_and_clock() {
         modules: vec![m1],
         module_locs: Default::default(),
         module_timing: timing_map,
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&d1), Ok(()));
     optimize_design(&mut d1);
@@ -1985,6 +2006,7 @@ fn optimize_design_preserves_memory_wire_enable_and_clock() {
         modules: vec![m2],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&d2), Ok(()));
     optimize_design(&mut d2);
@@ -2123,6 +2145,7 @@ fn optimize_design_propagates_alias_and_preserves_wire_in_seq_block() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     optimize_design(&mut design);
@@ -2166,6 +2189,7 @@ fn verifier_validates_memory_initial_bit_const_and_non_clock_enable() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
 
     // 1. 4-state 'x' character in Memory.initial
@@ -2270,6 +2294,7 @@ fn optimize_design_handles_deep_expr_without_stack_overflow() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     optimize_design(&mut design);
@@ -2505,6 +2530,7 @@ fn fold_const_expr_slice_through_concat_mux_and_nested_slice() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     optimize_design(&mut design);
@@ -2662,6 +2688,7 @@ fn eliminate_dead_wires_handles_long_wire_chain_and_multi_slice_drivers() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     optimize_design(&mut design);
@@ -2745,6 +2772,7 @@ fn fold_expr_handles_deep_nested_identity_wrappers() {
         modules: vec![m],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&design), Ok(()));
     optimize_design(&mut design);
@@ -3030,6 +3058,7 @@ fn verifier_handles_many_sliced_outputs_and_cross_instance_feedthrough() {
         modules: vec![child.clone(), build_parent(false)],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     assert_eq!(verify_design(&acyclic_design), Ok(()));
 
@@ -3039,6 +3068,7 @@ fn verifier_handles_many_sliced_outputs_and_cross_instance_feedthrough() {
         modules: vec![child, build_parent(true)],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     };
     let errs = verify_design(&cyclic_design).unwrap_err();
     assert!(
@@ -3174,6 +3204,7 @@ fn verifier_merges_same_source_drives_and_caches_child_ports() {
             modules: vec![m],
             module_locs: Default::default(),
             module_timing: Default::default(),
+            module_debug: Default::default(),
         }
     };
 
@@ -3265,6 +3296,7 @@ fn verifier_merges_same_source_drives_and_caches_child_ports() {
             modules: vec![child.clone(), parent_ok],
             module_locs: Default::default(),
             module_timing: Default::default(),
+            module_debug: Default::default(),
         }),
         Ok(())
     );
@@ -3311,6 +3343,7 @@ fn verifier_merges_same_source_drives_and_caches_child_ports() {
         modules: vec![child, parent_bad],
         module_locs: Default::default(),
         module_timing: Default::default(),
+        module_debug: Default::default(),
     })
     .unwrap_err();
     assert!(
@@ -3336,5 +3369,681 @@ fn verifier_merges_same_source_drives_and_caches_child_ports() {
             .iter()
             .any(|e| e.message.contains("missing connection for input port 'p2'")),
         "expected missing port error, got: {bad_errs:?}"
+    );
+}
+
+#[test]
+fn hw_type_bit_range_and_layout_helpers() {
+    let op_enum = HwType::Enum {
+        name: "AluOp".into(),
+        width: 3,
+        variants: vec![
+            EnumVariant {
+                name: "Add".into(),
+                value: 0,
+            },
+            EnumVariant {
+                name: "Sub".into(),
+                value: 1,
+            },
+        ],
+    };
+    let req_struct = HwType::Struct {
+        name: "AluReq".into(),
+        fields: vec![
+            StructField {
+                name: "op".into(),
+                ty: op_enum.clone(),
+            },
+            StructField {
+                name: "a".into(),
+                ty: HwType::Int { width: 16 },
+            },
+            StructField {
+                name: "b".into(),
+                ty: HwType::Int { width: 16 },
+            },
+        ],
+    };
+    let opt_req = HwType::Union {
+        name: "Option".into(),
+        tag_width: 1,
+        data_width: req_struct.width(),
+        variants: vec![
+            UnionVariant {
+                name: "Invalid".into(),
+                tag: 0,
+                payload: None,
+            },
+            UnionVariant {
+                name: "Valid".into(),
+                tag: 1,
+                payload: Some(req_struct.clone()),
+            },
+        ],
+    };
+    let arr_ty = HwType::Array {
+        element: Box::new(req_struct.clone()),
+        length: 4,
+    };
+
+    assert_eq!(req_struct.describe_bit_range(0, 3), Some("op".into()));
+    assert_eq!(req_struct.describe_bit_range(3, 16), Some("a".into()));
+    assert_eq!(req_struct.describe_bit_range(0, 19), None);
+    assert_eq!(req_struct.describe_bit_range(0, 35), None);
+
+    assert_eq!(opt_req.describe_bit_range(0, 1), Some("tag".into()));
+    assert_eq!(opt_req.describe_bit_range(1, 3), Some("data_op".into()));
+    assert_eq!(arr_ty.describe_bit_range(35, 35), Some("1".into()));
+    assert_eq!(arr_ty.describe_bit_range(38, 16), Some("1_a".into()));
+
+    assert_eq!(
+        req_struct.format_bit_range_path("req", 3, 16),
+        Some("req.a".into())
+    );
+    assert_eq!(
+        opt_req.format_bit_range_path("in", 0, 1),
+        Some("in.tag".into())
+    );
+    assert_eq!(
+        opt_req.format_bit_range_path("in", 4, 16),
+        Some("in.Valid.a".into())
+    );
+    assert_eq!(
+        arr_ty.format_bit_range_path("slots", 38, 8),
+        Some("slots[1].a{7:0}".into())
+    );
+
+    assert_eq!(req_struct.resolve_slice_type(0, 3), Some(&op_enum));
+    assert_eq!(opt_req.resolve_slice_type(1, 3), Some(&op_enum));
+    assert_eq!(opt_req.resolve_union_tag(0, 1), Some(&opt_req));
+
+    assert_eq!(
+        req_struct.describe_layout(),
+        Some("AluReq { op[2:0], a[18:3], b[34:19] }".into())
+    );
+    assert_eq!(
+        opt_req.describe_layout(),
+        Some("Option(AluReq) { tag[0]: 0=Invalid 1=Valid, Valid[35:1] }".into())
+    );
+    assert_eq!(
+        op_enum.describe_layout(),
+        Some("enum AluOp { 0=Add, 1=Sub }".into())
+    );
+    assert_eq!(HwType::Bits { width: 8 }.describe_layout(), None);
+}
+
+#[test]
+fn copy_propagate_preserves_user_name_and_folds_output_alias() {
+    let mut design = IrDesign::new();
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "Top".into(),
+        source_name: "Top".into(),
+        is_top: true,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "sel".into(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "y".into(),
+                dir: PortDir::Output,
+            },
+            IrPort {
+                signal: SignalId(2),
+                name: "z".into(),
+                dir: PortDir::Output,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: SignalId(0),
+                name: "sel".into(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            },
+            IrSignal {
+                id: SignalId(1),
+                name: "y".into(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Int { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(2),
+                name: "z".into(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Int { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(3),
+                name: "_case_0".into(),
+                kind: SignalKind::Wire,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(4),
+                name: "decoded".into(),
+                kind: SignalKind::Wire,
+                width: 8,
+                hw_type: HwType::Enum {
+                    name: "Mode".into(),
+                    width: 8,
+                    variants: vec![],
+                },
+            },
+            IrSignal {
+                id: SignalId(5),
+                name: "_match_0".into(),
+                kind: SignalKind::Wire,
+                width: 8,
+                hw_type: HwType::Int { width: 8 },
+            },
+        ],
+        instances: vec![],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(4) },
+                rhs: Expr::Signal {
+                    id: SignalId(3),
+                    width: 8,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(1) },
+                rhs: Expr::Signal {
+                    id: SignalId(4),
+                    width: 8,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(2) },
+                rhs: Expr::Signal {
+                    id: SignalId(5),
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![
+                Stmt::If {
+                    cond: Expr::Signal {
+                        id: SignalId(0),
+                        width: 1,
+                    },
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(3) },
+                        rhs: Expr::Const(BitConst::from_u64(1, 8)),
+                    }],
+                    else_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(3) },
+                        rhs: Expr::Const(BitConst::from_u64(2, 8)),
+                    }],
+                },
+                Stmt::If {
+                    cond: Expr::Signal {
+                        id: SignalId(0),
+                        width: 1,
+                    },
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(5) },
+                        rhs: Expr::Const(BitConst::from_u64(3, 8)),
+                    }],
+                    else_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(5) },
+                        rhs: Expr::Const(BitConst::from_u64(4, 8)),
+                    }],
+                },
+            ],
+        }],
+        seq_blocks: vec![],
+        implementation: Implementation::Rtl,
+        properties: vec![],
+    };
+    let mut dbg = IrModuleDebug::default();
+    dbg.synthetic_signals.insert(SignalId(3));
+    dbg.synthetic_signals.insert(SignalId(5));
+    design.top_modules.push(ModuleId(0));
+    design.modules.push(m);
+    design.module_debug.insert(ModuleId(0), dbg);
+
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt_m = &design.modules[0];
+    let sig3 = opt_m.signal(SignalId(3)).expect("decoded target survives");
+    assert_eq!(sig3.name, "decoded");
+    assert!(matches!(sig3.hw_type, HwType::Enum { .. }));
+    assert!(opt_m.signal(SignalId(4)).is_none(), "alias wire eliminated");
+    assert!(
+        opt_m.signal(SignalId(5)).is_none(),
+        "output port temp _match_0 eliminated"
+    );
+    assert!(!design.module_debug[&ModuleId(0)]
+        .synthetic_signals
+        .contains(&SignalId(3)));
+}
+
+#[test]
+fn algebraic_folding_simplifies_identities_preserves_onehot_and_folds_stmts() {
+    let mut m = make_simple_module(0, "AlgFold");
+    m.signals = vec![
+        IrSignal {
+            id: SignalId(0),
+            name: "a".into(),
+            kind: SignalKind::PortInput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+        IrSignal {
+            id: SignalId(1),
+            name: "b".into(),
+            kind: SignalKind::PortInput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+        IrSignal {
+            id: SignalId(2),
+            name: "c".into(),
+            kind: SignalKind::PortInput,
+            width: 1,
+            hw_type: HwType::Bits { width: 1 },
+        },
+        IrSignal {
+            id: SignalId(3),
+            name: "out_add".into(),
+            kind: SignalKind::PortOutput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+        IrSignal {
+            id: SignalId(4),
+            name: "out_concat".into(),
+            kind: SignalKind::PortOutput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+        IrSignal {
+            id: SignalId(5),
+            name: "out_neg".into(),
+            kind: SignalKind::PortOutput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+        IrSignal {
+            id: SignalId(6),
+            name: "out_or".into(),
+            kind: SignalKind::PortOutput,
+            width: 1,
+            hw_type: HwType::Bits { width: 1 },
+        },
+        IrSignal {
+            id: SignalId(7),
+            name: "out_comb".into(),
+            kind: SignalKind::PortOutput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+    ];
+    m.ports = vec![
+        IrPort {
+            signal: SignalId(0),
+            name: "a".into(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: SignalId(1),
+            name: "b".into(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: SignalId(2),
+            name: "c".into(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: SignalId(3),
+            name: "out_add".into(),
+            dir: PortDir::Output,
+        },
+        IrPort {
+            signal: SignalId(4),
+            name: "out_concat".into(),
+            dir: PortDir::Output,
+        },
+        IrPort {
+            signal: SignalId(5),
+            name: "out_neg".into(),
+            dir: PortDir::Output,
+        },
+        IrPort {
+            signal: SignalId(6),
+            name: "out_or".into(),
+            dir: PortDir::Output,
+        },
+        IrPort {
+            signal: SignalId(7),
+            name: "out_comb".into(),
+            dir: PortDir::Output,
+        },
+    ];
+
+    let sig_a = Expr::Signal {
+        id: SignalId(0),
+        width: 8,
+    };
+    let sig_b = Expr::Signal {
+        id: SignalId(1),
+        width: 8,
+    };
+    let sig_c = Expr::Signal {
+        id: SignalId(2),
+        width: 1,
+    };
+
+    m.assigns = vec![
+        // a + 0 -> a
+        IrAssign {
+            lhs: LValue::Whole { signal: SignalId(3) },
+            rhs: Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(sig_a.clone()),
+                rhs: Box::new(Expr::Const(BitConst::zero(8))),
+                width: 8,
+            },
+        },
+        // a[7:4] ++ a[3:0] -> a
+        IrAssign {
+            lhs: LValue::Whole { signal: SignalId(4) },
+            rhs: Expr::Concat {
+                parts: vec![
+                    Expr::Slice {
+                        operand: Box::new(sig_a.clone()),
+                        hi: 7,
+                        lo: 4,
+                    },
+                    Expr::Slice {
+                        operand: Box::new(sig_a.clone()),
+                        hi: 3,
+                        lo: 0,
+                    },
+                ],
+                width: 8,
+            },
+        },
+        // Preserve 0 - a (matched by neo-sim one-hot pattern finder).
+        IrAssign {
+            lhs: LValue::Whole { signal: SignalId(5) },
+            rhs: Expr::Binary {
+                op: BinaryOp::Sub,
+                lhs: Box::new(Expr::Const(BitConst::zero(8))),
+                rhs: Box::new(sig_a.clone()),
+                width: 8,
+            },
+        },
+        // a[0] | a[1] -> |a[1:0]
+        IrAssign {
+            lhs: LValue::Whole { signal: SignalId(6) },
+            rhs: Expr::Binary {
+                op: BinaryOp::BitOr,
+                lhs: Box::new(Expr::Slice {
+                    operand: Box::new(sig_a.clone()),
+                    hi: 0,
+                    lo: 0,
+                }),
+                rhs: Box::new(Expr::Slice {
+                    operand: Box::new(sig_a.clone()),
+                    hi: 1,
+                    lo: 1,
+                }),
+                width: 1,
+            },
+        },
+    ];
+    m.comb_blocks = vec![IrCombBlock {
+        name: None,
+        stmts: vec![
+            Stmt::Assign {
+                lhs: LValue::Whole { signal: SignalId(7) },
+                rhs: sig_b.clone(),
+            },
+            Stmt::If {
+                cond: Expr::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(sig_c.clone()),
+                    rhs: Box::new(Expr::Const(BitConst::from_u64(0, 1))),
+                    width: 1,
+                },
+                then_stmts: vec![],
+                else_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: SignalId(7) },
+                    rhs: Expr::Mux {
+                        cond: Box::new(Expr::Unary {
+                            op: UnaryOp::LogNot,
+                            operand: Box::new(sig_c),
+                            width: 1,
+                        }),
+                        then_val: Box::new(sig_b),
+                        else_val: Box::new(sig_a),
+                        width: 8,
+                    },
+                }],
+            },
+        ],
+    }];
+
+    let mut design = IrDesign::new();
+    design.top_modules.push(ModuleId(0));
+    design.modules.push(m);
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt_m = &design.modules[0];
+    assert_eq!(
+        opt_m.assigns[0].rhs,
+        Expr::Signal {
+            id: SignalId(0),
+            width: 8
+        }
+    );
+    assert_eq!(
+        opt_m.assigns[1].rhs,
+        Expr::Signal {
+            id: SignalId(0),
+            width: 8
+        }
+    );
+    assert!(matches!(
+        opt_m.assigns[2].rhs,
+        Expr::Binary {
+            op: BinaryOp::Sub,
+            ..
+        }
+    ));
+    assert!(matches!(
+        opt_m.assigns[3].rhs,
+        Expr::Unary {
+            op: UnaryOp::RedOr,
+            ..
+        }
+    ));
+    let Stmt::If {
+        cond,
+        then_stmts,
+        else_stmts,
+    } = &opt_m.comb_blocks[0].stmts[1]
+    else {
+        panic!("expected simplified If");
+    };
+    assert!(else_stmts.is_empty());
+    assert_eq!(
+        *cond,
+        Expr::Signal {
+            id: SignalId(2),
+            width: 1
+        }
+    );
+    assert!(matches!(
+        then_stmts[0],
+        Stmt::Assign {
+            rhs: Expr::Mux { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fold_instance_passthroughs_rewires_shim_wires() {
+    let child = IrModule {
+        id: ModuleId(0),
+        name: "Child".into(),
+        source_name: "Child".into(),
+        is_top: false,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "in_p".into(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "out_p".into(),
+                dir: PortDir::Output,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: SignalId(0),
+                name: "in_p".into(),
+                kind: SignalKind::PortInput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(1),
+                name: "out_p".into(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Signal {
+                id: SignalId(0),
+                width: 8,
+            },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+        implementation: Implementation::Rtl,
+        properties: vec![],
+    };
+
+    let parent = IrModule {
+        id: ModuleId(1),
+        name: "Parent".into(),
+        source_name: "Parent".into(),
+        is_top: true,
+        ports: vec![
+            IrPort {
+                signal: SignalId(0),
+                name: "inp".into(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: SignalId(1),
+                name: "outp".into(),
+                dir: PortDir::Output,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: SignalId(0),
+                name: "inp".into(),
+                kind: SignalKind::PortInput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(1),
+                name: "outp".into(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(2),
+                name: "u_in_p".into(),
+                kind: SignalKind::Wire,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: SignalId(3),
+                name: "u_out_p".into(),
+                kind: SignalKind::Wire,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+        ],
+        instances: vec![IrInstance {
+            name: "u".into(),
+            module: ModuleId(0),
+            connections: vec![
+                ("in_p".into(), SignalId(2)),
+                ("out_p".into(), SignalId(3)),
+            ],
+        }],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(2) },
+                rhs: Expr::Signal {
+                    id: SignalId(0),
+                    width: 8,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(1) },
+                rhs: Expr::Signal {
+                    id: SignalId(3),
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+        implementation: Implementation::Rtl,
+        properties: vec![],
+    };
+
+    let mut design = IrDesign::new();
+    design.top_modules.push(ModuleId(1));
+    design.modules.push(child);
+    design.modules.push(parent);
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt_parent = &design.modules[1];
+    assert!(opt_parent.assigns.is_empty());
+    assert!(opt_parent.signal(SignalId(2)).is_none());
+    assert!(opt_parent.signal(SignalId(3)).is_none());
+    assert_eq!(
+        opt_parent.instances[0].connections,
+        vec![
+            ("in_p".to_string(), SignalId(0)),
+            ("out_p".to_string(), SignalId(1)),
+        ]
     );
 }

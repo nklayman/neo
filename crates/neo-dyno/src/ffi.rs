@@ -198,6 +198,15 @@ unsafe extern "C" {
     fn neo_dyno_begin_case_default(ctx: *mut NeoDynoCtx, switch_handle: u32) -> c_int;
     fn neo_dyno_end_switch(ctx: *mut NeoDynoCtx) -> c_int;
 
+    fn neo_dyno_set_src_loc(
+        ctx: *mut NeoDynoCtx,
+        file_ptr: *const c_char,
+        file_len: usize,
+        line: u32,
+        col: u32,
+    );
+    fn neo_dyno_clear_src_loc(ctx: *mut NeoDynoCtx);
+
     fn neo_dyno_check(ctx: *mut NeoDynoCtx) -> c_int;
     fn neo_dyno_print(ctx: *mut NeoDynoCtx, out_len: *mut usize) -> *mut c_char;
 
@@ -289,6 +298,21 @@ impl DynoBuilder {
     pub(crate) fn set_insert_module_end(&mut self, mod_h: ModHandle) -> Result<(), DynoError> {
         let rc = unsafe { neo_dyno_set_insert_module_end(self.ctx, mod_h.0) };
         self.check_status(rc, "setInsertModuleEnd failed")
+    }
+
+    pub(crate) fn set_src_loc(&mut self, loc: Option<(&str, u32, u32)>) {
+        match loc {
+            Some((f, l, c)) => unsafe {
+                neo_dyno_set_src_loc(self.ctx, f.as_ptr().cast::<c_char>(), f.len(), l, c);
+            },
+            None => unsafe {
+                neo_dyno_clear_src_loc(self.ctx);
+            },
+        }
+    }
+
+    pub(crate) fn clear_src_loc(&mut self) {
+        unsafe { neo_dyno_clear_src_loc(self.ctx) };
     }
 
     pub(crate) fn build_port(

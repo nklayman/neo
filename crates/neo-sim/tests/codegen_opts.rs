@@ -1187,6 +1187,7 @@ fn cross_slot_waw_ir_sim_preserves_nba_order() {
         }],
         module_locs: BTreeMap::new(),
         module_timing,
+        module_debug: Default::default(),
     };
 
     let hpp = emit_sim(&design, &SimOptions::default()).expect("emit_sim");

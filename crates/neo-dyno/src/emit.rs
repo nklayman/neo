@@ -249,6 +249,8 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
 
         let mod_h = self.builder.build_module(mod_name, loc)?;
 
+        let debug = self.design.module_debug.get(&self.module.id);
+
         // 1. Ports (must come first in the module block for Dyno's ModuleIRef::ports()).
         for port in &self.module.ports {
             let Some(&sig) = self.sig_map.get(&port.signal) else {
@@ -263,7 +265,12 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                 .map(String::as_str)
                 .unwrap_or(&port.name);
             let is_output = matches!(port.dir, PortDir::Output);
+            let sig_loc = debug
+                .and_then(|d| d.signal_locs.get(&port.signal))
+                .and_then(|l| is_valid_dyno_src_loc_file(&l.file).then_some((l.file.as_str(), l.line, l.col)));
+            self.builder.set_src_loc(sig_loc);
             let reg_h = self.builder.build_port(mod_h, is_output, sig.width, disp)?;
+            self.builder.clear_src_loc();
             self.sig_regs.insert(port.signal, reg_h);
         }
 
@@ -277,22 +284,27 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                 .get(&sig.id)
                 .map(String::as_str)
                 .unwrap_or(&sig.name);
+            let sig_loc = debug
+                .and_then(|d| d.signal_locs.get(&sig.id))
+                .and_then(|l| is_valid_dyno_src_loc_file(&l.file).then_some((l.file.as_str(), l.line, l.col)));
+            self.builder.set_src_loc(sig_loc);
             let reg_h = self.builder.build_register(sig.width, Some(disp))?;
+            self.builder.clear_src_loc();
             self.sig_regs.insert(sig.id, reg_h);
         }
 
         // Plan instances while still in the register header section so any dummy registers for
         // unconnected child ports are created before triggers/instances/processes.
-        let mut planned_instances: Vec<(String, ModHandle, Vec<RegHandle>)> = Vec::new();
+        let mut planned_instances: Vec<(String, String, ModHandle, Vec<RegHandle>)> = Vec::new();
         for (inst_idx, inst) in self.module.instances.iter().enumerate() {
             let planned = self.plan_instance(inst_idx, inst)?;
-            planned_instances.push(planned);
+            planned_instances.push((inst.name.clone(), planned.0, planned.1, planned.2));
         }
 
         // 3. Deduplicated triggers (immediately follow registers for ModuleIRef::header_end()).
         let mut trigger_map: HashMap<TriggerKey, TrigHandle> = HashMap::new();
-        let mut active_seqs: Vec<(&'a IrSeqBlock, TrigHandle)> = Vec::new();
-        for seq in &self.module.seq_blocks {
+        let mut active_seqs: Vec<(usize, &'a IrSeqBlock, TrigHandle)> = Vec::new();
+        for (seq_idx, seq) in self.module.seq_blocks.iter().enumerate() {
             if !self.seq_block_has_work(seq) {
                 continue;
             }
@@ -325,29 +337,52 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                     *entry.insert(trig_h)
                 }
             };
-            active_seqs.push((seq, trig_h));
+            active_seqs.push((seq_idx, seq, trig_h));
         }
         drop(trigger_map);
 
         // 4. Child module instances.
-        for (inst_name, child_mod_h, port_regs) in planned_instances {
+        for (raw_inst_name, inst_name, child_mod_h, port_regs) in planned_instances {
+            let inst_loc = debug
+                .and_then(|d| d.instance_locs.get(&raw_inst_name))
+                .and_then(|l| is_valid_dyno_src_loc_file(&l.file).then_some((l.file.as_str(), l.line, l.col)));
+            self.builder.set_src_loc(inst_loc);
             self.builder
                 .build_instance(child_mod_h, &port_regs, &inst_name)?;
+            self.builder.clear_src_loc();
         }
 
         // 5. Continuous assignments (one COMB_PROCESS_DEF each for order-independent concurrency).
         for assign in &self.module.assigns {
-            self.emit_assign(mod_h, assign)?;
+            let assign_loc = debug
+                .and_then(|d| d.assign_locs.get(&assign.lhs.signal()))
+                .and_then(|l| is_valid_dyno_src_loc_file(&l.file).then_some((l.file.as_str(), l.line, l.col)));
+            self.builder.set_src_loc(assign_loc);
+            let res = self.emit_assign(mod_h, assign);
+            self.builder.clear_src_loc();
+            res?;
         }
 
         // 6. Combinational procedural blocks.
-        for comb in &self.module.comb_blocks {
-            self.emit_comb_block(mod_h, comb)?;
+        for (comb_idx, comb) in self.module.comb_blocks.iter().enumerate() {
+            let comb_loc = debug
+                .and_then(|d| d.comb_locs.get(&comb_idx))
+                .and_then(|l| is_valid_dyno_src_loc_file(&l.file).then_some((l.file.as_str(), l.line, l.col)));
+            self.builder.set_src_loc(comb_loc);
+            let res = self.emit_comb_block(mod_h, comb);
+            self.builder.clear_src_loc();
+            res?;
         }
 
         // 7. Sequential procedural blocks.
-        for (seq, trig_h) in active_seqs {
-            self.emit_seq_block(mod_h, seq, trig_h)?;
+        for (seq_idx, seq, trig_h) in active_seqs {
+            let seq_loc = debug
+                .and_then(|d| d.seq_locs.get(&seq_idx))
+                .and_then(|l| is_valid_dyno_src_loc_file(&l.file).then_some((l.file.as_str(), l.line, l.col)));
+            self.builder.set_src_loc(seq_loc);
+            let res = self.emit_seq_block(mod_h, seq, trig_h);
+            self.builder.clear_src_loc();
+            res?;
         }
 
         Ok(mod_h)
@@ -692,6 +727,65 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                         self.emit_stmt(s, deferred)?;
                     }
                     return Ok(());
+                }
+
+                if scrutinee.width() == 1 && non_empty_items.len() <= 2 {
+                    let mut arm_true: Option<&[Stmt]> = None;
+                    let mut arm_false: Option<&[Stmt]> = None;
+                    let mut is_1bit_if = true;
+                    for item in &non_empty_items {
+                        if item.patterns.len() != 1 {
+                            is_1bit_if = false;
+                            break;
+                        }
+                        match item.patterns[0].as_u128() {
+                            Some(1) if arm_true.is_none() => arm_true = Some(&item.stmts),
+                            Some(0) if arm_false.is_none() => arm_false = Some(&item.stmts),
+                            _ => {
+                                is_1bit_if = false;
+                                break;
+                            }
+                        }
+                    }
+                    if is_1bit_if {
+                        let on_true = arm_true.unwrap_or(default);
+                        let on_false = arm_false.unwrap_or(default);
+                        let then_has = stmts_have_nonzero_assign(on_true, &self.sig_map);
+                        let else_has = stmts_have_nonzero_assign(on_false, &self.sig_map);
+                        if !then_has && !else_has {
+                            return Ok(());
+                        }
+                        let scr_val = self.lower_expr(scrutinee)?;
+                        if let Val::Const(c) = &scr_val {
+                            validate_bit_const(c, &self.module.name)?;
+                            let taken = c.bits.bytes().any(|b| b == b'1');
+                            let branch = if taken { on_true } else { on_false };
+                            for s in branch {
+                                self.emit_stmt(s, deferred)?;
+                            }
+                            return Ok(());
+                        }
+                        let cond_h = self.materialize(&scr_val)?;
+                        if !then_has {
+                            let neg_h = self.builder.build_unary(FfiUnaryOp::LogNot, cond_h)?;
+                            let _if_h = self.builder.begin_if(neg_h, false)?;
+                            for s in on_false {
+                                self.emit_stmt(s, deferred)?;
+                            }
+                            return self.builder.end_if();
+                        }
+                        let if_h = self.builder.begin_if(cond_h, else_has)?;
+                        for s in on_true {
+                            self.emit_stmt(s, deferred)?;
+                        }
+                        if else_has {
+                            self.builder.if_else(if_h)?;
+                            for s in on_false {
+                                self.emit_stmt(s, deferred)?;
+                            }
+                        }
+                        return self.builder.end_if();
+                    }
                 }
 
                 let scr_val = self.lower_expr(scrutinee)?;

@@ -1330,6 +1330,7 @@ mod tests {
             top_modules: vec![ModuleId(0)],
             module_locs: BTreeMap::new(),
             module_timing: BTreeMap::new(),
+            module_debug: BTreeMap::new(),
         }
     }
 

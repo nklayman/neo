@@ -157,21 +157,23 @@ pub fn match_priority_encode(expr: &Expr) -> Option<PriorityEncodeMatch<'_>> {
 }
 
 fn extract_red_or_slice(expr: &Expr) -> Option<(&Expr, u32, u32)> {
-    let Expr::Unary {
-        op: UnaryOp::RedOr,
-        operand,
-        width: 1,
-    } = expr
-    else {
-        return None;
-    };
-    match operand.as_ref() {
-        Expr::Slice {
-            operand: inner,
-            hi,
-            lo,
-        } => Some((inner.as_ref(), *lo, *hi + 1)),
-        other => Some((other, 0, other.width())),
+    match expr {
+        Expr::Unary {
+            op: UnaryOp::RedOr,
+            operand,
+            width: 1,
+        } => match operand.as_ref() {
+            Expr::Slice {
+                operand: inner,
+                hi,
+                lo,
+            } => Some((inner.as_ref(), *lo, *hi + 1)),
+            other => Some((other, 0, other.width())),
+        },
+        // 1-bit `RedOr(Slice(op, bit, bit))` simplifies in `neo-ir::opt` to bare `Slice`.
+        Expr::Slice { operand, hi, lo } if hi == lo => Some((operand.as_ref(), *lo, *hi + 1)),
+        other if other.width() == 1 => Some((other, 0, 1)),
+        _ => None,
     }
 }
 

@@ -1,7 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
-use neo_ir::{ClockEdge, IrModule, IrSignal, LValue, SignalId, SignalKind, Stmt, alloc_unique_ident};
+use neo_ir::{
+    ClockEdge, IrModule, IrSignal, LValue, SignalId, SignalKind, Stmt, alloc_unique_ident,
+    sanitize_ident,
+};
 
 /// A single disjoint leaf bit-interval `[lo, hi_excl)` of a split signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +175,11 @@ impl SplitPlan {
                 if lo == hi_excl {
                     continue;
                 }
-                let raw_leaf_name = format!("{base_name}__s{lo}_{}", hi_excl - 1);
+                let raw_leaf_name = sig
+                    .hw_type
+                    .describe_bit_range(lo, hi_excl - lo)
+                    .map(|part| sanitize_ident(&format!("{base_name}_{part}")))
+                    .unwrap_or_else(|| format!("{base_name}__s{lo}_{}", hi_excl - 1));
                 let leaf_name = alloc_unique_ident(&raw_leaf_name, used_names);
                 let clock = if sig.kind == SignalKind::Reg {
                     if let Some(clk_pair) = uniform_clk {

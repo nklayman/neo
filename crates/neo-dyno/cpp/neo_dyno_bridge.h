@@ -174,6 +174,15 @@ int neo_dyno_end_case(NeoDynoCtx *ctx);
 int neo_dyno_begin_case_default(NeoDynoCtx *ctx, uint32_t switch_handle);
 int neo_dyno_end_switch(NeoDynoCtx *ctx);
 
+/* Configures or clears active source location attached to emitted Dyno instructions. */
+void neo_dyno_set_src_loc(
+    NeoDynoCtx *ctx,
+    const char *file_ptr,
+    size_t file_len,
+    uint32_t line,
+    uint32_t col);
+void neo_dyno_clear_src_loc(NeoDynoCtx *ctx);
+
 /* Runs Dyno's CheckPass on all active modules in ctx. Returns 0 on success, non-zero on error. */
 int neo_dyno_check(NeoDynoCtx *ctx);
 

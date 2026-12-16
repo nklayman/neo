@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +96,40 @@ pub struct IrModuleTiming {
     pub clocks: Vec<IrClockMeta>,
 }
 
+/// Optional debug and provenance metadata preserved from elaboration for a single [`IrModule`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrModuleDebug {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub synthetic_signals: BTreeSet<SignalId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signal_locs: BTreeMap<SignalId, IrLoc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signal_notes: BTreeMap<SignalId, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_locs: BTreeMap<String, IrLoc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assign_locs: BTreeMap<SignalId, IrLoc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub comb_locs: BTreeMap<usize, IrLoc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seq_locs: BTreeMap<usize, IrLoc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub masked_case_patterns: BTreeMap<SignalId, Vec<String>>,
+}
+
+impl IrModuleDebug {
+    /// Drops per-signal debug metadata for signals no longer present in `live`.
+    pub fn retain_live_signals(&mut self, live: &HashSet<SignalId>) {
+        self.synthetic_signals.retain(|sid| live.contains(sid));
+        self.signal_locs.retain(|sid, _| live.contains(sid));
+        self.signal_notes.retain(|sid, _| live.contains(sid));
+        self.assign_locs.retain(|sid, _| live.contains(sid));
+        self.masked_case_patterns.retain(|sid, _| live.contains(sid));
+    }
+}
+
 /// Top-level concrete hardware IR container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrDesign {
@@ -106,6 +140,8 @@ pub struct IrDesign {
     pub module_locs: BTreeMap<ModuleId, IrLoc>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub module_timing: BTreeMap<ModuleId, IrModuleTiming>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_debug: BTreeMap<ModuleId, IrModuleDebug>,
 }
 
 impl IrDesign {
@@ -117,6 +153,7 @@ impl IrDesign {
             modules: Vec::new(),
             module_locs: BTreeMap::new(),
             module_timing: BTreeMap::new(),
+            module_debug: BTreeMap::new(),
         }
     }
 
@@ -382,6 +419,588 @@ impl HwType {
         let variant = variants.iter().find(|v| v.name == name)?;
         let payload_w = variant.payload.as_ref().map_or(0, HwType::width);
         Some((variant.tag, *tag_width, payload_w, variant.payload.as_ref()))
+    }
+
+    /// Returns an identifier-safe suffix describing `[lo, lo + width)` when it aligns
+    /// cleanly with a struct field, tuple element, array element, or union tag/data.
+    pub fn describe_bit_range(&self, lo: u32, width: u32) -> Option<String> {
+        if width == 0 {
+            return None;
+        }
+        let total = self.width();
+        let hi_excl = lo.checked_add(width)?;
+        if hi_excl > total || (lo == 0 && width == total) {
+            return None;
+        }
+        match self {
+            HwType::Struct { fields, .. } => {
+                let mut cur_lo = 0u32;
+                for field in fields {
+                    let fw = field.ty.width();
+                    if fw == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(fw);
+                    if lo == cur_lo && hi_excl == cur_hi {
+                        return Some(field.name.clone());
+                    }
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        return field
+                            .ty
+                            .describe_bit_range(lo - cur_lo, width)
+                            .map(|sub| format!("{}_{}", field.name, sub));
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Tuple { elements } => {
+                let mut cur_lo = 0u32;
+                for (i, elem) in elements.iter().enumerate() {
+                    let ew = elem.width();
+                    if ew == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(ew);
+                    if lo == cur_lo && hi_excl == cur_hi {
+                        return Some(i.to_string());
+                    }
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        return elem
+                            .describe_bit_range(lo - cur_lo, width)
+                            .map(|sub| format!("{i}_{sub}"));
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Array { element, length } => {
+                let ew = element.width();
+                if ew == 0 {
+                    return None;
+                }
+                let idx = lo / ew;
+                let rem_lo = lo % ew;
+                if idx < *length && rem_lo.checked_add(width).is_some_and(|e| e <= ew) {
+                    if rem_lo == 0 && width == ew {
+                        Some(idx.to_string())
+                    } else {
+                        element
+                            .describe_bit_range(rem_lo, width)
+                            .map(|sub| format!("{idx}_{sub}"))
+                    }
+                } else {
+                    None
+                }
+            }
+            HwType::Union {
+                tag_width,
+                data_width,
+                variants,
+                ..
+            } => {
+                if *tag_width > 0 && lo == 0 && width == *tag_width {
+                    return Some("tag".to_string());
+                }
+                if *data_width > 0 && lo == *tag_width && width == *data_width {
+                    return Some("data".to_string());
+                }
+                let data_hi = tag_width.saturating_add(*data_width);
+                if lo >= *tag_width && hi_excl <= data_hi {
+                    let payload_variants: Vec<&HwType> = variants
+                        .iter()
+                        .filter_map(|v| v.payload.as_ref().filter(|p| p.width() > 0))
+                        .collect();
+                    if payload_variants.len() == 1 {
+                        let p = payload_variants[0];
+                        let rel_lo = lo - *tag_width;
+                        let pw = p.width();
+                        if rel_lo.checked_add(width).is_some_and(|e| e <= pw) {
+                            if rel_lo == 0 && width == pw {
+                                return Some("data".to_string());
+                            }
+                            return p
+                                .describe_bit_range(rel_lo, width)
+                                .map(|sub| format!("data_{sub}"));
+                        }
+                    }
+                }
+                None
+            }
+            HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock | HwType::Enum { .. } => None,
+        }
+    }
+
+    /// Formats a human-readable Neo projection path for `[lo, lo + width)` rooted at `root`.
+    /// Returns `None` when `self` is a scalar type at root or the range spans incompatible fields.
+    pub fn format_bit_range_path(&self, root: &str, lo: u32, width: u32) -> Option<String> {
+        if width == 0 {
+            return None;
+        }
+        let total = self.width();
+        let hi_excl = lo.checked_add(width)?;
+        if hi_excl > total {
+            return None;
+        }
+        if lo == 0 && width == total {
+            return Some(root.to_string());
+        }
+        self.format_bit_range_path_inner(root, lo, width, 0)
+    }
+
+    fn format_bit_range_path_inner(
+        &self,
+        prefix: &str,
+        lo: u32,
+        width: u32,
+        depth: usize,
+    ) -> Option<String> {
+        let total = self.width();
+        let hi_excl = lo.checked_add(width)?;
+        if lo == 0 && width == total {
+            return Some(prefix.to_string());
+        }
+        match self {
+            HwType::Struct { fields, .. } => {
+                let mut cur_lo = 0u32;
+                for field in fields {
+                    let fw = field.ty.width();
+                    if fw == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(fw);
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        let next = format!("{prefix}.{}", field.name);
+                        return field.ty.format_bit_range_path_inner(
+                            &next,
+                            lo - cur_lo,
+                            width,
+                            depth + 1,
+                        );
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Tuple { elements } => {
+                let mut cur_lo = 0u32;
+                for (i, elem) in elements.iter().enumerate() {
+                    let ew = elem.width();
+                    if ew == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(ew);
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        let next = format!("{prefix}.{i}");
+                        return elem.format_bit_range_path_inner(
+                            &next,
+                            lo - cur_lo,
+                            width,
+                            depth + 1,
+                        );
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Array { element, length } => {
+                let ew = element.width();
+                if ew == 0 {
+                    return None;
+                }
+                let idx = lo / ew;
+                let rem_lo = lo % ew;
+                if idx < *length && rem_lo.checked_add(width).is_some_and(|e| e <= ew) {
+                    let next = format!("{prefix}[{idx}]");
+                    element.format_bit_range_path_inner(&next, rem_lo, width, depth + 1)
+                } else {
+                    None
+                }
+            }
+            HwType::Union {
+                tag_width,
+                data_width,
+                variants,
+                ..
+            } => {
+                if *tag_width > 0 && lo == 0 && width == *tag_width {
+                    return Some(format!("{prefix}.tag"));
+                }
+                let data_hi = tag_width.saturating_add(*data_width);
+                if lo >= *tag_width && hi_excl <= data_hi {
+                    let payload_variants: Vec<&UnionVariant> = variants
+                        .iter()
+                        .filter(|v| v.payload.as_ref().is_some_and(|p| p.width() > 0))
+                        .collect();
+                    if payload_variants.len() == 1 {
+                        let v = payload_variants[0];
+                        let p = v.payload.as_ref().unwrap();
+                        let rel_lo = lo - *tag_width;
+                        if rel_lo.checked_add(width).is_some_and(|e| e <= p.width()) {
+                            let next = format!("{prefix}.{}", v.name);
+                            return p.format_bit_range_path_inner(&next, rel_lo, width, depth + 1);
+                        }
+                    }
+                    if lo == *tag_width && width == *data_width {
+                        return Some(format!("{prefix}.data"));
+                    }
+                }
+                None
+            }
+            HwType::Bits { .. } | HwType::Int { .. } | HwType::Enum { .. } if depth > 0 => {
+                if width == 1 {
+                    Some(format!("{prefix}{{{lo}}}"))
+                } else {
+                    Some(format!("{prefix}{{{}:{lo}}}", lo + width - 1))
+                }
+            }
+            HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock | HwType::Enum { .. } => None,
+        }
+    }
+
+    /// Returns the exact [`HwType`] at `[lo, lo + width)` when it aligns with a whole signal,
+    /// struct field, tuple element, array element, or unique union variant payload.
+    pub fn resolve_slice_type(&self, lo: u32, width: u32) -> Option<&HwType> {
+        if width == 0 {
+            return None;
+        }
+        let total = self.width();
+        let hi_excl = lo.checked_add(width)?;
+        if hi_excl > total {
+            return None;
+        }
+        if lo == 0 && width == total {
+            return Some(self);
+        }
+        match self {
+            HwType::Struct { fields, .. } => {
+                let mut cur_lo = 0u32;
+                for field in fields {
+                    let fw = field.ty.width();
+                    if fw == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(fw);
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        return field.ty.resolve_slice_type(lo - cur_lo, width);
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Tuple { elements } => {
+                let mut cur_lo = 0u32;
+                for elem in elements {
+                    let ew = elem.width();
+                    if ew == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(ew);
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        return elem.resolve_slice_type(lo - cur_lo, width);
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Array { element, length } => {
+                let ew = element.width();
+                if ew == 0 {
+                    return None;
+                }
+                let idx = lo / ew;
+                let rem_lo = lo % ew;
+                if idx < *length && rem_lo.checked_add(width).is_some_and(|e| e <= ew) {
+                    element.resolve_slice_type(rem_lo, width)
+                } else {
+                    None
+                }
+            }
+            HwType::Union {
+                tag_width,
+                data_width,
+                variants,
+                ..
+            } => {
+                let data_hi = tag_width.saturating_add(*data_width);
+                if lo >= *tag_width && hi_excl <= data_hi {
+                    let payload_variants: Vec<&HwType> = variants
+                        .iter()
+                        .filter_map(|v| v.payload.as_ref().filter(|p| p.width() > 0))
+                        .collect();
+                    if payload_variants.len() == 1 {
+                        let p = payload_variants[0];
+                        let rel_lo = lo - *tag_width;
+                        if rel_lo.checked_add(width).is_some_and(|e| e <= p.width()) {
+                            return p.resolve_slice_type(rel_lo, width);
+                        }
+                    }
+                }
+                None
+            }
+            HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock | HwType::Enum { .. } => None,
+        }
+    }
+
+    /// Returns the enclosing [`HwType::Union`] if `[lo, lo + width)` corresponds to its tag bits.
+    pub fn resolve_union_tag(&self, lo: u32, width: u32) -> Option<&HwType> {
+        if width == 0 {
+            return None;
+        }
+        let total = self.width();
+        let hi_excl = lo.checked_add(width)?;
+        if hi_excl > total {
+            return None;
+        }
+        match self {
+            HwType::Union { tag_width, .. } if *tag_width > 0 && lo == 0 && width == *tag_width => {
+                Some(self)
+            }
+            HwType::Struct { fields, .. } => {
+                let mut cur_lo = 0u32;
+                for field in fields {
+                    let fw = field.ty.width();
+                    if fw == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(fw);
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        return field.ty.resolve_union_tag(lo - cur_lo, width);
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Tuple { elements } => {
+                let mut cur_lo = 0u32;
+                for elem in elements {
+                    let ew = elem.width();
+                    if ew == 0 {
+                        continue;
+                    }
+                    let cur_hi = cur_lo.saturating_add(ew);
+                    if lo >= cur_lo && hi_excl <= cur_hi {
+                        return elem.resolve_union_tag(lo - cur_lo, width);
+                    }
+                    if lo < cur_hi {
+                        return None;
+                    }
+                    cur_lo = cur_hi;
+                }
+                None
+            }
+            HwType::Array { element, length } => {
+                let ew = element.width();
+                if ew == 0 {
+                    return None;
+                }
+                let idx = lo / ew;
+                let rem_lo = lo % ew;
+                if idx < *length && rem_lo.checked_add(width).is_some_and(|e| e <= ew) {
+                    element.resolve_union_tag(rem_lo, width)
+                } else {
+                    None
+                }
+            }
+            HwType::Union {
+                tag_width,
+                data_width,
+                variants,
+                ..
+            } => {
+                let data_hi = tag_width.saturating_add(*data_width);
+                if lo >= *tag_width && hi_excl <= data_hi {
+                    let payload_variants: Vec<&HwType> = variants
+                        .iter()
+                        .filter_map(|v| v.payload.as_ref().filter(|p| p.width() > 0))
+                        .collect();
+                    if payload_variants.len() == 1 {
+                        let p = payload_variants[0];
+                        let rel_lo = lo - *tag_width;
+                        if rel_lo.checked_add(width).is_some_and(|e| e <= p.width()) {
+                            return p.resolve_union_tag(rel_lo, width);
+                        }
+                    }
+                }
+                None
+            }
+            HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock | HwType::Enum { .. } => None,
+        }
+    }
+
+    /// Returns a short human-readable type name (e.g. `Int(32)`, `AluReq`, `Option(Int(16))`).
+    pub fn short_name(&self) -> String {
+        match self {
+            HwType::Bits { width } => format!("Bits({width})"),
+            HwType::Int { width } => format!("Int({width})"),
+            HwType::Clock => "Clock".to_string(),
+            HwType::Enum { name, .. } | HwType::Struct { name, .. } => name.clone(),
+            HwType::Tuple { elements } => {
+                let parts: Vec<String> = elements.iter().map(HwType::short_name).collect();
+                format!("({})", parts.join(", "))
+            }
+            HwType::Union {
+                name,
+                tag_width,
+                variants,
+                ..
+            } => {
+                if name == "Option"
+                    && *tag_width == 1
+                    && let Some(v) = variants.get(1)
+                    && let Some(p) = &v.payload
+                {
+                    return format!("Option({})", p.short_name());
+                }
+                name.clone()
+            }
+            HwType::Array { element, length } => {
+                format!("Array({}, {length})", element.short_name())
+            }
+        }
+    }
+
+    /// Returns a concise single-line bit-packing summary for non-trivial hardware types,
+    /// or `None` for plain scalar `Bits`, `Int`, and `Clock` types.
+    pub fn describe_layout(&self) -> Option<String> {
+        fn fmt_range(lo: u32, w: u32) -> String {
+            if w <= 1 {
+                format!("[{lo}]")
+            } else {
+                format!("[{}:{lo}]", lo + w - 1)
+            }
+        }
+
+        match self {
+            HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock => None,
+            HwType::Enum { name, variants, .. } => {
+                let mut vs: Vec<String> = variants
+                    .iter()
+                    .take(8)
+                    .map(|v| format!("{}={}", v.value, v.name))
+                    .collect();
+                if variants.len() > 8 {
+                    vs.push("...".to_string());
+                }
+                Some(format!("enum {name} {{ {} }}", vs.join(", ")))
+            }
+            HwType::Struct { name, fields } => {
+                let mut parts = Vec::new();
+                let mut lo = 0u32;
+                for f in fields {
+                    let w = f.ty.width();
+                    if w > 0 {
+                        parts.push(format!("{}{}", f.name, fmt_range(lo, w)));
+                        lo = lo.saturating_add(w);
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(format!("{name} {{ {} }}", parts.join(", ")))
+                }
+            }
+            HwType::Tuple { elements } => {
+                let mut parts = Vec::new();
+                let mut lo = 0u32;
+                for (i, e) in elements.iter().enumerate() {
+                    let w = e.width();
+                    if w > 0 {
+                        parts.push(format!(".{i}{}", fmt_range(lo, w)));
+                        lo = lo.saturating_add(w);
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(format!("Tuple {{ {} }}", parts.join(", ")))
+                }
+            }
+            HwType::Union {
+                tag_width,
+                data_width,
+                variants,
+                ..
+            } => {
+                let header = self.short_name();
+                let mut parts = Vec::new();
+                if *tag_width > 0 {
+                    let mut tags: Vec<String> = variants
+                        .iter()
+                        .take(6)
+                        .map(|v| format!("{}={}", v.tag, v.name))
+                        .collect();
+                    if variants.len() > 6 {
+                        tags.push("...".to_string());
+                    }
+                    parts.push(format!(
+                        "tag{}: {}",
+                        fmt_range(0, *tag_width),
+                        tags.join(" ")
+                    ));
+                }
+                let mut pcount = 0usize;
+                for v in variants {
+                    if let Some(p) = &v.payload {
+                        let pw = p.width();
+                        if pw > 0 {
+                            if pcount < 4 {
+                                parts.push(format!("{}{}", v.name, fmt_range(*tag_width, pw)));
+                            }
+                            pcount += 1;
+                        }
+                    }
+                }
+                if pcount > 4 {
+                    parts.push("...".to_string());
+                } else if *data_width > 0 && pcount == 0 {
+                    parts.push(format!("data{}", fmt_range(*tag_width, *data_width)));
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(format!("{header} {{ {} }}", parts.join(", ")))
+                }
+            }
+            HwType::Array { element, length } => {
+                let ew = element.width();
+                if ew == 0 || *length == 0 {
+                    return None;
+                }
+                let elem_str = element.short_name();
+                if *length == 1 {
+                    Some(format!("Array({elem_str}, 1) [0={}]", fmt_range(0, ew)))
+                } else {
+                    let last = length - 1;
+                    Some(format!(
+                        "Array({elem_str}, {length}) [0={}, ..., {last}={}]",
+                        fmt_range(0, ew),
+                        fmt_range(last.saturating_mul(ew), ew)
+                    ))
+                }
+            }
+        }
     }
 }
 

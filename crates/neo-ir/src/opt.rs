@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::types::{
-    BinaryOp, BitConst, Expr, HwType, Implementation, IrAssign, IrDesign, IrModule, LValue,
-    SignalId, SignalKind, Stmt, UnaryOp,
+    BinaryOp, BitConst, Expr, HwType, Implementation, IrAssign, IrDesign, IrModule,
+    IrModuleDebug, LValue, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
 };
 
 /// Folds a standalone IR expression into a [`BitConst`] if it is purely constant.
@@ -16,25 +16,42 @@ pub fn fold_const_expr(expr: &Expr) -> Option<BitConst> {
 }
 
 /// Runs sound, behavior-preserving IR optimization passes across every module in `design`:
-/// 1. Constant folding (expressions and constant-condition `Stmt::If`),
-/// 2. Pure alias wire copy propagation,
-/// 3. Dead internal wire elimination.
+/// 1. Constant & algebraic folding,
+/// 2. Pure alias wire copy propagation (preserving user signal names),
+/// 3. Instance port passthrough folding,
+/// 4. Dead internal wire elimination.
 pub fn optimize_design(design: &mut IrDesign) {
     for module in &mut design.modules {
-        optimize_module(module);
+        let debug = design.module_debug.get_mut(&module.id);
+        optimize_module_with_debug(module, debug);
+    }
+    if fold_instance_passthroughs(design) {
+        for module in &mut design.modules {
+            let debug = design.module_debug.get_mut(&module.id);
+            optimize_module_with_debug(module, debug);
+        }
+    }
+    for module in &design.modules {
+        let live: HashSet<SignalId> = module.signals.iter().map(|s| s.id).collect();
         if let Some(meta) = design.module_timing.get_mut(&module.id) {
-            let live: HashSet<SignalId> = module.signals.iter().map(|s| s.id).collect();
             meta.signal_timings.retain(|sid, _| live.contains(sid));
+        }
+        if let Some(dbg) = design.module_debug.get_mut(&module.id) {
+            dbg.retain_live_signals(&live);
         }
     }
 }
 
 /// Runs IR optimization passes on a single [`IrModule`] until fixed point (up to 4 iterations).
 pub fn optimize_module(m: &mut IrModule) {
+    optimize_module_with_debug(m, None);
+}
+
+fn optimize_module_with_debug(m: &mut IrModule, mut debug: Option<&mut IrModuleDebug>) {
     for _ in 0..4 {
         let mut changed = false;
         changed |= fold_constants_module(m);
-        changed |= copy_propagate_module(m);
+        changed |= copy_propagate_module(m, debug.as_deref_mut());
         changed |= eliminate_dead_wires_module(m);
         if !changed {
             break;
@@ -85,6 +102,21 @@ fn fold_stmts(stmts: &mut Vec<Stmt>) -> bool {
                     } else {
                         stmts.extend(else_stmts);
                     }
+                } else if then_stmts.is_empty() && else_stmts.is_empty() {
+                    changed = true;
+                } else if then_stmts.is_empty() {
+                    let mut inv = Expr::Unary {
+                        op: UnaryOp::LogNot,
+                        operand: Box::new(cond),
+                        width: 1,
+                    };
+                    fold_expr(&mut inv);
+                    changed = true;
+                    stmts.push(Stmt::If {
+                        cond: inv,
+                        then_stmts: else_stmts,
+                        else_stmts: Vec::new(),
+                    });
                 } else {
                     stmts.push(Stmt::If {
                         cond,
@@ -104,12 +136,30 @@ fn fold_stmts(stmts: &mut Vec<Stmt>) -> bool {
                     changed |= fold_stmts(&mut item.stmts);
                 }
                 changed |= fold_stmts(&mut default);
-                stmts.push(Stmt::Case {
-                    scrutinee,
-                    unique,
-                    items,
-                    default,
-                });
+                if let Expr::Const(ref sc) = scrutinee
+                    && sc.bits.len() == sc.width as usize
+                    && sc.bits.bytes().all(|b| b == b'0' || b == b'1')
+                {
+                    changed = true;
+                    if let Some(matched) = items.into_iter().find(|item| {
+                        item.patterns
+                            .iter()
+                            .any(|p| p.width == sc.width && p.bits == sc.bits)
+                    }) {
+                        stmts.extend(matched.stmts);
+                    } else {
+                        stmts.extend(default);
+                    }
+                } else if items.iter().all(|item| item.stmts.is_empty()) && default.is_empty() {
+                    changed = true;
+                } else {
+                    stmts.push(Stmt::Case {
+                        scrutinee,
+                        unique,
+                        items,
+                        default,
+                    });
+                }
             }
         }
     }
@@ -444,6 +494,72 @@ fn reduce_slice(
                 }
             }
         }
+    } else if matches!(&operand_val, Expr::ZeroExtend { .. }) && lo <= hi && hi < ow {
+        let Expr::ZeroExtend {
+            operand: mut inner, ..
+        } = operand_val
+        else {
+            unreachable!();
+        };
+        let xw = inner.width();
+        if xw > 0 && hi < xw {
+            let inner_expr = std::mem::replace(&mut *inner, dummy_expr());
+            let shell = operand_box.or(Some(inner));
+            *changed = true;
+            tasks.push(FoldTask::Reduce(FoldFrame::Slice {
+                operand_box: shell,
+                hi,
+                lo,
+            }));
+            tasks.push(FoldTask::PushValue(inner_expr));
+        } else if lo >= xw {
+            *changed = true;
+            values.push(Expr::Const(BitConst::zero(hi - lo + 1)));
+        } else {
+            let new_w = hi - lo + 1;
+            let inner_expr = std::mem::replace(&mut *inner, dummy_expr());
+            *changed = true;
+            if lo == 0 {
+                tasks.push(FoldTask::Reduce(FoldFrame::ZeroExtend {
+                    operand_box: inner,
+                    width: new_w,
+                }));
+                tasks.push(FoldTask::PushValue(inner_expr));
+            } else {
+                tasks.push(FoldTask::Reduce(FoldFrame::ZeroExtend {
+                    operand_box: operand_box.unwrap_or_else(|| Box::new(dummy_expr())),
+                    width: new_w,
+                }));
+                tasks.push(FoldTask::Reduce(FoldFrame::Slice {
+                    operand_box: Some(inner),
+                    hi: xw - 1,
+                    lo,
+                }));
+                tasks.push(FoldTask::PushValue(inner_expr));
+            }
+        }
+    } else if matches!(&operand_val, Expr::SignExtend { .. })
+        && lo <= hi
+        && hi < ow
+        && let Expr::SignExtend { operand: ref inner, .. } = operand_val
+        && inner.width() > 0
+        && hi < inner.width()
+    {
+        let Expr::SignExtend {
+            operand: mut inner, ..
+        } = operand_val
+        else {
+            unreachable!();
+        };
+        let inner_expr = std::mem::replace(&mut *inner, dummy_expr());
+        let shell = operand_box.or(Some(inner));
+        *changed = true;
+        tasks.push(FoldTask::Reduce(FoldFrame::Slice {
+            operand_box: shell,
+            hi,
+            lo,
+        }));
+        tasks.push(FoldTask::PushValue(inner_expr));
     } else if matches!(&operand_val, Expr::Mux { .. }) && lo <= hi && hi < ow {
         let Expr::Mux {
             mut cond,
@@ -634,11 +750,17 @@ fn fold_expr(expr: &mut Expr) -> bool {
                         values.push(folded);
                     } else {
                         *operand_box = operand_val;
-                        values.push(Expr::Unary {
+                        let expr = Expr::Unary {
                             op,
                             operand: operand_box,
                             width,
-                        });
+                        };
+                        if let Some(simp) = simplify_unary_expr(&expr) {
+                            changed = true;
+                            values.push(simp);
+                        } else {
+                            values.push(expr);
+                        }
                     }
                 }
                 FoldFrame::Binary {
@@ -652,6 +774,11 @@ fn fold_expr(expr: &mut Expr) -> bool {
                     if let Some(folded) = fold_binary_const(op, &lhs_val, &rhs_val, width) {
                         changed = true;
                         values.push(folded);
+                    } else if let Some(simp) =
+                        simplify_binary_expr(op, &lhs_val, &rhs_val, width)
+                    {
+                        changed = true;
+                        values.push(simp);
                     } else {
                         *lhs_box = lhs_val;
                         *rhs_box = rhs_val;
@@ -760,22 +887,65 @@ fn fold_expr(expr: &mut Expr) -> bool {
                 }
                 FoldFrame::Concat { len, width } => {
                     let start = values.len() - len;
+                    let drained: Vec<Expr> = values.drain(start..).collect();
                     let mut merged: Vec<Expr> = Vec::with_capacity(len);
                     let mut did_merge = false;
-                    for p in values.drain(start..) {
-                        if let (Some(Expr::Const(prev)), Expr::Const(cur)) =
-                            (merged.last_mut(), &p)
-                            && prev.bits.len() == prev.width as usize
-                            && cur.bits.len() == cur.width as usize
-                        {
-                            prev.bits.push_str(&cur.bits);
-                            prev.width = prev.width.saturating_add(cur.width);
-                            did_merge = true;
-                        } else {
-                            merged.push(p);
+
+                    fn push_concat_part(
+                        merged: &mut Vec<Expr>,
+                        did_merge: &mut bool,
+                        part: Expr,
+                    ) {
+                        if let Expr::Concat { parts, .. } = part {
+                            *did_merge = true;
+                            for p in parts {
+                                push_concat_part(merged, did_merge, p);
+                            }
+                            return;
+                        }
+                        if part.width() == 0 {
+                            *did_merge = true;
+                            return;
+                        }
+                        match (merged.last_mut(), &part) {
+                            (Some(Expr::Const(prev)), Expr::Const(cur))
+                                if prev.bits.len() == prev.width as usize
+                                    && cur.bits.len() == cur.width as usize =>
+                            {
+                                prev.bits.push_str(&cur.bits);
+                                prev.width = prev.width.saturating_add(cur.width);
+                                *did_merge = true;
+                            }
+                            (
+                                Some(Expr::Slice {
+                                    operand: op1,
+                                    hi: hi1,
+                                    lo: lo1,
+                                }),
+                                Expr::Slice {
+                                    operand: op2,
+                                    hi: hi2,
+                                    lo: lo2,
+                                },
+                            ) if op1 == op2 && hi2.checked_add(1) == Some(*lo1) => {
+                                *lo1 = *lo2;
+                                *did_merge = true;
+                                if *lo1 == 0 && hi1.checked_add(1) == Some(op1.width()) {
+                                    let whole = (**op1).clone();
+                                    *merged.last_mut().unwrap() = whole;
+                                }
+                            }
+                            _ => merged.push(part),
                         }
                     }
-                    if merged.len() == 1 {
+
+                    for p in drained {
+                        push_concat_part(&mut merged, &mut did_merge, p);
+                    }
+                    if merged.is_empty() {
+                        changed = true;
+                        values.push(Expr::Const(BitConst::zero(width)));
+                    } else if merged.len() == 1 {
                         changed = true;
                         values.push(merged.pop().unwrap());
                     } else {
@@ -796,13 +966,48 @@ fn fold_expr(expr: &mut Expr) -> bool {
                 } => {
                     let else_v = values.pop().unwrap();
                     let then_v = values.pop().unwrap();
-                    let cond_v = values.pop().unwrap();
+                    let mut cond_v = values.pop().unwrap();
                     if let Expr::Const(c) = &cond_v
                         && let Some(v) = c.as_u128()
                     {
                         changed = true;
                         values.push(if v != 0 { then_v } else { else_v });
+                    } else if then_v == else_v {
+                        changed = true;
+                        values.push(then_v);
                     } else {
+                        let (then_v, else_v) = if let Expr::Unary {
+                            op: UnaryOp::BitNot | UnaryOp::LogNot,
+                            operand,
+                            width: 1,
+                        } = &cond_v
+                            && operand.width() == 1
+                        {
+                            changed = true;
+                            cond_v = (**operand).clone();
+                            (else_v, then_v)
+                        } else {
+                            (then_v, else_v)
+                        };
+                        if width == 1
+                            && let (Expr::Const(tc), Expr::Const(ec)) = (&then_v, &else_v)
+                        {
+                            if tc.as_u128() == Some(1) && ec.as_u128() == Some(0) {
+                                changed = true;
+                                values.push(cond_v);
+                                continue;
+                            }
+                            if tc.as_u128() == Some(0) && ec.as_u128() == Some(1) {
+                                changed = true;
+                                let inv = Expr::Unary {
+                                    op: UnaryOp::BitNot,
+                                    operand: Box::new(cond_v),
+                                    width: 1,
+                                };
+                                values.push(simplify_unary_expr(&inv).unwrap_or(inv));
+                                continue;
+                            }
+                        }
                         *cond_box = cond_v;
                         *then_box = then_v;
                         *else_box = else_v;
@@ -910,7 +1115,540 @@ fn collect_module_root_signals(
     }
 }
 
-fn copy_propagate_module(m: &mut IrModule) -> bool {
+fn is_synthetic_signal(
+    sid: SignalId,
+    name: &str,
+    debug: Option<&IrModuleDebug>,
+) -> bool {
+    if debug.is_some_and(|d| d.synthetic_signals.contains(&sid)) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "__dead_alias_",
+        "_reg_",
+        "_case_",
+        "_match_",
+        "_lfn_",
+        "_rhs_",
+        "_sdiv_",
+        "_srem_",
+        "_gate_",
+        "_property_",
+        "_assert_",
+        "_assume_",
+        "_cover_",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn const_is_zero(c: &BitConst) -> bool {
+    !c.bits.is_empty() && c.bits.len() == c.width as usize && c.bits.bytes().all(|b| b == b'0')
+}
+
+fn const_is_all_ones(c: &BitConst) -> bool {
+    !c.bits.is_empty() && c.bits.len() == c.width as usize && c.bits.bytes().all(|b| b == b'1')
+}
+
+fn const_is_one(c: &BitConst) -> bool {
+    c.width > 0
+        && c.bits.len() == c.width as usize
+        && c.bits.as_bytes().last() == Some(&b'1')
+        && c.bits[..c.bits.len() - 1].bytes().all(|b| b == b'0')
+}
+
+fn simplify_unary_expr(expr: &Expr) -> Option<Expr> {
+    let Expr::Unary { op, operand, width } = expr else {
+        return None;
+    };
+    match op {
+        UnaryOp::BitNot => {
+            if let Expr::Unary {
+                op: UnaryOp::BitNot,
+                operand: inner,
+                width: iw,
+            } = operand.as_ref()
+                && iw == width
+            {
+                return Some((**inner).clone());
+            }
+            None
+        }
+        UnaryOp::RedOr | UnaryOp::RedAnd | UnaryOp::RedXor => {
+            if *width == 1 && operand.width() == 1 {
+                return Some((**operand).clone());
+            }
+            None
+        }
+        UnaryOp::LogNot if *width == 1 => match operand.as_ref() {
+            Expr::Unary {
+                op: UnaryOp::LogNot | UnaryOp::BitNot,
+                operand: inner,
+                ..
+            } if inner.width() == 1 => Some((**inner).clone()),
+            Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } => Some(Expr::Binary {
+                op: BinaryOp::Neq,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+                width: 1,
+            }),
+            Expr::Binary {
+                op: BinaryOp::Neq,
+                lhs,
+                rhs,
+                ..
+            } => Some(Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+                width: 1,
+            }),
+            _ => None,
+        },
+        UnaryOp::LogNot => None,
+    }
+}
+
+fn extract_sig_bit_slice(expr: &Expr) -> Option<(SignalId, u32, u32, u32)> {
+    match expr {
+        Expr::Slice { operand, hi, lo } => {
+            if let Expr::Signal { id, width } = operand.as_ref() {
+                Some((*id, *width, *lo, *hi))
+            } else {
+                None
+            }
+        }
+        Expr::Unary {
+            op: UnaryOp::RedOr,
+            operand,
+            width: 1,
+        } => {
+            if let Expr::Slice {
+                operand: inner,
+                hi,
+                lo,
+            } = operand.as_ref()
+                && let Expr::Signal { id, width } = inner.as_ref()
+            {
+                Some((*id, *width, *lo, *hi))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn simplify_binary_expr(op: BinaryOp, lhs: &Expr, rhs: &Expr, width: u32) -> Option<Expr> {
+    if width == 0 {
+        return None;
+    }
+    let lw = lhs.width();
+    let rw = rhs.width();
+    match op {
+        BinaryOp::Add => {
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c)) && rw == width {
+                return Some(rhs.clone());
+            }
+            None
+        }
+        BinaryOp::Sub => {
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            None
+        }
+        BinaryOp::BitAnd => {
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c))
+                || matches!(rhs, Expr::Const(c) if const_is_zero(c))
+            {
+                return Some(Expr::Const(BitConst::zero(width)));
+            }
+            if matches!(rhs, Expr::Const(c) if const_is_all_ones(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_all_ones(c)) && rw == width {
+                return Some(rhs.clone());
+            }
+            if lhs == rhs && lw == width {
+                return Some(lhs.clone());
+            }
+            None
+        }
+        BinaryOp::BitOr => {
+            if matches!(lhs, Expr::Const(c) if const_is_all_ones(c))
+                || matches!(rhs, Expr::Const(c) if const_is_all_ones(c))
+            {
+                return Some(Expr::Const(BitConst {
+                    width,
+                    bits: "1".repeat(width as usize),
+                }));
+            }
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c)) && rw == width {
+                return Some(rhs.clone());
+            }
+            if lhs == rhs && lw == width {
+                return Some(lhs.clone());
+            }
+            if width == 1
+                && let (Some((id_l, sig_w, lo_l, hi_l)), Some((id_r, _, lo_r, hi_r))) =
+                    (extract_sig_bit_slice(lhs), extract_sig_bit_slice(rhs))
+                && id_l == id_r
+                && (hi_l.checked_add(1) == Some(lo_r) || hi_r.checked_add(1) == Some(lo_l))
+            {
+                let lo = lo_l.min(lo_r);
+                let hi = hi_l.max(hi_r);
+                let sliced = if lo == 0 && hi.checked_add(1) == Some(sig_w) {
+                    Expr::Signal {
+                        id: id_l,
+                        width: sig_w,
+                    }
+                } else {
+                    Expr::Slice {
+                        operand: Box::new(Expr::Signal {
+                            id: id_l,
+                            width: sig_w,
+                        }),
+                        hi,
+                        lo,
+                    }
+                };
+                return Some(Expr::Unary {
+                    op: UnaryOp::RedOr,
+                    operand: Box::new(sliced),
+                    width: 1,
+                });
+            }
+            None
+        }
+        BinaryOp::BitXor => {
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c)) && rw == width {
+                return Some(rhs.clone());
+            }
+            if lhs == rhs && lw == width {
+                return Some(Expr::Const(BitConst::zero(width)));
+            }
+            None
+        }
+        BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr => {
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            None
+        }
+        BinaryOp::Mul => {
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c))
+                || matches!(rhs, Expr::Const(c) if const_is_zero(c))
+            {
+                return Some(Expr::Const(BitConst::zero(width)));
+            }
+            if matches!(rhs, Expr::Const(c) if const_is_one(c)) && lw == width {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_one(c)) && rw == width {
+                return Some(rhs.clone());
+            }
+            None
+        }
+        BinaryOp::Eq if width == 1 && lw == 1 && rw == 1 => {
+            if matches!(rhs, Expr::Const(c) if const_is_one(c)) {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_one(c)) {
+                return Some(rhs.clone());
+            }
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) {
+                let inv = Expr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand: Box::new(lhs.clone()),
+                    width: 1,
+                };
+                return Some(simplify_unary_expr(&inv).unwrap_or(inv));
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c)) {
+                let inv = Expr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand: Box::new(rhs.clone()),
+                    width: 1,
+                };
+                return Some(simplify_unary_expr(&inv).unwrap_or(inv));
+            }
+            None
+        }
+        BinaryOp::Neq if width == 1 && lw == 1 && rw == 1 => {
+            if matches!(rhs, Expr::Const(c) if const_is_zero(c)) {
+                return Some(lhs.clone());
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_zero(c)) {
+                return Some(rhs.clone());
+            }
+            if matches!(rhs, Expr::Const(c) if const_is_one(c)) {
+                let inv = Expr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand: Box::new(lhs.clone()),
+                    width: 1,
+                };
+                return Some(simplify_unary_expr(&inv).unwrap_or(inv));
+            }
+            if matches!(lhs, Expr::Const(c) if const_is_one(c)) {
+                let inv = Expr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand: Box::new(rhs.clone()),
+                    width: 1,
+                };
+                return Some(simplify_unary_expr(&inv).unwrap_or(inv));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fold_instance_passthroughs(design: &mut IrDesign) -> bool {
+    let mut port_dirs: HashMap<(crate::ModuleId, String), PortDir> = HashMap::new();
+    for m in &design.modules {
+        for p in &m.ports {
+            port_dirs.insert((m.id, p.name.clone()), p.dir);
+        }
+    }
+
+    let mut any_changed = false;
+    for _ in 0..4 {
+        let mut round_changed = false;
+        for m in &mut design.modules {
+            if !matches!(m.implementation, Implementation::Rtl) || m.instances.is_empty() {
+                continue;
+            }
+            let debug = design.module_debug.get(&m.id);
+            let sig_map: HashMap<SignalId, &crate::IrSignal> =
+                m.signals.iter().map(|s| (s.id, s)).collect();
+
+            let mut inst_in_conns: HashMap<SignalId, usize> = HashMap::new();
+            let mut inst_out_conns: HashMap<SignalId, usize> = HashMap::new();
+            for inst in &m.instances {
+                for (pname, sid) in &inst.connections {
+                    match port_dirs.get(&(inst.module, pname.clone())) {
+                        Some(PortDir::Input) => {
+                            *inst_in_conns.entry(*sid).or_insert(0) += 1;
+                        }
+                        Some(PortDir::Output) => {
+                            *inst_out_conns.entry(*sid).or_insert(0) += 1;
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            let mut other_ext_refs: HashSet<SignalId> = HashSet::new();
+            for p in &m.properties {
+                other_ext_refs.extend([p.predicate, p.clock]);
+                other_ext_refs.extend(p.reset);
+            }
+            for intf in &m.interfaces {
+                for f in &intf.fields {
+                    other_ext_refs.insert(f.signal);
+                }
+            }
+
+            let mut assigns_of: HashMap<SignalId, Vec<usize>> = HashMap::new();
+            let mut single_sig_reader_assign: HashMap<SignalId, Vec<(usize, SignalId)>> =
+                HashMap::new();
+            let mut rhs_reads: HashMap<SignalId, usize> = HashMap::new();
+            let mut reads_buf = Vec::new();
+            for (idx, assign) in m.assigns.iter().enumerate() {
+                assigns_of.entry(assign.lhs.signal()).or_default().push(idx);
+                reads_buf.clear();
+                collect_expr_signals(&assign.rhs, &mut reads_buf);
+                for &r in &reads_buf {
+                    *rhs_reads.entry(r).or_insert(0) += 1;
+                }
+                if let (
+                    LValue::Whole { signal: dst },
+                    Expr::Signal { id: src, width },
+                ) = (&assign.lhs, &assign.rhs)
+                    && sig_map.get(dst).is_some_and(|s| s.width == *width)
+                {
+                    single_sig_reader_assign
+                        .entry(*src)
+                        .or_default()
+                        .push((idx, *dst));
+                }
+            }
+
+            let mut comb_writes: HashSet<SignalId> = HashSet::new();
+            let mut seq_writes: HashSet<SignalId> = HashSet::new();
+            for block in &m.comb_blocks {
+                collect_stmt_lhs_signals(&block.stmts, &mut comb_writes);
+                collect_stmt_rhs_signals(&block.stmts, &mut rhs_reads);
+            }
+            for block in &m.seq_blocks {
+                other_ext_refs.insert(block.clock);
+                collect_stmt_lhs_signals(&block.stmts, &mut seq_writes);
+                collect_stmt_rhs_signals(&block.stmts, &mut rhs_reads);
+                if let Some(reset) = &block.reset {
+                    other_ext_refs.insert(reset.signal);
+                    collect_stmt_lhs_signals(&reset.stmts, &mut seq_writes);
+                    collect_stmt_rhs_signals(&reset.stmts, &mut rhs_reads);
+                }
+            }
+
+            let mut conn_rewrites: Vec<(usize, usize, SignalId)> = Vec::new();
+            let mut drop_assigns: HashSet<usize> = HashSet::new();
+            let mut touched: HashSet<SignalId> = HashSet::new();
+
+            for (inst_idx, inst) in m.instances.iter().enumerate() {
+                let inst_prefix = format!("{}_", inst.name);
+                for (conn_idx, (pname, sig_id_ref)) in inst.connections.iter().enumerate() {
+                    let sig_id = *sig_id_ref;
+                    if touched.contains(&sig_id) || other_ext_refs.contains(&sig_id) {
+                        continue;
+                    }
+                    let Some(&sig) = sig_map.get(&sig_id) else {
+                        continue;
+                    };
+                    if sig.kind != SignalKind::Wire
+                        || sig.width == 0
+                        || matches!(sig.hw_type, HwType::Clock)
+                    {
+                        continue;
+                    }
+                    let eligible = is_synthetic_signal(sig_id, &sig.name, debug)
+                        || sig.name.starts_with(&inst_prefix);
+                    if !eligible || comb_writes.contains(&sig_id) || seq_writes.contains(&sig_id) {
+                        continue;
+                    }
+                    match port_dirs.get(&(inst.module, pname.clone())) {
+                        Some(PortDir::Input) => {
+                            if inst_in_conns.get(&sig_id).copied().unwrap_or(0) != 1
+                                || inst_out_conns.get(&sig_id).copied().unwrap_or(0) != 0
+                                || rhs_reads.get(&sig_id).copied().unwrap_or(0) != 0
+                            {
+                                continue;
+                            }
+                            let Some(assign_indices) = assigns_of.get(&sig_id) else {
+                                continue;
+                            };
+                            if assign_indices.len() != 1 {
+                                continue;
+                            }
+                            let a_idx = assign_indices[0];
+                            if drop_assigns.contains(&a_idx) {
+                                continue;
+                            }
+                            let assign = &m.assigns[a_idx];
+                            if let (
+                                LValue::Whole { signal: lhs_sig },
+                                Expr::Signal { id: src_id, width },
+                            ) = (&assign.lhs, &assign.rhs)
+                                && *lhs_sig == sig_id
+                                && *src_id != sig_id
+                                && *width == sig.width
+                                && !touched.contains(src_id)
+                                && sig_map.get(src_id).is_some_and(|s| {
+                                    s.width == sig.width && !matches!(s.hw_type, HwType::Clock)
+                                })
+                            {
+                                conn_rewrites.push((inst_idx, conn_idx, *src_id));
+                                drop_assigns.insert(a_idx);
+                                touched.insert(sig_id);
+                                touched.insert(*src_id);
+                            }
+                        }
+                        Some(PortDir::Output) => {
+                            if inst_out_conns.get(&sig_id).copied().unwrap_or(0) != 1
+                                || inst_in_conns.get(&sig_id).copied().unwrap_or(0) != 0
+                                || assigns_of.contains_key(&sig_id)
+                                || rhs_reads.get(&sig_id).copied().unwrap_or(0) != 1
+                            {
+                                continue;
+                            }
+                            let Some(readers) = single_sig_reader_assign.get(&sig_id) else {
+                                continue;
+                            };
+                            if readers.len() != 1 {
+                                continue;
+                            }
+                            let (a_idx, dst_id) = readers[0];
+                            if dst_id == sig_id
+                                || drop_assigns.contains(&a_idx)
+                                || touched.contains(&dst_id)
+                            {
+                                continue;
+                            }
+                            let Some(&dst_sig) = sig_map.get(&dst_id) else {
+                                continue;
+                            };
+                            if !matches!(dst_sig.kind, SignalKind::Wire | SignalKind::PortOutput)
+                                || dst_sig.width != sig.width
+                                || matches!(dst_sig.hw_type, HwType::Clock)
+                            {
+                                continue;
+                            }
+                            if dst_sig.kind == SignalKind::PortOutput
+                                && rhs_reads.get(&dst_id).copied().unwrap_or(0) != 0
+                            {
+                                continue;
+                            }
+                            let dst_single_driver = assigns_of
+                                .get(&dst_id)
+                                .is_some_and(|v| v.len() == 1 && v[0] == a_idx)
+                                && !comb_writes.contains(&dst_id)
+                                && !seq_writes.contains(&dst_id)
+                                && inst_out_conns.get(&dst_id).copied().unwrap_or(0) == 0;
+                            if !dst_single_driver {
+                                continue;
+                            }
+                            conn_rewrites.push((inst_idx, conn_idx, dst_id));
+                            drop_assigns.insert(a_idx);
+                            touched.insert(sig_id);
+                            touched.insert(dst_id);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            drop(sig_map);
+
+            if !conn_rewrites.is_empty() {
+                for (inst_idx, conn_idx, new_sig) in conn_rewrites {
+                    m.instances[inst_idx].connections[conn_idx].1 = new_sig;
+                }
+                let mut idx = 0usize;
+                m.assigns.retain(|_| {
+                    let keep = !drop_assigns.contains(&idx);
+                    idx += 1;
+                    keep
+                });
+                eliminate_dead_wires_module(m);
+                round_changed = true;
+                any_changed = true;
+            }
+        }
+        if !round_changed {
+            break;
+        }
+    }
+    any_changed
+}
+
+fn is_rich_hw_type(ty: &HwType) -> bool {
+    !matches!(ty, HwType::Bits { .. } | HwType::Int { .. } | HwType::Clock)
+}
+
+fn copy_propagate_module(m: &mut IrModule, mut debug: Option<&mut IrModuleDebug>) -> bool {
     let sig_map: HashMap<SignalId, &crate::IrSignal> =
         m.signals.iter().map(|s| (s.id, s)).collect();
 
@@ -951,9 +1689,6 @@ fn copy_propagate_module(m: &mut IrModule) -> bool {
     }
 
     direct_alias.retain(|sid, _| assign_count.get(sid).copied() == Some(1));
-    if direct_alias.is_empty() {
-        return false;
-    }
 
     // Resolve transitive alias chains (breaking if a cycle is encountered).
     let mut resolved: HashMap<SignalId, Expr> = HashMap::new();
@@ -977,30 +1712,356 @@ fn copy_propagate_module(m: &mut IrModule) -> bool {
             resolved.insert(sid, cur);
         }
     }
-    if resolved.is_empty() {
-        return false;
-    }
 
     let mut changed = false;
-    for assign in &mut m.assigns {
-        // Don't rewrite an alias wire's own defining assignment.
-        if let LValue::Whole { signal } = assign.lhs
-            && resolved.contains_key(&signal)
+
+    if !resolved.is_empty() {
+        // When a user-named alias wire points to a compiler-generated temporary signal
+        // (e.g. `logic dec = case ...;` -> `assign dec = _case_0`), preserve the user name
+        // by transferring it onto the target before eliminating the alias.
+        let mut live_names: HashSet<String> = m
+            .signals
+            .iter()
+            .filter(|s| !resolved.contains_key(&s.id))
+            .map(|s| s.name.clone())
+            .collect();
+        let mut sorted_aliases: Vec<SignalId> = resolved.keys().copied().collect();
+        sorted_aliases.sort_by_key(|s| s.0);
+        let mut renamed_targets: HashSet<SignalId> = HashSet::new();
+        let mut renames: Vec<(SignalId, SignalId, String, Option<HwType>)> = Vec::new();
+
+        for alias_sid in sorted_aliases {
+            let Some(&alias_sig) = sig_map.get(&alias_sid) else {
+                continue;
+            };
+            if is_synthetic_signal(alias_sid, &alias_sig.name, debug.as_deref()) {
+                continue;
+            }
+            let Some(Expr::Signal { id: target_sid, .. }) = resolved.get(&alias_sid) else {
+                continue;
+            };
+            let target_sid = *target_sid;
+            if renamed_targets.contains(&target_sid) {
+                continue;
+            }
+            let Some(&target_sig) = sig_map.get(&target_sid) else {
+                continue;
+            };
+            if !matches!(target_sig.kind, SignalKind::Wire | SignalKind::Reg)
+                || !is_synthetic_signal(target_sid, &target_sig.name, debug.as_deref())
+            {
+                continue;
+            }
+            if live_names.contains(&alias_sig.name) {
+                continue;
+            }
+            live_names.insert(alias_sig.name.clone());
+            renamed_targets.insert(target_sid);
+            let upgraded_ty = if !is_rich_hw_type(&target_sig.hw_type)
+                && is_rich_hw_type(&alias_sig.hw_type)
+                && target_sig.width == alias_sig.width
+            {
+                Some(alias_sig.hw_type.clone())
+            } else {
+                None
+            };
+            renames.push((alias_sid, target_sid, alias_sig.name.clone(), upgraded_ty));
+        }
+        drop(sig_map);
+
+        if !renames.is_empty() {
+            let mut sig_index: HashMap<SignalId, usize> = HashMap::new();
+            for (idx, sig) in m.signals.iter().enumerate() {
+                sig_index.insert(sig.id, idx);
+            }
+            for (alias_sid, target_sid, user_name, upgraded_ty) in renames {
+                if let (Some(&a_idx), Some(&t_idx)) =
+                    (sig_index.get(&alias_sid), sig_index.get(&target_sid))
+                {
+                    m.signals[a_idx].name = format!("__dead_alias_{}", alias_sid.0);
+                    m.signals[t_idx].name = user_name;
+                    if let Some(ty) = upgraded_ty {
+                        m.signals[t_idx].hw_type = ty;
+                    }
+                    if let Some(dbg) = debug.as_deref_mut() {
+                        dbg.synthetic_signals.insert(alias_sid);
+                        dbg.synthetic_signals.remove(&target_sid);
+                        if !dbg.signal_locs.contains_key(&target_sid)
+                            && let Some(loc) = dbg.signal_locs.get(&alias_sid).cloned()
+                        {
+                            dbg.signal_locs.insert(target_sid, loc);
+                        }
+                        if !dbg.signal_notes.contains_key(&target_sid)
+                            && let Some(note) = dbg.signal_notes.get(&alias_sid).cloned()
+                        {
+                            dbg.signal_notes.insert(target_sid, note);
+                        }
+                        if !dbg.masked_case_patterns.contains_key(&target_sid)
+                            && let Some(pats) = dbg.masked_case_patterns.get(&alias_sid).cloned()
+                        {
+                            dbg.masked_case_patterns.insert(target_sid, pats);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        for assign in &mut m.assigns {
+            // Don't rewrite an alias wire's own defining assignment.
+            if let LValue::Whole { signal } = assign.lhs
+                && resolved.contains_key(&signal)
+            {
+                continue;
+            }
+            changed |= substitute_expr(&mut assign.rhs, &resolved);
+        }
+        for block in &mut m.comb_blocks {
+            changed |= substitute_stmts(&mut block.stmts, &resolved);
+        }
+        for block in &mut m.seq_blocks {
+            changed |= substitute_stmts(&mut block.stmts, &resolved);
+            if let Some(reset) = &mut block.reset {
+                changed |= substitute_stmts(&mut reset.stmts, &resolved);
+            }
+        }
+    } else {
+        drop(sig_map);
+    }
+
+    changed |= fold_output_port_aliases(m, debug.as_deref_mut());
+    changed
+}
+
+/// Folds `assign out_port = _temp_wire;` when `out_port` is a `PortOutput` with no other drivers
+/// and `_temp_wire` is a synthetic combinational `Wire` read nowhere else, writing directly to
+/// `out_port` in `assigns` / `comb_blocks`.
+fn fold_output_port_aliases(m: &mut IrModule, mut debug: Option<&mut IrModuleDebug>) -> bool {
+    if !matches!(m.implementation, Implementation::Rtl) {
+        return false;
+    }
+    let sig_map: HashMap<SignalId, &crate::IrSignal> =
+        m.signals.iter().map(|s| (s.id, s)).collect();
+
+    // Signals referenced as ports/interfaces/instances/properties/memory/seq-clocks/seq-LHS.
+    let mut ext_refs: HashSet<SignalId> = HashSet::new();
+    for p in &m.properties {
+        ext_refs.extend([p.predicate, p.clock]);
+        ext_refs.extend(p.reset);
+    }
+    for intf in &m.interfaces {
+        for f in &intf.fields {
+            ext_refs.insert(f.signal);
+        }
+    }
+    for inst in &m.instances {
+        for (_, sid) in &inst.connections {
+            ext_refs.insert(*sid);
+        }
+    }
+    if let Implementation::Memory { clock, enable, .. } = &m.implementation {
+        ext_refs.insert(*clock);
+        ext_refs.extend(*enable);
+    }
+
+    // Count all writes and reads across the module.
+    let mut assign_writes: HashMap<SignalId, usize> = HashMap::new();
+    let mut comb_writes: HashSet<SignalId> = HashSet::new();
+    let mut seq_writes: HashSet<SignalId> = HashSet::new();
+    let mut read_counts: HashMap<SignalId, usize> = HashMap::new();
+    let mut reads_buf = Vec::new();
+
+    for assign in &m.assigns {
+        *assign_writes.entry(assign.lhs.signal()).or_insert(0) += 1;
+        reads_buf.clear();
+        collect_expr_signals(&assign.rhs, &mut reads_buf);
+        for &r in &reads_buf {
+            *read_counts.entry(r).or_insert(0) += 1;
+        }
+    }
+    for block in &m.comb_blocks {
+        collect_stmt_lhs_signals(&block.stmts, &mut comb_writes);
+        collect_stmt_rhs_signals(&block.stmts, &mut read_counts);
+    }
+    for block in &m.seq_blocks {
+        ext_refs.insert(block.clock);
+        collect_stmt_lhs_signals(&block.stmts, &mut seq_writes);
+        collect_stmt_rhs_signals(&block.stmts, &mut read_counts);
+        if let Some(reset) = &block.reset {
+            ext_refs.insert(reset.signal);
+            collect_stmt_lhs_signals(&reset.stmts, &mut seq_writes);
+            collect_stmt_rhs_signals(&reset.stmts, &mut read_counts);
+        }
+    }
+
+    // Identify candidates: `assign port_out = Signal(syn_wire)`.
+    let mut wire_to_port: HashMap<SignalId, SignalId> = HashMap::new();
+    let mut drop_assign_indices: HashSet<usize> = HashSet::new();
+    let mut claimed_ports: HashSet<SignalId> = HashSet::new();
+
+    for (idx, assign) in m.assigns.iter().enumerate() {
+        let LValue::Whole { signal: port_sid } = assign.lhs else {
+            continue;
+        };
+        let Expr::Signal { id: wire_sid, width } = assign.rhs else {
+            continue;
+        };
+        if port_sid == wire_sid || wire_to_port.contains_key(&wire_sid) || claimed_ports.contains(&port_sid) {
+            continue;
+        }
+        let (Some(&port_sig), Some(&wire_sig)) = (sig_map.get(&port_sid), sig_map.get(&wire_sid)) else {
+            continue;
+        };
+        if port_sig.kind != SignalKind::PortOutput
+            || wire_sig.kind != SignalKind::Wire
+            || port_sig.width == 0
+            || port_sig.width != width
+            || wire_sig.width != width
+            || matches!(port_sig.hw_type, HwType::Clock)
+            || matches!(wire_sig.hw_type, HwType::Clock)
+            || !is_synthetic_signal(wire_sid, &wire_sig.name, debug.as_deref())
         {
             continue;
         }
-        changed |= substitute_expr(&mut assign.rhs, &resolved);
+        // `port_sid` must only be driven by this single assign and not connected to instances/etc.
+        // (`interfaces` on `port_sid` is fine because `port_sid` is a module port).
+        let port_driven_elsewhere = assign_writes.get(&port_sid).copied().unwrap_or(0) != 1
+            || comb_writes.contains(&port_sid)
+            || seq_writes.contains(&port_sid)
+            || m.instances
+                .iter()
+                .any(|inst| inst.connections.iter().any(|(_, s)| *s == port_sid))
+            || m.properties
+                .iter()
+                .any(|p| p.predicate == port_sid || p.clock == port_sid || p.reset == Some(port_sid));
+        let wire_safe = !ext_refs.contains(&wire_sid)
+            && !seq_writes.contains(&wire_sid)
+            && (assign_writes.contains_key(&wire_sid) || comb_writes.contains(&wire_sid))
+            && read_counts.get(&wire_sid).copied().unwrap_or(0) == 1
+            && read_counts.get(&port_sid).copied().unwrap_or(0) == 0;
+        if port_driven_elsewhere || !wire_safe {
+            continue;
+        }
+        wire_to_port.insert(wire_sid, port_sid);
+        claimed_ports.insert(port_sid);
+        drop_assign_indices.insert(idx);
     }
-    for block in &mut m.comb_blocks {
-        changed |= substitute_stmts(&mut block.stmts, &resolved);
+    drop(sig_map);
+
+    if wire_to_port.is_empty() {
+        return false;
     }
-    for block in &mut m.seq_blocks {
-        changed |= substitute_stmts(&mut block.stmts, &resolved);
-        if let Some(reset) = &mut block.reset {
-            changed |= substitute_stmts(&mut reset.stmts, &resolved);
+
+    if let Some(dbg) = debug.as_deref_mut() {
+        for (&wire_sid, &port_sid) in &wire_to_port {
+            if !dbg.signal_notes.contains_key(&port_sid)
+                && let Some(note) = dbg.signal_notes.get(&wire_sid).cloned()
+            {
+                dbg.signal_notes.insert(port_sid, note);
+            }
+            if let Some(pats) = dbg.masked_case_patterns.remove(&wire_sid) {
+                dbg.masked_case_patterns.insert(port_sid, pats);
+            }
+            if !dbg.assign_locs.contains_key(&port_sid)
+                && let Some(loc) = dbg.assign_locs.remove(&wire_sid)
+            {
+                dbg.assign_locs.insert(port_sid, loc);
+            }
         }
     }
-    changed
+
+    let mut new_assigns = Vec::with_capacity(m.assigns.len() - drop_assign_indices.len());
+    for (idx, mut assign) in std::mem::take(&mut m.assigns).into_iter().enumerate() {
+        if drop_assign_indices.contains(&idx) {
+            continue;
+        }
+        if let Some(&port_sid) = wire_to_port.get(&assign.lhs.signal()) {
+            rewrite_lvalue_signal(&mut assign.lhs, port_sid);
+        }
+        new_assigns.push(assign);
+    }
+    m.assigns = new_assigns;
+
+    for block in &mut m.comb_blocks {
+        rewrite_stmt_lhs_signals(&mut block.stmts, &wire_to_port);
+    }
+    true
+}
+
+fn rewrite_lvalue_signal(lhs: &mut LValue, new_sig: SignalId) {
+    match lhs {
+        LValue::Whole { signal } | LValue::Slice { signal, .. } => *signal = new_sig,
+    }
+}
+
+fn rewrite_stmt_lhs_signals(stmts: &mut [Stmt], map: &HashMap<SignalId, SignalId>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, .. } => {
+                if let Some(&new_sig) = map.get(&lhs.signal()) {
+                    rewrite_lvalue_signal(lhs, new_sig);
+                }
+            }
+            Stmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                rewrite_stmt_lhs_signals(then_stmts, map);
+                rewrite_stmt_lhs_signals(else_stmts, map);
+            }
+            Stmt::Case { items, default, .. } => {
+                for item in items {
+                    rewrite_stmt_lhs_signals(&mut item.stmts, map);
+                }
+                rewrite_stmt_lhs_signals(default, map);
+            }
+        }
+    }
+}
+
+fn collect_stmt_rhs_signals(stmts: &[Stmt], counts: &mut HashMap<SignalId, usize>) {
+    let mut buf = Vec::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { rhs, .. } => {
+                buf.clear();
+                collect_expr_signals(rhs, &mut buf);
+                for &r in &buf {
+                    *counts.entry(r).or_insert(0) += 1;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                buf.clear();
+                collect_expr_signals(cond, &mut buf);
+                for &r in &buf {
+                    *counts.entry(r).or_insert(0) += 1;
+                }
+                collect_stmt_rhs_signals(then_stmts, counts);
+                collect_stmt_rhs_signals(else_stmts, counts);
+            }
+            Stmt::Case {
+                scrutinee,
+                items,
+                default,
+                ..
+            } => {
+                buf.clear();
+                collect_expr_signals(scrutinee, &mut buf);
+                for &r in &buf {
+                    *counts.entry(r).or_insert(0) += 1;
+                }
+                for item in items {
+                    collect_stmt_rhs_signals(&item.stmts, counts);
+                }
+                collect_stmt_rhs_signals(default, counts);
+            }
+        }
+    }
 }
 
 fn substitute_stmts(stmts: &mut [Stmt], map: &HashMap<SignalId, Expr>) -> bool {

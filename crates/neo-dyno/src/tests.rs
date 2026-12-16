@@ -1040,3 +1040,252 @@ fn dyno_const_mux_and_select_short_circuit_dead_loads() {
     assert!(!empty_dyno.contains("LOAD "), "{empty_dyno}");
     assert!(empty_dyno.contains("STORE #8'd0, %r1"), "{empty_dyno}");
 }
+
+#[test]
+fn dyno_1bit_case_lowers_to_if() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "Case1Bit".into(),
+        source_name: "Case1Bit".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "sel", PortDir::Input),
+            port(1, "a", PortDir::Input),
+            port(2, "b", PortDir::Input),
+            port(3, "y", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "sel", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(1, "a", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "b", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(3, "y", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::Case {
+                scrutinee: Expr::Signal {
+                    id: SignalId(0),
+                    width: 1,
+                },
+                unique: true,
+                items: vec![CaseItem {
+                    patterns: vec![BitConst::from_u64(1, 1)],
+                    stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(3) },
+                        rhs: Expr::Signal {
+                            id: SignalId(1),
+                            width: 8,
+                        },
+                    }],
+                }],
+                default: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: SignalId(3) },
+                    rhs: Expr::Signal {
+                        id: SignalId(2),
+                        width: 8,
+                    },
+                }],
+            }],
+        }],
+        seq_blocks: vec![],
+        implementation: Default::default(),
+        properties: vec![],
+    };
+    let mut design = IrDesign::new();
+    design.top_modules = vec![ModuleId(0)];
+    design.modules = vec![m];
+    assert_eq!(verify_design(&design), Ok(()));
+    let dyno = emit_dyno(&design, &DynoOptions::default()).expect("emit dyno");
+    assert_valid_dyno_ir(&dyno);
+    assert!(dyno.contains("IF "), "{dyno}");
+    assert!(!dyno.contains("SWITCH "), "{dyno}");
+}
+
+#[test]
+fn dyno_per_instruction_source_locs_verify_cleanly() {
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "Leaf".into(),
+        source_name: "Leaf".into(),
+        is_top: false,
+        ports: vec![port(0, "a", PortDir::Input), port(1, "y", PortDir::Output)],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "a", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(1, "y", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole {
+                signal: SignalId(1),
+            },
+            rhs: Expr::Signal {
+                id: SignalId(0),
+                width: 8,
+            },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+        implementation: Default::default(),
+        properties: vec![],
+    };
+
+    let top = IrModule {
+        id: ModuleId(0),
+        name: "Top".into(),
+        source_name: "Top".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "clk", PortDir::Input),
+            port(1, "en", PortDir::Input),
+            port(2, "x", PortDir::Input),
+            port(3, "out_a", PortDir::Output),
+            port(4, "out_c", PortDir::Output),
+            port(5, "out_r", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "clk", SignalKind::PortInput, HwType::Clock),
+            sig(1, "en", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(2, "x", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(3, "out_a", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(4, "out_c", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(5, "out_r", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(6, "leaf_y", SignalKind::Wire, HwType::Bits { width: 8 }),
+            sig(7, "q", SignalKind::Reg, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![IrInstance {
+            name: "u_leaf".into(),
+            module: ModuleId(1),
+            connections: vec![("a".into(), SignalId(2)), ("y".into(), SignalId(6))],
+        }],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole {
+                    signal: SignalId(3),
+                },
+                rhs: Expr::Signal {
+                    id: SignalId(6),
+                    width: 8,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole {
+                    signal: SignalId(5),
+                },
+                rhs: Expr::Signal {
+                    id: SignalId(7),
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::If {
+                cond: Expr::Signal {
+                    id: SignalId(1),
+                    width: 1,
+                },
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole {
+                        signal: SignalId(4),
+                    },
+                    rhs: Expr::Signal {
+                        id: SignalId(2),
+                        width: 8,
+                    },
+                }],
+                else_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole {
+                        signal: SignalId(4),
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(0, 8)),
+                }],
+            }],
+        }],
+        seq_blocks: vec![IrSeqBlock {
+            name: None,
+            clock: SignalId(0),
+            edge: ClockEdge::Posedge,
+            reset: None,
+            stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole {
+                    signal: SignalId(7),
+                },
+                rhs: Expr::Signal {
+                    id: SignalId(2),
+                    width: 8,
+                },
+            }],
+        }],
+        implementation: Default::default(),
+        properties: vec![],
+    };
+
+    let mut design = IrDesign::new();
+    design.top_modules = vec![ModuleId(0)];
+    design.modules = vec![top, child];
+    design.module_locs.insert(
+        ModuleId(0),
+        IrLoc {
+            file: "top.neo".into(),
+            line: 10,
+            col: 1,
+        },
+    );
+    let mut dbg = IrModuleDebug::default();
+    dbg.signal_locs.insert(
+        SignalId(7),
+        IrLoc {
+            file: "top.neo".into(),
+            line: 12,
+            col: 5,
+        },
+    );
+    dbg.instance_locs.insert(
+        "u_leaf".into(),
+        IrLoc {
+            file: "top.neo".into(),
+            line: 14,
+            col: 5,
+        },
+    );
+    dbg.assign_locs.insert(
+        SignalId(3),
+        IrLoc {
+            file: "top.neo".into(),
+            line: 16,
+            col: 5,
+        },
+    );
+    dbg.comb_locs.insert(
+        0,
+        IrLoc {
+            file: "top.neo".into(),
+            line: 18,
+            col: 5,
+        },
+    );
+    dbg.seq_locs.insert(
+        0,
+        IrLoc {
+            file: "top.neo".into(),
+            line: 22,
+            col: 5,
+        },
+    );
+    design.module_debug.insert(ModuleId(0), dbg);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let dyno = emit_dyno(&design, &DynoOptions::default()).expect("emit dyno with locs");
+    assert_valid_dyno_ir(&dyno);
+    assert!(dyno.contains("[\"top.neo:10:1-1\"]"), "{dyno}");
+    assert!(dyno.contains("[\"top.neo:12:5-5\"]"), "{dyno}");
+    assert!(dyno.contains("[\"top.neo:14:5-5\"]"), "{dyno}");
+    assert!(dyno.contains("[\"top.neo:16:5-5\"]"), "{dyno}");
+    assert!(dyno.contains("[\"top.neo:18:5-5\"]"), "{dyno}");
+    assert!(dyno.contains("[\"top.neo:22:5-5\"]"), "{dyno}");
+}

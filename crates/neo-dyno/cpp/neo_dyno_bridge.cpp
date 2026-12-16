@@ -135,6 +135,17 @@ struct NeoDynoCtx {
   std::vector<dyno::SwitchInstrRef> switches;
 
   std::string last_error;
+  bool has_src_loc = false;
+  std::string src_file;
+  uint32_t src_line = 0;
+  uint32_t src_col = 0;
+
+  void maybe_add_src_loc(dyno::InstrRef iref) {
+    if (has_src_loc && !src_file.empty()) {
+      core_ctx.instrSourceLocInfo.addSrcLoc(iref, src_file, src_line, src_col,
+                                            src_line, src_col);
+    }
+  }
 
   NeoDynoCtx() : ctx(), build(ctx) {
     ctx.registerDialect(core_ctx);
@@ -285,6 +296,7 @@ neo_dyno_build_port(NeoDynoCtx *ctx, uint32_t mod_handle, int is_output,
                          : dyno::HW_INPUT_REGISTER_DEF;
     InsertPointGuard ip_guard(c.build, mod.iref().ports_end());
     auto reg = c.build.buildPort(mod.iref(), opc, width);
+    c.maybe_add_src_loc(reg.iref());
     if (name_ptr && name_len > 0) {
       c.hw_ctx.regNameInfo.addName(reg, std::string_view(name_ptr, name_len));
     }
@@ -299,6 +311,7 @@ neo_dyno_build_register(NeoDynoCtx *ctx, uint32_t width, const char *name_ptr,
     if (!name_ptr && name_len > 0)
       throw std::invalid_argument("null register name pointer");
     auto reg = c.build.buildRegister(width);
+    c.maybe_add_src_loc(reg.iref());
     if (name_ptr && name_len > 0) {
       c.hw_ctx.regNameInfo.addName(reg, std::string_view(name_ptr, name_len));
     }
@@ -347,9 +360,10 @@ neo_dyno_build_instance(NeoDynoCtx *ctx, uint32_t child_mod_handle,
     StringRef inst_name =
         (name_ptr && name_len > 0) ? StringRef(name_ptr, name_len)
                                    : StringRef::emptyRef();
-    c.build.buildInstance(
+    auto inst = c.build.buildInstance(
         child_mod, ArrayRef<dyno::RegisterRef>(port_regs.begin(), port_regs.end()),
         inst_name);
+    c.maybe_add_src_loc(inst);
   });
 }
 
@@ -357,6 +371,7 @@ __attribute__((visibility("default"))) int
 neo_dyno_begin_comb_process(NeoDynoCtx *ctx) {
   return guard_status(ctx, [&](NeoDynoCtx &c) {
     auto proc = c.build.buildProcess(dyno::HW_COMB_PROCESS_DEF);
+    c.maybe_add_src_loc(proc);
     c.build.setInsertPoint(proc.block().end());
   });
 }
@@ -366,6 +381,7 @@ neo_dyno_begin_seq_process(NeoDynoCtx *ctx, uint32_t trig_handle) {
   return guard_status(ctx, [&](NeoDynoCtx &c) {
     auto trig = c.get_trig(trig_handle);
     auto proc = c.build.buildProcess(dyno::HW_SEQ_PROCESS_DEF, trig);
+    c.maybe_add_src_loc(proc);
     c.build.setInsertPoint(proc.block().end());
   });
 }
@@ -416,7 +432,8 @@ neo_dyno_build_store(NeoDynoCtx *ctx, uint32_t reg_handle, uint32_t val_handle,
   return guard_status(ctx, [&](NeoDynoCtx &c) {
     auto reg = c.get_reg(reg_handle);
     auto val = c.get_val(val_handle);
-    c.build.buildStore(reg, val, is_defer != 0, dyno::nullref, lo);
+    auto st = c.build.buildStore(reg, val, is_defer != 0, dyno::nullref, lo);
+    c.maybe_add_src_loc(st);
   });
 }
 
@@ -726,6 +743,30 @@ neo_dyno_verify_parse_text(const char *text_ptr, size_t text_len,
       *err_out = dup_string("unknown C++ exception during HWParser/CheckPass");
     return -1;
   }
+}
+
+__attribute__((visibility("default"))) void
+neo_dyno_set_src_loc(NeoDynoCtx *ctx, const char *file_ptr, size_t file_len,
+                     uint32_t line, uint32_t col) {
+  if (!ctx)
+    return;
+  if (!file_ptr || file_len == 0) {
+    ctx->has_src_loc = false;
+    ctx->src_file.clear();
+    return;
+  }
+  ctx->src_file.assign(file_ptr, file_len);
+  ctx->src_line = line;
+  ctx->src_col = col;
+  ctx->has_src_loc = true;
+}
+
+__attribute__((visibility("default"))) void
+neo_dyno_clear_src_loc(NeoDynoCtx *ctx) {
+  if (!ctx)
+    return;
+  ctx->has_src_loc = false;
+  ctx->src_file.clear();
 }
 
 __attribute__((visibility("default"))) void neo_dyno_free_string(char *ptr) {

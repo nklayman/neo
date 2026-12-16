@@ -520,25 +520,26 @@ int main() {{
         "canonical signal path should be core.u0.inner__sum"
     );
 
-    // 3. Verify submodule port aliasing: `core.a` (PortInput) aliases `Top.core_a` (Wire) with the
-    //    exact same value stream ID (zero duplication in frame deltas).
-    let top_core_a = root
+    // 3. Verify submodule port aliasing: `core.a` and `core.u0.x` (PortInput) alias `Top.a`
+    //    directly after passthrough folding with the exact same value stream ID (zero duplication).
+    let top_a = root
         .signals
         .iter()
-        .find(|s| s.name == "core_a")
-        .expect("Top.core_a");
+        .find(|s| s.name == "a")
+        .expect("Top.a");
     let core_port_a = core
         .signals
         .iter()
         .find(|s| s.name == "a")
         .expect("core.a");
     assert_eq!(core_port_a.kind, "PortInput");
-    assert_eq!(top_core_a.signal, core_port_a.signal);
+    assert_eq!(top_a.signal, core_port_a.signal);
 
     let u0_port_x = u0.signals.iter().find(|s| s.name == "x").expect("u0.x");
     let u0_port_y = u0.signals.iter().find(|s| s.name == "y").expect("u0.y");
     assert_eq!(u0_port_x.kind, "PortInput");
     assert_eq!(u0_port_y.kind, "PortOutput");
+    assert_eq!(core_port_a.signal, u0_port_x.signal);
 
     // 4. Verify decoded signal values through aliased ports and internal registers.
     let mut cur = vec!["0".to_string(); header.signals.len()];

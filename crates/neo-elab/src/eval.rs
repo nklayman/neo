@@ -17,16 +17,39 @@ use crate::value::{
 };
 use crate::{Elaborator, MAX_EVAL_DEPTH};
 
-/// Concatenates MSB-first `parts`, filtering out 0-width expressions and collapsing 1-part concats.
+/// Concatenates MSB-first `parts`, flattening nested concats, dropping 0-width parts,
+/// merging adjacent constants, and collapsing 1-part concats.
 pub(crate) fn make_concat(parts: Vec<Expr>) -> Expr {
+    fn push_part(out: &mut Vec<Expr>, total_w: &mut u32, p: Expr) {
+        match p {
+            Expr::Concat { parts: inner, .. } => {
+                for sub in inner {
+                    push_part(out, total_w, sub);
+                }
+            }
+            other => {
+                let w = other.width();
+                if w == 0 {
+                    return;
+                }
+                *total_w = total_w.saturating_add(w);
+                if let (Some(Expr::Const(prev)), Expr::Const(cur)) = (out.last_mut(), &other)
+                    && prev.bits.len() == prev.width as usize
+                    && cur.bits.len() == cur.width as usize
+                {
+                    prev.bits.push_str(&cur.bits);
+                    prev.width = prev.width.saturating_add(cur.width);
+                } else {
+                    out.push(other);
+                }
+            }
+        }
+    }
+
     let mut non_zero: Vec<Expr> = Vec::with_capacity(parts.len());
     let mut total_w = 0u32;
     for p in parts {
-        let w = p.width();
-        if w > 0 {
-            total_w = total_w.saturating_add(w);
-            non_zero.push(p);
-        }
+        push_part(&mut non_zero, &mut total_w, p);
     }
     match non_zero.len() {
         0 => Expr::Const(BitConst::zero(0)),
@@ -2053,9 +2076,46 @@ impl<'a> Elaborator<'a> {
                         clock: clock_port.clone(),
                     }
                 });
+                let reg_base: Option<String> = match &v.expr {
+                    Expr::Signal { id, .. } => {
+                        if !b.debug.synthetic_signals.contains(id) {
+                            b.signal_name(*id).map(|s| s.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    Expr::Slice { operand, hi, lo } => {
+                        if let Expr::Signal { id, .. } = operand.as_ref()
+                            && !b.debug.synthetic_signals.contains(id)
+                            && let (Some(sig_name), Some(hw_ty)) =
+                                (b.signal_name(*id), b.signal_hw_type(*id))
+                            && let Some(part) = hw_ty.describe_bit_range(*lo, hi - lo + 1)
+                        {
+                            Some(format!("{sig_name}_{part}"))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
                 let mut out = v.expr;
+                let reg_loc = self.span_to_loc(span);
                 for step in 1..=cycles {
-                    let reg_id = b.add_temp_reg("_reg_", v.ty.to_hw_type());
+                    let reg_id = if let Some(base) = &reg_base {
+                        let raw = if cycles == 1 {
+                            format!("{base}_q")
+                        } else {
+                            format!("{base}_d{step}")
+                        };
+                        let name = b.loop_suffixed_name(&raw);
+                        b.add_synthetic_signal(&name, SignalKind::Reg, v.ty.to_hw_type())
+                    } else {
+                        b.add_temp_reg("_reg_", v.ty.to_hw_type())
+                    };
+                    if let Some(ref loc) = reg_loc {
+                        b.set_signal_loc(reg_id, loc.clone());
+                        b.set_seq_loc(&clock_port, ClockEdge::Posedge, loc.clone());
+                    }
                     b.set_signal_timing(reg_id, base_timing.add_cycles(step as i64));
                     b.set_signal_gate(reg_id, Some(&reg_clock));
                     self.plan_anon_reg_reset(
@@ -2459,7 +2519,13 @@ impl<'a> Elaborator<'a> {
                         let mut combined = ic.preamble;
                         combined.append(&mut ic.pending);
                         combined.append(&mut all_stmts);
-                        b.push_comb_block(None, combined);
+                        let comb_idx = b.comb_block_count();
+                        b.push_comb_block(Some("map".into()), combined);
+                        if b.comb_block_count() > comb_idx
+                            && let Some(loc) = self.span_to_loc(span)
+                        {
+                            b.set_comb_loc(comb_idx, loc);
+                        }
                     }
                 }
 
@@ -2908,8 +2974,12 @@ impl<'a> Elaborator<'a> {
                     };
                     let sig_timing = self.eval_timing(timing, &child, builder.as_deref_mut());
                     if let Some(ref mut b) = builder {
+                        let sig_base = b.loop_suffixed_name(&name.name);
                         let sig_id =
-                            b.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+                            b.add_signal(&sig_base, SignalKind::Wire, lty.to_hw_type());
+                        if let Some(loc) = self.span_to_loc(name.span) {
+                            b.set_signal_loc(sig_id, loc);
+                        }
                         b.set_signal_timing(sig_id, sig_timing.to_ir());
                         b.set_signal_gate(sig_id, sig_timing.clock());
                         let sig_hw = HwExpr::assignable(
@@ -2932,6 +3002,9 @@ impl<'a> Elaborator<'a> {
                                     rhs: rhs_hw.expr,
                                 }]);
                             } else {
+                                if let Some(loc) = self.span_to_loc(init_expr.span()) {
+                                    b.set_assign_loc(sig_id, loc);
+                                }
                                 b.push_assign(LValue::Whole { signal: sig_id }, rhs_hw.expr);
                             }
                         }
@@ -3086,7 +3159,13 @@ impl<'a> Elaborator<'a> {
                 let mut combined = ic.preamble;
                 combined.append(&mut ic.pending);
                 combined.append(&mut stmts);
-                b.push_comb_block(None, combined);
+                let comb_idx = b.comb_block_count();
+                b.push_comb_block(Some("logic_fn".into()), combined);
+                if b.comb_block_count() > comb_idx
+                    && let Some(loc) = self.span_to_loc(span)
+                {
+                    b.set_comb_loc(comb_idx, loc);
+                }
             }
         }
         Val::HwExpr(HwExpr::rvalue(
@@ -3106,7 +3185,7 @@ impl<'a> Elaborator<'a> {
         arms: &[neo_syntax::CaseArm],
         scope: &Scope,
         b: &mut ModuleBuilder,
-    ) -> Option<Vec<BitConst>> {
+    ) -> Option<(Vec<BitConst>, Vec<String>)> {
         if !arms.iter().any(|arm|matches!(&arm.pattern,CasePattern::Expr(AstExpr::BitString{value,..}) if value.contains('?'))) {return None;}
         let n = arms
             .iter()
@@ -3114,11 +3193,12 @@ impl<'a> Elaborator<'a> {
             .count();
         let mut comparisons = Vec::new();
         let mut codes = Vec::new();
+        let mut raw_patterns = Vec::new();
         for (i, arm) in arms.iter().take(n).enumerate() {
             let CasePattern::Expr(pat) = &arm.pattern else {
                 break;
             };
-            let (lhs, rhs) = if let AstExpr::BitString { value, .. } = pat
+            let (lhs, rhs, pat_label) = if let AstExpr::BitString { value, .. } = pat
                 && value.contains('?')
             {
                 let mask = BitConst {
@@ -3140,10 +3220,18 @@ impl<'a> Elaborator<'a> {
                         width: scr.ty.width(),
                     },
                     Expr::Const(bits),
+                    value.clone(),
                 )
             } else {
                 let rhs = self.eval_hw(pat, scope, Some(&scr.ty), Some(b))?;
-                (scr.expr.clone(), rhs.expr)
+                let label = if let AstExpr::BitString { value, .. } = pat {
+                    value.clone()
+                } else if let Some(c) = neo_ir::opt::fold_const_expr(&rhs.expr) {
+                    c.bits
+                } else {
+                    "_".to_string()
+                };
+                (scr.expr.clone(), rhs.expr, label)
             };
             comparisons.push(Expr::Binary {
                 op: BinaryOp::Eq,
@@ -3155,14 +3243,17 @@ impl<'a> Elaborator<'a> {
                 width: n as u32,
                 bits: format!("{}1{}", "0".repeat(i), "0".repeat(n - i - 1)),
             });
+            raw_patterns.push(pat_label);
         }
         *scr = HwExpr::rvalue(make_concat(comparisons), ElabType::Bits(n as u32));
-        Some(codes)
+        Some((codes, raw_patterns))
     }
 
     fn with_inline_comb_rvalue(
         &mut self,
         b: &mut ModuleBuilder,
+        label: &str,
+        span: Span,
         f: impl FnOnce(&mut Self, &mut ModuleBuilder, bool) -> Option<HwExpr>,
     ) -> Val {
         let was_inline = b.has_inline_comb();
@@ -3175,7 +3266,13 @@ impl<'a> Elaborator<'a> {
             if !ic.pending.is_empty() {
                 let mut combined = ic.preamble;
                 combined.append(&mut ic.pending);
-                b.push_comb_block(None, combined);
+                let comb_idx = b.comb_block_count();
+                b.push_comb_block(Some(label.to_string()), combined);
+                if b.comb_block_count() > comb_idx
+                    && let Some(loc) = self.span_to_loc(span)
+                {
+                    b.set_comb_loc(comb_idx, loc);
+                }
             }
         }
 
@@ -3192,6 +3289,8 @@ impl<'a> Elaborator<'a> {
         expected_ty: Option<&ElabType>,
         acc_ty: Option<ElabType>,
         was_inline: bool,
+        loc: Option<neo_ir::IrLoc>,
+        masked_patterns: Option<Vec<String>>,
     ) -> Option<HwExpr> {
         let res_ty = expected_ty.cloned().or(acc_ty)?;
         let w = res_ty.width();
@@ -3199,6 +3298,12 @@ impl<'a> Elaborator<'a> {
             return Some(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), res_ty));
         }
         let tmp_sig = b.add_temp_wire(prefix, res_ty.to_hw_type());
+        if let Some(loc) = loc {
+            b.set_signal_loc(tmp_sig, loc);
+        }
+        if let Some(pats) = masked_patterns {
+            b.set_masked_case_patterns(tmp_sig, pats);
+        }
         let lhs = LValue::Whole { signal: tmp_sig };
         let items: Vec<neo_ir::CaseItem> = arm_items
             .into_iter()
@@ -3258,7 +3363,8 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
-        self.with_inline_comb_rvalue(b, |this, b, was_inline| {
+        let loc = self.span_to_loc(span);
+        self.with_inline_comb_rvalue(b, "case", span, |this, b, was_inline| {
             let mut scr_hw = this.eval_hw(scrutinee, scope, None, Some(b))?;
             if scr_hw.ty.width() == 0 {
                 let first = arms.first()?;
@@ -3295,7 +3401,7 @@ impl<'a> Elaborator<'a> {
                         break;
                     }
                     neo_syntax::CasePattern::Expr(pat_expr) => {
-                        let pat_bits = if let Some(codes) = &decoded {
+                        let pat_bits = if let Some((codes, _)) = &decoded {
                             codes[arm_index].clone()
                         } else {
                             let Some(pat_hw) =
@@ -3325,6 +3431,7 @@ impl<'a> Elaborator<'a> {
                 }
             }
             b.restore_inline_comb_pending(saved_pending);
+            let raw_patterns = decoded.map(|(_, p)| p);
 
             Self::finish_rvalue_case(
                 b,
@@ -3335,6 +3442,8 @@ impl<'a> Elaborator<'a> {
                 expected_ty,
                 acc_ty,
                 was_inline,
+                loc,
+                raw_patterns,
             )
         })
     }
@@ -3356,7 +3465,8 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
-        self.with_inline_comb_rvalue(b, |this, b, was_inline| {
+        let loc = self.span_to_loc(span);
+        self.with_inline_comb_rvalue(b, "match", span, |this, b, was_inline| {
             let scr_hw = this.eval_hw(scrutinee, scope, None, Some(b))?;
             let ElabType::Union {
                 tag_width,
@@ -3435,6 +3545,8 @@ impl<'a> Elaborator<'a> {
                 expected_ty,
                 acc_ty,
                 was_inline,
+                loc,
+                None,
             )
         })
     }

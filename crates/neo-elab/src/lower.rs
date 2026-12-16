@@ -37,6 +37,16 @@ struct ModuleStart<'a> {
 }
 
 impl<'a> Elaborator<'a> {
+    pub(crate) fn span_to_loc(&self, span: Span) -> Option<neo_ir::IrLoc> {
+        let unit = self.program.files.get(&span.file)?;
+        let (line, col) = unit.line_col(span.start);
+        Some(neo_ir::IrLoc {
+            file: unit.display_name.clone(),
+            line,
+            col,
+        })
+    }
+
     /// Elaborates (or returns cached) concrete `IrModule` for `(file_id, item_idx, args)`.
     ///
     /// This frame is on the stack once per level of module nesting (it recurses through
@@ -177,6 +187,24 @@ impl<'a> Elaborator<'a> {
         self.eval_depth = 0;
 
         let mut builder = ModuleBuilder::new(mod_id, mangled_name, source_name, is_top);
+        let spec_parts: Vec<String> = decl
+            .params
+            .params
+            .iter()
+            .zip(args.iter())
+            .filter_map(|(param, arg)| {
+                let formatted = match arg {
+                    CallArg::UInt(n) => Some(n.to_string()),
+                    CallArg::Bool(b) => Some(b.to_string()),
+                    CallArg::LogicType(ty) => Some(ty.to_hw_type().short_name()),
+                    CallArg::Timing(_) | CallArg::Clock(_) => None,
+                }?;
+                Some(format!("{}={formatted}", param.name.name))
+            })
+            .collect();
+        if !spec_parts.is_empty() {
+            builder.set_spec_summary(spec_parts.join(", "));
+        }
         let mut mod_scope = self.file_scopes[&file_id].child();
         mod_scope.insert("connect", Val::builtin(Builtin::Connect));
 
@@ -217,6 +245,19 @@ impl<'a> Elaborator<'a> {
             meta.param_triggers = finalized.param_triggers;
         }
         self.module_timing.insert(mod_id, finalized.timing);
+        let dbg = finalized.debug;
+        if dbg.spec_summary.is_some()
+            || !dbg.synthetic_signals.is_empty()
+            || !dbg.signal_locs.is_empty()
+            || !dbg.signal_notes.is_empty()
+            || !dbg.instance_locs.is_empty()
+            || !dbg.assign_locs.is_empty()
+            || !dbg.comb_locs.is_empty()
+            || !dbg.seq_locs.is_empty()
+            || !dbg.masked_case_patterns.is_empty()
+        {
+            self.module_debug.insert(mod_id, dbg);
+        }
         self.modules.push(finalized.module);
     }
 
@@ -257,6 +298,9 @@ impl<'a> Elaborator<'a> {
                         PortDir::Input
                     };
                     let sig_id = builder.add_port(&name.name, dir, lty.to_hw_type());
+                    if let Some(loc) = self.span_to_loc(*port_span) {
+                        builder.set_signal_loc(sig_id, loc);
+                    }
                     builder.set_signal_timing(sig_id, sig_timing.to_ir());
                     builder.set_signal_gate(sig_id, sig_timing.clock());
                     let sig_expr = Expr::Signal {
@@ -305,6 +349,9 @@ impl<'a> Elaborator<'a> {
                         };
                         let flat_name = format!("{}_{}", name.name, f.name);
                         let sig_id = builder.add_port(&flat_name, dir, f.ty.to_hw_type());
+                        if let Some(loc) = self.span_to_loc(ty.span()) {
+                            builder.set_signal_loc(sig_id, loc);
+                        }
                         builder.set_signal_timing(sig_id, f.timing.to_ir());
                         builder.set_signal_gate(sig_id, f.timing.clock());
                         inst_fields.push(InterfaceFieldVal {
@@ -434,7 +481,7 @@ impl<'a> Elaborator<'a> {
                 AssignBody::Block(block) => self.lower_assign_block(block, scope, builder),
             },
 
-            AstStmt::Comb { body, .. } => {
+            AstStmt::Comb { body, span } => {
                 let mut stmts = Vec::new();
                 let prev_inline = builder.begin_inline_comb();
                 self.lower_logic_stmt_expr(
@@ -452,7 +499,11 @@ impl<'a> Elaborator<'a> {
                     let mut all = ic.preamble;
                     all.append(&mut stmts);
                     all.append(&mut ic.pending);
-                    builder.push_comb_block(None, all);
+                    let idx = builder.comb_block_count();
+                    builder.push_comb_block(Some("comb".into()), all);
+                    if let Some(loc) = self.span_to_loc(*span) {
+                        builder.set_comb_loc(idx, loc);
+                    }
                 }
             }
 
@@ -526,14 +577,49 @@ impl<'a> Elaborator<'a> {
                                 width: 1,
                             }
                         };
-                        let gated =
-                            builder.add_temp_wire("_property_", neo_ir::HwType::Bits { width: 1 });
+                        let (prop_kind, prop_msg) = (
+                            builder.properties[i].kind,
+                            builder.properties[i].message.clone(),
+                        );
+                        let kind_prefix = match prop_kind {
+                            neo_ir::PropertyKind::Assert => "assert",
+                            neo_ir::PropertyKind::Assume => "assume",
+                            neo_ir::PropertyKind::Cover => "cover",
+                        };
+                        let slug = property_slug(&prop_msg);
+                        let gated = if slug.is_empty() {
+                            builder.add_temp_wire(
+                                &format!("_{kind_prefix}_gated_"),
+                                neo_ir::HwType::Bits { width: 1 },
+                            )
+                        } else {
+                            let base = builder.loop_suffixed_name(&format!("_{kind_prefix}_{slug}_gated"));
+                            builder.add_synthetic_signal(
+                                &base,
+                                SignalKind::Wire,
+                                neo_ir::HwType::Bits { width: 1 },
+                            )
+                        };
+                        builder.set_signal_note(gated, format!("{kind_prefix}: {prop_msg}"));
+                        if let Some(loc) = builder.debug.signal_locs.get(&raw).cloned() {
+                            builder.set_signal_loc(gated, loc);
+                        }
                         builder.push_assign(LValue::Whole { signal: gated }, rhs);
                         builder.properties[i].predicate = gated;
                     }
                 }
-                builder.push_comb_block(None, comb_stmts);
+                let seq_loc = self.span_to_loc(*span);
+                let comb_idx = builder.comb_block_count();
+                builder.push_comb_block(Some("seq_comb".into()), comb_stmts);
+                if builder.comb_block_count() > comb_idx
+                    && let Some(ref loc) = seq_loc
+                {
+                    builder.set_comb_loc(comb_idx, loc.clone());
+                }
                 builder.push_seq_block(&clk_port, ClockEdge::Posedge, enable, seq_stmts);
+                if let Some(loc) = seq_loc {
+                    builder.set_seq_loc(&clk_port, ClockEdge::Posedge, loc);
+                }
             }
 
             AstStmt::ModInst { name, expr, .. } => self.lower_mod_inst(name, expr, scope, builder),
@@ -550,7 +636,9 @@ impl<'a> Elaborator<'a> {
                     for val in values {
                         let mut child = scope.child();
                         child.insert(var.name.clone(), Val::UInt(val));
+                        builder.push_loop_index(val as i128);
                         self.lower_module_block(body, &mut child, builder);
+                        builder.pop_loop_index();
                     }
                 }
             }
@@ -744,7 +832,11 @@ impl<'a> Elaborator<'a> {
         builder: &mut ModuleBuilder,
     ) -> Option<(SignalId, ElabType, AssignTarget)> {
         let lty = self.eval_logic_type_opt(ty, scope, Some(builder))?;
-        let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+        let sig_base = builder.loop_suffixed_name(&name.name);
+        let sig_id = builder.add_signal(&sig_base, SignalKind::Wire, lty.to_hw_type());
+        if let Some(loc) = self.span_to_loc(name.span) {
+            builder.set_signal_loc(sig_id, loc);
+        }
         let sig_timing = self.eval_timing(timing, scope, Some(builder));
         builder.set_signal_timing(sig_id, sig_timing.to_ir());
         builder.set_signal_gate(sig_id, sig_timing.clock());
@@ -777,6 +869,9 @@ impl<'a> Elaborator<'a> {
         if let Some(init_expr) = init
             && let Some(rhs_hw) = self.eval_hw(init_expr, scope, Some(&lty), Some(builder))
         {
+            if let Some(loc) = self.span_to_loc(init_expr.span()) {
+                builder.set_assign_loc(sig_id, loc);
+            }
             builder.push_assign(LValue::Whole { signal: sig_id }, rhs_hw.expr);
         }
     }
@@ -854,7 +949,8 @@ impl<'a> Elaborator<'a> {
         span: Span,
         builder: &mut ModuleBuilder,
     ) -> ModuleInstVal {
-        let inst_name = builder.alloc_unique_name(inst_name);
+        let inst_base = builder.loop_suffixed_name(inst_name);
+        let inst_name = builder.alloc_unique_name(&inst_base);
         let inst_name = inst_name.as_str();
         let mut connections: Vec<(String, SignalId)> = Vec::new();
         let mut ports = HashMap::new();
@@ -969,6 +1065,9 @@ impl<'a> Elaborator<'a> {
         }
 
         builder.add_instance(inst_name, child_id, connections);
+        if let Some(loc) = self.span_to_loc(span) {
+            builder.set_instance_loc(inst_name, loc);
+        }
         ModuleInstVal {
             inst_name: inst_name.to_string(),
             ports,
@@ -994,6 +1093,11 @@ impl<'a> Elaborator<'a> {
         let Some(rhs_hw) = self.eval_hw(rhs, scope, Some(&lhs_hw.ty), Some(builder)) else {
             return;
         };
+        if let Some(loc) = self.span_to_loc(expr.span()) {
+            for sid in target.signal_ids() {
+                builder.set_assign_loc(sid, loc.clone());
+            }
+        }
         emit_assign_target_to_builder(builder, &target, rhs_hw.expr);
     }
 
@@ -1030,7 +1134,9 @@ impl<'a> Elaborator<'a> {
                         for val in values {
                             let mut iter_scope = child.child();
                             iter_scope.insert(var.name.clone(), Val::UInt(val));
+                            builder.push_loop_index(val as i128);
                             self.lower_assign_block(body, &iter_scope, builder);
+                            builder.pop_loop_index();
                         }
                     }
                 }
@@ -1184,7 +1290,24 @@ impl<'a> Elaborator<'a> {
                 line,
                 col,
             };
-            let predicate = builder.add_temp_wire("_property_", neo_ir::HwType::Bits { width: 1 });
+            let kind_prefix = match kind {
+                neo_ir::PropertyKind::Assert => "assert",
+                neo_ir::PropertyKind::Assume => "assume",
+                neo_ir::PropertyKind::Cover => "cover",
+            };
+            let slug = property_slug(value);
+            let predicate = if slug.is_empty() {
+                builder.add_temp_wire(&format!("_{kind_prefix}_"), neo_ir::HwType::Bits { width: 1 })
+            } else {
+                let base = builder.loop_suffixed_name(&format!("_{kind_prefix}_{slug}"));
+                builder.add_synthetic_signal(
+                    &base,
+                    SignalKind::Wire,
+                    neo_ir::HwType::Bits { width: 1 },
+                )
+            };
+            builder.set_signal_loc(predicate, loc.clone());
+            builder.set_signal_note(predicate, format!("{kind_prefix}: {value}"));
             let port = builder.property_clock.clone();
             let clock = builder.ensure_clock_port(&port);
             let reset = builder.ensure_reset(&port).map(|(id, _)| id);
@@ -1387,7 +1510,13 @@ impl<'a> Elaborator<'a> {
                                     {
                                         builder.push_assign(lhs.clone(), rhs.clone());
                                     } else {
-                                        builder.push_comb_block(None, init_stmts);
+                                        let comb_idx = builder.comb_block_count();
+                                        builder.push_comb_block(Some(name.name.clone()), init_stmts);
+                                        if builder.comb_block_count() > comb_idx
+                                            && let Some(loc) = self.span_to_loc(init_expr.span())
+                                        {
+                                            builder.set_comb_loc(comb_idx, loc);
+                                        }
                                     }
                                 } else {
                                     self.lower_logic_stmt_expr(
@@ -1413,6 +1542,7 @@ impl<'a> Elaborator<'a> {
                                 for val in values {
                                     let mut iter_scope = child.child();
                                     iter_scope.insert(var.name.clone(), Val::UInt(val));
+                                    builder.push_loop_index(val as i128);
                                     self.lower_logic_stmt_expr(
                                         &body_expr,
                                         &iter_scope,
@@ -1423,6 +1553,7 @@ impl<'a> Elaborator<'a> {
                                         out_stmts,
                                         seq_comb.as_deref_mut(),
                                     );
+                                    builder.pop_loop_index();
                                 }
                             }
                         }
@@ -1594,7 +1725,7 @@ impl<'a> Elaborator<'a> {
                             break;
                         }
                         CasePattern::Expr(pat_expr) => {
-                            let pat_bits = if let Some(codes) = &decoded {
+                            let pat_bits = if let Some((codes, _)) = &decoded {
                                 codes[arm_index].clone()
                             } else {
                                 let Some(pat_hw) =
@@ -1635,6 +1766,20 @@ impl<'a> Elaborator<'a> {
                                 });
                             }
                         }
+                    }
+                }
+                if let Some((_, raw_patterns)) = decoded {
+                    let mut written_sigs = Vec::new();
+                    collect_written_stmt_signals_in_items(&items, &mut written_sigs);
+                    if let Some((target, _)) = ret {
+                        for ts in target.signal_ids() {
+                            if !written_sigs.contains(&ts) {
+                                written_sigs.push(ts);
+                            }
+                        }
+                    }
+                    for sig in written_sigs {
+                        builder.set_masked_case_patterns(sig, raw_patterns.clone());
                     }
                 }
                 emit_case_stmts(
@@ -1852,7 +1997,59 @@ fn timing_may_depend_on_reset(timing: &neo_syntax::TimingExpr) -> bool {
 /// Conservatively reports whether `decl` may depend on a clock parameter's reset (so purely
 /// combinational modules aren't duplicated per reset kind).
 #[inline(never)]
+fn collect_written_stmt_signals(stmts: &[Stmt], out: &mut Vec<SignalId>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, .. } => {
+                let s = lhs.signal();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            Stmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                collect_written_stmt_signals(then_stmts, out);
+                collect_written_stmt_signals(else_stmts, out);
+            }
+            Stmt::Case { items, default, .. } => {
+                collect_written_stmt_signals_in_items(items, out);
+                collect_written_stmt_signals(default, out);
+            }
+        }
+    }
+}
+
+fn collect_written_stmt_signals_in_items(items: &[CaseItem], out: &mut Vec<SignalId>) {
+    for item in items {
+        collect_written_stmt_signals(&item.stmts, out);
+    }
+}
+
+fn property_slug(msg: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in msg.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if !out.is_empty() && !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
 fn module_may_depend_on_reset(decl: &neo_syntax::ModuleDecl) -> bool {
+    if decl.implementation().is_some() {
+        return false;
+    }
     if decl.io.iter().any(|io| match io {
         ModuleIo::Port {
             reg, ty, timing, ..
@@ -1905,14 +2102,66 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
                 || base.as_deref().is_some_and(expr_may_depend_on_reset)
         }
         AstExpr::Call { callee, args, .. } => {
-            let is_pure_builtin = matches!(
-                callee.as_ref(),
-                AstExpr::Ident(id)
-                    if matches!(
-                        id.name.as_str(),
-                        "Bits" | "Int" | "Array" | "Tuple" | "Option" | "Decoupled" | "Timing" | "Dynamic" | "clog2" | "connect"
-                    )
-            );
+            let is_pure_builtin = match callee.as_ref() {
+                AstExpr::Ident(id) => matches!(
+                    id.name.as_str(),
+                    "Bits"
+                        | "Int"
+                        | "Array"
+                        | "Tuple"
+                        | "Option"
+                        | "Decoupled"
+                        | "Timing"
+                        | "Dynamic"
+                        | "clog2"
+                        | "connect"
+                ),
+                AstExpr::FieldAccess { base, field, .. } => {
+                    base.is_none()
+                        || matches!(
+                            field,
+                            neo_syntax::FieldName::Named(id)
+                                if matches!(
+                                    id.name.as_str(),
+                                    "toBits"
+                                        | "toInt"
+                                        | "asInt"
+                                        | "castTo"
+                                        | "repeat"
+                                        | "zextend"
+                                        | "sextend"
+                                        | "slt"
+                                        | "slte"
+                                        | "sgt"
+                                        | "sgte"
+                                        | "select"
+                                        | "map"
+                                        | "mapIndexed"
+                                        | "reduce"
+                                        | "fold"
+                                        | "zip"
+                                        | "selectOneHot"
+                                        | "popCount"
+                                        | "firstOne"
+                                        | "priorityEncode"
+                                        | "oneHot"
+                                        | "truncate"
+                                        | "selectBit"
+                                        | "selectSlice"
+                                        | "wideAdd"
+                                        | "fullMul"
+                                        | "sdiv"
+                                        | "srem"
+                                        | "gate"
+                                        | "write"
+                                        | "Valid"
+                                        | "Invalid"
+                                        | "fill"
+                                )
+                        )
+                }
+                _ => false,
+            };
             !is_pure_builtin
                 || expr_may_depend_on_reset(callee)
                 || args.iter().any(expr_may_depend_on_reset)

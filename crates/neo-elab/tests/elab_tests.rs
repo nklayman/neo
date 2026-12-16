@@ -432,9 +432,9 @@ module MapStructs(t: Timing) {
     assert!(sv.contains("copied[15:0]"));
     assert!(sv.contains("copied[31:16]"));
     // FIRRTL must split partial-LValue writes on `copied` into leaf wires and reassemble with `cat`.
-    assert!(firrtl.contains("copied__s0_15"), "Expected FIRRTL split leaf:\n{firrtl}");
-    assert!(firrtl.contains("copied__s16_31"), "Expected FIRRTL split leaf:\n{firrtl}");
-    assert!(firrtl.contains("cat(copied__s16_31, copied__s0_15)"));
+    assert!(firrtl.contains("copied_0"), "Expected FIRRTL split leaf:\n{firrtl}");
+    assert!(firrtl.contains("copied_1"), "Expected FIRRTL split leaf:\n{firrtl}");
+    assert!(firrtl.contains("cat(copied_1, copied_0)"));
 }
 
 // =============================================================================
@@ -775,7 +775,7 @@ module Advanced(t: Timing, clk: Clock) {
 
     let (sv, _, _) = assert_full_pipeline(&design);
     assert!(sv.contains("always_ff @(posedge clk)"), "SV:\n{sv}");
-    assert!(sv.contains("4'b0101"), "SV:\n{sv}");
+    assert!(sv.contains("4'd5"), "SV:\n{sv}");
     assert!(sv.contains("module CondAdd_8_true"), "SV:\n{sv}");
     assert!(sv.contains("module CondAdd_8_false"), "SV:\n{sv}");
 }
@@ -1570,7 +1570,7 @@ module Top(clk: Clock(reset: sync)) {
     );
     let (sv, _, _) = assert_full_pipeline(&design);
     // Every stage is reset: 1 + 3 registers in the two `Delay`s, none in `Top`.
-    assert_eq!(sv.matches("<= 8'b00000101;").count(), 4, "{sv}");
+    assert_eq!(sv.matches("<= 8'd5;").count(), 4, "{sv}");
     let count = |m: &str| {
         let m = design.modules.iter().find(|x| x.name == m).unwrap();
         m.signals.iter().filter(|s| s.kind == neo_ir::SignalKind::Reg).count()

@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use neo_ir::opt::collect_expr_signals;
 use neo_ir::{
     BitConst, CaseItem, ClockEdge, Expr, HwType, InterfacePortMeta, IrAssign, IrClockMeta,
-    IrCombBlock, IrInstance, IrModule, IrModuleTiming, IrPort, IrReset, IrResetKind, IrSeqBlock,
-    IrSignal, IrTiming, IrTimingBinding, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
-    UnaryOp,
+    IrCombBlock, IrInstance, IrLoc, IrModule, IrModuleDebug, IrModuleTiming, IrPort, IrReset,
+    IrResetKind, IrSeqBlock, IrSignal, IrTiming, IrTimingBinding, LValue, ModuleId, PortDir,
+    SignalId, SignalKind, Stmt, UnaryOp,
 };
 
 use crate::value::ElabClock;
@@ -18,6 +18,7 @@ pub(crate) struct FinalizedModule {
     pub(crate) enable_ports: Vec<(String, String)>,
     pub(crate) param_triggers: Vec<(String, u32)>,
     pub(crate) timing: IrModuleTiming,
+    pub(crate) debug: IrModuleDebug,
 }
 
 /// Active in-place combinational lowering context for the enclosing `comb` block
@@ -88,10 +89,13 @@ pub(crate) struct ModuleBuilder {
     pub(crate) properties: Vec<neo_ir::IrProperty>,
     pub(crate) property_clock: String,
     pending_seq: Vec<(String, ClockEdge, Vec<Stmt>)>,
+    pending_seq_locs: HashMap<(String, ClockEdge), IrLoc>,
     used_names: HashSet<String>,
     temp_counter: u32,
     seq_locals: HashSet<SignalId>,
     inline_comb: Option<InlineCombState>,
+    pub(crate) debug: IrModuleDebug,
+    loop_indices: Vec<i128>,
 }
 
 impl ModuleBuilder {
@@ -130,10 +134,13 @@ impl ModuleBuilder {
             properties: Vec::new(),
             property_clock: String::new(),
             pending_seq: Vec::new(),
+            pending_seq_locs: HashMap::new(),
             used_names: HashSet::new(),
             temp_counter: 0,
             seq_locals: HashSet::new(),
             inline_comb: None,
+            debug: IrModuleDebug::default(),
+            loop_indices: Vec::new(),
         })
     }
 
@@ -497,7 +504,11 @@ impl ModuleBuilder {
         if let Some(&sig) = self.gate_ands.get(&key) {
             return sig;
         }
-        let wire = self.add_temp_wire("_gate_", HwType::Bits { width: 1 });
+        let wire_prefix = format!("_{}_gate_", source.port);
+        let wire = self.add_temp_wire(&wire_prefix, HwType::Bits { width: 1 });
+        self.debug
+            .signal_notes
+            .insert(wire, format!("clock gate for {}", source.port));
         let bit = |id| Expr::Signal { id, width: 1 };
         self.push_assign_raw(IrAssign {
             lhs: LValue::Whole { signal: wire },
@@ -641,6 +652,98 @@ impl ModuleBuilder {
         id
     }
 
+    pub(crate) fn add_synthetic_signal(
+        &mut self,
+        base_name: &str,
+        kind: SignalKind,
+        hw_type: HwType,
+    ) -> SignalId {
+        let id = self.add_signal(base_name, kind, hw_type);
+        self.debug.synthetic_signals.insert(id);
+        id
+    }
+
+    pub(crate) fn push_loop_index(&mut self, val: i128) {
+        self.loop_indices.push(val);
+    }
+
+    pub(crate) fn pop_loop_index(&mut self) {
+        self.loop_indices.pop();
+    }
+
+    pub(crate) fn loop_suffixed_name(&self, base: &str) -> String {
+        if self.loop_indices.is_empty() {
+            return base.to_string();
+        }
+        let mut out = base.to_string();
+        for &idx in &self.loop_indices {
+            out.push('_');
+            if idx < 0 {
+                out.push('n');
+                out.push_str(&idx.unsigned_abs().to_string());
+            } else {
+                out.push_str(&idx.to_string());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn signal_name(&self, id: SignalId) -> Option<&str> {
+        self.signals.get(id.0 as usize).map(|s| s.name.as_str())
+    }
+
+    pub(crate) fn signal_hw_type(&self, id: SignalId) -> Option<&HwType> {
+        self.signals.get(id.0 as usize).map(|s| &s.hw_type)
+    }
+
+    pub(crate) fn set_spec_summary(&mut self, summary: String) {
+        if !summary.is_empty() {
+            self.debug.spec_summary = Some(summary);
+        }
+    }
+
+    pub(crate) fn set_signal_loc(&mut self, id: SignalId, loc: IrLoc) {
+        self.debug.signal_locs.entry(id).or_insert(loc);
+    }
+
+    pub(crate) fn set_signal_note(&mut self, id: SignalId, note: String) {
+        self.debug.signal_notes.entry(id).or_insert(note);
+    }
+
+    pub(crate) fn set_instance_loc(&mut self, inst_name: &str, loc: IrLoc) {
+        self.debug
+            .instance_locs
+            .entry(inst_name.to_string())
+            .or_insert(loc);
+    }
+
+    pub(crate) fn set_assign_loc(&mut self, sig: SignalId, loc: IrLoc) {
+        self.debug.assign_locs.entry(sig).or_insert(loc);
+    }
+
+    pub(crate) fn comb_block_count(&self) -> usize {
+        self.comb_blocks.len()
+    }
+
+    pub(crate) fn set_comb_loc(&mut self, block_idx: usize, loc: IrLoc) {
+        self.debug.comb_locs.entry(block_idx).or_insert(loc);
+    }
+
+    pub(crate) fn set_seq_loc(&mut self, clock_port: &str, edge: ClockEdge, loc: IrLoc) {
+        self.pending_seq_locs
+            .entry((clock_port.to_string(), edge))
+            .or_insert(loc);
+    }
+
+    pub(crate) fn set_masked_case_patterns(&mut self, sig: SignalId, patterns: Vec<String>) {
+        if !patterns.is_empty() {
+            self.debug
+                .masked_case_patterns
+                .entry(sig)
+                .or_insert(patterns);
+        }
+    }
+
     fn add_temp_signal(&mut self, prefix: &str, kind: SignalKind, hw_type: HwType) -> SignalId {
         loop {
             let cand = format!("{prefix}{}", self.temp_counter);
@@ -655,6 +758,7 @@ impl ModuleBuilder {
                     width,
                     hw_type,
                 });
+                self.debug.synthetic_signals.insert(id);
                 return id;
             }
         }
@@ -906,6 +1010,9 @@ impl ModuleBuilder {
                 if let Some(t) = self.signal_timings.get(&sig_id).cloned() {
                     self.signal_timings.insert(reg_id, t);
                 }
+                if let Some(loc) = self.debug.signal_locs.get(&sig_id).cloned() {
+                    self.debug.signal_locs.insert(reg_id, loc);
+                }
                 full_remap.insert(sig_id, reg_id);
                 self.push_assign_raw(IrAssign {
                     lhs: LValue::Whole { signal: sig_id },
@@ -944,14 +1051,23 @@ impl ModuleBuilder {
                     {
                         let iv_hi_excl = pos;
                         let iv_w = iv_hi_excl - iv_lo;
-                        let reg_id = self.add_signal(
-                            &format!("{sig_name}_q_{iv_lo}"),
-                            SignalKind::Reg,
-                            HwType::Bits { width: iv_w },
-                        );
+                        let part_opt = sig_hw_type.describe_bit_range(iv_lo, iv_w);
+                        let reg_base = part_opt
+                            .as_ref()
+                            .map(|part| format!("{sig_name}_{part}_q"))
+                            .unwrap_or_else(|| format!("{sig_name}_q_{iv_lo}"));
+                        let reg_id =
+                            self.add_signal(&reg_base, SignalKind::Reg, HwType::Bits { width: iv_w });
                         if let Some(t) = self.signal_timings.get(&sig_id).cloned() {
                             self.signal_timings.insert(reg_id, t);
                         }
+                        if let Some(loc) = self.debug.signal_locs.get(&sig_id).cloned() {
+                            self.debug.signal_locs.insert(reg_id, loc);
+                        }
+                        let from_note = part_opt
+                            .map(|part| format!("from {sig_name}.{part}"))
+                            .unwrap_or_else(|| format!("from {sig_name}[{}:{iv_lo}]", iv_hi_excl - 1));
+                        self.debug.signal_notes.insert(reg_id, from_note);
                         intervals.push((iv_lo, iv_hi_excl, reg_id));
                         let lhs = if iv_lo == 0 && iv_w == sig_width {
                             LValue::Whole { signal: sig_id }
@@ -1033,8 +1149,12 @@ impl ModuleBuilder {
             } else {
                 self.ensure_reset(&clock_port)
             };
+            let seq_loc = self.pending_seq_locs.get(&(clock_port.clone(), edge)).cloned();
             let Some((reset_sig, kind)) = reset else {
                 if !stmts.is_empty() {
+                    if let Some(loc) = seq_loc {
+                        self.debug.seq_locs.insert(self.seq_blocks.len(), loc);
+                    }
                     self.seq_blocks.push(IrSeqBlock {
                         name: None,
                         clock,
@@ -1059,6 +1179,9 @@ impl ModuleBuilder {
                 let without_reset = filter_stmts(&stmts, &|sig| !reset_regs.contains(&sig));
                 (with_reset, without_reset)
             };
+            if let Some(loc) = &seq_loc {
+                self.debug.seq_locs.insert(self.seq_blocks.len(), loc.clone());
+            }
             self.seq_blocks.push(IrSeqBlock {
                 name: None,
                 clock,
@@ -1071,6 +1194,9 @@ impl ModuleBuilder {
                 stmts: with_reset,
             });
             if !without_reset.is_empty() {
+                if let Some(loc) = seq_loc {
+                    self.debug.seq_locs.insert(self.seq_blocks.len(), loc);
+                }
                 self.seq_blocks.push(IrSeqBlock {
                     name: None,
                     clock,
@@ -1162,6 +1288,7 @@ impl ModuleBuilder {
             enable_ports: used_enables,
             param_triggers: self.param_triggers,
             timing,
+            debug: self.debug,
         }
     }
 }

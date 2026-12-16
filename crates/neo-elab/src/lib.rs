@@ -97,6 +97,7 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) modules: Vec<IrModule>,
     pub(crate) module_locs: BTreeMap<ModuleId, IrLoc>,
     pub(crate) module_timing: BTreeMap<ModuleId, IrModuleTiming>,
+    pub(crate) module_debug: BTreeMap<ModuleId, neo_ir::IrModuleDebug>,
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
     pub(crate) reserved_top_names: HashMap<SpecKey, String>,
@@ -117,6 +118,7 @@ impl<'a> Elaborator<'a> {
             modules: Vec::new(),
             module_locs: BTreeMap::new(),
             module_timing: BTreeMap::new(),
+            module_debug: BTreeMap::new(),
             top_modules: Vec::new(),
             used_module_names: HashSet::new(),
             reserved_top_names: HashMap::new(),
@@ -382,6 +384,7 @@ impl<'a> Elaborator<'a> {
         design.modules = self.modules;
         design.module_locs = self.module_locs;
         design.module_timing = self.module_timing;
+        design.module_debug = self.module_debug;
 
         if let Err(verify_errors) = verify_design(&design) {
             for err in verify_errors {
