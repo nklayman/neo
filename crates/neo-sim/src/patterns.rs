@@ -476,7 +476,12 @@ pub fn match_decoded_slice_writes(
         return None;
     }
     let (idx0, k0, sig0, lo0, w0, rhs0) = extract_eq_slice_write(&stmts[0])?;
-    if k0 != 0 || w0 == 0 || w0 > 1024 || expr_reads_sig(rhs0, SignalId(sig0.0)) {
+    if k0 != 0
+        || w0 == 0
+        || w0 > 1024
+        || expr_reads_sig(rhs0, SignalId(sig0.0))
+        || expr_reads_sig(idx0, SignalId(sig0.0))
+    {
         return None;
     }
     let (idx1, k1, sig1, lo1, w1, rhs1) = extract_eq_slice_write(&stmts[1])?;
@@ -573,5 +578,62 @@ pub fn expr_reads_sig(expr: &Expr, target: SignalId) -> bool {
         Expr::Select {
             index, elements, ..
         } => expr_reads_sig(index, target) || elements.iter().any(|e| expr_reads_sig(e, target)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_ir::BitConst;
+
+    fn make_decoded_if(idx: Expr, k: u64, dst_sig: SignalId, lo: u32, rhs: Expr) -> Stmt {
+        Stmt::If {
+            cond: Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(idx),
+                rhs: Box::new(Expr::Const(BitConst::from_u64(k, 1))),
+                width: 1,
+            },
+            then_stmts: vec![Stmt::Assign {
+                lhs: LValue::Slice {
+                    signal: dst_sig,
+                    lo,
+                    width: 1,
+                },
+                rhs,
+            }],
+            else_stmts: vec![],
+        }
+    }
+
+    #[test]
+    fn match_decoded_slice_writes_rejects_self_reading_index() {
+        let sig = SignalId(0);
+        let idx_self = Expr::Slice {
+            operand: Box::new(Expr::Signal { id: sig, width: 2 }),
+            hi: 0,
+            lo: 0,
+        };
+        let one = Expr::Const(BitConst::from_u64(1, 1));
+        let self_stmts = vec![
+            make_decoded_if(idx_self.clone(), 0, sig, 0, one.clone()),
+            make_decoded_if(idx_self, 1, sig, 1, one.clone()),
+        ];
+        assert!(match_decoded_slice_writes(&self_stmts).is_none());
+
+        // Positive case: `idx` is a distinct signal.
+        let idx_other = Expr::Signal {
+            id: SignalId(1),
+            width: 1,
+        };
+        let ok_stmts = vec![
+            make_decoded_if(idx_other.clone(), 0, sig, 0, one.clone()),
+            make_decoded_if(idx_other, 1, sig, 1, one),
+        ];
+        let matched = match_decoded_slice_writes(&ok_stmts);
+        assert!(matches!(
+            matched,
+            Some((2, FlatSigId(0), 0, 1, 1, 2, _, _))
+        ));
     }
 }

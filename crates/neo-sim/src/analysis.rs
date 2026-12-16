@@ -1722,19 +1722,15 @@ pub(crate) fn collect_seq_shadow_needs(
                 else_stmts,
             } => {
                 check_expr(cond, written, shadowed);
-                let mut w_then = written.clone();
-                let mut w_else = written.clone();
-                collect_seq_shadow_needs(then_stmts, &mut w_then, shadowed, flat, stateful_set);
-                collect_seq_shadow_needs(else_stmts, &mut w_else, shadowed, flat, stateful_set);
-                for (sig, ranges) in w_then {
-                    let entry = written.entry(sig).or_default();
-                    entry.extend(ranges);
-                    *entry = merge_ranges(std::mem::take(entry));
-                }
-                for (sig, ranges) in w_else {
-                    let entry = written.entry(sig).or_default();
-                    entry.extend(ranges);
-                    *entry = merge_ranges(std::mem::take(entry));
+                if else_stmts.is_empty() {
+                    collect_seq_shadow_needs(then_stmts, written, shadowed, flat, stateful_set);
+                } else if then_stmts.is_empty() {
+                    collect_seq_shadow_needs(else_stmts, written, shadowed, flat, stateful_set);
+                } else {
+                    let mut w_else = written.clone();
+                    collect_seq_shadow_needs(then_stmts, written, shadowed, flat, stateful_set);
+                    collect_seq_shadow_needs(else_stmts, &mut w_else, shadowed, flat, stateful_set);
+                    merge_written_map(written, w_else);
                 }
             }
             Stmt::Case {
@@ -1744,24 +1740,68 @@ pub(crate) fn collect_seq_shadow_needs(
                 ..
             } => {
                 check_expr(scrutinee, written, shadowed);
-                let base = written.clone();
-                for item in items {
-                    let mut w_arm = base.clone();
-                    collect_seq_shadow_needs(&item.stmts, &mut w_arm, shadowed, flat, stateful_set);
-                    for (sig, ranges) in w_arm {
-                        let entry = written.entry(sig).or_default();
-                        entry.extend(ranges);
-                        *entry = merge_ranges(std::mem::take(entry));
+                let mut non_empty_arms: Vec<&[Stmt]> = items
+                    .iter()
+                    .filter_map(|it| (!it.stmts.is_empty()).then_some(it.stmts.as_slice()))
+                    .collect();
+                if !default.is_empty() {
+                    non_empty_arms.push(default);
+                }
+                match non_empty_arms.as_slice() {
+                    [] => {}
+                    [only] => {
+                        collect_seq_shadow_needs(only, written, shadowed, flat, stateful_set);
+                    }
+                    [first, rest @ ..] => {
+                        let base = written.clone();
+                        collect_seq_shadow_needs(first, written, shadowed, flat, stateful_set);
+                        if let Some((last, mid)) = rest.split_last() {
+                            for arm in mid {
+                                let mut w_arm = base.clone();
+                                collect_seq_shadow_needs(
+                                    arm,
+                                    &mut w_arm,
+                                    shadowed,
+                                    flat,
+                                    stateful_set,
+                                );
+                                merge_written_map(written, w_arm);
+                            }
+                            let mut w_last = base;
+                            collect_seq_shadow_needs(
+                                last,
+                                &mut w_last,
+                                shadowed,
+                                flat,
+                                stateful_set,
+                            );
+                            merge_written_map(written, w_last);
+                        }
                     }
                 }
-                if !default.is_empty() {
-                    let mut w_def = base;
-                    collect_seq_shadow_needs(default, &mut w_def, shadowed, flat, stateful_set);
-                    for (sig, ranges) in w_def {
-                        let entry = written.entry(sig).or_default();
-                        entry.extend(ranges);
-                        *entry = merge_ranges(std::mem::take(entry));
-                    }
+            }
+        }
+    }
+}
+
+fn merge_written_map(
+    dst: &mut HashMap<FlatSigId, Vec<(u32, u32)>>,
+    src: HashMap<FlatSigId, Vec<(u32, u32)>>,
+) {
+    for (sig, ranges) in src {
+        match dst.entry(sig) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(ranges);
+            }
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                if entry.as_slice() != ranges.as_slice()
+                    && !ranges.iter().all(|&(lo, hi)| {
+                        entry.iter().any(|&(elo, ehi)| elo <= lo && hi <= ehi)
+                    })
+                {
+                    entry.extend(ranges);
+                    *entry = merge_ranges(std::mem::take(entry));
                 }
             }
         }
@@ -2379,5 +2419,277 @@ fn splice_bit_const(old: &BitConst, lo: u32, width: u32, rhs: &BitConst) -> BitC
     BitConst {
         width: old.width,
         bits: chars.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flatten::{FlatScope, FlatSignal};
+    use neo_ir::{CaseItem, SignalId};
+
+    fn make_sig(id: u32, name: &str, kind: SignalKind, width: u32) -> FlatSignal {
+        FlatSignal {
+            id: FlatSigId(id),
+            name: name.to_string(),
+            path: vec![name.to_string()],
+            kind,
+            width,
+            hw_type: HwType::Bits { width },
+            timing: None,
+        }
+    }
+
+    fn make_flat(signals: Vec<FlatSignal>) -> FlatDesign {
+        FlatDesign {
+            top_name: "Top".to_string(),
+            hierarchy: FlatScope {
+                name: "Top".to_string(),
+                module: "Top".to_string(),
+                source_module: "Top".to_string(),
+                loc: None,
+                signals: vec![],
+                children: vec![],
+            },
+            clocks: vec![],
+            ports: vec![],
+            signals,
+            assigns: vec![],
+            comb_blocks: vec![],
+            seq_blocks: vec![],
+            memories: vec![],
+            assertions: vec![],
+        }
+    }
+
+    fn sig_expr(id: u32, width: u32) -> Expr {
+        Expr::Signal {
+            id: SignalId(id),
+            width,
+        }
+    }
+
+    fn bit_slice(id: u32, width: u32, bit: u32) -> Expr {
+        Expr::Slice {
+            operand: Box::new(sig_expr(id, width)),
+            hi: bit,
+            lo: bit,
+        }
+    }
+
+    #[test]
+    fn collect_seq_shadow_needs_if_empty_else_and_sibling_exclusivity() {
+        let c1 = FlatSigId(0);
+        let c2 = FlatSigId(1);
+        let x = FlatSigId(2);
+        let r = FlatSigId(3);
+        let y = FlatSigId(4);
+        let flat = make_flat(vec![
+            make_sig(0, "c1", SignalKind::PortInput, 1),
+            make_sig(1, "c2", SignalKind::PortInput, 1),
+            make_sig(2, "x", SignalKind::PortInput, 1),
+            make_sig(3, "r", SignalKind::Reg, 2),
+            make_sig(4, "y", SignalKind::Reg, 1),
+        ]);
+        let stateful = HashSet::from([r, y]);
+
+        // (a) Sequential `if (c1) { r[0] = x; }` (empty else) followed by `if (c2) { y = r[0]; }` -> shadowed.
+        let stmts_a = vec![
+            Stmt::If {
+                cond: sig_expr(c1.0, 1),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(r.0),
+                        lo: 0,
+                        width: 1,
+                    },
+                    rhs: sig_expr(x.0, 1),
+                }],
+                else_stmts: vec![],
+            },
+            Stmt::If {
+                cond: sig_expr(c2.0, 1),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole {
+                        signal: SignalId(y.0),
+                    },
+                    rhs: bit_slice(r.0, 2, 0),
+                }],
+                else_stmts: vec![],
+            },
+        ];
+        let mut written = HashMap::new();
+        let mut shadowed = HashSet::new();
+        collect_seq_shadow_needs(&stmts_a, &mut written, &mut shadowed, &flat, &stateful);
+        assert!(shadowed.contains(&r));
+
+        // (b) Mutually exclusive `if (c1) { r[0] = x; } else { y = r[0]; }` -> NOT shadowed.
+        let stmts_b = vec![Stmt::If {
+            cond: sig_expr(c1.0, 1),
+            then_stmts: vec![Stmt::Assign {
+                lhs: LValue::Slice {
+                    signal: SignalId(r.0),
+                    lo: 0,
+                    width: 1,
+                },
+                rhs: sig_expr(x.0, 1),
+            }],
+            else_stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole {
+                    signal: SignalId(y.0),
+                },
+                rhs: bit_slice(r.0, 2, 0),
+            }],
+        }];
+        let mut written_b = HashMap::new();
+        let mut shadowed_b = HashSet::new();
+        collect_seq_shadow_needs(&stmts_b, &mut written_b, &mut shadowed_b, &flat, &stateful);
+        assert!(!shadowed_b.contains(&r));
+
+        // (c) `if (c1) {} else { r[0] = x; }` followed by `y = r[0]` -> shadowed.
+        let stmts_c = vec![
+            Stmt::If {
+                cond: sig_expr(c1.0, 1),
+                then_stmts: vec![],
+                else_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(r.0),
+                        lo: 0,
+                        width: 1,
+                    },
+                    rhs: sig_expr(x.0, 1),
+                }],
+            },
+            Stmt::Assign {
+                lhs: LValue::Whole {
+                    signal: SignalId(y.0),
+                },
+                rhs: bit_slice(r.0, 2, 0),
+            },
+        ];
+        let mut written_c = HashMap::new();
+        let mut shadowed_c = HashSet::new();
+        collect_seq_shadow_needs(&stmts_c, &mut written_c, &mut shadowed_c, &flat, &stateful);
+        assert!(shadowed_c.contains(&r));
+
+        // (d) Disjoint bit slices (`r[0]` written, `r[1]` read) -> NOT shadowed.
+        let stmts_d = vec![
+            Stmt::If {
+                cond: sig_expr(c1.0, 1),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(r.0),
+                        lo: 0,
+                        width: 1,
+                    },
+                    rhs: sig_expr(x.0, 1),
+                }],
+                else_stmts: vec![],
+            },
+            Stmt::Assign {
+                lhs: LValue::Whole {
+                    signal: SignalId(y.0),
+                },
+                rhs: bit_slice(r.0, 2, 1),
+            },
+        ];
+        let mut written_d = HashMap::new();
+        let mut shadowed_d = HashSet::new();
+        collect_seq_shadow_needs(&stmts_d, &mut written_d, &mut shadowed_d, &flat, &stateful);
+        assert!(!shadowed_d.contains(&r));
+    }
+
+    #[test]
+    fn collect_seq_shadow_needs_case_empty_and_multi_arms() {
+        let sel = FlatSigId(0);
+        let x = FlatSigId(1);
+        let r = FlatSigId(2);
+        let y = FlatSigId(3);
+        let flat = make_flat(vec![
+            make_sig(0, "sel", SignalKind::PortInput, 2),
+            make_sig(1, "x", SignalKind::PortInput, 1),
+            make_sig(2, "r", SignalKind::Reg, 2),
+            make_sig(3, "y", SignalKind::Reg, 1),
+        ]);
+        let stateful = HashSet::from([r, y]);
+
+        // Case with empty arm, exclusive writing arm and reading arm -> no shadow between arms.
+        let case_exclusive = vec![Stmt::Case {
+            scrutinee: sig_expr(sel.0, 2),
+            unique: true,
+            items: vec![
+                CaseItem {
+                    patterns: vec![BitConst::from_u64(0, 2)],
+                    stmts: vec![],
+                },
+                CaseItem {
+                    patterns: vec![BitConst::from_u64(1, 2)],
+                    stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(r.0),
+                            lo: 0,
+                            width: 1,
+                        },
+                        rhs: sig_expr(x.0, 1),
+                    }],
+                },
+                CaseItem {
+                    patterns: vec![BitConst::from_u64(2, 2)],
+                    stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole {
+                            signal: SignalId(y.0),
+                        },
+                        rhs: bit_slice(r.0, 2, 0),
+                    }],
+                },
+            ],
+            default: vec![],
+        }];
+        let mut written = HashMap::new();
+        let mut shadowed = HashSet::new();
+        collect_seq_shadow_needs(&case_exclusive, &mut written, &mut shadowed, &flat, &stateful);
+        assert!(!shadowed.contains(&r));
+
+        // Subsequent reader after Case where ONLY `default` wrote `r[1]` -> shadowed.
+        let case_default_then_read = vec![
+            Stmt::Case {
+                scrutinee: sig_expr(sel.0, 2),
+                unique: true,
+                items: vec![
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(0, 2)],
+                        stmts: vec![],
+                    },
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(1, 2)],
+                        stmts: vec![],
+                    },
+                ],
+                default: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(r.0),
+                        lo: 1,
+                        width: 1,
+                    },
+                    rhs: sig_expr(x.0, 1),
+                }],
+            },
+            Stmt::Assign {
+                lhs: LValue::Whole {
+                    signal: SignalId(y.0),
+                },
+                rhs: bit_slice(r.0, 2, 1),
+            },
+        ];
+        let mut written_def = HashMap::new();
+        let mut shadowed_def = HashSet::new();
+        collect_seq_shadow_needs(
+            &case_default_then_read,
+            &mut written_def,
+            &mut shadowed_def,
+            &flat,
+            &stateful,
+        );
+        assert!(shadowed_def.contains(&r));
     }
 }

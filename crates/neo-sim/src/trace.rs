@@ -377,19 +377,47 @@ pub fn vcd_id(mut idx: usize) -> String {
 
 /// Converts a hex string (no `0x` prefix) into an exact `width`-bit MSB-first binary string.
 pub fn hex_to_bin(hex: &str, width: u32) -> String {
-    let mut full = String::with_capacity(hex.len() * 4);
-    for ch in hex.trim().chars() {
-        let nib = ch.to_digit(16).unwrap_or(0);
-        for bit in (0..4).rev() {
-            full.push(if ((nib >> bit) & 1) != 0 { '1' } else { '0' });
+    let w = width as usize;
+    if w == 0 {
+        return String::new();
+    }
+    let trimmed = hex.trim();
+    let num_chars = if trimmed.is_ascii() {
+        trimmed.len()
+    } else {
+        trimmed.chars().count()
+    };
+    let total_bits = num_chars.saturating_mul(4);
+    let mut out = String::with_capacity(w);
+    if total_bits <= w {
+        for _ in 0..(w - total_bits) {
+            out.push('0');
+        }
+        for ch in trimmed.chars() {
+            let nib = ch.to_digit(16).unwrap_or(0);
+            for bit in (0..4).rev() {
+                out.push(if ((nib >> bit) & 1) != 0 { '1' } else { '0' });
+            }
+        }
+    } else {
+        let skip_bits = total_bits - w;
+        let skip_chars = skip_bits / 4;
+        let skip_in_first = skip_bits % 4;
+        let mut chars = trimmed.chars().skip(skip_chars);
+        if let Some(first_ch) = chars.next() {
+            let nib = first_ch.to_digit(16).unwrap_or(0);
+            for bit in (0..(4 - skip_in_first)).rev() {
+                out.push(if ((nib >> bit) & 1) != 0 { '1' } else { '0' });
+            }
+        }
+        for ch in chars {
+            let nib = ch.to_digit(16).unwrap_or(0);
+            for bit in (0..4).rev() {
+                out.push(if ((nib >> bit) & 1) != 0 { '1' } else { '0' });
+            }
         }
     }
-    let w = width as usize;
-    if full.len() >= w {
-        full[full.len() - w..].to_string()
-    } else {
-        format!("{}{full}", "0".repeat(w - full.len()))
-    }
+    out
 }
 
 /// Extracts bits `[lo .. lo + width)` from an MSB-first binary string `bits` (LSB at end).
@@ -416,14 +444,18 @@ fn bin_to_hex(bits: &str) -> String {
     if trimmed.is_empty() {
         return "0".to_string();
     }
-    let rem = trimmed.len() % 4;
-    let padded = if rem == 0 {
-        trimmed.to_string()
-    } else {
-        format!("{}{trimmed}", "0".repeat(4 - rem))
-    };
-    let mut out = String::with_capacity(padded.len() / 4);
-    for chunk in padded.as_bytes().chunks(4) {
+    let bytes = trimmed.as_bytes();
+    let rem = bytes.len() % 4;
+    let mut out = String::with_capacity(bytes.len().div_ceil(4));
+    if rem != 0 {
+        let mut nib = 0u8;
+        for &b in &bytes[..rem] {
+            nib = (nib << 1) | u8::from(b == b'1');
+        }
+        out.push(char::from_digit(u32::from(nib), 16).unwrap_or('0'));
+    }
+    let (chunks, _) = bytes[rem..].as_chunks::<4>();
+    for chunk in chunks {
         let mut nib = 0u8;
         for &b in chunk {
             nib = (nib << 1) | u8::from(b == b'1');
@@ -603,5 +635,112 @@ fn format_scope_table(
     for child in &scope.children {
         let _ = writeln!(out, "{indent}{} [{}]:", child.name, child.module);
         format_scope_table(child, header, cur, depth + 1, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_hex_to_bin(hex: &str, width: u32) -> String {
+        let mut full = String::with_capacity(hex.len() * 4);
+        for ch in hex.trim().chars() {
+            let nib = ch.to_digit(16).unwrap_or(0);
+            for bit in (0..4).rev() {
+                full.push(if ((nib >> bit) & 1) != 0 { '1' } else { '0' });
+            }
+        }
+        let w = width as usize;
+        if full.len() >= w {
+            full[full.len() - w..].to_string()
+        } else {
+            format!("{}{full}", "0".repeat(w - full.len()))
+        }
+    }
+
+    fn ref_bin_to_hex(bits: &str) -> String {
+        let trimmed = bits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return "0".to_string();
+        }
+        let rem = trimmed.len() % 4;
+        let padded = if rem == 0 {
+            trimmed.to_string()
+        } else {
+            format!("{}{trimmed}", "0".repeat(4 - rem))
+        };
+        let mut out = String::with_capacity(padded.len() / 4);
+        for chunk in padded.as_bytes().chunks(4) {
+            let mut nib = 0u8;
+            for &b in chunk {
+                nib = (nib << 1) | u8::from(b == b'1');
+            }
+            out.push(char::from_digit(u32::from(nib), 16).unwrap_or('0'));
+        }
+        out
+    }
+
+    #[test]
+    fn hex_to_bin_matches_reference_across_widths_and_edge_cases() {
+        let inputs = [
+            "",
+            "0",
+            "1",
+            "a",
+            "f",
+            "1a",
+            "  1a\n",
+            "deadbeef",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ];
+        let widths = [0u32, 1, 3, 4, 5, 8, 128, 256];
+        for &inp in &inputs {
+            for &w in &widths {
+                assert_eq!(
+                    hex_to_bin(inp, w),
+                    ref_hex_to_bin(inp, w),
+                    "mismatch for hex={inp:?} width={w}"
+                );
+            }
+        }
+        assert_eq!(hex_to_bin("1a", 5), "11010");
+        assert_eq!(hex_to_bin("a", 3), "010");
+        assert_eq!(hex_to_bin("f", 1), "1");
+        assert_eq!(hex_to_bin("1a", 8), "00011010");
+        assert_eq!(hex_to_bin("a", 5), "01010");
+        assert_eq!(hex_to_bin("  1a\n", 0), "");
+    }
+
+    #[test]
+    fn bin_to_hex_matches_reference_and_roundtrips_with_hex_to_bin() {
+        let bit_cases = [
+            "".to_string(),
+            "0".to_string(),
+            "0000".to_string(),
+            "1".to_string(),
+            "101".to_string(),
+            "1010".to_string(),
+            "000101011".to_string(),
+            "10101100".repeat(32),
+        ];
+        for b in &bit_cases {
+            assert_eq!(bin_to_hex(b), ref_bin_to_hex(b), "mismatch for bits={b}");
+        }
+
+        let hex_cases = [
+            "0",
+            "5",
+            "1a",
+            "deadbeef",
+            "123456789abcdef0fedcba9876543210",
+            "f00dbabe1234567890abcdef112233445566778899aabbccddeeff0011223344",
+        ];
+        for &hx in &hex_cases {
+            let bits = hex_to_bin(hx, 256);
+            let rt = bin_to_hex(&bits);
+            let expected = hx.trim_start_matches('0');
+            let expected = if expected.is_empty() { "0" } else { expected };
+            assert_eq!(rt, expected);
+        }
     }
 }

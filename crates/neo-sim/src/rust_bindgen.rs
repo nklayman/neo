@@ -997,9 +997,69 @@ fn emit_rust_code(
         let _ = writeln!(out, "    }}");
     }
 
+    // Compute non-colliding output getter names deterministically in two passes.
+    let mut used_methods: HashSet<String> = [
+        "sim_lib",
+        "new",
+        "builder",
+        "with_config",
+        "cycle",
+        "eval_comb",
+        "save_neowave",
+        "save_vcd",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for clk in &flat.clocks {
+        let suffix = rust_method_suffix(&clk.name);
+        used_methods.insert(format!("step_{suffix}"));
+        used_methods.insert(format!("step_{suffix}_reset"));
+        used_methods.insert(format!("step_{suffix}_checked"));
+    }
+    if flat.clocks.len() == 1 {
+        used_methods.insert("step".to_string());
+        used_methods.insert("step_n".to_string());
+        used_methods.insert("reset".to_string());
+    }
+    for p in inputs {
+        used_methods.insert(format!("set_{}", rust_method_suffix(&p.name)));
+    }
+    let mut output_method_names: Vec<Option<String>> = vec![None; outputs.len()];
+    for (i, p) in outputs.iter().enumerate() {
+        let cand = rust_field_ident(&p.name);
+        if used_methods.insert(cand.clone()) {
+            output_method_names[i] = Some(cand);
+        }
+    }
+    for (i, p) in outputs.iter().enumerate() {
+        if output_method_names[i].is_none() {
+            let raw = rust_method_suffix(&p.name);
+            let mut cand = format!("{raw}_out");
+            if !used_methods.insert(cand.clone()) {
+                let mut idx = 2usize;
+                loop {
+                    let next = format!("{raw}_out_{idx}");
+                    if used_methods.insert(next.clone()) {
+                        cand = next;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            output_method_names[i] = Some(cand);
+        }
+    }
+
     // Typed output getters
-    for (p, rty) in outputs.iter().zip(&output_rs_types) {
-        let method = rust_field_ident(&p.name);
+    for ((p, rty), method) in outputs
+        .iter()
+        .zip(&output_rs_types)
+        .zip(&output_method_names)
+    {
+        let method = method
+            .as_deref()
+            .expect("every output getter method assigned");
         let unpack_expr = reg.emit_unpack_expr(&p.hw_type, "0");
         let _ = writeln!(out, "    {vis} fn {method}(&self) -> {rty} {{");
         let _ = writeln!(
@@ -1168,4 +1228,151 @@ fn is_rust_keyword(s: &str) -> bool {
             | "virtual"
             | "yield"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_ir::{
+        BitConst, ClockEdge, Expr, IR_SCHEMA_VERSION, IrAssign, IrModule, IrPort, IrSeqBlock,
+        IrSignal, LValue, ModuleId, SignalId, SignalKind, Stmt,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_design_with_outputs(clock_names: &[&str], out_names: &[&str]) -> IrDesign {
+        let mut ports = Vec::new();
+        let mut signals = Vec::new();
+        let mut seq_blocks = Vec::new();
+        let mut assigns = Vec::new();
+        let mut next_id = 0u32;
+
+        let mut first_reg = None;
+        for &cname in clock_names {
+            let clk_id = SignalId(next_id);
+            next_id += 1;
+            let reg_id = SignalId(next_id);
+            next_id += 1;
+            if first_reg.is_none() {
+                first_reg = Some(reg_id);
+            }
+            ports.push(IrPort {
+                signal: clk_id,
+                name: cname.to_string(),
+                dir: PortDir::Input,
+            });
+            signals.push(IrSignal {
+                id: clk_id,
+                name: cname.to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Clock,
+            });
+            signals.push(IrSignal {
+                id: reg_id,
+                name: format!("r_{cname}"),
+                kind: SignalKind::Reg,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            });
+            seq_blocks.push(IrSeqBlock {
+                name: None,
+                clock: clk_id,
+                edge: ClockEdge::Posedge,
+                reset: None,
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: reg_id },
+                    rhs: Expr::Const(BitConst::from_u64(1, 8)),
+                }],
+            });
+        }
+
+        for &oname in out_names {
+            let oid = SignalId(next_id);
+            next_id += 1;
+            ports.push(IrPort {
+                signal: oid,
+                name: oname.to_string(),
+                dir: PortDir::Output,
+            });
+            signals.push(IrSignal {
+                id: oid,
+                name: oname.to_string(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            });
+            assigns.push(IrAssign {
+                lhs: LValue::Whole { signal: oid },
+                rhs: match first_reg {
+                    Some(rid) => Expr::Signal { id: rid, width: 8 },
+                    None => Expr::Const(BitConst::from_u64(1, 8)),
+                },
+            });
+        }
+
+        IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            modules: vec![IrModule {
+                id: ModuleId(0),
+                name: "Top".to_string(),
+                source_name: "Top".to_string(),
+                is_top: true,
+                ports,
+                interfaces: vec![],
+                signals,
+                instances: vec![],
+                assigns,
+                comb_blocks: vec![],
+                seq_blocks,
+                properties: vec![],
+                implementation: Default::default(),
+            }],
+            top_modules: vec![ModuleId(0)],
+            module_locs: BTreeMap::new(),
+            module_timing: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn emit_rust_code_avoids_method_collisions_on_output_getters() {
+        let design = make_design_with_outputs(
+            &["clk"],
+            &["cycle", "reset", "step", "cycle_out", "sum"],
+        );
+        let bindings =
+            emit_rust_bindings(&design, &RustBindgenOptions::default()).expect("bindgen");
+        let code = &bindings.rust_code;
+
+        assert!(code.contains("pub fn cycle(&self) -> u64"));
+        assert!(code.contains("pub fn cycle_out(&self) -> u8"));
+        assert!(code.contains("pub fn cycle_out_2(&self) -> u8"));
+        assert!(code.contains("pub fn reset_out(&self) -> u8"));
+        assert!(code.contains("pub fn step_out(&self) -> u8"));
+        assert!(code.contains("pub fn sum(&self) -> u8"));
+
+        // Ensure no duplicate `fn <name>(` inside `impl TopDut`.
+        let impl_start = code.find("impl TopDut {").expect("impl TopDut");
+        let impl_body = &code[impl_start..];
+        let mut seen_fns = HashSet::new();
+        for line in impl_body.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("pub fn ")
+                .or_else(|| trimmed.strip_prefix("fn "))
+                && let Some((fname, _)) = rest.split_once('(')
+            {
+                assert!(
+                    seen_fns.insert(fname.to_string()),
+                    "duplicate method name `{fname}` in impl TopDut"
+                );
+            }
+        }
+
+        // Multi-clock module retains un-suffixed `step` and `reset` output getters.
+        let multi = make_design_with_outputs(&["clk_a", "clk_b"], &["step", "reset"]);
+        let multi_bindings =
+            emit_rust_bindings(&multi, &RustBindgenOptions::default()).expect("multi bindgen");
+        assert!(multi_bindings.rust_code.contains("pub fn step(&self) -> u8"));
+        assert!(multi_bindings.rust_code.contains("pub fn reset(&self) -> u8"));
+    }
 }

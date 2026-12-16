@@ -762,11 +762,8 @@ fn match_onehot_bit_assign_run(
         else {
             return None;
         };
-        let (idx_expr, invs, rest) =
+        let (idx_expr, invs) =
             extract_single_index_conjunct(rhs, expected_i as u64, wire_defs)?;
-        if !rest.is_empty() {
-            return None;
-        }
         Some((FlatSigId(signal.0), lo, invs, idx_expr))
     };
     let (sig0, lo0, inv0, idx0) = parse_one(&stmts[0], 0)?;
@@ -886,20 +883,28 @@ fn parse_parallel_if_run(
     // Parse `else` statements (may be 0, 1, or more parallel `Stmt::If`s!).
     let else_len = elses[0].len();
     let mut else_actions = Vec::with_capacity(else_len);
+    let mut else_writes: Vec<SlotAccess> = Vec::new();
+    let mut else_written_sigs = HashSet::new();
     for k in 0..else_len {
         let col: Vec<Stmt> = elses.iter().map(|e| e[k].clone()).collect();
-        else_actions.push(parse_parallel_if_run(
+        let ea = parse_parallel_if_run(
             &col,
             wire_defs,
             guaranteed_onehot,
             flat,
             in_scope_wires,
-        )?);
-    }
-
-    let mut else_written_sigs = HashSet::new();
-    for ea in &else_actions {
-        collect_action_written_sigs(ea, &mut else_written_sigs);
+        )?;
+        let mut ea_writes = Vec::new();
+        collect_action_slot_writes(&ea, &mut ea_writes);
+        if !else_writes.is_empty()
+            && (action_cross_reads_any(&ea, &else_writes, &else_written_sigs)
+                || writes_cross_overlap(&ea_writes, &else_writes))
+        {
+            return None;
+        }
+        collect_action_written_sigs(&ea, &mut else_written_sigs);
+        else_writes.extend(ea_writes);
+        else_actions.push(ea);
     }
 
     // For BitmaskScan, try decomposing `then` statements into independent `then_actions`
@@ -914,13 +919,18 @@ fn parse_parallel_if_run(
             in_scope_wires,
         )
     {
+        let mut then_writes = Vec::new();
+        for ta in &then_actions {
+            collect_action_slot_writes(ta, &mut then_writes);
+        }
         let mut all_written_sigs = then_written_sigs.clone();
         all_written_sigs.extend(&else_written_sigs);
         if !all_written_sigs.contains(mask_sig)
             && !guard_inv_reads_any(&guard, &all_written_sigs)
+            && !writes_cross_overlap(&then_writes, &else_writes)
             && !else_actions
                 .iter()
-                .any(|ea| action_inv_reads_any(ea, &then_written_sigs))
+                .any(|ea| action_cross_reads_any(ea, &then_writes, &then_written_sigs))
         {
             return Some(IndexedAction::Guarded {
                 count: n as u32,
@@ -940,17 +950,40 @@ fn parse_parallel_if_run(
         then_stmts.push(parse_indexed_stmt(&col, &conds, wire_defs, flat)?);
     }
 
+    let mut then_writes = Vec::new();
+    collect_stmts_slot_writes(&then_stmts, &mut then_writes);
     let mut then_written_sigs = HashSet::new();
     collect_action_written_sigs_from_stmts(&then_stmts, &mut then_written_sigs);
     let mut all_written_sigs = then_written_sigs.clone();
     all_written_sigs.extend(&else_written_sigs);
     if guard_inv_reads_any(&guard, &all_written_sigs)
         || stmts_inv_reads_any(&then_stmts, &all_written_sigs)
-        || else_actions
-            .iter()
-            .any(|ea| action_inv_reads_any(ea, &then_written_sigs))
     {
         return None;
+    }
+    if !else_actions.is_empty() {
+        if writes_cross_overlap(&then_writes, &else_writes) {
+            return None;
+        }
+        match &guard {
+            IndexedGuard::SingleIndex { .. } | IndexedGuard::OneHotMask { .. } => {
+                if stmts_cross_reads_any(&then_stmts, &else_writes, &else_written_sigs)
+                    || else_actions
+                        .iter()
+                        .any(|ea| action_inv_reads_any(ea, &then_written_sigs))
+                {
+                    return None;
+                }
+            }
+            IndexedGuard::BitmaskScan { .. } | IndexedGuard::OrMask { .. } => {
+                if else_actions
+                    .iter()
+                    .any(|ea| action_cross_reads_any(ea, &then_writes, &then_written_sigs))
+                {
+                    return None;
+                }
+            }
+        }
     }
 
     Some(IndexedAction::Guarded {
@@ -977,6 +1010,7 @@ fn try_decompose_bitmask_then(
     }
     let mut then_actions = Vec::with_capacity(then_len);
     let mut prior_written = HashSet::new();
+    let mut prior_writes: Vec<SlotAccess> = Vec::new();
     let mut has_accelerated_action = false;
 
     for k in 0..then_len {
@@ -1006,10 +1040,15 @@ fn try_decompose_bitmask_then(
             }
             _ => return None,
         };
-        if action_mask_or_inv_reads_any(&action, &prior_written) {
+        let mut action_writes = Vec::new();
+        collect_action_slot_writes(&action, &mut action_writes);
+        if action_mask_or_inv_reads_any(&action, &prior_written)
+            || writes_cross_overlap(&action_writes, &prior_writes)
+        {
             return None;
         }
         collect_action_written_sigs(&action, &mut prior_written);
+        prior_writes.extend(action_writes);
         then_actions.push(action);
     }
 
@@ -1033,8 +1072,11 @@ fn is_readable_matrix_sig(
     }
 }
 
-fn match_shl_one(mut expr: &Expr) -> Option<Expr> {
+fn match_shl_one(mut expr: &Expr, min_width: u32) -> Option<Expr> {
     loop {
+        if expr.width() < min_width {
+            return None;
+        }
         match expr {
             Expr::ZeroExtend { operand, .. } => expr = operand.as_ref(),
             Expr::Slice { operand, lo: 0, .. } => expr = operand.as_ref(),
@@ -1045,11 +1087,14 @@ fn match_shl_one(mut expr: &Expr) -> Option<Expr> {
         op: BinaryOp::Shl,
         lhs,
         rhs,
-        ..
+        width,
     } = expr
     else {
         return None;
     };
+    if *width < min_width {
+        return None;
+    }
     let mut lhs_inner = lhs.as_ref();
     while let Expr::ZeroExtend { operand, .. } = lhs_inner {
         lhs_inner = operand.as_ref();
@@ -1075,7 +1120,7 @@ fn match_onehot_port_rhs(rhs: &Expr, num_slots: u32) -> Option<MultiPortOneHotPo
     {
         if let Expr::Const(c) = else_val.as_ref()
             && c.as_u128() == Some(0)
-            && let Some(dst) = match_shl_one(then_val)
+            && let Some(dst) = match_shl_one(then_val, num_slots)
         {
             return Some(MultiPortOneHotPort {
                 en: cond.as_ref().clone(),
@@ -1084,7 +1129,7 @@ fn match_onehot_port_rhs(rhs: &Expr, num_slots: u32) -> Option<MultiPortOneHotPo
         }
         if let Expr::Const(c) = then_val.as_ref()
             && c.as_u128() == Some(0)
-            && let Some(dst) = match_shl_one(else_val)
+            && let Some(dst) = match_shl_one(else_val, num_slots)
         {
             return Some(MultiPortOneHotPort {
                 en: Expr::Unary {
@@ -1096,7 +1141,7 @@ fn match_onehot_port_rhs(rhs: &Expr, num_slots: u32) -> Option<MultiPortOneHotPo
             });
         }
     } else if rhs.width() == num_slots
-        && let Some(dst) = match_shl_one(rhs)
+        && let Some(dst) = match_shl_one(rhs, num_slots)
     {
         return Some(MultiPortOneHotPort {
             en: Expr::Const(BitConst::from_u64(1, 1)),
@@ -1408,6 +1453,105 @@ fn match_multiport_onehot_write_run(
     ))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SlotAccess {
+    sig: FlatSigId,
+    base_lo: u32,
+    stride: u32,
+    elem_w: u32,
+}
+
+fn slots_cross_disjoint(a: SlotAccess, b: SlotAccess) -> bool {
+    a.stride > 0
+        && a.stride == b.stride
+        && u64::from(a.base_lo) + u64::from(a.elem_w) <= u64::from(b.base_lo) + u64::from(a.stride)
+        && u64::from(b.base_lo) + u64::from(b.elem_w) <= u64::from(a.base_lo) + u64::from(a.stride)
+}
+
+fn collect_stmts_slot_writes(stmts: &[IndexedStmt], out: &mut Vec<SlotAccess>) {
+    for s in stmts {
+        match s {
+            IndexedStmt::Write(w) => out.push(SlotAccess {
+                sig: w.sig,
+                base_lo: w.base_lo,
+                stride: w.stride,
+                elem_w: w.elem_w,
+            }),
+            IndexedStmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                collect_stmts_slot_writes(then_stmts, out);
+                collect_stmts_slot_writes(else_stmts, out);
+            }
+        }
+    }
+}
+
+fn collect_action_slot_writes(action: &IndexedAction, out: &mut Vec<SlotAccess>) {
+    match action {
+        IndexedAction::BitmaskConstUpdate { sig, base_lo, .. }
+        | IndexedAction::OneHotBitAssign { sig, base_lo, .. } => {
+            out.push(SlotAccess {
+                sig: *sig,
+                base_lo: *base_lo,
+                stride: 1,
+                elem_w: 1,
+            });
+        }
+        IndexedAction::MaskedWrite { write, .. } => {
+            out.push(SlotAccess {
+                sig: write.sig,
+                base_lo: write.base_lo,
+                stride: write.stride,
+                elem_w: write.elem_w,
+            });
+        }
+        IndexedAction::MultiPortOneHotWrite {
+            target_sig,
+            target_lo0,
+            target_stride,
+            elem_w,
+            ..
+        } => {
+            out.push(SlotAccess {
+                sig: *target_sig,
+                base_lo: *target_lo0,
+                stride: *target_stride,
+                elem_w: *elem_w,
+            });
+        }
+        IndexedAction::Guarded {
+            then_stmts,
+            then_actions,
+            else_actions,
+            ..
+        } => {
+            collect_stmts_slot_writes(then_stmts, out);
+            for ta in then_actions {
+                collect_action_slot_writes(ta, out);
+            }
+            for ea in else_actions {
+                collect_action_slot_writes(ea, out);
+            }
+        }
+    }
+}
+
+fn writes_cross_overlap(a: &[SlotAccess], b: &[SlotAccess]) -> bool {
+    a.iter().any(|&wa| {
+        b.iter()
+            .any(|&wb| wa.sig == wb.sig && !slots_cross_disjoint(wa, wb))
+    })
+}
+
+fn slot_read_conflicts_writes(read: SlotAccess, writes: &[SlotAccess]) -> bool {
+    writes
+        .iter()
+        .any(|&w| w.sig == read.sig && !slots_cross_disjoint(read, w))
+}
+
 fn collect_action_written_sigs_from_stmts(stmts: &[IndexedStmt], out: &mut HashSet<FlatSigId>) {
     for s in stmts {
         match s {
@@ -1456,9 +1600,35 @@ pub fn collect_action_written_sigs(action: &IndexedAction, out: &mut HashSet<Fla
 }
 
 fn expr_reads_any_in(expr: &Expr, sigs: &HashSet<FlatSigId>) -> bool {
-    let mut rs = HashSet::new();
-    collect_expr_sigs(expr, &mut rs);
-    rs.iter().any(|s| sigs.contains(s))
+    if sigs.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Const(_) => false,
+        Expr::Signal { id, .. } => sigs.contains(&FlatSigId(id.0)),
+        Expr::Unary { operand, .. }
+        | Expr::Slice { operand, .. }
+        | Expr::Repeat { operand, .. }
+        | Expr::ZeroExtend { operand, .. }
+        | Expr::SignExtend { operand, .. } => expr_reads_any_in(operand, sigs),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_reads_any_in(lhs, sigs) || expr_reads_any_in(rhs, sigs)
+        }
+        Expr::Concat { parts, .. } => parts.iter().any(|p| expr_reads_any_in(p, sigs)),
+        Expr::Mux {
+            cond,
+            then_val,
+            else_val,
+            ..
+        } => {
+            expr_reads_any_in(cond, sigs)
+                || expr_reads_any_in(then_val, sigs)
+                || expr_reads_any_in(else_val, sigs)
+        }
+        Expr::Select {
+            index, elements, ..
+        } => expr_reads_any_in(index, sigs) || elements.iter().any(|e| expr_reads_any_in(e, sigs)),
+    }
 }
 
 fn or_term_inv_reads_any(term: &OrMaskTerm, written: &HashSet<FlatSigId>) -> bool {
@@ -1524,13 +1694,29 @@ fn guard_inv_reads_any(guard: &IndexedGuard, written: &HashSet<FlatSigId>) -> bo
 }
 
 fn guard_mask_or_inv_reads_any(guard: &IndexedGuard, written: &HashSet<FlatSigId>) -> bool {
+    let slot_reads = |sgs: &[IndexedExpr]| {
+        sgs.iter()
+            .any(|sg| indexed_expr_any_reads_any(sg, written))
+    };
     guard_inv_reads_any(guard, written)
         || match guard {
-            IndexedGuard::BitmaskScan { mask_sig, .. } => written.contains(mask_sig),
-            IndexedGuard::OrMask { or_terms, .. } => or_terms
-                .iter()
-                .any(|t| or_term_mask_or_inv_reads_any(t, written)),
-            IndexedGuard::SingleIndex { .. } | IndexedGuard::OneHotMask { .. } => false,
+            IndexedGuard::SingleIndex { slot_guards, .. }
+            | IndexedGuard::OneHotMask { slot_guards, .. } => slot_reads(slot_guards),
+            IndexedGuard::BitmaskScan {
+                mask_sig,
+                slot_guards,
+                ..
+            } => written.contains(mask_sig) || slot_reads(slot_guards),
+            IndexedGuard::OrMask {
+                or_terms,
+                slot_guards,
+                ..
+            } => {
+                or_terms
+                    .iter()
+                    .any(|t| or_term_mask_or_inv_reads_any(t, written))
+                    || slot_reads(slot_guards)
+            }
         }
 }
 
@@ -1567,6 +1753,21 @@ fn stmts_inv_reads_any(stmts: &[IndexedStmt], written: &HashSet<FlatSigId>) -> b
             indexed_expr_inv_reads_any(cond, written)
                 || stmts_inv_reads_any(then_stmts, written)
                 || stmts_inv_reads_any(else_stmts, written)
+        }
+    })
+}
+
+fn stmts_any_reads_any(stmts: &[IndexedStmt], written: &HashSet<FlatSigId>) -> bool {
+    stmts.iter().any(|s| match s {
+        IndexedStmt::Write(w) => indexed_expr_any_reads_any(&w.rhs, written),
+        IndexedStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            indexed_expr_any_reads_any(cond, written)
+                || stmts_any_reads_any(then_stmts, written)
+                || stmts_any_reads_any(else_stmts, written)
         }
     })
 }
@@ -1631,13 +1832,219 @@ fn action_mask_or_inv_reads_any(action: &IndexedAction, written: &HashSet<FlatSi
             ..
         } => {
             guard_mask_or_inv_reads_any(guard, written)
-                || stmts_inv_reads_any(then_stmts, written)
+                || stmts_any_reads_any(then_stmts, written)
                 || then_actions
                     .iter()
                     .any(|ta| action_mask_or_inv_reads_any(ta, written))
                 || else_actions
                     .iter()
                     .any(|ea| action_mask_or_inv_reads_any(ea, written))
+        }
+    }
+}
+
+fn indexed_expr_cross_reads_any(
+    ie: &IndexedExpr,
+    writes: &[SlotAccess],
+    written_sigs: &HashSet<FlatSigId>,
+) -> bool {
+    match ie {
+        IndexedExpr::Invariant(e) => expr_reads_any_in(e, written_sigs),
+        IndexedExpr::StridedSlice {
+            sig,
+            base_lo,
+            stride,
+            elem_w,
+            ..
+        } => slot_read_conflicts_writes(
+            SlotAccess {
+                sig: *sig,
+                base_lo: *base_lo,
+                stride: *stride,
+                elem_w: *elem_w,
+            },
+            writes,
+        ),
+        IndexedExpr::Unary { operand, .. } => {
+            indexed_expr_cross_reads_any(operand, writes, written_sigs)
+        }
+        IndexedExpr::Binary { lhs, rhs, .. } => {
+            indexed_expr_cross_reads_any(lhs, writes, written_sigs)
+                || indexed_expr_cross_reads_any(rhs, writes, written_sigs)
+        }
+    }
+}
+
+fn or_term_cross_reads_any(
+    term: &OrMaskTerm,
+    writes: &[SlotAccess],
+    written_sigs: &HashSet<FlatSigId>,
+) -> bool {
+    match term {
+        OrMaskTerm::MaskSlice {
+            sig,
+            base_lo,
+            inv_guards,
+            ..
+        } => {
+            inv_guards
+                .iter()
+                .any(|e| expr_reads_any_in(e, written_sigs))
+                || slot_read_conflicts_writes(
+                    SlotAccess {
+                        sig: *sig,
+                        base_lo: *base_lo,
+                        stride: 1,
+                        elem_w: 1,
+                    },
+                    writes,
+                )
+        }
+        OrMaskTerm::SingleIndexEq {
+            idx_expr,
+            inv_guards,
+        } => {
+            expr_reads_any_in(idx_expr, written_sigs)
+                || inv_guards
+                    .iter()
+                    .any(|e| expr_reads_any_in(e, written_sigs))
+        }
+    }
+}
+
+fn guard_cross_reads_any(
+    guard: &IndexedGuard,
+    writes: &[SlotAccess],
+    written_sigs: &HashSet<FlatSigId>,
+) -> bool {
+    let slot_reads = |sgs: &[IndexedExpr]| {
+        sgs.iter()
+            .any(|sg| indexed_expr_cross_reads_any(sg, writes, written_sigs))
+    };
+    match guard {
+        IndexedGuard::SingleIndex {
+            idx_expr,
+            inv_guards,
+            slot_guards,
+        } => {
+            expr_reads_any_in(idx_expr, written_sigs)
+                || inv_guards
+                    .iter()
+                    .any(|e| expr_reads_any_in(e, written_sigs))
+                || slot_reads(slot_guards)
+        }
+        IndexedGuard::OneHotMask {
+            mask_sig,
+            inv_guards,
+            slot_guards,
+            ..
+        } => {
+            written_sigs.contains(mask_sig)
+                || inv_guards
+                    .iter()
+                    .any(|e| expr_reads_any_in(e, written_sigs))
+                || slot_reads(slot_guards)
+        }
+        IndexedGuard::BitmaskScan {
+            mask_sig,
+            mask_lo,
+            inv_guards,
+            slot_guards,
+            ..
+        } => {
+            inv_guards
+                .iter()
+                .any(|e| expr_reads_any_in(e, written_sigs))
+                || slot_read_conflicts_writes(
+                    SlotAccess {
+                        sig: *mask_sig,
+                        base_lo: *mask_lo,
+                        stride: 1,
+                        elem_w: 1,
+                    },
+                    writes,
+                )
+                || slot_reads(slot_guards)
+        }
+        IndexedGuard::OrMask {
+            or_terms,
+            inv_guards,
+            slot_guards,
+        } => {
+            inv_guards
+                .iter()
+                .any(|e| expr_reads_any_in(e, written_sigs))
+                || or_terms
+                    .iter()
+                    .any(|t| or_term_cross_reads_any(t, writes, written_sigs))
+                || slot_reads(slot_guards)
+        }
+    }
+}
+
+fn stmts_cross_reads_any(
+    stmts: &[IndexedStmt],
+    writes: &[SlotAccess],
+    written_sigs: &HashSet<FlatSigId>,
+) -> bool {
+    stmts.iter().any(|s| match s {
+        IndexedStmt::Write(w) => indexed_expr_cross_reads_any(&w.rhs, writes, written_sigs),
+        IndexedStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            indexed_expr_cross_reads_any(cond, writes, written_sigs)
+                || stmts_cross_reads_any(then_stmts, writes, written_sigs)
+                || stmts_cross_reads_any(else_stmts, writes, written_sigs)
+        }
+    })
+}
+
+fn action_cross_reads_any(
+    action: &IndexedAction,
+    writes: &[SlotAccess],
+    written_sigs: &HashSet<FlatSigId>,
+) -> bool {
+    match action {
+        IndexedAction::BitmaskConstUpdate { or_terms, .. } => or_terms
+            .iter()
+            .any(|t| or_term_cross_reads_any(t, writes, written_sigs)),
+        IndexedAction::OneHotBitAssign {
+            inv_guards,
+            idx_expr,
+            ..
+        } => {
+            expr_reads_any_in(idx_expr, written_sigs)
+                || inv_guards
+                    .iter()
+                    .any(|e| expr_reads_any_in(e, written_sigs))
+        }
+        IndexedAction::MaskedWrite { write, .. } => {
+            indexed_expr_cross_reads_any(&write.rhs, writes, written_sigs)
+        }
+        IndexedAction::MultiPortOneHotWrite { matrix, select, .. } => {
+            written_sigs.contains(&select.base_sig)
+                || matrix.ports.iter().any(|p| {
+                    expr_reads_any_in(&p.en, written_sigs)
+                        || expr_reads_any_in(&p.dst, written_sigs)
+                })
+        }
+        IndexedAction::Guarded {
+            guard,
+            then_stmts,
+            then_actions,
+            else_actions,
+            ..
+        } => {
+            guard_cross_reads_any(guard, writes, written_sigs)
+                || stmts_cross_reads_any(then_stmts, writes, written_sigs)
+                || then_actions
+                    .iter()
+                    .any(|ta| action_cross_reads_any(ta, writes, written_sigs))
+                || else_actions
+                    .iter()
+                    .any(|ea| action_cross_reads_any(ea, writes, written_sigs))
         }
     }
 }
@@ -1880,18 +2287,17 @@ fn flatten_bitand<'a>(expr: &'a Expr, wire_defs: &WireDefs<'a>, depth: u32, out:
     }
 }
 
-/// Splits a 1-bit conjunction at slot `expected_i` into `(idx_expr, inv_conjuncts, other_conjuncts)`
+/// Splits a 1-bit conjunction at slot `expected_i` into `(idx_expr, inv_conjuncts)`
 /// if it contains `Eq(idx_expr, expected_i)`.
-fn extract_single_index_conjunct<'a>(
-    expr: &'a Expr,
+fn extract_single_index_conjunct(
+    expr: &Expr,
     expected_i: u64,
-    wire_defs: &WireDefs<'a>,
-) -> Option<(Expr, Vec<Expr>, Vec<&'a Expr>)> {
+    wire_defs: &WireDefs<'_>,
+) -> Option<(Expr, Vec<Expr>)> {
     let mut terms = Vec::new();
     flatten_bitand(expr, wire_defs, 0, &mut terms);
     let mut found_idx: Option<Expr> = None;
     let mut invs = Vec::new();
-    let mut rest = Vec::new();
     for t in terms {
         if found_idx.is_none()
             && let Some((lhs, k)) = extract_eq_const(t)
@@ -1901,14 +2307,63 @@ fn extract_single_index_conjunct<'a>(
             found_idx = Some(lhs.clone());
             continue;
         }
-        // Temporarily put all other terms in `invs` (caller verifies invariance across slots!).
         invs.push(t.clone());
-        rest.push(t);
     }
     let idx = found_idx?;
-    // Clear `rest` since we returned everything in `invs` for `match_onehot_bit_assign_run` to check invariance.
-    rest.clear();
-    Some((idx, invs, rest))
+    Some((idx, invs))
+}
+
+fn or_terms_to_indexed_expr(or_terms: &[OrMaskTerm]) -> Option<IndexedExpr> {
+    let mut acc: Option<IndexedExpr> = None;
+    for term in or_terms {
+        let OrMaskTerm::MaskSlice {
+            sig,
+            sig_w,
+            base_lo,
+            inverted,
+            inv_guards,
+        } = term
+        else {
+            return None;
+        };
+        let base = IndexedExpr::StridedSlice {
+            sig: *sig,
+            base_w: *sig_w,
+            base_lo: *base_lo,
+            stride: 1,
+            elem_w: 1,
+        };
+        let mut term_ie = if *inverted {
+            IndexedExpr::Unary {
+                op: UnaryOp::LogNot,
+                operand: Box::new(base),
+                width: 1,
+            }
+        } else {
+            base
+        };
+        for g in inv_guards {
+            if g.width() != 1 {
+                return None;
+            }
+            term_ie = IndexedExpr::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: Box::new(IndexedExpr::Invariant(g.clone())),
+                rhs: Box::new(term_ie),
+                width: 1,
+            };
+        }
+        acc = Some(match acc {
+            None => term_ie,
+            Some(prev) => IndexedExpr::Binary {
+                op: BinaryOp::BitOr,
+                lhs: Box::new(prev),
+                rhs: Box::new(term_ie),
+                width: 1,
+            },
+        });
+    }
+    acc
 }
 
 /// Parses `conds[0..n]` into `SingleIndex`, `OneHotMask`, `BitmaskScan`, or `OrMask`.
@@ -1983,6 +2438,12 @@ pub fn parse_indexed_guard(
         // 5. General slot-parameterized predicate (e.g. `rename[i] == head`, `producer[i] == head`).
         let ie = parse_indexed_expr(&col)?;
         slot_guards.push(ie);
+    }
+
+    if (single_idx.is_some() || onehot_mask.is_some() || scan_mask.is_some())
+        && let Some(or_terms) = or_terms_opt.take()
+    {
+        slot_guards.push(or_terms_to_indexed_expr(&or_terms)?);
     }
 
     if let Some(idx_expr) = single_idx {
@@ -2248,6 +2709,9 @@ fn parse_indexed_expr_with_wires(col: &[&Expr], wire_defs: &WireDefs<'_>) -> Opt
 
 pub fn parse_indexed_expr(col: &[&Expr]) -> Option<IndexedExpr> {
     let n = col.len();
+    if n == 0 {
+        return None;
+    }
     if col.iter().all(|e| *e == col[0]) {
         return Some(IndexedExpr::Invariant(col[0].clone()));
     }
@@ -2258,39 +2722,53 @@ pub fn parse_indexed_expr(col: &[&Expr]) -> Option<IndexedExpr> {
         lo: lo0,
     } = col[0]
         && let Expr::Signal { id: id0, width: bw0 } = op0.as_ref()
+        && let Some(elem_w) = hi0.checked_sub(*lo0).and_then(|d| d.checked_add(1))
+        && elem_w <= 1024
+        && let Expr::Slice {
+            operand: op1,
+            hi: hi1,
+            lo: lo1,
+        } = col[1]
+        && let Expr::Signal { id: id1, width: bw1 } = op1.as_ref()
+        && id1 == id0
+        && bw1 == bw0
+        && hi1.checked_sub(*lo1).and_then(|d| d.checked_add(1)) == Some(elem_w)
+        && lo1 > lo0
     {
-        let elem_w = hi0 - lo0 + 1;
-        if elem_w <= 1024
-            && let Expr::Slice {
-                operand: op1,
-                hi: hi1,
-                lo: lo1,
-            } = col[1]
-            && let Expr::Signal { id: id1, width: bw1 } = op1.as_ref()
-            && id1 == id0
-            && bw1 == bw0
-            && hi1 - lo1 + 1 == elem_w
-            && lo1 > lo0
-        {
-            let stride = lo1 - lo0;
-            let all_ok = (2..n).all(|i| {
-                matches!(
-                    col[i],
-                    Expr::Slice { operand, hi, lo }
-                    if matches!(operand.as_ref(), Expr::Signal { id, width } if id == id0 && width == bw0)
-                    && *lo == lo0 + (i as u32) * stride
-                    && *hi == *lo + elem_w - 1
-                )
+        let stride = lo1 - lo0;
+        let all_ok = (2..n).all(|i| {
+            let Some(expected_lo) = u32::try_from(i)
+                .ok()
+                .and_then(|idx| idx.checked_mul(stride))
+                .and_then(|off| lo0.checked_add(off))
+            else {
+                return false;
+            };
+            let Some(expected_hi) = expected_lo.checked_add(elem_w - 1) else {
+                return false;
+            };
+            matches!(
+                col[i],
+                Expr::Slice { operand, hi, lo }
+                if matches!(operand.as_ref(), Expr::Signal { id, width } if id == id0 && width == bw0)
+                && *lo == expected_lo
+                && *hi == expected_hi
+            )
+        });
+        let in_bounds = u32::try_from(n - 1)
+            .ok()
+            .and_then(|last| last.checked_mul(stride))
+            .and_then(|off| lo0.checked_add(off))
+            .and_then(|last_lo| last_lo.checked_add(elem_w))
+            .is_some_and(|end| end <= *bw0);
+        if all_ok && in_bounds {
+            return Some(IndexedExpr::StridedSlice {
+                sig: FlatSigId(id0.0),
+                base_w: *bw0,
+                base_lo: *lo0,
+                stride,
+                elem_w,
             });
-            if all_ok {
-                return Some(IndexedExpr::StridedSlice {
-                    sig: FlatSigId(id0.0),
-                    base_w: *bw0,
-                    base_lo: *lo0,
-                    stride,
-                    elem_w,
-                });
-            }
         }
     }
     // Unary op over an indexed sub-expression (e.g. `!flag[i]`).
@@ -2348,7 +2826,7 @@ pub fn parse_indexed_expr(col: &[&Expr]) -> Option<IndexedExpr> {
     None
 }
 
-fn collect_indexed_expr_sigs(ie: &IndexedExpr, out: &mut HashSet<FlatSigId>) {
+pub fn collect_indexed_expr_sigs(ie: &IndexedExpr, out: &mut HashSet<FlatSigId>) {
     match ie {
         IndexedExpr::Invariant(e) => collect_expr_sigs(e, out),
         IndexedExpr::StridedSlice { sig, .. } => {
@@ -2726,5 +3204,678 @@ pub fn collect_seq_emitted_reads(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flatten::{FlatScope, FlatSignal};
+    use neo_ir::{HwType, SignalId};
+
+    fn make_sig(id: u32, name: &str, kind: SignalKind, width: u32) -> FlatSignal {
+        FlatSignal {
+            id: FlatSigId(id),
+            name: name.to_string(),
+            path: vec![name.to_string()],
+            kind,
+            width,
+            hw_type: HwType::Bits { width },
+            timing: None,
+        }
+    }
+
+    fn make_flat(signals: Vec<FlatSignal>) -> FlatDesign {
+        FlatDesign {
+            top_name: "Top".to_string(),
+            hierarchy: FlatScope {
+                name: "Top".to_string(),
+                module: "Top".to_string(),
+                source_module: "Top".to_string(),
+                loc: None,
+                signals: vec![],
+                children: vec![],
+            },
+            clocks: vec![],
+            ports: vec![],
+            signals,
+            assigns: vec![],
+            comb_blocks: vec![],
+            seq_blocks: vec![],
+            memories: vec![],
+            assertions: vec![],
+        }
+    }
+
+    fn sig_expr(id: u32, width: u32) -> Expr {
+        Expr::Signal {
+            id: SignalId(id),
+            width,
+        }
+    }
+
+    fn bit_slice(id: u32, width: u32, bit: u32) -> Expr {
+        Expr::Slice {
+            operand: Box::new(sig_expr(id, width)),
+            hi: bit,
+            lo: bit,
+        }
+    }
+
+    fn eq_const(lhs: Expr, val: u64, w: u32) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::Eq,
+            lhs: Box::new(lhs),
+            rhs: Box::new(Expr::Const(BitConst::from_u64(val, w))),
+            width: 1,
+        }
+    }
+
+    fn bitand(lhs: Expr, rhs: Expr) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::BitAnd,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            width: 1,
+        }
+    }
+
+    fn bitor(lhs: Expr, rhs: Expr) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::BitOr,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            width: 1,
+        }
+    }
+
+    fn lognot(operand: Expr) -> Expr {
+        Expr::Unary {
+            op: UnaryOp::LogNot,
+            operand: Box::new(operand),
+            width: 1,
+        }
+    }
+
+    #[test]
+    fn parse_indexed_guard_demotes_or_mask_to_slot_guards() {
+        let a = FlatSigId(0);
+        let b = FlatSigId(1);
+        let idx = FlatSigId(2);
+        let idx2 = FlatSigId(3);
+        let busy = FlatSigId(4);
+        let valid = FlatSigId(5);
+        let wire_defs: WireDefs<'_> = HashMap::new();
+        let onehot = HashSet::new();
+
+        // 1. ((a[i] || b[i]) && (idx == i)) for i in 0..4
+        let c1: Vec<Expr> = (0..4)
+            .map(|i| {
+                bitand(
+                    bitor(bit_slice(a.0, 4, i), bit_slice(b.0, 4, i)),
+                    eq_const(sig_expr(idx.0, 2), u64::from(i), 2),
+                )
+            })
+            .collect();
+        let c1_refs: Vec<&Expr> = c1.iter().collect();
+        let g1 = parse_indexed_guard(&c1_refs, &wire_defs, &onehot).expect("SingleIndex");
+        match g1 {
+            IndexedGuard::SingleIndex { slot_guards, .. } => {
+                assert!(!slot_guards.is_empty());
+                assert!(slot_guards.contains(&IndexedExpr::Binary {
+                    op: BinaryOp::BitOr,
+                    lhs: Box::new(IndexedExpr::StridedSlice {
+                        sig: a,
+                        base_w: 4,
+                        base_lo: 0,
+                        stride: 1,
+                        elem_w: 1,
+                    }),
+                    rhs: Box::new(IndexedExpr::StridedSlice {
+                        sig: b,
+                        base_w: 4,
+                        base_lo: 0,
+                        stride: 1,
+                        elem_w: 1,
+                    }),
+                    width: 1,
+                }));
+            }
+            other => panic!("expected SingleIndex, got {other:?}"),
+        }
+
+        // 2. (!busy[i] && valid[i]) for i in 0..4
+        let c2: Vec<Expr> = (0..4)
+            .map(|i| bitand(lognot(bit_slice(busy.0, 4, i)), bit_slice(valid.0, 4, i)))
+            .collect();
+        let c2_refs: Vec<&Expr> = c2.iter().collect();
+        let g2 = parse_indexed_guard(&c2_refs, &wire_defs, &onehot).expect("BitmaskScan");
+        match g2 {
+            IndexedGuard::BitmaskScan {
+                mask_sig,
+                slot_guards,
+                ..
+            } => {
+                assert_eq!(mask_sig, valid);
+                assert!(slot_guards.contains(&IndexedExpr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand: Box::new(IndexedExpr::StridedSlice {
+                        sig: busy,
+                        base_w: 4,
+                        base_lo: 0,
+                        stride: 1,
+                        elem_w: 1,
+                    }),
+                    width: 1,
+                }));
+            }
+            other => panic!("expected BitmaskScan, got {other:?}"),
+        }
+
+        // 3. (((idx2 == i) || a[i]) && (idx == i)) -> None
+        let c3: Vec<Expr> = (0..4)
+            .map(|i| {
+                bitand(
+                    bitor(
+                        eq_const(sig_expr(idx2.0, 2), u64::from(i), 2),
+                        bit_slice(a.0, 4, i),
+                    ),
+                    eq_const(sig_expr(idx.0, 2), u64::from(i), 2),
+                )
+            })
+            .collect();
+        let c3_refs: Vec<&Expr> = c3.iter().collect();
+        assert!(parse_indexed_guard(&c3_refs, &wire_defs, &onehot).is_none());
+    }
+
+    #[test]
+    fn match_indexed_seq_run_rejects_cross_slot_war_and_waw_hazards() {
+        let idx = FlatSigId(0);
+        let en = FlatSigId(1);
+        let sig = FlatSigId(2);
+        let out = FlatSigId(3);
+        let mask = FlatSigId(4);
+        let a = FlatSigId(5);
+        let b = FlatSigId(6);
+        let valid = FlatSigId(7);
+        let alloc = FlatSigId(8);
+        let enq = FlatSigId(9);
+        let flat = make_flat(vec![
+            make_sig(0, "idx", SignalKind::PortInput, 2),
+            make_sig(1, "en", SignalKind::Reg, 4),
+            make_sig(2, "sig", SignalKind::Reg, 5),
+            make_sig(3, "out", SignalKind::Reg, 4),
+            make_sig(4, "mask", SignalKind::Reg, 5),
+            make_sig(5, "a", SignalKind::Reg, 5),
+            make_sig(6, "b", SignalKind::Reg, 4),
+            make_sig(7, "valid", SignalKind::Reg, 4),
+            make_sig(8, "alloc", SignalKind::Reg, 4),
+            make_sig(9, "enq", SignalKind::PortInput, 1),
+        ]);
+        let wire_defs: WireDefs<'_> = HashMap::new();
+        let onehot = HashSet::new();
+        let in_scope = HashSet::new();
+
+        // 1. SingleIndex + else WAR: if (idx == i) out[i] <= sig[i+1]; else if (en[i]) sig[i] <= 1;
+        let s1: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: eq_const(sig_expr(idx.0, 2), u64::from(i), 2),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(out.0),
+                        lo: i,
+                        width: 1,
+                    },
+                    rhs: bit_slice(sig.0, 5, i + 1),
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: bit_slice(en.0, 4, i),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(sig.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                    }],
+                    else_stmts: vec![],
+                }],
+            })
+            .collect();
+        assert!(match_indexed_seq_run(&s1, &wire_defs, &onehot, &flat, &in_scope).is_none());
+
+        // 2a. BitmaskScan + else WAR (StridedSlice): if (mask[i]) sig[i] <= 0; else if (en[i]) out[i] <= sig[i+1];
+        let s2a: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: bit_slice(mask.0, 5, i),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(sig.0),
+                        lo: i,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::zero(1)),
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: bit_slice(en.0, 4, i),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(out.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: bit_slice(sig.0, 5, i + 1),
+                    }],
+                    else_stmts: vec![],
+                }],
+            })
+            .collect();
+        assert!(match_indexed_seq_run(&s2a, &wire_defs, &onehot, &flat, &in_scope).is_none());
+
+        // 2b. BitmaskScan + else WAR (MaskSlice): if (mask[i]) sig[i] <= 0; else if (sig[i+1]) out[i] <= 1;
+        let s2b: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: bit_slice(mask.0, 5, i),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(sig.0),
+                        lo: i,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::zero(1)),
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: bit_slice(sig.0, 5, i + 1),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(out.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                    }],
+                    else_stmts: vec![],
+                }],
+            })
+            .collect();
+        assert!(match_indexed_seq_run(&s2b, &wire_defs, &onehot, &flat, &in_scope).is_none());
+
+        // 3. try_decompose_bitmask_then StridedSlice WAR: if (mask[i]) { a[i] <= 0; if (en[i]) b[i] <= a[i+1]; }
+        let s3: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: bit_slice(mask.0, 5, i),
+                then_stmts: vec![
+                    Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(a.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: Expr::Const(BitConst::zero(1)),
+                    },
+                    Stmt::If {
+                        cond: bit_slice(en.0, 4, i),
+                        then_stmts: vec![Stmt::Assign {
+                            lhs: LValue::Slice {
+                                signal: SignalId(b.0),
+                                lo: i,
+                                width: 1,
+                            },
+                            rhs: bit_slice(a.0, 5, i + 1),
+                        }],
+                        else_stmts: vec![],
+                    },
+                ],
+                else_stmts: vec![],
+            })
+            .collect();
+        let (_, act3) = match_indexed_seq_run(&s3, &wire_defs, &onehot, &flat, &in_scope)
+            .expect("falls back to non-decomposed then_stmts");
+        match act3 {
+            IndexedAction::Guarded { then_actions, .. } => assert!(then_actions.is_empty()),
+            other => panic!("expected Guarded, got {other:?}"),
+        }
+
+        // 4. Cross-slot WAW: if (idx == i) sig[i+1] <= 1; else if (en[i]) sig[i] <= 0;
+        let s4: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: eq_const(sig_expr(idx.0, 2), u64::from(i), 2),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(sig.0),
+                        lo: i + 1,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: bit_slice(en.0, 4, i),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(sig.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: Expr::Const(BitConst::zero(1)),
+                    }],
+                    else_stmts: vec![],
+                }],
+            })
+            .collect();
+        assert!(match_indexed_seq_run(&s4, &wire_defs, &onehot, &flat, &in_scope).is_none());
+
+        // 5a. Positive regression: same-slot disjoint BitmaskScan + else
+        let s5a: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: bit_slice(valid.0, 4, i),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(valid.0),
+                        lo: i,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::zero(1)),
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: bit_slice(alloc.0, 4, i),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(valid.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                    }],
+                    else_stmts: vec![],
+                }],
+            })
+            .collect();
+        assert!(matches!(
+            match_indexed_seq_run(&s5a, &wire_defs, &onehot, &flat, &in_scope),
+            Some((4, IndexedAction::Guarded { .. }))
+        ));
+
+        // 5b. Positive regression: same-slot disjoint SingleIndex + else
+        let s5b: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: bitand(
+                    sig_expr(enq.0, 1),
+                    eq_const(sig_expr(idx.0, 2), u64::from(i), 2),
+                ),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(valid.0),
+                        lo: i,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: bit_slice(valid.0, 4, i),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(valid.0),
+                            lo: i,
+                            width: 1,
+                        },
+                        rhs: Expr::Const(BitConst::zero(1)),
+                    }],
+                    else_stmts: vec![],
+                }],
+            })
+            .collect();
+        assert!(matches!(
+            match_indexed_seq_run(&s5b, &wire_defs, &onehot, &flat, &in_scope),
+            Some((4, IndexedAction::Guarded { .. }))
+        ));
+
+        // 5c. Positive regression (NBA semantics): mask_sig written in then_stmts (`if (mask[i]) mask[i+1] <= 0;`)
+        let s5c: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::If {
+                cond: bit_slice(mask.0, 5, i),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(mask.0),
+                        lo: i + 1,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::zero(1)),
+                }],
+                else_stmts: vec![],
+            })
+            .collect();
+        assert!(matches!(
+            match_indexed_seq_run(&s5c, &wire_defs, &onehot, &flat, &in_scope),
+            Some((
+                4,
+                IndexedAction::Guarded {
+                    guard: IndexedGuard::BitmaskScan { .. },
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn match_onehot_port_rhs_checks_min_width_across_peels() {
+        let en = sig_expr(0, 1);
+        let dst = sig_expr(1, 3);
+
+        // 1. Mux(en, ZeroExtend(Shl(Const(1, 4), dst_3b, width: 4), 8), Const(0, 8)) with num_slots = 8 => None
+        let rhs1 = Expr::Mux {
+            cond: Box::new(en.clone()),
+            then_val: Box::new(Expr::ZeroExtend {
+                operand: Box::new(Expr::Binary {
+                    op: BinaryOp::Shl,
+                    lhs: Box::new(Expr::Const(BitConst::from_u64(1, 4))),
+                    rhs: Box::new(dst.clone()),
+                    width: 4,
+                }),
+                width: 8,
+            }),
+            else_val: Box::new(Expr::Const(BitConst::zero(8))),
+            width: 8,
+        };
+        assert!(match_onehot_port_rhs(&rhs1, 8).is_none());
+
+        // 2. Mux(en, ZeroExtend(Slice(Shl(Const(1, 8), dst_3b, width: 8), hi: 3, lo: 0), 8), Const(0, 8)) with num_slots = 8 => None
+        let rhs2 = Expr::Mux {
+            cond: Box::new(en.clone()),
+            then_val: Box::new(Expr::ZeroExtend {
+                operand: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Binary {
+                        op: BinaryOp::Shl,
+                        lhs: Box::new(Expr::Const(BitConst::from_u64(1, 8))),
+                        rhs: Box::new(dst.clone()),
+                        width: 8,
+                    }),
+                    hi: 3,
+                    lo: 0,
+                }),
+                width: 8,
+            }),
+            else_val: Box::new(Expr::Const(BitConst::zero(8))),
+            width: 8,
+        };
+        assert!(match_onehot_port_rhs(&rhs2, 8).is_none());
+
+        // 3. Positive: Mux(en, Slice(Shl(Const(1, 16), dst_3b, width: 16), hi: 7, lo: 0), Const(0, 8)) with num_slots = 8 => Some
+        let rhs3 = Expr::Mux {
+            cond: Box::new(en),
+            then_val: Box::new(Expr::Slice {
+                operand: Box::new(Expr::Binary {
+                    op: BinaryOp::Shl,
+                    lhs: Box::new(Expr::Const(BitConst::from_u64(1, 16))),
+                    rhs: Box::new(dst),
+                    width: 16,
+                }),
+                hi: 7,
+                lo: 0,
+            }),
+            else_val: Box::new(Expr::Const(BitConst::zero(8))),
+            width: 8,
+        };
+        assert!(match_onehot_port_rhs(&rhs3, 8).is_some());
+    }
+
+    #[test]
+    fn parse_indexed_expr_handles_empty_inverted_overflow_and_oob() {
+        // 1. Empty slice => None (no panic)
+        assert!(parse_indexed_expr(&[]).is_none());
+
+        // 2. Inverted slice (hi < lo) => None (no underflow panic)
+        let s0 = sig_expr(0, 8);
+        let inv0 = Expr::Slice {
+            operand: Box::new(s0.clone()),
+            hi: 0,
+            lo: 1,
+        };
+        let valid1 = Expr::Slice {
+            operand: Box::new(s0.clone()),
+            hi: 1,
+            lo: 1,
+        };
+        assert!(parse_indexed_expr(&[&inv0, &valid1]).is_none());
+
+        // 3. Extreme stride offsets => None (no overflow panic)
+        let big = u32::MAX / 2 + 1;
+        let big_sig = sig_expr(0, u32::MAX);
+        let e0 = Expr::Slice {
+            operand: Box::new(big_sig.clone()),
+            hi: 0,
+            lo: 0,
+        };
+        let e1 = Expr::Slice {
+            operand: Box::new(big_sig.clone()),
+            hi: big,
+            lo: big,
+        };
+        let e2 = Expr::Slice {
+            operand: Box::new(big_sig),
+            hi: 0,
+            lo: 0,
+        };
+        assert!(parse_indexed_expr(&[&e0, &e1, &e2]).is_none());
+
+        // 4. Out-of-bounds slices (`hi >= bw0`) => None
+        let narrow = sig_expr(0, 4);
+        let o0 = Expr::Slice {
+            operand: Box::new(narrow.clone()),
+            hi: 2,
+            lo: 2,
+        };
+        let o1 = Expr::Slice {
+            operand: Box::new(narrow.clone()),
+            hi: 3,
+            lo: 3,
+        };
+        let o2 = Expr::Slice {
+            operand: Box::new(narrow),
+            hi: 4,
+            lo: 4,
+        };
+        assert!(parse_indexed_expr(&[&o0, &o1, &o2]).is_none());
+    }
+
+    #[test]
+    fn expr_reads_any_in_covers_all_expr_variants() {
+        let s0 = FlatSigId(0);
+        let s1 = FlatSigId(1);
+        let s2 = FlatSigId(2);
+        let set_s1 = HashSet::from([s1]);
+        let empty = HashSet::new();
+
+        let e_const = Expr::Const(BitConst::from_u64(1, 4));
+        let e_sig0 = sig_expr(s0.0, 4);
+        let e_sig1 = sig_expr(s1.0, 4);
+        let e_unary = Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand: Box::new(e_sig1.clone()),
+            width: 4,
+        };
+        let e_slice = Expr::Slice {
+            operand: Box::new(e_sig1.clone()),
+            hi: 1,
+            lo: 0,
+        };
+        let e_repeat = Expr::Repeat {
+            operand: Box::new(e_sig1.clone()),
+            count: 2,
+            width: 8,
+        };
+        let e_zext = Expr::ZeroExtend {
+            operand: Box::new(e_sig1.clone()),
+            width: 8,
+        };
+        let e_sext = Expr::SignExtend {
+            operand: Box::new(e_sig1.clone()),
+            width: 8,
+        };
+        let e_bin = Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(e_sig0.clone()),
+            rhs: Box::new(e_sig1.clone()),
+            width: 4,
+        };
+        let e_concat = Expr::Concat {
+            parts: vec![e_sig0.clone(), e_sig1.clone()],
+            width: 8,
+        };
+        let e_mux = Expr::Mux {
+            cond: Box::new(bit_slice(s0.0, 4, 0)),
+            then_val: Box::new(e_const.clone()),
+            else_val: Box::new(e_sig1.clone()),
+            width: 4,
+        };
+        let e_select = Expr::Select {
+            index: Box::new(e_sig0),
+            elements: vec![e_const.clone(), e_sig1],
+            default_zero: true,
+            width: 4,
+        };
+
+        assert!(!expr_reads_any_in(&e_unary, &empty));
+        assert!(!expr_reads_any_in(&e_const, &set_s1));
+        assert!(!expr_reads_any_in(&sig_expr(s2.0, 4), &set_s1));
+        assert!(expr_reads_any_in(&e_unary, &set_s1));
+        assert!(expr_reads_any_in(&e_slice, &set_s1));
+        assert!(expr_reads_any_in(&e_repeat, &set_s1));
+        assert!(expr_reads_any_in(&e_zext, &set_s1));
+        assert!(expr_reads_any_in(&e_sext, &set_s1));
+        assert!(expr_reads_any_in(&e_bin, &set_s1));
+        assert!(expr_reads_any_in(&e_concat, &set_s1));
+        assert!(expr_reads_any_in(&e_mux, &set_s1));
+        assert!(expr_reads_any_in(&e_select, &set_s1));
+    }
+
+    #[test]
+    fn match_onehot_bit_assign_run_matches_single_index() {
+        let sig = FlatSigId(0);
+        let en = FlatSigId(1);
+        let idx = FlatSigId(2);
+        let flat = make_flat(vec![
+            make_sig(0, "sig", SignalKind::Reg, 4),
+            make_sig(1, "en", SignalKind::PortInput, 1),
+            make_sig(2, "idx", SignalKind::PortInput, 2),
+        ]);
+        let stmts: Vec<Stmt> = (0..4)
+            .map(|i| Stmt::Assign {
+                lhs: LValue::Slice {
+                    signal: SignalId(sig.0),
+                    lo: i,
+                    width: 1,
+                },
+                rhs: bitand(
+                    sig_expr(en.0, 1),
+                    eq_const(sig_expr(idx.0, 2), u64::from(i), 2),
+                ),
+            })
+            .collect();
+        let wire_defs: WireDefs<'_> = HashMap::new();
+        let matched = match_onehot_bit_assign_run(&stmts, &wire_defs, &flat);
+        assert!(matches!(
+            matched,
+            Some((4, IndexedAction::OneHotBitAssign { count: 4, .. }))
+        ));
     }
 }

@@ -895,3 +895,269 @@ int main() {
         assert!(Command::new(&exe).status().unwrap().success());
     }
 }
+
+#[test]
+fn interactive_batch_mode_rejects_unknown_clock_and_accepts_valid_clock() {
+    let design = elaborate_inline(OPTION_ALU_PIPE_NEO);
+    let cpp = emit_interactive_cpp(&design).expect("emit_interactive_cpp");
+
+    let dir = TempDir::new("interactive_unknown_clk");
+    let cpp_path = dir.0.join("driver.cpp");
+    let bin_path = dir.0.join("driver");
+    let wave_path = dir.0.join("should_not_exist.neowave");
+
+    fs::write(&cpp_path, &cpp).unwrap();
+    compile_cpp(&cpp_path, &bin_path);
+
+    let bad_out = Command::new(&bin_path)
+        .args(["--clock", "nonexistent", "--cycles", "4"])
+        .output()
+        .expect("run unknown clock");
+    assert!(
+        !bad_out.status.success(),
+        "expected non-zero exit status for unknown clock"
+    );
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("unknown clock: nonexistent"),
+        "expected unknown clock error on stderr, got: {stderr}"
+    );
+
+    let bad_zero_out = Command::new(&bin_path)
+        .args([
+            "--clock",
+            "nonexistent",
+            "--cycles",
+            "0",
+            "--reset-cycles",
+            "0",
+            "--wave",
+            wave_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run unknown clock with 0 cycles");
+    assert!(!bad_zero_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_zero_out.stderr).contains("unknown clock: nonexistent"));
+    assert!(
+        !wave_path.exists(),
+        "unknown clock must fail before creating waveform file"
+    );
+
+    let ok_out = Command::new(&bin_path)
+        .args(["--clock", "t_clk", "--cycles", "4"])
+        .output()
+        .expect("run valid clock");
+    assert!(
+        ok_out.status.success(),
+        "expected valid clock t_clk to succeed, stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+}
+
+#[test]
+fn neowave_and_vcd_trace_all_widths_and_reopen_after_close() {
+    let src = r#"
+@top module WideTrace(clk: Clock(reset: sync)) {
+  input in1(Dynamic(clk)): Bits(1);
+  input in8(Dynamic(clk)): Bits(8);
+  input in32(Dynamic(clk)): Bits(32);
+  input in64(Dynamic(clk)): Bits(64);
+  input in100(Dynamic(clk)): Bits(100);
+  input in160(Dynamic(clk)): Bits(160);
+  output out1(Dynamic(clk)): Bits(1);
+  output out8(Dynamic(clk)): Bits(8);
+  output out32(Dynamic(clk)): Bits(32);
+  output out64(Dynamic(clk)): Bits(64);
+  output out100(Dynamic(clk)): Bits(100);
+  output out160(Dynamic(clk)): Bits(160);
+} {
+  let t = Dynamic(clk);
+  reg r1(t): Bits(1) = 0;
+  reg r8(t): Bits(8) = 0;
+  reg r32(t): Bits(32) = 0;
+  reg r64(t): Bits(64) = 0;
+  reg r100(t): Bits(100) = 0;
+  reg r160(t): Bits(160) = 0;
+
+  assign out1 = r1;
+  assign out8 = r8;
+  assign out32 = r32;
+  assign out64 = r64;
+  assign out100 = r100;
+  assign out160 = r160;
+
+  seq clk {
+    r1 = in1;
+    r8 = in8;
+    r32 = in32;
+    r64 = in64;
+    r100 = in100;
+    r160 = in160;
+  }
+}
+"#;
+    let design = elaborate_inline(src);
+    let traced_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("WideTraceSim".to_string()),
+            enable_trace: true,
+        },
+    )
+    .expect("emit_sim traced");
+
+    let dir = TempDir::new("wide_trace_reopen");
+    let hpp_path = dir.0.join("dut.sim.hpp");
+    let main_path = dir.0.join("main.cpp");
+    let bin_path = dir.0.join("runner");
+    let nw1_path = dir.0.join("s1.neowave");
+    let vcd1_path = dir.0.join("s1.vcd");
+    let nw2_path = dir.0.join("s2.neowave");
+    let vcd2_path = dir.0.join("s2.vcd");
+
+    fs::write(&hpp_path, &traced_hpp).unwrap();
+
+    let driver = format!(
+        r#"#include "dut.sim.hpp"
+#include <cassert>
+#include <string>
+
+template <uint32_t W>
+static void check_fmt_reuse(neo_sim::param_t<W> nonzero_val, neo_sim::param_t<W> zero_val) {{
+  std::string hbuf, bbuf;
+  neo_sim::to_hex_into<W>(nonzero_val, hbuf);
+  assert(hbuf == neo_sim::to_hex<W>(nonzero_val));
+  neo_sim::to_bin_into<W>(nonzero_val, bbuf);
+  assert(bbuf == neo_sim::to_bin<W>(nonzero_val));
+
+  // Transition nonzero -> zero -> nonzero reusing the same std::string capacity.
+  neo_sim::to_hex_into<W>(zero_val, hbuf);
+  assert(hbuf == "0");
+  assert(hbuf == neo_sim::to_hex<W>(zero_val));
+  neo_sim::to_bin_into<W>(zero_val, bbuf);
+  assert(bbuf == std::string(W, '0'));
+  assert(bbuf == neo_sim::to_bin<W>(zero_val));
+
+  neo_sim::to_hex_into<W>(nonzero_val, hbuf);
+  assert(hbuf == neo_sim::to_hex<W>(nonzero_val));
+  neo_sim::to_bin_into<W>(nonzero_val, bbuf);
+  assert(bbuf == neo_sim::to_bin<W>(nonzero_val));
+}}
+
+int main() {{
+  check_fmt_reuse<1>(1, 0);
+  check_fmt_reuse<8>(0xA5, 0);
+  check_fmt_reuse<32>(0xDEADBEEFU, 0);
+  check_fmt_reuse<64>(0x0123456789ABCDEFULL, 0);
+  check_fmt_reuse<100>((neo_sim::u128_t(0xABCDEULL) << 64) | neo_sim::u128_t(0x1234567890ABCDEFULL), 0);
+  check_fmt_reuse<160>(neo_sim::BitVec<160>::from_words({{0x1111222233334444ULL, 0x5555666677778888ULL, 0x9999AABBULL}}),
+                       neo_sim::BitVec<160>{{}});
+
+  WideTraceSim sim;
+  sim.step_reset();
+
+  auto set_all = [&](uint8_t v1, uint8_t v8, uint32_t v32, uint64_t v64,
+                     neo_sim::u128_t v100, neo_sim::BitVec<160> v160) {{
+    sim.in1 = v1;
+    sim.in8 = v8;
+    sim.in32 = v32;
+    sim.in64 = v64;
+    sim.in100 = v100;
+    sim.in160 = v160;
+  }};
+
+  assert(sim.open_neowave("{nw1}"));
+  assert(sim.open_vcd("{vcd1}"));
+
+  // Cycle 1: all nonzero across 1, 8, 32, 64, 100, 160 bits
+  set_all(1, 0xA5, 0xCAFEBABEU, 0xFEDCBA9876543210ULL,
+          (neo_sim::u128_t(0x987654321ULL) << 64) | 0x0123456789ABCDEFULL,
+          neo_sim::BitVec<160>::from_words({{0xAAAAAAAABBBBBBBBULL, 0xCCCCCCCCDDDDDDDDULL, 0xEEFFEEFFULL}}));
+  sim.step();
+
+  // Cycle 2: transition back to 0
+  set_all(0, 0, 0, 0, 0, neo_sim::BitVec<160>{{}});
+  sim.step();
+
+  // Cycle 3: top-bit patterns (100-bit bit 99, 160-bit bit 159)
+  set_all(1, 0x80, 0x80000001U, 0x8000000000000001ULL,
+          (neo_sim::u128_t(1) << 99),
+          neo_sim::BitVec<160>::from_words({{1ULL, 0ULL, (1ULL << 31)}}));
+  sim.step();
+
+  sim.close_neowave();
+  sim.close_vcd();
+
+  // Reopen second trace session on same simulator instance (cur_* buffers must be clean!)
+  assert(sim.open_neowave("{nw2}"));
+  assert(sim.open_vcd("{vcd2}"));
+
+  // Cycle 4: transition some to 0, keep others nonzero
+  set_all(0, 0x3C, 0, 0x1122334455667788ULL,
+          neo_sim::u128_t(0),
+          neo_sim::BitVec<160>::from_words({{0ULL, 0x123456789ABCDEF0ULL, 0ULL}}));
+  sim.step();
+
+  // Cycle 5: all zero
+  set_all(0, 0, 0, 0, 0, neo_sim::BitVec<160>{{}});
+  sim.step();
+
+  sim.close_neowave();
+  sim.close_vcd();
+  return 0;
+}}
+"#,
+        nw1 = nw1_path.display(),
+        vcd1 = vcd1_path.display(),
+        nw2 = nw2_path.display(),
+        vcd2 = vcd2_path.display()
+    );
+    fs::write(&main_path, driver).unwrap();
+    let compile = Command::new("c++")
+        .args(["-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror"])
+        .arg(&main_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke c++");
+    assert!(
+        compile.status.success(),
+        "c++ failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run");
+    assert!(run.status.success(), "runner failed");
+
+    let strip_version = |s: &str| -> Vec<String> {
+        s.lines()
+            .filter(|l| !l.starts_with("$version"))
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    for (nw_p, vcd_p, exp_frames) in [(&nw1_path, &vcd1_path, 4), (&nw2_path, &vcd2_path, 3)] {
+        let nw_text = fs::read_to_string(nw_p).expect("read .neowave");
+        let direct_vcd = fs::read_to_string(vcd_p).expect("read .vcd");
+        let (_hdr, frames) = parse_neowave(&nw_text).expect("parse_neowave");
+        assert_eq!(frames.len(), exp_frames);
+        let converted_vcd = neowave_to_vcd(&nw_text).expect("neowave_to_vcd");
+        assert_eq!(strip_version(&converted_vcd), strip_version(&direct_vcd));
+    }
+
+    let nw1_text = fs::read_to_string(&nw1_path).unwrap();
+    let (hdr1, frames1) = parse_neowave(&nw1_text).unwrap();
+    let out160_id = hdr1.signals.iter().find(|s| s.name == "out160").unwrap().id;
+    let out100_id = hdr1.signals.iter().find(|s| s.name == "out100").unwrap().id;
+    assert!(frames1[1].d.iter().any(|(id, v)| *id == out160_id && v == "eeffeeffccccccccddddddddaaaaaaaabbbbbbbb"));
+    assert!(frames1[2].d.iter().any(|(id, v)| *id == out160_id && v == "0"));
+    assert!(frames1[3].d.iter().any(|(id, v)| *id == out160_id && v == "8000000000000000000000000000000000000001"));
+    assert!(frames1[3].d.iter().any(|(id, v)| *id == out100_id && v == "8000000000000000000000000"));
+
+    // Verify reopened session starts with full cycle snapshot (all NUM_TRACED signals present)
+    // and properly captures non-zero -> zero transition on out100.
+    let nw2_text = fs::read_to_string(&nw2_path).unwrap();
+    let (hdr2, frames2) = parse_neowave(&nw2_text).unwrap();
+    assert_eq!(frames2[0].d.len(), hdr2.signals.len());
+    assert!(frames2[1].d.iter().any(|(id, v)| *id == out100_id && v == "0"));
+}

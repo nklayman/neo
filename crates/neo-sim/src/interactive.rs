@@ -218,6 +218,17 @@ std::optional<uint64_t> json_get_u64(const std::string& line, const std::string&
         out.push_str("  return false;\n}\n\n");
     }
 
+    out.push_str("static bool is_valid_clock(const std::string& clk) {\n");
+    if flat.clocks.is_empty() {
+        out.push_str("  (void)clk;\n  return true;\n}\n\n");
+    } else {
+        out.push_str("  if (clk.empty()) return true;\n");
+        for clk in &flat.clocks {
+            let _ = writeln!(out, "  if (clk == \"{}\") return true;", clk.name);
+        }
+        out.push_str("  return false;\n}\n\n");
+    }
+
     let default_clk = flat
         .clocks
         .first()
@@ -446,6 +457,10 @@ int main(int argc, char** argv) {{
     else if (a == "--clock" && i + 1 < argc) clk_name = argv[++i];
   }}
   if (interactive) return run_interactive();
+  if (!is_valid_clock(clk_name)) {{
+    std::fprintf(stderr, "error: unknown clock: %s\n", clk_name.c_str());
+    return 1;
+  }}
 
   {class_name} sim;
   if (!wave_path.empty() && !sim.open_neowave(wave_path.c_str())) {{
@@ -458,10 +473,20 @@ int main(int argc, char** argv) {{
   }}
   bool rst_active = false;
   for (uint64_t i = 0; i < reset_cycles; ++i) {{
-    step_clock(sim, clk_name, true, rst_active);
+    if (!step_clock(sim, clk_name, true, rst_active)) {{
+      std::fprintf(stderr, "error: unknown clock: %s\n", clk_name.c_str());
+      sim.close_neowave();
+      sim.close_vcd();
+      return 1;
+    }}
   }}
   for (uint64_t i = 0; i < cycles; ++i) {{
-    step_clock(sim, clk_name, false, rst_active);
+    if (!step_clock(sim, clk_name, false, rst_active)) {{
+      std::fprintf(stderr, "error: unknown clock: %s\n", clk_name.c_str());
+      sim.close_neowave();
+      sim.close_vcd();
+      return 1;
+    }}
   }}
   sim.close_neowave();
   sim.close_vcd();
@@ -471,4 +496,115 @@ int main(int argc, char** argv) {{
     ));
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_ir::{
+        BitConst, ClockEdge, Expr, HwType, IR_SCHEMA_VERSION, IrAssign, IrModule, IrPort,
+        IrSeqBlock, IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_clocked_design(clock_names: &[&str]) -> IrDesign {
+        let mut ports = Vec::new();
+        let mut signals = Vec::new();
+        let mut seq_blocks = Vec::new();
+        for (idx, &cname) in clock_names.iter().enumerate() {
+            let clk_id = SignalId(idx as u32 * 2);
+            let reg_id = SignalId(idx as u32 * 2 + 1);
+            ports.push(IrPort {
+                signal: clk_id,
+                name: cname.to_string(),
+                dir: PortDir::Input,
+            });
+            signals.push(IrSignal {
+                id: clk_id,
+                name: cname.to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Clock,
+            });
+            signals.push(IrSignal {
+                id: reg_id,
+                name: format!("r_{cname}"),
+                kind: SignalKind::Reg,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            });
+            seq_blocks.push(IrSeqBlock {
+                name: None,
+                clock: clk_id,
+                edge: ClockEdge::Posedge,
+                reset: None,
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: reg_id },
+                    rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                }],
+            });
+        }
+        let out_id = SignalId((clock_names.len() * 2) as u32);
+        ports.push(IrPort {
+            signal: out_id,
+            name: "q".to_string(),
+            dir: PortDir::Output,
+        });
+        signals.push(IrSignal {
+            id: out_id,
+            name: "q".to_string(),
+            kind: SignalKind::PortOutput,
+            width: 1,
+            hw_type: HwType::Bits { width: 1 },
+        });
+        let assigns = vec![IrAssign {
+            lhs: LValue::Whole { signal: out_id },
+            rhs: if clock_names.is_empty() {
+                Expr::Const(BitConst::from_u64(0, 1))
+            } else {
+                Expr::Signal {
+                    id: SignalId(1),
+                    width: 1,
+                }
+            },
+        }];
+
+        IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            modules: vec![IrModule {
+                id: ModuleId(0),
+                name: "Top".to_string(),
+                source_name: "Top".to_string(),
+                is_top: true,
+                ports,
+                interfaces: vec![],
+                signals,
+                instances: vec![],
+                assigns,
+                comb_blocks: vec![],
+                seq_blocks,
+                properties: vec![],
+                implementation: Default::default(),
+            }],
+            top_modules: vec![ModuleId(0)],
+            module_locs: BTreeMap::new(),
+            module_timing: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn emitted_batch_driver_validates_clock_names() {
+        let clocked = make_clocked_design(&["clk_a", "clk_b"]);
+        let cpp = emit_interactive_cpp(&clocked).expect("emit_interactive_cpp");
+        assert!(cpp.contains("static bool is_valid_clock(const std::string& clk)"));
+        assert!(cpp.contains("if (clk == \"clk_a\") return true;"));
+        assert!(cpp.contains("if (clk == \"clk_b\") return true;"));
+        assert!(cpp.contains("if (!is_valid_clock(clk_name))"));
+        assert!(cpp.contains("if (!step_clock(sim, clk_name, true, rst_active))"));
+        assert!(cpp.contains("if (!step_clock(sim, clk_name, false, rst_active))"));
+
+        let clockless = make_clocked_design(&[]);
+        let cpp_comb = emit_interactive_cpp(&clockless).expect("emit_interactive_cpp clockless");
+        assert!(cpp_comb.contains("static bool is_valid_clock(const std::string& clk) {\n  (void)clk;\n  return true;\n}"));
+    }
 }

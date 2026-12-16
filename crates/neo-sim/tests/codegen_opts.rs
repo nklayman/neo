@@ -768,3 +768,654 @@ int main() {
 "#;
     compile_and_run_cpp("non_pow2_sparse_array", &hpp, harness);
 }
+
+#[test]
+fn demoted_or_mask_and_negated_mask_executes_accurately() {
+    let src = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input idx(Dynamic(clk)): Int(2);
+  input a(Dynamic(clk)): Array(Bits(1), 4);
+  input b(Dynamic(clk)): Array(Bits(1), 4);
+  input busy(Dynamic(clk)): Array(Bits(1), 4);
+  input valid(Dynamic(clk)): Array(Bits(1), 4);
+  input clr(Dynamic(clk));
+  output out_si(Dynamic(clk)): Array(Bits(1), 4);
+  output out_bm(Dynamic(clk)): Array(Bits(1), 4);
+} {
+  let t = Dynamic(clk);
+  reg r_si(t): Array(Bits(1), 4) = 0;
+  reg r_bm(t): Array(Bits(1), 4) = 0;
+  assign out_si = r_si;
+  assign out_bm = r_bm;
+
+  for i in 0..4 {
+    seq clk {
+      if clr {
+        r_si[i] = 0;
+        r_bm[i] = 0;
+      } else {
+        if (a[i] || b[i]) && (idx == i.toInt(2)) {
+          r_si[i] = 1;
+        };
+        if (!busy[i]) && valid[i] {
+          r_bm[i] = 1;
+        };
+      };
+    }
+  }
+}
+"#;
+    let hpp = emit_from_neo(src, SimOptions::default());
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim dut;
+  dut.step_reset();
+
+  for (uint8_t idx = 0; idx < 4; ++idx) {
+    for (uint8_t a = 0; a < 16; ++a) {
+      for (uint8_t b = 0; b < 16; ++b) {
+        dut.clr = 1;
+        dut.step();
+        dut.clr = 0;
+        dut.idx = idx;
+        dut.a = a;
+        dut.b = b;
+        dut.busy = a;
+        dut.valid = b;
+        dut.step();
+        uint8_t exp_si = (((a | b) >> idx) & 1u) ? (1u << idx) : 0u;
+        uint8_t exp_bm = static_cast<uint8_t>((~a) & b & 0xFu);
+        if (dut.out_si != exp_si || dut.out_bm != exp_bm) {
+          std::fprintf(stderr,
+                       "mismatch idx=%u a=0x%x b=0x%x: out_si=0x%x/0x%x out_bm=0x%x/0x%x\n",
+                       idx, a, b, dut.out_si, exp_si, dut.out_bm, exp_bm);
+          return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("demoted_or_mask_slot_guards", &hpp, harness);
+}
+
+#[test]
+fn cross_slot_war_waw_and_nba_mask_preserve_hardware_semantics() {
+    let src = r#"
+@top module Top(clk: Clock) {
+  input init_en(Dynamic(clk));
+  input init_val(Dynamic(clk)): Array(Bits(1), 5);
+  input idx(Dynamic(clk)): Int(2);
+  input en(Dynamic(clk)): Array(Bits(1), 4);
+  input mask(Dynamic(clk)): Array(Bits(1), 4);
+  input alloc(Dynamic(clk)): Array(Bits(1), 4);
+  output out_si(Dynamic(clk)): Array(Bits(1), 4);
+  output out_bm1(Dynamic(clk)): Array(Bits(1), 4);
+  output out_bm2(Dynamic(clk)): Array(Bits(1), 4);
+  output out_b(Dynamic(clk)): Array(Bits(1), 4);
+  output out_mask_nba(Dynamic(clk)): Array(Bits(1), 5);
+  output out_valid_same(Dynamic(clk)): Array(Bits(1), 4);
+} {
+  let t = Dynamic(clk);
+  reg sig_si(t): Array(Bits(1), 5) = 0;
+  reg r_out_si(t): Array(Bits(1), 4) = 0;
+
+  reg sig_bm1(t): Array(Bits(1), 5) = 0;
+  reg r_out_bm1(t): Array(Bits(1), 4) = 0;
+
+  reg sig_bm2(t): Array(Bits(1), 5) = 0;
+  reg r_out_bm2(t): Array(Bits(1), 4) = 0;
+
+  reg arr_a(t): Array(Bits(1), 5) = 0;
+  reg arr_b(t): Array(Bits(1), 4) = 0;
+
+  reg mask_nba(t): Array(Bits(1), 5) = 0;
+  reg valid_same(t): Array(Bits(1), 4) = 0;
+
+  assign out_si = r_out_si;
+  assign out_bm1 = r_out_bm1;
+  assign out_bm2 = r_out_bm2;
+  assign out_b = arr_b;
+  assign out_mask_nba = mask_nba;
+  assign out_valid_same = valid_same;
+
+  seq clk {
+    if init_en {
+      for i in 0..4 {
+        sig_si[i] = init_val[i];
+        r_out_si[i] = 0;
+        sig_bm1[i] = init_val[i];
+        r_out_bm1[i] = 0;
+        sig_bm2[i] = init_val[i];
+        r_out_bm2[i] = 0;
+        arr_a[i] = init_val[i];
+        arr_b[i] = 0;
+        mask_nba[i + 1] = init_val[i + 1];
+        valid_same[i] = init_val[i];
+      }
+    } else {
+      for i in 0..4 {
+        // 1. SingleIndex + else WAR
+        if idx == i.toInt(2) {
+          r_out_si[i] = sig_si[i + 1];
+        } else if en[i] {
+          sig_si[i] = 1;
+        };
+
+        // 2a. BitmaskScan + else WAR (StridedSlice)
+        if mask[i] {
+          sig_bm1[i] = 0;
+        } else if en[i] {
+          r_out_bm1[i] = sig_bm1[i + 1];
+        };
+
+        // 2b. BitmaskScan + else WAR (MaskSlice)
+        if mask[i] {
+          sig_bm2[i] = 0;
+        } else if sig_bm2[i + 1] {
+          r_out_bm2[i] = 1;
+        };
+
+        // 3. try_decompose_bitmask_then StridedSlice WAR
+        if mask[i] {
+          arr_a[i] = 0;
+          if en[i] {
+            arr_b[i] = arr_a[i + 1];
+          };
+        };
+
+        // 5a. NBA mask_sig self-shift write
+        if mask_nba[i] {
+          mask_nba[i + 1] = 0;
+        };
+
+        // 5b. Same-slot disjoint
+        if valid_same[i] {
+          valid_same[i] = 0;
+        } else if alloc[i] {
+          valid_same[i] = 1;
+        };
+      }
+    };
+  }
+  seq clk {
+    if init_en {
+      sig_si[4] = init_val[4];
+      sig_bm1[4] = init_val[4];
+      sig_bm2[4] = init_val[4];
+      arr_a[4] = init_val[4];
+      mask_nba[0] = init_val[0];
+    };
+  }
+}
+"#;
+    let hpp = emit_from_neo(src, SimOptions::default());
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim dut;
+
+  // Case 1 & 5b: idx=0, sig_si=0, en=0b1111 -> out_si[0]==0, valid_same==0b1010
+  dut.init_en = 1;
+  dut.init_val = 0b00000;
+  dut.step();
+  dut.init_en = 0;
+  dut.idx = 0;
+  dut.en = 0b1111;
+  dut.mask = 0;
+  dut.alloc = 0b1010;
+  dut.step();
+  if ((dut.out_si & 1u) != 0u) {
+    std::fprintf(stderr, "SingleIndex+else WAR failed: out_si=0x%x\n", dut.out_si);
+    return 1;
+  }
+  if (dut.out_valid_same != 0b1010u) {
+    std::fprintf(stderr, "Same-slot disjoint failed: out_valid_same=0x%x\n", dut.out_valid_same);
+    return 1;
+  }
+
+  // Case 2a & 2b: mask=0b0010, sig=0b0010, en=0b0001 -> out_bm1[0]==1, out_bm2[0]==1
+  dut.init_en = 1;
+  dut.init_val = 0b00010;
+  dut.step();
+  dut.init_en = 0;
+  dut.mask = 0b0010;
+  dut.en = 0b0001;
+  dut.step();
+  if ((dut.out_bm1 & 1u) != 1u || (dut.out_bm2 & 1u) != 1u) {
+    std::fprintf(stderr, "BitmaskScan+else WAR failed: bm1=0x%x bm2=0x%x\n",
+                 dut.out_bm1, dut.out_bm2);
+    return 1;
+  }
+
+  // Case 3: try_decompose_bitmask_then WAR: mask=0b0011, a=0b0010, en=0b0001 -> b[0]==1
+  dut.init_en = 1;
+  dut.init_val = 0b00010;
+  dut.step();
+  dut.init_en = 0;
+  dut.mask = 0b0011;
+  dut.en = 0b0001;
+  dut.step();
+  if ((dut.out_b & 1u) != 1u) {
+    std::fprintf(stderr, "decompose_bitmask_then WAR failed: out_b=0x%x\n", dut.out_b);
+    return 1;
+  }
+
+  // Case 5a: NBA semantics on mask_nba[i] { mask_nba[i+1] = 0; }: 0b0111 -> 0b0001 (NOT 0b0101)
+  dut.init_en = 1;
+  dut.init_val = 0b00111;
+  dut.step();
+  dut.init_en = 0;
+  dut.step();
+  if (dut.out_mask_nba != 0b00001u) {
+    std::fprintf(stderr, "NBA mask_nba failed: got 0x%x expected 0x1\n", dut.out_mask_nba);
+    return 1;
+  }
+
+  return 0;
+}
+"#;
+    compile_and_run_cpp("cross_slot_war_nba", &hpp, harness);
+}
+
+#[test]
+fn cross_slot_waw_ir_sim_preserves_nba_order() {
+    use neo_ir::{
+        BinaryOp, BitConst, ClockEdge, Expr, HwType, IR_SCHEMA_VERSION, IrAssign, IrClockMeta,
+        IrDesign, IrModule, IrModuleTiming, IrPort, IrSeqBlock, IrSignal, IrTiming, LValue,
+        ModuleId, PortDir, SignalId, SignalKind, Stmt,
+    };
+    use std::collections::BTreeMap;
+
+    let clk = SignalId(0);
+    let idx = SignalId(1);
+    let en = SignalId(2);
+    let sig = SignalId(3);
+    let out = SignalId(4);
+
+    let seq_stmts: Vec<Stmt> = (0..4u32)
+        .map(|i| Stmt::If {
+            cond: Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(Expr::Signal { id: idx, width: 2 }),
+                rhs: Box::new(Expr::Const(BitConst::from_u64(u64::from(i), 2))),
+                width: 1,
+            },
+            then_stmts: vec![Stmt::Assign {
+                lhs: LValue::Slice {
+                    signal: sig,
+                    lo: i + 1,
+                    width: 1,
+                },
+                rhs: Expr::Const(BitConst::from_u64(1, 1)),
+            }],
+            else_stmts: vec![Stmt::If {
+                cond: Expr::Slice {
+                    operand: Box::new(Expr::Signal { id: en, width: 4 }),
+                    hi: i,
+                    lo: i,
+                },
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: sig,
+                        lo: i,
+                        width: 1,
+                    },
+                    rhs: Expr::Const(BitConst::zero(1)),
+                }],
+                else_stmts: vec![],
+            }],
+        })
+        .collect();
+
+    let mut sig_timings = BTreeMap::new();
+    let dyn_t = IrTiming::Dynamic {
+        clock: "clk".to_string(),
+    };
+    sig_timings.insert(clk, IrTiming::Constant);
+    sig_timings.insert(idx, dyn_t.clone());
+    sig_timings.insert(en, dyn_t.clone());
+    sig_timings.insert(sig, dyn_t.clone());
+    sig_timings.insert(out, dyn_t);
+
+    let mut module_timing = BTreeMap::new();
+    module_timing.insert(
+        ModuleId(0),
+        IrModuleTiming {
+            signal_timings: sig_timings,
+            instance_bindings: BTreeMap::new(),
+            clocks: vec![IrClockMeta {
+                clock_port: "clk".to_string(),
+                reset_port: None,
+                reset_kind: None,
+                reset_active_low: false,
+            }],
+        },
+    );
+
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![IrModule {
+            id: ModuleId(0),
+            name: "Top".to_string(),
+            source_name: "Top".to_string(),
+            is_top: true,
+            ports: vec![
+                IrPort {
+                    signal: clk,
+                    name: "clk".to_string(),
+                    dir: PortDir::Input,
+                },
+                IrPort {
+                    signal: idx,
+                    name: "idx".to_string(),
+                    dir: PortDir::Input,
+                },
+                IrPort {
+                    signal: en,
+                    name: "en".to_string(),
+                    dir: PortDir::Input,
+                },
+                IrPort {
+                    signal: out,
+                    name: "y".to_string(),
+                    dir: PortDir::Output,
+                },
+            ],
+            interfaces: vec![],
+            signals: vec![
+                IrSignal {
+                    id: clk,
+                    name: "clk".to_string(),
+                    kind: SignalKind::PortInput,
+                    width: 1,
+                    hw_type: HwType::Clock,
+                },
+                IrSignal {
+                    id: idx,
+                    name: "idx".to_string(),
+                    kind: SignalKind::PortInput,
+                    width: 2,
+                    hw_type: HwType::Bits { width: 2 },
+                },
+                IrSignal {
+                    id: en,
+                    name: "en".to_string(),
+                    kind: SignalKind::PortInput,
+                    width: 4,
+                    hw_type: HwType::Bits { width: 4 },
+                },
+                IrSignal {
+                    id: sig,
+                    name: "sig".to_string(),
+                    kind: SignalKind::Reg,
+                    width: 5,
+                    hw_type: HwType::Bits { width: 5 },
+                },
+                IrSignal {
+                    id: out,
+                    name: "y".to_string(),
+                    kind: SignalKind::PortOutput,
+                    width: 5,
+                    hw_type: HwType::Bits { width: 5 },
+                },
+            ],
+            instances: vec![],
+            assigns: vec![IrAssign {
+                lhs: LValue::Whole { signal: out },
+                rhs: Expr::Signal { id: sig, width: 5 },
+            }],
+            comb_blocks: vec![],
+            seq_blocks: vec![IrSeqBlock {
+                name: None,
+                clock: clk,
+                edge: ClockEdge::Posedge,
+                reset: None,
+                stmts: seq_stmts,
+            }],
+            properties: vec![],
+            implementation: Default::default(),
+        }],
+        module_locs: BTreeMap::new(),
+        module_timing,
+    };
+
+    let hpp = emit_sim(&design, &SimOptions::default()).expect("emit_sim");
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdio>
+
+int main() {
+  TopSim dut;
+  dut.idx = 0;
+  dut.en = 0b1111;
+  dut.step();
+  if (((dut.y >> 1) & 1u) != 0u) {
+    std::fprintf(stderr, "Cross-slot WAW failed: y=0x%x (expected bit 1 == 0)\n", dut.y);
+    return 1;
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("cross_slot_waw_ir", &hpp, harness);
+}
+
+#[test]
+fn sparse_comb_loop_unary_widths_and_wide_bitvec_equiv() {
+    let src = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input load(Dynamic(clk));
+  input load_slot(Dynamic(clk)): Int(2);
+  input in_mask(Dynamic(clk)): Bits(4);
+  input in_4(Dynamic(clk)): Bits(4);
+  input in_16(Dynamic(clk)): Bits(16);
+  input in_80(Dynamic(clk)): Bits(80);
+  input in_160(Dynamic(clk)): Bits(160);
+  input in_idx(Dynamic(clk)): Int(2);
+  input in_inv160(Dynamic(clk)): Bits(160);
+  output out_red_and4(Dynamic(clk)): Bits(4);
+  output out_red_xor16(Dynamic(clk)): Bits(4);
+  output out_red_xor80(Dynamic(clk)): Bits(4);
+  output out_dyn_lognot160(Dynamic(clk)): Bits(4);
+  output out_dyn_redor160(Dynamic(clk)): Bits(4);
+  output out_inv_lognot160(Dynamic(clk)): Bits(4);
+  output out_inv_redor160(Dynamic(clk)): Bits(4);
+} {
+  let t = Dynamic(clk);
+  reg mask(t): Bits(4) = 0;
+  reg arr4(t): Array(Bits(4), 4) = 0;
+  reg arr16(t): Array(Bits(16), 4) = 0;
+  reg arr80(t): Array(Bits(80), 4) = 0;
+  reg tbl160(t): Array(Bits(160), 4) = 0;
+  reg idx(t): Array(Int(2), 4) = 0;
+  reg inv160(t): Bits(160) = 0;
+
+  for i in 0..4 {
+    assign out_red_and4{i} = mask{i} && (&arr4[i]);
+    assign out_red_xor16{i} = mask{i} && (^arr16[i]);
+    assign out_red_xor80{i} = mask{i} && (^arr80[i]);
+    assign out_dyn_lognot160{i} = mask{i} && !(tbl160.select(idx[i]));
+    assign out_dyn_redor160{i} = mask{i} && |(tbl160.select(idx[i]));
+    assign out_inv_lognot160{i} = mask{i} && ((!inv160) ^ (&arr4[i]));
+    assign out_inv_redor160{i} = mask{i} && ((|inv160) ^ (^arr16[i]));
+  }
+
+  seq clk {
+    if load {
+      mask = in_mask;
+      inv160 = in_inv160;
+      arr4.write(load_slot, in_4);
+      arr16.write(load_slot, in_16);
+      arr80.write(load_slot, in_80);
+      tbl160.write(load_slot, in_160);
+      idx.write(load_slot, in_idx);
+    };
+  }
+}
+"#;
+
+    let fast_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
+        },
+    );
+    let ref_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+            enable_trace: true,
+        },
+    );
+
+    assert!(
+        fast_hpp.contains("neo_sim::red_and<4>("),
+        "expected red_and<4> in sparse loop:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::red_xor<16>("),
+        "expected red_xor<16> in sparse loop:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::red_xor<80>("),
+        "expected red_xor<80> in sparse loop:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::log_not<160>("),
+        "expected log_not<160> in sparse loop:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::red_or<160>("),
+        "expected red_or<160> in sparse loop:\n{fast_hpp}"
+    );
+
+    let dir = TempDir::new("sparse_comb_unary_widths");
+    fs::write(dir.path().join("Fast.sim.hpp"), &fast_hpp).unwrap();
+    fs::write(dir.path().join("Ref.sim.hpp"), &ref_hpp).unwrap();
+    let main_cpp = dir.path().join("main.cpp");
+    let bin = dir.path().join("test_bin");
+    let harness = r#"
+#include "Fast.sim.hpp"
+#include "Ref.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+static neo_sim::BitVec<160> bv160(uint64_t w0, uint64_t w1, uint64_t w2) {
+  return neo_sim::BitVec<160>::from_words({w0, w1, w2});
+}
+
+int main() {
+  FastSim fast;
+  RefSim ref;
+  fast.step_reset();
+  ref.step_reset();
+
+  auto push = [&](uint8_t mask, uint8_t slot, uint8_t v4, uint16_t v16,
+                  neo_sim::u128_t v80, neo_sim::BitVec<160> v160,
+                  uint8_t idx, neo_sim::BitVec<160> inv160) {
+    fast.load = ref.load = 1;
+    fast.load_slot = ref.load_slot = slot;
+    fast.in_mask = ref.in_mask = mask;
+    fast.in_4 = ref.in_4 = v4;
+    fast.in_16 = ref.in_16 = v16;
+    fast.in_80 = ref.in_80 = v80;
+    fast.in_160 = ref.in_160 = v160;
+    fast.in_idx = ref.in_idx = idx;
+    fast.in_inv160 = ref.in_inv160 = inv160;
+    fast.step();
+    ref.step();
+  };
+
+  // Slot 0: v4 = 4'b0001 (red_and MUST be 0), v16 = 16'h0100 (red_xor MUST be 1),
+  // v80 has bit 70 set (red_xor = 1), tbl160[0] = 0, inv160 has bit 140 set (nonzero!).
+  push(0b0001, 0, 0b0001, 0x0100u, (neo_sim::u128_t(1) << 70),
+       bv160(0, 0, 0), 0, bv160(0, 0, 1ULL << 12));
+
+  // Slot 1: v4 = 4'b1111 (red_and = 1), v16 = 16'h0101 (red_xor = 0),
+  // v80 = bit 79 ^ bit 0 (red_xor = 0), tbl160[1] has bit 150 set (nonzero!).
+  push(0b0011, 1, 0b1111, 0x0101u, (neo_sim::u128_t(1) << 79) | 1ULL,
+       bv160(0, 0, 1ULL << 22), 1, bv160(0, 0, 1ULL << 12));
+
+  // Slot 2: dynamic select points to slot 1 (nonzero!), inv160 becomes 0!
+  push(0b0111, 2, 0b0001, 0x8000u, (neo_sim::u128_t(1) << 64),
+       bv160(0, 0, 0), 1, bv160(0, 0, 0));
+
+  // Slot 3: dynamic select points to slot 0 (zero!), v4 = 4'b1111, v16 = 16'h0003 (even parity = 0).
+  push(0b1111, 3, 0b1111, 0x0003u, (neo_sim::u128_t(1) << 75) | (neo_sim::u128_t(1) << 65),
+       bv160(1, 0, 0), 0, bv160(0, 0, 0));
+
+  // Differential check against RefSim and explicit expectations.
+  // Expected with final mask=0b1111, inv160=0:
+  //   red_and4: slot0(0001)=0, slot1(1111)=1, slot2(0001)=0, slot3(1111)=1 -> 0b1010
+  //   red_xor16: slot0(0100)=1, slot1(0101)=0, slot2(8000)=1, slot3(0003)=0 -> 0b0101
+  //   red_xor80: slot0(1bit)=1, slot1(2bit)=0, slot2(1bit)=1, slot3(2bit)=0 -> 0b0101
+  //   dyn_lognot160: idx=[0,1,1,0] -> tbl160=[0,nz,0,nz] -> [0,nz,nz,0] -> lognot=[1,0,0,1] -> 0b1001
+  //   dyn_redor160: redor=[0,1,1,0] -> 0b0110
+  //   inv_lognot160: (!0 = 1) ^ red_and4 -> 1 ^ 0b1010 = 0b0101
+  //   inv_redor160: (|0 = 0) ^ red_xor16 -> 0 ^ 0b0101 = 0b0101
+  auto check = [&](const char* tag) -> int {
+    if (fast.out_red_and4 != ref.out_red_and4 ||
+        fast.out_red_xor16 != ref.out_red_xor16 ||
+        fast.out_red_xor80 != ref.out_red_xor80 ||
+        fast.out_dyn_lognot160 != ref.out_dyn_lognot160 ||
+        fast.out_dyn_redor160 != ref.out_dyn_redor160 ||
+        fast.out_inv_lognot160 != ref.out_inv_lognot160 ||
+        fast.out_inv_redor160 != ref.out_inv_redor160) {
+      std::fprintf(stderr, "%s: FastSim vs RefSim mismatch\n", tag);
+      return 1;
+    }
+    return 0;
+  };
+
+  if (check("after_slot3")) return 1;
+  if (fast.out_red_and4 != 0b1010u ||
+      fast.out_red_xor16 != 0b0101u ||
+      fast.out_red_xor80 != 0b0101u ||
+      fast.out_dyn_lognot160 != 0b1001u ||
+      fast.out_dyn_redor160 != 0b0110u ||
+      fast.out_inv_lognot160 != 0b0101u ||
+      fast.out_inv_redor160 != 0b0101u) {
+    std::fprintf(stderr, "unexpected outputs: ra4=%u rx16=%u rx80=%u lnd=%u rod=%u lni=%u roi=%u\n",
+                 fast.out_red_and4, fast.out_red_xor16, fast.out_red_xor80,
+                 fast.out_dyn_lognot160, fast.out_dyn_redor160,
+                 fast.out_inv_lognot160, fast.out_inv_redor160);
+    return 1;
+  }
+
+  // Also test nonzero inv160 transition and confirm FastSim == RefSim.
+  push(0b1111, 0, 0b1111, 0x0100u, neo_sim::u128_t(0),
+       bv160(0, 1ULL << 10, 0), 0, bv160(0, 1ULL << 5, 0));
+  if (check("nonzero_inv160")) return 1;
+
+  return 0;
+}
+"#;
+    fs::write(&main_cpp, harness).unwrap();
+    let status = Command::new("c++")
+        .args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(&main_cpp)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("invoke c++");
+    assert!(status.success(), "C++ compilation failed for sparse_comb_unary_widths");
+    let out = Command::new(&bin).output().expect("run test_bin");
+    assert!(
+        out.status.success(),
+        "test binary failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
