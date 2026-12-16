@@ -51,8 +51,6 @@ pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    finished: bool,
 }
 
 /// Thread-safe cooperative & mid-solve cancellation token for [`with_context_cancellable`].
@@ -193,28 +191,33 @@ where
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Reset `finished = false` for this scoped watcher and guarantee notification on exit/panic.
-            if let Ok(mut st) = token.signal.0.lock() {
-                st.finished = false;
+            let finished = AtomicBool::new(false);
+            struct FinishGuard<'a> {
+                signal: &'a (Mutex<CancelState>, Condvar),
+                finished: &'a AtomicBool,
             }
-            struct FinishGuard<'a>(&'a (Mutex<CancelState>, Condvar));
             impl Drop for FinishGuard<'_> {
                 fn drop(&mut self) {
-                    if let Ok(mut st) = self.0.0.lock() {
-                        st.finished = true;
-                        self.0.1.notify_all();
+                    // Hold the mutex while updating `finished` so the watcher cannot
+                    // observe `false` and then enter `wait()` after `notify_all()`.
+                    if let Ok(_guard) = self.signal.0.lock() {
+                        self.finished.store(true, Ordering::Release);
+                        self.signal.1.notify_all();
+                    } else {
+                        self.finished.store(true, Ordering::Release);
                     }
                 }
             }
 
             let handle = raw_ctx.handle();
-            let signal = Arc::clone(&token.signal);
+            let signal = &token.signal;
+            let watcher_finished = &finished;
             std::thread::scope(|scope| {
                 scope.spawn(move || {
                     let Ok(mut st) = signal.0.lock() else {
                         return;
                     };
-                    while !st.cancelled && !st.finished {
+                    while !st.cancelled && !watcher_finished.load(Ordering::Acquire) {
                         st = match signal.1.wait(st) {
                             Ok(guard) => guard,
                             Err(_) => return,
@@ -225,7 +228,10 @@ where
                     }
                 });
 
-                let _finish_guard = FinishGuard(&token.signal);
+                let _finish_guard = FinishGuard {
+                    signal: &token.signal,
+                    finished: &finished,
+                };
                 f(ctx)
             })
         }
@@ -1703,6 +1709,238 @@ mod tests {
             assert_eq!(
                 solver.check_validity(&g2.implies(&missing_last)),
                 Validity::Invalid
+            );
+        });
+    }
+
+    #[test]
+    fn shared_cancel_token_concurrent_and_nested_scopes_stay_interruptible() {
+        fn solve_hard_nia(ctx: &Z3Context) -> CheckResult {
+            let solver = ctx.solver();
+            let x = ctx.fresh_int("x");
+            let y = ctx.fresh_int("y");
+            let two = ctx.int_val(2);
+            let prod = x.mul(&y);
+            let target = ctx.int_val(999_999_937_i64).mul(&ctx.int_val(999_999_929_i64));
+            solver.assert(&x.ge(&two));
+            solver.assert(&y.ge(&two));
+            solver.assert(&prod.eq(&target));
+            solver.check()
+        }
+
+        // 1. Concurrent case: thread A exits fast; thread B's watcher must stay active until cancel().
+        let token = CancelToken::new();
+        let (done_a_tx, done_a_rx) = std::sync::mpsc::channel();
+        let (entered_b_tx, entered_b_rx) = std::sync::mpsc::channel();
+        let (res_b, elapsed_b) = std::thread::scope(|scope| {
+            let token_a = token.clone();
+            let handle_a = scope.spawn(move || {
+                let res = with_context_cancellable(10_000, None, token_a, |ctx| {
+                    ctx.int_val(1).as_i64()
+                });
+                let _ = done_a_tx.send(());
+                res
+            });
+            let token_b = token.clone();
+            let handle_b = scope.spawn(move || {
+                with_context_cancellable(10_000, None, token_b, |ctx| {
+                    let _ = entered_b_tx.send(());
+                    solve_hard_nia(&ctx)
+                })
+            });
+
+            assert_eq!(handle_a.join().unwrap(), Some(1));
+            done_a_rx.recv().unwrap();
+            entered_b_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let cancel_start = std::time::Instant::now();
+            token.cancel();
+            let res_b = handle_b.join().unwrap();
+            (res_b, cancel_start.elapsed())
+        });
+        assert_eq!(res_b, CheckResult::Unknown);
+        assert!(
+            elapsed_b < std::time::Duration::from_secs(3),
+            "concurrent shared token took {elapsed_b:?} after cancel"
+        );
+
+        // 2. Nested case: inner scope exits before outer scope solves; outer watcher must stay active.
+        let nested_token = CancelToken::new();
+        let trigger = nested_token.clone();
+        let (inner_done_tx, inner_done_rx) = std::sync::mpsc::channel();
+        let nested_start = std::time::Instant::now();
+        let outer_res = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                inner_done_rx.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                trigger.cancel();
+            });
+            with_context_cancellable(10_000, None, nested_token.clone(), |ctx| {
+                let inner_res =
+                    with_context_cancellable(10_000, None, nested_token.clone(), |inner_ctx| {
+                        inner_ctx.int_val(42).as_i64()
+                    });
+                assert_eq!(inner_res, Some(42));
+                let _ = inner_done_tx.send(());
+                solve_hard_nia(&ctx)
+            })
+        });
+        let nested_elapsed = nested_start.elapsed();
+        assert_eq!(outer_res, CheckResult::Unknown);
+        assert!(
+            nested_elapsed < std::time::Duration::from_secs(3),
+            "nested shared token took {nested_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn negative_first_factor_in_negated_product_is_parenthesized() {
+        with_default_context(|ctx| {
+            let a = ctx.fresh_int("a");
+            let x = ctx.fresh_int("x");
+            let y = ctx.fresh_int("y");
+            let z = ctx.fresh_int("z");
+            let neg1 = ctx.int_val(-1);
+
+            // Flat 3-ary `Mul` directly exercises `format_mul_factors(..., preceded_by_minus = true)`
+            // regardless of Z3 version's simplifier layout.
+            let flat_neg = IntExpr(z3::ast::Int::mul(&[&neg1.0, &a.0, &y.0]));
+            let flat_sub = IntExpr(z3::ast::Int::add(&[&z.0, &flat_neg.0]));
+
+            // Nested 2-ary `Mul` (produced by Z3 4.8.12's simplifier) exercises recursive
+            // `starts_with_minus` via `format_unary_minus` and `format_negated_magnitude`.
+            let nested_prod = a.mul(&y);
+            let nested_neg = neg1.mul(&nested_prod);
+            let nested_sub = z.add(&nested_neg);
+
+            let neg5 = ctx.int_val(-5);
+            let neg2x = ctx.int_val(-2).mul(&x);
+
+            for (subst_expr, flat_neg_exp, flat_sub_exp, nested_neg_exp, nested_sub_exp) in [
+                (
+                    x.neg(),
+                    "-(-x) * y",
+                    "z - (-x) * y",
+                    "-(-x * y)",
+                    "z - (-x * y)",
+                ),
+                (
+                    neg5,
+                    "-(-5) * y",
+                    "z - (-5) * y",
+                    "-(-5 * y)",
+                    "z - (-5 * y)",
+                ),
+                (
+                    neg2x,
+                    "-(-2 * x) * y",
+                    "z - (-2 * x) * y",
+                    "-(-2 * x * y)",
+                    "z - (-2 * x * y)",
+                ),
+            ] {
+                assert_eq!(
+                    format!("{}", flat_neg.substitute(&[(&a, &subst_expr)])),
+                    flat_neg_exp
+                );
+                assert_eq!(
+                    format!("{}", flat_sub.substitute(&[(&a, &subst_expr)])),
+                    flat_sub_exp
+                );
+                assert_eq!(
+                    format!("{}", nested_neg.substitute(&[(&a, &subst_expr)])),
+                    nested_neg_exp
+                );
+                assert_eq!(
+                    format!("{}", nested_sub.substitute(&[(&a, &subst_expr)])),
+                    nested_sub_exp
+                );
+            }
+
+            let simplified_sub = z
+                .sub(&a.mul(&y))
+                .simplify()
+                .substitute(&[(&a, &x.neg())]);
+            let simplified_str = format!("{simplified_sub}");
+            assert!(
+                !simplified_str.contains("--") && !simplified_str.contains("- -"),
+                "unexpected double-minus in {simplified_str}"
+            );
+        });
+    }
+
+    #[test]
+    fn wide_and_truncates_cleanly_at_max_fmt_chars() {
+        with_default_context(|ctx| {
+            let zero = ctx.int_val(0);
+            let terms: Vec<z3::ast::Bool> = (0..2000)
+                .map(|i| ctx.int_const(&format!("x_{i}")).ge(&zero).0)
+                .collect();
+            let refs: Vec<&z3::ast::Bool> = terms.iter().collect();
+            let wide = BoolExpr(z3::ast::Bool::and(&refs));
+            let formatted = format!("{wide}");
+
+            assert!(formatted.len() > 100, "unexpected short output: {formatted}");
+            assert!(
+                formatted.len() <= 8192 + 3,
+                "output exceeded MAX_FMT_CHARS + 3: {}",
+                formatted.len()
+            );
+            assert!(
+                formatted.ends_with("..."),
+                "expected trailing `...`, got tail: {:?}",
+                &formatted[formatted.len().saturating_sub(32)..]
+            );
+            assert_eq!(
+                formatted.matches("...").count(),
+                1,
+                "expected exactly one `...`, got {}",
+                formatted.matches("...").count()
+            );
+        });
+    }
+
+    #[test]
+    fn depth_limit_fallback_does_not_poison_fmt_memo() {
+        with_default_context(|ctx| {
+            let a = ctx.fresh_int("a");
+            let b = ctx.fresh_int("b");
+            let one = ctx.int_val(1);
+            let shared = a.add(&b);
+
+            let mut deep_branch = shared.clone();
+            for _ in 0..126 {
+                deep_branch = deep_branch.add(&one);
+            }
+            let root = deep_branch.add(&shared);
+            let formatted = format!("{root}");
+
+            let prefix = formatted
+                .strip_suffix(" + a + b")
+                .unwrap_or_else(|| panic!("expected clean `a + b` at end, got: {formatted}"));
+            assert!(
+                prefix.contains('!'),
+                "expected depth-limited left branch to emit raw SMT-LIB2 with `!`, got: {prefix}"
+            );
+        });
+    }
+
+    #[test]
+    fn double_negated_and_inside_or_is_parenthesized() {
+        with_default_context(|ctx| {
+            let a = ctx.fresh_bool("a");
+            let b = ctx.fresh_bool("b");
+            let c = ctx.fresh_bool("c");
+
+            assert_eq!(format!("{}", a.and(&b).not().not().or(&c)), "(a && b) || c");
+            assert_eq!(
+                format!("{}", a.and(&b).not().not().not().not().or(&c)),
+                "(a && b) || c"
+            );
+            assert_eq!(format!("{}", a.and(&b).not().or(&c)), "!(a && b) || c");
+            assert_eq!(
+                format!("{}", a.and(&b).not().not().not().or(&c)),
+                "!(a && b) || c"
             );
         });
     }

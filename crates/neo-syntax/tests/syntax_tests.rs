@@ -928,6 +928,47 @@ fn deep_nesting_returns_clean_error_and_else_if_and_flat_chains_succeed() {
 }
 
 #[test]
+fn deeply_nested_for_loops_return_max_nesting_depth_exceeded() {
+    let deep_for_range = format!(
+        "module M() {{}} {{ {} {} }}",
+        "for i in 0..1 { ".repeat(300),
+        "}".repeat(300)
+    );
+    let res_range = parse_file(FileId(0), &deep_for_range);
+    assert!(
+        res_range
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "max_nesting_depth_exceeded"),
+        "expected max_nesting_depth_exceeded, got {:?}",
+        res_range.diagnostics
+    );
+
+    let deep_for_ident = format!(
+        "module M() {{}} {{ {} {} }}",
+        "for i in r { ".repeat(300),
+        "}".repeat(300)
+    );
+    let res_ident = parse_file(FileId(1), &deep_for_ident);
+    assert!(
+        res_ident
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "max_nesting_depth_exceeded"),
+        "expected max_nesting_depth_exceeded, got {:?}",
+        res_ident.diagnostics
+    );
+    assert!(
+        !res_ident
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unexpected_token"),
+        "expected zero unexpected_token diagnostics, got {:?}",
+        res_ident.diagnostics
+    );
+}
+
+#[test]
 fn unclosed_parens_do_not_cause_quadratic_lookahead() {
     let mut src = String::from("module M() {} {\n");
     for _ in 0..2000 {

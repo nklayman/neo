@@ -96,9 +96,9 @@ fn classify_op(name: &str, arity: usize) -> OpKind {
 pub(crate) fn format_dynamic(root: &Dynamic, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let symbols = SymbolTable::collect(root);
     let mut memo: HashMap<(Dynamic, Prec), String> = HashMap::new();
-    let mut out = String::new();
+    let mut out = FmtBuf::new(MAX_FMT_CHARS);
     format_node(root, Prec::Top, &symbols, &mut memo, 0, &mut out);
-    f.write_str(&out)
+    f.write_str(&out.out)
 }
 
 /// Splits a trailing Z3 fresh-constant suffix (`!<digits>`) from `raw`.
@@ -261,19 +261,53 @@ fn op_kind_of(node: &Dynamic) -> Option<OpKind> {
     Some(classify_op(&name, node.num_children()))
 }
 
+fn is_and_through_double_not(node: &Dynamic) -> bool {
+    match op_kind_of(node) {
+        Some(OpKind::And) => true,
+        Some(OpKind::Not) => {
+            let mut cur = node.clone();
+            for _ in 0..MAX_FMT_DEPTH {
+                if op_kind_of(&cur) != Some(OpKind::Not) {
+                    return op_kind_of(&cur) == Some(OpKind::And);
+                }
+                let Ok([inner]) = <[Dynamic; 1]>::try_from(cur.children()) else {
+                    return false;
+                };
+                if op_kind_of(&inner) != Some(OpKind::Not) {
+                    return false;
+                }
+                let Ok([next]) = <[Dynamic; 1]>::try_from(inner.children()) else {
+                    return false;
+                };
+                cur = next;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn starts_with_minus(node: &Dynamic) -> bool {
-    if let Some((true, _)) = numeral_parts(node) {
-        return true;
-    }
-    if let Some(OpKind::Uminus) = op_kind_of(node) {
-        return true;
-    }
-    if let Some(OpKind::Mul) = op_kind_of(node) {
-        let children = node.children();
-        if let Some(first) = children.first()
-            && let Some((true, _)) = numeral_parts(first)
-        {
+    let mut cur = node.clone();
+    for _ in 0..MAX_FMT_DEPTH {
+        if let Some((true, _)) = numeral_parts(&cur) {
             return true;
+        }
+        match op_kind_of(&cur) {
+            Some(OpKind::Uminus) => {
+                return cur
+                    .children()
+                    .first()
+                    .is_none_or(|inner| !matches!(numeral_parts(inner), Some((true, _))));
+            }
+            Some(OpKind::Mul) => {
+                let mut children = cur.children().into_iter();
+                let Some(first) = children.next() else {
+                    return false;
+                };
+                cur = first;
+            }
+            _ => return false,
         }
     }
     false
@@ -333,21 +367,81 @@ fn extract_negated(node: &Dynamic) -> Option<NegatedTerm> {
 
 type FmtMemo = HashMap<(Dynamic, Prec), String>;
 
+struct FmtBuf {
+    out: String,
+    limit: usize,
+    truncated: bool,
+    hit_depth_limit: bool,
+}
+
+impl FmtBuf {
+    fn new(limit: usize) -> Self {
+        Self {
+            out: String::new(),
+            limit,
+            truncated: false,
+            hit_depth_limit: false,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.out.len())
+    }
+
+    fn mark_truncated(&mut self) {
+        if !self.truncated {
+            self.truncated = true;
+            self.out.push_str("...");
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        if self.truncated {
+            return;
+        }
+        if self.out.len() + ch.len_utf8() > self.limit {
+            self.mark_truncated();
+            return;
+        }
+        self.out.push(ch);
+    }
+
+    fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
+        if self.out.len() + s.len() > self.limit {
+            self.mark_truncated();
+            return;
+        }
+        self.out.push_str(s);
+    }
+}
+
+impl fmt::Write for FmtBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
 fn format_node(
     node: &Dynamic,
     parent_prec: Prec,
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
-    if f.len() >= MAX_FMT_CHARS {
-        if !f.ends_with("...") {
-            f.push_str("...");
-        }
+    if f.truncated {
+        return;
+    }
+    if f.remaining() == 0 {
+        f.mark_truncated();
         return;
     }
     if depth >= MAX_FMT_DEPTH {
+        f.hit_depth_limit = true;
         let _ = write!(f, "{node}");
         return;
     }
@@ -356,24 +450,20 @@ fn format_node(
     if is_compound {
         let key = (node.clone(), parent_prec);
         if let Some(cached) = memo.get(&key) {
-            let remaining = MAX_FMT_CHARS.saturating_sub(f.len());
-            if cached.len() <= remaining {
-                f.push_str(cached);
-            } else {
-                f.push_str("...");
-            }
+            f.push_str(cached);
             return;
         }
-        let mut buf = String::new();
-        format_node_uncached(node, parent_prec, symbols, memo, depth, &mut buf);
-        if buf.len() <= MAX_FMT_CHARS {
-            memo.insert(key, buf.clone());
+        let mut sub = FmtBuf::new(f.remaining());
+        format_node_uncached(node, parent_prec, symbols, memo, depth, &mut sub);
+        if !sub.truncated && !sub.hit_depth_limit {
+            memo.insert(key, sub.out.clone());
         }
-        let remaining = MAX_FMT_CHARS.saturating_sub(f.len());
-        if buf.len() <= remaining {
-            f.push_str(&buf);
-        } else {
-            f.push_str("...");
+        f.out.push_str(&sub.out);
+        if sub.truncated {
+            f.truncated = true;
+        }
+        if sub.hit_depth_limit {
+            f.hit_depth_limit = true;
         }
         return;
     }
@@ -387,7 +477,7 @@ fn format_node_uncached(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     if let Some((is_neg, mag)) = numeral_parts(node) {
         if is_neg {
@@ -448,20 +538,7 @@ fn format_node_uncached(
                 }
                 return;
             }
-            let need_parens = parent_prec > Prec::Unary;
-            if need_parens {
-                f.push('(');
-            }
-            f.push('-');
-            let child_prec = if starts_with_minus(inner) {
-                Prec::Atom
-            } else {
-                Prec::Unary
-            };
-            format_node(inner, child_prec, symbols, memo, depth + 1, f);
-            if need_parens {
-                f.push(')');
-            }
+            format_unary_minus(inner, parent_prec, symbols, memo, depth, f);
         }
 
         OpKind::Add => format_add(&children, parent_prec, symbols, memo, depth, f),
@@ -520,6 +597,9 @@ fn format_node_uncached(
                 f.push('(');
             }
             for (i, child) in children.iter().enumerate() {
+                if f.truncated {
+                    break;
+                }
                 if i > 0 {
                     f.push_str(" && ");
                 }
@@ -536,11 +616,14 @@ fn format_node_uncached(
                 f.push('(');
             }
             for (i, child) in children.iter().enumerate() {
+                if f.truncated {
+                    break;
+                }
                 if i > 0 {
                     f.push_str(" || ");
                 }
                 // In Neo, mixing `&&` and `||` requires parentheses.
-                let child_prec = if op_kind_of(child) == Some(OpKind::And) {
+                let child_prec = if is_and_through_double_not(child) {
                     Prec::Xor
                 } else {
                     Prec::Or
@@ -558,6 +641,9 @@ fn format_node_uncached(
                 f.push('(');
             }
             for (i, child) in children.iter().enumerate() {
+                if f.truncated {
+                    break;
+                }
                 if i > 0 {
                     f.push_str(" ^ ");
                 }
@@ -608,11 +694,14 @@ fn format_call(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     f.push_str(name);
     f.push('(');
     for (i, arg) in args.iter().enumerate() {
+        if f.truncated {
+            break;
+        }
         if i > 0 {
             f.push_str(", ");
         }
@@ -630,7 +719,7 @@ fn format_cmp(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     let need_parens = parent_prec > Prec::Cmp;
     if need_parens {
@@ -653,7 +742,7 @@ fn format_div_or_mod(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     let need_parens = parent_prec > Prec::Mul;
     if need_parens {
@@ -673,7 +762,7 @@ fn format_not(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     if inner.kind() == AstKind::App
         && let Ok(inner_decl) = inner.safe_decl()
@@ -770,13 +859,37 @@ enum OrderedTerm {
     Neg(NegatedTerm),
 }
 
+fn format_unary_minus(
+    inner: &Dynamic,
+    parent_prec: Prec,
+    symbols: &SymbolTable,
+    memo: &mut FmtMemo,
+    depth: usize,
+    f: &mut FmtBuf,
+) {
+    let need_parens = parent_prec > Prec::Unary;
+    if need_parens {
+        f.push('(');
+    }
+    f.push('-');
+    let child_prec = if starts_with_minus(inner) {
+        Prec::Atom
+    } else {
+        Prec::Unary
+    };
+    format_node(inner, child_prec, symbols, memo, depth + 1, f);
+    if need_parens {
+        f.push(')');
+    }
+}
+
 fn format_add(
     children: &[Dynamic],
     parent_prec: Prec,
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     if children.is_empty() {
         f.push('0');
@@ -825,6 +938,9 @@ fn format_add(
         f.push('(');
     }
     for (i, term) in ordered.iter().enumerate() {
+        if f.truncated {
+            break;
+        }
         match (i, term) {
             (0, OrderedTerm::Pos(expr)) => {
                 format_node(expr, Prec::Add, symbols, memo, depth + 1, f);
@@ -854,7 +970,7 @@ fn format_negated_magnitude(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     match neg {
         NegatedTerm::PosNumeral(mag) => f.push_str(mag),
@@ -869,7 +985,7 @@ fn format_negated_magnitude(
             format_node(expr, prec, symbols, memo, depth, f);
         }
         NegatedTerm::ScaledProduct { coeff, factors } => {
-            format_mul_factors(coeff.as_deref(), factors, symbols, memo, depth, f);
+            format_mul_factors(coeff.as_deref(), factors, true, symbols, memo, depth, f);
         }
     }
 }
@@ -880,27 +996,14 @@ fn format_sub(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     if children.is_empty() {
         f.push('0');
         return;
     }
     if children.len() == 1 {
-        let need_parens = parent_prec > Prec::Unary;
-        if need_parens {
-            f.push('(');
-        }
-        f.push('-');
-        let child_prec = if starts_with_minus(&children[0]) {
-            Prec::Atom
-        } else {
-            Prec::Unary
-        };
-        format_node(&children[0], child_prec, symbols, memo, depth + 1, f);
-        if need_parens {
-            f.push(')');
-        }
+        format_unary_minus(&children[0], parent_prec, symbols, memo, depth, f);
         return;
     }
 
@@ -910,6 +1013,9 @@ fn format_sub(
     }
     format_node(&children[0], Prec::Add, symbols, memo, depth + 1, f);
     for rhs in &children[1..] {
+        if f.truncated {
+            break;
+        }
         f.push_str(" - ");
         let rhs_prec = if starts_with_minus(rhs) {
             Prec::Atom
@@ -929,7 +1035,7 @@ fn format_mul(
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     if children.is_empty() {
         f.push('1');
@@ -946,20 +1052,7 @@ fn format_mul(
     {
         let rest = &children[1..];
         if rest.len() == 1 {
-            let need_parens = parent_prec > Prec::Unary;
-            if need_parens {
-                f.push('(');
-            }
-            f.push('-');
-            let child_prec = if starts_with_minus(&rest[0]) {
-                Prec::Atom
-            } else {
-                Prec::Unary
-            };
-            format_node(&rest[0], child_prec, symbols, memo, depth + 1, f);
-            if need_parens {
-                f.push(')');
-            }
+            format_unary_minus(&rest[0], parent_prec, symbols, memo, depth, f);
             return;
         }
         let need_parens = parent_prec > Prec::Mul;
@@ -967,7 +1060,7 @@ fn format_mul(
             f.push('(');
         }
         f.push('-');
-        format_mul_factors(None, rest, symbols, memo, depth + 1, f);
+        format_mul_factors(None, rest, true, symbols, memo, depth + 1, f);
         if need_parens {
             f.push(')');
         }
@@ -978,7 +1071,7 @@ fn format_mul(
     if need_parens {
         f.push('(');
     }
-    format_mul_factors(None, children, symbols, memo, depth + 1, f);
+    format_mul_factors(None, children, false, symbols, memo, depth + 1, f);
     if need_parens {
         f.push(')');
     }
@@ -987,10 +1080,11 @@ fn format_mul(
 fn format_mul_factors(
     coeff: Option<&str>,
     factors: &[Dynamic],
+    preceded_by_minus: bool,
     symbols: &SymbolTable,
     memo: &mut FmtMemo,
     depth: usize,
-    f: &mut String,
+    f: &mut FmtBuf,
 ) {
     let mut emitted = false;
     if let Some(c) = coeff {
@@ -998,13 +1092,16 @@ fn format_mul_factors(
         emitted = true;
     }
     for factor in factors {
+        if f.truncated {
+            break;
+        }
         if emitted {
             f.push_str(" * ");
         }
         // Parenthesize division/modulo inside products because integer `a * (b / c) != (a * b) / c`,
-        // and parenthesize trailing negative factors (`a * (-b)`).
+        // and parenthesize negative factors preceded by `*` or a leading `-` (`a * (-b)`, `-(-b) * c`).
         let is_div_or_mod = matches!(op_kind_of(factor), Some(OpKind::Div | OpKind::Mod));
-        let child_prec = if emitted && starts_with_minus(factor) {
+        let child_prec = if (emitted || preceded_by_minus) && starts_with_minus(factor) {
             Prec::Atom
         } else if is_div_or_mod {
             Prec::Unary

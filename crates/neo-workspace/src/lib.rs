@@ -443,9 +443,14 @@ impl Workspace {
         let file_id = self.source_db.add_file(
             display_name.clone(),
             Some(canon_path.to_path_buf()),
-            text.clone(),
+            text,
         );
-        let parsed = parse_file(file_id, &text);
+        let source_text = &self
+            .source_db
+            .get(file_id)
+            .expect("file was just inserted")
+            .text;
+        let parsed = parse_file(file_id, source_text);
         let interface_hash = compute_interface_hash(&parsed.ast);
         let unit = Arc::new(ParsedUnit {
             file_id,

@@ -88,6 +88,39 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
+fn parse_manifest_path_field(
+    manifest_path: &Path,
+    manifest_dir: &Path,
+    project_table: &toml::Table,
+    key: &str,
+    allow_equal: bool,
+) -> Result<Option<String>, ManifestError> {
+    let Some(val) = project_table.get(key) else {
+        return Ok(None);
+    };
+    let field = format!("project.{key}");
+    let raw = val.as_str().ok_or_else(|| ManifestError::InvalidSchema {
+        path: manifest_path.to_path_buf(),
+        message: format!("`{field}` must be a string"),
+    })?;
+    if raw.trim().is_empty() {
+        return Err(ManifestError::InvalidSchema {
+            path: manifest_path.to_path_buf(),
+            message: format!("`{field}` must not be empty"),
+        });
+    }
+    let lexical = normalize_lexical_path(&manifest_dir.join(raw));
+    validate_manifest_path(
+        manifest_path,
+        manifest_dir,
+        &field,
+        raw,
+        &lexical,
+        allow_equal,
+    )?;
+    Ok(Some(raw.to_string()))
+}
+
 impl ProjectManifest {
     /// Parses a `neo.toml` string, rejecting unknown keys, malformed TOML, and escaping paths.
     pub fn parse(path: &Path, source: &str) -> Result<Self, ManifestError> {
@@ -144,56 +177,10 @@ impl ProjectManifest {
                 }
             }
 
-            if let Some(root_val) = project_table.get("root") {
-                let root_str = root_val
-                    .as_str()
-                    .ok_or_else(|| ManifestError::InvalidSchema {
-                        path: path.to_path_buf(),
-                        message: "`project.root` must be a string".to_string(),
-                    })?;
-                if root_str.trim().is_empty() {
-                    return Err(ManifestError::InvalidSchema {
-                        path: path.to_path_buf(),
-                        message: "`project.root` must not be empty".to_string(),
-                    });
-                }
-                let lexical_root = normalize_lexical_path(&manifest_dir.join(root_str));
-                validate_manifest_path(
-                    path,
-                    &manifest_dir,
-                    "project.root",
-                    root_str,
-                    &lexical_root,
-                    true,
-                )?;
-                manifest.root = Some(root_str.to_string());
-            }
-
-            if let Some(entry_val) = project_table.get("entry") {
-                let entry_str =
-                    entry_val
-                        .as_str()
-                        .ok_or_else(|| ManifestError::InvalidSchema {
-                            path: path.to_path_buf(),
-                            message: "`project.entry` must be a string".to_string(),
-                        })?;
-                if entry_str.trim().is_empty() {
-                    return Err(ManifestError::InvalidSchema {
-                        path: path.to_path_buf(),
-                        message: "`project.entry` must not be empty".to_string(),
-                    });
-                }
-                let lexical_entry = normalize_lexical_path(&manifest_dir.join(entry_str));
-                validate_manifest_path(
-                    path,
-                    &manifest_dir,
-                    "project.entry",
-                    entry_str,
-                    &lexical_entry,
-                    false,
-                )?;
-                manifest.entry = Some(entry_str.to_string());
-            }
+            manifest.root =
+                parse_manifest_path_field(path, &manifest_dir, project_table, "root", true)?;
+            manifest.entry =
+                parse_manifest_path_field(path, &manifest_dir, project_table, "entry", false)?;
         }
 
         Ok(manifest)
@@ -257,98 +244,74 @@ pub fn discover_project(
             .unwrap_or_else(|| normalize_lexical_path(&p))
     };
 
-    if let Some((manifest_dir, manifest_path)) = found_manifest {
-        let text = provider
-            .read_to_string(&manifest_path)
-            .ok_or_else(|| ManifestError::ReadFailed {
-                path: manifest_path.clone(),
-            })?;
-        let manifest = ProjectManifest::parse(&manifest_path, &text)?;
+    let (project_dir, manifest_path, validated_manifest_root, validated_manifest_entry) =
+        if let Some((manifest_dir, manifest_path)) = found_manifest {
+            let text = provider
+                .read_to_string(&manifest_path)
+                .ok_or_else(|| ManifestError::ReadFailed {
+                    path: manifest_path.clone(),
+                })?;
+            let manifest = ProjectManifest::parse(&manifest_path, &text)?;
 
-        // Enforce that resolved `root` and `entry` paths in `neo.toml` stay within `manifest_dir`
-        // (including after canonicalization, to prevent symlink escapes).
-        let validated_manifest_root = match &manifest.root {
-            Some(rel) => {
+            // Enforce that resolved `root` and `entry` paths in `neo.toml` stay within `manifest_dir`
+            // (including after canonicalization, to prevent symlink escapes).
+            let validate_opt = |field: &str,
+                                rel: Option<&str>,
+                                allow_equal: bool|
+             -> Result<Option<PathBuf>, ManifestError> {
+                let Some(rel) = rel else {
+                    return Ok(None);
+                };
                 let resolved = resolve_path(manifest_dir.join(rel));
                 validate_manifest_path(
                     &manifest_path,
                     &manifest_dir,
-                    "project.root",
+                    field,
                     rel,
                     &resolved,
-                    true,
+                    allow_equal,
                 )?;
-                Some(resolved)
-            }
-            None => None,
-        };
-        let validated_manifest_entry = match &manifest.entry {
-            Some(rel) => {
-                let resolved = resolve_path(manifest_dir.join(rel));
-                validate_manifest_path(
-                    &manifest_path,
-                    &manifest_dir,
-                    "project.entry",
-                    rel,
-                    &resolved,
-                    false,
-                )?;
-                Some(resolved)
-            }
-            None => None,
-        };
-
-        let root_dir = if let Some(override_root) = root_override {
-            resolve_path(override_root.to_path_buf())
-        } else if let Some(manifest_root) = validated_manifest_root {
-            manifest_root
+                Ok(Some(resolved))
+            };
+            let validated_root = validate_opt("project.root", manifest.root.as_deref(), true)?;
+            let validated_entry = validate_opt("project.entry", manifest.entry.as_deref(), false)?;
+            (
+                manifest_dir,
+                Some(manifest_path),
+                validated_root,
+                validated_entry,
+            )
         } else {
-            resolve_path(manifest_dir.join("src"))
+            (start_dir, None, None, None)
         };
 
-        let entry_file = if target_is_source_file {
-            Some(resolved_target)
-        } else if let Some(manifest_entry) = validated_manifest_entry {
-            Some(manifest_entry)
-        } else {
-            let default_entry = root_dir.join("main.neo");
-            if provider.exists(&default_entry) && !provider.is_dir(&default_entry) {
-                Some(resolve_path(default_entry))
-            } else {
-                None
-            }
-        };
-
-        Ok(ProjectConfig {
-            project_dir: manifest_dir,
-            manifest_path: Some(manifest_path),
-            root_dir,
-            entry_file,
-        })
+    let root_dir = if let Some(override_root) = root_override {
+        resolve_path(override_root.to_path_buf())
+    } else if let Some(manifest_root) = validated_manifest_root {
+        manifest_root
+    } else if manifest_path.is_some() {
+        resolve_path(project_dir.join("src"))
     } else {
-        let project_dir = start_dir.clone();
-        let root_dir = if let Some(override_root) = root_override {
-            resolve_path(override_root.to_path_buf())
-        } else {
-            start_dir
-        };
+        project_dir.clone()
+    };
 
-        let entry_file = if target_is_source_file {
-            Some(resolved_target)
+    let entry_file = if target_is_source_file {
+        Some(resolved_target)
+    } else if let Some(manifest_entry) = validated_manifest_entry {
+        Some(manifest_entry)
+    } else {
+        let default_entry = root_dir.join("main.neo");
+        if provider.exists(&default_entry) && !provider.is_dir(&default_entry) {
+            Some(resolve_path(default_entry))
         } else {
-            let default_entry = root_dir.join("main.neo");
-            if provider.exists(&default_entry) && !provider.is_dir(&default_entry) {
-                Some(resolve_path(default_entry))
-            } else {
-                None
-            }
-        };
+            None
+        }
+    };
 
-        Ok(ProjectConfig {
-            project_dir,
-            manifest_path: None,
-            root_dir,
-            entry_file,
-        })
-    }
+    Ok(ProjectConfig {
+        project_dir,
+        manifest_path,
+        root_dir,
+        entry_file,
+    })
 }

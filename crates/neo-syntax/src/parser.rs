@@ -93,6 +93,16 @@ impl Parser {
         }
     }
 
+    fn parse_optional_type_annotation(&mut self, stop_at_assign: bool) -> Option<Expr> {
+        if self.take_if_symbol(Symbol::Colon) {
+            let ty = self.parse_expression_opts(false, stop_at_assign, None);
+            self.check_type_expr_completion(&ty);
+            Some(ty)
+        } else {
+            None
+        }
+    }
+
     fn finish_import_completion(&mut self, import_span: Span) {
         if let Some(ref mut probe) = self.completion
             && probe.result.is_none()
@@ -614,6 +624,28 @@ impl Parser {
         }
     }
 
+    fn register_unique_member(
+        &mut self,
+        seen: &mut HashMap<String, Span>,
+        ident: &Ident,
+        noun: &str,
+    ) -> bool {
+        if let Some(&first_span) = seen.get(&ident.name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "duplicate_member",
+                    ident.span,
+                    format!("The {noun} `{}` has already been declared.", ident.name),
+                )
+                .with_related(first_span, "first declared here"),
+            );
+            false
+        } else {
+            seen.insert(ident.name.clone(), ident.span);
+            true
+        }
+    }
+
     fn parse_import_item(&mut self, symbol: Ident) -> ImportItem {
         let mut alias = None;
         if self.take_if_keyword(Keyword::As) {
@@ -763,26 +795,15 @@ impl Parser {
                 };
                 if p.require_operator(Operator::Assign)
                     && let Some((value, value_span)) = p.take_number()
+                    && p.register_unique_member(&mut seen, &vname, "enum value")
                 {
-                    if let Some(&first_span) = seen.get(&vname.name) {
-                        p.diagnostics.push(
-                            Diagnostic::error(
-                                "duplicate_member",
-                                vname.span,
-                                format!("The enum value `{}` has already been declared.", vname.name),
-                            )
-                            .with_related(first_span, "first declared here"),
-                        );
-                    } else {
-                        let span = vname.span.merge(value_span);
-                        seen.insert(vname.name.clone(), vname.span);
-                        variants.push(EnumVariant {
-                            name: vname,
-                            value,
-                            value_span,
-                            span,
-                        });
-                    }
+                    let span = vname.span.merge(value_span);
+                    variants.push(EnumVariant {
+                        name: vname,
+                        value,
+                        value_span,
+                        span,
+                    });
                 }
             });
         }
@@ -834,20 +855,7 @@ impl Parser {
                     None
                 };
                 let vspan = p.span_from(vname.span);
-                if let Some(&first_span) = seen.get(&vname.name) {
-                    p.diagnostics.push(
-                        Diagnostic::error(
-                            "duplicate_member",
-                            vname.span,
-                            format!(
-                                "The union variant `{}` has already been declared.",
-                                vname.name
-                            ),
-                        )
-                        .with_related(first_span, "first declared here"),
-                    );
-                } else {
-                    seen.insert(vname.name.clone(), vname.span);
+                if p.register_unique_member(&mut seen, &vname, "union variant") {
                     variants.push(UnionVariant {
                         name: vname,
                         payload,
@@ -883,31 +891,12 @@ impl Parser {
                 if p.take_if_keyword(Keyword::Get) {
                     let gstart = p.prev_span();
                     let gname = p.take_ident();
-                    let ty = if p.take_if_symbol(Symbol::Colon) {
-                        let ty = p.parse_expression();
-                        p.check_type_expr_completion(&ty);
-                        Some(ty)
-                    } else {
-                        None
-                    };
+                    let ty = p.parse_optional_type_annotation(false);
                     p.require_symbol(Symbol::FatArrow);
                     let body = p.parse_expression();
                     if let Some(gname) = gname {
                         let gspan = p.span_from(gstart);
-                        if let Some(&first_span) = seen.get(&gname.name) {
-                            p.diagnostics.push(
-                                Diagnostic::error(
-                                    "duplicate_member",
-                                    gname.span,
-                                    format!(
-                                        "The struct member `{}` has already been declared.",
-                                        gname.name
-                                    ),
-                                )
-                                .with_related(first_span, "first declared here"),
-                            );
-                        } else {
-                            seen.insert(gname.name.clone(), gname.span);
+                        if p.register_unique_member(&mut seen, &gname, "struct member") {
                             getters.push(StructGetter {
                                 name: gname,
                                 ty,
@@ -922,28 +911,9 @@ impl Parser {
                 let Some(fname) = p.take_ident() else {
                     return;
                 };
-                let ty = if p.take_if_symbol(Symbol::Colon) {
-                    let ty = p.parse_expression();
-                    p.check_type_expr_completion(&ty);
-                    Some(ty)
-                } else {
-                    None
-                };
+                let ty = p.parse_optional_type_annotation(false);
                 let fspan = p.span_from(fname.span);
-                if let Some(&first_span) = seen.get(&fname.name) {
-                    p.diagnostics.push(
-                        Diagnostic::error(
-                            "duplicate_member",
-                            fname.span,
-                            format!(
-                                "The struct member `{}` has already been declared.",
-                                fname.name
-                            ),
-                        )
-                        .with_related(first_span, "first declared here"),
-                    );
-                } else {
-                    seen.insert(fname.name.clone(), fname.span);
+                if p.register_unique_member(&mut seen, &fname, "struct member") {
                     fields.push(StructField {
                         name: fname,
                         ty,
@@ -995,27 +965,14 @@ impl Parser {
                     if !self.require_symbol(Symbol::Semicolon) {
                         self.take_if_symbol(Symbol::Comma);
                     }
-                    if let Some(expr) = expr {
-                        if let Some(&first_span) = seen.get(&lname.name) {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    "duplicate_member",
-                                    lname.span,
-                                    format!(
-                                        "The interface member `{}` has already been declared.",
-                                        lname.name
-                                    ),
-                                )
-                                .with_related(first_span, "first declared here"),
-                            );
-                        } else {
-                            seen.insert(lname.name.clone(), lname.span);
-                            items.push(InterfaceItem::Let {
-                                name: lname,
-                                expr,
-                                span: lspan,
-                            });
-                        }
+                    if let Some(expr) = expr
+                        && self.register_unique_member(&mut seen, &lname, "interface member")
+                    {
+                        items.push(InterfaceItem::Let {
+                            name: lname,
+                            expr,
+                            span: lspan,
+                        });
                     }
                 } else {
                     self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
@@ -1040,31 +997,12 @@ impl Parser {
                 continue;
             };
             let timing = self.parse_timing_expr();
-            let ty = if self.take_if_symbol(Symbol::Colon) {
-                let ty = self.parse_expression();
-                self.check_type_expr_completion(&ty);
-                Some(ty)
-            } else {
-                None
-            };
+            let ty = self.parse_optional_type_annotation(false);
             let fspan = self.span_from(item_start);
             if !self.require_symbol(Symbol::Semicolon) {
                 self.take_if_symbol(Symbol::Comma);
             }
-            if let Some(&first_span) = seen.get(&fname.name) {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "duplicate_member",
-                        fname.span,
-                        format!(
-                            "The interface field `{}` has already been declared.",
-                            fname.name
-                        ),
-                    )
-                    .with_related(first_span, "first declared here"),
-                );
-            } else {
-                seen.insert(fname.name.clone(), fname.span);
+            if self.register_unique_member(&mut seen, &fname, "interface field") {
                 items.push(InterfaceItem::Field(InterfaceField {
                     is_output,
                     name: fname,
@@ -1186,13 +1124,7 @@ impl Parser {
                 }
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
-                let ty = if self.take_if_symbol(Symbol::Colon) {
-                    let ty = self.parse_expression_opts(false, true, None);
-                    self.check_type_expr_completion(&ty);
-                    Some(ty)
-                } else {
-                    None
-                };
+                let ty = self.parse_optional_type_annotation(true);
                 let reg = if is_reg {
                     Some(self.parse_reg_reset())
                 } else {
@@ -1326,17 +1258,57 @@ impl Parser {
     fn parse_keyword_stmt(&mut self) -> Option<Stmt> {
         let start = self.current().span;
         match self.peek_keyword()? {
+            Keyword::For => self.parse_for_stmt(start),
+            kw => self.parse_other_keyword_stmt(kw, start),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_for_stmt(&mut self, start: Span) -> Option<Stmt> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            self.handle_depth_exceeded();
+            return None;
+        }
+        self.advance();
+        let Some(var) = self.take_ident() else {
+            self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
+            return None;
+        };
+        if matches!(&self.current().kind, TokenKind::Ident(s) if s == "in") {
+            self.advance();
+        } else {
+            self.unexpected("`in`");
+        }
+        let iter = self.parse_expression_opts(true, true, None);
+        let body = if self.require_symbol(Symbol::LBrace) {
+            let lbrace = self.prev_span();
+            self.depth += 1;
+            let block = self.parse_block(lbrace);
+            self.depth -= 1;
+            block
+        } else {
+            BlockExpr {
+                stmts: Vec::new(),
+                tail: None,
+                span: self.prev_span(),
+            }
+        };
+        Some(Stmt::For {
+            var,
+            iter,
+            body,
+            span: self.span_from(start),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_other_keyword_stmt(&mut self, kw: Keyword, start: Span) -> Option<Stmt> {
+        match kw {
             Keyword::Logic => {
                 self.advance();
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
-                let ty = if self.take_if_symbol(Symbol::Colon) {
-                    let ty = self.parse_expression_opts(false, true, None);
-                    self.check_type_expr_completion(&ty);
-                    Some(ty)
-                } else {
-                    None
-                };
+                let ty = self.parse_optional_type_annotation(true);
                 let init = if self.take_if_operator(Operator::Assign) {
                     Some(self.parse_expression())
                 } else {
@@ -1355,13 +1327,7 @@ impl Parser {
                 self.advance();
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
-                let ty = if self.take_if_symbol(Symbol::Colon) {
-                    let ty = self.parse_expression_opts(false, true, None);
-                    self.check_type_expr_completion(&ty);
-                    Some(ty)
-                } else {
-                    None
-                };
+                let ty = self.parse_optional_type_annotation(true);
                 let reset = self.parse_reg_reset();
                 self.require_symbol(Symbol::Semicolon);
                 Some(Stmt::RegDecl {
@@ -1449,35 +1415,6 @@ impl Parser {
                 Some(Stmt::Let {
                     name,
                     expr,
-                    span: self.span_from(start),
-                })
-            }
-            Keyword::For => {
-                self.advance();
-                let Some(var) = self.take_ident() else {
-                    self.take_until(&[Symbol::Semicolon, Symbol::RBrace]);
-                    return None;
-                };
-                if matches!(&self.current().kind, TokenKind::Ident(s) if s == "in") {
-                    self.advance();
-                } else {
-                    self.unexpected("`in`");
-                }
-                let iter = self.parse_expression_opts(true, true, None);
-                let body = if self.require_symbol(Symbol::LBrace) {
-                    let lbrace = self.prev_span();
-                    self.parse_block(lbrace)
-                } else {
-                    BlockExpr {
-                        stmts: Vec::new(),
-                        tail: None,
-                        span: self.prev_span(),
-                    }
-                };
-                Some(Stmt::For {
-                    var,
-                    iter,
-                    body,
                     span: self.span_from(start),
                 })
             }
