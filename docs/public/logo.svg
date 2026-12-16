@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="neo-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#065e68" />
+      <stop offset="55%" stop-color="#087680" />
+      <stop offset="100%" stop-color="#0e8d98" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#neo-bg)" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5" />
+  <path d="M6 44 H16 V16.5 L48 47.5 V20 H58" stroke="#ffffff" stroke-width="5.8" stroke-linecap="butt" stroke-linejoin="round" />
+</svg>

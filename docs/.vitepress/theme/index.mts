@@ -1,5 +1,5 @@
 import { defineComponent, h } from 'vue'
-import { useData } from 'vitepress'
+import { useData, withBase } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import NeoPlayground from '../playground/NeoPlayground.vue'
 import DoomCompare from '../doom/DoomCompare.vue'
@@ -13,11 +13,43 @@ const Layout = defineComponent({
     const { frontmatter } = useData()
     return () =>
       h(DefaultTheme.Layout, null, {
-        'home-hero-actions-after': () =>
+        'home-hero-info': () => {
+          const hero = frontmatter.value.hero
+          if (!hero) return null
+          return [
+            h('div', { class: 'neo-hero-brand' }, [
+              h('img', {
+                class: 'neo-hero-logo',
+                src: withBase('/logo.svg'),
+                alt: '',
+                'aria-hidden': 'true',
+                width: 48,
+                height: 48,
+              }),
+              h('h1', { class: 'heading' }, [
+                hero.name ? h('span', { class: 'name clip' }, hero.name) : null,
+                hero.text ? h('span', { class: 'text' }, hero.text) : null,
+              ]),
+            ]),
+            hero.tagline ? h('p', { class: 'tagline' }, hero.tagline) : null,
+          ]
+        },
+        'home-hero-info-after': () =>
           frontmatter.value.heroDetails
             ? h('p', { class: 'neo-hero-details' }, frontmatter.value.heroDetails)
             : null,
         'home-hero-image': () => h(HeroCode),
+        'home-features-before': () => {
+          const header = frontmatter.value.featuresHeader
+          if (!header) return null
+          return h('div', { class: 'neo-features-header' }, [
+            h('div', { class: 'neo-features-header-inner' }, [
+              header.eyebrow ? h('p', { class: 'neo-eyebrow' }, header.eyebrow) : null,
+              header.title ? h('h2', { class: 'neo-features-title' }, header.title) : null,
+              header.lead ? h('p', { class: 'neo-band-lead' }, header.lead) : null,
+            ]),
+          ])
+        },
       })
   },
 })

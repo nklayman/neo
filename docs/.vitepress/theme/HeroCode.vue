@@ -121,8 +121,9 @@ onBeforeUnmount(() => clearTimeout(timer))
   width: 100%;
   overflow: hidden;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--vp-code-block-bg);
+  box-shadow: var(--vp-shadow-3);
   text-align: left;
 }
 
@@ -137,6 +138,7 @@ onBeforeUnmount(() => clearTimeout(timer))
   padding: 0 20px;
   overflow-x: auto;
   border-bottom: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
 }
 
 .tabs button {
@@ -146,6 +148,8 @@ onBeforeUnmount(() => clearTimeout(timer))
   font-size: 14px;
   font-weight: 500;
   color: var(--vp-c-text-2);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
 }
 
 .tabs button:hover {
@@ -255,6 +259,7 @@ onBeforeUnmount(() => clearTimeout(timer))
   gap: 16px;
   padding: 14px 20px;
   border-top: 1px solid var(--vp-c-divider);
+  border-left: 3px solid var(--state);
   background: var(--state-soft);
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
@@ -271,6 +276,17 @@ onBeforeUnmount(() => clearTimeout(timer))
 .diagnostic-title {
   font-weight: 600;
   color: var(--state);
+}
+
+.diagnostic-title::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--state);
+  vertical-align: 1px;
 }
 
 .diagnostic :deep(.diag-note) {
@@ -298,10 +314,13 @@ onBeforeUnmount(() => clearTimeout(timer))
   font-size: 14px;
   font-weight: 500;
   color: var(--vp-c-text-1);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .fix:hover {
   color: var(--state);
+  background: var(--vp-c-bg-soft);
 }
 
 /* Our commentary: body text on the page color */
@@ -321,5 +340,40 @@ onBeforeUnmount(() => clearTimeout(timer))
   font-family: var(--vp-font-family-mono);
   font-size: 0.875em;
   color: var(--vp-code-color);
+}
+
+@media (max-width: 520px) {
+  .tabs {
+    gap: 16px;
+    padding: 0 14px;
+  }
+
+  .source {
+    padding: 14px 16px;
+  }
+
+  .source-inner {
+    font-size: 12px;
+    line-height: 21px;
+  }
+
+  .diagnostic {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 12px 16px;
+    font-size: 12px;
+  }
+
+  .fix {
+    align-self: flex-start;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+
+  .explanation {
+    padding: 12px 16px 14px;
+    font-size: 14px;
+  }
 }
 </style>

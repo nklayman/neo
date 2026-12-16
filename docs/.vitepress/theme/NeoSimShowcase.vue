@@ -258,8 +258,9 @@ function downloadNeoWave() {
 .showcase-card {
   overflow: hidden;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--vp-c-bg);
+  box-shadow: var(--vp-shadow-2);
   font-size: 13px;
   line-height: 1.5;
 }
@@ -280,23 +281,29 @@ function downloadNeoWave() {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0 24px;
+  gap: 6px 20px;
   padding: 0 20px;
   border-bottom: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
 }
 
 /* Same tabs as the hero example */
 .tabs {
   display: flex;
   gap: 24px;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .tab {
+  flex: none;
   padding: 10px 0;
   border-bottom: 2px solid transparent;
   font-size: 14px;
   font-weight: 500;
   color: var(--vp-c-text-2);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
 }
 
 .tab:hover {
@@ -317,6 +324,12 @@ function downloadNeoWave() {
   font-size: 13px;
   font-weight: 500;
   color: var(--vp-c-text-1);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.top-bar .ctrl-btn {
+  margin: 6px 0;
 }
 
 .ctrl-btn:hover {
@@ -496,5 +509,45 @@ function downloadNeoWave() {
 
 .viewer.ready {
   visibility: visible;
+}
+
+@container (max-width: 639px) {
+  .top-bar,
+  .pane-header {
+    padding: 0 14px;
+  }
+
+  .tabs {
+    gap: 16px;
+  }
+
+  .code-scroll {
+    padding: 12px 0;
+    font-size: 12px;
+    line-height: 20px;
+  }
+
+  .code-line {
+    min-height: 20px;
+    padding: 0 14px;
+  }
+
+  .rust-code {
+    padding: 12px 14px;
+  }
+
+  .pane-footer {
+    padding: 10px 14px;
+    font-size: 13px;
+  }
+
+  .panic-output {
+    padding: 10px 14px;
+    font-size: 12px;
+  }
+
+  .viewer {
+    min-height: 380px;
+  }
 }
 </style>

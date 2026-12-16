@@ -6,6 +6,9 @@ import neoDiagSyntax from "./theme/neoDiag.tmLanguage.json"
 export default defineConfig({
   title: "Neo HDL",
   description: "A modern HDL for building hardware you can trust",
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
+  ],
   vite: {
     worker: {
       format: 'es'
@@ -20,6 +23,7 @@ export default defineConfig({
   },
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
+    logo: '/logo.svg',
     search: {
       provider: 'local'
     },
