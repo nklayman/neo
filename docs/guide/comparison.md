@@ -1,24 +1,23 @@
 # Comparison With Other HDLs
 
-Neo borrows ideas from modern software languages, embedded HDLs, and timing-checked HDLs. Here is how it differs from the tools you may already use.
+Neo checks **every valid configuration of a module** before you instantiate it. The compiler verifies bit widths, array bounds, [pipeline timing and clock domains](/language-reference/timing) across the full range of [allowed parameters](/guide/parameterization).
 
 ## Neo vs. SystemVerilog
 
-- **Parameter validation up front**: SystemVerilog `parameter` bugs often only show up when a specific instantiation is elaborated or simulated. Neo checks a parameterized module for every valid parameter value before any instantiation.
-- **Safe, latch-free RTL**: Neo has no `x`/`z` values, allows each signal to be driven only once, requires every branch of a `comb` block to assign the same signals, checks `match`/`case` exhaustiveness, and rejects undriven and partially driven signals.
-- **Cycle timing & clock-domain safety**: Neo tracks signal cycle offsets and clock domains directly in the language, catching pipeline off-by-one bugs and accidental clock-domain crossings at compile time.
-- **Clean interop**: Neo emits readable SystemVerilog with preserved module and signal names, so existing simulation, synthesis, and verification flows work without friction.
+Neo uses **two-state logic**. Every bit is either `0` or `1`. When data might be absent, a [tagged union](/guide/unions) like `Option` carries a valid bit alongside the data. The compiler makes you check that the data is present before you use it.
+
+Neo also rejects incomplete assignments that would infer latches. It emits [synthesizable SystemVerilog](/language-reference/code-generation), so you can keep your existing tools and testbenches.
 
 ## Neo vs. Embedded HDLs (Chisel, ROHD, SpinalHDL)
 
-- **Dedicated syntax and diagnostics**: Embedded HDLs inherit the host language's syntax and type system, and report some errors when the Scala/Dart program compiles and others only when it runs and generates hardware. Neo is a standalone language that reports all errors at once, in your editor, through its language server.
-- **Pre-instantiation validation**: Hardware generators only catch width or wiring bugs for the parameter combinations you actually run. Neo proves widths, bounds, and timing correct for all valid parameters.
-- **Interop**: Neo compiles to SystemVerilog and FIRRTL (for CIRCT), and generates ROHD wrapper stubs, so Neo modules fit into existing Chisel, ROHD, or Verilog flows.
+Chisel and SpinalHDL use Scala to generate hardware. ROHD uses Dart. Neo is a standalone HDL, so its language server can flag wiring errors directly in your editor, even for configurations you've never built.
 
 ## Neo vs. Filament
 
-Neo's cycle timing annotations are inspired by [Filament](https://filamenthdl.com/). Neo applies them in a general-purpose RTL language and adds:
+[Filament](https://filamenthdl.com/) inspired Neo's cycle checks. Neo lets you mix **fixed-latency pipelines and variable-latency control** in the same design. A [ready/valid handshake](/guide/decoupled) can take as long as it needs while the compiler still checks which clock it belongs to.
 
-- Dynamic (`Dynamic(clk)`) timing for handshakes and control signals that aren't tied to a fixed cycle.
-- Explicit clocks and clock-domain tracking, so accidental clock-domain crossings are compile-time errors.
-- Built-in `Decoupled(T, clk)` and `Option(T)` for ready/valid interfaces.
+## Native simulation and testing
+
+Neo compiles hardware [directly to C++20 for simulation](/guide/simulation-and-testing). In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), the native simulator ran **10–49 times as many cycles per second** as Verilator.
+
+Neo also generates Rust types that match your hardware. When a Rust test fails, `neo-test` automatically replays the inputs to capture a waveform.

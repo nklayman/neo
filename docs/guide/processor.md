@@ -48,45 +48,45 @@ Measured on an Intel Core i9-13900 (Linux WSL2, pinned to one core with `taskset
 
 | ROB | Mode | Mcycles/s | ns/cycle | vs Verilator | Build (s) | Build MiB | Run MiB |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 (770 cyc) | unfused | 61.224 | 16.3 | 12.32× | 0.70 | 165.4 | 3.3 |
-| | fused | 60.629 | 16.5 | 12.20× | 0.72 | 165.3 | 3.5 |
-| | batch | 60.781 | 16.5 | 12.23× | 0.72 | 165.3 | 3.5 |
-| | verilator | 4.971 | 201.2 | 1.00× | 5.30 | 306.2 | 4.0 |
-| 8 (721 cyc) | unfused | 53.708 | 18.6 | 16.69× | 0.70 | 165.2 | 3.5 |
-| | fused | 53.243 | 18.8 | 16.54× | 0.71 | 165.3 | 3.5 |
-| | batch | 52.502 | 19.0 | 16.31× | 0.70 | 165.0 | 3.5 |
-| | verilator | 3.218 | 310.7 | 1.00× | 5.67 | 308.2 | 4.0 |
-| 16 (693 cyc) | unfused | 41.109 | 24.3 | 31.61× | 0.79 | 165.0 | 3.3 |
-| | fused | 40.717 | 24.6 | 31.31× | 0.76 | 164.8 | 3.3 |
-| | batch | 40.987 | 24.4 | 31.52× | 0.70 | 164.7 | 3.3 |
-| | verilator | 1.301 | 768.9 | 1.00× | 10.32 | 306.2 | 4.0 |
-| 32 (693 cyc) | unfused | 52.109 | 19.2 | 52.24× | 0.82 | 164.7 | 3.3 |
-| | fused | 51.156 | 19.5 | 51.28× | 0.73 | 164.8 | 3.3 |
-| | batch | 51.445 | 19.4 | 51.57× | 0.75 | 164.6 | 3.3 |
-| | verilator | 0.998 | 1002.5 | 1.00× | 13.91 | 307.8 | 4.2 |
+| 4 (770 cyc) | unfused | 53.972 | 18.5 | 10.60× | 0.73 | 165.9 | 3.3 |
+| | fused | 58.700 | 17.0 | 11.53× | 0.72 | 165.7 | 3.3 |
+| | batch | 56.284 | 17.8 | 11.05× | 0.71 | 165.7 | 3.3 |
+| | verilator | 5.092 | 196.4 | 1.00× | 5.34 | 306.2 | 4.0 |
+| 8 (721 cyc) | unfused | 49.689 | 20.1 | 15.88× | 0.70 | 165.7 | 3.3 |
+| | fused | 47.615 | 21.0 | 15.22× | 0.70 | 165.3 | 3.3 |
+| | batch | 43.839 | 22.8 | 14.01× | 0.71 | 165.2 | 3.3 |
+| | verilator | 3.129 | 319.6 | 1.00× | 5.76 | 307.5 | 4.0 |
+| 16 (693 cyc) | unfused | 45.457 | 22.0 | 28.39× | 0.72 | 165.1 | 3.3 |
+| | fused | 45.929 | 21.8 | 28.68× | 0.71 | 165.4 | 3.3 |
+| | batch | 46.922 | 21.3 | 29.30× | 0.72 | 165.4 | 3.3 |
+| | verilator | 1.601 | 624.5 | 1.00× | 9.78 | 307.9 | 4.0 |
+| 32 (693 cyc) | unfused | 47.162 | 21.2 | 49.19× | 0.72 | 164.9 | 3.3 |
+| | fused | 45.797 | 21.8 | 47.77× | 0.70 | 165.1 | 3.3 |
+| | batch | 46.919 | 21.3 | 48.94× | 0.72 | 165.2 | 3.3 |
+| | verilator | 0.959 | 1043.1 | 1.00× | 13.74 | 306.2 | 4.2 |
 
 **Clang 22.1.8 (`clang++-22`)**
 
 | ROB | Mode | Mcycles/s | ns/cycle | vs Verilator | Build (s) | Build MiB | Run MiB |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 (770 cyc) | unfused | 57.244 | 17.5 | 9.71× | 0.84 | 187.3 | 3.5 |
-| | fused | 55.649 | 18.0 | 9.44× | 0.82 | 187.8 | 3.5 |
-| | batch | 56.871 | 17.6 | 9.65× | 0.80 | 187.5 | 3.5 |
-| | verilator | 5.895 | 169.6 | 1.00× | 4.43 | 213.1 | 4.0 |
-| 8 (721 cyc) | unfused | 49.669 | 20.1 | 14.08× | 0.87 | 187.9 | 3.5 |
-| | fused | 49.978 | 20.0 | 14.16× | 0.91 | 187.6 | 3.5 |
-| | batch | 49.558 | 20.2 | 14.05× | 0.85 | 187.7 | 3.4 |
-| | verilator | 3.528 | 283.4 | 1.00× | 4.73 | 213.5 | 4.0 |
-| 16 (693 cyc) | unfused | 48.254 | 20.7 | 23.51× | 0.81 | 187.7 | 3.2 |
-| | fused | 45.668 | 21.9 | 22.25× | 0.79 | 188.0 | 3.2 |
-| | batch | 47.420 | 21.1 | 23.10× | 0.81 | 188.2 | 3.2 |
-| | verilator | 2.053 | 487.1 | 1.00× | 7.45 | 214.8 | 4.0 |
-| 32 (693 cyc) | unfused | 47.647 | 21.0 | 46.33× | 0.82 | 187.5 | 3.2 |
-| | fused | 47.448 | 21.1 | 46.14× | 0.81 | 187.8 | 3.4 |
-| | batch | 48.749 | 20.5 | 47.40× | 0.82 | 188.0 | 3.4 |
-| | verilator | 1.028 | 972.3 | 1.00× | 9.61 | 213.7 | 4.3 |
+| 4 (770 cyc) | unfused | 59.228 | 16.9 | 10.38× | 0.87 | 187.8 | 3.2 |
+| | fused | 57.052 | 17.5 | 10.00× | 0.87 | 188.0 | 3.2 |
+| | batch | 57.035 | 17.5 | 10.00× | 0.89 | 187.9 | 3.4 |
+| | verilator | 5.706 | 175.3 | 1.00× | 4.65 | 213.5 | 4.0 |
+| 8 (721 cyc) | unfused | 52.837 | 18.9 | 14.70× | 0.84 | 187.8 | 3.2 |
+| | fused | 51.393 | 19.5 | 14.30× | 0.85 | 187.3 | 3.2 |
+| | batch | 52.291 | 19.1 | 14.55× | 0.86 | 187.5 | 3.4 |
+| | verilator | 3.595 | 278.2 | 1.00× | 5.00 | 213.6 | 4.0 |
+| 16 (693 cyc) | unfused | 50.069 | 20.0 | 24.56× | 0.86 | 188.1 | 3.2 |
+| | fused | 49.808 | 20.1 | 24.43× | 0.87 | 188.1 | 3.2 |
+| | batch | 49.188 | 20.3 | 24.12× | 0.85 | 188.0 | 3.4 |
+| | verilator | 2.039 | 490.5 | 1.00× | 7.46 | 213.9 | 4.0 |
+| 32 (693 cyc) | unfused | 46.871 | 21.3 | 46.31× | 0.85 | 187.9 | 3.2 |
+| | fused | 48.265 | 20.7 | 47.69× | 0.86 | 188.3 | 3.4 |
+| | batch | 49.385 | 20.2 | 48.80× | 0.86 | 187.9 | 3.2 |
+| | verilator | 1.012 | 988.1 | 1.00× | 10.01 | 213.5 | 4.3 |
 
-On this core, `neo-sim` compresses the per-slot ROB wakeup and update loops into sparse `std::countr_zero` bit-scans, caches state-only combinational outputs, guards idle issue/dispatch paths, lowers `priorityEncode`/`selectOneHot`/decoded writes to O(1) operations, and unpacks eligible `Array` registers into native `std::array` storage while keeping 1-bit arrays as packed bitmasks. As a result, native throughput stays nearly flat (~41–54 Mcycles/s) and build times stay around 0.7–0.9 s from ROB 8 through ROB 32, scaling from **9.4×–12.3×** faster than Verilator at ROB 4 up to **46.1×–52.2×** faster at ROB 32 with **5.2×–19.2×** shorter build times.
+On this core, `neo-sim` coalesces gated clock domains into coarse `if (en)` blocks, compresses the per-slot ROB wakeup and update loops into sparse `std::countr_zero` bit-scans, caches state-only combinational outputs, sinks idle combinational logic under pre-sequential guards, folds and batches clocked assertions, lowers `priorityEncode`/`selectOneHot`/decoded writes to O(1) operations, and unpacks eligible `Array` registers into native `std::array` storage while keeping 1-bit arrays as packed bitmasks. As a result, native throughput stays nearly flat (~44–53 Mcycles/s) and build times stay around 0.7–0.9 s from ROB 8 through ROB 32, scaling from **10.0×–11.5×** faster than Verilator at ROB 4 up to **46.3×–49.2×** faster at ROB 32 with **5.2×–19.6×** shorter build times.
 
 ## Reusable modules
 

@@ -11,6 +11,8 @@ Because Neo knows every signal's exact hardware type, clock domain, and `SingleC
 `neo-sim` compiles elaborated designs directly into a self-contained C++20 header (`.sim.hpp`) with no external runtime dependencies:
 
 - **Clock-domain separation**: each clock domain has its own independent stepping method (`step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`) with reset logic hoisted out of the steady-state hot path.
+- **Gated clock domain coalescing**: combinational cones, synchronous RAM reads/writes, and sequential updates under a gated clock (`clk.gate(en)`) or shared enable coalesce into a single coarse `if (en)` block, with cold gated domains outlined into `noinline` helpers to keep the main stepping loop compact.
+- **Guard sinking, sparse folding & assertion batching**: pre-sequential enable guards sink idle combinational logic, unpacked array registers and O(1) bitmask/multi-port one-hot lowering compress wide loops, and repetitive per-slot clocked assertions fold or batch under unlikely branches.
 - **Pipeline fusion** combines two or more verified feed-forward stages into a stateless computation and a ring buffer that preserves the original latency. Both `step_batch` and `step_batch_soa` can use this optimization.
 - **Valid-guarded `Option(T)` / tagged-union skipping**: when a fused pipeline's input is a tagged union with a provably side-effect-free empty variant (such as `.Invalid` or `.Idle`), batch stepping skips idle chunks and evaluates sparse lanes selectively.
 - **Cycle-accurate reference mode**: pass `--sim-no-fuse` (or `SimOptions { fuse_pipelines: false, .. }`) to keep every intermediate pipeline register and internal combinational wire visible for debugging and waveform capture.
@@ -42,7 +44,7 @@ seq g {
 }
 ```
 
-The same holds for a cycle-timed pipeline module instantiated on the gated clock, such as `Stages(Dynamic(clk.gate(go)))`. An equivalent `if go { ... }` around the stages fuses too, as long as each stage is written only inside it, with no `else`, and every stage tests the same condition. In either form, `go` must not read the pipeline's own registers. The fused pipeline then advances only on edges where `go` is true. When `go` and the pipeline's inputs come from input ports, `step_batch` and `step_batch_soa` run the stages only for enabled edges, as a vectorizable loop.
+The same holds for a cycle-timed pipeline module instantiated on the gated clock, such as `Stages(Dynamic(clk.gate(go)))`. An equivalent `if go { ... }` around the stages fuses too, as long as each stage is written only inside it, with no `else`, and every stage tests the same condition. In either form, `go` must not read the pipeline's own registers. The fused pipeline then advances only on edges where `go` is true. When `go` and the pipeline's inputs come from input ports, `step_batch` and `step_batch_soa` run the stages only for enabled edges, as a vectorizable loop. Outside feed-forward pipelines, gated clocks also coalesce general combinational logic, synchronous RAM accesses, and sequential updates into a single `if (en)` block so idle subsystems cost only an enable check.
 
 Fast simulation also recognizes packed arrays that unconditionally shift by one element each edge and expose only the final element. Tracing keeps the packed representation. Use `--sim-no-fuse` to inspect all individual registers.
 

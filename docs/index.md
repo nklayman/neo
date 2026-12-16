@@ -203,19 +203,19 @@ error[clock_domain_mismatch]: Cannot read signal in clock domain `fast` inside `
 
 ## Fast native simulation, with typed waveforms
 
-Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at compile time, `neo-sim` compiles designs directly to standalone C++20 headers—separating clock domains, hoisting resets, caching state-only combinational logic, compressing sparse bitmask loops, unpacking array registers, fusing verified feed-forward pipelines, and skipping idle `Option(T)` lanes. Pair it with type-safe Rust tests (`neo-test`) and interactive VS Code waveforms that keep enum names, struct fields, and union variants intact. [Read the simulation and testing guide](/guide/simulation-and-testing).
+Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at compile time, `neo-sim` compiles designs directly to standalone C++20 headers—coalescing gated clock domains, hoisting resets, caching state-only combinational logic, sinking idle logic under runtime guards, folding clocked assertions, compressing sparse bitmask loops, unpacking array registers, fusing verified feed-forward pipelines, and skipping idle `Option(T)` lanes. Pair it with type-safe Rust tests (`neo-test`) and interactive VS Code waveforms that keep enum names, struct fields, and union variants intact. [Read the simulation and testing guide](/guide/simulation-and-testing).
 
 <div class="neo-sim-stats">
 <div class="neo-sim-stat">
-<div class="neo-sim-metric">9×–52× faster</div>
+<div class="neo-sim-metric">10×–49× faster</div>
 
-than Verilator on Neo's out-of-order CPU (4–32 ROB slots, GCC 13 and Clang 22), with **5×–19× shorter build times**.
+than Verilator on Neo's out-of-order CPU (4–32 ROB slots, GCC 13 and Clang 22), with **5×–20× shorter build times**.
 
 </div>
 <div class="neo-sim-stat">
 <div class="neo-sim-metric">Up to 60× faster</div>
 
-on fused pipelines with AVX2 batching and valid-guarded `Option(T)` skipping, while matching Verilator bit-for-bit from cycle 0.
+on fused and gated pipelines with AVX2 batching and valid-guarded `Option(T)` skipping, while matching Verilator bit-for-bit from cycle 0.
 
 </div>
 <div class="neo-sim-stat">
@@ -228,12 +228,13 @@ Record `.neowave` or `.vcd` traces, step forward and backward in VS Code, and vi
 
 | Design | Verilator | `neo-sim` | Speedup | Build speedup |
 | --- | ---: | ---: | ---: | ---: |
-| Out-of-order CPU (8 ROB slots, GCC 13) | 3.22 Mcyc/s | **53.2 Mcyc/s** | **16.5×** | **8.0×** (0.71 s vs 5.67 s) |
-| Out-of-order CPU (16 ROB slots, Clang 22) | 2.05 Mcyc/s | **45.7 Mcyc/s** | **22.3×** | **9.4×** (0.79 s vs 7.45 s) |
-| Out-of-order CPU (32 ROB slots, GCC 13) | 1.00 Mcyc/s | **51.2 Mcyc/s** | **51.3×** | **19.1×** (0.73 s vs 13.91 s) |
-| 2-stage ALU pipeline (`alu_pipeline.neo`) | 30.4 Mcyc/s | **160.7 Mcyc/s** | **5.3×** | **60×** (0.08 s vs 4.52 s) |
-| 8-stage fused pipeline (`OpenLoopVectorized`) | 33.2 Mcyc/s | **1987.3 Mcyc/s** | **59.8×** | **28×** (0.16 s vs 4.45 s) |
-| 16-stage `Option` pipeline (10% bursty) | 30.6 Mcyc/s | **1000.2 Mcyc/s** | **32.7×** | **19.5×** (0.24 s vs 4.66 s) |
+| Out-of-order CPU (8 ROB slots, GCC 13) | 3.13 Mcyc/s | **47.6 Mcyc/s** | **15.2×** | **8.2×** (0.70 s vs 5.76 s) |
+| Out-of-order CPU (16 ROB slots, Clang 22) | 2.04 Mcyc/s | **49.8 Mcyc/s** | **24.4×** | **8.6×** (0.87 s vs 7.46 s) |
+| Out-of-order CPU (32 ROB slots, GCC 13) | 0.96 Mcyc/s | **45.8 Mcyc/s** | **47.8×** | **19.6×** (0.70 s vs 13.74 s) |
+| 2-stage ALU pipeline (`alu_pipeline.neo`) | 29.9 Mcyc/s | **157.3 Mcyc/s** | **5.3×** | **57×** (0.08 s vs 4.59 s) |
+| 8-stage fused pipeline (`OpenLoopVectorized`) | 33.5 Mcyc/s | **2019.2 Mcyc/s** | **60.3×** | **56×** (0.08 s vs 4.58 s) |
+| 8-stage gated pipeline (10% bursty) | 34.0 Mcyc/s | **1702.2 Mcyc/s** | **50.0×** | **58×** (0.08 s vs 4.69 s) |
+| 16-stage `Option` pipeline (10% bursty) | 30.2 Mcyc/s | **1168.5 Mcyc/s** | **38.7×** | **19.4×** (0.25 s vs 4.85 s) |
 
 <div class="neo-sim-footnote">
 
