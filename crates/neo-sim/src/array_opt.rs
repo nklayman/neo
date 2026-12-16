@@ -1,7 +1,7 @@
 //! Sound native array register unpacking for `neo-sim`.
 //!
 //! Recognizes stateful `SignalKind::Reg` signals whose `HwType` is a (possibly nested)
-//! `HwType::Array` with element width `2..=64` bits and verifies that every read and write
+//! `HwType::Array` with element width `2..=1024` bits and verifies that every read and write
 //! across the entire design accesses elements individually (or resets the whole array to a
 //! constant). Eligible registers are emitted as `std::array<storage_t<ElemW>, Count>` instead
 //! of packed `BitVec<N>` / wide integers, turning dynamic ROB/register-file indexing into
@@ -17,7 +17,7 @@ use crate::flatten::{FlatDesign, FlatSigId};
 /// Layout metadata for a stateful register unpacked to `std::array<storage_t<elem_w>, count>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnpackedArrayInfo {
-    /// Width of each flattened leaf element in bits (`2..=64`).
+    /// Width of each flattened leaf element in bits (`2..=1024`).
     pub elem_w: u32,
     /// Total number of flattened elements (`>= 2`).
     pub count: u32,
@@ -36,6 +36,28 @@ fn flatten_array_type(ty: &HwType) -> Option<(u32, u32)> {
             }
         }
         _ => None,
+    }
+}
+
+/// Validates and filters `cands` against every combinational and sequential read/write in `flat`.
+fn filter_valid_array_cands(
+    flat: &FlatDesign,
+    cands: &mut HashMap<FlatSigId, UnpackedArrayInfo>,
+) {
+    if cands.is_empty() {
+        return;
+    }
+    for a in &flat.assigns {
+        check_expr_reads(&a.rhs, cands);
+    }
+    for cb in &flat.comb_blocks {
+        check_stmts_rw(&cb.stmts, cands);
+    }
+    for sb in &flat.seq_blocks {
+        if let Some(ref rst) = sb.reset {
+            check_stmts_rw(&rst.stmts, cands);
+        }
+        check_stmts_rw(&sb.stmts, cands);
     }
 }
 
@@ -61,7 +83,10 @@ pub fn find_unpacked_array_regs(
     }
 
     // 2. Seed candidates from stateful registers whose HwType is an eligible Array.
+    // Record outer-dimension metadata for nested arrays so whole-row copies (e.g. snapshots)
+    // can fall back to unpacking the outer dimension if leaf elements are accessed together.
     let mut cands: HashMap<FlatSigId, UnpackedArrayInfo> = HashMap::new();
+    let mut outer_cands: HashMap<FlatSigId, UnpackedArrayInfo> = HashMap::new();
     for dom in &analyzed.domains {
         for &r in &dom.stateful_regs {
             if forbidden.contains(&r)
@@ -75,7 +100,7 @@ pub fn find_unpacked_array_regs(
                 continue;
             }
             if let Some((elem_w, count)) = flatten_array_type(&fs.hw_type)
-                && (2..=64).contains(&elem_w)
+                && (2..=1024).contains(&elem_w)
                 && count >= 2
                 && elem_w.checked_mul(count) == Some(fs.width)
             {
@@ -88,26 +113,38 @@ pub fn find_unpacked_array_regs(
                     },
                 );
             }
+            if let HwType::Array { element, length } = &fs.hw_type
+                && flatten_array_type(element).is_some()
+            {
+                let outer_w = element.width();
+                let outer_cnt = *length;
+                if (2..=1024).contains(&outer_w)
+                    && outer_cnt >= 2
+                    && outer_w.checked_mul(outer_cnt) == Some(fs.width)
+                {
+                    outer_cands.insert(
+                        r,
+                        UnpackedArrayInfo {
+                            elem_w: outer_w,
+                            count: outer_cnt,
+                            total_w: fs.width,
+                        },
+                    );
+                }
+            }
         }
-    }
-
-    if cands.is_empty() {
-        return cands;
     }
 
     // 3. Disqualify any candidate that has an unsupported read or write anywhere in the design.
-    for a in &flat.assigns {
-        check_expr_reads(&a.rhs, &mut cands);
-    }
-    for cb in &flat.comb_blocks {
-        check_stmts_rw(&cb.stmts, &mut cands);
-    }
-    for sb in &flat.seq_blocks {
-        if let Some(ref rst) = sb.reset {
-            check_stmts_rw(&rst.stmts, &mut cands);
-        }
-        check_stmts_rw(&sb.stmts, &mut cands);
-    }
+    filter_valid_array_cands(flat, &mut cands);
+
+    // 4. Retry nested arrays that failed leaf-level checks at their outer dimension only.
+    let mut fallback_cands: HashMap<FlatSigId, UnpackedArrayInfo> = outer_cands
+        .into_iter()
+        .filter(|(sig, _)| !cands.contains_key(sig))
+        .collect();
+    filter_valid_array_cands(flat, &mut fallback_cands);
+    cands.extend(fallback_cands);
 
     cands
 }

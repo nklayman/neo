@@ -1491,55 +1491,127 @@ fn reorder_seq_stmts_to_reduce_shadows(
     stateful_set: &HashSet<FlatSigId>,
 ) {
     let n = stmts.len();
-    if !(2..=512).contains(&n) {
+    if !(2..=16384).contains(&n) {
         return;
     }
 
-    let mut stmt_writes: Vec<Vec<(FlatSigId, u32, u32)>> = Vec::with_capacity(n);
-    let mut stmt_reads: Vec<Vec<(FlatSigId, u32, u32)>> = Vec::with_capacity(n);
-    for s in stmts.iter() {
-        let mut ws = Vec::new();
-        let mut rs = Vec::new();
+    let canonicalize_intervals = |ivs: &mut Vec<(FlatSigId, u32, u32)>| {
+        if ivs.len() <= 1 {
+            return;
+        }
+        ivs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut out_len = 0usize;
+        for idx in 0..ivs.len() {
+            let cur = ivs[idx];
+            if out_len > 0 && ivs[out_len - 1].0 == cur.0 && cur.1 <= ivs[out_len - 1].2 {
+                ivs[out_len - 1].2 = ivs[out_len - 1].2.max(cur.2);
+            } else {
+                ivs[out_len] = cur;
+                out_len += 1;
+            }
+        }
+        ivs.truncate(out_len);
+    };
+
+    type StmtIntervalsBySig = HashMap<FlatSigId, Vec<(usize, Vec<(u32, u32)>)>>;
+    let mut writers_by_sig: StmtIntervalsBySig = HashMap::new();
+    let mut readers_by_sig: StmtIntervalsBySig = HashMap::new();
+    let mut ws = Vec::new();
+    let mut rs = Vec::new();
+    let push_grouped = |ivs: &[(FlatSigId, u32, u32)],
+                        i: usize,
+                        by_sig: &mut StmtIntervalsBySig| {
+        let mut start = 0usize;
+        while start < ivs.len() {
+            let sig = ivs[start].0;
+            let mut end = start + 1;
+            while end < ivs.len() && ivs[end].0 == sig {
+                end += 1;
+            }
+            let ranges = ivs[start..end].iter().map(|&(_, lo, hi)| (lo, hi)).collect();
+            by_sig.entry(sig).or_default().push((i, ranges));
+            start = end;
+        }
+    };
+    for (i, s) in stmts.iter().enumerate() {
+        ws.clear();
+        rs.clear();
         collect_stmt_comb_io(std::slice::from_ref(s), flat, &mut ws, &mut rs);
         ws.retain(|(sig, _, _)| stateful_set.contains(sig));
         rs.retain(|(sig, _, _)| stateful_set.contains(sig));
-        stmt_writes.push(ws);
-        stmt_reads.push(rs);
+        canonicalize_intervals(&mut ws);
+        canonicalize_intervals(&mut rs);
+        push_grouped(&ws, i, &mut writers_by_sig);
+        push_grouped(&rs, i, &mut readers_by_sig);
     }
 
-    let intervals_overlap = |a: &[(FlatSigId, u32, u32)], b: &[(FlatSigId, u32, u32)]| -> bool {
-        for &(sa, la, ha) in a {
-            for &(sb, lb, hb) in b {
-                if sa == sb && la < hb && lb < ha {
+    let ranges_overlap = |a: &[(u32, u32)], b: &[(u32, u32)]| -> bool {
+        for &(la, ha) in a {
+            for &(lb, hb) in b {
+                if la < hb && lb < ha {
                     return true;
                 }
             }
         }
         false
     };
+    let ranges_subsume = |outer: &[(u32, u32)], inner: &[(u32, u32)]| -> bool {
+        inner
+            .iter()
+            .all(|&(li, hi)| outer.iter().any(|&(lo, ho)| lo <= li && ho >= hi))
+    };
 
     // Hard WAW edges: if i < j write overlapping bits of the same reg, i must precede j.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if intervals_overlap(&stmt_writes[i], &stmt_writes[j]) {
-                adj[i].push(j);
+    for wlist in writers_by_sig.values() {
+        for a in 0..wlist.len() {
+            let (ia, ra) = &wlist[a];
+            for (ib, rb) in &wlist[(a + 1)..] {
+                if ranges_overlap(ra, rb) {
+                    adj[*ia].push(*ib);
+                    // Any subsequent write overlapping `ra` also overlaps `rb`, so
+                    // transitive reachability via ib ->* ic already enforces ia < ic.
+                    if ranges_subsume(rb, ra) {
+                        break;
+                    }
+                }
             }
         }
     }
+    for edges in &mut adj {
+        if edges.len() > 1 {
+            edges.sort_unstable();
+            edges.dedup();
+        }
+    }
 
-    // Check if `dst` is reachable from `src` in `adj`.
-    let is_reachable = |adj: &[Vec<usize>], src: usize, dst: usize| -> bool {
-        let mut vis = vec![false; n];
-        let mut stack = vec![src];
-        vis[src] = true;
+    // Check if `dst` is reachable from `src` in `adj` using a reusable timestamp array.
+    let mut vis = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut stack = Vec::new();
+    let is_reachable = |adj: &[Vec<usize>],
+                        vis: &mut [u32],
+                        stamp: &mut u32,
+                        stack: &mut Vec<usize>,
+                        src: usize,
+                        dst: usize|
+     -> bool {
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            vis.fill(0);
+            *stamp = 1;
+        }
+        let s = *stamp;
+        stack.clear();
+        stack.push(src);
+        vis[src] = s;
         while let Some(u) = stack.pop() {
             if u == dst {
                 return true;
             }
             for &v in &adj[u] {
-                if !vis[v] {
-                    vis[v] = true;
+                if vis[v] != s {
+                    vis[v] = s;
                     stack.push(v);
                 }
             }
@@ -1547,31 +1619,35 @@ fn reorder_seq_stmts_to_reduce_shadows(
         false
     };
 
-    // Soft WAR edges: if i < j, i writes bits that j reads (and j doesn't reach i), prefer j before i.
-    // Process wider written registers first so wide BitVec shadows get priority.
-    let mut war_pairs: Vec<(u32, usize, usize)> = Vec::new();
-    for (i, writes_i) in stmt_writes.iter().enumerate() {
-        for (j, reads_j) in stmt_reads.iter().enumerate().skip(i + 1) {
-            let mut max_w = 0u32;
-            for &(sw, lw, hw) in writes_i {
-                for &(sr, lr, hr) in reads_j {
-                    if sw == sr && lw < hr && lr < hw {
-                        max_w = max_w.max(flat.signal(sw).width);
-                    }
+    // Soft WAR edges: if statement i writes bits that statement j reads (for any i != j,
+    // including preserving pre-existing j < i ordering), weight j -> i by total overlapping
+    // register width so wide BitVec/array shadows beat narrow scalar shadows.
+    let mut war_map: HashMap<(usize, usize), u64> = HashMap::new();
+    for (sig, wlist) in &writers_by_sig {
+        let Some(rlist) = readers_by_sig.get(sig) else {
+            continue;
+        };
+        let sig_w = flat.signal(*sig).width as u64;
+        for (i, w_ivs) in wlist {
+            for (j, r_ivs) in rlist {
+                if i != j && ranges_overlap(w_ivs, r_ivs) {
+                    *war_map.entry((*i, *j)).or_insert(0) += sig_w;
                 }
-            }
-            if max_w > 0 {
-                war_pairs.push((max_w, i, j));
             }
         }
     }
-    if war_pairs.is_empty() {
+    if war_map.is_empty() {
         return;
     }
-    war_pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut war_pairs: Vec<(u64, usize, usize)> = war_map
+        .into_iter()
+        .map(|((i, j), w)| (w, i, j))
+        .collect();
+    war_pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    war_pairs.truncate(20_000);
     for (_, i, j) in war_pairs {
         // Add soft edge j -> i iff i cannot reach j (would form a cycle).
-        if !is_reachable(&adj, i, j) && !adj[j].contains(&i) {
+        if !adj[j].contains(&i) && !is_reachable(&adj, &mut vis, &mut stamp, &mut stack, i, j) {
             adj[j].push(i);
         }
     }
@@ -1605,7 +1681,7 @@ fn reorder_seq_stmts_to_reduce_shadows(
 /// Bit-accurate NBA shadow hazard detector across sequential statements.
 /// Tracks written bit intervals along mutually exclusive `if`/`case` branches independently
 /// and marks a stateful register for snapshotting only if a read overlaps an earlier write.
-fn collect_seq_shadow_needs(
+pub(crate) fn collect_seq_shadow_needs(
     stmts: &[Stmt],
     written: &mut HashMap<FlatSigId, Vec<(u32, u32)>>,
     shadowed: &mut HashSet<FlatSigId>,

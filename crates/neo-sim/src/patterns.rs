@@ -59,7 +59,7 @@ pub struct SelectOneHotMatch {
 
 /// Matches an `Expr::Select` whose elements are uniformly strided slices of one signal.
 pub fn match_strided_select(elements: &[Expr], elem_w: u32) -> Option<StridedSelect> {
-    if elements.len() < 2 || elem_w == 0 || elem_w > 64 {
+    if elements.len() < 2 || elem_w == 0 || elem_w > 1024 {
         return None;
     }
     let (sig0, base_w, lo0) = extract_signal_slice(&elements[0], elem_w)?;
@@ -261,7 +261,7 @@ pub fn match_select_onehot(expr: &Expr) -> Option<SelectOneHotMatch> {
         return None;
     };
     let elem_w = *width;
-    if elem_w == 0 || elem_w > 64 {
+    if elem_w == 0 || elem_w > 1024 {
         return None;
     }
     let mut leaves: Vec<&Expr> = Vec::new();
@@ -288,7 +288,7 @@ pub fn match_select_onehot(expr: &Expr) -> Option<SelectOneHotMatch> {
         let Expr::Const(ec) = else_val.as_ref() else {
             return None;
         };
-        if ec.as_u128() != Some(0) {
+        if ec.bits.bytes().any(|b| b != b'0') {
             return None;
         }
         let (msig, mw, mbit) = extract_signal_slice(cond, 1)?;
@@ -476,7 +476,7 @@ pub fn match_decoded_slice_writes(
         return None;
     }
     let (idx0, k0, sig0, lo0, w0, rhs0) = extract_eq_slice_write(&stmts[0])?;
-    if k0 != 0 || w0 == 0 || w0 > 64 || expr_reads_sig(rhs0, SignalId(sig0.0)) {
+    if k0 != 0 || w0 == 0 || w0 > 1024 || expr_reads_sig(rhs0, SignalId(sig0.0)) {
         return None;
     }
     let (idx1, k1, sig1, lo1, w1, rhs1) = extract_eq_slice_write(&stmts[1])?;

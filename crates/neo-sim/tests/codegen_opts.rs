@@ -711,3 +711,60 @@ int main() {
 "#;
     compile_and_run_cpp("fused_run_uncached_state_wire", &hpp, harness);
 }
+
+#[test]
+fn non_pow2_sparse_array_select_does_not_mask_index() {
+    let src = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input we(Dynamic(clk));
+  input widx(Dynamic(clk)): Int(3);
+  input wval(Dynamic(clk)): Int(8);
+  input target(Dynamic(clk)): Int(8);
+  output hits(Dynamic(clk)): Bits(6);
+} {
+  let t = Dynamic(clk);
+  reg active(t): Bits(6) = 0;
+  reg vals(t): Array(Int(8), 6) = 0;
+  for i in 0..6 {
+    assign hits{i} = active{i} && (vals[i] == target);
+  }
+  seq clk {
+    if we && (widx < 6#3) {
+      active = active | widx.oneHot(6);
+      vals.write(widx, wval);
+    };
+  }
+}
+"#;
+    let hpp = emit_from_neo(src, SimOptions::default());
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim sim;
+  sim.step_reset();
+  for (uint8_t i = 0; i < 6; ++i) {
+    sim.we = 1;
+    sim.widx = i;
+    sim.wval = static_cast<uint8_t>((i + 1) * 10);
+    sim.target = 0;
+    sim.step();
+  }
+  sim.we = 0;
+  for (uint8_t i = 0; i < 6; ++i) {
+    sim.target = static_cast<uint8_t>((i + 1) * 10);
+    sim.eval_comb();
+    const uint8_t expected = static_cast<uint8_t>(1u << i);
+    if (sim.hits != expected) {
+      std::fprintf(stderr, "slot %u target %u: expected hits=0x%02x, got 0x%02x\n",
+                   i, sim.target, expected, sim.hits);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("non_pow2_sparse_array", &hpp, harness);
+}

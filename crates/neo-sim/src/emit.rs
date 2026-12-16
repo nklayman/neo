@@ -1,6 +1,6 @@
 //! C++20 simulator code generator exploiting Neo's clock domains and verified pipelines.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use neo_ir::{
@@ -10,12 +10,14 @@ use neo_ir::{
 use crate::SimError;
 use crate::analysis::{
     AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
-    PipelineIsland, collect_expr_sigs, collect_stmt_sig_io,
+    PipelineIsland, collect_expr_sigs, collect_seq_shadow_needs, collect_stmt_sig_io,
 };
 use crate::array_opt::{UnpackedArrayInfo, find_unpacked_array_regs};
 use crate::comb_opt::{
-    CaseSinkPlan, CombIdxExpr, SparseCombLoop, find_case_sinks, find_sparse_comb_loops,
-    plan_pre_seq_guards,
+    CaseSinkPlan, CombIdxExpr, PreSeqGuardPlan, SchedItem, SparseCombLoop,
+    collect_comb_idx_expr_sigs, collect_comb_node_read_sigs, collect_comb_node_written,
+    collect_positive_guard_sigs, find_case_sinks, find_sparse_comb_loops, plan_pre_seq_guards,
+    schedule_comb_nodes_by_guard, schedule_items_by_guard,
 };
 use crate::flatten::{FlatClock, FlatDesign, FlatMemory, FlatPort, FlatSigId};
 use crate::patterns::{
@@ -23,8 +25,11 @@ use crate::patterns::{
     match_priority_encode, match_select_onehot, match_strided_select,
 };
 use crate::seq_opt::{
-    IndexedAction, IndexedExpr, IndexedGuard, IndexedStmt, WireDefs, collect_action_written_sigs,
-    collect_safe_wire_defs, match_indexed_seq_run, optimize_seq_stmts,
+    IndexedAction, IndexedExpr, IndexedGuard, IndexedStmt, MultiPortOneHotMatrix, OrMaskTerm,
+    WireDefs, collect_action_written_sigs, collect_bitor_cond_leaves_with_wires,
+    collect_indexed_action_extra_shadows, collect_safe_wire_defs, collect_seq_emitted_reads,
+    match_indexed_seq_run, match_multiport_onehot_matrix, optimize_seq_stmts, parse_indexed_expr,
+    parse_indexed_guard, parse_or_mask_terms,
 };
 use crate::trace;
 
@@ -69,6 +74,33 @@ pub fn emit_cpp(
 enum IndexedSkip {
     Single { hit: String, idx: String },
     Mask(String),
+    AllowMask(String),
+}
+
+enum FoldedAssertionGroup {
+    MultiPortPopcountLte1 {
+        message: String,
+        disabled_on_reset: bool,
+        matrix: MultiPortOneHotMatrix,
+        count: u32,
+    },
+    SingleIndexCombBlockAssert {
+        message: String,
+        disabled_on_reset: bool,
+        count: u32,
+        skip_invs: Vec<Expr>,
+        skip_terms: Vec<OrMaskTerm>,
+        idx_expr: Expr,
+        inv_guards: Vec<Expr>,
+        slot_guards: Vec<IndexedExpr>,
+        body: IndexedExpr,
+    },
+}
+
+#[derive(Default)]
+struct FoldedAssertionPlan {
+    folded_predicates: HashSet<FlatSigId>,
+    groups: Vec<FoldedAssertionGroup>,
 }
 
 enum ReadScope<'a> {
@@ -84,6 +116,42 @@ enum ReadScope<'a> {
     PureLocal {
         locals: &'a HashMap<FlatSigId, String>,
     },
+}
+
+struct GatedGroupPlan {
+    root_en: FlatSigId,
+    comb_nodes: Vec<CombNode>,
+    memories: Vec<usize>,
+    island_indices: Vec<usize>,
+    seq_stmts: Vec<Stmt>,
+    internal_shadows: Vec<FlatSigId>,
+    ext_params: Vec<FlatSigId>,
+    wire_defs_sigs: HashSet<FlatSigId>,
+    unshadowed_regs: HashSet<FlatSigId>,
+}
+
+impl GatedGroupPlan {
+    fn should_outline(&self) -> bool {
+        self.ext_params.len() <= 112
+            && (!self.memories.is_empty()
+                || !self.island_indices.is_empty()
+                || self.comb_nodes.len() + self.seq_stmts.len() >= 12)
+    }
+}
+
+struct DomainSteadyPlan {
+    guard_plan: PreSeqGuardPlan,
+    assertion_plan: FoldedAssertionPlan,
+    groups: Vec<GatedGroupPlan>,
+    base_pre_nodes: Vec<CombNode>,
+    base_memories: Vec<usize>,
+    base_island_indices: Vec<usize>,
+    base_seq_stmts: Vec<Stmt>,
+    cross_shadows: Vec<FlatSigId>,
+    base_shadows: Vec<FlatSigId>,
+    /// Intersection of `step_<clk>()` runtime guards per cached `c_*` state wire, filtered to
+    /// scalars/wires valid inside `eval_state_comb()`.
+    cached_wire_guards: HashMap<FlatSigId, HashSet<FlatSigId>>,
 }
 
 struct CppEmitter<'a> {
@@ -479,9 +547,16 @@ impl<'a> CppEmitter<'a> {
             self.blank();
         }
 
+        let domains = self.analyzed.domains.clone();
+        let steady_plans: Vec<DomainSteadyPlan> = domains
+            .iter()
+            .map(|dom| self.plan_domain_steady_state(dom))
+            .collect();
+
         // 6. `eval_state_comb()` (if caching enabled) and `eval_comb()`.
         if self.use_state_cache {
-            self.emit_eval_state_comb()?;
+            let shared_c_guards = self.compute_eval_state_cached_guards(&domains, &steady_plans);
+            self.emit_eval_state_comb(shared_c_guards.as_ref())?;
             self.blank();
         }
         self.emit_eval_comb()?;
@@ -489,10 +564,9 @@ impl<'a> CppEmitter<'a> {
 
         // 7. Per-clock stepping methods: `step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`,
         //    `apply_async_reset_<clk>()`, `step_batch_<clk>()`, `step_batch_<clk>_soa()`.
-        let domains = self.analyzed.domains.clone();
-        for dom in &domains {
+        for (dom, steady_plan) in domains.iter().zip(steady_plans.iter()) {
             let clk = &self.flat.clocks[dom.clock.0 as usize];
-            self.emit_clock_methods(clk, dom)?;
+            self.emit_clock_methods(clk, dom, steady_plan)?;
             self.blank();
         }
 
@@ -835,19 +909,89 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_eval_state_comb(&mut self) -> Result<(), SimError> {
+    fn emit_eval_state_comb(
+        &mut self,
+        cached_wire_guards: Option<&HashMap<FlatSigId, HashSet<FlatSigId>>>,
+    ) -> Result<(), SimError> {
         self.line("void eval_state_comb() noexcept {");
         self.indent += 1;
-        self.emit_eval_state_comb_body(false)?;
+        self.emit_eval_state_comb_body(false, cached_wire_guards)?;
         self.indent -= 1;
         self.line("}");
         Ok(())
     }
 
+    fn compute_eval_state_cached_guards(
+        &self,
+        domains: &[ClockDomainAnalysis],
+        steady_plans: &[DomainSteadyPlan],
+    ) -> Option<HashMap<FlatSigId, HashSet<FlatSigId>>> {
+        if !self.use_state_cache
+            || !self.analyzed.input_output_comb_nodes.is_empty()
+            || self.flat.clocks.len() != 1
+            || domains.is_empty()
+        {
+            return None;
+        }
+        let dom = &domains[0];
+        let trivial_delay_in_large_domain = dom.stateful_regs.len() >= 8
+            && !dom.fused_islands.iter().any(island_has_comb_work);
+        if matches!(dom.batch_strategy, BatchStrategy::ClosedLoopSuperStep { .. })
+            && !trivial_delay_in_large_domain
+        {
+            return None;
+        }
+        let mut shared = steady_plans[0].cached_wire_guards.clone();
+        if self.flat.clocks[0].reset_port_name.is_some() {
+            let (
+                _pre_nodes,
+                avail_w,
+                _avail_o,
+                _opt_rst,
+                opt_unrst,
+                _uncond,
+                _extra,
+                reset_gp,
+                wire_defs,
+                _eff_shadows,
+                _reset_assert_plan,
+            ) = self.prepare_domain_step_plan(dom, true);
+            let mut reset_seq_reads = HashSet::new();
+            collect_seq_emitted_reads(
+                &opt_unrst,
+                &wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                &avail_w,
+                &mut reset_seq_reads,
+            );
+            let reset_wire_closure = self.collect_wire_def_closure(&reset_seq_reads, &wire_defs);
+            shared.retain(|sig, gs| {
+                if let Some(rgs) = reset_gp.external_sig_guards.get(sig) {
+                    gs.retain(|g| rgs.contains(g));
+                    !gs.is_empty()
+                } else {
+                    !reset_wire_closure.contains(sig)
+                }
+            });
+        }
+        Some(shared)
+    }
+
     /// Emits the statements of `eval_state_comb()`. With `as_locals`, output ports and cached
     /// `c_*` wires are declared as block-local variables that shadow the members of the same
     /// name, so the fused `run_<clk>()` loop keeps them in registers and drops unread outputs.
-    fn emit_eval_state_comb_body(&mut self, as_locals: bool) -> Result<(), SimError> {
+    fn emit_eval_state_comb_body(
+        &mut self,
+        as_locals: bool,
+        cached_wire_guards: Option<&HashMap<FlatSigId, HashSet<FlatSigId>>>,
+    ) -> Result<(), SimError> {
+        #[derive(Copy, Clone)]
+        enum EvalItem {
+            Node(CombNode),
+            Loop(usize),
+        }
+
         let nodes = self.analyzed.state_output_comb_nodes.clone();
         let mut external_live: HashSet<FlatSigId> = self.cached_state_wire_set.clone();
         for p in &self.data_outputs {
@@ -855,69 +999,336 @@ impl<'a> CppEmitter<'a> {
         }
         let sparse_loops = find_sparse_comb_loops(&nodes, &external_live, self.flat);
         let mut all_absorbed: HashSet<CombNode> = HashSet::new();
-        let mut loops_at: HashMap<usize, Vec<&SparseCombLoop>> = HashMap::new();
         for lp in &sparse_loops {
             all_absorbed.extend(lp.absorbed_nodes.iter().copied());
-            loops_at.entry(lp.emit_at_index).or_default().push(lp);
         }
+        let remaining_nodes: Vec<CombNode> = nodes
+            .iter()
+            .copied()
+            .filter(|n| !all_absorbed.contains(n))
+            .collect();
 
-        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
-        let mut written = Vec::new();
-        for &cnode in &nodes {
-            if all_absorbed.contains(&cnode) {
-                continue;
-            }
-            collect_comb_node_written_sigs(cnode, self.flat, &mut written);
+        // Build demand-driven read seeds from data outputs, sparse loops, and cached `c_*` guards.
+        let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
+        let mut extra_guarded_reads: Vec<(FlatSigId, HashSet<FlatSigId>)> = Vec::new();
+        for p in &self.data_outputs {
+            unconditional_reads.insert(p.signal);
         }
+        let mut sparse_target_sigs: HashSet<FlatSigId> = HashSet::new();
         for lp in &sparse_loops {
             for t in &lp.targets {
-                written.push(t.dst_sig);
+                sparse_target_sigs.insert(t.dst_sig);
+            }
+            unconditional_reads.insert(lp.mask_sig);
+            for &(ms, _, _) in &lp.extra_pos_masks {
+                unconditional_reads.insert(ms);
+            }
+            for &(ms, _, _) in &lp.neg_masks {
+                unconditional_reads.insert(ms);
+            }
+            let mut lp_pos = HashSet::new();
+            lp_pos.insert(lp.mask_sig);
+            for &(ms, _, _) in &lp.extra_pos_masks {
+                lp_pos.insert(ms);
+            }
+            for ig in &lp.inv_guards {
+                collect_expr_sigs(ig, &mut unconditional_reads);
+                collect_positive_guard_sigs(ig, &mut lp_pos);
+            }
+            let mut body_reads = HashSet::new();
+            for csg in &lp.common_slot_guards {
+                collect_comb_idx_expr_sigs(csg, &mut body_reads);
+            }
+            for t in &lp.targets {
+                for ec in &t.extra_conds {
+                    collect_comb_idx_expr_sigs(ec, &mut body_reads);
+                }
+            }
+            for r in body_reads {
+                extra_guarded_reads.push((r, lp_pos.clone()));
             }
         }
-        written.sort();
-        written.dedup();
+        for &sig in &self.cached_state_wire_set {
+            if let Some(gs) = cached_wire_guards.and_then(|m| m.get(&sig))
+                && !gs.is_empty()
+            {
+                extra_guarded_reads.push((sig, gs.clone()));
+            } else {
+                unconditional_reads.insert(sig);
+            }
+        }
+
+        let empty_wire_defs: WireDefs<'_> = HashMap::new();
+        let empty_set: HashSet<FlatSigId> = HashSet::new();
+        let non_scalar_regs: HashSet<FlatSigId> = self.unpacked_arrays.keys().copied().collect();
+        let guard_plan = plan_pre_seq_guards(
+            &remaining_nodes,
+            &[],
+            &empty_wire_defs,
+            &self.guaranteed_onehot,
+            &unconditional_reads,
+            &extra_guarded_reads,
+            &empty_set,
+            &empty_set,
+            &non_scalar_regs,
+            self.flat,
+        );
+
+        let live_set: HashSet<CombNode> = remaining_nodes
+            .into_iter()
+            .filter(|cnode| {
+                let mut ws = Vec::new();
+                collect_comb_node_written_sigs(*cnode, self.flat, &mut ws);
+                ws.is_empty()
+                    || ws.iter().any(|s| {
+                        !guard_plan.dead_sigs.contains(s)
+                            || external_live.contains(s)
+                            || unconditional_reads.contains(s)
+                    })
+            })
+            .collect();
+
+        // Preserve original topological order when interleaving `SparseCombLoop`s with live nodes.
+        let mut loops_at: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (li, lp) in sparse_loops.iter().enumerate() {
+            loops_at.entry(lp.emit_at_index).or_default().push(li);
+        }
+        let mut items: Vec<EvalItem> = Vec::with_capacity(live_set.len() + sparse_loops.len());
+        let mut sched_storage: Vec<(HashSet<FlatSigId>, Vec<FlatSigId>, &[FlatSigId])> =
+            Vec::with_capacity(live_set.len() + sparse_loops.len());
+        for (pos, &cnode) in nodes.iter().enumerate() {
+            if live_set.contains(&cnode) {
+                let mut reads = HashSet::new();
+                collect_comb_node_read_sigs(cnode, self.flat, &mut reads);
+                let mut writes = Vec::new();
+                collect_comb_node_written(cnode, self.flat, &mut writes);
+                let guards = guard_plan
+                    .node_guards
+                    .get(&cnode)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                items.push(EvalItem::Node(cnode));
+                sched_storage.push((reads, writes, guards));
+            }
+            if let Some(lis) = loops_at.get(&pos) {
+                for &li in lis {
+                    let lp = &sparse_loops[li];
+                    let writes: Vec<FlatSigId> = lp.targets.iter().map(|t| t.dst_sig).collect();
+                    items.push(EvalItem::Loop(li));
+                    sched_storage.push((lp.reads.clone(), writes, &[]));
+                }
+            }
+        }
+        let sched_refs: Vec<SchedItem<'_>> = sched_storage
+            .iter()
+            .map(|(reads, writes, guards)| SchedItem {
+                reads: reads.clone(),
+                writes: writes.clone(),
+                guards,
+            })
+            .collect();
+        let scheduled_order = schedule_items_by_guard(&sched_refs);
+        let scheduled_items: Vec<EvalItem> = scheduled_order.iter().map(|&i| items[i]).collect();
+
+        let scheduled_nodes: Vec<CombNode> = scheduled_items
+            .iter()
+            .filter_map(|it| match *it {
+                EvalItem::Node(n) => Some(n),
+                EvalItem::Loop(_) => None,
+            })
+            .collect();
+        let mut case_ext_uses = external_live.clone();
+        case_ext_uses.extend(unconditional_reads.iter().copied());
+        case_ext_uses.extend(sparse_target_sigs.iter().copied());
+        for lp in &sparse_loops {
+            case_ext_uses.extend(lp.reads.iter().copied());
+        }
+        for gs in guard_plan.node_guards.values() {
+            case_ext_uses.extend(gs.iter().copied());
+        }
+        let empty_skip = HashSet::new();
+        let case_sinks =
+            find_case_sinks(&scheduled_nodes, &case_ext_uses, &empty_skip, self.flat);
+
+        let visible_items: Vec<EvalItem> = scheduled_items
+            .into_iter()
+            .filter(|it| match *it {
+                EvalItem::Node(n) => !case_sinks.sunk_nodes.contains(&n),
+                EvalItem::Loop(_) => true,
+            })
+            .collect();
+        let guards_per_pos: Vec<&[FlatSigId]> = visible_items
+            .iter()
+            .map(|it| match *it {
+                EvalItem::Node(n) => guard_plan
+                    .node_guards
+                    .get(&n)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                EvalItem::Loop(_) => &[],
+            })
+            .collect();
+        let case_children = build_case_children(&case_sinks);
+
+        let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+        let mut all_written_sigs: Vec<FlatSigId> = Vec::new();
+        for (pos, &it) in visible_items.iter().enumerate() {
+            match it {
+                EvalItem::Node(cnode) => {
+                    collect_case_subtree_positions(
+                        cnode,
+                        pos,
+                        &case_children,
+                        self.flat,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &mut sig_positions,
+                        &mut all_written_sigs,
+                    );
+                }
+                EvalItem::Loop(li) => {
+                    let lp = &sparse_loops[li];
+                    for &r in &lp.reads {
+                        sig_positions.entry(r).or_default().push(pos);
+                    }
+                    for t in &lp.targets {
+                        sig_positions.entry(t.dst_sig).or_default().push(pos);
+                        all_written_sigs.push(t.dst_sig);
+                    }
+                }
+            }
+        }
+        all_written_sigs.sort();
+        all_written_sigs.dedup();
+        all_written_sigs.retain(|s| self.flat.signal(*s).width > 0);
+
         let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
-        for &sig in &written {
+        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
+        let mut anchored_wire_decls: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
+        let mut anchored_c_zero_inits: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
+
+        for &sig in &all_written_sigs {
             let fs = self.flat.signal(sig);
-            let decl = if as_locals {
+            let decl_ty = if as_locals {
                 format!("{} ", cpp_type(fs.width))
             } else {
                 String::new()
             };
             if fs.kind == SignalKind::PortOutput {
-                dst_map.insert(sig, cpp_ident(&fs.name));
-                self.line(&format!("{decl}{} = {{}};", cpp_ident(&fs.name)));
+                let ident = cpp_ident(&fs.name);
+                dst_map.insert(sig, ident.clone());
+                self.line(&format!("{decl_ty}{ident} = {{}};"));
             } else if self.cached_state_wire_set.contains(&sig) {
                 let cname = format!("c_{}", self.sig_names[sig.0 as usize]);
-                self.line(&format!("{decl}{cname} = {{}};"));
                 local_wires.insert(sig, cname.clone());
-                dst_map.insert(sig, cname);
+                dst_map.insert(sig, cname.clone());
+
+                let mut lazy_pos: Option<(usize, usize)> = None;
+                if as_locals
+                    && fs.kind == SignalKind::Wire
+                    && fs.width > 64
+                    && !unconditional_reads.contains(&sig)
+                    && !sparse_target_sigs.contains(&sig)
+                    && let Some(req_gs) = cached_wire_guards.and_then(|m| m.get(&sig))
+                    && !req_gs.is_empty()
+                    && let Some(span_lcp) =
+                        compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
+                {
+                    let mut req_enriched = req_gs.clone();
+                    for (&pg, zs) in &guard_plan.zero_when_guard_false {
+                        if req_gs.iter().any(|s| zs.contains(s)) {
+                            req_enriched.insert(pg);
+                        }
+                    }
+                    if span_lcp.iter().all(|g| req_enriched.contains(g)) {
+                        let depth = span_lcp.len();
+                        let first_pos = *sig_positions[&sig].iter().min().unwrap();
+                        let open_pos = find_open_pos(first_pos, span_lcp, &guards_per_pos);
+                        lazy_pos = Some((open_pos, depth));
+                    }
+                }
+
+                if let Some(pos_key) = lazy_pos {
+                    self.line(&format!("{} {cname};", cpp_type(fs.width)));
+                    anchored_c_zero_inits.entry(pos_key).or_default().push(sig);
+                } else {
+                    self.line(&format!("{decl_ty}{cname} = {{}};"));
+                }
             } else {
                 let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
-                self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
                 local_wires.insert(sig, vname.clone());
-                dst_map.insert(sig, vname);
-            }
-        }
-        let case_sinks = find_case_sinks(&nodes, &external_live, &all_absorbed, self.flat);
-        let empty_ring = HashMap::new();
-        for (pos, &cnode) in nodes.iter().enumerate() {
-            if !all_absorbed.contains(&cnode) && !case_sinks.sunk_nodes.contains(&cnode) {
-                let scope = ReadScope::Member {
-                    overrides: &local_wires,
-                    ring_elem_overrides: &empty_ring,
-                };
-                self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
-            }
-            if let Some(lps) = loops_at.get(&pos) {
-                let scope = ReadScope::Member {
-                    overrides: &local_wires,
-                    ring_elem_overrides: &empty_ring,
-                };
-                for lp in lps {
-                    self.emit_sparse_comb_loop(lp, &scope, &dst_map)?;
+                dst_map.insert(sig, vname.clone());
+                if case_ext_uses.contains(&sig) {
+                    self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+                } else if let Some(span_lcp) =
+                    compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
+                {
+                    let depth = span_lcp.len();
+                    let first_pos = *sig_positions[&sig].iter().min().unwrap();
+                    let open_pos = find_open_pos(first_pos, span_lcp, &guards_per_pos);
+                    anchored_wire_decls
+                        .entry((open_pos, depth))
+                        .or_default()
+                        .push(sig);
+                } else {
+                    self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
                 }
             }
+        }
+
+        let empty_ring = HashMap::new();
+        let mut active_guards: Vec<FlatSigId> = Vec::new();
+        for (pos, &it) in visible_items.iter().enumerate() {
+            let desired_guards = guards_per_pos[pos];
+            let common_len = active_guards
+                .iter()
+                .zip(desired_guards.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while active_guards.len() > common_len {
+                active_guards.pop();
+                self.indent -= 1;
+                self.line("}");
+            }
+            for &g in &desired_guards[common_len..] {
+                let gscope = ReadScope::Member {
+                    overrides: &local_wires,
+                    ring_elem_overrides: &empty_ring,
+                };
+                let gs = self.read_sig(g, &gscope);
+                self.line(&format!("if (({gs}) != 0) {{"));
+                self.indent += 1;
+                active_guards.push(g);
+                if let Some(czs) = anchored_c_zero_inits.get(&(pos, active_guards.len())) {
+                    for &sig in czs {
+                        let cname = &local_wires[&sig];
+                        self.line(&format!("{cname} = {{}};"));
+                    }
+                }
+                if let Some(decls) = anchored_wire_decls.get(&(pos, active_guards.len())) {
+                    for &sig in decls {
+                        let fs = self.flat.signal(sig);
+                        let vname = &local_wires[&sig];
+                        self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+                    }
+                }
+            }
+            let scope = ReadScope::Member {
+                overrides: &local_wires,
+                ring_elem_overrides: &empty_ring,
+            };
+            match it {
+                EvalItem::Node(cnode) => {
+                    self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
+                }
+                EvalItem::Loop(li) => {
+                    self.emit_sparse_comb_loop(&sparse_loops[li], &scope, &dst_map)?;
+                }
+            }
+        }
+        while active_guards.pop().is_some() {
+            self.indent -= 1;
+            self.line("}");
         }
         Ok(())
     }
@@ -1034,6 +1445,14 @@ impl<'a> CppEmitter<'a> {
         let iv = self.fresh_tmp("ci");
         let mask_sl = self.read_packed_slice(lp.mask_sig, lp.mask_w, lp.mask_lo, lp.count, scope);
         self.line(&format!("uint64_t {mv} = static_cast<uint64_t>({mask_sl});"));
+        for &(sig, w, lo) in &lp.extra_pos_masks {
+            let sl = self.read_packed_slice(sig, w, lo, lp.count, scope);
+            self.line(&format!("{mv} &= static_cast<uint64_t>({sl});"));
+        }
+        for &(sig, w, lo) in &lp.neg_masks {
+            let sl = self.read_packed_slice(sig, w, lo, lp.count, scope);
+            self.line(&format!("{mv} &= ~static_cast<uint64_t>({sl});"));
+        }
         self.line(&format!("while ({mv}) {{"));
         self.indent += 1;
         self.line(&format!(
@@ -1216,13 +1635,22 @@ impl<'a> CppEmitter<'a> {
         &mut self,
         clk: &FlatClock,
         dom: &ClockDomainAnalysis,
+        steady_plan: &DomainSteadyPlan,
     ) -> Result<(), SimError> {
         let cname = cpp_ident(&clk.name);
+
+        // Emit cold outlined gated-domain step helpers once, shared by `step_<clk>()` and `run_<clk>()`.
+        for (g_idx, grp) in steady_plan.groups.iter().enumerate() {
+            if grp.should_outline() {
+                self.emit_outlined_gated_group(&cname, g_idx, dom, steady_plan, grp)?;
+                self.blank();
+            }
+        }
 
         // --- 1. Steady-state `step_<clk>()` (zero reset branches!) ---
         self.line(&format!("void step_{cname}() noexcept {{"));
         self.indent += 1;
-        self.emit_domain_step_body(dom, false)?;
+        self.emit_domain_steady_body(dom, steady_plan)?;
         self.emit_call_post_state_comb();
         if self.options.enable_trace {
             self.line(&format!(
@@ -1234,7 +1662,7 @@ impl<'a> CppEmitter<'a> {
         self.blank();
 
         if self.fused_run_eligible() {
-            self.emit_fused_run(&cname, dom)?;
+            self.emit_fused_run(&cname, dom, steady_plan)?;
             self.blank();
         }
 
@@ -1312,7 +1740,12 @@ impl<'a> CppEmitter<'a> {
     /// `c_*` cache and output members), hands the outputs to `io(const Outputs&, Inputs&)`,
     /// copies the inputs it wrote into the input members, and runs the clock edge. The cache
     /// members are refreshed once when the loop ends.
-    fn emit_fused_run(&mut self, cname: &str, dom: &ClockDomainAnalysis) -> Result<(), SimError> {
+    fn emit_fused_run(
+        &mut self,
+        cname: &str,
+        dom: &ClockDomainAnalysis,
+        steady_plan: &DomainSteadyPlan,
+    ) -> Result<(), SimError> {
         let label = format!("_run_exit_{cname}");
         self.line(
             "// Runs up to `n` steady-state cycles without sampling reset. Before each edge,",
@@ -1342,7 +1775,7 @@ impl<'a> CppEmitter<'a> {
         self.line("uint64_t _it = 0;");
         self.line("for (; _it < n; ++_it) {");
         self.indent += 1;
-        self.emit_eval_state_comb_body(true)?;
+        self.emit_eval_state_comb_body(true, Some(&steady_plan.cached_wire_guards))?;
         self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
         self.line("if (!io(_o, _in)) break;");
         self.assert_exit_label = Some(label.clone());
@@ -1352,7 +1785,7 @@ impl<'a> CppEmitter<'a> {
         for name in &ins {
             self.line(&format!("const auto& {name} = _in.{name};"));
         }
-        let body = self.emit_domain_step_body(dom, false);
+        let body = self.emit_domain_steady_body(dom, steady_plan);
         self.indent -= 1;
         self.assert_exit_label = None;
         body?;
@@ -1372,34 +1805,794 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
+    fn collect_folded_assertion_group_reads(
+        grp: &FoldedAssertionGroup,
+        out: &mut HashSet<FlatSigId>,
+    ) {
+        match grp {
+            FoldedAssertionGroup::MultiPortPopcountLte1 { matrix, .. } => {
+                for p in &matrix.ports {
+                    collect_expr_sigs(&p.en, out);
+                    collect_expr_sigs(&p.dst, out);
+                }
+            }
+            FoldedAssertionGroup::SingleIndexCombBlockAssert {
+                skip_invs,
+                skip_terms,
+                idx_expr,
+                inv_guards,
+                slot_guards,
+                body,
+                ..
+            } => {
+                for e in skip_invs {
+                    collect_expr_sigs(e, out);
+                }
+                for term in skip_terms {
+                    match term {
+                        OrMaskTerm::MaskSlice {
+                            sig, inv_guards, ..
+                        } => {
+                            out.insert(*sig);
+                            for g in inv_guards {
+                                collect_expr_sigs(g, out);
+                            }
+                        }
+                        OrMaskTerm::SingleIndexEq {
+                            idx_expr,
+                            inv_guards,
+                        } => {
+                            collect_expr_sigs(idx_expr, out);
+                            for g in inv_guards {
+                                collect_expr_sigs(g, out);
+                            }
+                        }
+                    }
+                }
+                collect_expr_sigs(idx_expr, out);
+                for g in inv_guards {
+                    collect_expr_sigs(g, out);
+                }
+                let mut collect_ie = |ie: &IndexedExpr| {
+                    fn walk(e: &IndexedExpr, out: &mut HashSet<FlatSigId>) {
+                        match e {
+                            IndexedExpr::Invariant(ex) => collect_expr_sigs(ex, out),
+                            IndexedExpr::StridedSlice { sig, .. } => {
+                                out.insert(*sig);
+                            }
+                            IndexedExpr::Unary { operand, .. } => walk(operand, out),
+                            IndexedExpr::Binary { lhs, rhs, .. } => {
+                                walk(lhs, out);
+                                walk(rhs, out);
+                            }
+                        }
+                    }
+                    walk(ie, out);
+                };
+                for sg in slot_guards {
+                    collect_ie(sg);
+                }
+                collect_ie(body);
+            }
+        }
+    }
+
+    fn collect_assertion_reads_for_dom(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        assertion_plan: &FoldedAssertionPlan,
+        out: &mut HashSet<FlatSigId>,
+    ) {
+        for check in &self.flat.assertions {
+            if check.clock == dom.clock
+                && !(reset_active && check.disabled_on_reset)
+                && !assertion_plan.folded_predicates.contains(&check.predicate)
+            {
+                out.insert(check.predicate);
+            }
+        }
+        for grp in &assertion_plan.groups {
+            Self::collect_folded_assertion_group_reads(grp, out);
+        }
+    }
+
+    fn peel_zero_extend(mut expr: &Expr) -> &Expr {
+        while let Expr::ZeroExtend { operand, .. } = expr {
+            expr = operand.as_ref();
+        }
+        expr
+    }
+
+    fn extract_popcount_hit_sig(expr: &Expr) -> Option<FlatSigId> {
+        let Expr::Binary {
+            op: BinaryOp::ULte,
+            lhs,
+            rhs,
+            width: 1,
+        } = expr
+        else {
+            return None;
+        };
+        let Expr::Const(c) = rhs.as_ref() else {
+            return None;
+        };
+        if c.as_u128() != Some(1) {
+            return None;
+        }
+        fn collect_add_leaves<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
+            if let Expr::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+                ..
+            } = e
+            {
+                collect_add_leaves(lhs, out);
+                collect_add_leaves(rhs, out);
+            } else {
+                out.push(e);
+            }
+        }
+        let mut leaves = Vec::new();
+        collect_add_leaves(lhs.as_ref(), &mut leaves);
+        if leaves.len() < 2 || leaves.len() > 64 {
+            return None;
+        }
+        let p_count = leaves.len() as u32;
+        let mut found_hit: Option<FlatSigId> = None;
+        let mut seen_bits = 0u64;
+        for leaf in leaves {
+            let inner = Self::peel_zero_extend(leaf);
+            let Expr::Slice { operand, hi, lo } = inner else {
+                return None;
+            };
+            if hi != lo || *lo >= p_count {
+                return None;
+            }
+            let Expr::Signal { id, width } = operand.as_ref() else {
+                return None;
+            };
+            if *width != p_count {
+                return None;
+            }
+            let sig = FlatSigId(id.0);
+            if let Some(prev) = found_hit {
+                if prev != sig {
+                    return None;
+                }
+            } else {
+                found_hit = Some(sig);
+            }
+            seen_bits |= 1u64 << *lo;
+        }
+        let expected_mask = if p_count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << p_count) - 1
+        };
+        if seen_bits == expected_mask {
+            found_hit
+        } else {
+            None
+        }
+    }
+
+    fn plan_folded_assertions(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        available_wires: &HashSet<FlatSigId>,
+        available_outputs: &HashSet<FlatSigId>,
+    ) -> FoldedAssertionPlan {
+        if self.options.enable_trace || self.flat.assertions.is_empty() {
+            return FoldedAssertionPlan::default();
+        }
+
+        // 1. Collect signals read by any non-assertion construct (must never fold away).
+        let mut non_assert_readers: HashSet<FlatSigId> = HashSet::new();
+        for a in &self.flat.assigns {
+            collect_expr_sigs(&a.rhs, &mut non_assert_readers);
+        }
+        for cb in &self.flat.comb_blocks {
+            let mut ws = HashSet::new();
+            collect_stmt_sig_io(&cb.stmts, &mut ws, &mut non_assert_readers);
+        }
+        for stm in [
+            &dom.stateful_reset_seq_stmts,
+            &dom.stateful_unreset_seq_stmts,
+            &dom.stateful_reset_stmts,
+        ] {
+            let mut ws = HashSet::new();
+            collect_stmt_sig_io(stm, &mut ws, &mut non_assert_readers);
+        }
+        for ram in &self.flat.memories {
+            if let Some(en) = ram.enable {
+                non_assert_readers.insert(en);
+            }
+            if ram.synchronous {
+                non_assert_readers.insert(ram.raddr);
+            }
+            non_assert_readers.extend([ram.waddr, ram.wdata, ram.wmask]);
+        }
+        for isl in &dom.fused_islands {
+            non_assert_readers.extend(isl.input_signals.iter().copied());
+            if let Some(gate) = &isl.gate {
+                collect_expr_sigs(gate, &mut non_assert_readers);
+            }
+        }
+
+        let mut pred_assert_counts: HashMap<FlatSigId, usize> = HashMap::new();
+        let active_checks: Vec<_> = self
+            .flat
+            .assertions
+            .iter()
+            .filter(|c| c.clock == dom.clock && !(reset_active && c.disabled_on_reset))
+            .collect();
+        for c in &active_checks {
+            *pred_assert_counts.entry(c.predicate).or_insert(0) += 1;
+        }
+
+        // Build map of unique writers (`CombBlock` or `Assign`) for assertion predicates.
+        enum PredDef<'b> {
+            Assign(&'b Expr),
+            CombBlock(&'b [Stmt]),
+        }
+        let mut writer_counts: HashMap<FlatSigId, usize> = HashMap::new();
+        let mut pred_defs: HashMap<FlatSigId, PredDef<'_>> = HashMap::new();
+        for a in &self.flat.assigns {
+            let s = FlatSigId(a.lhs.signal().0);
+            *writer_counts.entry(s).or_insert(0) += 1;
+            if let LValue::Whole { .. } = a.lhs {
+                pred_defs.insert(s, PredDef::Assign(&a.rhs));
+            }
+        }
+        for cb in &self.flat.comb_blocks {
+            let mut ws = HashSet::new();
+            let mut rs = HashSet::new();
+            collect_stmt_sig_io(&cb.stmts, &mut ws, &mut rs);
+            for &w in &ws {
+                *writer_counts.entry(w).or_insert(0) += 1;
+            }
+            if ws.len() == 1
+                && let Some(&w) = ws.iter().next()
+            {
+                pred_defs.insert(w, PredDef::CombBlock(&cb.stmts));
+            }
+        }
+
+        let assert_wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &HashSet::new(),
+            available_wires,
+            available_outputs,
+        );
+
+        let is_eligible_pred = |pred: FlatSigId| -> bool {
+            let info = self.flat.signal(pred);
+            info.kind == SignalKind::Wire
+                && info.width == 1
+                && !non_assert_readers.contains(&pred)
+                && pred_assert_counts.get(&pred) == Some(&1)
+                && writer_counts.get(&pred) == Some(&1)
+        };
+
+        let mut plan = FoldedAssertionPlan::default();
+        let mut idx = 0usize;
+        while idx < active_checks.len() {
+            let c0 = active_checks[idx];
+            let mut end = idx + 1;
+            while end < active_checks.len()
+                && active_checks[end].disabled_on_reset == c0.disabled_on_reset
+                && active_checks[end].message == c0.message
+            {
+                end += 1;
+            }
+            let run = &active_checks[idx..end];
+            idx = end;
+
+            if run.len() < 2 || !run.iter().all(|c| is_eligible_pred(c.predicate)) {
+                continue;
+            }
+
+            // Try MultiPortPopcountLte1 across all elements in `run`.
+            let mut hit_sigs = Vec::with_capacity(run.len());
+            let mut all_popcount = true;
+            for c in run {
+                let expr = match pred_defs.get(&c.predicate) {
+                    Some(PredDef::Assign(e)) => Some(*e),
+                    Some(PredDef::CombBlock(stmts)) => match stmts {
+                        [Stmt::Assign {
+                            lhs: LValue::Whole { .. },
+                            rhs: e,
+                        }] => Some(e),
+                        [Stmt::Assign {
+                            lhs: LValue::Whole { .. },
+                            rhs: Expr::Const(init),
+                        }, Stmt::Assign {
+                            lhs: LValue::Whole { .. },
+                            rhs: e,
+                        }] if init.as_u128() == Some(1) => Some(e),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                if let Some(e) = expr
+                    && let Some(hs) = Self::extract_popcount_hit_sig(e)
+                {
+                    hit_sigs.push(hs);
+                } else {
+                    all_popcount = false;
+                    break;
+                }
+            }
+            if all_popcount
+                && let Some(matrix) =
+                    match_multiport_onehot_matrix(&hit_sigs, self.flat, available_wires)
+            {
+                for c in run {
+                    plan.folded_predicates.insert(c.predicate);
+                }
+                plan.groups
+                    .push(FoldedAssertionGroup::MultiPortPopcountLte1 {
+                        message: c0.message.clone(),
+                        disabled_on_reset: c0.disabled_on_reset,
+                        matrix,
+                        count: run.len() as u32,
+                    });
+                continue;
+            }
+
+            // Try SingleIndexCombBlockAssert (2..=64 elements).
+            if run.len() <= 64 {
+                let mut skip_conds: Vec<Option<&Expr>> = Vec::with_capacity(run.len());
+                let mut enq_conds: Vec<&Expr> = Vec::with_capacity(run.len());
+                let mut body_exprs: Vec<&Expr> = Vec::with_capacity(run.len());
+                let mut ok = true;
+                for c in run {
+                    let Some(PredDef::CombBlock(stmts)) = pred_defs.get(&c.predicate) else {
+                        ok = false;
+                        break;
+                    };
+                    let [
+                        Stmt::Assign {
+                            lhs: LValue::Whole { .. },
+                            rhs: Expr::Const(init),
+                        },
+                        outer_if,
+                    ] = stmts
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if init.as_u128() != Some(1) {
+                        ok = false;
+                        break;
+                    }
+                    match outer_if {
+                        Stmt::If {
+                            cond: skip_c,
+                            then_stmts,
+                            else_stmts,
+                        } if then_stmts.is_empty() && else_stmts.len() == 1 => {
+                            let Stmt::If {
+                                cond: enq_c,
+                                then_stmts: inner_then,
+                                else_stmts: inner_else,
+                            } = &else_stmts[0]
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            if !inner_else.is_empty() || inner_then.len() != 1 {
+                                ok = false;
+                                break;
+                            }
+                            let Stmt::Assign {
+                                lhs: LValue::Whole { signal, .. },
+                                rhs: body_e,
+                            } = &inner_then[0]
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            if FlatSigId(signal.0) != c.predicate {
+                                ok = false;
+                                break;
+                            }
+                            skip_conds.push(Some(skip_c));
+                            enq_conds.push(enq_c);
+                            body_exprs.push(body_e);
+                        }
+                        Stmt::If {
+                            cond: enq_c,
+                            then_stmts: inner_then,
+                            else_stmts: inner_else,
+                        } if inner_else.is_empty() && inner_then.len() == 1 => {
+                            let Stmt::Assign {
+                                lhs: LValue::Whole { signal, .. },
+                                rhs: body_e,
+                            } = &inner_then[0]
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            if FlatSigId(signal.0) != c.predicate {
+                                ok = false;
+                                break;
+                            }
+                            skip_conds.push(None);
+                            enq_conds.push(enq_c);
+                            body_exprs.push(body_e);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok
+                    && let Some(IndexedGuard::SingleIndex {
+                        idx_expr,
+                        inv_guards,
+                        slot_guards,
+                    }) = parse_indexed_guard(&enq_conds, &assert_wire_defs, &self.guaranteed_onehot)
+                    && let Some(body) = parse_indexed_expr(&body_exprs)
+                {
+                    let mut parsed_skip: Option<(Vec<Expr>, Vec<OrMaskTerm>)> = None;
+                    if skip_conds.iter().all(|s| s.is_none()) {
+                        parsed_skip = Some((Vec::new(), Vec::new()));
+                    } else if skip_conds.iter().all(|s| s.is_some()) {
+                        let mut leaf_lists: Vec<Vec<&Expr>> = Vec::with_capacity(run.len());
+                        for sc in skip_conds.iter().flatten() {
+                            let mut leaves = Vec::new();
+                            collect_bitor_cond_leaves_with_wires(
+                                sc,
+                                &assert_wire_defs,
+                                0,
+                                &mut leaves,
+                            );
+                            leaf_lists.push(leaves);
+                        }
+                        let m_leaves = leaf_lists[0].len();
+                        if m_leaves > 0 && leaf_lists.iter().all(|ls| ls.len() == m_leaves) {
+                            let mut skip_invs = Vec::new();
+                            let mut var_conds: Vec<Option<Expr>> = vec![None; run.len()];
+                            let mut skip_ok = true;
+                            for col_i in 0..m_leaves {
+                                let col: Vec<&Expr> =
+                                    leaf_lists.iter().map(|ls| ls[col_i]).collect();
+                                if col.iter().all(|e| *e == col[0]) {
+                                    skip_invs.push(col[0].clone());
+                                } else {
+                                    for (slot_i, &e) in col.iter().enumerate() {
+                                        var_conds[slot_i] = Some(match &var_conds[slot_i] {
+                                            None => e.clone(),
+                                            Some(prev) => Expr::Binary {
+                                                op: BinaryOp::BitOr,
+                                                lhs: Box::new(prev.clone()),
+                                                rhs: Box::new(e.clone()),
+                                                width: 1,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                            if var_conds.iter().all(|v| v.is_none()) {
+                                parsed_skip = Some((skip_invs, Vec::new()));
+                            } else if var_conds.iter().all(|v| v.is_some()) {
+                                let refs: Vec<&Expr> = var_conds.iter().flatten().collect();
+                                if let Some(terms) = parse_or_mask_terms(&refs, &assert_wire_defs)
+                                {
+                                    parsed_skip = Some((skip_invs, terms));
+                                } else {
+                                    skip_ok = false;
+                                }
+                            } else {
+                                skip_ok = false;
+                            }
+                            let _ = skip_ok;
+                        }
+                    }
+
+                    if let Some((skip_invs, skip_terms)) = parsed_skip {
+                        // Verify all expressions read only in-scope wires, outputs, inputs, or regs.
+                        let mut all_reads = HashSet::new();
+                        for e in &skip_invs {
+                            collect_expr_sigs(e, &mut all_reads);
+                        }
+                        for t in &skip_terms {
+                            match t {
+                                OrMaskTerm::MaskSlice {
+                                    sig, inv_guards, ..
+                                } => {
+                                    all_reads.insert(*sig);
+                                    for g in inv_guards {
+                                        collect_expr_sigs(g, &mut all_reads);
+                                    }
+                                }
+                                OrMaskTerm::SingleIndexEq {
+                                    idx_expr,
+                                    inv_guards,
+                                } => {
+                                    collect_expr_sigs(idx_expr, &mut all_reads);
+                                    for g in inv_guards {
+                                        collect_expr_sigs(g, &mut all_reads);
+                                    }
+                                }
+                            }
+                        }
+                        collect_expr_sigs(&idx_expr, &mut all_reads);
+                        for g in &inv_guards {
+                            collect_expr_sigs(g, &mut all_reads);
+                        }
+                        let mut add_ie = |ie: &IndexedExpr| {
+                            fn walk(e: &IndexedExpr, out: &mut HashSet<FlatSigId>) {
+                                match e {
+                                    IndexedExpr::Invariant(ex) => collect_expr_sigs(ex, out),
+                                    IndexedExpr::StridedSlice { sig, .. } => {
+                                        out.insert(*sig);
+                                    }
+                                    IndexedExpr::Unary { operand, .. } => walk(operand, out),
+                                    IndexedExpr::Binary { lhs, rhs, .. } => {
+                                        walk(lhs, out);
+                                        walk(rhs, out);
+                                    }
+                                }
+                            }
+                            walk(ie, &mut all_reads);
+                        };
+                        for sg in &slot_guards {
+                            add_ie(sg);
+                        }
+                        add_ie(&body);
+                        let all_in_scope = all_reads.iter().all(|s| match self.flat.signal(*s).kind {
+                            SignalKind::Wire => available_wires.contains(s),
+                            SignalKind::PortOutput => available_outputs.contains(s),
+                            SignalKind::PortInput | SignalKind::Reg => true,
+                        });
+                        if all_in_scope {
+                            for c in run {
+                                plan.folded_predicates.insert(c.predicate);
+                            }
+                            plan.groups
+                                .push(FoldedAssertionGroup::SingleIndexCombBlockAssert {
+                                    message: c0.message.clone(),
+                                    disabled_on_reset: c0.disabled_on_reset,
+                                    count: run.len() as u32,
+                                    skip_invs,
+                                    skip_terms,
+                                    idx_expr,
+                                    inv_guards,
+                                    slot_guards,
+                                    body,
+                                });
+                        }
+                    }
+                }
+            }
+        }
+
+        plan
+    }
+
+    fn emit_assertion_failure(&mut self, dom: &ClockDomainAnalysis, message: &str) {
+        let msg = escape_c_str(message);
+        self.line(&format!("neo_assertion_failure = \"{msg}\";"));
+        if self.options.enable_trace {
+            let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
+            self.line(&format!(
+                "if (trace_enabled && (nw_fp_ || vcd_fp_)) {{ eval_comb(); trace_record(\"{cname}\", false); }}"
+            ));
+        }
+        if let Some(label) = self.assert_exit_label.clone() {
+            self.line(&format!("if (neo_capture_assertions) goto {label};"));
+            self.assert_exit_used = true;
+        } else {
+            self.line("if (neo_capture_assertions) return;");
+        }
+        self.line("std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
+        self.line("std::exit(EXIT_FAILURE);");
+    }
+
+    fn emit_assertions_only(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        assertion_plan: &FoldedAssertionPlan,
+        scope: &ReadScope<'_>,
+    ) {
+        for grp in &assertion_plan.groups {
+            match grp {
+                FoldedAssertionGroup::MultiPortPopcountLte1 {
+                    message,
+                    disabled_on_reset,
+                    matrix,
+                    count,
+                } => {
+                    if reset_active && *disabled_on_reset {
+                        continue;
+                    }
+                    let p_cnt = matrix.ports.len();
+                    let base_slot = matrix.base_slot;
+                    let end_slot = base_slot + *count;
+                    let mut aa_vars = Vec::with_capacity(p_cnt);
+                    let mut ad_vars = Vec::with_capacity(p_cnt);
+                    for port in &matrix.ports {
+                        let pe = self.fresh_tmp("ae");
+                        let pd = self.fresh_tmp("ad");
+                        let pa = self.fresh_tmp("aa");
+                        let en_s = self
+                            .emit_expr(&port.en, scope)
+                            .expect("folded assert en_expr");
+                        let dst_s = self
+                            .emit_expr(&port.dst, scope)
+                            .expect("folded assert dst_expr");
+                        let en_bool = to_bool_expr(&en_s, port.en.width());
+                        self.line(&format!("const bool {pe} = {en_bool};"));
+                        self.line(&format!(
+                            "const uint64_t {pd} = {pe} ? static_cast<uint64_t>({dst_s}) : 0ULL;"
+                        ));
+                        let exact_pow2 = port.dst.width() < 32
+                            && end_slot == (1u32 << port.dst.width())
+                            && base_slot == 0;
+                        let range_cond = if exact_pow2 {
+                            String::new()
+                        } else if base_slot == 0 {
+                            format!(" && ({pd} < {end_slot}ULL)")
+                        } else if port.dst.width() < 32
+                            && end_slot == (1u32 << port.dst.width())
+                        {
+                            format!(" && ({pd} >= {base_slot}ULL)")
+                        } else {
+                            format!(" && ({pd} >= {base_slot}ULL) && ({pd} < {end_slot}ULL)")
+                        };
+                        self.line(&format!("const bool {pa} = {pe}{range_cond};"));
+                        aa_vars.push(pa);
+                        ad_vars.push(pd);
+                    }
+                    let mut pair_parts = Vec::new();
+                    for p in 0..p_cnt {
+                        let mut inner = Vec::new();
+                        for q in (p + 1)..p_cnt {
+                            inner.push(format!("({} && ({} == {}))", aa_vars[q], ad_vars[p], ad_vars[q]));
+                        }
+                        if !inner.is_empty() {
+                            pair_parts.push(format!("({} && ({}))", aa_vars[p], inner.join(" || ")));
+                        }
+                    }
+                    if !pair_parts.is_empty() {
+                        self.line(&format!(
+                            "if (__builtin_expect({}, 0)) {{",
+                            pair_parts.join(" || ")
+                        ));
+                        self.indent += 1;
+                        self.emit_assertion_failure(dom, message);
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                }
+                FoldedAssertionGroup::SingleIndexCombBlockAssert {
+                    message,
+                    disabled_on_reset,
+                    count,
+                    skip_invs,
+                    skip_terms,
+                    idx_expr,
+                    inv_guards,
+                    slot_guards,
+                    body,
+                } => {
+                    if reset_active && *disabled_on_reset {
+                        continue;
+                    }
+                    let mut pre_conds = Vec::new();
+                    for si in skip_invs {
+                        let ss = self.emit_expr(si, scope).expect("folded assert skip_inv");
+                        pre_conds.push(format!("!{}", to_bool_expr(&ss, si.width())));
+                    }
+                    for ig in inv_guards {
+                        let gs = self.emit_expr(ig, scope).expect("folded assert inv_guard");
+                        pre_conds.push(to_bool_expr(&gs, ig.width()));
+                    }
+                    let has_pre = !pre_conds.is_empty();
+                    if has_pre {
+                        self.line(&format!("if ({}) {{", pre_conds.join(" && ")));
+                        self.indent += 1;
+                    }
+                    let iv = self.fresh_tmp("ai");
+                    let idx_s = self
+                        .emit_expr(idx_expr, scope)
+                        .expect("folded assert idx_expr");
+                    self.line(&format!("const uint64_t {iv} = static_cast<uint64_t>({idx_s});"));
+                    let mut check_conds = Vec::new();
+                    let exact_pow2 = idx_expr.width() < 32 && *count == (1u32 << idx_expr.width());
+                    if !exact_pow2 {
+                        check_conds.push(format!("({iv} < {count}ULL)"));
+                    }
+                    if !skip_terms.is_empty() {
+                        let sm = self
+                            .emit_or_terms_mask(skip_terms, *count, scope)
+                            .expect("folded assert skip_terms");
+                        check_conds.push(format!("((({sm} >> {iv}) & 1ULL) == 0ULL)"));
+                    }
+                    for sg in slot_guards {
+                        let sgs = self
+                            .emit_indexed_expr(sg, &iv, *count, scope)
+                            .expect("folded assert slot_guard");
+                        check_conds.push(to_bool_expr(&sgs, sg.width()));
+                    }
+                    let body_s = self
+                        .emit_indexed_expr(body, &iv, *count, scope)
+                        .expect("folded assert body");
+                    check_conds.push(format!("!{}", to_bool_expr(&body_s, body.width())));
+                    self.line(&format!(
+                        "if (__builtin_expect(({}), 0)) {{",
+                        check_conds.join(" && ")
+                    ));
+                    self.indent += 1;
+                    self.emit_assertion_failure(dom, message);
+                    self.indent -= 1;
+                    self.line("}");
+                    if has_pre {
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                }
+            }
+        }
+
+        let rem_checks: Vec<_> = self
+            .flat
+            .assertions
+            .iter()
+            .filter(|c| {
+                c.clock == dom.clock
+                    && !(reset_active && c.disabled_on_reset)
+                    && !assertion_plan.folded_predicates.contains(&c.predicate)
+            })
+            .collect();
+        for chunk in rem_checks.chunks(16) {
+            if chunk.len() == 1 {
+                let check = chunk[0];
+                let pred = self.read_sig(check.predicate, scope);
+                self.line(&format!("if (__builtin_expect(!({pred}), 0)) {{"));
+                self.indent += 1;
+                self.emit_assertion_failure(dom, &check.message);
+                self.indent -= 1;
+                self.line("}");
+            } else {
+                let mut preds = Vec::with_capacity(chunk.len());
+                for check in chunk {
+                    preds.push(format!("({})", self.read_sig(check.predicate, scope)));
+                }
+                self.line(&format!(
+                    "if (__builtin_expect((({}) == 0), 0)) {{",
+                    preds.join(" & ")
+                ));
+                self.indent += 1;
+                for check in chunk {
+                    let pred = self.read_sig(check.predicate, scope);
+                    self.line(&format!("if (!({pred})) {{"));
+                    self.indent += 1;
+                    self.emit_assertion_failure(dom, &check.message);
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+    }
+
     fn emit_edge_effects(
         &mut self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
+        assertion_plan: &FoldedAssertionPlan,
         scope: &ReadScope<'_>,
     ) {
-        for check in &self.flat.assertions {
-            if check.clock != dom.clock || (reset_active && check.disabled_on_reset) {
-                continue;
-            }
-            let pred = self.read_sig(check.predicate, scope);
-            let msg = escape_c_str(&check.message);
-            self.line(&format!("if (!({pred})) {{"));
-            self.line(&format!("  neo_assertion_failure = \"{msg}\";"));
-            if self.options.enable_trace {
-                let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
-                self.line(&format!("  if (trace_enabled && (nw_fp_ || vcd_fp_)) {{ eval_comb(); trace_record(\"{cname}\", false); }}"));
-            }
-            if let Some(label) = self.assert_exit_label.clone() {
-                self.line(&format!("  if (neo_capture_assertions) goto {label};"));
-                self.assert_exit_used = true;
-            } else {
-                self.line("  if (neo_capture_assertions) return;");
-            }
-            self.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
-            self.line("  std::exit(EXIT_FAILURE);");
-            self.line("}");
-        }
+        self.emit_assertions_only(dom, reset_active, assertion_plan, scope);
         for (i, ram) in self.flat.memories.iter().enumerate() {
             if ram.clock == dom.clock {
                 self.emit_memory_edge(i, ram, scope);
@@ -1407,218 +2600,207 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_domain_step_body(
-        &mut self,
+    fn seed_domain_guard_uses(
+        &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
-    ) -> Result<(), SimError> {
-        // Compute pre_seq_comb_nodes (skipping nodes already cached by `eval_state_comb`)
-        // first so `collect_safe_wire_defs` only expands into wires/outputs available in scope.
-        let pre_nodes: Vec<CombNode> = dom
-            .pre_seq_comb_nodes
-            .iter()
-            .copied()
-            .filter(|n| !self.state_output_comb_set.contains(n))
-            .collect();
-        let mut available_wires = self.cached_state_wire_set.clone();
-        let mut available_outputs = self.cached_state_output_set.clone();
-        {
-            let mut pre_written = Vec::new();
-            for &cnode in &pre_nodes {
-                collect_comb_node_written_sigs(cnode, self.flat, &mut pre_written);
-            }
-            for sig in pre_written {
-                match self.flat.signal(sig).kind {
-                    SignalKind::Wire => {
-                        available_wires.insert(sig);
-                    }
-                    SignalKind::PortOutput => {
-                        available_outputs.insert(sig);
-                    }
-                    SignalKind::PortInput | SignalKind::Reg => {}
-                }
+        assertion_plan: &FoldedAssertionPlan,
+    ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
+        let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
+        let mut extra_guarded_reads: Vec<(FlatSigId, HashSet<FlatSigId>)> = Vec::new();
+        for check in &self.flat.assertions {
+            if check.clock == dom.clock
+                && !(reset_active && check.disabled_on_reset)
+                && !assertion_plan.folded_predicates.contains(&check.predicate)
+            {
+                unconditional_reads.insert(check.predicate);
             }
         }
-
-        // Pre-optimize sequential statements so guard analysis sees the exact compressed reads.
-        let shadow_set: HashSet<FlatSigId> = dom.needs_shadow_regs.iter().copied().collect();
-        let unshadowed_written: HashSet<FlatSigId> = dom
-            .stateful_regs
-            .iter()
-            .copied()
-            .filter(|r| !shadow_set.contains(r))
-            .collect();
-        let wire_defs = collect_safe_wire_defs(
-            self.flat,
-            &unshadowed_written,
-            &available_wires,
-            &available_outputs,
-        );
-        let opt_reset_seq = if reset_active {
-            Vec::new()
-        } else {
-            optimize_seq_stmts(&dom.stateful_reset_seq_stmts, &wire_defs, self.flat)
-        };
-        let opt_unreset_seq =
-            optimize_seq_stmts(&dom.stateful_unreset_seq_stmts, &wire_defs, self.flat);
-
-        // Plan dead-wire pruning + demand-driven 1-bit guards.
-        let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
-        for check in &self.flat.assertions {
-            if check.clock == dom.clock && !(reset_active && check.disabled_on_reset) {
-                unconditional_reads.insert(check.predicate);
+        for grp in &assertion_plan.groups {
+            match grp {
+                FoldedAssertionGroup::MultiPortPopcountLte1 {
+                    disabled_on_reset,
+                    matrix,
+                    ..
+                } => {
+                    if reset_active && *disabled_on_reset {
+                        continue;
+                    }
+                    for port in &matrix.ports {
+                        collect_expr_sigs(&port.en, &mut unconditional_reads);
+                        let mut pg = HashSet::new();
+                        collect_positive_guard_sigs(&port.en, &mut pg);
+                        let mut ds = HashSet::new();
+                        collect_expr_sigs(&port.dst, &mut ds);
+                        for s in ds {
+                            if pg.is_empty() {
+                                unconditional_reads.insert(s);
+                            } else {
+                                extra_guarded_reads.push((s, pg.clone()));
+                            }
+                        }
+                    }
+                }
+                FoldedAssertionGroup::SingleIndexCombBlockAssert {
+                    disabled_on_reset,
+                    skip_invs,
+                    skip_terms,
+                    idx_expr,
+                    inv_guards,
+                    slot_guards,
+                    body,
+                    ..
+                } => {
+                    if reset_active && *disabled_on_reset {
+                        continue;
+                    }
+                    for si in skip_invs {
+                        collect_expr_sigs(si, &mut unconditional_reads);
+                    }
+                    let mut active_g = HashSet::new();
+                    for ig in inv_guards {
+                        collect_expr_sigs(ig, &mut unconditional_reads);
+                        collect_positive_guard_sigs(ig, &mut active_g);
+                    }
+                    let mut push_guarded = |rs: HashSet<FlatSigId>, gs: &HashSet<FlatSigId>| {
+                        for s in rs {
+                            if gs.is_empty() {
+                                unconditional_reads.insert(s);
+                            } else {
+                                extra_guarded_reads.push((s, gs.clone()));
+                            }
+                        }
+                    };
+                    let mut idx_rs = HashSet::new();
+                    collect_expr_sigs(idx_expr, &mut idx_rs);
+                    push_guarded(idx_rs, &active_g);
+                    for term in skip_terms {
+                        match term {
+                            OrMaskTerm::MaskSlice {
+                                sig,
+                                inv_guards: t_invs,
+                                ..
+                            } => {
+                                let mut tg = active_g.clone();
+                                for g in t_invs {
+                                    let mut rs = HashSet::new();
+                                    collect_expr_sigs(g, &mut rs);
+                                    push_guarded(rs, &tg);
+                                    collect_positive_guard_sigs(g, &mut tg);
+                                }
+                                push_guarded(HashSet::from([*sig]), &tg);
+                            }
+                            OrMaskTerm::SingleIndexEq {
+                                idx_expr: tidx,
+                                inv_guards: t_invs,
+                            } => {
+                                let mut tg = active_g.clone();
+                                for g in t_invs {
+                                    let mut rs = HashSet::new();
+                                    collect_expr_sigs(g, &mut rs);
+                                    push_guarded(rs, &tg);
+                                    collect_positive_guard_sigs(g, &mut tg);
+                                }
+                                let mut rs = HashSet::new();
+                                collect_expr_sigs(tidx, &mut rs);
+                                push_guarded(rs, &tg);
+                            }
+                        }
+                    }
+                    let collect_ie_guarded = |ie: &IndexedExpr,
+                                              gs: &HashSet<FlatSigId>,
+                                              extra: &mut Vec<(FlatSigId, HashSet<FlatSigId>)>,
+                                              uncond: &mut HashSet<FlatSigId>| {
+                        fn walk(e: &IndexedExpr, out: &mut HashSet<FlatSigId>) {
+                            match e {
+                                IndexedExpr::Invariant(ex) => collect_expr_sigs(ex, out),
+                                IndexedExpr::StridedSlice { sig, .. } => {
+                                    out.insert(*sig);
+                                }
+                                IndexedExpr::Unary { operand, .. } => walk(operand, out),
+                                IndexedExpr::Binary { lhs, rhs, .. } => {
+                                    walk(lhs, out);
+                                    walk(rhs, out);
+                                }
+                            }
+                        }
+                        let mut rs = HashSet::new();
+                        walk(ie, &mut rs);
+                        for s in rs {
+                            if gs.is_empty() {
+                                uncond.insert(s);
+                            } else {
+                                extra.push((s, gs.clone()));
+                            }
+                        }
+                    };
+                    for sg in slot_guards {
+                        collect_ie_guarded(sg, &active_g, &mut extra_guarded_reads, &mut unconditional_reads);
+                    }
+                    collect_ie_guarded(body, &active_g, &mut extra_guarded_reads, &mut unconditional_reads);
+                }
             }
         }
         for ram in &self.flat.memories {
             if ram.clock == dom.clock {
-                unconditional_reads.extend([ram.waddr, ram.wdata, ram.wmask]);
-                unconditional_reads.extend(ram.enable);
-                if ram.synchronous {
-                    unconditional_reads.insert(ram.raddr);
+                let mut ram_guard = HashSet::new();
+                if let Some(en) = ram.enable {
+                    unconditional_reads.insert(en);
+                    ram_guard.insert(en);
                 }
+                let mut push_guarded_or_uncond = |sig: FlatSigId, gs: &HashSet<FlatSigId>| {
+                    if gs.is_empty() {
+                        unconditional_reads.insert(sig);
+                    } else {
+                        extra_guarded_reads.push((sig, gs.clone()));
+                    }
+                };
+                if ram.synchronous {
+                    push_guarded_or_uncond(ram.raddr, &ram_guard);
+                }
+                push_guarded_or_uncond(ram.wmask, &ram_guard);
+                let bytes = ram.width / 8;
+                let mut w_guard = ram_guard;
+                if ram.writes >= 1
+                    && bytes > 0
+                    && bytes <= 64
+                    && self.flat.signal(ram.wmask).width <= 64
+                {
+                    w_guard.insert(ram.wmask);
+                }
+                push_guarded_or_uncond(ram.waddr, &w_guard);
+                push_guarded_or_uncond(ram.wdata, &w_guard);
             }
         }
         for isl in &dom.fused_islands {
             if !(reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset) {
-                unconditional_reads.extend(isl.input_signals.iter().copied());
                 if let Some(gate) = &isl.gate {
-                    let mut sigs = HashSet::new();
-                    collect_expr_sigs(gate, &mut sigs);
-                    unconditional_reads.extend(sigs);
+                    let mut gate_sigs = HashSet::new();
+                    collect_expr_sigs(gate, &mut gate_sigs);
+                    unconditional_reads.extend(gate_sigs);
+                    let mut ig = HashSet::new();
+                    collect_positive_guard_sigs(gate, &mut ig);
+                    for &s in &isl.input_signals {
+                        if ig.is_empty() {
+                            unconditional_reads.insert(s);
+                        } else {
+                            extra_guarded_reads.push((s, ig.clone()));
+                        }
+                    }
+                } else {
+                    unconditional_reads.extend(isl.input_signals.iter().copied());
                 }
             }
         }
-        let mut combined_seq = opt_reset_seq.clone();
-        combined_seq.extend(opt_unreset_seq.iter().cloned());
-        let guard_plan = plan_pre_seq_guards(
-            &pre_nodes,
-            &combined_seq,
-            &wire_defs,
-            &self.guaranteed_onehot,
-            &unconditional_reads,
-            &self.cached_state_wire_set,
-            &self.cached_state_output_set,
-            self.flat,
-        );
+        (unconditional_reads, extra_guarded_reads)
+    }
 
-        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
-        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
-        let mut written = Vec::new();
-        for &cnode in &pre_nodes {
-            collect_comb_node_written_sigs(cnode, self.flat, &mut written);
-        }
-        written.sort();
-        written.dedup();
-        written.retain(|s| !guard_plan.dead_sigs.contains(s));
-        for sig in written {
-            let fs = self.flat.signal(sig);
-            let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
-            self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
-            local_wires.insert(sig, vname.clone());
-            dst_map.insert(sig, vname);
-        }
-        let mut seq_external_uses = unconditional_reads.clone();
-        {
-            let mut sw = HashSet::new();
-            collect_stmt_sig_io(&combined_seq, &mut sw, &mut seq_external_uses);
-        }
-        for gs in guard_plan.node_guards.values() {
-            seq_external_uses.extend(gs.iter().copied());
-        }
-        let mut dead_nodes: HashSet<CombNode> = HashSet::new();
-        for &cnode in &pre_nodes {
-            let mut ws = Vec::new();
-            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
-            if !ws.is_empty() && ws.iter().all(|s| guard_plan.dead_sigs.contains(s)) {
-                dead_nodes.insert(cnode);
-            }
-        }
-        let case_sinks = find_case_sinks(&pre_nodes, &seq_external_uses, &dead_nodes, self.flat);
-
-        let empty_ring = HashMap::new();
-        let mut active_guards: Vec<FlatSigId> = Vec::new();
-        let empty_guards: Vec<FlatSigId> = Vec::new();
-        for &cnode in &pre_nodes {
-            if dead_nodes.contains(&cnode) || case_sinks.sunk_nodes.contains(&cnode) {
-                continue;
-            }
-            let desired_guards = guard_plan.node_guards.get(&cnode).unwrap_or(&empty_guards);
-            let common_len = active_guards
-                .iter()
-                .zip(desired_guards.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while active_guards.len() > common_len {
-                active_guards.pop();
-                self.indent -= 1;
-                self.line("}");
-            }
-            for &g in &desired_guards[common_len..] {
-                let gscope = ReadScope::Member {
-                    overrides: &local_wires,
-                    ring_elem_overrides: &empty_ring,
-                };
-                let gs = self.read_sig(g, &gscope);
-                self.line(&format!("if (({gs}) != 0) {{"));
-                self.indent += 1;
-                active_guards.push(g);
-            }
-            let scope = ReadScope::Member {
-                overrides: &local_wires,
-                ring_elem_overrides: &empty_ring,
-            };
-            self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
-        }
-        while active_guards.pop().is_some() {
-            self.indent -= 1;
-            self.line("}");
-        }
-
-        // All operands still have their pre-edge values. Check assertions before
-        // changing state and sample synchronous outputs before updating RAM.
-        let scope = ReadScope::Member {
-            overrides: &local_wires,
-            ring_elem_overrides: &empty_ring,
-        };
-        self.emit_edge_effects(dom, reset_active, &scope);
-
-        // Compute fused pipeline next values (using current pre-posedge state!).
-        let mut evaluated_islands = Vec::new();
-        for isl in &dom.fused_islands {
-            if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {
-                continue;
-            }
-            let scope = ReadScope::Member {
-                overrides: &local_wires,
-                ring_elem_overrides: &empty_ring,
-            };
-            let args: Vec<String> = isl
-                .input_signals
-                .iter()
-                .map(|&s| self.read_sig(s, &scope))
-                .collect();
-            let id = isl.id;
-            if let Some(gate) = &isl.gate {
-                // A stalled pipeline keeps every stage, so its ring neither fills nor rotates.
-                let en = self.emit_cond_bool(gate, &scope)?;
-                self.line(&format!("const bool _pipe_en_{id} = {en};"));
-                self.line(&format!("PipeOut_{id} _pipe_next_{id}{{}};"));
-                self.line(&format!(
-                    "if (_pipe_en_{id}) _pipe_next_{id} = eval_pipe_{id}({});",
-                    args.join(", ")
-                ));
-            } else {
-                self.line(&format!(
-                    "PipeOut_{id} _pipe_next_{id} = eval_pipe_{id}({});",
-                    args.join(", ")
-                ));
-            }
-            evaluated_islands.push(isl);
-        }
-
-        // Snapshot NBA shadow regs (only stateful regs that are read during seq!).
-        let mut read_overrides = local_wires;
-        for &r in &dom.needs_shadow_regs {
+    fn emit_shadow_snapshots(
+        &mut self,
+        regs: &[FlatSigId],
+        read_overrides: &mut HashMap<FlatSigId, String>,
+    ) {
+        for &r in regs {
             let rname = &self.sig_names[r.0 as usize];
             let old_name = format!("_old_{rname}");
             if let Some(&ua) = self.unpacked_arrays.get(&r) {
@@ -1633,45 +2815,1886 @@ impl<'a> CppEmitter<'a> {
             }
             read_overrides.insert(r, old_name);
         }
+    }
 
-        // Update stateful registers.
+    fn emit_island_eval(
+        &mut self,
+        isl: &PipelineIsland,
+        strip_en: Option<FlatSigId>,
+        scope: &ReadScope<'_>,
+    ) -> Result<(), SimError> {
+        let args: Vec<String> = isl
+            .input_signals
+            .iter()
+            .map(|&s| self.read_sig(s, scope))
+            .collect();
+        let id = isl.id;
+        let stripped = matches!(
+            (&isl.gate, strip_en),
+            (Some(Expr::Signal { id: gid, width: 1 }), Some(se)) if FlatSigId(gid.0) == se
+        );
+        if let Some(gate) = &isl.gate
+            && !stripped
+        {
+            let en = self.emit_cond_bool(gate, scope)?;
+            self.line(&format!("const bool _pipe_en_{id} = {en};"));
+            self.line(&format!("PipeOut_{id} _pipe_next_{id}{{}};"));
+            self.line(&format!(
+                "if (_pipe_en_{id}) _pipe_next_{id} = eval_pipe_{id}({});",
+                args.join(", ")
+            ));
+        } else {
+            self.line(&format!(
+                "PipeOut_{id} _pipe_next_{id} = eval_pipe_{id}({});",
+                args.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit_island_commit(&mut self, isl: &PipelineIsland, strip_en: Option<FlatSigId>) {
+        let id = isl.id;
+        let stripped = matches!(
+            (&isl.gate, strip_en),
+            (Some(Expr::Signal { id: gid, width: 1 }), Some(se)) if FlatSigId(gid.0) == se
+        );
+        let needs_guard = isl.gate.is_some() && !stripped;
+        if needs_guard {
+            self.line(&format!("if (_pipe_en_{id}) {{"));
+            self.indent += 1;
+        }
+        self.line(&format!(
+            "pipe_ring_{id}[pipe_head_{id}] = _pipe_next_{id};"
+        ));
+        self.line(&format!(
+            "if (++pipe_head_{id} == {}) pipe_head_{id} = 0;",
+            isl.depth
+        ));
+        if needs_guard {
+            self.indent -= 1;
+            self.line("}");
+        }
+    }
+
+    fn collect_wire_def_closure(
+        &self,
+        seeds: &HashSet<FlatSigId>,
+        wire_defs: &WireDefs<'_>,
+    ) -> HashSet<FlatSigId> {
+        let mut out = HashSet::new();
+        let mut stack: Vec<FlatSigId> = seeds.iter().copied().collect();
+        let mut visited = HashSet::new();
+        while let Some(s) = stack.pop() {
+            if !visited.insert(s) {
+                continue;
+            }
+            if let Some(&expr) = wire_defs.get(&s) {
+                let mut rs = HashSet::new();
+                collect_expr_sigs(expr, &mut rs);
+                for r in rs {
+                    out.insert(r);
+                    stack.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    fn emit_clustered_comb_nodes(
+        &mut self,
+        nodes: &[CombNode],
+        node_guards: &HashMap<CombNode, Vec<FlatSigId>>,
+        external_uses: &HashSet<FlatSigId>,
+        base_overrides: &HashMap<FlatSigId, String>,
+        dst_map: &mut HashMap<FlatSigId, String>,
+        out_local_wires: &mut HashMap<FlatSigId, String>,
+    ) -> Result<(), SimError> {
+        let empty_skip = HashSet::new();
+        let scheduled = schedule_comb_nodes_by_guard(nodes, node_guards, &empty_skip, self.flat);
+        let case_sinks = find_case_sinks(&scheduled, external_uses, &empty_skip, self.flat);
+        let visible_nodes: Vec<CombNode> = scheduled
+            .into_iter()
+            .filter(|n| !case_sinks.sunk_nodes.contains(n))
+            .collect();
+
+        let guards_per_pos: Vec<&[FlatSigId]> = visible_nodes
+            .iter()
+            .map(|n| node_guards.get(n).map(Vec::as_slice).unwrap_or(&[]))
+            .collect();
+
+        let case_children = build_case_children(&case_sinks);
+        let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+        let mut all_written_wires: Vec<FlatSigId> = Vec::new();
+        for (pos, &cnode) in visible_nodes.iter().enumerate() {
+            collect_case_subtree_positions(
+                cnode,
+                pos,
+                &case_children,
+                self.flat,
+                dst_map,
+                base_overrides,
+                &mut sig_positions,
+                &mut all_written_wires,
+            );
+        }
+        all_written_wires.sort();
+        all_written_wires.dedup();
+        all_written_wires.retain(|s| self.flat.signal(*s).width > 0 && !dst_map.contains_key(s));
+
+        // Partition written wires into top-level (depth 0) vs block-local at `(open_pos, depth)`.
+        let mut depth0_decls: Vec<FlatSigId> = Vec::new();
+        let mut anchored_decls: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
+        for &sig in &all_written_wires {
+            let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
+            out_local_wires.insert(sig, vname.clone());
+            dst_map.insert(sig, vname);
+
+            let force_top = external_uses.contains(&sig)
+                || self.cached_state_wire_set.contains(&sig)
+                || self.flat.signal(sig).kind == SignalKind::PortOutput;
+            if force_top {
+                depth0_decls.push(sig);
+                continue;
+            }
+            if let Some(span_lcp) = compute_span_lcp(sig_positions.get(&sig), &guards_per_pos) {
+                let depth = span_lcp.len();
+                let first_pos = *sig_positions[&sig].iter().min().unwrap();
+                let open_pos = find_open_pos(first_pos, span_lcp, &guards_per_pos);
+                anchored_decls
+                    .entry((open_pos, depth))
+                    .or_default()
+                    .push(sig);
+            } else {
+                depth0_decls.push(sig);
+            }
+        }
+
+        for sig in depth0_decls {
+            let fs = self.flat.signal(sig);
+            let vname = &out_local_wires[&sig];
+            self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+        }
+
+        let mut read_overrides = base_overrides.clone();
+        for (&sig, vname) in out_local_wires.iter() {
+            read_overrides.insert(sig, vname.clone());
+        }
+
+        let empty_ring = HashMap::new();
+        let mut active_guards: Vec<FlatSigId> = Vec::new();
+        for (pos, &cnode) in visible_nodes.iter().enumerate() {
+            let desired_guards = guards_per_pos[pos];
+            let common_len = active_guards
+                .iter()
+                .zip(desired_guards.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while active_guards.len() > common_len {
+                active_guards.pop();
+                self.indent -= 1;
+                self.line("}");
+            }
+            for &g in &desired_guards[common_len..] {
+                let gscope = ReadScope::Member {
+                    overrides: &read_overrides,
+                    ring_elem_overrides: &empty_ring,
+                };
+                let gs = self.read_sig(g, &gscope);
+                self.line(&format!("if (({gs}) != 0) {{"));
+                self.indent += 1;
+                active_guards.push(g);
+                if let Some(decls) = anchored_decls.get(&(pos, active_guards.len())) {
+                    for &sig in decls {
+                        let fs = self.flat.signal(sig);
+                        let vname = &out_local_wires[&sig];
+                        self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+                    }
+                }
+            }
+            let scope = ReadScope::Member {
+                overrides: &read_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            self.emit_comb_node_with_sinks(cnode, &scope, dst_map, &case_sinks)?;
+        }
+        while active_guards.pop().is_some() {
+            self.indent -= 1;
+            self.line("}");
+        }
+        Ok(())
+    }
+
+    fn plan_domain_steady_state(&self, dom: &ClockDomainAnalysis) -> DomainSteadyPlan {
+        let pre_nodes_all: Vec<CombNode> = dom
+            .pre_seq_comb_nodes
+            .iter()
+            .copied()
+            .filter(|n| !self.state_output_comb_set.contains(n))
+            .collect();
+
+        let mut available_wires = self.cached_state_wire_set.clone();
+        let mut available_outputs = self.cached_state_output_set.clone();
+        for &cnode in &pre_nodes_all {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            for sig in ws {
+                match self.flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        available_wires.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        available_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+
+        let candidate_wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &HashSet::new(),
+            &available_wires,
+            &available_outputs,
+        );
+        let mut combined_seq = optimize_seq_stmts(
+            &dom.stateful_reset_seq_stmts,
+            &candidate_wire_defs,
+            self.flat,
+        );
+        combined_seq.extend(optimize_seq_stmts(
+            &dom.stateful_unreset_seq_stmts,
+            &candidate_wire_defs,
+            self.flat,
+        ));
+
+        let stateful_set: HashSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
+        let extra_global_shadows = collect_indexed_action_extra_shadows(
+            &combined_seq,
+            &candidate_wire_defs,
+            &self.guaranteed_onehot,
+            self.flat,
+            &available_wires,
+            &stateful_set,
+        );
+        let mut global_shadow_set: HashSet<FlatSigId> =
+            dom.needs_shadow_regs.iter().copied().collect();
+        global_shadow_set.extend(extra_global_shadows);
+        let unshadowed_global: HashSet<FlatSigId> = dom
+            .stateful_regs
+            .iter()
+            .copied()
+            .filter(|r| !global_shadow_set.contains(r))
+            .collect();
+        let initial_wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &unshadowed_global,
+            &available_wires,
+            &available_outputs,
+        );
+
+        let assertion_plan =
+            self.plan_folded_assertions(dom, false, &available_wires, &available_outputs);
+        let (unconditional_reads, extra_guarded_reads) =
+            self.seed_domain_guard_uses(dom, false, &assertion_plan);
+        let non_scalar_regs: HashSet<FlatSigId> = self.unpacked_arrays.keys().copied().collect();
+        let guard_plan = plan_pre_seq_guards(
+            &pre_nodes_all,
+            &combined_seq,
+            &initial_wire_defs,
+            &self.guaranteed_onehot,
+            &unconditional_reads,
+            &extra_guarded_reads,
+            &self.cached_state_wire_set,
+            &self.cached_state_output_set,
+            &non_scalar_regs,
+            self.flat,
+        );
+
+        let live_nodes: Vec<CombNode> = pre_nodes_all
+            .iter()
+            .copied()
+            .filter(|cnode| {
+                let mut ws = Vec::new();
+                collect_comb_node_written_sigs(*cnode, self.flat, &mut ws);
+                ws.is_empty() || !ws.iter().all(|s| guard_plan.dead_sigs.contains(s))
+            })
+            .collect();
+
+        let mut sig_writers_in_live: HashMap<FlatSigId, Vec<CombNode>> = HashMap::new();
+        let mut sig_latest_pos: HashMap<FlatSigId, usize> = HashMap::new();
+        for (pos, &cnode) in live_nodes.iter().enumerate() {
+            let mut ws = Vec::new();
+            collect_comb_node_written(cnode, self.flat, &mut ws);
+            ws.sort();
+            ws.dedup();
+            for s in ws {
+                sig_writers_in_live.entry(s).or_default().push(cnode);
+                sig_latest_pos.insert(s, pos);
+            }
+        }
+
+        let is_def_unguarded = |sig: FlatSigId| -> bool {
+            sig_writers_in_live.get(&sig).is_none_or(|ws| {
+                ws.iter().all(|w| {
+                    guard_plan
+                        .node_guards
+                        .get(w)
+                        .is_none_or(|gs| gs.is_empty())
+                })
+            })
+        };
+
+        let is_strictly_gated_root_cand = |sig: FlatSigId| -> bool {
+            if is_def_unguarded(sig) {
+                return true;
+            }
+            sig_writers_in_live.get(&sig).is_some_and(|ws| {
+                !ws.is_empty()
+                    && ws.iter().all(|w| {
+                        guard_plan.node_guards.get(w).is_some_and(|gs| {
+                            !gs.is_empty()
+                                && gs.iter().all(|og| {
+                                    guard_plan
+                                        .zero_when_guard_false
+                                        .get(og)
+                                        .is_some_and(|zs| zs.contains(&sig))
+                                })
+                        })
+                    })
+            })
+        };
+
+        // 1. Discover 1-bit gate candidates across seq top-level `if`, memories, and islands.
+        let mut gate_cands: BTreeSet<FlatSigId> = BTreeSet::new();
+        for stmt in &combined_seq {
+            if let Stmt::If {
+                cond: Expr::Signal { id, width: 1 },
+                else_stmts,
+                ..
+            } = stmt
+                && else_stmts.is_empty()
+            {
+                gate_cands.insert(FlatSigId(id.0));
+            }
+        }
+        for ram in &self.flat.memories {
+            if ram.clock == dom.clock
+                && let Some(en) = ram.enable
+                && self.flat.signal(en).width == 1
+            {
+                gate_cands.insert(en);
+            }
+        }
+        for isl in &dom.fused_islands {
+            if let Some(Expr::Signal { id, width: 1 }) = &isl.gate {
+                gate_cands.insert(FlatSigId(id.0));
+            }
+        }
+
+        // Choose outermost unguarded (or strictly zero-guarded) root gates and map nested sub-gates to them.
+        let mut root_cands: Vec<FlatSigId> = gate_cands
+            .iter()
+            .copied()
+            .filter(|&g| is_strictly_gated_root_cand(g))
+            .collect();
+        root_cands.sort_by(|&a, &b| {
+            let pa = sig_latest_pos.get(&a).map(|p| p + 1).unwrap_or(0);
+            let pb = sig_latest_pos.get(&b).map(|p| p + 1).unwrap_or(0);
+            let za = guard_plan
+                .zero_when_guard_false
+                .get(&a)
+                .map_or(0, |s| s.len());
+            let zb = guard_plan
+                .zero_when_guard_false
+                .get(&b)
+                .map_or(0, |s| s.len());
+            (!is_def_unguarded(a))
+                .cmp(&(!is_def_unguarded(b)))
+                .then(pa.cmp(&pb))
+                .then(zb.cmp(&za))
+                .then(a.0.cmp(&b.0))
+        });
+
+        let mut roots: Vec<FlatSigId> = Vec::new();
+        for &cand in &root_cands {
+            let claimed = roots.iter().any(|&r| {
+                guard_plan
+                    .zero_when_guard_false
+                    .get(&r)
+                    .is_some_and(|zs| zs.contains(&cand))
+            });
+            if !claimed {
+                roots.push(cand);
+            }
+        }
+
+        let mut gate_to_root: HashMap<FlatSigId, FlatSigId> = HashMap::new();
+        for &r in &roots {
+            gate_to_root.insert(r, r);
+        }
+        for &g in &gate_cands {
+            if gate_to_root.contains_key(&g) {
+                continue;
+            }
+            let matched = roots.iter().copied().find(|&r| {
+                guard_plan
+                    .zero_when_guard_false
+                    .get(&r)
+                    .is_some_and(|zs| zs.contains(&g))
+                    || sig_writers_in_live.get(&g).is_some_and(|ws| {
+                        !ws.is_empty()
+                            && ws.iter().all(|w| {
+                                guard_plan
+                                    .node_guards
+                                    .get(w)
+                                    .is_some_and(|ngs| ngs.contains(&r))
+                            })
+                    })
+            });
+            if let Some(root) = matched {
+                gate_to_root.insert(g, root);
+            }
+        }
+
+        if roots.is_empty() {
+            let mut shadow_set = global_shadow_set.clone();
+            collect_seq_shadow_needs(
+                &combined_seq,
+                &mut HashMap::new(),
+                &mut shadow_set,
+                self.flat,
+                &stateful_set,
+            );
+            let mut base_shadows: Vec<FlatSigId> = dom
+                .stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| shadow_set.contains(r))
+                .collect();
+            base_shadows.sort();
+            let cached_wire_guards = self.compute_cached_wire_guards(&guard_plan, &[]);
+            return DomainSteadyPlan {
+                guard_plan,
+                assertion_plan,
+                groups: Vec::new(),
+                base_pre_nodes: live_nodes,
+                base_memories: self
+                    .flat
+                    .memories
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| (m.clock == dom.clock).then_some(i))
+                    .collect(),
+                base_island_indices: (0..dom.fused_islands.len()).collect(),
+                base_seq_stmts: combined_seq,
+                cross_shadows: Vec::new(),
+                base_shadows,
+                cached_wire_guards,
+            };
+        }
+
+        // 2. Tentatively assign memories (sync), seq statements (WAW-safe), and islands.
+        let mut cur_mem_owner: HashMap<usize, FlatSigId> = HashMap::new();
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            if ram.clock == dom.clock
+                && let Some(en) = ram.enable
+                && let Some(&root) = gate_to_root.get(&en)
+                && ram.synchronous
+            {
+                cur_mem_owner.insert(i, root);
+            }
+        }
+
+        let mut seq_owner: Vec<Option<FlatSigId>> = vec![None; combined_seq.len()];
+        let mut stmt_written_regs: Vec<HashSet<FlatSigId>> = Vec::with_capacity(combined_seq.len());
+        for (idx, stmt) in combined_seq.iter().enumerate() {
+            let mut ws = HashSet::new();
+            let mut rs = HashSet::new();
+            collect_stmt_sig_io(std::slice::from_ref(stmt), &mut ws, &mut rs);
+            ws.retain(|s| stateful_set.contains(s));
+            stmt_written_regs.push(ws);
+            if let Stmt::If {
+                cond: Expr::Signal { id, width: 1 },
+                else_stmts,
+                ..
+            } = stmt
+                && else_stmts.is_empty()
+                && let Some(&root) = gate_to_root.get(&FlatSigId(id.0))
+            {
+                seq_owner[idx] = Some(root);
+            }
+        }
+        loop {
+            let mut reg_owners: HashMap<FlatSigId, HashSet<Option<FlatSigId>>> = HashMap::new();
+            for (idx, ws) in stmt_written_regs.iter().enumerate() {
+                let owner = seq_owner[idx];
+                for &r in ws {
+                    reg_owners.entry(r).or_default().insert(owner);
+                }
+            }
+            let conflict_regs: HashSet<FlatSigId> = reg_owners
+                .into_iter()
+                .filter_map(|(r, owners)| (owners.len() > 1).then_some(r))
+                .collect();
+            if conflict_regs.is_empty() {
+                break;
+            }
+            let mut changed = false;
+            for (idx, ws) in stmt_written_regs.iter().enumerate() {
+                if seq_owner[idx].is_some() && ws.iter().any(|r| conflict_regs.contains(r)) {
+                    seq_owner[idx] = None;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut isl_owner: Vec<Option<FlatSigId>> = vec![None; dom.fused_islands.len()];
+        for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
+            if let Some(Expr::Signal { id, width: 1 }) = &isl.gate
+                && let Some(&root) = gate_to_root.get(&FlatSigId(id.0))
+            {
+                isl_owner[i_idx] = Some(root);
+            }
+        }
+
+        // Assign comb nodes whose guards contain a sub-enable of `root`, then iterate fixed-point closure.
+        let mut node_owner: HashMap<CombNode, FlatSigId> = HashMap::new();
+        let root_set: HashSet<FlatSigId> = roots.iter().copied().collect();
+        for &cnode in &live_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            if ws.iter().any(|s| {
+                self.cached_state_wire_set.contains(s)
+                    || self.flat.signal(*s).kind == SignalKind::PortOutput
+                    || root_set.contains(s)
+            }) {
+                continue;
+            }
+            if let Some(gs) = guard_plan.node_guards.get(&cnode)
+                && let Some(&root) = gs.iter().find_map(|g| gate_to_root.get(g))
+            {
+                if let CombNode::MemoryRead { memory, .. } = cnode
+                    && cur_mem_owner.get(&memory) != Some(&root)
+                {
+                    continue;
+                }
+                node_owner.insert(cnode, root);
+            }
+        }
+
+        // Also allow async memories if no external MemoryRead exists outside the owner group.
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            if ram.clock == dom.clock
+                && !ram.synchronous
+                && let Some(en) = ram.enable
+                && let Some(&root) = gate_to_root.get(&en)
+            {
+                let safe = !live_nodes.iter().any(|&cn| {
+                    matches!(cn, CombNode::MemoryRead { memory, .. } if memory == i && node_owner.get(&cn) != Some(&root))
+                });
+                if safe {
+                    cur_mem_owner.insert(i, root);
+                }
+            }
+        }
+
+        // Fixed-point backward closure on `node_owner` so no write of C_k is read outside G_k.
+        let run_node_closure =
+            |node_owner: &mut HashMap<CombNode, FlatSigId>,
+             cur_mem_owner: &HashMap<usize, FlatSigId>,
+             seq_owner: &[Option<FlatSigId>],
+             isl_owner: &[Option<FlatSigId>]| {
+                loop {
+                    let mut reads_by_owner: HashMap<Option<FlatSigId>, HashSet<FlatSigId>> =
+                        HashMap::new();
+                    self.collect_assertion_reads_for_dom(
+                        dom,
+                        false,
+                        &assertion_plan,
+                        reads_by_owner.entry(None).or_default(),
+                    );
+                    for &r in &roots {
+                        reads_by_owner.entry(None).or_default().insert(r);
+                    }
+                    for (i, ram) in self.flat.memories.iter().enumerate() {
+                        if ram.clock == dom.clock {
+                            let owner = cur_mem_owner.get(&i).copied();
+                            let entry = reads_by_owner.entry(owner).or_default();
+                            if let Some(en) = ram.enable {
+                                entry.insert(en);
+                            }
+                            if ram.synchronous {
+                                entry.insert(ram.raddr);
+                            }
+                            entry.extend([ram.waddr, ram.wdata, ram.wmask]);
+                        }
+                    }
+                    for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
+                        let owner = isl_owner[i_idx];
+                        let entry = reads_by_owner.entry(owner).or_default();
+                        entry.extend(isl.input_signals.iter().copied());
+                        if let Some(gate) = &isl.gate {
+                            collect_expr_sigs(gate, entry);
+                        }
+                    }
+                    let mut s_idx = 0usize;
+                    while s_idx < combined_seq.len() {
+                        let owner = seq_owner[s_idx];
+                        let mut s_end = s_idx + 1;
+                        while s_end < combined_seq.len() && seq_owner[s_end] == owner {
+                            s_end += 1;
+                        }
+                        collect_seq_emitted_reads(
+                            &combined_seq[s_idx..s_end],
+                            &initial_wire_defs,
+                            &self.guaranteed_onehot,
+                            self.flat,
+                            &available_wires,
+                            reads_by_owner.entry(owner).or_default(),
+                        );
+                        s_idx = s_end;
+                    }
+                    for &cnode in &live_nodes {
+                        let owner = node_owner.get(&cnode).copied();
+                        let entry = reads_by_owner.entry(owner).or_default();
+                        collect_comb_node_read_sigs(cnode, self.flat, entry);
+                        if let Some(gs) = guard_plan.node_guards.get(&cnode) {
+                            entry.extend(gs.iter().copied());
+                        }
+                    }
+
+                    let mut owners_of_written: HashMap<FlatSigId, HashSet<Option<FlatSigId>>> =
+                        HashMap::new();
+                    for &cnode in &live_nodes {
+                        let owner = node_owner.get(&cnode).copied();
+                        let mut ws = Vec::new();
+                        collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+                        for w in ws {
+                            owners_of_written.entry(w).or_default().insert(owner);
+                        }
+                    }
+                    let multi_owner_written: HashSet<FlatSigId> = owners_of_written
+                        .into_iter()
+                        .filter_map(|(w, os)| (os.len() > 1).then_some(w))
+                        .collect();
+
+                    let mut any_demoted = false;
+                    for &cnode in &live_nodes {
+                        let Some(&owner) = node_owner.get(&cnode) else {
+                            continue;
+                        };
+                        let mut ws = Vec::new();
+                        collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+                        let demote = ws.iter().any(|w| {
+                            multi_owner_written.contains(w)
+                                || reads_by_owner.iter().any(|(other_owner, rs)| {
+                                    *other_owner != Some(owner) && rs.contains(w)
+                                })
+                        });
+                        if demote {
+                            node_owner.remove(&cnode);
+                            any_demoted = true;
+                        }
+                    }
+                    if !any_demoted {
+                        break;
+                    }
+                }
+            };
+
+        run_node_closure(&mut node_owner, &cur_mem_owner, &seq_owner, &isl_owner);
+
+        // Drop trivial roots.
+        let mut active_roots: HashSet<FlatSigId> = HashSet::new();
+        for &r in &roots {
+            let s_cnt = seq_owner.iter().filter(|&&o| o == Some(r)).count();
+            let m_cnt = cur_mem_owner.values().filter(|&&o| o == r).count();
+            let i_cnt = isl_owner.iter().filter(|&&o| o == Some(r)).count();
+            let c_cnt = node_owner.values().filter(|&&o| o == r).count();
+            if !(s_cnt == 0 && m_cnt == 0 && i_cnt == 0 && c_cnt < 4) {
+                active_roots.insert(r);
+            }
+        }
+        cur_mem_owner.retain(|_, o| active_roots.contains(o));
+        for o in &mut seq_owner {
+            if o.is_some_and(|r| !active_roots.contains(&r)) {
+                *o = None;
+            }
+        }
+        for o in &mut isl_owner {
+            if o.is_some_and(|r| !active_roots.contains(&r)) {
+                *o = None;
+            }
+        }
+        node_owner.retain(|_, o| active_roots.contains(o));
+
+        // Safety loop: re-close comb nodes, and demote groups introducing wide new cross-shadows or reading committed islands.
+        loop {
+            run_node_closure(&mut node_owner, &cur_mem_owner, &seq_owner, &isl_owner);
+            let mut active_vec: Vec<FlatSigId> = active_roots.iter().copied().collect();
+            active_vec.sort_by_key(|r| r.0);
+
+            let m_len = active_vec.len();
+            let root_to_idx: HashMap<FlatSigId, usize> = active_vec
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| (r, i))
+                .collect();
+            let mut g_writes: Vec<HashSet<FlatSigId>> = vec![HashSet::new(); m_len];
+            let mut g_reads: Vec<HashSet<FlatSigId>> = vec![HashSet::new(); m_len];
+            let mut s_idx = 0usize;
+            while s_idx < combined_seq.len() {
+                let owner = seq_owner[s_idx];
+                let mut s_end = s_idx + 1;
+                while s_end < combined_seq.len() && seq_owner[s_end] == owner {
+                    s_end += 1;
+                }
+                if let Some(r) = owner
+                    && let Some(&gi) = root_to_idx.get(&r)
+                {
+                    let mut ws = HashSet::new();
+                    let mut rs = HashSet::new();
+                    collect_stmt_sig_io(&combined_seq[s_idx..s_end], &mut ws, &mut rs);
+                    ws.retain(|s| stateful_set.contains(s));
+                    g_writes[gi].extend(ws);
+                    collect_seq_emitted_reads(
+                        &combined_seq[s_idx..s_end],
+                        &initial_wire_defs,
+                        &self.guaranteed_onehot,
+                        self.flat,
+                        &available_wires,
+                        &mut g_reads[gi],
+                    );
+                }
+                s_idx = s_end;
+            }
+            for &cnode in &live_nodes {
+                if let Some(&r) = node_owner.get(&cnode)
+                    && let Some(&gi) = root_to_idx.get(&r)
+                {
+                    collect_comb_node_read_sigs(cnode, self.flat, &mut g_reads[gi]);
+                    if let Some(gs) = guard_plan.node_guards.get(&cnode) {
+                        g_reads[gi].extend(gs.iter().copied());
+                    }
+                }
+            }
+            for (i, ram) in self.flat.memories.iter().enumerate() {
+                if let Some(&r) = cur_mem_owner.get(&i)
+                    && let Some(&gi) = root_to_idx.get(&r)
+                {
+                    if let Some(en) = ram.enable {
+                        g_reads[gi].insert(en);
+                    }
+                    if ram.synchronous {
+                        g_reads[gi].insert(ram.raddr);
+                    }
+                    g_reads[gi].extend([ram.waddr, ram.wdata, ram.wmask]);
+                }
+            }
+            for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
+                if let Some(r) = isl_owner[i_idx]
+                    && let Some(&gi) = root_to_idx.get(&r)
+                {
+                    g_reads[gi].extend(isl.input_signals.iter().copied());
+                    if let Some(gate) = &isl.gate {
+                        collect_expr_sigs(gate, &mut g_reads[gi]);
+                    }
+                }
+            }
+
+            let mut g_adj: Vec<Vec<usize>> = vec![Vec::new(); m_len];
+            let mut g_indeg = vec![0usize; m_len];
+            for gi in 0..m_len {
+                for gj in 0..m_len {
+                    if gi != gj && g_reads[gi].iter().any(|s| g_writes[gj].contains(s))
+                        && !g_reads[gj].iter().any(|s| g_writes[gi].contains(s))
+                    {
+                        g_adj[gi].push(gj);
+                        g_indeg[gj] += 1;
+                    }
+                }
+            }
+            let mut ready: BTreeSet<usize> = (0..m_len).filter(|&i| g_indeg[i] == 0).collect();
+            let mut ordered_idxs = Vec::with_capacity(m_len);
+            while let Some(u) = ready.pop_first() {
+                ordered_idxs.push(u);
+                for &v in &g_adj[u] {
+                    g_indeg[v] -= 1;
+                    if g_indeg[v] == 0 {
+                        ready.insert(v);
+                    }
+                }
+            }
+            for i in 0..m_len {
+                if !ordered_idxs.contains(&i) {
+                    ordered_idxs.push(i);
+                }
+            }
+
+            let mut demoted_island = false;
+            let mut base_post_reads: HashSet<FlatSigId> = HashSet::new();
+            for (i, ram) in self.flat.memories.iter().enumerate() {
+                if ram.clock == dom.clock && !cur_mem_owner.contains_key(&i) {
+                    if let Some(en) = ram.enable {
+                        base_post_reads.insert(en);
+                    }
+                    if ram.synchronous {
+                        base_post_reads.insert(ram.raddr);
+                    }
+                    base_post_reads.extend([ram.waddr, ram.wdata, ram.wmask]);
+                }
+            }
+            for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
+                if isl_owner[i_idx].is_none() {
+                    base_post_reads.extend(isl.input_signals.iter().copied());
+                    if let Some(gate) = &isl.gate {
+                        collect_expr_sigs(gate, &mut base_post_reads);
+                    }
+                }
+            }
+            let mut b_idx = 0usize;
+            while b_idx < combined_seq.len() {
+                let owner = seq_owner[b_idx];
+                let mut b_end = b_idx + 1;
+                while b_end < combined_seq.len() && seq_owner[b_end] == owner {
+                    b_end += 1;
+                }
+                if owner.is_none() {
+                    collect_seq_emitted_reads(
+                        &combined_seq[b_idx..b_end],
+                        &initial_wire_defs,
+                        &self.guaranteed_onehot,
+                        self.flat,
+                        &available_wires,
+                        &mut base_post_reads,
+                    );
+                }
+                b_idx = b_end;
+            }
+            for (pos_k, &gk) in ordered_idxs.iter().enumerate() {
+                let rk = active_vec[gk];
+                for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
+                    if isl_owner[i_idx] == Some(rk) {
+                        let read_later = isl.output_regs.iter().any(|r| {
+                            base_post_reads.contains(r)
+                                || ordered_idxs[(pos_k + 1)..]
+                                    .iter()
+                                    .any(|&gj| g_reads[gj].contains(r))
+                        });
+                        if read_later {
+                            isl_owner[i_idx] = None;
+                            demoted_island = true;
+                        }
+                    }
+                }
+            }
+            if demoted_island {
+                continue;
+            }
+
+            let mut bad_root: Option<FlatSigId> = None;
+            for (pos_k, &gk) in ordered_idxs.iter().enumerate() {
+                for &w in &g_writes[gk] {
+                    let needed = base_post_reads.contains(&w)
+                        || ordered_idxs[(pos_k + 1)..]
+                            .iter()
+                            .any(|&gj| g_reads[gj].contains(&w));
+                    if needed && !global_shadow_set.contains(&w) && self.flat.signal(w).width > 256 {
+                        bad_root = Some(active_vec[gk]);
+                        break;
+                    }
+                }
+                if bad_root.is_some() {
+                    break;
+                }
+            }
+            if let Some(br) = bad_root {
+                active_roots.remove(&br);
+                cur_mem_owner.retain(|_, o| *o != br);
+                for o in &mut seq_owner {
+                    if *o == Some(br) {
+                        *o = None;
+                    }
+                }
+                for o in &mut isl_owner {
+                    if *o == Some(br) {
+                        *o = None;
+                    }
+                }
+                node_owner.retain(|_, o| *o != br);
+                continue;
+            }
+
+            let ordered_roots: Vec<FlatSigId> =
+                ordered_idxs.iter().map(|&gi| active_vec[gi]).collect();
+
+            let mut cross_shadow_set: HashSet<FlatSigId> = HashSet::new();
+            for (pos_k, &rk) in ordered_roots.iter().enumerate() {
+                let gk = root_to_idx[&rk];
+                for &w in &g_writes[gk] {
+                    let needed = base_post_reads.contains(&w)
+                        || ordered_roots[(pos_k + 1)..]
+                            .iter()
+                            .any(|rj| g_reads[root_to_idx[rj]].contains(&w));
+                    if needed {
+                        cross_shadow_set.insert(w);
+                    }
+                }
+            }
+            let mut cross_shadows: Vec<FlatSigId> = dom
+                .stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| cross_shadow_set.contains(r))
+                .collect();
+            cross_shadows.sort();
+
+            let mut base_pre_nodes = Vec::new();
+            let mut base_written_wires: HashSet<FlatSigId> = HashSet::new();
+            let mut base_written_outs: HashSet<FlatSigId> = HashSet::new();
+            for &cnode in &live_nodes {
+                if !node_owner.contains_key(&cnode) {
+                    base_pre_nodes.push(cnode);
+                    let mut ws = Vec::new();
+                    collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+                    for sig in ws {
+                        match self.flat.signal(sig).kind {
+                            SignalKind::Wire => {
+                                base_written_wires.insert(sig);
+                            }
+                            SignalKind::PortOutput => {
+                                base_written_outs.insert(sig);
+                            }
+                            SignalKind::PortInput | SignalKind::Reg => {}
+                        }
+                    }
+                }
+            }
+            let base_memories: Vec<usize> = self
+                .flat
+                .memories
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    (m.clock == dom.clock && !cur_mem_owner.contains_key(&i)).then_some(i)
+                })
+                .collect();
+            let base_island_indices: Vec<usize> = (0..dom.fused_islands.len())
+                .filter(|&i| isl_owner[i].is_none())
+                .collect();
+
+            let mut base_seq_stmts = Vec::new();
+            for (idx, stmt) in combined_seq.iter().enumerate() {
+                if seq_owner[idx].is_none() {
+                    base_seq_stmts.push(stmt.clone());
+                }
+            }
+            let mut base_avail_wires = self.cached_state_wire_set.clone();
+            base_avail_wires.extend(base_written_wires.iter().copied());
+            let mut base_avail_outs = self.cached_state_output_set.clone();
+            base_avail_outs.extend(base_written_outs.iter().copied());
+            let base_cand_wire_defs = collect_safe_wire_defs(
+                self.flat,
+                &HashSet::new(),
+                &base_avail_wires,
+                &base_avail_outs,
+            );
+            let extra_base_shadows = collect_indexed_action_extra_shadows(
+                &base_seq_stmts,
+                &base_cand_wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                &base_avail_wires,
+                &stateful_set,
+            );
+            let mut base_shadow_set: HashSet<FlatSigId> = HashSet::new();
+            collect_seq_shadow_needs(
+                &base_seq_stmts,
+                &mut HashMap::new(),
+                &mut base_shadow_set,
+                self.flat,
+                &stateful_set,
+            );
+            base_shadow_set.extend(extra_base_shadows);
+            let unshadowed_base_cand: HashSet<FlatSigId> = dom
+                .stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
+                .collect();
+            let base_eff_wire_defs = collect_safe_wire_defs(
+                self.flat,
+                &unshadowed_base_cand,
+                &base_avail_wires,
+                &base_avail_outs,
+            );
+            let mut base_emitted_reads = HashSet::new();
+            collect_seq_emitted_reads(
+                &base_seq_stmts,
+                &base_eff_wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                &base_avail_wires,
+                &mut base_emitted_reads,
+            );
+            for r in base_emitted_reads {
+                if g_writes.iter().any(|gw| gw.contains(&r)) {
+                    cross_shadow_set.insert(r);
+                }
+            }
+            let mut cross_shadows: Vec<FlatSigId> = dom
+                .stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| cross_shadow_set.contains(r))
+                .collect();
+            cross_shadows.sort();
+            base_shadow_set.retain(|r| !cross_shadow_set.contains(r));
+            let mut base_shadows: Vec<FlatSigId> = dom
+                .stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| base_shadow_set.contains(r))
+                .collect();
+            base_shadows.sort();
+
+            let mut groups = Vec::with_capacity(ordered_roots.len());
+            let mut written_before_k: HashSet<FlatSigId> = HashSet::new();
+            for rk in ordered_roots {
+                let mut comb_nodes = Vec::new();
+                let mut c_k_written = HashSet::new();
+                for &cnode in &live_nodes {
+                    if node_owner.get(&cnode) == Some(&rk) {
+                        comb_nodes.push(cnode);
+                        let mut ws = Vec::new();
+                        collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+                        c_k_written.extend(ws);
+                    }
+                }
+                let memories: Vec<usize> = self
+                    .flat
+                    .memories
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, _)| (cur_mem_owner.get(&i) == Some(&rk)).then_some(i))
+                    .collect();
+                let island_indices: Vec<usize> = (0..dom.fused_islands.len())
+                    .filter(|&i| isl_owner[i] == Some(rk))
+                    .collect();
+                let mut seq_stmts = Vec::new();
+                for (idx, stmt) in combined_seq.iter().enumerate() {
+                    if seq_owner[idx] == Some(rk) {
+                        if let Stmt::If {
+                            cond: Expr::Signal { id, width: 1 },
+                            then_stmts,
+                            else_stmts,
+                        } = stmt
+                            && else_stmts.is_empty()
+                            && FlatSigId(id.0) == rk
+                        {
+                            seq_stmts.extend(then_stmts.iter().cloned());
+                        } else {
+                            seq_stmts.push(stmt.clone());
+                        }
+                    }
+                }
+                let mut avail_w_k = self.cached_state_wire_set.clone();
+                avail_w_k.extend(base_written_wires.iter().copied());
+                avail_w_k.extend(c_k_written.iter().copied());
+                let cand_wire_defs_k = collect_safe_wire_defs(
+                    self.flat,
+                    &HashSet::new(),
+                    &avail_w_k,
+                    &available_outputs,
+                );
+                let seq_stmts = optimize_seq_stmts(&seq_stmts, &cand_wire_defs_k, self.flat);
+
+                let extra_int_shadows = collect_indexed_action_extra_shadows(
+                    &seq_stmts,
+                    &cand_wire_defs_k,
+                    &self.guaranteed_onehot,
+                    self.flat,
+                    &avail_w_k,
+                    &stateful_set,
+                );
+                let mut internal_set: HashSet<FlatSigId> = HashSet::new();
+                collect_seq_shadow_needs(
+                    &seq_stmts,
+                    &mut HashMap::new(),
+                    &mut internal_set,
+                    self.flat,
+                    &stateful_set,
+                );
+                internal_set.extend(extra_int_shadows);
+                internal_set.retain(|r| !cross_shadow_set.contains(r));
+                let mut internal_shadows: Vec<FlatSigId> = dom
+                    .stateful_regs
+                    .iter()
+                    .copied()
+                    .filter(|r| internal_set.contains(r))
+                    .collect();
+                internal_shadows.sort();
+
+                let mut group_written_regs = HashSet::new();
+                let mut raw_stmt_reads = HashSet::new();
+                collect_stmt_sig_io(&seq_stmts, &mut group_written_regs, &mut raw_stmt_reads);
+                group_written_regs.retain(|s| stateful_set.contains(s));
+                let gk_written_plus_prev: HashSet<FlatSigId> = written_before_k
+                    .iter()
+                    .copied()
+                    .chain(group_written_regs.iter().copied())
+                    .filter(|r| !cross_shadow_set.contains(r) && !internal_set.contains(r))
+                    .collect();
+                written_before_k.extend(group_written_regs);
+
+                let wire_defs_k = collect_safe_wire_defs(
+                    self.flat,
+                    &gk_written_plus_prev,
+                    &avail_w_k,
+                    &available_outputs,
+                );
+                let mut seq_reads = HashSet::new();
+                collect_seq_emitted_reads(
+                    &seq_stmts,
+                    &wire_defs_k,
+                    &self.guaranteed_onehot,
+                    self.flat,
+                    &avail_w_k,
+                    &mut seq_reads,
+                );
+                let wire_def_rhs_reads = self.collect_wire_def_closure(&seq_reads, &wire_defs_k);
+                let wire_defs_sigs: HashSet<FlatSigId> = wire_def_rhs_reads
+                    .into_iter()
+                    .chain(seq_reads.iter().copied())
+                    .collect();
+
+                let mut raw_reads = HashSet::new();
+                for &cnode in &comb_nodes {
+                    collect_comb_node_read_sigs(cnode, self.flat, &mut raw_reads);
+                    if let Some(gs) = guard_plan.node_guards.get(&cnode) {
+                        for &g in gs {
+                            if g != rk {
+                                raw_reads.insert(g);
+                            }
+                        }
+                    }
+                }
+                for &mi in &memories {
+                    let ram = &self.flat.memories[mi];
+                    if let Some(en) = ram.enable
+                        && en != rk
+                    {
+                        raw_reads.insert(en);
+                    }
+                    if ram.synchronous {
+                        raw_reads.insert(ram.raddr);
+                    }
+                    raw_reads.extend([ram.waddr, ram.wdata, ram.wmask]);
+                }
+                for &ii in &island_indices {
+                    let isl = &dom.fused_islands[ii];
+                    raw_reads.extend(isl.input_signals.iter().copied());
+                    if let Some(gate) = &isl.gate {
+                        let skip_gate =
+                            matches!(gate, Expr::Signal { id, width: 1 } if FlatSigId(id.0) == rk);
+                        if !skip_gate {
+                            collect_expr_sigs(gate, &mut raw_reads);
+                        }
+                    }
+                }
+                raw_reads.extend(wire_defs_sigs.iter().copied());
+
+                let mut ext_params: Vec<FlatSigId> = raw_reads
+                    .into_iter()
+                    .filter(|s| {
+                        self.flat.signal(*s).width > 0
+                            && !c_k_written.contains(s)
+                            && (matches!(
+                                self.flat.signal(*s).kind,
+                                SignalKind::PortInput | SignalKind::PortOutput | SignalKind::Wire
+                            ) || cross_shadow_set.contains(s))
+                    })
+                    .collect();
+                ext_params.sort();
+                ext_params.dedup();
+
+                groups.push(GatedGroupPlan {
+                    root_en: rk,
+                    comb_nodes,
+                    memories,
+                    island_indices,
+                    seq_stmts,
+                    internal_shadows,
+                    ext_params,
+                    wire_defs_sigs,
+                    unshadowed_regs: gk_written_plus_prev,
+                });
+            }
+
+            let cached_wire_guards = self.compute_cached_wire_guards(&guard_plan, &groups);
+
+            return DomainSteadyPlan {
+                guard_plan,
+                assertion_plan,
+                groups,
+                base_pre_nodes,
+                base_memories,
+                base_island_indices,
+                base_seq_stmts,
+                cross_shadows,
+                base_shadows,
+                cached_wire_guards,
+            };
+        }
+    }
+
+    fn compute_cached_wire_guards(
+        &self,
+        guard_plan: &PreSeqGuardPlan,
+        groups: &[GatedGroupPlan],
+    ) -> HashMap<FlatSigId, HashSet<FlatSigId>> {
+        let mut cached_wire_guards = guard_plan.external_sig_guards.clone();
+        for grp in groups {
+            if grp.should_outline() {
+                let mut g_enriched = HashSet::new();
+                g_enriched.insert(grp.root_en);
+                for (&pg, zeros) in &guard_plan.zero_when_guard_false {
+                    if zeros.contains(&grp.root_en) {
+                        g_enriched.insert(pg);
+                    }
+                }
+                for &p in &grp.ext_params {
+                    if self.cached_state_wire_set.contains(&p) {
+                        cached_wire_guards
+                            .entry(p)
+                            .and_modify(|gs| gs.retain(|g| g_enriched.contains(g)))
+                            .or_insert_with(|| g_enriched.clone());
+                    }
+                }
+            }
+        }
+        let mut state_written_set: HashSet<FlatSigId> = HashSet::new();
+        for &cnode in &self.analyzed.state_output_comb_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            state_written_set.extend(ws);
+        }
+        for gs in cached_wire_guards.values_mut() {
+            gs.retain(|g| {
+                !self.unpacked_arrays.contains_key(g)
+                    && self.flat.signal(*g).width <= 64
+                    && (self.flat.signal(*g).kind == SignalKind::Reg
+                        || state_written_set.contains(g))
+            });
+        }
+        cached_wire_guards.retain(|_, gs| !gs.is_empty());
+        cached_wire_guards
+    }
+
+    fn emit_gated_group_body(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        steady_plan: &DomainSteadyPlan,
+        grp: &GatedGroupPlan,
+        base_overrides: &HashMap<FlatSigId, String>,
+        is_outlined: bool,
+        available_outputs: &HashSet<FlatSigId>,
+    ) -> Result<(), SimError> {
+        let mut c_k_written = HashSet::new();
+        for &cnode in &grp.comb_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            c_k_written.extend(ws);
+        }
+
+        let mut stripped_guards: HashMap<CombNode, Vec<FlatSigId>> = HashMap::new();
+        let mut external_uses: HashSet<FlatSigId> = HashSet::new();
+        for &cnode in &grp.comb_nodes {
+            if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
+                let sgs: Vec<FlatSigId> = gs.iter().copied().filter(|&g| g != grp.root_en).collect();
+                if !sgs.is_empty() {
+                    external_uses.extend(sgs.iter().copied());
+                    stripped_guards.insert(cnode, sgs);
+                }
+            }
+        }
+        for &mi in &grp.memories {
+            let ram = &self.flat.memories[mi];
+            if let Some(en) = ram.enable
+                && en != grp.root_en
+            {
+                external_uses.insert(en);
+            }
+            if ram.synchronous {
+                external_uses.insert(ram.raddr);
+            }
+            external_uses.extend([ram.waddr, ram.wdata, ram.wmask]);
+        }
+        for &ii in &grp.island_indices {
+            let isl = &dom.fused_islands[ii];
+            external_uses.extend(isl.input_signals.iter().copied());
+            if let Some(gate) = &isl.gate {
+                collect_expr_sigs(gate, &mut external_uses);
+            }
+        }
+        external_uses.extend(grp.wire_defs_sigs.iter().copied());
+
+        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
+        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
+        self.emit_clustered_comb_nodes(
+            &grp.comb_nodes,
+            &stripped_guards,
+            &external_uses,
+            base_overrides,
+            &mut dst_map,
+            &mut local_wires,
+        )?;
+
+        let mut pre_edge_overrides = base_overrides.clone();
+        pre_edge_overrides.extend(local_wires);
+        let empty_ring = HashMap::new();
+        let edge_scope = ReadScope::Member {
+            overrides: &pre_edge_overrides,
+            ring_elem_overrides: &empty_ring,
+        };
+
+        for &mi in &grp.memories {
+            let ram = &self.flat.memories[mi];
+            if ram.enable == Some(grp.root_en) {
+                self.emit_memory_edge_updates(mi, ram, &edge_scope);
+            } else {
+                self.emit_memory_edge(mi, ram, &edge_scope);
+            }
+        }
+        for &ii in &grp.island_indices {
+            self.emit_island_eval(&dom.fused_islands[ii], Some(grp.root_en), &edge_scope)?;
+        }
+
+        let mut read_overrides = pre_edge_overrides;
+        self.emit_shadow_snapshots(&grp.internal_shadows, &mut read_overrides);
+
+        let reg_dsts = self.stateful_reg_member_map(dom);
+        let mut avail_w = if is_outlined {
+            HashSet::new()
+        } else {
+            self.cached_state_wire_set.clone()
+        };
+        avail_w.extend(c_k_written);
+        for &sig in base_overrides.keys() {
+            if self.flat.signal(sig).kind == SignalKind::Wire {
+                avail_w.insert(sig);
+            }
+        }
+        let mut wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &grp.unshadowed_regs,
+            &avail_w,
+            available_outputs,
+        );
+        if is_outlined {
+            wire_defs.retain(|_, rhs| {
+                let mut rs = HashSet::new();
+                collect_expr_sigs(rhs, &mut rs);
+                rs.into_iter().all(|r| {
+                    self.flat.signal(r).kind != SignalKind::PortInput
+                        || base_overrides.contains_key(&r)
+                })
+            });
+        }
+        let seq_scope = ReadScope::Member {
+            overrides: &read_overrides,
+            ring_elem_overrides: &empty_ring,
+        };
+        self.emit_stmts_with_seq_opt(&grp.seq_stmts, &wire_defs, &seq_scope, &reg_dsts, &avail_w)?;
+
+        for &ii in &grp.island_indices {
+            self.emit_island_commit(&dom.fused_islands[ii], Some(grp.root_en));
+        }
+        Ok(())
+    }
+
+    fn emit_outlined_gated_group(
+        &mut self,
+        cname: &str,
+        g_idx: usize,
+        dom: &ClockDomainAnalysis,
+        steady_plan: &DomainSteadyPlan,
+        grp: &GatedGroupPlan,
+    ) -> Result<(), SimError> {
+        let mut params = Vec::with_capacity(grp.ext_params.len());
+        let mut base_overrides: HashMap<FlatSigId, String> = HashMap::new();
+        for &sig in &grp.ext_params {
+            let pname = format!("_p_{}", sig.0);
+            let pty = if let Some(&ua) = self.unpacked_arrays.get(&sig) {
+                format!("const std::array<{}, {}>&", cpp_type(ua.elem_w), ua.count)
+            } else {
+                format!("neo_sim::param_t<{}>", self.flat.signal(sig).width)
+            };
+            params.push(format!("{pty} {pname}"));
+            base_overrides.insert(sig, pname);
+        }
+        let sig_str = params.join(", ");
+        self.line(&format!(
+            "[[gnu::noinline]] void step_gated_{cname}_{g_idx}({sig_str}) noexcept {{"
+        ));
+        self.indent += 1;
+        let mut avail_outs = HashSet::new();
+        for &sig in &grp.ext_params {
+            if self.flat.signal(sig).kind == SignalKind::PortOutput {
+                avail_outs.insert(sig);
+            }
+        }
+        self.emit_gated_group_body(
+            dom,
+            steady_plan,
+            grp,
+            &base_overrides,
+            true,
+            &avail_outs,
+        )?;
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
+    fn emit_domain_steady_body(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        steady_plan: &DomainSteadyPlan,
+    ) -> Result<(), SimError> {
+        let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
+        let cross_shadow_set: HashSet<FlatSigId> =
+            steady_plan.cross_shadows.iter().copied().collect();
+        let base_shadow_set: HashSet<FlatSigId> =
+            steady_plan.base_shadows.iter().copied().collect();
+
+        let mut base_avail_wires = self.cached_state_wire_set.clone();
+        let mut base_avail_outputs = self.cached_state_output_set.clone();
+        for &cnode in &steady_plan.base_pre_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            for sig in ws {
+                match self.flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        base_avail_wires.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        base_avail_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+        let unshadowed_base: HashSet<FlatSigId> = dom
+            .stateful_regs
+            .iter()
+            .copied()
+            .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
+            .collect();
+        let base_wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &unshadowed_base,
+            &base_avail_wires,
+            &base_avail_outputs,
+        );
+
+        let mut base_seq_reads = HashSet::new();
+        collect_seq_emitted_reads(
+            &steady_plan.base_seq_stmts,
+            &base_wire_defs,
+            &self.guaranteed_onehot,
+            self.flat,
+            &base_avail_wires,
+            &mut base_seq_reads,
+        );
+
+        let mut base_external_uses: HashSet<FlatSigId> = HashSet::new();
+        self.collect_assertion_reads_for_dom(
+            dom,
+            false,
+            &steady_plan.assertion_plan,
+            &mut base_external_uses,
+        );
+        for grp in &steady_plan.groups {
+            base_external_uses.insert(grp.root_en);
+            base_external_uses.extend(grp.ext_params.iter().copied());
+        }
+        for &mi in &steady_plan.base_memories {
+            let ram = &self.flat.memories[mi];
+            if let Some(en) = ram.enable {
+                base_external_uses.insert(en);
+            }
+            if ram.synchronous {
+                base_external_uses.insert(ram.raddr);
+            }
+            base_external_uses.extend([ram.waddr, ram.wdata, ram.wmask]);
+        }
+        for &ii in &steady_plan.base_island_indices {
+            let isl = &dom.fused_islands[ii];
+            base_external_uses.extend(isl.input_signals.iter().copied());
+            if let Some(gate) = &isl.gate {
+                collect_expr_sigs(gate, &mut base_external_uses);
+            }
+        }
+        base_external_uses.extend(base_seq_reads);
+        for &cnode in &steady_plan.base_pre_nodes {
+            if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
+                base_external_uses.extend(gs.iter().copied());
+            }
+        }
+
+        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
+        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
+        let empty_overrides = HashMap::new();
+        self.emit_clustered_comb_nodes(
+            &steady_plan.base_pre_nodes,
+            &steady_plan.guard_plan.node_guards,
+            &base_external_uses,
+            &empty_overrides,
+            &mut dst_map,
+            &mut local_wires,
+        )?;
+
+        let empty_ring = HashMap::new();
+        let assert_scope = ReadScope::Member {
+            overrides: &local_wires,
+            ring_elem_overrides: &empty_ring,
+        };
+        self.emit_assertions_only(dom, false, &steady_plan.assertion_plan, &assert_scope);
+
+        // Snapshot cross-group shadows before any gated group runs.
+        let mut cross_and_wires = local_wires;
+        self.emit_shadow_snapshots(&steady_plan.cross_shadows, &mut cross_and_wires);
+
+        // Execute gated groups G_0..G_{m-1}.
+        let caller_scope = ReadScope::Member {
+            overrides: &cross_and_wires,
+            ring_elem_overrides: &empty_ring,
+        };
+        for (g_idx, grp) in steady_plan.groups.iter().enumerate() {
+            let en_s = self.read_sig(grp.root_en, &caller_scope);
+            if grp.should_outline() {
+                let args: Vec<String> = grp
+                    .ext_params
+                    .iter()
+                    .map(|&s| self.read_sig(s, &caller_scope))
+                    .collect();
+                self.line(&format!(
+                    "if (({en_s}) != 0) step_gated_{cname}_{g_idx}({});",
+                    args.join(", ")
+                ));
+            } else {
+                self.line(&format!("if (({en_s}) != 0) {{"));
+                self.indent += 1;
+                self.emit_gated_group_body(
+                    dom,
+                    steady_plan,
+                    grp,
+                    &cross_and_wires,
+                    false,
+                    &base_avail_outputs,
+                )?;
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+
+        let base_edge_scope = ReadScope::Member {
+            overrides: &cross_and_wires,
+            ring_elem_overrides: &empty_ring,
+        };
+        for &mi in &steady_plan.base_memories {
+            self.emit_memory_edge(mi, &self.flat.memories[mi], &base_edge_scope);
+        }
+        for &ii in &steady_plan.base_island_indices {
+            self.emit_island_eval(&dom.fused_islands[ii], None, &base_edge_scope)?;
+        }
+
+        let mut base_read_overrides = cross_and_wires;
+        self.emit_shadow_snapshots(&steady_plan.base_shadows, &mut base_read_overrides);
+        let reg_dsts = self.stateful_reg_member_map(dom);
+        let base_seq_scope = ReadScope::Member {
+            overrides: &base_read_overrides,
+            ring_elem_overrides: &empty_ring,
+        };
+        self.emit_stmts_with_seq_opt(
+            &steady_plan.base_seq_stmts,
+            &base_wire_defs,
+            &base_seq_scope,
+            &reg_dsts,
+            &base_avail_wires,
+        )?;
+
+        for &ii in &steady_plan.base_island_indices {
+            self.emit_island_commit(&dom.fused_islands[ii], None);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_domain_step_plan(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+    ) -> (
+        Vec<CombNode>,
+        HashSet<FlatSigId>,
+        HashSet<FlatSigId>,
+        Vec<Stmt>,
+        Vec<Stmt>,
+        HashSet<FlatSigId>,
+        Vec<(FlatSigId, HashSet<FlatSigId>)>,
+        PreSeqGuardPlan,
+        WireDefs<'a>,
+        Vec<FlatSigId>,
+        FoldedAssertionPlan,
+    ) {
+        let pre_nodes: Vec<CombNode> = dom
+            .pre_seq_comb_nodes
+            .iter()
+            .copied()
+            .filter(|n| !self.state_output_comb_set.contains(n))
+            .collect();
+        let mut available_wires = self.cached_state_wire_set.clone();
+        let mut available_outputs = self.cached_state_output_set.clone();
+        for &cnode in &pre_nodes {
+            let mut pre_written = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut pre_written);
+            for sig in pre_written {
+                match self.flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        available_wires.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        available_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+
+        let candidate_wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &HashSet::new(),
+            &available_wires,
+            &available_outputs,
+        );
+        let opt_reset_seq = if reset_active {
+            Vec::new()
+        } else {
+            optimize_seq_stmts(
+                &dom.stateful_reset_seq_stmts,
+                &candidate_wire_defs,
+                self.flat,
+            )
+        };
+        let opt_unreset_seq = optimize_seq_stmts(
+            &dom.stateful_unreset_seq_stmts,
+            &candidate_wire_defs,
+            self.flat,
+        );
+
+        let mut combined_seq = opt_reset_seq.clone();
+        combined_seq.extend(opt_unreset_seq.iter().cloned());
+        let stateful_set: HashSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
+        let mut shadow_set: HashSet<FlatSigId> = dom.needs_shadow_regs.iter().copied().collect();
+        let extra_shadows = collect_indexed_action_extra_shadows(
+            &combined_seq,
+            &candidate_wire_defs,
+            &self.guaranteed_onehot,
+            self.flat,
+            &available_wires,
+            &stateful_set,
+        );
+        shadow_set.extend(extra_shadows);
+        let mut effective_shadows: Vec<FlatSigId> = dom
+            .stateful_regs
+            .iter()
+            .copied()
+            .filter(|r| shadow_set.contains(r))
+            .collect();
+        effective_shadows.sort();
+
+        let unshadowed_written: HashSet<FlatSigId> = dom
+            .stateful_regs
+            .iter()
+            .copied()
+            .filter(|r| !shadow_set.contains(r))
+            .collect();
+        let wire_defs = collect_safe_wire_defs(
+            self.flat,
+            &unshadowed_written,
+            &available_wires,
+            &available_outputs,
+        );
+
+        let assertion_plan =
+            self.plan_folded_assertions(dom, reset_active, &available_wires, &available_outputs);
+        let (unconditional_reads, extra_guarded_reads) =
+            self.seed_domain_guard_uses(dom, reset_active, &assertion_plan);
+        let non_scalar_regs: HashSet<FlatSigId> = self.unpacked_arrays.keys().copied().collect();
+        let guard_plan = plan_pre_seq_guards(
+            &pre_nodes,
+            &combined_seq,
+            &wire_defs,
+            &self.guaranteed_onehot,
+            &unconditional_reads,
+            &extra_guarded_reads,
+            &self.cached_state_wire_set,
+            &self.cached_state_output_set,
+            &non_scalar_regs,
+            self.flat,
+        );
+        (
+            pre_nodes,
+            available_wires,
+            available_outputs,
+            opt_reset_seq,
+            opt_unreset_seq,
+            unconditional_reads,
+            extra_guarded_reads,
+            guard_plan,
+            wire_defs,
+            effective_shadows,
+            assertion_plan,
+        )
+    }
+
+    fn emit_domain_step_body(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+    ) -> Result<(), SimError> {
+        let (
+            pre_nodes,
+            available_wires,
+            _available_outputs,
+            opt_reset_seq,
+            opt_unreset_seq,
+            unconditional_reads,
+            extra_guarded_reads,
+            guard_plan,
+            wire_defs,
+            effective_shadows,
+            assertion_plan,
+        ) = self.prepare_domain_step_plan(dom, reset_active);
+
+        let live_nodes: Vec<CombNode> = pre_nodes
+            .iter()
+            .copied()
+            .filter(|cnode| {
+                let mut ws = Vec::new();
+                collect_comb_node_written_sigs(*cnode, self.flat, &mut ws);
+                ws.is_empty() || !ws.iter().all(|s| guard_plan.dead_sigs.contains(s))
+            })
+            .collect();
+
+        let mut seq_external_uses = unconditional_reads;
+        for (s, _) in &extra_guarded_reads {
+            seq_external_uses.insert(*s);
+        }
+        self.collect_assertion_reads_for_dom(
+            dom,
+            reset_active,
+            &assertion_plan,
+            &mut seq_external_uses,
+        );
+        {
+            let mut sr = HashSet::new();
+            collect_seq_emitted_reads(
+                &opt_reset_seq,
+                &wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                &available_wires,
+                &mut sr,
+            );
+            collect_seq_emitted_reads(
+                &opt_unreset_seq,
+                &wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                &available_wires,
+                &mut sr,
+            );
+            seq_external_uses.extend(sr);
+        }
+        for gs in guard_plan.node_guards.values() {
+            seq_external_uses.extend(gs.iter().copied());
+        }
+
+        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
+        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
+        let empty_overrides = HashMap::new();
+        self.emit_clustered_comb_nodes(
+            &live_nodes,
+            &guard_plan.node_guards,
+            &seq_external_uses,
+            &empty_overrides,
+            &mut dst_map,
+            &mut local_wires,
+        )?;
+
+        let empty_ring = HashMap::new();
+        let scope = ReadScope::Member {
+            overrides: &local_wires,
+            ring_elem_overrides: &empty_ring,
+        };
+        self.emit_edge_effects(dom, reset_active, &assertion_plan, &scope);
+
+        let mut evaluated_islands = Vec::new();
+        for isl in &dom.fused_islands {
+            if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {
+                continue;
+            }
+            self.emit_island_eval(isl, None, &scope)?;
+            evaluated_islands.push(isl);
+        }
+
+        let mut read_overrides = local_wires;
+        self.emit_shadow_snapshots(&effective_shadows, &mut read_overrides);
+
         let reg_dsts = self.stateful_reg_member_map(dom);
         let read_scope = ReadScope::Member {
             overrides: &read_overrides,
             ring_elem_overrides: &empty_ring,
         };
         if reset_active {
-            // Resettable stateful regs take their reset constants; unreset stateful regs advance normally!
             let empty = HashMap::new();
             let const_scope = ReadScope::PureLocal { locals: &empty };
             self.emit_seq_stmts(dom, &dom.stateful_reset_stmts, &const_scope, &reg_dsts, false)?;
-            self.emit_stmts_with_seq_opt(&opt_unreset_seq, &wire_defs, &read_scope, &reg_dsts)?;
+            self.emit_stmts_with_seq_opt(
+                &opt_unreset_seq,
+                &wire_defs,
+                &read_scope,
+                &reg_dsts,
+                &available_wires,
+            )?;
         } else {
-            self.emit_stmts_with_seq_opt(&opt_reset_seq, &wire_defs, &read_scope, &reg_dsts)?;
-            self.emit_stmts_with_seq_opt(&opt_unreset_seq, &wire_defs, &read_scope, &reg_dsts)?;
+            self.emit_stmts_with_seq_opt(
+                &opt_reset_seq,
+                &wire_defs,
+                &read_scope,
+                &reg_dsts,
+                &available_wires,
+            )?;
+            self.emit_stmts_with_seq_opt(
+                &opt_unreset_seq,
+                &wire_defs,
+                &read_scope,
+                &reg_dsts,
+                &available_wires,
+            )?;
         }
 
-        // Commit fused pipeline ring updates (or reset rings).
         for isl in &dom.fused_islands {
             if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {
                 self.line(&format!("init_pipe_{}(true);", isl.id));
             } else if evaluated_islands.iter().any(|e| e.id == isl.id) {
-                let id = isl.id;
-                if isl.gate.is_some() {
-                    self.line(&format!("if (_pipe_en_{id}) {{"));
-                    self.indent += 1;
-                }
-                self.line(&format!(
-                    "pipe_ring_{id}[pipe_head_{id}] = _pipe_next_{id};"
-                ));
-                self.line(&format!(
-                    "if (++pipe_head_{id} == {}) pipe_head_{id} = 0;",
-                    isl.depth
-                ));
-                if isl.gate.is_some() {
-                    self.indent -= 1;
-                    self.line("}");
-                }
+                self.emit_island_commit(isl, None);
             }
         }
 
@@ -2453,7 +5476,8 @@ impl<'a> CppEmitter<'a> {
                 self.line(&format!("_xbuf_{}_{i}[lane] = {expr};", isl.id));
             }
         }
-        self.emit_edge_effects(dom, false, &capture_scope);
+        let empty_assert_plan = FoldedAssertionPlan::default();
+        self.emit_edge_effects(dom, false, &empty_assert_plan, &capture_scope);
         // Snapshot shadow regs and update stateful FSM regs (if any).
         let mut read_overrides = local_wires;
         for &r in &dom.needs_shadow_regs {
@@ -2859,7 +5883,7 @@ impl<'a> CppEmitter<'a> {
         if stmts.is_empty() {
             return Ok(());
         }
-        let wire_defs = if allow_wire_expansion {
+        let (wire_defs, in_scope_wires) = if allow_wire_expansion {
             let shadow_set: HashSet<FlatSigId> = dom.needs_shadow_regs.iter().copied().collect();
             let unshadowed_written: HashSet<FlatSigId> = dom
                 .stateful_regs
@@ -2882,17 +5906,18 @@ impl<'a> CppEmitter<'a> {
                     }
                 }
             }
-            collect_safe_wire_defs(
+            let defs = collect_safe_wire_defs(
                 self.flat,
                 &unshadowed_written,
                 &available_wires,
                 &available_outputs,
-            )
+            );
+            (defs, available_wires)
         } else {
-            HashMap::new()
+            (HashMap::new(), HashSet::new())
         };
         let optimized = optimize_seq_stmts(stmts, &wire_defs, self.flat);
-        self.emit_stmts_with_seq_opt(&optimized, &wire_defs, read_scope, dst_map)
+        self.emit_stmts_with_seq_opt(&optimized, &wire_defs, read_scope, dst_map, &in_scope_wires)
     }
 
     fn emit_stmts_with_seq_opt(
@@ -2901,6 +5926,7 @@ impl<'a> CppEmitter<'a> {
         wire_defs: &WireDefs<'_>,
         read_scope: &ReadScope<'_>,
         dst_map: &HashMap<FlatSigId, String>,
+        in_scope_wires: &HashSet<FlatSigId>,
     ) -> Result<(), SimError> {
         let mut idx = 0usize;
         while idx < stmts.len() {
@@ -2931,9 +5957,13 @@ impl<'a> CppEmitter<'a> {
                     continue;
                 }
             }
-            if let Some((consumed, action)) =
-                match_indexed_seq_run(&stmts[idx..], wire_defs, &self.guaranteed_onehot, self.flat)
-                && self.can_emit_indexed_action(&action, dst_map)
+            if let Some((consumed, action)) = match_indexed_seq_run(
+                &stmts[idx..],
+                wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                in_scope_wires,
+            ) && self.can_emit_indexed_action(&action, dst_map)
             {
                 self.emit_indexed_action(&action, read_scope, dst_map, &[])?;
                 idx += consumed;
@@ -2950,14 +5980,26 @@ impl<'a> CppEmitter<'a> {
                     let c_bool = self.emit_cond_bool(cond, read_scope)?;
                     self.line(&format!("if ({c_bool}) {{"));
                     self.indent += 1;
-                    self.emit_stmts_with_seq_opt(then_stmts, wire_defs, read_scope, dst_map)?;
+                    self.emit_stmts_with_seq_opt(
+                        then_stmts,
+                        wire_defs,
+                        read_scope,
+                        dst_map,
+                        in_scope_wires,
+                    )?;
                     self.indent -= 1;
                     if else_stmts.is_empty() {
                         self.line("}");
                     } else {
                         self.line("} else {");
                         self.indent += 1;
-                        self.emit_stmts_with_seq_opt(else_stmts, wire_defs, read_scope, dst_map)?;
+                        self.emit_stmts_with_seq_opt(
+                            else_stmts,
+                            wire_defs,
+                            read_scope,
+                            dst_map,
+                            in_scope_wires,
+                        )?;
                         self.indent -= 1;
                         self.line("}");
                     }
@@ -2989,9 +6031,34 @@ impl<'a> CppEmitter<'a> {
                     && *count <= 64
                     && self.flat.signal(*sig).width <= 128
             }
-            IndexedAction::Guarded { else_actions, .. } => else_actions
-                .iter()
-                .all(|ea| self.can_emit_indexed_action(ea, dst_map)),
+            IndexedAction::MaskedWrite { count, write } => {
+                *count <= 64 && write.elem_w <= 1024
+            }
+            IndexedAction::MultiPortOneHotWrite {
+                elem_w,
+                count,
+                matrix,
+                select,
+                ..
+            } => {
+                !matrix.ports.is_empty()
+                    && matrix.ports.len() <= 16
+                    && *count >= 2
+                    && *elem_w <= 1024
+                    && select.elem_w == *elem_w
+            }
+            IndexedAction::Guarded {
+                then_actions,
+                else_actions,
+                ..
+            } => {
+                then_actions
+                    .iter()
+                    .all(|ta| self.can_emit_indexed_action(ta, dst_map))
+                    && else_actions
+                        .iter()
+                        .all(|ea| self.can_emit_indexed_action(ea, dst_map))
+            }
         }
     }
 
@@ -3123,6 +6190,217 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
+    fn apply_skips_to_mask(&mut self, mv: &str, skips: &[IndexedSkip]) {
+        for sk in skips {
+            match sk {
+                IndexedSkip::Single { hit, idx } => {
+                    self.line(&format!("if ({hit}) {mv} &= ~(uint64_t(1) << {idx});"));
+                }
+                IndexedSkip::Mask(m) => {
+                    self.line(&format!("{mv} &= ~({m});"));
+                }
+                IndexedSkip::AllowMask(am) => {
+                    self.line(&format!("{mv} &= ({am});"));
+                }
+            }
+        }
+    }
+
+    fn append_single_skip_conds(run_cond: &mut Vec<String>, iv: &str, skips: &[IndexedSkip]) {
+        for sk in skips {
+            match sk {
+                IndexedSkip::Single { hit, idx } => {
+                    run_cond.push(format!("!({hit} && ({iv} == {idx}))"));
+                }
+                IndexedSkip::Mask(m) => {
+                    run_cond.push(format!("((({m} >> {iv}) & 1ULL) == 0ULL)"));
+                }
+                IndexedSkip::AllowMask(am) => {
+                    run_cond.push(format!("((({am} >> {iv}) & 1ULL) != 0ULL)"));
+                }
+            }
+        }
+    }
+
+    fn emit_or_terms_mask(
+        &mut self,
+        or_terms: &[OrMaskTerm],
+        count: u32,
+        read_scope: &ReadScope<'_>,
+    ) -> Result<String, SimError> {
+        let full_mask = if count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        let mut slice_exprs = Vec::new();
+        let mut idx_terms = Vec::new();
+        for term in or_terms {
+            match term {
+                OrMaskTerm::MaskSlice {
+                    sig,
+                    sig_w,
+                    base_lo,
+                    inverted,
+                    inv_guards,
+                } => {
+                    let sl = self.read_packed_slice(*sig, *sig_w, *base_lo, count, read_scope);
+                    let raw = format!("static_cast<uint64_t>({sl})");
+                    let val = if *inverted {
+                        format!("((~{raw}) & {full_mask:#x}ULL)")
+                    } else {
+                        raw
+                    };
+                    if inv_guards.is_empty() {
+                        slice_exprs.push(val);
+                    } else {
+                        let mut gp = Vec::with_capacity(inv_guards.len());
+                        for g in inv_guards {
+                            let gs = self.emit_expr(g, read_scope)?;
+                            gp.push(to_bool_expr(&gs, g.width()));
+                        }
+                        slice_exprs.push(format!("(({}) ? {val} : 0ULL)", gp.join(" && ")));
+                    }
+                }
+                OrMaskTerm::SingleIndexEq {
+                    idx_expr,
+                    inv_guards,
+                } => {
+                    idx_terms.push((idx_expr, inv_guards));
+                }
+            }
+        }
+        let bm = self.fresh_tmp("bm");
+        let init = if slice_exprs.is_empty() {
+            "0ULL".to_string()
+        } else {
+            slice_exprs.join(" | ")
+        };
+        self.line(&format!("uint64_t {bm} = {init};"));
+        for (idx_expr, inv_guards) in idx_terms {
+            let exact_pow2 = idx_expr.width() < 32 && count == (1u32 << idx_expr.width());
+            let has_inv = !inv_guards.is_empty();
+            if has_inv {
+                let mut gp = Vec::with_capacity(inv_guards.len());
+                for g in inv_guards {
+                    let gs = self.emit_expr(g, read_scope)?;
+                    gp.push(to_bool_expr(&gs, g.width()));
+                }
+                self.line(&format!("if ({}) {{", gp.join(" && ")));
+                self.indent += 1;
+            }
+            let idx_s = self.emit_expr(idx_expr, read_scope)?;
+            if exact_pow2 {
+                self.line(&format!(
+                    "{bm} |= (uint64_t(1) << static_cast<uint64_t>({idx_s}));"
+                ));
+            } else {
+                let ix = self.fresh_tmp("oi");
+                self.line(&format!(
+                    "const uint64_t {ix} = static_cast<uint64_t>({idx_s});"
+                ));
+                self.line(&format!("if ({ix} < {count}ULL) {bm} |= (uint64_t(1) << {ix});"));
+            }
+            if has_inv {
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+        Ok(bm)
+    }
+
+    fn emit_word_const_bit_update(&mut self, dst: &str, dst_w: u32, base_lo: u32, val_bit: u8, bm: &str) {
+        let ty = cpp_type(dst_w);
+        let shifted = if base_lo == 0 {
+            format!("static_cast<{ty}>({bm})")
+        } else {
+            format!("(static_cast<{ty}>({bm}) << {base_lo})")
+        };
+        if val_bit == 0 {
+            self.line(&format!(
+                "if ({bm} != 0ULL) {dst} = static_cast<{ty}>({dst} & ~{shifted});"
+            ));
+        } else {
+            self.line(&format!(
+                "if ({bm} != 0ULL) {dst} = static_cast<{ty}>({dst} | {shifted});"
+            ));
+        }
+    }
+
+    fn extract_indexed_write_noop_guard<'b>(w: &'b crate::seq_opt::IndexedWrite) -> Option<&'b Expr> {
+        let is_self_slice = |e: &IndexedExpr| {
+            matches!(
+                e,
+                IndexedExpr::StridedSlice {
+                    sig,
+                    base_lo,
+                    stride,
+                    elem_w,
+                    ..
+                } if *sig == w.sig && *base_lo == w.base_lo && *stride == w.stride && *elem_w == w.elem_w
+            )
+        };
+        let unwrap_bitnot_inv = |e: &'b IndexedExpr| -> Option<&'b Expr> {
+            match e {
+                IndexedExpr::Invariant(Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    operand,
+                    ..
+                }) => Some(operand.as_ref()),
+                IndexedExpr::Invariant(Expr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand,
+                    width: 1,
+                }) => Some(operand.as_ref()),
+                IndexedExpr::Unary {
+                    op: UnaryOp::BitNot,
+                    operand,
+                    ..
+                } => match operand.as_ref() {
+                    IndexedExpr::Invariant(inner) => Some(inner),
+                    _ => None,
+                },
+                IndexedExpr::Unary {
+                    op: UnaryOp::LogNot,
+                    operand,
+                    width: 1,
+                } => match operand.as_ref() {
+                    IndexedExpr::Invariant(inner) => Some(inner),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let IndexedExpr::Binary { op, lhs, rhs, .. } = &w.rhs else {
+            return None;
+        };
+        match op {
+            BinaryOp::BitAnd => {
+                if is_self_slice(lhs) {
+                    unwrap_bitnot_inv(rhs)
+                } else if is_self_slice(rhs) {
+                    unwrap_bitnot_inv(lhs)
+                } else {
+                    None
+                }
+            }
+            BinaryOp::BitOr | BinaryOp::BitXor => {
+                if is_self_slice(lhs)
+                    && let IndexedExpr::Invariant(inner) = rhs.as_ref()
+                {
+                    Some(inner)
+                } else if is_self_slice(rhs)
+                    && let IndexedExpr::Invariant(inner) = lhs.as_ref()
+                {
+                    Some(inner)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn emit_indexed_action(
         &mut self,
         action: &IndexedAction,
@@ -3136,44 +6414,13 @@ impl<'a> CppEmitter<'a> {
                 base_lo,
                 count,
                 val_bit,
-                or_masks,
+                or_terms,
             } => {
                 let dst_w = self.flat.signal(*sig).width;
                 let dst = dst_map[sig].clone();
-                let mut terms = Vec::with_capacity(or_masks.len());
-                for &(msig, mw, mlo) in or_masks {
-                    let ms = self.read_sig(msig, read_scope);
-                    let sl = if mlo == 0 && *count == mw {
-                        ms
-                    } else {
-                        format!("neo_sim::slice<{mw}, {}, {mlo}>({ms})", mlo + count - 1)
-                    };
-                    terms.push(format!("static_cast<uint64_t>({sl})"));
-                }
-                let bm = self.fresh_tmp("bm");
-                self.line(&format!("uint64_t {bm} = {};", terms.join(" | ")));
-                for sk in skips {
-                    match sk {
-                        IndexedSkip::Single { hit, idx } => {
-                            self.line(&format!("if ({hit}) {bm} &= ~(uint64_t(1) << {idx});"));
-                        }
-                        IndexedSkip::Mask(m) => {
-                            self.line(&format!("{bm} &= ~({m});"));
-                        }
-                    }
-                }
-                let ty = cpp_type(dst_w);
-                if *val_bit == 0 {
-                    if *base_lo == 0 {
-                        self.line(&format!("{dst} = static_cast<{ty}>({dst} & ~static_cast<{ty}>({bm}));"));
-                    } else {
-                        self.line(&format!("{dst} = static_cast<{ty}>({dst} & ~(static_cast<{ty}>({bm}) << {base_lo}));"));
-                    }
-                } else if *base_lo == 0 {
-                    self.line(&format!("{dst} = static_cast<{ty}>({dst} | static_cast<{ty}>({bm}));"));
-                } else {
-                    self.line(&format!("{dst} = static_cast<{ty}>({dst} | (static_cast<{ty}>({bm}) << {base_lo}));"));
-                }
+                let bm = self.emit_or_terms_mask(or_terms, *count, read_scope)?;
+                self.apply_skips_to_mask(&bm, skips);
+                self.emit_word_const_bit_update(&dst, dst_w, *base_lo, *val_bit, &bm);
                 Ok(())
             }
             IndexedAction::OneHotBitAssign {
@@ -3199,13 +6446,265 @@ impl<'a> CppEmitter<'a> {
                     "const uint64_t {oh} = ({}) ? (uint64_t(1) << {iv}) : 0ULL;",
                     cond_parts.join(" && ")
                 ));
-                if *base_lo == 0 && *count == dst_w {
-                    self.line(&format!("{dst} = static_cast<{}>({oh});", cpp_type(dst_w)));
+                if skips.is_empty() {
+                    if *base_lo == 0 && *count == dst_w {
+                        self.line(&format!("{dst} = static_cast<{}>({oh});", cpp_type(dst_w)));
+                    } else {
+                        self.line(&format!(
+                            "neo_sim::set_slice_in_place<{dst_w}, {base_lo}, {count}>({dst}, static_cast<{}>({oh}));",
+                            cpp_type(*count)
+                        ));
+                    }
                 } else {
+                    let full_mask = if *count == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << *count) - 1
+                    };
+                    let av = self.fresh_tmp("oa");
+                    self.line(&format!("uint64_t {av} = {full_mask:#x}ULL;"));
+                    self.apply_skips_to_mask(&av, skips);
+                    let ty_c = cpp_type(*count);
+                    let cur = if *base_lo == 0 && *count == dst_w {
+                        dst.clone()
+                    } else {
+                        format!("neo_sim::slice<{dst_w}, {}, {base_lo}>({dst})", base_lo + count - 1)
+                    };
+                    let merged = format!(
+                        "static_cast<{ty_c}>((static_cast<uint64_t>({cur}) & ~{av}) | ({oh} & {av}))"
+                    );
+                    if *base_lo == 0 && *count == dst_w {
+                        self.line(&format!("if ({av} != 0ULL) {dst} = static_cast<{}>({merged});", cpp_type(dst_w)));
+                    } else {
+                        self.line(&format!(
+                            "if ({av} != 0ULL) neo_sim::set_slice_in_place<{dst_w}, {base_lo}, {count}>({dst}, {merged});"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            IndexedAction::MaskedWrite { count, write } => {
+                let full_mask = if *count == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << *count) - 1
+                };
+                let mv = self.fresh_tmp("mw");
+                let mut allow_pos: Option<usize> = None;
+                let init_expr = if let Some((pos, am)) = skips.iter().enumerate().find_map(|(i, s)| {
+                    if let IndexedSkip::AllowMask(am) = s {
+                        Some((i, am))
+                    } else {
+                        None
+                    }
+                }) {
+                    allow_pos = Some(pos);
+                    am.clone()
+                } else {
+                    format!("{full_mask:#x}ULL")
+                };
+                self.line(&format!("uint64_t {mv} = {init_expr};"));
+                for (i, sk) in skips.iter().enumerate() {
+                    if Some(i) == allow_pos {
+                        continue;
+                    }
+                    self.apply_skips_to_mask(&mv, std::slice::from_ref(sk));
+                }
+
+                let dst_w = self.flat.signal(write.sig).width;
+                if write.elem_w == 1
+                    && write.stride == 1
+                    && !self.unpacked_arrays.contains_key(&write.sig)
+                    && dst_w <= 128
+                    && let IndexedExpr::Invariant(Expr::Const(c)) = &write.rhs
+                    && let Some(v) = c.as_u128()
+                {
+                    let dst = dst_map[&write.sig].clone();
+                    self.emit_word_const_bit_update(&dst, dst_w, write.base_lo, (v & 1) as u8, &mv);
+                    return Ok(());
+                }
+
+                let noop_guard = Self::extract_indexed_write_noop_guard(write);
+                if let Some(inv_m) = noop_guard {
+                    let im = self.emit_expr(inv_m, read_scope)?;
+                    let cond = to_bool_expr(&im, inv_m.width());
+                    self.line(&format!("if ({cond}) {{"));
+                    self.indent += 1;
+                }
+                let iv = self.fresh_tmp("bi");
+                self.line(&format!("while ({mv}) {{"));
+                self.indent += 1;
+                self.line(&format!(
+                    "const uint64_t {iv} = static_cast<uint64_t>(std::countr_zero({mv}));"
+                ));
+                self.line(&format!("{mv} &= ({mv} - 1ULL);"));
+                self.emit_indexed_stmts(
+                    std::slice::from_ref(&IndexedStmt::Write(write.clone())),
+                    &iv,
+                    *count,
+                    read_scope,
+                    dst_map,
+                )?;
+                self.indent -= 1;
+                self.line("}");
+                if noop_guard.is_some() {
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                Ok(())
+            }
+            IndexedAction::MultiPortOneHotWrite {
+                target_sig,
+                target_lo0,
+                target_stride,
+                elem_w,
+                count,
+                matrix,
+                select,
+            } => {
+                let dst = dst_map[target_sig].clone();
+                let dst_w = self.flat.signal(*target_sig).width;
+                let base_slot = matrix.base_slot;
+                let end_slot = base_slot + *count;
+                let p_cnt = matrix.ports.len();
+                let mut pa_vars = Vec::with_capacity(p_cnt);
+                let mut pd_vars = Vec::with_capacity(p_cnt);
+
+                for port in &matrix.ports {
+                    let pe = self.fresh_tmp("pe");
+                    let pd = self.fresh_tmp("pd");
+                    let pa = self.fresh_tmp("pa");
+                    let en_s = self.emit_expr(&port.en, read_scope)?;
+                    let dst_s = self.emit_expr(&port.dst, read_scope)?;
                     self.line(&format!(
-                        "neo_sim::set_slice_in_place<{dst_w}, {base_lo}, {count}>({dst}, static_cast<{}>({oh}));",
-                        cpp_type(*count)
+                        "const bool {pe} = {};",
+                        to_bool_expr(&en_s, port.en.width())
                     ));
+                    self.line(&format!(
+                        "const uint64_t {pd} = {pe} ? static_cast<uint64_t>({dst_s}) : 0ULL;"
+                    ));
+                    let exact_pow2 = port.dst.width() < 32
+                        && end_slot == (1u32 << port.dst.width())
+                        && base_slot == 0;
+                    let mut cond = vec![pe];
+                    if !exact_pow2 {
+                        if base_slot == 0 {
+                            cond.push(format!("({pd} < {end_slot}ULL)"));
+                        } else if port.dst.width() < 32 && end_slot == (1u32 << port.dst.width()) {
+                            cond.push(format!("({pd} >= {base_slot}ULL)"));
+                        } else {
+                            cond.push(format!("({pd} >= {base_slot}ULL)"));
+                            cond.push(format!("({pd} < {end_slot}ULL)"));
+                        }
+                    }
+                    if !skips.is_empty() {
+                        let rel = if base_slot == 0 {
+                            pd.clone()
+                        } else {
+                            format!("({pd} - {base_slot}ULL)")
+                        };
+                        Self::append_single_skip_conds(&mut cond, &rel, skips);
+                    }
+                    self.line(&format!("const bool {pa} = {};", cond.join(" && ")));
+                    pa_vars.push(pa);
+                    pd_vars.push(pd);
+                }
+
+                let direct_unpacked_elem = self
+                    .unpacked_arrays
+                    .get(target_sig)
+                    .copied()
+                    .filter(|ua| {
+                        ua.elem_w == *elem_w
+                            && *target_stride == ua.elem_w
+                            && *target_lo0 == base_slot * ua.elem_w
+                    });
+                let general_unpacked = self.unpacked_arrays.get(target_sig).copied();
+
+                for p in 0..p_cnt {
+                    self.line(&format!("if ({}) {{", pa_vars[p]));
+                    self.indent += 1;
+                    let bit_lo = select.base_lo + (p as u32) * select.stride;
+                    let val_s = self.read_packed_slice(
+                        select.base_sig,
+                        select.base_w,
+                        bit_lo,
+                        select.elem_w,
+                        read_scope,
+                    );
+                    let vv = self.fresh_tmp("pv");
+                    self.line(&format!("const auto {vv} = {val_s};"));
+                    let mut coll_parts = Vec::new();
+                    for q in 0..p {
+                        coll_parts.push(format!(
+                            "({} && ({} == {}))",
+                            pa_vars[q], pd_vars[p], pd_vars[q]
+                        ));
+                    }
+                    let emit_write = |this: &mut Self| {
+                        if direct_unpacked_elem.is_some() {
+                            this.line(&format!("{dst}[{}] = {vv};", pd_vars[p]));
+                        } else {
+                            let rel = if base_slot == 0 {
+                                pd_vars[p].clone()
+                            } else {
+                                format!("({} - {base_slot}ULL)", pd_vars[p])
+                            };
+                            if let Some(ua) = general_unpacked {
+                                this.line(&format!(
+                                    "neo_sim::set_array_strided<{}, {target_lo0}, {target_stride}, {elem_w}, {count}>({dst}, {rel}, {vv});",
+                                    ua.elem_w
+                                ));
+                            } else {
+                                this.line(&format!(
+                                    "neo_sim::set_slice_strided<{dst_w}, {target_lo0}, {target_stride}, {elem_w}, {count}>({dst}, {rel}, {vv});"
+                                ));
+                            }
+                        }
+                    };
+                    if coll_parts.is_empty() {
+                        emit_write(self);
+                    } else {
+                        self.line(&format!("if ({}) {{", coll_parts.join(" || ")));
+                        self.indent += 1;
+                        if direct_unpacked_elem.is_some() {
+                            let idx_e = &pd_vars[p];
+                            self.line(&format!(
+                                "{dst}[{idx_e}] = neo_sim::bit_or<{elem_w}>({dst}[{idx_e}], {vv});"
+                            ));
+                        } else {
+                            let rel = if base_slot == 0 {
+                                pd_vars[p].clone()
+                            } else {
+                                format!("({} - {base_slot}ULL)", pd_vars[p])
+                            };
+                            if let Some(ua) = general_unpacked {
+                                self.line(&format!(
+                                    "const auto _prev = neo_sim::select_array<{}, {target_lo0}, {target_stride}, {elem_w}, {count}, true, false>({dst}, {rel});",
+                                    ua.elem_w
+                                ));
+                                self.line(&format!(
+                                    "neo_sim::set_array_strided<{}, {target_lo0}, {target_stride}, {elem_w}, {count}>({dst}, {rel}, neo_sim::bit_or<{elem_w}>(_prev, {vv}));",
+                                    ua.elem_w
+                                ));
+                            } else {
+                                self.line(&format!(
+                                    "const auto _prev = neo_sim::select_strided<{dst_w}, {target_lo0}, {target_stride}, {elem_w}, {count}, true, false>({dst}, {rel});"
+                                ));
+                                self.line(&format!(
+                                    "neo_sim::set_slice_strided<{dst_w}, {target_lo0}, {target_stride}, {elem_w}, {count}>({dst}, {rel}, neo_sim::bit_or<{elem_w}>(_prev, {vv}));"
+                                ));
+                            }
+                        }
+                        self.indent -= 1;
+                        self.line("} else {");
+                        self.indent += 1;
+                        emit_write(self);
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                    self.indent -= 1;
+                    self.line("}");
                 }
                 Ok(())
             }
@@ -3213,6 +6712,7 @@ impl<'a> CppEmitter<'a> {
                 count,
                 guard,
                 then_stmts,
+                then_actions,
                 else_actions,
             } => match guard {
                 IndexedGuard::SingleIndex {
@@ -3260,16 +6760,7 @@ impl<'a> CppEmitter<'a> {
                         }
                     }
                     let mut run_cond = vec![hv.clone()];
-                    for sk in skips {
-                        match sk {
-                            IndexedSkip::Single { hit, idx } => {
-                                run_cond.push(format!("!({hit} && ({iv} == {idx}))"));
-                            }
-                            IndexedSkip::Mask(m) => {
-                                run_cond.push(format!("((({m} >> {iv}) & 1ULL) == 0ULL)"));
-                            }
-                        }
-                    }
+                    Self::append_single_skip_conds(&mut run_cond, &iv, skips);
                     self.line(&format!("if ({}) {{", run_cond.join(" && ")));
                     self.indent += 1;
                     self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
@@ -3318,16 +6809,7 @@ impl<'a> CppEmitter<'a> {
                         }
                     }
                     let mut run_cond = vec![hv.clone()];
-                    for sk in skips {
-                        match sk {
-                            IndexedSkip::Single { hit, idx } => {
-                                run_cond.push(format!("!({hit} && ({iv} == {idx}))"));
-                            }
-                            IndexedSkip::Mask(m) => {
-                                run_cond.push(format!("((({m} >> {iv}) & 1ULL) == 0ULL)"));
-                            }
-                        }
-                    }
+                    Self::append_single_skip_conds(&mut run_cond, &iv, skips);
                     self.line(&format!("if ({}) {{", run_cond.join(" && ")));
                     self.indent += 1;
                     self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
@@ -3361,45 +6843,168 @@ impl<'a> CppEmitter<'a> {
                         self.indent += 1;
                     }
                     let mv = self.fresh_tmp("sm");
-                    let iv = self.fresh_tmp("bi");
                     let sl = self.read_packed_slice(*mask_sig, *mask_w, *mask_lo, *count, read_scope);
                     self.line(&format!("uint64_t {mv} = static_cast<uint64_t>({sl});"));
-                    for sk in skips {
-                        match sk {
-                            IndexedSkip::Single { hit, idx } => {
-                                self.line(&format!("if ({hit}) {mv} &= ~(uint64_t(1) << {idx});"));
+                    self.apply_skips_to_mask(&mv, skips);
+
+                    if !then_actions.is_empty() {
+                        let av = if slot_guards.is_empty() {
+                            mv
+                        } else {
+                            let av = self.fresh_tmp("av");
+                            self.line(&format!("uint64_t {av} = 0ULL;"));
+                            let iv = self.fresh_tmp("bi");
+                            self.line(&format!("while ({mv}) {{"));
+                            self.indent += 1;
+                            self.line(&format!(
+                                "const uint64_t {iv} = static_cast<uint64_t>(std::countr_zero({mv}));"
+                            ));
+                            self.line(&format!("{mv} &= ({mv} - 1ULL);"));
+                            let mut sg_parts = Vec::new();
+                            for sg in slot_guards {
+                                let s = self.emit_indexed_expr(sg, &iv, *count, read_scope)?;
+                                sg_parts.push(format!("(({s}) != 0)"));
                             }
-                            IndexedSkip::Mask(m) => {
-                                self.line(&format!("{mv} &= ~({m});"));
-                            }
-                        }
-                    }
-                    self.line(&format!("while ({mv}) {{"));
-                    self.indent += 1;
-                    self.line(&format!("const uint64_t {iv} = static_cast<uint64_t>(std::countr_zero({mv}));"));
-                    self.line(&format!("{mv} &= ({mv} - 1ULL);"));
-                    if !slot_guards.is_empty() {
-                        let mut sg_parts = Vec::new();
-                        for sg in slot_guards {
-                            let s = self.emit_indexed_expr(sg, &iv, *count, read_scope)?;
-                            sg_parts.push(format!("(({s}) != 0)"));
-                        }
-                        self.line(&format!("if ({}) {{", sg_parts.join(" && ")));
-                        self.indent += 1;
+                            self.line(&format!(
+                                "if ({}) {av} |= (uint64_t(1) << {iv});",
+                                sg_parts.join(" && ")
+                            ));
+                            self.indent -= 1;
+                            self.line("}");
+                            av
+                        };
                         if let Some(tv) = &taken_var {
-                            self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                            self.line(&format!("{tv} = {av};"));
                         }
-                        self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
+                        self.line(&format!("if ({av} != 0ULL) {{"));
+                        self.indent += 1;
+                        let child_skip = [IndexedSkip::AllowMask(av)];
+                        for ta in then_actions {
+                            self.emit_indexed_action(ta, read_scope, dst_map, &child_skip)?;
+                        }
                         self.indent -= 1;
                         self.line("}");
                     } else {
-                        if let Some(tv) = &taken_var {
-                            self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                        let iv = self.fresh_tmp("bi");
+                        self.line(&format!("while ({mv}) {{"));
+                        self.indent += 1;
+                        self.line(&format!(
+                            "const uint64_t {iv} = static_cast<uint64_t>(std::countr_zero({mv}));"
+                        ));
+                        self.line(&format!("{mv} &= ({mv} - 1ULL);"));
+                        if !slot_guards.is_empty() {
+                            let mut sg_parts = Vec::new();
+                            for sg in slot_guards {
+                                let s = self.emit_indexed_expr(sg, &iv, *count, read_scope)?;
+                                sg_parts.push(format!("(({s}) != 0)"));
+                            }
+                            self.line(&format!("if ({}) {{", sg_parts.join(" && ")));
+                            self.indent += 1;
+                            if let Some(tv) = &taken_var {
+                                self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                            }
+                            self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
+                            self.indent -= 1;
+                            self.line("}");
+                        } else {
+                            if let Some(tv) = &taken_var {
+                                self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                            }
+                            self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
                         }
-                        self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
+                        self.indent -= 1;
+                        self.line("}");
                     }
-                    self.indent -= 1;
-                    self.line("}");
+                    if has_inv {
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                    if let Some(tv) = taken_var {
+                        let mut child_skips = skips.to_vec();
+                        child_skips.push(IndexedSkip::Mask(tv));
+                        for ea in else_actions {
+                            self.emit_indexed_action(ea, read_scope, dst_map, &child_skips)?;
+                        }
+                    }
+                    Ok(())
+                }
+                IndexedGuard::OrMask {
+                    or_terms,
+                    inv_guards,
+                    slot_guards,
+                } => {
+                    let has_else = !else_actions.is_empty();
+                    let taken_var = if has_else {
+                        let tv = self.fresh_tmp("tk");
+                        self.line(&format!("uint64_t {tv} = 0ULL;"));
+                        Some(tv)
+                    } else {
+                        None
+                    };
+                    let has_inv = !inv_guards.is_empty();
+                    if has_inv {
+                        let mut inv_parts = Vec::new();
+                        for g in inv_guards {
+                            let gs = self.emit_expr(g, read_scope)?;
+                            inv_parts.push(to_bool_expr(&gs, g.width()));
+                        }
+                        self.line(&format!("if ({}) {{", inv_parts.join(" && ")));
+                        self.indent += 1;
+                    }
+                    let mv = self.emit_or_terms_mask(or_terms, *count, read_scope)?;
+                    self.apply_skips_to_mask(&mv, skips);
+
+                    let mut fast_word = false;
+                    if slot_guards.is_empty()
+                        && then_actions.is_empty()
+                        && then_stmts.len() == 1
+                        && let IndexedStmt::Write(w) = &then_stmts[0]
+                        && w.elem_w == 1
+                        && w.stride == 1
+                        && !self.unpacked_arrays.contains_key(&w.sig)
+                        && self.flat.signal(w.sig).width <= 128
+                        && let IndexedExpr::Invariant(Expr::Const(c)) = &w.rhs
+                        && let Some(v) = c.as_u128()
+                    {
+                        fast_word = true;
+                        if let Some(tv) = &taken_var {
+                            self.line(&format!("{tv} = {mv};"));
+                        }
+                        let dst = dst_map[&w.sig].clone();
+                        let dst_w = self.flat.signal(w.sig).width;
+                        self.emit_word_const_bit_update(&dst, dst_w, w.base_lo, (v & 1) as u8, &mv);
+                    }
+                    if !fast_word {
+                        let iv = self.fresh_tmp("bi");
+                        self.line(&format!("while ({mv}) {{"));
+                        self.indent += 1;
+                        self.line(&format!(
+                            "const uint64_t {iv} = static_cast<uint64_t>(std::countr_zero({mv}));"
+                        ));
+                        self.line(&format!("{mv} &= ({mv} - 1ULL);"));
+                        if !slot_guards.is_empty() {
+                            let mut sg_parts = Vec::new();
+                            for sg in slot_guards {
+                                let s = self.emit_indexed_expr(sg, &iv, *count, read_scope)?;
+                                sg_parts.push(format!("(({s}) != 0)"));
+                            }
+                            self.line(&format!("if ({}) {{", sg_parts.join(" && ")));
+                            self.indent += 1;
+                            if let Some(tv) = &taken_var {
+                                self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                            }
+                            self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
+                            self.indent -= 1;
+                            self.line("}");
+                        } else {
+                            if let Some(tv) = &taken_var {
+                                self.line(&format!("{tv} |= (uint64_t(1) << {iv});"));
+                            }
+                            self.emit_indexed_stmts(then_stmts, &iv, *count, read_scope, dst_map)?;
+                        }
+                        self.indent -= 1;
+                        self.line("}");
+                    }
                     if has_inv {
                         self.indent -= 1;
                         self.line("}");
@@ -3616,7 +7221,6 @@ impl<'a> CppEmitter<'a> {
         };
         if let Some(&ua) = self.unpacked_arrays.get(&sig) {
             let dst = dst.clone();
-            let elem_ty = cpp_type(ua.elem_w);
             match *lhs {
                 LValue::Whole { .. } => {
                     let Expr::Const(c) = rhs else {
@@ -3624,17 +7228,13 @@ impl<'a> CppEmitter<'a> {
                             "non-constant whole write to unpacked array register",
                         ));
                     };
-                    let vals: Vec<u64> = (0..ua.count)
-                        .map(|i| extract_const_elem_u64(c, i * ua.elem_w, ua.elem_w))
+                    let vals: Vec<String> = (0..ua.count)
+                        .map(|i| emit_const(&extract_const_slice(c, i * ua.elem_w, ua.elem_w)))
                         .collect();
-                    if vals.iter().all(|&v| v == vals[0]) {
-                        self.line(&format!("{dst}.fill(static_cast<{elem_ty}>({}ULL));", vals[0]));
+                    if vals.iter().all(|v| v == &vals[0]) {
+                        self.line(&format!("{dst}.fill({});", vals[0]));
                     } else {
-                        let list: Vec<String> = vals
-                            .iter()
-                            .map(|&v| format!("static_cast<{elem_ty}>({v}ULL)"))
-                            .collect();
-                        self.line(&format!("{dst} = {{{}}};", list.join(", ")));
+                        self.line(&format!("{dst} = {{{}}};", vals.join(", ")));
                     }
                     return Ok(());
                 }
@@ -3668,14 +7268,13 @@ impl<'a> CppEmitter<'a> {
                         let e_hi = (lo + width - 1).min((e + 1) * ua.elem_w - 1);
                         let fl = e_lo - e * ua.elem_w;
                         let fw = e_hi - e_lo + 1;
-                        let v = extract_const_elem_u64(c, e_lo - lo, fw);
+                        let val_s = emit_const(&extract_const_slice(c, e_lo - lo, fw));
                         if fl == 0 && fw == ua.elem_w {
-                            self.line(&format!("{dst}[{e}] = static_cast<{elem_ty}>({v}ULL);"));
+                            self.line(&format!("{dst}[{e}] = {val_s};"));
                         } else {
                             self.line(&format!(
-                                "neo_sim::set_slice_in_place<{}, {fl}, {fw}>({dst}[{e}], static_cast<{}>({v}ULL));",
-                                ua.elem_w,
-                                cpp_type(fw)
+                                "neo_sim::set_slice_in_place<{}, {fl}, {fw}>({dst}[{e}], {val_s});",
+                                ua.elem_w
                             ));
                         }
                     }
@@ -4423,6 +8022,94 @@ fn escape_c_str(s: &str) -> String {
     out
 }
 
+fn build_case_children(case_sinks: &CaseSinkPlan) -> HashMap<CombNode, Vec<CombNode>> {
+    let mut case_children: HashMap<CombNode, Vec<CombNode>> = HashMap::new();
+    for (&(tn, _), pnodes) in &case_sinks.arm_prefix_nodes {
+        case_children
+            .entry(tn)
+            .or_default()
+            .extend(pnodes.iter().copied());
+    }
+    case_children
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_case_subtree_positions(
+    cnode: CombNode,
+    pos: usize,
+    case_children: &HashMap<CombNode, Vec<CombNode>>,
+    flat: &FlatDesign,
+    dst_map: &HashMap<FlatSigId, String>,
+    base_overrides: &HashMap<FlatSigId, String>,
+    sig_positions: &mut HashMap<FlatSigId, Vec<usize>>,
+    all_written_wires: &mut Vec<FlatSigId>,
+) {
+    let mut ws = Vec::new();
+    let mut rs = HashSet::new();
+    let mut stack = vec![cnode];
+    let mut seen = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        collect_comb_node_written_sigs(cur, flat, &mut ws);
+        collect_comb_node_read_sigs(cur, flat, &mut rs);
+        if let Some(children) = case_children.get(&cur) {
+            stack.extend(children.iter().copied());
+        }
+    }
+    for &w in &ws {
+        sig_positions.entry(w).or_default().push(pos);
+    }
+    for &r in &rs {
+        if !dst_map.contains_key(&r) && !base_overrides.contains_key(&r) {
+            sig_positions.entry(r).or_default().push(pos);
+        }
+    }
+    all_written_wires.extend(ws);
+}
+
+fn compute_span_lcp<'a>(
+    positions: Option<&Vec<usize>>,
+    guards_per_pos: &'a [&'a [FlatSigId]],
+) -> Option<&'a [FlatSigId]> {
+    let positions = positions?;
+    if positions.is_empty() {
+        return None;
+    }
+    let first_pos = *positions.iter().min().unwrap();
+    let last_pos = *positions.iter().max().unwrap();
+    let mut span_lcp: &[FlatSigId] = guards_per_pos[first_pos];
+    for pos_guards in guards_per_pos.iter().take(last_pos + 1).skip(first_pos + 1) {
+        let common = span_lcp
+            .iter()
+            .zip(pos_guards.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        span_lcp = &span_lcp[..common];
+        if span_lcp.is_empty() {
+            return None;
+        }
+    }
+    if span_lcp.is_empty() {
+        None
+    } else {
+        Some(span_lcp)
+    }
+}
+
+fn find_open_pos(
+    first_pos: usize,
+    span_lcp: &[FlatSigId],
+    guards_per_pos: &[&[FlatSigId]],
+) -> usize {
+    let mut open_pos = first_pos;
+    while open_pos > 0 && guards_per_pos[open_pos - 1].starts_with(span_lcp) {
+        open_pos -= 1;
+    }
+    open_pos
+}
+
 fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut Vec<FlatSigId>) {
     match node {
         CombNode::MemoryRead { memory, .. } => out.push(flat.memories[memory].rdata),
@@ -4456,17 +8143,19 @@ fn cpp_type(width: u32) -> String {
     }
 }
 
-fn extract_const_elem_u64(c: &BitConst, lo: u32, elem_w: u32) -> u64 {
+fn extract_const_slice(c: &BitConst, lo: u32, width: u32) -> BitConst {
     let bytes = c.bits.as_bytes();
     let len = bytes.len();
-    let mut val = 0u64;
-    for b in 0..elem_w {
+    let mut bits = String::with_capacity(width as usize);
+    for b in (0..width).rev() {
         let bit_pos = (lo + b) as usize;
         if bit_pos < len && bytes[len - 1 - bit_pos] == b'1' {
-            val |= 1u64 << b;
+            bits.push('1');
+        } else {
+            bits.push('0');
         }
     }
-    val
+    BitConst { width, bits }
 }
 
 fn emit_const(c: &BitConst) -> String {
@@ -5207,6 +8896,97 @@ constexpr storage_t<OutW> repeat(param_t<ElemW> a) noexcept {
   return mask<OutW>(r);
 }
 
+template <uint32_t SrcW, uint32_t OutW>
+constexpr storage_t<OutW> runtime_slice(param_t<SrcW> a, uint32_t lo) noexcept {
+  if constexpr (SrcW <= 128 && OutW <= 128) {
+    return mask<OutW>(static_cast<storage_t<OutW>>(a >> lo));
+  } else {
+    uint32_t ws = lo >> 6;
+    uint32_t bs = lo & 63u;
+    if constexpr (OutW <= 64) {
+      uint64_t w0 = a.w[ws] >> bs;
+      if (bs + OutW > 64u && ws + 1 < BitVec<SrcW>::NW) {
+        w0 |= a.w[ws + 1] << (64u - bs);
+      }
+      return mask<OutW>(static_cast<storage_t<OutW>>(w0));
+    } else if constexpr (OutW <= 128) {
+      uint64_t w0 = a.w[ws] >> bs;
+      if (bs != 0 && ws + 1 < BitVec<SrcW>::NW) {
+        w0 |= a.w[ws + 1] << (64u - bs);
+      }
+      uint64_t w1 = (ws + 1 < BitVec<SrcW>::NW) ? (a.w[ws + 1] >> bs) : 0;
+      if (bs + OutW > 128u && ws + 2 < BitVec<SrcW>::NW) {
+        w1 |= a.w[ws + 2] << (64u - bs);
+      }
+      return mask<OutW>(make_u128(w1, w0));
+    } else {
+      BitVec<OutW> r{};
+      if (bs == 0) {
+        for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
+          if (ws + i < BitVec<SrcW>::NW) r.w[i] = a.w[ws + i];
+        }
+      } else {
+        for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
+          uint64_t word = (ws + i < BitVec<SrcW>::NW) ? (a.w[ws + i] >> bs) : 0;
+          if (ws + i + 1 < BitVec<SrcW>::NW) word |= a.w[ws + i + 1] << (64u - bs);
+          r.w[i] = word;
+        }
+      }
+      r.mask_top();
+      return r;
+    }
+  }
+}
+
+template <uint32_t DstW>
+constexpr void set_word_bits_at(BitVec<DstW>& dst, uint32_t bit, uint64_t v, uint32_t w) noexcept {
+  uint32_t wi = bit >> 6;
+  uint32_t bo = bit & 63u;
+  uint64_t m = (w == 64) ? ~uint64_t(0) : ((uint64_t(1) << w) - 1);
+  v &= m;
+  if (bo == 0) {
+    if (w == 64) {
+      if (wi < BitVec<DstW>::NW) dst.w[wi] = v;
+    } else if (wi < BitVec<DstW>::NW) {
+      dst.w[wi] = (dst.w[wi] & ~m) | v;
+    }
+  } else if (bo + w <= 64u) {
+    if (wi < BitVec<DstW>::NW) {
+      dst.w[wi] = (dst.w[wi] & ~(m << bo)) | (v << bo);
+    }
+  } else {
+    uint64_t m0 = ~uint64_t(0) << bo;
+    uint32_t rem = bo + w - 64u;
+    uint64_t hi_mask = (rem == 64) ? ~uint64_t(0) : ((uint64_t(1) << rem) - 1);
+    if (wi < BitVec<DstW>::NW) dst.w[wi] = (dst.w[wi] & ~m0) | (v << bo);
+    if (wi + 1 < BitVec<DstW>::NW) dst.w[wi + 1] = (dst.w[wi + 1] & ~hi_mask) | (v >> (64u - bo));
+  }
+}
+
+template <uint32_t DstW, uint32_t SW>
+constexpr void runtime_set_slice_in_place(storage_t<DstW>& dst, uint32_t lo, param_t<SW> val) noexcept {
+  if constexpr (DstW <= 128) {
+    constexpr storage_t<DstW> elem_mask = (SW >= DstW) ? ~storage_t<DstW>(0)
+        : ((storage_t<DstW>(1) << SW) - 1);
+    storage_t<DstW> v = static_cast<storage_t<DstW>>(val) & elem_mask;
+    dst = static_cast<storage_t<DstW>>((dst & ~(elem_mask << lo)) | (v << lo));
+  } else if constexpr (SW <= 64) {
+    set_word_bits_at<DstW>(dst, lo, static_cast<uint64_t>(val), SW);
+  } else if constexpr (SW <= 128) {
+    set_word_bits_at<DstW>(dst, lo, static_cast<uint64_t>(val), 64);
+    set_word_bits_at<DstW>(dst, lo + 64u, static_cast<uint64_t>(val >> 64), SW - 64);
+  } else {
+    constexpr size_t full = SW / 64;
+    constexpr uint32_t rem = SW % 64;
+    for (size_t i = 0; i < full; ++i) {
+      set_word_bits_at<DstW>(dst, lo + static_cast<uint32_t>(i * 64), val.w[i], 64);
+    }
+    if constexpr (rem != 0) {
+      set_word_bits_at<DstW>(dst, lo + static_cast<uint32_t>(full * 64), val.w[full], rem);
+    }
+  }
+}
+
 template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N, bool DefaultZero, bool ExactPow2 = false>
 constexpr storage_t<ElemW> select_strided(param_t<W> base, uint64_t idx) noexcept {
   if constexpr (!ExactPow2) {
@@ -5225,11 +9005,7 @@ constexpr storage_t<ElemW> select_strided(param_t<W> base, uint64_t idx) noexcep
     return base.w[(BaseLo / 64) + static_cast<uint32_t>(idx)];
   } else {
     uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
-    uint32_t wi = bit >> 6;
-    uint32_t bo = bit & 63u;
-    uint64_t lo = base.w[wi] >> bo;
-    if (bo + ElemW > 64u) lo |= base.w[wi + 1] << (64u - bo);
-    return mask<ElemW>(static_cast<storage_t<ElemW>>(lo));
+    return runtime_slice<W, ElemW>(base, bit);
   }
 }
 
@@ -5238,31 +9014,16 @@ constexpr void set_slice_strided(storage_t<DstW>& dst, uint64_t idx, param_t<Ele
   if constexpr (!ExactPow2) {
     if (idx >= N) return;
   }
-  if constexpr (DstW <= 128) {
-    constexpr storage_t<DstW> elem_mask = (ElemW >= DstW) ? ~storage_t<DstW>(0)
-        : ((storage_t<DstW>(1) << ElemW) - 1);
-    uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
-    storage_t<DstW> v = static_cast<storage_t<DstW>>(val) & elem_mask;
-    dst = static_cast<storage_t<DstW>>((dst & ~(elem_mask << bit)) | (v << bit));
-  } else if constexpr (ElemW == 32 && Stride == 32 && (BaseLo % 32 == 0)) {
+  uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
+  if constexpr (DstW > 128 && ElemW == 32 && Stride == 32 && (BaseLo % 32 == 0)) {
     uint32_t slot = (BaseLo / 32) + static_cast<uint32_t>(idx);
     uint32_t wi = slot >> 1;
     uint32_t sh = (slot & 1u) * 32u;
     dst.w[wi] = (dst.w[wi] & ~(0xFFFFFFFFULL << sh)) | (static_cast<uint64_t>(static_cast<uint32_t>(val)) << sh);
-  } else if constexpr (ElemW == 64 && Stride == 64 && (BaseLo % 64 == 0)) {
+  } else if constexpr (DstW > 128 && ElemW == 64 && Stride == 64 && (BaseLo % 64 == 0)) {
     dst.w[(BaseLo / 64) + static_cast<uint32_t>(idx)] = static_cast<uint64_t>(val);
   } else {
-    constexpr uint64_t m = (ElemW == 64) ? ~uint64_t(0) : ((uint64_t(1) << ElemW) - 1);
-    uint64_t v = static_cast<uint64_t>(val) & m;
-    uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
-    uint32_t wi = bit >> 6;
-    uint32_t bo = bit & 63u;
-    dst.w[wi] = (dst.w[wi] & ~(m << bo)) | (v << bo);
-    if (bo + ElemW > 64u) {
-      uint32_t rem = bo + ElemW - 64u;
-      uint64_t hi_mask = (uint64_t(1) << rem) - 1;
-      dst.w[wi + 1] = (dst.w[wi + 1] & ~hi_mask) | (v >> (64u - bo));
-    }
+    runtime_set_slice_in_place<DstW, ElemW>(dst, bit, val);
   }
 }
 
@@ -5282,7 +9043,7 @@ constexpr storage_t<ElemW> select_onehot_strided(param_t<W> base, uint64_t m) no
     while (m) {
       uint32_t idx = static_cast<uint32_t>(std::countr_zero(m));
       m &= m - 1;
-      acc = static_cast<storage_t<ElemW>>(acc | select_strided<W, BaseLo, Stride, ElemW, N, true>(base, idx));
+      acc = neo_sim::bit_or<ElemW>(acc, select_strided<W, BaseLo, Stride, ElemW, N, true>(base, idx));
     }
     return acc;
   }
@@ -5301,8 +9062,9 @@ template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint3
     constexpr uint32_t Elem0 = BaseLo / ElemW;
     constexpr uint32_t ElemStride = Stride / ElemW;
     constexpr uint32_t FieldLo = BaseLo % ElemW;
-    const uint32_t safe_idx = ExactPow2 ? (static_cast<uint32_t>(idx) & (Count - 1u))
-                                        : static_cast<uint32_t>(idx);
+    constexpr bool Pow2Mask = ExactPow2 && (Count > 0u) && ((Count & (Count - 1u)) == 0u);
+    const uint32_t safe_idx = Pow2Mask ? (static_cast<uint32_t>(idx) & (Count - 1u))
+                                       : static_cast<uint32_t>(idx);
     const auto v = arr[Elem0 + safe_idx * ElemStride];
     if constexpr (FieldLo == 0 && SubW == ElemW) {
       return v;
@@ -5313,7 +9075,7 @@ template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint3
     uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
     uint32_t ei = bit / ElemW;
     uint32_t fl = bit % ElemW;
-    return mask<SubW>(static_cast<storage_t<SubW>>(arr[ei] >> fl));
+    return runtime_slice<ElemW, SubW>(arr[ei], fl);
   }
 }
 
@@ -5337,10 +9099,7 @@ template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint3
     uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
     uint32_t ei = bit / ElemW;
     uint32_t fl = bit % ElemW;
-    constexpr storage_t<ElemW> m = (SubW >= ElemW) ? ~storage_t<ElemW>(0)
-        : ((storage_t<ElemW>(1) << SubW) - 1);
-    storage_t<ElemW> v = static_cast<storage_t<ElemW>>(val) & m;
-    arr[ei] = static_cast<storage_t<ElemW>>((arr[ei] & ~(m << fl)) | (v << fl));
+    runtime_set_slice_in_place<ElemW, SubW>(arr[ei], fl, val);
   }
 }
 
@@ -5361,7 +9120,7 @@ template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint3
     while (m) {
       uint32_t idx = static_cast<uint32_t>(std::countr_zero(m));
       m &= m - 1;
-      acc = static_cast<storage_t<SubW>>(acc | select_array<ElemW, BaseLo, Stride, SubW, Count, true, false>(arr, idx));
+      acc = neo_sim::bit_or<SubW>(acc, select_array<ElemW, BaseLo, Stride, SubW, Count, true, false>(arr, idx));
     }
     return acc;
   }
