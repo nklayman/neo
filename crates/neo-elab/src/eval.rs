@@ -73,6 +73,32 @@ pub(crate) fn array_elem_expr(arr: &Expr, elem_ty: &ElabType, idx: u32) -> Expr 
     make_slice(arr.clone(), lo + w - 1, lo)
 }
 
+/// Projects `[lo, lo + w)` of `base` as a hardware value with type `elem_ty` and sliced lvalue.
+fn project_hw_slice(base: HwExpr, lo: u32, w: u32, elem_ty: ElabType) -> Val {
+    let total_w = base.ty.width();
+    let expr = if w == 0 {
+        Expr::Const(BitConst::zero(0))
+    } else {
+        make_slice(base.expr, lo + w - 1, lo)
+    };
+    let lvalue = base
+        .lvalue
+        .and_then(|lv| lv.project_slice(lo, w, total_w));
+    Val::HwExpr(HwExpr {
+        expr,
+        ty: elem_ty,
+        lvalue,
+        is_zero_payload_variant: false,
+    })
+}
+
+fn join_acc_ty(acc_ty: &mut Option<ElabType>, ty: &ElabType) {
+    *acc_ty = Some(match acc_ty.take() {
+        None => ty.clone(),
+        Some(prev) => prev.join(ty),
+    });
+}
+
 /// Constant-folds a pure constant `Expr` into a [`BitConst`] (used for `case` patterns).
 pub(crate) fn eval_const_bits(expr: &Expr) -> Option<BitConst> {
     match expr {
@@ -1177,7 +1203,6 @@ impl<'a> Elaborator<'a> {
         builder: Option<&mut ModuleBuilder>,
     ) -> Val {
         if let FieldName::Index(idx, _) = field {
-            let total_w = hw.ty.width();
             let Some((lo, w, elem_ty)) = hw.ty.tuple_elem_range(*idx as usize) else {
                 self.emit_error(
                     "elab_index_out_of_bounds",
@@ -1187,20 +1212,7 @@ impl<'a> Elaborator<'a> {
                 return Val::Invalid;
             };
             let elem_ty = elem_ty.clone();
-            let expr = if w == 0 {
-                Expr::Const(BitConst::zero(0))
-            } else {
-                make_slice(hw.expr, lo + w - 1, lo)
-            };
-            let lvalue = hw
-                .lvalue
-                .and_then(|lv| lv.project_slice(lo, w, total_w));
-            return Val::HwExpr(HwExpr {
-                expr,
-                ty: elem_ty,
-                lvalue,
-                is_zero_payload_variant: false,
-            });
+            return project_hw_slice(hw, lo, w, elem_ty);
         }
 
         let FieldName::Named(ident) = field else {
@@ -1287,23 +1299,9 @@ impl<'a> Elaborator<'a> {
                 _ => Val::Invalid,
             },
             ElabType::Struct { .. } => {
-                let total_w = hw.ty.width();
                 if let Some((lo, w, fty)) = hw.ty.struct_field_range(&ident.name) {
                     let fty = fty.clone();
-                    let expr = if w == 0 {
-                        Expr::Const(BitConst::zero(0))
-                    } else {
-                        make_slice(hw.expr, lo + w - 1, lo)
-                    };
-                    let lvalue = hw
-                        .lvalue
-                        .and_then(|lv| lv.project_slice(lo, w, total_w));
-                    return Val::HwExpr(HwExpr {
-                        expr,
-                        ty: fty,
-                        lvalue,
-                        is_zero_payload_variant: false,
-                    });
+                    return project_hw_slice(hw, lo, w, fty);
                 }
                 // Try struct getter.
                 self.eval_struct_getter(&hw, &ident.name, ident.span, builder)
@@ -1408,7 +1406,6 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
-        let total_w = base_hw.ty.width();
         let Some((lo, w, elem_ty)) = base_hw.ty.array_elem_range(idx) else {
             self.emit_error(
                 "elab_index_out_of_bounds",
@@ -1418,20 +1415,30 @@ impl<'a> Elaborator<'a> {
             return Val::Invalid;
         };
         let elem_ty = elem_ty.clone();
-        let expr = if w == 0 {
-            Expr::Const(BitConst::zero(0))
-        } else {
-            make_slice(base_hw.expr, lo + w - 1, lo)
+        project_hw_slice(base_hw, lo, w, elem_ty)
+    }
+
+    fn eval_bit_select_index(
+        &mut self,
+        expr: &AstExpr,
+        base_w: u32,
+        scope: &Scope,
+        builder: Option<&mut ModuleBuilder>,
+    ) -> Option<u32> {
+        let idx_uint = self.eval_uint(expr, scope, builder)?;
+        let Ok(idx) = u32::try_from(idx_uint) else {
+            self.emit_error("elab_select_oob", expr.span(), "Bit index out of range.");
+            return None;
         };
-        let lvalue = base_hw
-            .lvalue
-            .and_then(|lv| lv.project_slice(lo, w, total_w));
-        Val::HwExpr(HwExpr {
-            expr,
-            ty: elem_ty,
-            lvalue,
-            is_zero_payload_variant: false,
-        })
+        if idx >= base_w {
+            self.emit_error(
+                "elab_select_oob",
+                expr.span(),
+                format!("Bit index `{idx}` out of bounds for width `{base_w}`."),
+            );
+            return None;
+        }
+        Some(idx)
     }
 
     fn eval_bit_select(
@@ -1463,108 +1470,64 @@ impl<'a> Elaborator<'a> {
         let mut lvalue_ok = base_hw.lvalue.is_some();
         let mut total_w = 0u32;
 
-        for range in ranges {
-            let Some(msb_uint) = self.eval_uint(&range.msb, scope, builder.as_deref_mut()) else {
-                return Val::Invalid;
-            };
-            let Ok(msb) = u32::try_from(msb_uint) else {
-                self.emit_error("elab_select_oob", range.msb.span(), "Bit index out of range.");
-                return Val::Invalid;
-            };
-            if msb >= base_w {
-                self.emit_error(
-                    "elab_select_oob",
-                    range.msb.span(),
-                    format!("Bit index `{msb}` out of bounds for width `{base_w}`."),
-                );
-                return Val::Invalid;
-            }
-
-            if let Some(ref lsb_expr) = range.lsb {
-                let Some(lsb_uint) = self.eval_uint(lsb_expr, scope, builder.as_deref_mut()) else {
-                    return Val::Invalid;
-                };
-                let Ok(lsb) = u32::try_from(lsb_uint) else {
-                    self.emit_error("elab_select_oob", lsb_expr.span(), "Bit index out of range.");
-                    return Val::Invalid;
-                };
-                if lsb >= base_w {
-                    self.emit_error(
-                        "elab_select_oob",
-                        lsb_expr.span(),
-                        format!("Bit index `{lsb}` out of bounds for width `{base_w}`."),
-                    );
-                    return Val::Invalid;
+        let mut push_lvalue_slice = |lo: u32, sw: u32| {
+            if lvalue_ok {
+                match base_hw
+                    .lvalue
+                    .as_ref()
+                    .and_then(|t| t.project_slice(lo, sw, base_w))
+                {
+                    Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
+                    Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
+                    None => lvalue_ok = false,
                 }
+            }
+        };
 
-                if msb >= lsb {
-                    let sw = msb - lsb + 1;
-                    let Some(next_w) = self.check_hw_width_u32(
-                        total_w.checked_add(sw),
-                        span,
-                        "Bit-select",
-                    ) else {
-                        return Val::Invalid;
-                    };
-                    total_w = next_w;
+        for range in ranges {
+            let Some(msb) =
+                self.eval_bit_select_index(&range.msb, base_w, scope, builder.as_deref_mut())
+            else {
+                return Val::Invalid;
+            };
+            let lsb = if let Some(ref lsb_expr) = range.lsb {
+                let Some(lsb) =
+                    self.eval_bit_select_index(lsb_expr, base_w, scope, builder.as_deref_mut())
+                else {
+                    return Val::Invalid;
+                };
+                Some(lsb)
+            } else {
+                None
+            };
+
+            let sw = match lsb {
+                Some(lsb) if msb >= lsb => msb - lsb + 1,
+                Some(lsb) => lsb - msb + 1,
+                None => 1,
+            };
+            let Some(next_w) =
+                self.check_hw_width_u32(total_w.checked_add(sw), span, "Bit-select")
+            else {
+                return Val::Invalid;
+            };
+            total_w = next_w;
+
+            match lsb {
+                Some(lsb) if msb >= lsb => {
                     parts.push(make_slice(base_hw.expr.clone(), msb, lsb));
-                    if lvalue_ok {
-                        match base_hw
-                            .lvalue
-                            .as_ref()
-                            .and_then(|t| t.project_slice(lsb, sw, base_w))
-                        {
-                            Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
-                            Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
-                            None => lvalue_ok = false,
-                        }
-                    }
-                } else {
+                    push_lvalue_slice(lsb, sw);
+                }
+                Some(lsb) => {
                     // Reversed bit range `x{a:b}` where a < b: emit single-bit slices a, a+1, ..., b MSB-first!
-                    let sw = lsb - msb + 1;
-                    let Some(next_w) = self.check_hw_width_u32(
-                        total_w.checked_add(sw),
-                        span,
-                        "Bit-select",
-                    ) else {
-                        return Val::Invalid;
-                    };
-                    total_w = next_w;
                     for bit in msb..=lsb {
                         parts.push(make_slice(base_hw.expr.clone(), bit, bit));
-                        if lvalue_ok {
-                            match base_hw
-                                .lvalue
-                                .as_ref()
-                                .and_then(|t| t.project_slice(bit, 1, base_w))
-                            {
-                                Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
-                                Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
-                                None => lvalue_ok = false,
-                            }
-                        }
+                        push_lvalue_slice(bit, 1);
                     }
                 }
-            } else {
-                let Some(next_w) = self.check_hw_width_u32(
-                    total_w.checked_add(1),
-                    span,
-                    "Bit-select",
-                ) else {
-                    return Val::Invalid;
-                };
-                total_w = next_w;
-                parts.push(make_slice(base_hw.expr.clone(), msb, msb));
-                if lvalue_ok {
-                    match base_hw
-                        .lvalue
-                        .as_ref()
-                        .and_then(|t| t.project_slice(msb, 1, base_w))
-                    {
-                        Some(AssignTarget::Single(lv)) => lvalue_parts.push(lv),
-                        Some(AssignTarget::Multi(lvs)) => lvalue_parts.extend(lvs),
-                        None => lvalue_ok = false,
-                    }
+                None => {
+                    parts.push(make_slice(base_hw.expr.clone(), msb, msb));
+                    push_lvalue_slice(msb, 1);
                 }
             }
         }
@@ -2723,7 +2686,21 @@ impl<'a> Elaborator<'a> {
             },
 
             (Val::Timing(t), Val::UInt(n)) if op == Operator::Plus => {
-                Val::Timing(t.add_cycles(n as i64))
+                match i64::try_from(n)
+                    .ok()
+                    .filter(|&d| d >= 0)
+                    .and_then(|d| t.checked_add_cycles(d))
+                {
+                    Some(next) => Val::Timing(next),
+                    None => {
+                        self.emit_error(
+                            "elab_arithmetic_overflow",
+                            span,
+                            format!("Timing cycle offset overflow: `+{n}`."),
+                        );
+                        Val::Invalid
+                    }
+                }
             }
 
             (Val::Clock(a), Val::Clock(b)) if op == Operator::Eq => {
@@ -3183,6 +3160,87 @@ impl<'a> Elaborator<'a> {
         Some(codes)
     }
 
+    fn with_inline_comb_rvalue(
+        &mut self,
+        b: &mut ModuleBuilder,
+        f: impl FnOnce(&mut Self, &mut ModuleBuilder, bool) -> Option<HwExpr>,
+    ) -> Val {
+        let was_inline = b.has_inline_comb();
+        let prev_inline = (!was_inline).then(|| b.begin_inline_comb());
+
+        let result = f(self, b, was_inline);
+
+        if !was_inline {
+            let mut ic = b.end_inline_comb(prev_inline.flatten());
+            if !ic.pending.is_empty() {
+                let mut combined = ic.preamble;
+                combined.append(&mut ic.pending);
+                b.push_comb_block(None, combined);
+            }
+        }
+
+        result.map_or(Val::Invalid, Val::HwExpr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_rvalue_case(
+        b: &mut ModuleBuilder,
+        prefix: &str,
+        scrutinee: Expr,
+        arm_items: Vec<(BitConst, Vec<Stmt>, HwExpr)>,
+        default_arm: Option<(Vec<Stmt>, HwExpr)>,
+        expected_ty: Option<&ElabType>,
+        acc_ty: Option<ElabType>,
+        was_inline: bool,
+    ) -> Option<HwExpr> {
+        let res_ty = expected_ty.cloned().or(acc_ty)?;
+        let w = res_ty.width();
+        if w == 0 {
+            return Some(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), res_ty));
+        }
+        let tmp_sig = b.add_temp_wire(prefix, res_ty.to_hw_type());
+        let lhs = LValue::Whole { signal: tmp_sig };
+        let items: Vec<neo_ir::CaseItem> = arm_items
+            .into_iter()
+            .map(|(pat, mut stmts, hw)| {
+                stmts.push(Stmt::Assign {
+                    lhs: lhs.clone(),
+                    rhs: hw.expr,
+                });
+                neo_ir::CaseItem {
+                    patterns: vec![pat],
+                    stmts,
+                }
+            })
+            .collect();
+        let default = default_arm
+            .map(|(mut stmts, hw)| {
+                stmts.push(Stmt::Assign {
+                    lhs: lhs.clone(),
+                    rhs: hw.expr,
+                });
+                stmts
+            })
+            .unwrap_or_default();
+        let case_stmt = Stmt::Case {
+            scrutinee,
+            unique: false,
+            items,
+            default,
+        };
+        if was_inline {
+            b.add_inline_comb_default_zero(tmp_sig, w);
+        }
+        b.push_inline_comb_stmts(vec![case_stmt]);
+        Some(HwExpr::rvalue(
+            Expr::Signal {
+                id: tmp_sig,
+                width: w,
+            },
+            res_ty,
+        ))
+    }
+
     fn eval_case_rvalue(
         &mut self,
         scrutinee: &AstExpr,
@@ -3200,16 +3258,18 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
-        let was_inline = b.has_inline_comb();
-        let prev_inline = if was_inline {
-            None
-        } else {
-            Some(b.begin_inline_comb())
-        };
-
-        let result = (|| {
-            let mut scr_hw = self.eval_hw(scrutinee, scope, None, Some(b))?;
-            let decoded = self.masked_decode(&mut scr_hw, arms, scope, b);
+        self.with_inline_comb_rvalue(b, |this, b, was_inline| {
+            let mut scr_hw = this.eval_hw(scrutinee, scope, None, Some(b))?;
+            if scr_hw.ty.width() == 0 {
+                let first = arms.first()?;
+                let mut hw = this.eval_hw(&first.body, scope, expected_ty, Some(b))?;
+                if let Some(ety) = expected_ty {
+                    hw.ty = ety.clone();
+                }
+                hw.lvalue = None;
+                return Some(hw);
+            }
+            let decoded = this.masked_decode(&mut scr_hw, arms, scope, b);
 
             // Save any pending statements emitted while evaluating `scrutinee` (or earlier siblings)
             // so each arm collects only its own nested inline statements.
@@ -3225,13 +3285,10 @@ impl<'a> Elaborator<'a> {
                 let hint = expected_ty.or(acc_ty.as_ref());
                 match &arm.pattern {
                     neo_syntax::CasePattern::Wildcard(_) => {
-                        let hw_opt = self.eval_hw(&arm.body, scope, hint, Some(b));
+                        let hw_opt = this.eval_hw(&arm.body, scope, hint, Some(b));
                         let arm_stmts = b.take_inline_comb_pending();
                         if let Some(hw) = hw_opt {
-                            acc_ty = Some(match acc_ty {
-                                None => hw.ty.clone(),
-                                Some(prev) => prev.join(&hw.ty),
-                            });
+                            join_acc_ty(&mut acc_ty, &hw.ty);
                             default_arm = Some((arm_stmts, hw));
                         }
                         // Arms after a wildcard are shadowed and must not take priority over `default`.
@@ -3242,14 +3299,14 @@ impl<'a> Elaborator<'a> {
                             codes[arm_index].clone()
                         } else {
                             let Some(pat_hw) =
-                                self.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(b))
+                                this.eval_hw(pat_expr, scope, Some(&scr_hw.ty), Some(b))
                             else {
                                 let _ = b.take_inline_comb_pending();
                                 continue;
                             };
                             let _ = b.take_inline_comb_pending();
                             let Some(pat_bits) = eval_const_bits(&pat_hw.expr) else {
-                                self.emit_error(
+                                this.emit_error(
                                     "elab_non_const_pattern",
                                     pat_expr.span(),
                                     "`case` pattern must evaluate to a compile-time bit constant.",
@@ -3258,13 +3315,10 @@ impl<'a> Elaborator<'a> {
                             };
                             pat_bits
                         };
-                        let hw_opt = self.eval_hw(&arm.body, scope, hint, Some(b));
+                        let hw_opt = this.eval_hw(&arm.body, scope, hint, Some(b));
                         let arm_stmts = b.take_inline_comb_pending();
                         if let Some(hw) = hw_opt {
-                            acc_ty = Some(match acc_ty {
-                                None => hw.ty.clone(),
-                                Some(prev) => prev.join(&hw.ty),
-                            });
+                            join_acc_ty(&mut acc_ty, &hw.ty);
                             arm_items.push((pat_bits, arm_stmts, hw));
                         }
                     }
@@ -3272,66 +3326,17 @@ impl<'a> Elaborator<'a> {
             }
             b.restore_inline_comb_pending(saved_pending);
 
-            let res_ty = expected_ty.cloned().or(acc_ty)?;
-            let w = res_ty.width();
-            if w == 0 {
-                return Some(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), res_ty));
-            }
-            let tmp_sig = b.add_temp_wire("_case_", res_ty.to_hw_type());
-            let lhs = LValue::Whole { signal: tmp_sig };
-            let items: Vec<neo_ir::CaseItem> = arm_items
-                .into_iter()
-                .map(|(pat, mut stmts, hw)| {
-                    stmts.push(Stmt::Assign {
-                        lhs: lhs.clone(),
-                        rhs: hw.expr,
-                    });
-                    neo_ir::CaseItem {
-                        patterns: vec![pat],
-                        stmts,
-                    }
-                })
-                .collect();
-            let default = default_arm
-                .map(|(mut stmts, hw)| {
-                    stmts.push(Stmt::Assign {
-                        lhs: lhs.clone(),
-                        rhs: hw.expr,
-                    });
-                    stmts
-                })
-                .unwrap_or_default();
-            let case_stmt = Stmt::Case {
-                scrutinee: scr_hw.expr,
-                unique: false,
-                items,
-                default,
-            };
-            if was_inline {
-                b.add_inline_comb_default_zero(tmp_sig, w);
-                b.push_inline_comb_stmts(vec![case_stmt]);
-            } else {
-                b.push_inline_comb_stmts(vec![case_stmt]);
-            }
-            Some(HwExpr::rvalue(
-                Expr::Signal {
-                    id: tmp_sig,
-                    width: w,
-                },
-                res_ty,
-            ))
-        })();
-
-        if !was_inline {
-            let mut ic = b.end_inline_comb(prev_inline.flatten());
-            if !ic.pending.is_empty() {
-                let mut combined = ic.preamble;
-                combined.append(&mut ic.pending);
-                b.push_comb_block(None, combined);
-            }
-        }
-
-        result.map_or(Val::Invalid, Val::HwExpr)
+            Self::finish_rvalue_case(
+                b,
+                "_case_",
+                scr_hw.expr,
+                arm_items,
+                default_arm,
+                expected_ty,
+                acc_ty,
+                was_inline,
+            )
+        })
     }
 
     fn eval_match_rvalue(
@@ -3351,15 +3356,8 @@ impl<'a> Elaborator<'a> {
             );
             return Val::Invalid;
         };
-        let was_inline = b.has_inline_comb();
-        let prev_inline = if was_inline {
-            None
-        } else {
-            Some(b.begin_inline_comb())
-        };
-
-        let result = (|| {
-            let scr_hw = self.eval_hw(scrutinee, scope, None, Some(b))?;
+        self.with_inline_comb_rvalue(b, |this, b, was_inline| {
+            let scr_hw = this.eval_hw(scrutinee, scope, None, Some(b))?;
             let ElabType::Union {
                 tag_width,
                 ref variants,
@@ -3383,8 +3381,8 @@ impl<'a> Elaborator<'a> {
                             .find(|a| matches!(&a.pattern, MatchPattern::Wildcard(_)))
                     })
                     .or_else(|| arms.first())?;
-                let arm_scope = self.bind_match_arm_scope(&chosen.pattern, &scr_hw, scope);
-                let mut hw = self.eval_hw(&chosen.body, &arm_scope, expected_ty, Some(b))?;
+                let arm_scope = this.bind_match_arm_scope(&chosen.pattern, &scr_hw, scope);
+                let mut hw = this.eval_hw(&chosen.body, &arm_scope, expected_ty, Some(b))?;
                 if let Some(ety) = expected_ty {
                     hw.ty = ety.clone();
                 }
@@ -3402,13 +3400,10 @@ impl<'a> Elaborator<'a> {
                 let hint = expected_ty.or(acc_ty.as_ref());
                 match &arm.pattern {
                     MatchPattern::Wildcard(_) => {
-                        let hw_opt = self.eval_hw(&arm.body, scope, hint, Some(b));
+                        let hw_opt = this.eval_hw(&arm.body, scope, hint, Some(b));
                         let arm_stmts = b.take_inline_comb_pending();
                         if let Some(hw) = hw_opt {
-                            acc_ty = Some(match acc_ty {
-                                None => hw.ty.clone(),
-                                Some(prev) => prev.join(&hw.ty),
-                            });
+                            join_acc_ty(&mut acc_ty, &hw.ty);
                             default_arm = Some((arm_stmts, hw));
                         }
                         break;
@@ -3418,14 +3413,11 @@ impl<'a> Elaborator<'a> {
                         else {
                             continue;
                         };
-                        let arm_scope = self.bind_match_arm_scope(&arm.pattern, &scr_hw, scope);
-                        let hw_opt = self.eval_hw(&arm.body, &arm_scope, hint, Some(b));
+                        let arm_scope = this.bind_match_arm_scope(&arm.pattern, &scr_hw, scope);
+                        let hw_opt = this.eval_hw(&arm.body, &arm_scope, hint, Some(b));
                         let arm_stmts = b.take_inline_comb_pending();
                         if let Some(hw) = hw_opt {
-                            acc_ty = Some(match acc_ty {
-                                None => hw.ty.clone(),
-                                Some(prev) => prev.join(&hw.ty),
-                            });
+                            join_acc_ty(&mut acc_ty, &hw.ty);
                             arm_items.push((BitConst::from_u64(*tag, tag_width), arm_stmts, hw));
                         }
                     }
@@ -3433,67 +3425,18 @@ impl<'a> Elaborator<'a> {
             }
             b.restore_inline_comb_pending(saved_pending);
 
-            let res_ty = expected_ty.cloned().or(acc_ty)?;
-            let w = res_ty.width();
-            if w == 0 {
-                return Some(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), res_ty));
-            }
-            let tmp_sig = b.add_temp_wire("_match_", res_ty.to_hw_type());
-            let lhs = LValue::Whole { signal: tmp_sig };
             let tag_expr = make_slice(scr_hw.expr, tag_width - 1, 0);
-            let items: Vec<neo_ir::CaseItem> = arm_items
-                .into_iter()
-                .map(|(pat, mut stmts, hw)| {
-                    stmts.push(Stmt::Assign {
-                        lhs: lhs.clone(),
-                        rhs: hw.expr,
-                    });
-                    neo_ir::CaseItem {
-                        patterns: vec![pat],
-                        stmts,
-                    }
-                })
-                .collect();
-            let default = default_arm
-                .map(|(mut stmts, hw)| {
-                    stmts.push(Stmt::Assign {
-                        lhs: lhs.clone(),
-                        rhs: hw.expr,
-                    });
-                    stmts
-                })
-                .unwrap_or_default();
-            let case_stmt = Stmt::Case {
-                scrutinee: tag_expr,
-                unique: false,
-                items,
-                default,
-            };
-            if was_inline {
-                b.add_inline_comb_default_zero(tmp_sig, w);
-                b.push_inline_comb_stmts(vec![case_stmt]);
-            } else {
-                b.push_inline_comb_stmts(vec![case_stmt]);
-            }
-            Some(HwExpr::rvalue(
-                Expr::Signal {
-                    id: tmp_sig,
-                    width: w,
-                },
-                res_ty,
-            ))
-        })();
-
-        if !was_inline {
-            let mut ic = b.end_inline_comb(prev_inline.flatten());
-            if !ic.pending.is_empty() {
-                let mut combined = ic.preamble;
-                combined.append(&mut ic.pending);
-                b.push_comb_block(None, combined);
-            }
-        }
-
-        result.map_or(Val::Invalid, Val::HwExpr)
+            Self::finish_rvalue_case(
+                b,
+                "_match_",
+                tag_expr,
+                arm_items,
+                default_arm,
+                expected_ty,
+                acc_ty,
+                was_inline,
+            )
+        })
     }
 
     pub(crate) fn bind_match_arm_scope(

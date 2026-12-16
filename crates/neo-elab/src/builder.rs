@@ -67,8 +67,8 @@ pub(crate) struct ModuleBuilder {
     enable_ports: HashMap<String, IrPort>,
     /// The local gate signal of each signal on a gated clock (`c.gate(en)`), for `Reg(x)`.
     signal_gates: HashMap<SignalId, SignalId>,
-    /// `en && <port enable>` wires already built, keyed by `(clock port, en)`.
-    gate_ands: HashMap<(String, SignalId), SignalId>,
+    /// `outer && en` gate-enable wires already built, keyed by `(outer, en)`.
+    gate_ands: HashMap<(SignalId, SignalId), SignalId>,
     /// Wires holding gate enables that are expressions rather than signals.
     gate_wires: Vec<(Expr, SignalId)>,
     /// Reset statements of each register that is reset, keyed by register signal, with the
@@ -79,6 +79,9 @@ pub(crate) struct ModuleBuilder {
     signals: Vec<IrSignal>,
     instances: Vec<IrInstance>,
     assigns: Vec<IrAssign>,
+    /// Index in `assigns` of the unique whole-signal continuous assignment to a signal, or `None`
+    /// if the signal has multiple assignments or a slice assignment.
+    whole_assign_idx: HashMap<SignalId, Option<usize>>,
     comb_blocks: Vec<IrCombBlock>,
     seq_blocks: Vec<IrSeqBlock>,
     pub(crate) implementation: neo_ir::Implementation,
@@ -120,6 +123,7 @@ impl ModuleBuilder {
             signals: Vec::new(),
             instances: Vec::new(),
             assigns: Vec::new(),
+            whole_assign_idx: HashMap::new(),
             comb_blocks: Vec::new(),
             seq_blocks: Vec::new(),
             implementation: Default::default(),
@@ -329,20 +333,8 @@ impl ModuleBuilder {
                 if !visiting.insert(sig) {
                     return;
                 }
-                let mut rhs_opt: Option<&Expr> = None;
-                let mut multiple = false;
-                for a in &self.assigns {
-                    if a.lhs.signal() == sig {
-                        if matches!(a.lhs, LValue::Whole { .. }) && rhs_opt.is_none() {
-                            rhs_opt = Some(&a.rhs);
-                        } else {
-                            multiple = true;
-                            break;
-                        }
-                    }
-                }
-                if !multiple && let Some(rhs) = rhs_opt {
-                    let mut sub = rhs.clone();
+                if let Some(&Some(idx)) = self.whole_assign_idx.get(&sig) {
+                    let mut sub = self.assigns[idx].rhs.clone();
                     self.inline_const_signals(&mut sub, visiting);
                     *expr = sub;
                 }
@@ -424,7 +416,7 @@ impl ModuleBuilder {
             // `@top` active-low reset: invert at the port. Use `add_signal` so a user port
             // named `{port}_rst` cannot collide with the internal inverted wire.
             let wire = self.add_signal(&format!("{port}_rst"), SignalKind::Wire, HwType::Bits { width: 1 });
-            self.assigns.push(IrAssign {
+            self.push_assign_raw(IrAssign {
                 lhs: LValue::Whole { signal: wire },
                 rhs: Expr::Unary {
                     op: UnaryOp::BitNot,
@@ -501,13 +493,13 @@ impl ModuleBuilder {
         let Some(outer) = self.clock_enable(source) else {
             return en;
         };
-        let key = (source.port.clone(), en);
+        let key = (outer, en);
         if let Some(&sig) = self.gate_ands.get(&key) {
             return sig;
         }
         let wire = self.add_temp_wire("_gate_", HwType::Bits { width: 1 });
         let bit = |id| Expr::Signal { id, width: 1 };
-        self.assigns.push(IrAssign {
+        self.push_assign_raw(IrAssign {
             lhs: LValue::Whole { signal: wire },
             rhs: Expr::Binary {
                 op: neo_ir::BinaryOp::BitAnd,
@@ -530,7 +522,7 @@ impl ModuleBuilder {
             return *sig;
         }
         let wire = self.add_temp_wire("_gate_en_", HwType::Bits { width: 1 });
-        self.assigns.push(IrAssign {
+        self.push_assign_raw(IrAssign {
             lhs: LValue::Whole { signal: wire },
             rhs: expr.clone(),
         });
@@ -598,20 +590,6 @@ impl ModuleBuilder {
             .collect()
     }
 
-    fn alloc_signal_exact(&mut self, name: &str, kind: SignalKind, hw_type: HwType) -> SignalId {
-        let id = SignalId(self.signals.len() as u32);
-        let width = hw_type.width();
-        self.used_names.insert(name.to_string());
-        self.signals.push(IrSignal {
-            id,
-            name: name.to_string(),
-            kind,
-            width,
-            hw_type,
-        });
-        id
-    }
-
     pub(crate) fn alloc_unique_name(&mut self, base: &str) -> String {
         if self.used_names.insert(base.to_string()) {
             return base.to_string();
@@ -631,7 +609,7 @@ impl ModuleBuilder {
             PortDir::Input => SignalKind::PortInput,
             PortDir::Output => SignalKind::PortOutput,
         };
-        let sig_id = self.alloc_signal_exact(name, kind, hw_type);
+        let sig_id = self.push_signal(name, kind, hw_type);
         self.ports.push(IrPort {
             signal: sig_id,
             name: name.to_string(),
@@ -663,7 +641,7 @@ impl ModuleBuilder {
         id
     }
 
-    pub(crate) fn add_temp_wire(&mut self, prefix: &str, hw_type: HwType) -> SignalId {
+    fn add_temp_signal(&mut self, prefix: &str, kind: SignalKind, hw_type: HwType) -> SignalId {
         loop {
             let cand = format!("{prefix}{}", self.temp_counter);
             self.temp_counter += 1;
@@ -673,7 +651,7 @@ impl ModuleBuilder {
                 self.signals.push(IrSignal {
                     id,
                     name: cand,
-                    kind: SignalKind::Wire,
+                    kind,
                     width,
                     hw_type,
                 });
@@ -682,23 +660,12 @@ impl ModuleBuilder {
         }
     }
 
+    pub(crate) fn add_temp_wire(&mut self, prefix: &str, hw_type: HwType) -> SignalId {
+        self.add_temp_signal(prefix, SignalKind::Wire, hw_type)
+    }
+
     pub(crate) fn add_temp_reg(&mut self, prefix: &str, hw_type: HwType) -> SignalId {
-        loop {
-            let cand = format!("{prefix}{}", self.temp_counter);
-            self.temp_counter += 1;
-            if self.used_names.insert(cand.clone()) {
-                let id = SignalId(self.signals.len() as u32);
-                let width = hw_type.width();
-                self.signals.push(IrSignal {
-                    id,
-                    name: cand,
-                    kind: SignalKind::Reg,
-                    width,
-                    hw_type,
-                });
-                return id;
-            }
-        }
+        self.add_temp_signal(prefix, SignalKind::Reg, hw_type)
     }
 
     pub(crate) fn mark_seq_local(&mut self, id: SignalId) {
@@ -728,6 +695,17 @@ impl ModuleBuilder {
         });
     }
 
+    fn push_assign_raw(&mut self, assign: IrAssign) {
+        let idx = self.assigns.len();
+        let sig = assign.lhs.signal();
+        let is_whole = matches!(assign.lhs, LValue::Whole { .. });
+        self.whole_assign_idx
+            .entry(sig)
+            .and_modify(|slot| *slot = None)
+            .or_insert(if is_whole { Some(idx) } else { None });
+        self.assigns.push(assign);
+    }
+
     pub(crate) fn push_assign(&mut self, lhs: LValue, rhs: Expr) {
         if rhs.width() == 0 {
             return;
@@ -735,7 +713,7 @@ impl ModuleBuilder {
         if let LValue::Slice { width: 0, .. } = lhs {
             return;
         }
-        self.assigns.push(IrAssign { lhs, rhs });
+        self.push_assign_raw(IrAssign { lhs, rhs });
     }
 
     pub(crate) fn push_comb_block(&mut self, name: Option<String>, stmts: Vec<Stmt>) {
@@ -929,7 +907,7 @@ impl ModuleBuilder {
                     self.signal_timings.insert(reg_id, t);
                 }
                 full_remap.insert(sig_id, reg_id);
-                self.assigns.push(IrAssign {
+                self.push_assign_raw(IrAssign {
                     lhs: LValue::Whole { signal: sig_id },
                     rhs: Expr::Signal {
                         id: reg_id,
@@ -943,53 +921,60 @@ impl ModuleBuilder {
                     self.signals[sig_id.0 as usize].kind = SignalKind::Wire;
                 }
                 // Partition written/reset slices into pairwise-disjoint elementary intervals.
-                let mut cuts: BTreeSet<u32> = BTreeSet::new();
+                let mut events: Vec<(u32, isize)> = Vec::with_capacity(ranges.len() * 2);
                 for &(lo, w) in &ranges {
                     if w == 0 {
                         continue;
                     }
                     let hi_excl = lo.saturating_add(w).min(sig_width);
                     if lo < hi_excl {
-                        cuts.insert(lo);
-                        cuts.insert(hi_excl);
+                        events.push((lo, 1));
+                        events.push((hi_excl, -1));
                     }
                 }
-                let pts: Vec<u32> = cuts.into_iter().collect();
+                events.sort_unstable_by_key(|&(pos, _)| pos);
                 let mut intervals: Vec<(u32, u32, SignalId)> = Vec::new();
-                for pair in pts.windows(2) {
-                    let (iv_lo, iv_hi_excl) = (pair[0], pair[1]);
-                    let covered = ranges.iter().any(|&(lo, w)| {
-                        w > 0 && lo <= iv_lo && iv_hi_excl <= lo.saturating_add(w)
-                    });
-                    if !covered {
-                        continue;
-                    }
-                    let iv_w = iv_hi_excl - iv_lo;
-                    let reg_id = self.add_signal(
-                        &format!("{sig_name}_q_{iv_lo}"),
-                        SignalKind::Reg,
-                        HwType::Bits { width: iv_w },
-                    );
-                    if let Some(t) = self.signal_timings.get(&sig_id).cloned() {
-                        self.signal_timings.insert(reg_id, t);
-                    }
-                    intervals.push((iv_lo, iv_hi_excl, reg_id));
-                    let lhs = if iv_lo == 0 && iv_w == sig_width {
-                        LValue::Whole { signal: sig_id }
-                    } else {
-                        LValue::Slice {
-                            signal: sig_id,
-                            lo: iv_lo,
-                            width: iv_w,
+                let mut active: isize = 0;
+                let mut prev_pos: Option<u32> = None;
+                let mut i = 0;
+                while i < events.len() {
+                    let pos = events[i].0;
+                    if let Some(iv_lo) = prev_pos
+                        && active > 0
+                    {
+                        let iv_hi_excl = pos;
+                        let iv_w = iv_hi_excl - iv_lo;
+                        let reg_id = self.add_signal(
+                            &format!("{sig_name}_q_{iv_lo}"),
+                            SignalKind::Reg,
+                            HwType::Bits { width: iv_w },
+                        );
+                        if let Some(t) = self.signal_timings.get(&sig_id).cloned() {
+                            self.signal_timings.insert(reg_id, t);
                         }
-                    };
-                    self.assigns.push(IrAssign {
-                        lhs,
-                        rhs: Expr::Signal {
-                            id: reg_id,
-                            width: iv_w,
-                        },
-                    });
+                        intervals.push((iv_lo, iv_hi_excl, reg_id));
+                        let lhs = if iv_lo == 0 && iv_w == sig_width {
+                            LValue::Whole { signal: sig_id }
+                        } else {
+                            LValue::Slice {
+                                signal: sig_id,
+                                lo: iv_lo,
+                                width: iv_w,
+                            }
+                        };
+                        self.push_assign_raw(IrAssign {
+                            lhs,
+                            rhs: Expr::Signal {
+                                id: reg_id,
+                                width: iv_w,
+                            },
+                        });
+                    }
+                    while i < events.len() && events[i].0 == pos {
+                        active += events[i].1;
+                        i += 1;
+                    }
+                    prev_pos = Some(pos);
                 }
                 if !intervals.is_empty() {
                     slice_regs.insert(sig_id, intervals);
@@ -1065,8 +1050,15 @@ impl ModuleBuilder {
                 .flat_map(|sig| promoted_resets[sig].1.clone())
                 .collect();
             emitted_reset_regs.extend(reset_regs.iter().copied());
-            let with_reset = filter_stmts(&stmts, &|sig| reset_regs.contains(&sig));
-            let without_reset = filter_stmts(&stmts, &|sig| !reset_regs.contains(&sig));
+            let (with_reset, without_reset) = if written.keys().all(|sig| reset_regs.contains(sig)) {
+                (stmts, Vec::new())
+            } else if written.keys().all(|sig| !reset_regs.contains(sig)) {
+                (Vec::new(), stmts)
+            } else {
+                let with_reset = filter_stmts(&stmts, &|sig| reset_regs.contains(&sig));
+                let without_reset = filter_stmts(&stmts, &|sig| !reset_regs.contains(&sig));
+                (with_reset, without_reset)
+            };
             self.seq_blocks.push(IrSeqBlock {
                 name: None,
                 clock,
@@ -1328,16 +1320,16 @@ fn rewrite_seq_stmts(
                         LValue::Slice { lo, width, .. } => (lo, width),
                     };
                     let w_hi_excl = w_lo.saturating_add(w_w);
-                    let covered: Vec<(u32, u32, SignalId)> = intervals
-                        .iter()
-                        .copied()
-                        .filter(|&(iv_lo, iv_hi_excl, _)| iv_lo >= w_lo && iv_hi_excl <= w_hi_excl)
-                        .collect();
+                    let start = intervals.partition_point(|&(iv_lo, _, _)| iv_lo < w_lo);
+                    let end = start
+                        + intervals[start..]
+                            .partition_point(|&(_, iv_hi_excl, _)| iv_hi_excl <= w_hi_excl);
+                    let covered = &intervals[start..end];
                     if covered.is_empty() {
                         new_stmts.push(Stmt::Assign { lhs, rhs });
                     } else {
                         let rhs_w = rhs.width();
-                        for (iv_lo, iv_hi_excl, reg_id) in covered {
+                        for &(iv_lo, iv_hi_excl, reg_id) in covered {
                             let rel_lo = iv_lo - w_lo;
                             let rel_hi = iv_hi_excl - 1 - w_lo;
                             let part_rhs = if rel_lo == 0 && rel_hi + 1 == rhs_w {
@@ -1409,9 +1401,10 @@ fn splice_slice_reg_read(
         return None;
     }
     // Only rewrite if at least one backing register overlaps `[req_lo, req_hi_excl)`.
-    if !intervals
-        .iter()
-        .any(|&(iv_lo, iv_hi_excl, _)| iv_hi_excl > req_lo && iv_lo < req_hi_excl)
+    let start = intervals.partition_point(|&(_, iv_hi_excl, _)| iv_hi_excl <= req_lo);
+    if intervals
+        .get(start)
+        .is_none_or(|&(iv_lo, _, _)| iv_lo >= req_hi_excl)
     {
         return None;
     }
@@ -1419,7 +1412,7 @@ fn splice_slice_reg_read(
     // Collect parts LSB-to-MSB, then reverse for MSB-first `Expr::Concat`.
     let mut parts_lsb: Vec<Expr> = Vec::new();
     let mut cursor = req_lo;
-    for &(iv_lo, iv_hi_excl, reg_id) in intervals {
+    for &(iv_lo, iv_hi_excl, reg_id) in &intervals[start..] {
         if iv_hi_excl <= cursor {
             continue;
         }

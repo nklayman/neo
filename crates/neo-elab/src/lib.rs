@@ -50,15 +50,14 @@ pub fn elaborate_with_top(
     elab.run(top_override)
 }
 
-/// `(file, item, concrete args, reset of each clock parameter)`. A clock's reset kind changes
-/// the generated registers, so it is part of the specialization.
-/// A module specialization: the module, its concrete arguments, the reset kind of each clock
-/// argument, and whether each clock argument is gated.
+/// A module specialization: the module, its concrete arguments, the reset `(kind, active_low)` of
+/// each clock argument (active-low polarity is included because `@top` clocks can be active-low
+/// while child clocks are always active-high), and whether each clock argument is gated.
 pub(crate) type SpecKey = (
     FileId,
     usize,
     Vec<ConcreteArg>,
-    Vec<Option<neo_ir::IrResetKind>>,
+    Vec<Option<(neo_ir::IrResetKind, bool)>>,
     Vec<bool>,
 );
 
@@ -100,7 +99,7 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) module_timing: BTreeMap<ModuleId, IrModuleTiming>,
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
-    pub(crate) reserved_top_names: HashMap<(FileId, usize), String>,
+    pub(crate) reserved_top_names: HashMap<SpecKey, String>,
     pub(crate) next_module_id: u32,
 }
 
@@ -312,7 +311,21 @@ impl<'a> Elaborator<'a> {
                 let sanitized = sanitize_ident(&raw_name);
                 let assigned = self.alloc_module_name(&raw_name, true);
                 self.used_module_names.insert(sanitized);
-                self.reserved_top_names.insert((entry_file, idx), assigned);
+                let params = &m.params.params;
+                if params.iter().all(|p| matches!(p.ty.name.as_str(), "Timing" | "Clock")) {
+                    let top_resets: Vec<Option<(neo_ir::IrResetKind, bool)>> =
+                        params.iter().map(parse_top_param_reset).collect();
+                    self.reserved_top_names.insert(
+                        (
+                            entry_file,
+                            idx,
+                            Vec::new(),
+                            top_resets,
+                            vec![false; params.len()],
+                        ),
+                        assigned,
+                    );
+                }
             }
         }
 
@@ -326,18 +339,10 @@ impl<'a> Elaborator<'a> {
                 let args: Vec<CallArg> = params
                     .iter()
                     .map(|p| {
-                        let (spec, _) = neo_check::parse_clock_reset_args(&p.ty_args);
-                        let reset = spec.map(|s| {
-                            let kind = match s.kind {
-                                neo_check::ResetKind::Sync => neo_ir::IrResetKind::Sync,
-                                neo_check::ResetKind::Async => neo_ir::IrResetKind::Async,
-                            };
-                            (kind, s.active_low)
-                        });
                         let clk = ElabClock {
                             port: p.name.name.clone(),
                             param: p.name.name.clone(),
-                            reset: if p.ty.name == "Clock" { reset } else { None },
+                            reset: parse_top_param_reset(p),
                             gated: false,
                             gate: None,
                         };
@@ -413,6 +418,20 @@ impl<'a> Elaborator<'a> {
             diagnostics: self.diagnostics,
         }
     }
+}
+
+fn parse_top_param_reset(p: &neo_syntax::ParamDecl) -> Option<(neo_ir::IrResetKind, bool)> {
+    if p.ty.name != "Clock" {
+        return None;
+    }
+    let (spec, _) = neo_check::parse_clock_reset_args(&p.ty_args);
+    spec.map(|s| {
+        let kind = match s.kind {
+            neo_check::ResetKind::Sync => neo_ir::IrResetKind::Sync,
+            neo_check::ResetKind::Async => neo_ir::IrResetKind::Async,
+        };
+        (kind, s.active_low)
+    })
 }
 
 mod implementation;

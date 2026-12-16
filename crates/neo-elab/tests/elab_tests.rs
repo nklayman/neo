@@ -2000,3 +2000,708 @@ module Chain(clk: Clock) {
         and.rhs
     );
 }
+
+fn elaborate_unchecked(src: &str) -> ElabResult {
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program failed");
+    let clean_checked = CheckedProgram {
+        diagnostics: Vec::new(),
+        file_symbols: HashMap::new(),
+        references: Vec::new(),
+        hovers: Vec::new(),
+        dot_targets: Vec::new(),
+        inlay_hints: Vec::new(),
+        hir: Default::default(),
+    };
+    elaborate(&prog, &clean_checked)
+}
+
+fn count_expr_binary_ops(expr: &Expr, target: neo_ir::BinaryOp) -> usize {
+    match expr {
+        Expr::Const(_) | Expr::Signal { .. } => 0,
+        Expr::Unary { operand, .. }
+        | Expr::Slice { operand, .. }
+        | Expr::Repeat { operand, .. }
+        | Expr::ZeroExtend { operand, .. }
+        | Expr::SignExtend { operand, .. } => count_expr_binary_ops(operand, target),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            usize::from(*op == target)
+                + count_expr_binary_ops(lhs, target)
+                + count_expr_binary_ops(rhs, target)
+        }
+        Expr::Mux {
+            cond,
+            then_val,
+            else_val,
+            ..
+        } => {
+            count_expr_binary_ops(cond, target)
+                + count_expr_binary_ops(then_val, target)
+                + count_expr_binary_ops(else_val, target)
+        }
+        Expr::Concat { parts, .. } => parts
+            .iter()
+            .map(|p| count_expr_binary_ops(p, target))
+            .sum(),
+        Expr::Select {
+            index, elements, ..
+        } => {
+            count_expr_binary_ops(index, target)
+                + elements
+                    .iter()
+                    .map(|e| count_expr_binary_ops(e, target))
+                    .sum::<usize>()
+        }
+    }
+}
+
+fn count_stmt_binary_ops(stmt: &Stmt, target: neo_ir::BinaryOp) -> usize {
+    match stmt {
+        Stmt::Assign { rhs, .. } => count_expr_binary_ops(rhs, target),
+        Stmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            count_expr_binary_ops(cond, target)
+                + then_stmts
+                    .iter()
+                    .map(|s| count_stmt_binary_ops(s, target))
+                    .sum::<usize>()
+                + else_stmts
+                    .iter()
+                    .map(|s| count_stmt_binary_ops(s, target))
+                    .sum::<usize>()
+        }
+        Stmt::Case {
+            scrutinee,
+            items,
+            default,
+            ..
+        } => {
+            count_expr_binary_ops(scrutinee, target)
+                + items
+                    .iter()
+                    .flat_map(|it| &it.stmts)
+                    .map(|s| count_stmt_binary_ops(s, target))
+                    .sum::<usize>()
+                + default
+                    .iter()
+                    .map(|s| count_stmt_binary_ops(s, target))
+                    .sum::<usize>()
+        }
+    }
+}
+
+fn count_module_binary_ops(m: &IrModule, target: neo_ir::BinaryOp) -> usize {
+    let assign_ops: usize = m
+        .assigns
+        .iter()
+        .map(|a| count_expr_binary_ops(&a.rhs, target))
+        .sum();
+    let comb_ops: usize = m
+        .comb_blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .map(|s| count_stmt_binary_ops(s, target))
+        .sum();
+    let seq_ops: usize = m
+        .seq_blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter().chain(b.reset.iter().flat_map(|r| &r.stmts)))
+        .map(|s| count_stmt_binary_ops(s, target))
+        .sum();
+    assign_ops + comb_ops + seq_ops
+}
+
+fn has_case_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Case { .. } => true,
+        Stmt::Assign { .. } => false,
+        Stmt::If {
+            then_stmts,
+            else_stmts,
+            ..
+        } => then_stmts.iter().any(has_case_stmt) || else_stmts.iter().any(has_case_stmt),
+    }
+}
+
+#[test]
+fn zero_width_case_rvalue_omits_case_stmt_and_flushes_pending_comb() {
+    let design = elaborate_ok(
+        r#"
+@top
+module ZeroWidthCase(t: Timing) {
+  input sel(t): Bits(1);
+  input a(t): Int(8);
+  output out1(t): Bits(8);
+  output out2(t): Bits(8);
+  output out3(t): Bits(8);
+  output out4(t): Int(8);
+} {
+  let choose = #(input v(t): Int(8)) -> output r(t): Int(8) => {
+    if sel {
+      v + 1#8
+    } else {
+      v + 2#8
+    }
+  };
+  logic x(t): Bits(0) = 0#0;
+  assign out1 = case x { 0#0 => 8#8 };
+  assign out2 = case x { 0#0 => 8#8, _ => 0#8 };
+  assign out3 = case x { _ => 5#8 };
+  assign out4 = case x { 0#0 => choose#(a) };
+}
+"#,
+    );
+    assert_full_pipeline(&design);
+    let top = &design.modules[0];
+    let any_case = top
+        .comb_blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .any(has_case_stmt);
+    assert!(!any_case, "Expected no Stmt::Case, got: {:?}", top.comb_blocks);
+    assert!(
+        !top.comb_blocks.is_empty(),
+        "Expected inline comb block from nested logic call in zero-width case body"
+    );
+}
+
+#[test]
+fn timing_plus_uint_overflow_reports_elab_arithmetic_overflow() {
+    for expr in [
+        "t + 9223372036854775808",
+        "(t + 9223372036854775807) + 1",
+    ] {
+        let src = format!(
+            r#"
+@top
+module TimingOverflow(t: Timing) {{
+  input x(t): Int(8);
+  output y(t): Int(8);
+}} {{
+  let t_bad = {expr};
+  assign y = x;
+}}
+"#
+        );
+        let (_ws, prog, checked) = load_and_check_single(&src);
+        assert!(!checked.has_errors(), "{expr}: {:?}", checked.diagnostics);
+        let res = elaborate(&prog, &checked);
+        assert!(res.design.is_none(), "{expr}: expected design=None");
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "elab_arithmetic_overflow" && d.severity == Severity::Error),
+            "{expr}: {:?}",
+            res.diagnostics
+        );
+    }
+}
+
+#[test]
+fn gate_signal_cache_keys_by_outer_gate_signal() {
+    let src = r#"
+module Child(clk: Clock) {
+  input en(Dynamic(clk)): Bits(1);
+  input en1(Dynamic(clk)): Bits(1);
+  input x(Dynamic(clk)): Int(8);
+  output y0(Dynamic(clk)): Int(8);
+  output y1(Dynamic(clk)): Int(8);
+} {
+  let c0 = clk.gate(en);
+  let c1 = clk.gate(en1).gate(en);
+  reg r0(Dynamic(c0)): Int(8) noreset;
+  reg r1(Dynamic(c1)): Int(8) noreset;
+  seq c0 { r0 = x; }
+  seq c1 { r1 = x; }
+  assign y0 = r0;
+  assign y1 = r1;
+}
+
+@top
+module Top(clk: Clock) {
+  input en(Dynamic(clk)): Bits(1);
+  input en1(Dynamic(clk)): Bits(1);
+  input en2(Dynamic(clk)): Bits(1);
+  input cen(Dynamic(clk)): Bits(1);
+  input x(Dynamic(clk)): Int(8);
+  output y1(Dynamic(clk)): Int(8);
+  output y2(Dynamic(clk)): Int(8);
+  output cy0(Dynamic(clk)): Int(8);
+  output cy1(Dynamic(clk)): Int(8);
+} {
+  let c1 = clk.gate(en1).gate(en);
+  let c2 = clk.gate(en2).gate(en);
+  reg r1(Dynamic(c1)): Int(8) noreset;
+  reg r2(Dynamic(c2)): Int(8) noreset;
+  seq c1 { r1 = x; }
+  seq c2 { r2 = x; }
+  mod u = Child(clk.gate(cen));
+  assign {
+    u.en = en;
+    u.en1 = en1;
+    u.x = x;
+    y1 = r1;
+    y2 = r2;
+    cy0 = u.y0;
+    cy1 = u.y1;
+  }
+}
+"#;
+    let design = elaborate_ok(src);
+    assert_full_pipeline(&design);
+
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "Top")
+        .expect("Top module");
+    let en = signal_named(top, "en");
+    let en1 = signal_named(top, "en1");
+    let en2 = signal_named(top, "en2");
+    let top_gates: Vec<_> = seq_stmts(top).into_iter().filter_map(if_signal).collect();
+    assert_eq!(top_gates.len(), 2, "{top_gates:?}");
+    assert_ne!(top_gates[0], top_gates[1]);
+    let has_and = |m: &IrModule, sig, lhs_id, rhs_id| {
+        m.assigns.iter().any(|a| {
+            a.lhs.signal() == sig
+                && matches!(
+                    &a.rhs,
+                    Expr::Binary { op: neo_ir::BinaryOp::BitAnd, lhs, rhs, .. }
+                        if matches!(**lhs, Expr::Signal { id, .. } if id == lhs_id)
+                            && matches!(**rhs, Expr::Signal { id, .. } if id == rhs_id)
+                )
+        })
+    };
+    assert!(has_and(top, top_gates[0], en1, en));
+    assert!(has_and(top, top_gates[1], en2, en));
+
+    let child = design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "Child")
+        .expect("Child module");
+    let clk_en = signal_named(child, "clk_en");
+    let child_en = signal_named(child, "en");
+    let child_en1 = signal_named(child, "en1");
+    let child_gates: Vec<_> = seq_stmts(child).into_iter().filter_map(if_signal).collect();
+    assert_eq!(child_gates.len(), 2, "{child_gates:?}");
+    assert_ne!(child_gates[0], child_gates[1]);
+    assert!(has_and(child, child_gates[0], clk_en, child_en));
+    let inner_gate = child
+        .assigns
+        .iter()
+        .find_map(|a| {
+            if a.lhs.signal() == child_gates[1]
+                && let Expr::Binary {
+                    op: neo_ir::BinaryOp::BitAnd,
+                    lhs,
+                    rhs,
+                    ..
+                } = &a.rhs
+                && let (Expr::Signal { id: lid, .. }, Expr::Signal { id: rid, .. }) =
+                    (&**lhs, &**rhs)
+            {
+                assert_eq!(*rid, child_en);
+                return Some(*lid);
+            }
+            None
+        })
+        .expect("expected outer gate & en assign");
+    assert!(has_and(child, inner_gate, clk_en, child_en1));
+}
+
+fn assert_active_low_top_child_and_active_high_instance(src: &str) {
+    let design = elaborate_ok(src);
+    assert_full_pipeline(&design);
+
+    let child_top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "Child")
+        .expect("@top Child module");
+    assert!(child_top.is_top);
+    assert!(
+        child_top.ports.iter().any(|p| p.name == "clk_rst_n"),
+        "expected clk_rst_n port on @top Child: {:?}",
+        child_top.ports
+    );
+    assert!(
+        design.module_timing[&child_top.id]
+            .clocks
+            .iter()
+            .any(|c| c.clock_port == "clk" && c.reset_active_low),
+        "expected reset_active_low=true on @top Child: {:?}",
+        design.module_timing[&child_top.id]
+    );
+
+    let parent = design
+        .modules
+        .iter()
+        .find(|m| m.name == "Parent")
+        .expect("@top Parent module");
+    let inst = parent
+        .instances
+        .iter()
+        .find(|i| i.name == "u")
+        .expect("Child instance u in Parent");
+    let child_spec = design
+        .module(inst.module)
+        .expect("specialized child module");
+    assert!(!child_spec.is_top);
+    assert_ne!(child_spec.id, child_top.id);
+    assert!(
+        child_spec.ports.iter().any(|p| p.name == "clk_rst"),
+        "expected active-high clk_rst port on specialized child: {:?}",
+        child_spec.ports
+    );
+    assert!(
+        design.module_timing[&child_spec.id]
+            .clocks
+            .iter()
+            .all(|c| !c.reset_active_low),
+        "specialized child must not be reset_active_low: {:?}",
+        design.module_timing[&child_spec.id]
+    );
+
+    let parent_rst_port = signal_named(parent, "clk_rst_n");
+    let (_, connected_sig) = inst
+        .connections
+        .iter()
+        .find(|(port, _)| port == "clk_rst")
+        .expect("clk_rst connection on instance u");
+    assert!(
+        parent.assigns.iter().any(|a| {
+            a.lhs.signal() == *connected_sig
+                && matches!(
+                    &a.rhs,
+                    Expr::Unary { op: neo_ir::UnaryOp::BitNot, operand, .. }
+                        if matches!(**operand, Expr::Signal { id, .. } if id == parent_rst_port)
+                )
+        }),
+        "expected Parent's inverted internal reset wire to drive child clk_rst"
+    );
+}
+
+#[test]
+fn top_active_low_child_declared_before_parent_does_not_invert_reset() {
+    assert_active_low_top_child_and_active_high_instance(
+        r#"
+@top
+module Child(clk: Clock(reset: sync, active: low)) {
+  input d(Dynamic(clk)): Int(8);
+  output reg q(Dynamic(clk)): Int(8) = 7#8;
+} {
+  seq clk { q = d; }
+}
+
+@top
+module Parent(clk: Clock(reset: sync, active: low)) {
+  input d(Dynamic(clk)): Int(8);
+  output q(Dynamic(clk)): Int(8);
+} {
+  mod u = Child(clk);
+  assign u.d = d;
+  assign q = u.q;
+}
+"#,
+    );
+}
+
+#[test]
+fn top_active_low_parent_declared_before_child_does_not_steal_top_name_or_invert_reset() {
+    assert_active_low_top_child_and_active_high_instance(
+        r#"
+@top
+module Parent(clk: Clock(reset: sync, active: low)) {
+  input d(Dynamic(clk)): Int(8);
+  output q(Dynamic(clk)): Int(8);
+} {
+  mod u = Child(clk);
+  assign u.d = d;
+  assign q = u.q;
+}
+
+@top
+module Child(clk: Clock(reset: sync, active: low)) {
+  input d(Dynamic(clk)): Int(8);
+  output reg q(Dynamic(clk)): Int(8) = 7#8;
+} {
+  seq clk { q = d; }
+}
+"#,
+    );
+}
+
+#[test]
+fn comb_module_with_has_reset_in_port_type_and_interface_arg_specializes_widths() {
+    let design = elaborate_ok(
+        r#"
+module CombWidth(clk: Clock) {
+  input d(Dynamic(clk)): Bits(if clk.hasReset { 8 } else { 4 });
+  output q(Dynamic(clk)): Bits(if clk.hasReset { 8 } else { 4 });
+} {
+  assign q = d;
+}
+
+module CombIfaceWidth(clk: Clock) {
+  input d(Dynamic(clk)): Bits(if clk.hasReset { 8 } else { 4 });
+  provides bus: Decoupled(Bits(if clk.hasReset { 8 } else { 4 }), clk);
+} {
+  logic w(Dynamic(clk)): Bits(if clk.hasReset { 8 } else { 4 }) = d;
+  assign bus.req = Option(Bits(if clk.hasReset { 8 } else { 4 })).Valid(w);
+}
+
+@top
+module Top(clk: Clock(reset: sync), aux: Clock) {
+  input d8(Dynamic(clk)): Bits(8);
+  input d4(Dynamic(aux)): Bits(4);
+  input r8(Dynamic(clk)): Bits(1);
+  input r4(Dynamic(aux)): Bits(1);
+  output q8(Dynamic(clk)): Bits(8);
+  output q4(Dynamic(aux)): Bits(4);
+  output i8(Dynamic(clk)): Bits(8);
+  output i4(Dynamic(aux)): Bits(4);
+} {
+  mod w_rst = CombWidth(clk);
+  mod w_no = CombWidth(aux);
+  mod i_rst = CombIfaceWidth(clk);
+  mod i_no = CombIfaceWidth(aux);
+  assign {
+    w_rst.d = d8;
+    q8 = w_rst.q;
+    w_no.d = d4;
+    q4 = w_no.q;
+    i_rst.d = d8;
+    i_rst.bus.ready = r8;
+    i8 = match i_rst.bus.req {
+      Valid(v) => v,
+      Invalid => 0#8,
+    };
+    i_no.d = d4;
+    i_no.bus.ready = r4;
+    i4 = match i_no.bus.req {
+      Valid(v) => v,
+      Invalid => 0#4,
+    };
+  }
+}
+"#,
+    );
+    assert_full_pipeline(&design);
+
+    let width_mods: Vec<_> = design
+        .modules
+        .iter()
+        .filter(|m| m.source_name == "CombWidth")
+        .collect();
+    assert_eq!(width_mods.len(), 2, "{width_mods:?}");
+    let mut cw_widths: Vec<u32> = width_mods
+        .iter()
+        .map(|m| m.signals.iter().find(|s| s.name == "q").unwrap().width)
+        .collect();
+    cw_widths.sort_unstable();
+    assert_eq!(cw_widths, vec![4, 8]);
+
+    let iface_mods: Vec<_> = design
+        .modules
+        .iter()
+        .filter(|m| m.source_name == "CombIfaceWidth")
+        .collect();
+    assert_eq!(iface_mods.len(), 2, "{iface_mods:?}");
+    let mut ci_widths: Vec<u32> = iface_mods
+        .iter()
+        .map(|m| m.signals.iter().find(|s| s.name == "d").unwrap().width)
+        .collect();
+    ci_widths.sort_unstable();
+    assert_eq!(ci_widths, vec![4, 8]);
+}
+
+#[test]
+fn sdiv_and_srem_emit_single_divider_are_latch_free_in_comb_and_preserve_gated_clock() {
+    let design = elaborate_ok(
+        r#"
+@top
+module SdivSrem(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  input c(Dynamic(clk)): Bits(1);
+  input a(Dynamic(clk)): Int(8);
+  input b(Dynamic(clk)): Int(8);
+  output out(Dynamic(clk)): Int(8);
+  output rem(Dynamic(clk)): Int(8);
+  output comb_out(Dynamic(clk)): Int(8);
+  output gated_out(Dynamic(clk)): Int(8);
+} {
+  assign out = a.sdiv(b);
+  assign rem = (a + 1#8).srem(b + 1#8);
+  comb {
+    if c {
+      comb_out = a.sdiv(b);
+    } else {
+      comb_out = 0#8;
+    }
+  }
+  let g = clk.gate(en);
+  logic ga(Dynamic(g)): Int(8) = a;
+  logic gb(Dynamic(g)): Int(8) = b;
+  assign gated_out = Reg((ga + 1#8).sdiv(gb + 1#8));
+}
+"#,
+    );
+    assert_full_pipeline(&design);
+
+    let top = &design.modules[0];
+    // 2 `.sdiv` calls (assign out + Reg(...)) + 1 in comb_out = 3 Bin::Div (not 6!), and 1 Bin::Rem (not 2!).
+    assert_eq!(
+        count_module_binary_ops(top, neo_ir::BinaryOp::Div),
+        3,
+        "Expected 1 Div per .sdiv(): {:?}",
+        top.assigns
+    );
+    assert_eq!(
+        count_module_binary_ops(top, neo_ir::BinaryOp::Rem),
+        1,
+        "Expected 1 Rem for .srem(): {:?}",
+        top.assigns
+    );
+
+    let en = signal_named(top, "en");
+    let conds: Vec<_> = seq_stmts(top).into_iter().filter_map(if_signal).collect();
+    assert_eq!(
+        conds,
+        vec![en],
+        "Expected Reg((ga + 1#8).sdiv(gb + 1#8)) to preserve gate enable `en`"
+    );
+}
+
+#[test]
+fn operations_zero_width_and_oob_slice_guards_when_check_bypassed() {
+    let res = elaborate_unchecked(
+        r#"
+@top
+module ZeroOps(t: Timing) {
+  input x(t): Bits(4);
+  input zero(t): Bits(0);
+  input z(t): Int(0);
+  output s0(t): Bits(0);
+  output p0(t): Option(Bits(0));
+  output d0(t): Int(0);
+} {
+  assign s0 = x.selectSlice(0#0, 0);
+  assign p0 = zero.priorityEncode();
+  assign d0 = z.sdiv(z);
+}
+"#,
+    );
+    let design = res
+        .design
+        .unwrap_or_else(|| panic!("Expected valid IR for 0-width guards: {:?}", res.diagnostics));
+    assert_full_pipeline(&design);
+
+    let oob_res = elaborate_unchecked(
+        r#"
+@top
+module OobSlice(t: Timing) {
+  input x(t): Bits(4);
+  output y(t): Bits(8);
+} {
+  assign y = x.selectSlice(0#1, 8);
+}
+"#,
+    );
+    assert!(oob_res.design.is_none());
+    assert!(
+        oob_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "elab_invalid_arg" && d.severity == Severity::Error),
+        "{:?}",
+        oob_res.diagnostics
+    );
+}
+
+#[test]
+fn large_array_mixed_reset_and_reg_cycles_with_logic_init() {
+    let design = elaborate_ok(
+        r#"
+@top
+module LargeArrayAndChain(clk: Clock(reset: sync)) {
+  input v(Dynamic(clk)): Int(8);
+  output arr_out(Dynamic(clk)): Array(Option(Int(8)), 256);
+  output elem_out(Dynamic(clk)): Option(Int(8));
+  output pipe_out(Dynamic(clk)): Int(8);
+} {
+  logic INIT: Int(8) = 42#8;
+  logic dummy0(Dynamic(clk)): Int(8) = v + 1#8;
+  logic dummy1(Dynamic(clk)): Int(8) = v + 2#8;
+  logic dummy2(Dynamic(clk)): Int(8) = v + 3#8;
+  logic dummy3(Dynamic(clk)): Int(8) = v + 4#8;
+  reg arr(Dynamic(clk)): Array(Option(Int(8)), 256);
+  seq clk {
+    for i in 0..256 {
+      arr[i] = Option(Int(8)).Valid(v);
+    }
+  }
+  assign arr_out = arr;
+  assign elem_out = arr[10];
+  assign pipe_out = Reg(v + dummy0 - dummy0 + dummy1 - dummy1 + dummy2 - dummy2 + dummy3 - dummy3, cycles: 512, reset: INIT);
+}
+"#,
+    );
+    assert_full_pipeline(&design);
+
+    let top = &design.modules[0];
+    // 256 Option tags (reset) + 256 Int(8) payloads (unreset) + 512 pipeline Regs (reset) = 1024 Regs.
+    let reg_count = top
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::Reg)
+        .count();
+    assert_eq!(reg_count, 1024, "Expected 1024 Regs, got {reg_count}");
+
+    let reset_block_assigns: usize = top
+        .seq_blocks
+        .iter()
+        .filter_map(|b| b.reset.as_ref())
+        .map(|r| r.stmts.len())
+        .sum();
+    // 256 element tag resets + 512 pipeline Reg resets = 768.
+    assert_eq!(
+        reset_block_assigns, 768,
+        "Expected 768 reset assignments, got {reset_block_assigns}"
+    );
+}
+
+#[test]
+fn mismatched_reg_reset_width_reports_elab_type_error_without_panicking() {
+    let res = elaborate_unchecked(
+        r#"
+@top
+module BadResetWidth(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): Int(8);
+  output q(Dynamic(clk)): Int(8);
+} {
+  reg r(Dynamic(clk)): Int(8) = 1#4;
+  seq clk { r = d; }
+  assign q = r;
+}
+"#,
+    );
+    assert!(res.design.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "elab_type_error" && d.severity == Severity::Error),
+        "{:?}",
+        res.diagnostics
+    );
+}

@@ -103,7 +103,7 @@ impl<'a> Elaborator<'a> {
             file_id,
             item_idx,
             non_timing_args.clone(),
-            reset_kinds.clone(),
+            arg_resets.clone(),
             arg_gated.clone(),
         );
 
@@ -140,9 +140,7 @@ impl<'a> Elaborator<'a> {
         }
 
         let source_name = decl.name.name.clone();
-        let mangled_name = if non_timing_args.is_empty()
-            && let Some(reserved) = self.reserved_top_names.remove(&(file_id, item_idx))
-        {
+        let mangled_name = if let Some(reserved) = self.reserved_top_names.remove(&cache_key) {
             reserved
         } else if is_top {
             self.alloc_module_name(&source_name, true)
@@ -422,29 +420,14 @@ impl<'a> Elaborator<'a> {
                 ty,
                 init,
                 ..
-            } => {
-                let Some(lty) = self.eval_logic_type_opt(ty.as_ref(), scope, Some(builder)) else {
-                    return;
-                };
-                let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-                let sig_timing = self.eval_timing(timing, scope, Some(builder));
-                builder.set_signal_timing(sig_id, sig_timing.to_ir());
-                builder.set_signal_gate(sig_id, sig_timing.clock());
-                let sig_hw = HwExpr::assignable(
-                    Expr::Signal {
-                        id: sig_id,
-                        width: lty.width(),
-                    },
-                    lty.clone(),
-                    AssignTarget::whole(sig_id),
-                );
-                scope.insert(name.name.clone(), Val::HwExpr(sig_hw));
-                if let Some(init_expr) = init
-                    && let Some(rhs_hw) = self.eval_hw(init_expr, scope, Some(&lty), Some(builder))
-                {
-                    builder.push_assign(LValue::Whole { signal: sig_id }, rhs_hw.expr);
-                }
-            }
+            } => self.lower_assign_logic_decl(
+                name,
+                timing,
+                ty.as_ref(),
+                init.as_ref(),
+                scope,
+                builder,
+            ),
 
             AstStmt::Assign { body, .. } => match body {
                 AssignBody::Expr(expr) => self.lower_assign_expr(expr, scope, builder),
@@ -752,6 +735,52 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    fn declare_logic_signal(
+        &mut self,
+        name: &neo_syntax::Ident,
+        timing: &neo_syntax::TimingExpr,
+        ty: Option<&AstExpr>,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) -> Option<(SignalId, ElabType, AssignTarget)> {
+        let lty = self.eval_logic_type_opt(ty, scope, Some(builder))?;
+        let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
+        let sig_timing = self.eval_timing(timing, scope, Some(builder));
+        builder.set_signal_timing(sig_id, sig_timing.to_ir());
+        builder.set_signal_gate(sig_id, sig_timing.clock());
+        let target = AssignTarget::whole(sig_id);
+        let sig_hw = HwExpr::assignable(
+            Expr::Signal {
+                id: sig_id,
+                width: lty.width(),
+            },
+            lty.clone(),
+            target.clone(),
+        );
+        scope.insert(name.name.clone(), Val::HwExpr(sig_hw));
+        Some((sig_id, lty, target))
+    }
+
+    fn lower_assign_logic_decl(
+        &mut self,
+        name: &neo_syntax::Ident,
+        timing: &neo_syntax::TimingExpr,
+        ty: Option<&AstExpr>,
+        init: Option<&AstExpr>,
+        scope: &mut Scope,
+        builder: &mut ModuleBuilder,
+    ) {
+        let Some((sig_id, lty, _)) = self.declare_logic_signal(name, timing, ty, scope, builder)
+        else {
+            return;
+        };
+        if let Some(init_expr) = init
+            && let Some(rhs_hw) = self.eval_hw(init_expr, scope, Some(&lty), Some(builder))
+        {
+            builder.push_assign(LValue::Whole { signal: sig_id }, rhs_hw.expr);
+        }
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn lower_reg_decl(
@@ -764,24 +793,10 @@ impl<'a> Elaborator<'a> {
         scope: &mut Scope,
         builder: &mut ModuleBuilder,
     ) {
-        let Some(lty) = self.eval_logic_type_opt(ty, scope, Some(builder)) else {
+        let Some((sig_id, lty, _)) = self.declare_logic_signal(name, timing, ty, scope, builder)
+        else {
             return;
         };
-        let sig_id = builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-        let sig_timing = self.eval_timing(timing, scope, Some(builder));
-        builder.set_signal_timing(sig_id, sig_timing.to_ir());
-        builder.set_signal_gate(sig_id, sig_timing.clock());
-        scope.insert(
-            name.name.clone(),
-            Val::HwExpr(HwExpr::assignable(
-                Expr::Signal {
-                    id: sig_id,
-                    width: lty.width(),
-                },
-                lty.clone(),
-                AssignTarget::whole(sig_id),
-            )),
-        );
         self.plan_reg_reset(sig_id, &lty, timing, reset, span, scope, builder);
     }
 
@@ -1029,31 +1044,14 @@ impl<'a> Elaborator<'a> {
                     ty,
                     init,
                     ..
-                } => {
-                    if let Some(lty) = self.eval_logic_type_opt(ty.as_ref(), &child, Some(builder))
-                    {
-                        let sig_id =
-                            builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-                        let sig_timing = self.eval_timing(timing, &child, Some(builder));
-                        builder.set_signal_timing(sig_id, sig_timing.to_ir());
-                        builder.set_signal_gate(sig_id, sig_timing.clock());
-                        let sig_hw = HwExpr::assignable(
-                            Expr::Signal {
-                                id: sig_id,
-                                width: lty.width(),
-                            },
-                            lty.clone(),
-                            AssignTarget::whole(sig_id),
-                        );
-                        child.insert(name.name.clone(), Val::HwExpr(sig_hw));
-                        if let Some(init_expr) = init
-                            && let Some(rhs_hw) =
-                                self.eval_hw(init_expr, &child, Some(&lty), Some(builder))
-                        {
-                            builder.push_assign(LValue::Whole { signal: sig_id }, rhs_hw.expr);
-                        }
-                    }
-                }
+                } => self.lower_assign_logic_decl(
+                    name,
+                    timing,
+                    ty.as_ref(),
+                    init.as_ref(),
+                    &mut child,
+                    builder,
+                ),
                 _ => {}
             }
         }
@@ -1331,29 +1329,18 @@ impl<'a> Elaborator<'a> {
                             init,
                             ..
                         } => {
-                            let Some(lty) =
-                                self.eval_logic_type_opt(ty.as_ref(), &child, Some(builder))
-                            else {
+                            let Some((sig_id, lty, target)) = self.declare_logic_signal(
+                                name,
+                                timing,
+                                ty.as_ref(),
+                                &mut child,
+                                builder,
+                            ) else {
                                 continue;
                             };
-                            let sig_id =
-                                builder.add_signal(&name.name, SignalKind::Wire, lty.to_hw_type());
-                            let sig_timing = self.eval_timing(timing, &child, Some(builder));
-                            builder.set_signal_timing(sig_id, sig_timing.to_ir());
-                            builder.set_signal_gate(sig_id, sig_timing.clock());
                             if mode == LogicMode::Seq {
                                 builder.mark_seq_local(sig_id);
                             }
-                            let target = AssignTarget::whole(sig_id);
-                            let sig_hw = HwExpr::assignable(
-                                Expr::Signal {
-                                    id: sig_id,
-                                    width: lty.width(),
-                                },
-                                lty.clone(),
-                                target.clone(),
-                            );
-                            child.insert(name.name.clone(), Val::HwExpr(sig_hw));
 
                             if mode == LogicMode::Comb
                                 && branch_depth > 0
@@ -1650,27 +1637,15 @@ impl<'a> Elaborator<'a> {
                         }
                     }
                 }
-                let has_main = !default.is_empty() || items.iter().any(|it| !it.stmts.is_empty());
-                if has_main {
-                    out_stmts.push(Stmt::Case {
-                        scrutinee: scr_hw.expr.clone(),
-                        unique: false,
-                        items,
-                        default,
-                    });
-                }
-                if let Some(comb_out) = seq_comb {
-                    let has_comb = !comb_default.is_empty()
-                        || comb_items.iter().any(|it| !it.stmts.is_empty());
-                    if has_comb {
-                        comb_out.push(Stmt::Case {
-                            scrutinee: scr_hw.expr,
-                            unique: false,
-                            items: comb_items,
-                            default: comb_default,
-                        });
-                    }
-                }
+                emit_case_stmts(
+                    scr_hw.expr,
+                    items,
+                    default,
+                    comb_items,
+                    comb_default,
+                    out_stmts,
+                    seq_comb,
+                );
             }
 
             AstExpr::Match {
@@ -1779,27 +1754,15 @@ impl<'a> Elaborator<'a> {
                         }
                     }
                 }
-                let has_main = !default.is_empty() || items.iter().any(|it| !it.stmts.is_empty());
-                if has_main {
-                    out_stmts.push(Stmt::Case {
-                        scrutinee: tag_expr.clone(),
-                        unique: false,
-                        items,
-                        default,
-                    });
-                }
-                if let Some(comb_out) = seq_comb {
-                    let has_comb = !comb_default.is_empty()
-                        || comb_items.iter().any(|it| !it.stmts.is_empty());
-                    if has_comb {
-                        comb_out.push(Stmt::Case {
-                            scrutinee: tag_expr,
-                            unique: false,
-                            items: comb_items,
-                            default: comb_default,
-                        });
-                    }
-                }
+                emit_case_stmts(
+                    tag_expr,
+                    items,
+                    default,
+                    comb_items,
+                    comb_default,
+                    out_stmts,
+                    seq_comb,
+                );
             }
 
             AstExpr::LogicCall { callee, args, .. } => {
@@ -1847,14 +1810,59 @@ impl<'a> Elaborator<'a> {
     }
 }
 
+fn emit_case_stmts(
+    scrutinee: Expr,
+    items: Vec<CaseItem>,
+    default: Vec<Stmt>,
+    comb_items: Vec<CaseItem>,
+    comb_default: Vec<Stmt>,
+    out_stmts: &mut Vec<Stmt>,
+    seq_comb: Option<&mut Vec<Stmt>>,
+) {
+    let has_main = !default.is_empty() || items.iter().any(|it| !it.stmts.is_empty());
+    if has_main {
+        out_stmts.push(Stmt::Case {
+            scrutinee: scrutinee.clone(),
+            unique: false,
+            items,
+            default,
+        });
+    }
+    if let Some(comb_out) = seq_comb {
+        let has_comb = !comb_default.is_empty()
+            || comb_items.iter().any(|it| !it.stmts.is_empty());
+        if has_comb {
+            comb_out.push(Stmt::Case {
+                scrutinee,
+                unique: false,
+                items: comb_items,
+                default: comb_default,
+            });
+        }
+    }
+}
+
+fn timing_may_depend_on_reset(timing: &neo_syntax::TimingExpr) -> bool {
+    matches!(
+        timing,
+        neo_syntax::TimingExpr::SingleCycle { expr, .. } if expr_may_depend_on_reset(expr)
+    )
+}
+
 /// Conservatively reports whether `decl` may depend on a clock parameter's reset (so purely
 /// combinational modules aren't duplicated per reset kind).
 #[inline(never)]
 fn module_may_depend_on_reset(decl: &neo_syntax::ModuleDecl) -> bool {
     if decl.io.iter().any(|io| match io {
-        ModuleIo::Port { reg: Some(_), .. } => true,
+        ModuleIo::Port {
+            reg, ty, timing, ..
+        } => {
+            reg.is_some()
+                || ty.as_ref().is_some_and(expr_may_depend_on_reset)
+                || timing_may_depend_on_reset(timing)
+        }
+        ModuleIo::Interface { ty, .. } => expr_may_depend_on_reset(ty),
         ModuleIo::Let { expr, .. } => expr_may_depend_on_reset(expr),
-        _ => false,
     }) {
         return true;
     }
@@ -1864,7 +1872,13 @@ fn module_may_depend_on_reset(decl: &neo_syntax::ModuleDecl) -> bool {
 fn stmt_may_depend_on_reset(stmt: &AstStmt) -> bool {
     match stmt {
         AstStmt::RegDecl { .. } | AstStmt::Seq { .. } | AstStmt::ModInst { .. } => true,
-        AstStmt::LogicDecl { init, .. } => init.as_ref().is_some_and(expr_may_depend_on_reset),
+        AstStmt::LogicDecl {
+            timing, ty, init, ..
+        } => {
+            timing_may_depend_on_reset(timing)
+                || ty.as_ref().is_some_and(expr_may_depend_on_reset)
+                || init.as_ref().is_some_and(expr_may_depend_on_reset)
+        }
         AstStmt::Assign { body, .. } => match body {
             AssignBody::Expr(e) => expr_may_depend_on_reset(e),
             AssignBody::Block(b) => block_may_depend_on_reset(b),

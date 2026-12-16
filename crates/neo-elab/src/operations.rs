@@ -6,7 +6,7 @@ use crate::{
     value::{ElabType as Ty, HwExpr, Scope, Val},
 };
 use neo_diag::Span;
-use neo_ir::{BinaryOp as Bin, BitConst, Expr};
+use neo_ir::{BinaryOp as Bin, BitConst, Expr, HwType, LValue, Stmt};
 use neo_syntax::{Expr as Ast, operations::Operation};
 
 fn literal(n: u32, w: u32) -> Expr {
@@ -48,11 +48,17 @@ fn neg(x: Expr) -> Expr {
     binary(Bin::Sub, literal(0, x.width()), x)
 }
 fn magnitude(x: Expr) -> Expr {
+    if x.width() == 0 {
+        return x;
+    }
     mux(bit(&x, x.width() - 1), neg(x.clone()), x)
 }
 /// Pick the lower half if it contains a request. Testing the slice directly
 /// keeps both children single-use, so the expression tree has linear size.
 fn priority(x: &Expr, lo: u32, end: u32, width: u32) -> Expr {
+    if lo >= end {
+        return literal(0, width + 1);
+    }
     if end - lo == 1 {
         return mux(
             bit(x, lo),
@@ -92,6 +98,35 @@ fn balanced(
     xs.pop()
 }
 
+fn bind_temp(b: &mut ModuleBuilder, prefix: &str, expr: Expr) -> Expr {
+    if matches!(expr, Expr::Signal { .. } | Expr::Const(_)) {
+        return expr;
+    }
+    let w = expr.width();
+    if w == 0 {
+        return expr;
+    }
+    let sig = b.add_temp_wire(prefix, HwType::Int { width: w });
+    if let Some(timing) = b.expr_timing(&expr) {
+        b.set_signal_timing(sig, timing);
+    }
+    if let Some(port) = b.expr_clock_port(&expr) {
+        b.set_signal_clock(sig, &port);
+        let clk = b.expr_clock(&expr, &port, &port);
+        b.set_signal_gate(sig, Some(&clk));
+    }
+    if b.has_inline_comb() {
+        b.add_inline_comb_default_zero(sig, w);
+        b.push_inline_comb_stmts(vec![Stmt::Assign {
+            lhs: LValue::Whole { signal: sig },
+            rhs: expr,
+        }]);
+    } else {
+        b.push_assign(LValue::Whole { signal: sig }, expr);
+    }
+    Expr::Signal { id: sig, width: w }
+}
+
 impl Elaborator<'_> {
     pub(crate) fn lower_operation(
         &mut self,
@@ -121,9 +156,13 @@ impl Elaborator<'_> {
             }
             FirstOne => (binary(Bin::BitAnd, x.clone(), neg(x)), Ty::Bits(w)),
             PriorityEncode => {
-                let width = clog2_u128(w.into()) as u32;
-                let encoder = priority(&x, 0, w, width);
-                (encoder, Ty::option(Ty::Bits(width)))
+                if w == 0 {
+                    (literal(0, 1), Ty::option(Ty::Bits(0)))
+                } else {
+                    let width = clog2_u128(w.into()) as u32;
+                    let encoder = priority(&x, 0, w, width);
+                    (encoder, Ty::option(Ty::Bits(width)))
+                }
             }
             OneHot => {
                 let n = uint(self, 0, builder)?;
@@ -155,17 +194,28 @@ impl Elaborator<'_> {
                 } else {
                     uint(self, 1, builder.as_deref_mut())?
                 };
-                let idx = self
-                    .eval_hw(
-                        &args[0],
-                        scope,
-                        Some(&Ty::Bits(clog2_u128(w.into()) as u32)),
-                        builder,
-                    )?
-                    .expr;
-                // Right shift zero pads the part beyond the high end.
-                let shifted = if w == 1 { x } else { binary(Bin::LShr, x, idx) };
-                (make_slice(shifted, n - 1, 0), Ty::Bits(n))
+                if n == 0 {
+                    (literal(0, 0), Ty::Bits(0))
+                } else if n > w {
+                    self.emit_error(
+                        "elab_invalid_arg",
+                        span,
+                        format!("Slice width `{n}` exceeds operand width `{w}`."),
+                    );
+                    return None;
+                } else {
+                    let idx = self
+                        .eval_hw(
+                            &args[0],
+                            scope,
+                            Some(&Ty::Bits(clog2_u128(w.into()) as u32)),
+                            builder,
+                        )?
+                        .expr;
+                    // Right shift zero pads the part beyond the high end.
+                    let shifted = if w == 1 { x } else { binary(Bin::LShr, x, idx) };
+                    (make_slice(shifted, n - 1, 0), Ty::Bits(n))
+                }
             }
             WideAdd | FullMul => {
                 let y = self
@@ -187,12 +237,24 @@ impl Elaborator<'_> {
             }
             SDiv | SRem => {
                 let y = self
-                    .eval_hw(&args[0], scope, Some(&receiver.ty), builder)?
+                    .eval_hw(&args[0], scope, Some(&receiver.ty), builder.as_deref_mut())?
                     .expr;
                 if crate::eval::eval_const_bits(&y).and_then(|c| c.as_u128()) == Some(0) {
                     self.emit_error("division_by_zero", span, "Constant zero divisor.");
                     return None;
                 }
+                if w == 0 {
+                    return Some(Val::HwExpr(HwExpr::rvalue(
+                        literal(0, 0),
+                        Ty::Int(0),
+                    )));
+                }
+                let prefix = if op == SDiv { "_sdiv_" } else { "_srem_" };
+                let (x, y) = if let Some(b) = builder.as_deref_mut() {
+                    (bind_temp(b, prefix, x), bind_temp(b, prefix, y))
+                } else {
+                    (x, y)
+                };
                 let sign = if op == SDiv {
                     binary(Bin::BitXor, bit(&x, w - 1), bit(&y, w - 1))
                 } else {
@@ -203,6 +265,11 @@ impl Elaborator<'_> {
                     magnitude(x),
                     magnitude(y),
                 );
+                let mag = if let Some(b) = builder {
+                    bind_temp(b, prefix, mag)
+                } else {
+                    mag
+                };
                 (mux(sign, neg(mag.clone()), mag), Ty::Int(w))
             }
             SelectOneHot | Zip | Reduce | Fold | MapIndexed => {

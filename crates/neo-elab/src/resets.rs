@@ -59,6 +59,18 @@ impl Elaborator<'_> {
                     };
                     bits
                 };
+                if value.width != ty.width() || value.bits.len() != ty.width() as usize {
+                    self.emit_error(
+                        "elab_type_error",
+                        span,
+                        format!(
+                            "Reset value width ({}) does not match register width ({}).",
+                            value.width,
+                            ty.width()
+                        ),
+                    );
+                    return Vec::new();
+                }
                 let mut mask = Vec::new();
                 if is_untyped_zero {
                     mask.push((0, ty.width()));
@@ -169,41 +181,21 @@ impl Elaborator<'_> {
 
     /// Default reset slices of `ty` placed at bit `lo` (§6.3).
     fn default_reset_slices(&self, ty: &ElabType, lo: u32, out: &mut Vec<(u32, BitConst)>) {
-        match ty {
-            ElabType::Union {
+        visit_reset_leaves(ty, lo, &mut |leaf, leaf_lo| {
+            if let ElabType::Union {
                 tag_width,
                 variants,
                 ..
-            } => {
-                let Some(name) = self.reset_variant(ty) else {
+            } = leaf
+            {
+                let Some(name) = self.reset_variant(leaf) else {
                     return;
                 };
                 if let Some((_, tag, _)) = variants.iter().find(|(n, _, _)| *n == name) {
-                    out.push((lo, BitConst::from_u64(*tag, *tag_width)));
+                    out.push((leaf_lo, BitConst::from_u64(*tag, *tag_width)));
                 }
             }
-            ElabType::Struct { fields, .. } => {
-                let mut off = lo;
-                for (_, fty) in fields {
-                    self.default_reset_slices(fty, off, out);
-                    off += fty.width();
-                }
-            }
-            ElabType::Tuple(elems) => {
-                let mut off = lo;
-                for ety in elems {
-                    self.default_reset_slices(ety, off, out);
-                    off += ety.width();
-                }
-            }
-            ElabType::Array { element, length } => {
-                let ew = element.width();
-                for i in 0..*length {
-                    self.default_reset_slices(element, lo + i * ew, out);
-                }
-            }
-            ElabType::Bits(_) | ElabType::Int(_) | ElabType::Enum { .. } => {}
-        }
+        });
     }
 
     /// Bit ranges `(lo, width)` that an explicit reset value `value` of type `ty` resets (§6.2):
@@ -216,48 +208,60 @@ impl Elaborator<'_> {
         lo: u32,
         out: &mut Vec<(u32, u32)>,
     ) {
-        match ty {
+        visit_reset_leaves(ty, lo, &mut |leaf, leaf_lo| match leaf {
             ElabType::Union {
                 tag_width,
                 variants,
                 ..
             } => {
-                let tag_bits = slice_bits(value, lo, *tag_width);
+                let tag_bits = slice_bits(value, leaf_lo, *tag_width);
                 let is_payloadless = tag_bits.as_u128().is_some_and(|tag| {
                     variants
                         .iter()
                         .any(|(_, vtag, payload)| u128::from(*vtag) == tag && payload.is_none())
                 });
                 if is_payloadless {
-                    out.push((lo, *tag_width));
+                    out.push((leaf_lo, *tag_width));
                 } else {
-                    out.push((lo, ty.width()));
-                }
-            }
-            ElabType::Struct { fields, .. } => {
-                let mut off = lo;
-                for (_, fty) in fields {
-                    self.reset_mask_for_value(value, fty, off, out);
-                    off += fty.width();
-                }
-            }
-            ElabType::Tuple(elems) => {
-                let mut off = lo;
-                for ety in elems {
-                    self.reset_mask_for_value(value, ety, off, out);
-                    off += ety.width();
-                }
-            }
-            ElabType::Array { element, length } => {
-                let ew = element.width();
-                for i in 0..*length {
-                    self.reset_mask_for_value(value, element, lo + i * ew, out);
+                    out.push((leaf_lo, leaf.width()));
                 }
             }
             ElabType::Bits(_) | ElabType::Int(_) | ElabType::Enum { .. } => {
-                out.push((lo, ty.width()));
+                out.push((leaf_lo, leaf.width()));
+            }
+            ElabType::Struct { .. } | ElabType::Tuple(_) | ElabType::Array { .. } => {
+                unreachable!("visit_reset_leaves visits only non-composite leaves")
+            }
+        });
+    }
+}
+
+fn visit_reset_leaves(ty: &ElabType, lo: u32, f: &mut impl FnMut(&ElabType, u32)) {
+    match ty {
+        ElabType::Struct { fields, .. } => {
+            let mut off = lo;
+            for (_, fty) in fields {
+                visit_reset_leaves(fty, off, f);
+                off += fty.width();
             }
         }
+        ElabType::Tuple(elems) => {
+            let mut off = lo;
+            for ety in elems {
+                visit_reset_leaves(ety, off, f);
+                off += ety.width();
+            }
+        }
+        ElabType::Array { element, length } => {
+            let ew = element.width();
+            for i in 0..*length {
+                visit_reset_leaves(element, lo + i * ew, f);
+            }
+        }
+        ElabType::Union { .. }
+        | ElabType::Bits(_)
+        | ElabType::Int(_)
+        | ElabType::Enum { .. } => f(ty, lo),
     }
 }
 
@@ -282,6 +286,7 @@ fn merge_adjacent_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 /// Bits `[lo, lo + w)` of `c` (MSB-first string).
 fn slice_bits(c: &BitConst, lo: u32, w: u32) -> BitConst {
     let n = c.bits.len() as u32;
+    debug_assert!(lo.checked_add(w).is_some_and(|hi| hi <= n));
     let from = (n - (lo + w)) as usize;
     let to = (n - lo) as usize;
     BitConst {

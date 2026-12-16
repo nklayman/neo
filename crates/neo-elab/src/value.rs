@@ -340,21 +340,21 @@ impl ElabTiming {
         }
     }
 
-    pub fn add_cycles(&self, delta: i64) -> Self {
+    pub fn checked_add_cycles(&self, delta: i64) -> Option<Self> {
         match self {
-            Self::Constant => Self::Constant,
-            Self::Dynamic { clock } => Self::Dynamic {
+            Self::Constant => Some(Self::Constant),
+            Self::Dynamic { clock } => Some(Self::Dynamic {
                 clock: clock.clone(),
-            },
+            }),
             Self::SingleCycle {
                 trigger,
                 offset,
                 clock,
-            } => Self::SingleCycle {
+            } => Some(Self::SingleCycle {
                 trigger: *trigger,
-                offset: offset.saturating_add(delta),
+                offset: offset.checked_add(delta)?,
                 clock: clock.clone(),
-            },
+            }),
         }
     }
 
