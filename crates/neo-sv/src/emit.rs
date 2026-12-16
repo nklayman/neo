@@ -245,14 +245,13 @@ impl<'a> ModuleEmitter<'a> {
                 .reset
                 .map(|r| format!("if (!{}) ", self.sig_name(r)))
                 .unwrap_or_default();
-            let msg = format!("{}:{}:{}: {}", p.loc.file, p.loc.line, p.loc.col, p.message)
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%");
             let _ = writeln!(out, "`ifndef SYNTHESIS");
             let _ = writeln!(out, "  always @(posedge {clock}) {gate}begin");
             match p.kind {
                 neo_ir::PropertyKind::Assert => {
+                    let raw_msg =
+                        format!("{}:{}:{}: {}", p.loc.file, p.loc.line, p.loc.col, p.message);
+                    let msg = escape_sv_string(&raw_msg);
                     let _ = writeln!(out, "    assert ({pred}) else $fatal(1, \"{msg}\");");
                 }
                 neo_ir::PropertyKind::Assume => {
@@ -364,8 +363,15 @@ impl<'a> ModuleEmitter<'a> {
     fn emit_comb_block(&mut self, block: &IrCombBlock, out: &mut String) {
         let mut init_temps: Vec<(String, u32)> = Vec::new();
         let mut stmts_buf = String::new();
-        for stmt in &block.stmts {
-            self.emit_comb_stmt(stmt, 2, &mut init_temps, &mut stmts_buf);
+        {
+            let mut prep_stmts = Vec::new();
+            let mut target = HoistTarget::Comb {
+                init_temps: &mut init_temps,
+                prep_stmts: &mut prep_stmts,
+            };
+            for stmt in &block.stmts {
+                self.emit_stmt(stmt, 2, &mut target, &mut stmts_buf);
+            }
         }
         if stmts_buf.is_empty() && init_temps.is_empty() {
             return;
@@ -487,11 +493,28 @@ impl<'a> ModuleEmitter<'a> {
         }
     }
 
-    fn emit_comb_stmt(
+    fn lower_stmt_expr(
+        &mut self,
+        expr: &Expr,
+        sensitive_ctx: bool,
+        pad: &str,
+        target: &mut HoistTarget<'_>,
+        out: &mut String,
+    ) -> String {
+        let rendered = self.lower_expr(expr, false, sensitive_ctx, target);
+        if let HoistTarget::Comb { prep_stmts, .. } = target {
+            for line in prep_stmts.drain(..) {
+                let _ = writeln!(out, "{pad}{line}");
+            }
+        }
+        rendered
+    }
+
+    fn emit_stmt(
         &mut self,
         stmt: &Stmt,
         indent: usize,
-        init_temps: &mut Vec<(String, u32)>,
+        target: &mut HoistTarget<'_>,
         out: &mut String,
     ) {
         let pad = "  ".repeat(indent);
@@ -503,33 +526,32 @@ impl<'a> ModuleEmitter<'a> {
                 if rhs.width() == 0 {
                     return;
                 }
-                let mut prep = Vec::new();
-                let rhs_str = self.lower_expr_comb(rhs, false, false, init_temps, &mut prep);
-                for line in prep {
-                    let _ = writeln!(out, "{pad}{line}");
-                }
-                let _ = writeln!(out, "{pad}{lhs_str} = {rhs_str};");
+                // For sequential blocks (HoistTarget::Module), all RHS reads in always_ff observe
+                // pre-edge values, so hoisting temps to combinational wires preserves exact
+                // semantics without blocking '=' in always_ff.
+                let rhs_str = self.lower_stmt_expr(rhs, false, &pad, target, out);
+                let assign_op = match target {
+                    HoistTarget::Comb { .. } => "=",
+                    HoistTarget::Module => "<=",
+                };
+                let _ = writeln!(out, "{pad}{lhs_str} {assign_op} {rhs_str};");
             }
             Stmt::If {
                 cond,
                 then_stmts,
                 else_stmts,
             } => {
-                let mut prep = Vec::new();
-                let cond_str = self.lower_expr_comb(cond, false, false, init_temps, &mut prep);
-                for line in prep {
-                    let _ = writeln!(out, "{pad}{line}");
-                }
+                let cond_str = self.lower_stmt_expr(cond, false, &pad, target, out);
                 let _ = writeln!(out, "{pad}if ({cond_str}) begin");
                 for s in then_stmts {
-                    self.emit_comb_stmt(s, indent + 1, init_temps, out);
+                    self.emit_stmt(s, indent + 1, target, out);
                 }
                 if else_stmts.is_empty() {
                     let _ = writeln!(out, "{pad}end");
                 } else {
                     let _ = writeln!(out, "{pad}end else begin");
                     for s in else_stmts {
-                        self.emit_comb_stmt(s, indent + 1, init_temps, out);
+                        self.emit_stmt(s, indent + 1, target, out);
                     }
                     let _ = writeln!(out, "{pad}end");
                 }
@@ -540,26 +562,21 @@ impl<'a> ModuleEmitter<'a> {
                 items,
                 default,
             } => {
-                let mut prep = Vec::new();
-                let scr_str =
-                    self.lower_expr_comb(scrutinee, false, true, init_temps, &mut prep);
-                for line in prep {
-                    let _ = writeln!(out, "{pad}{line}");
-                }
+                let scr_str = self.lower_stmt_expr(scrutinee, true, &pad, target, out);
                 let kw = if *unique { "unique case" } else { "case" };
                 let _ = writeln!(out, "{pad}{kw} ({scr_str})");
                 for item in items {
                     let pats: Vec<String> = item.patterns.iter().map(sv_bit_const).collect();
                     let _ = writeln!(out, "{pad}  {}: begin", pats.join(", "));
                     for s in &item.stmts {
-                        self.emit_comb_stmt(s, indent + 2, init_temps, out);
+                        self.emit_stmt(s, indent + 2, target, out);
                     }
                     let _ = writeln!(out, "{pad}  end");
                 }
                 if !default.is_empty() {
                     let _ = writeln!(out, "{pad}  default: begin");
                     for s in default {
-                        self.emit_comb_stmt(s, indent + 2, init_temps, out);
+                        self.emit_stmt(s, indent + 2, target, out);
                     }
                     let _ = writeln!(out, "{pad}  end");
                 } else if !case_is_full(scrutinee.width(), items, default) {
@@ -576,10 +593,11 @@ impl<'a> ModuleEmitter<'a> {
             ClockEdge::Posedge => "posedge",
             ClockEdge::Negedge => "negedge",
         };
+        let mut target = HoistTarget::Module;
         let Some(reset) = &block.reset else {
             let mut stmts_buf = String::new();
             for stmt in &block.stmts {
-                self.emit_seq_stmt(stmt, 2, &mut stmts_buf);
+                self.emit_stmt(stmt, 2, &mut target, &mut stmts_buf);
             }
             if stmts_buf.is_empty() {
                 return;
@@ -591,11 +609,11 @@ impl<'a> ModuleEmitter<'a> {
         };
         let mut reset_buf = String::new();
         for stmt in &reset.stmts {
-            self.emit_seq_stmt(stmt, 3, &mut reset_buf);
+            self.emit_stmt(stmt, 3, &mut target, &mut reset_buf);
         }
         let mut stmts_buf = String::new();
         for stmt in &block.stmts {
-            self.emit_seq_stmt(stmt, 3, &mut stmts_buf);
+            self.emit_stmt(stmt, 3, &mut target, &mut stmts_buf);
         }
         if reset_buf.is_empty() && stmts_buf.is_empty() {
             return;
@@ -617,72 +635,6 @@ impl<'a> ModuleEmitter<'a> {
         }
         let _ = writeln!(out, "    end");
         let _ = writeln!(out, "  end");
-    }
-
-    fn emit_seq_stmt(&mut self, stmt: &Stmt, indent: usize, out: &mut String) {
-        let pad = "  ".repeat(indent);
-        match stmt {
-            Stmt::Assign { lhs, rhs } => {
-                let Some(lhs_str) = self.format_lvalue(lhs) else {
-                    return;
-                };
-                if rhs.width() == 0 {
-                    return;
-                }
-                // All RHS reads in always_ff observe pre-edge values, so hoisting temps
-                // to combinational wires preserves exact semantics without blocking '=' in always_ff.
-                let rhs_str = self.lower_expr_module(rhs, false, false);
-                let _ = writeln!(out, "{pad}{lhs_str} <= {rhs_str};");
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                let cond_str = self.lower_expr_module(cond, false, false);
-                let _ = writeln!(out, "{pad}if ({cond_str}) begin");
-                for s in then_stmts {
-                    self.emit_seq_stmt(s, indent + 1, out);
-                }
-                if else_stmts.is_empty() {
-                    let _ = writeln!(out, "{pad}end");
-                } else {
-                    let _ = writeln!(out, "{pad}end else begin");
-                    for s in else_stmts {
-                        self.emit_seq_stmt(s, indent + 1, out);
-                    }
-                    let _ = writeln!(out, "{pad}end");
-                }
-            }
-            Stmt::Case {
-                scrutinee,
-                unique,
-                items,
-                default,
-            } => {
-                let scr_str = self.lower_expr_module(scrutinee, false, true);
-                let kw = if *unique { "unique case" } else { "case" };
-                let _ = writeln!(out, "{pad}{kw} ({scr_str})");
-                for item in items {
-                    let pats: Vec<String> = item.patterns.iter().map(sv_bit_const).collect();
-                    let _ = writeln!(out, "{pad}  {}: begin", pats.join(", "));
-                    for s in &item.stmts {
-                        self.emit_seq_stmt(s, indent + 2, out);
-                    }
-                    let _ = writeln!(out, "{pad}  end");
-                }
-                if !default.is_empty() {
-                    let _ = writeln!(out, "{pad}  default: begin");
-                    for s in default {
-                        self.emit_seq_stmt(s, indent + 2, out);
-                    }
-                    let _ = writeln!(out, "{pad}  end");
-                } else if !case_is_full(scrutinee.width(), items, default) {
-                    let _ = writeln!(out, "{pad}  default: ;");
-                }
-                let _ = writeln!(out, "{pad}endcase");
-            }
-        }
     }
 
     fn emit_instance(&self, inst_idx: usize, inst: &neo_ir::IrInstance, out: &mut String) {
@@ -750,22 +702,6 @@ impl<'a> ModuleEmitter<'a> {
     /// Lowers an expression in module context (hoists temps to module-level wires).
     fn lower_expr_module(&mut self, expr: &Expr, need_ident: bool, sensitive_ctx: bool) -> String {
         let mut sink = HoistTarget::Module;
-        self.lower_expr(expr, need_ident, sensitive_ctx, &mut sink)
-    }
-
-    /// Lowers an expression inside an `always_comb` block (hoists temps as blocking prep statements).
-    fn lower_expr_comb(
-        &mut self,
-        expr: &Expr,
-        need_ident: bool,
-        sensitive_ctx: bool,
-        init_temps: &mut Vec<(String, u32)>,
-        prep_stmts: &mut Vec<String>,
-    ) -> String {
-        let mut sink = HoistTarget::Comb {
-            init_temps,
-            prep_stmts,
-        };
         self.lower_expr(expr, need_ident, sensitive_ctx, &mut sink)
     }
 
@@ -1159,6 +1095,26 @@ fn sv_zero_literal(width: u32) -> String {
     } else {
         format!("{width}'d0")
     }
+}
+
+/// Escapes special characters and ASCII control characters for an IEEE 1800 string literal.
+fn escape_sv_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\x0d"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\x{:02x}", c as u8);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Formats a strictly two-state [`BitConst`] as a sized SystemVerilog literal.

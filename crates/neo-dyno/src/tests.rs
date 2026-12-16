@@ -717,3 +717,326 @@ fn dyno_invalid_bitconst_returns_error() {
     let err = emit_dyno(&design, &DynoOptions::default()).unwrap_err();
     assert!(matches!(err, DynoError::InvalidIr(_)));
 }
+
+#[test]
+fn dyno_invalid_slice_and_extend_return_error() {
+    let wrap = |rhs: Expr, out_w: u32| {
+        let m = IrModule {
+            id: ModuleId(0),
+            name: "InvalidExpr".into(),
+            source_name: "InvalidExpr".into(),
+            is_top: true,
+            ports: vec![port(0, "a", PortDir::Input), port(1, "y", PortDir::Output)],
+            interfaces: vec![],
+            signals: vec![
+                sig(0, "a", SignalKind::PortInput, HwType::Bits { width: 8 }),
+                sig(1, "y", SignalKind::PortOutput, HwType::Bits { width: out_w }),
+            ],
+            instances: vec![],
+            assigns: vec![IrAssign {
+                lhs: LValue::Whole { signal: SignalId(1) },
+                rhs,
+            }],
+            comb_blocks: vec![],
+            implementation: Default::default(),
+            properties: Vec::new(),
+            seq_blocks: vec![],
+        };
+        let mut design = IrDesign::new();
+        design.top_modules = vec![ModuleId(0)];
+        design.modules = vec![m];
+        emit_dyno(&design, &DynoOptions::default())
+    };
+
+    // (a) out-of-bounds Expr::Slice [5:0] on 4-bit BitConst
+    assert!(matches!(
+        wrap(
+            Expr::Slice {
+                operand: Box::new(Expr::Const(BitConst::from_u64(0xA, 4))),
+                hi: 5,
+                lo: 0,
+            },
+            6,
+        ),
+        Err(DynoError::InvalidIr(_))
+    ));
+
+    // (b) out-of-bounds Expr::Slice [5:0] on 4-bit Expr::Binary (previously aborted in C++ buildTrunc)
+    assert!(matches!(
+        wrap(
+            Expr::Slice {
+                operand: Box::new(Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(Expr::Const(BitConst::from_u64(1, 4))),
+                    rhs: Box::new(Expr::Slice {
+                        operand: Box::new(Expr::Signal {
+                            id: SignalId(0),
+                            width: 8,
+                        }),
+                        hi: 3,
+                        lo: 0,
+                    }),
+                    width: 4,
+                }),
+                hi: 5,
+                lo: 0,
+            },
+            6,
+        ),
+        Err(DynoError::InvalidIr(_))
+    ));
+
+    // (c1) invalid outer slice [5:0] on 4-bit inner slice [3:0] of an 8-bit signal (must fail before peeling!)
+    assert!(matches!(
+        wrap(
+            Expr::Slice {
+                operand: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(0),
+                        width: 8,
+                    }),
+                    hi: 3,
+                    lo: 0,
+                }),
+                hi: 5,
+                lo: 0,
+            },
+            6,
+        ),
+        Err(DynoError::InvalidIr(_))
+    ));
+
+    // (c2) overflowing nested Expr::Slice offsets
+    assert!(matches!(
+        wrap(
+            Expr::Slice {
+                operand: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(0),
+                        width: 8,
+                    }),
+                    hi: u32::MAX,
+                    lo: u32::MAX - 1,
+                }),
+                hi: 2,
+                lo: 2,
+            },
+            1,
+        ),
+        Err(DynoError::InvalidIr(_))
+    ));
+
+    // (d) shrinking ZeroExtend and SignExtend on both BitConst and Signal
+    for rhs in [
+        Expr::ZeroExtend {
+            operand: Box::new(Expr::Const(BitConst::from_u64(0xFF, 8))),
+            width: 4,
+        },
+        Expr::ZeroExtend {
+            operand: Box::new(Expr::Signal {
+                id: SignalId(0),
+                width: 8,
+            }),
+            width: 4,
+        },
+        Expr::SignExtend {
+            operand: Box::new(Expr::Const(BitConst::from_u64(0xFF, 8))),
+            width: 4,
+        },
+        Expr::SignExtend {
+            operand: Box::new(Expr::Signal {
+                id: SignalId(0),
+                width: 8,
+            }),
+            width: 4,
+        },
+    ] {
+        assert!(matches!(wrap(rhs, 4), Err(DynoError::InvalidIr(_))));
+    }
+}
+
+#[test]
+fn dyno_const_mux_and_select_short_circuit_dead_loads() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "ConstShortCircuit".into(),
+        source_name: "ConstShortCircuit".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "a", PortDir::Input),
+            port(1, "b", PortDir::Input),
+            port(3, "mux_t", PortDir::Output),
+            port(4, "mux_f", PortDir::Output),
+            port(5, "sel_in", PortDir::Output),
+            port(6, "sel_oob_zero", PortDir::Output),
+            port(7, "sel_oob_last", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "a", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(1, "b", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(3, "mux_t", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(4, "mux_f", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(5, "sel_in", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(6, "sel_oob_zero", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(7, "sel_oob_last", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![
+            // (a) Mux with const 1 -> loads only `a`, never `b`
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(3) },
+                rhs: Expr::Mux {
+                    cond: Box::new(Expr::Const(BitConst::from_u64(1, 1))),
+                    then_val: Box::new(Expr::Signal {
+                        id: SignalId(0),
+                        width: 8,
+                    }),
+                    else_val: Box::new(Expr::Signal {
+                        id: SignalId(1),
+                        width: 8,
+                    }),
+                    width: 8,
+                },
+            },
+            // (a) Mux with const 0 -> loads only `a`, never `b`
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(4) },
+                rhs: Expr::Mux {
+                    cond: Box::new(Expr::Const(BitConst::from_u64(0, 1))),
+                    then_val: Box::new(Expr::Signal {
+                        id: SignalId(1),
+                        width: 8,
+                    }),
+                    else_val: Box::new(Expr::Signal {
+                        id: SignalId(0),
+                        width: 8,
+                    }),
+                    width: 8,
+                },
+            },
+            // (b) Select with in-range const index 1 -> loads only `a`, never `b`
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(5) },
+                rhs: Expr::Select {
+                    index: Box::new(Expr::Const(BitConst::from_u64(1, 2))),
+                    elements: vec![
+                        Expr::Signal {
+                            id: SignalId(1),
+                            width: 8,
+                        },
+                        Expr::Signal {
+                            id: SignalId(0),
+                            width: 8,
+                        },
+                    ],
+                    default_zero: true,
+                    width: 8,
+                },
+            },
+            // (b) Select with out-of-range const index 3 and default_zero: true -> const 0, no loads
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(6) },
+                rhs: Expr::Select {
+                    index: Box::new(Expr::Const(BitConst::from_u64(3, 2))),
+                    elements: vec![
+                        Expr::Signal {
+                            id: SignalId(1),
+                            width: 8,
+                        },
+                        Expr::Signal {
+                            id: SignalId(1),
+                            width: 8,
+                        },
+                    ],
+                    default_zero: true,
+                    width: 8,
+                },
+            },
+            // (b) Select with out-of-range const index 3 and default_zero: false -> last element (`a`)
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(7) },
+                rhs: Expr::Select {
+                    index: Box::new(Expr::Const(BitConst::from_u64(3, 2))),
+                    elements: vec![
+                        Expr::Signal {
+                            id: SignalId(1),
+                            width: 8,
+                        },
+                        Expr::Signal {
+                            id: SignalId(0),
+                            width: 8,
+                        },
+                    ],
+                    default_zero: false,
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![],
+    };
+
+    let mut design = IrDesign::new();
+    design.top_modules = vec![ModuleId(0)];
+    design.modules = vec![m];
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let dyno = emit_dyno(&design, &DynoOptions::default()).expect("emit dyno");
+    assert_valid_dyno_ir(&dyno);
+    assert!(!dyno.contains("MUX "), "expected no MUX instructions:\n{dyno}");
+    // %r0 is `a`, %r1 is `b`. Only `a` should ever be LOADed.
+    assert!(dyno.contains("LOAD %w0:wire(8), %r0"), "{dyno}");
+    for line in dyno.lines() {
+        if line.contains("LOAD ") {
+            assert!(
+                line.contains("%r0") && !line.contains("%r1"),
+                "unexpected dead LOAD in Dyno-IR:\n{dyno}"
+            );
+        }
+    }
+    assert!(dyno.contains("STORE #8'd0, %r5"), "{dyno}");
+
+    // Empty Select with dynamic index `sel` short-circuits before lowering `sel`.
+    let empty_sel_mod = IrModule {
+        id: ModuleId(0),
+        name: "EmptySelect".into(),
+        source_name: "EmptySelect".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "sel", PortDir::Input),
+            port(1, "y", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "sel", SignalKind::PortInput, HwType::Bits { width: 2 }),
+            sig(1, "y", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(1) },
+            rhs: Expr::Select {
+                index: Box::new(Expr::Signal {
+                    id: SignalId(0),
+                    width: 2,
+                }),
+                elements: vec![],
+                default_zero: false,
+                width: 8,
+            },
+        }],
+        comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![],
+    };
+    let mut empty_design = IrDesign::new();
+    empty_design.top_modules = vec![ModuleId(0)];
+    empty_design.modules = vec![empty_sel_mod];
+    let empty_dyno = emit_dyno(&empty_design, &DynoOptions::default()).expect("emit empty select");
+    assert_valid_dyno_ir(&empty_dyno);
+    assert!(!empty_dyno.contains("LOAD "), "{empty_dyno}");
+    assert!(empty_dyno.contains("STORE #8'd0, %r1"), "{empty_dyno}");
+}

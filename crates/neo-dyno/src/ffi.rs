@@ -570,3 +570,170 @@ pub(crate) fn verify_parse_dyno(text: &str) -> Result<(), String> {
         Err("Dyno HWParser/CheckPass verification failed".to_string())
     }
 }
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+
+    #[test]
+    fn c_abi_guards_invalid_pointers_empty_triggers_and_port_insert_order() {
+        unsafe {
+            let ctx = neo_dyno_ctx_new();
+            assert!(!ctx.is_null());
+
+            // (1) Null module name with non-zero length returns INVALID_HANDLE and error string.
+            let bad_mod = neo_dyno_build_module(ctx, ptr::null(), 4, ptr::null(), 0, 0, 0);
+            assert_eq!(bad_mod, INVALID_HANDLE);
+            assert!(!neo_dyno_last_error(ctx).is_null());
+
+            // Null file pointer with non-zero length also rejected cleanly.
+            let mname = b"TestMod";
+            let bad_file = neo_dyno_build_module(
+                ctx,
+                mname.as_ptr().cast::<c_char>(),
+                mname.len(),
+                ptr::null(),
+                3,
+                1,
+                1,
+            );
+            assert_eq!(bad_file, INVALID_HANDLE);
+
+            // Build a valid module for subsequent checks.
+            let mod_h = neo_dyno_build_module(
+                ctx,
+                mname.as_ptr().cast::<c_char>(),
+                mname.len(),
+                ptr::null(),
+                0,
+                0,
+                0,
+            );
+            assert_ne!(mod_h, INVALID_HANDLE);
+
+            // (2) Empty trigger and null trigger pointer both fail cleanly.
+            assert_eq!(
+                neo_dyno_build_trigger(ctx, ptr::null(), ptr::null(), 0),
+                INVALID_HANDLE
+            );
+            assert_eq!(
+                neo_dyno_build_trigger(ctx, ptr::null(), ptr::null(), 1),
+                INVALID_HANDLE
+            );
+
+            // (3) Null pointers with non-zero counts/widths return error codes cleanly.
+            assert_eq!(neo_dyno_const_from_bits(ctx, ptr::null(), 4), INVALID_HANDLE);
+            assert_eq!(neo_dyno_build_concat(ctx, ptr::null(), 2), INVALID_HANDLE);
+            assert_ne!(
+                neo_dyno_build_instance(ctx, mod_h, ptr::null(), 1, ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                neo_dyno_build_port(ctx, mod_h, 0, 1, ptr::null(), 2),
+                INVALID_HANDLE
+            );
+            assert_eq!(neo_dyno_build_register(ctx, 8, ptr::null(), 2), INVALID_HANDLE);
+
+            let cond_h = neo_dyno_const_u64(ctx, 0, 2);
+            assert_ne!(cond_h, INVALID_HANDLE);
+            let sw_h = neo_dyno_begin_switch(ctx, cond_h);
+            assert_ne!(sw_h, INVALID_HANDLE);
+            assert_ne!(neo_dyno_begin_case(ctx, sw_h, ptr::null(), 1), 0);
+            assert_eq!(neo_dyno_end_switch(ctx), 0);
+            assert_eq!(neo_dyno_set_insert_module_end(ctx, mod_h), 0);
+
+            let mut err_ptr: *mut c_char = ptr::null_mut();
+            assert_ne!(neo_dyno_verify_parse_text(ptr::null(), 4, &mut err_ptr), 0);
+            assert!(!err_ptr.is_null());
+            neo_dyno_free_string(err_ptr);
+
+            // (nullptr, 0) parses cleanly as empty Dyno text.
+            let mut empty_err: *mut c_char = ptr::null_mut();
+            assert_eq!(neo_dyno_verify_parse_text(ptr::null(), 0, &mut empty_err), 0);
+            assert!(empty_err.is_null());
+
+            // (4) Calling neo_dyno_build_port AFTER neo_dyno_build_register places port before
+            // internal registers and preserves insert point so neo_dyno_check passes.
+            let mname2 = b"PortOrderMod";
+            let mod_h2 = neo_dyno_build_module(
+                ctx,
+                mname2.as_ptr().cast::<c_char>(),
+                mname2.len(),
+                ptr::null(),
+                0,
+                0,
+                0,
+            );
+            assert_ne!(mod_h2, INVALID_HANDLE);
+
+            let clk_name = b"clk";
+            let clk_h = neo_dyno_build_port(
+                ctx,
+                mod_h2,
+                0,
+                1,
+                clk_name.as_ptr().cast::<c_char>(),
+                clk_name.len(),
+            );
+            assert_ne!(clk_h, INVALID_HANDLE);
+
+            let reg_name = b"r_internal";
+            let reg_h = neo_dyno_build_register(
+                ctx,
+                8,
+                reg_name.as_ptr().cast::<c_char>(),
+                reg_name.len(),
+            );
+            assert_ne!(reg_h, INVALID_HANDLE);
+
+            let out_name = b"late_out";
+            let out_h = neo_dyno_build_port(
+                ctx,
+                mod_h2,
+                1,
+                8,
+                out_name.as_ptr().cast::<c_char>(),
+                out_name.len(),
+            );
+            assert_ne!(out_h, INVALID_HANDLE);
+
+            assert_eq!(neo_dyno_check(ctx), 0);
+            let mut printed_len: usize = 0;
+            let printed_ptr = neo_dyno_print(ctx, &mut printed_len);
+            assert!(!printed_ptr.is_null());
+            let printed = std::str::from_utf8(std::slice::from_raw_parts(
+                printed_ptr.cast::<u8>(),
+                printed_len,
+            ))
+            .unwrap()
+            .to_owned();
+            neo_dyno_free_string(printed_ptr);
+
+            let mod2_start = printed.find("MODULE_DEF %PortOrderMod").unwrap();
+            let mod2_str = &printed[mod2_start..];
+            let out_pos = mod2_str.find("OUTPUT_REGISTER_DEF").unwrap();
+            let reg_pos = mod2_str.find("\n  REGISTER_DEF ").unwrap();
+            assert!(
+                out_pos < reg_pos,
+                "expected port before internal register:\n{mod2_str}"
+            );
+
+            // Invalid Dyno text triggers report_fatal_error; verify subsequent valid parse still succeeds.
+            let bad_text = b"NOT_VALID_DYNO_IR";
+            let mut parse_err: *mut c_char = ptr::null_mut();
+            assert_ne!(
+                neo_dyno_verify_parse_text(
+                    bad_text.as_ptr().cast::<c_char>(),
+                    bad_text.len(),
+                    &mut parse_err
+                ),
+                0
+            );
+            assert!(!parse_err.is_null());
+            neo_dyno_free_string(parse_err);
+            assert_eq!(verify_parse_dyno(&printed), Ok(()));
+
+            neo_dyno_ctx_free(ctx);
+        }
+    }
+}

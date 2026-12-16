@@ -113,6 +113,18 @@ struct CombTargetInfo {
     zero_init: bool,
 }
 
+struct AsyncResetEntry<'a> {
+    reset_signal: SignalId,
+    rlo: u32,
+    rhi: u32,
+    bits: &'a BitConst,
+}
+
+struct AsyncResetEntries<'a> {
+    entries: Vec<AsyncResetEntry<'a>>,
+    disjoint_sorted: bool,
+}
+
 struct ModuleEmitter<'a> {
     design: &'a IrDesign,
     module: &'a IrModule,
@@ -325,21 +337,29 @@ impl<'a> ModuleEmitter<'a> {
                         LValue::Whole { .. } => (0, sig.width),
                         LValue::Slice { lo, width, .. } => (lo, lo.saturating_add(width)),
                     };
-                    for leaf in &split.leaves {
-                        if leaf.lo >= lo && leaf.hi_excl <= hi_excl {
-                            initialized_sinks.insert(leaf.name.clone());
-                        }
+                    for leaf in split.contained_leaves(lo, hi_excl) {
+                        initialized_sinks.insert(leaf.name.clone());
                     }
                 } else {
                     initialized_sinks.insert(self.sig_name(sig_id).to_string());
                 }
             }
         }
-        let mut comb_targets = BTreeMap::new();
-        for comb in &self.module.comb_blocks {
-            self.collect_comb_targets(&comb.stmts, false, &mut comb_targets);
+        let comb_block_targets: Vec<BTreeMap<String, CombTargetInfo>> = self
+            .module
+            .comb_blocks
+            .iter()
+            .map(|comb| {
+                let mut targets = BTreeMap::new();
+                self.collect_comb_targets(&comb.stmts, false, &mut targets);
+                targets
+            })
+            .collect();
+        for targets in &comb_block_targets {
+            initialized_sinks.extend(targets.keys().cloned());
         }
-        initialized_sinks.extend(comb_targets.into_keys());
+
+        let async_resets = self.index_async_resets()?;
 
         // Emit declarations in three phases so internal clock wires are always
         // declared before inverted-clock nodes and register declarations:
@@ -372,13 +392,14 @@ impl<'a> ModuleEmitter<'a> {
                         if let Some((clk_id, edge)) = clk_pair {
                             let clk_expr = self.clock_expr_for(clk_id, edge, &mut clk_nodes_buf);
                             let line = self.reg_decl_line(
+                                &async_resets,
                                 &leaf.name,
                                 &format!("UInt<{lw}>"),
                                 &clk_expr,
                                 sig.id,
                                 leaf.lo,
                                 leaf.hi_excl,
-                            );
+                            )?;
                             let _ = writeln!(reg_decls_buf, "{line}");
                         } else {
                             let _ = writeln!(wire_decls_buf, "    wire {} : UInt<{lw}>", leaf.name);
@@ -418,8 +439,15 @@ impl<'a> ModuleEmitter<'a> {
                         .or_else(|| self.fallback_clock().map(|c| (c, ClockEdge::Posedge)));
                     if let Some((clk_id, edge)) = clk_pair {
                         let clk_expr = self.clock_expr_for(clk_id, edge, &mut clk_nodes_buf);
-                        let line =
-                            self.reg_decl_line(&sname, &fty, &clk_expr, sig.id, 0, sig.width);
+                        let line = self.reg_decl_line(
+                            &async_resets,
+                            &sname,
+                            &fty,
+                            &clk_expr,
+                            sig.id,
+                            0,
+                            sig.width,
+                        )?;
                         let _ = writeln!(reg_decls_buf, "{line}");
                     } else {
                         let _ = writeln!(wire_decls_buf, "    wire {sname} : {fty}");
@@ -442,8 +470,8 @@ impl<'a> ModuleEmitter<'a> {
         }
 
         // Combinational blocks (emit invalidate on written wires first).
-        for comb in &self.module.comb_blocks {
-            self.emit_comb_block(comb, &mut body_buf)?;
+        for (comb, written_targets) in self.module.comb_blocks.iter().zip(comb_block_targets) {
+            self.emit_comb_block(comb, written_targets, &mut body_buf)?;
         }
 
         // Sequential blocks.
@@ -455,11 +483,11 @@ impl<'a> ModuleEmitter<'a> {
         for sig in &self.module.signals {
             if let Some(split) = self.split_plan.splits.get(&sig.id) {
                 let sname = self.sig_name(sig.id);
-                let leaf_names: Vec<String> = split
+                let leaf_names: Vec<&str> = split
                     .leaves
                     .iter()
                     .rev()
-                    .map(|l| l.name.clone())
+                    .map(|l| l.name.as_str())
                     .collect();
                 let assembled = fold_cat(&leaf_names);
                 if matches!(sig.hw_type, HwType::Clock) {
@@ -549,9 +577,12 @@ impl<'a> ModuleEmitter<'a> {
         self.emit_lvalue_connect(&assign.lhs, &assign.rhs, 2, out)
     }
 
-    fn emit_comb_block(&mut self, block: &IrCombBlock, out: &mut String) -> Result<(), FirrtlError> {
-        let mut written_targets = BTreeMap::new();
-        self.collect_comb_targets(&block.stmts, false, &mut written_targets);
+    fn emit_comb_block(
+        &mut self,
+        block: &IrCombBlock,
+        written_targets: BTreeMap<String, CombTargetInfo>,
+        out: &mut String,
+    ) -> Result<(), FirrtlError> {
         for (target, info) in written_targets {
             if info.zero_init {
                 if info.is_clock {
@@ -574,15 +605,11 @@ impl<'a> ModuleEmitter<'a> {
             // A synchronous reset is ordinary logic sampled on the clock edge.
             Some(reset) if reset.kind == IrResetKind::Sync => {
                 let width = self.sig_map.get(&reset.signal).map_or(1, |s| s.width);
-                let stmt = Stmt::If {
-                    cond: Expr::Signal {
-                        id: reset.signal,
-                        width,
-                    },
-                    then_stmts: reset.stmts.clone(),
-                    else_stmts: block.stmts.clone(),
+                let cond = Expr::Signal {
+                    id: reset.signal,
+                    width,
                 };
-                self.emit_stmt(&stmt, 2, out)
+                self.emit_if(&cond, &reset.stmts, &block.stmts, 2, out)
             }
             // Asynchronous resets are declared on the registers (`regreset`).
             _ => {
@@ -594,9 +621,28 @@ impl<'a> ModuleEmitter<'a> {
         }
     }
 
-    /// For a register (or split leaf) covering bits `[lo, hi)` of `sig`, returns the async reset
-    /// signal and init value if an async reset assigns all of those bits.
-    fn async_reset_init(&self, sig: SignalId, lo: u32, hi: u32) -> Option<(SignalId, BitConst)> {
+    fn validate_bit_const(&self, c: &BitConst) -> Result<(), FirrtlError> {
+        if !c.bits.bytes().all(|b| b == b'0' || b == b'1') {
+            return Err(FirrtlError::InvalidIr(format!(
+                "module '{}': non-binary BitConst \"{}\"",
+                self.module.name, c.bits
+            )));
+        }
+        if c.bits.len() != c.width as usize {
+            return Err(FirrtlError::InvalidIr(format!(
+                "module '{}': BitConst width {} does not match bit string length {}",
+                self.module.name,
+                c.width,
+                c.bits.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn index_async_resets(
+        &self,
+    ) -> Result<HashMap<SignalId, AsyncResetEntries<'a>>, FirrtlError> {
+        let mut map: HashMap<SignalId, AsyncResetEntries<'a>> = HashMap::new();
         for block in &self.module.seq_blocks {
             let Some(reset) = &block.reset else { continue };
             if reset.kind != IrResetKind::Async {
@@ -610,41 +656,139 @@ impl<'a> ModuleEmitter<'a> {
                 else {
                     continue;
                 };
-                if lhs.signal() != sig {
-                    continue;
-                }
+                self.validate_bit_const(c)?;
+                let sig = lhs.signal();
                 let (rlo, rw) = match lhs {
                     LValue::Whole { .. } => (0, c.width),
-                    LValue::Slice { lo, width, .. } => (*lo, *width),
+                    LValue::Slice { lo, width, .. } => {
+                        if *width != c.width {
+                            return Err(FirrtlError::InvalidIr(format!(
+                                "module '{}': async reset slice width {} does not match BitConst width {}",
+                                self.module.name, width, c.width
+                            )));
+                        }
+                        (*lo, *width)
+                    }
                 };
-                if rlo <= lo && hi <= rlo + rw {
-                    // `bits` is MSB-first; take bits [lo - rlo, hi - rlo) of the constant.
-                    let n = c.bits.len() as u32;
-                    let from = (n - (hi - rlo)) as usize;
-                    let to = (n - (lo - rlo)) as usize;
-                    return Some((
-                        reset.signal,
-                        BitConst {
-                            width: hi - lo,
-                            bits: c.bits[from..to].to_string(),
-                        },
-                    ));
+                let rhi = rlo.checked_add(rw).ok_or_else(|| {
+                    FirrtlError::InvalidIr(format!(
+                        "module '{}': async reset bit range [{rlo}, {rlo}+{rw}) overflows u32",
+                        self.module.name
+                    ))
+                })?;
+                map.entry(sig)
+                    .or_insert_with(|| AsyncResetEntries {
+                        entries: Vec::new(),
+                        disjoint_sorted: false,
+                    })
+                    .entries
+                    .push(AsyncResetEntry {
+                        reset_signal: reset.signal,
+                        rlo,
+                        rhi,
+                        bits: c,
+                    });
+            }
+        }
+
+        for group in map.values_mut() {
+            if group.entries.len() > 1 {
+                let mut sorted: Vec<&AsyncResetEntry<'a>> = group.entries.iter().collect();
+                sorted.sort_by_key(|e| (e.rlo, e.rhi));
+                if sorted.windows(2).all(|w| w[0].rhi <= w[1].rlo) {
+                    group.entries.sort_by_key(|e| (e.rlo, e.rhi));
+                    group.disjoint_sorted = true;
                 }
             }
         }
-        None
+
+        Ok(map)
     }
 
-    fn reg_decl_line(&self, name: &str, fty: &str, clk_expr: &str, sig: SignalId, lo: u32, hi: u32) -> String {
-        match self.async_reset_init(sig, lo, hi) {
+    /// For a register (or split leaf) covering bits `[lo, hi)` of `sig`, returns the async reset
+    /// signal and init value if an async reset assigns all of those bits.
+    fn async_reset_init(
+        &self,
+        async_resets: &HashMap<SignalId, AsyncResetEntries<'a>>,
+        sig: SignalId,
+        lo: u32,
+        hi: u32,
+    ) -> Result<Option<(SignalId, BitConst)>, FirrtlError> {
+        let Some(group) = async_resets.get(&sig) else {
+            return Ok(None);
+        };
+        let slice_entry =
+            |e: &AsyncResetEntry<'a>| -> Result<Option<(SignalId, BitConst)>, FirrtlError> {
+                if e.rlo <= lo && hi <= e.rhi {
+                    // `bits` is MSB-first; take bits [lo - rlo, hi - rlo) of the constant.
+                    let n = e.bits.width;
+                    let hi_off = hi - e.rlo;
+                    let lo_off = lo - e.rlo;
+                    let from = n.checked_sub(hi_off).ok_or_else(|| {
+                        FirrtlError::InvalidIr(format!(
+                            "module '{}': async reset slice bounds [{lo}, {hi}) exceed BitConst width {n}",
+                            self.module.name
+                        ))
+                    })? as usize;
+                    let to = n.checked_sub(lo_off).ok_or_else(|| {
+                        FirrtlError::InvalidIr(format!(
+                            "module '{}': async reset slice bounds [{lo}, {hi}) exceed BitConst width {n}",
+                            self.module.name
+                        ))
+                    })? as usize;
+                    if from > to || to > e.bits.bits.len() {
+                        return Err(FirrtlError::InvalidIr(format!(
+                            "module '{}': async reset slice indices {from}..{to} out of bounds for len {}",
+                            self.module.name,
+                            e.bits.bits.len()
+                        )));
+                    }
+                    return Ok(Some((
+                        e.reset_signal,
+                        BitConst {
+                            width: hi - lo,
+                            bits: e.bits.bits[from..to].to_string(),
+                        },
+                    )));
+                }
+                Ok(None)
+            };
+
+        if group.disjoint_sorted {
+            let idx = group.entries.partition_point(|e| e.rhi <= lo);
+            if let Some(e) = group.entries.get(idx) {
+                return slice_entry(e);
+            }
+            return Ok(None);
+        }
+        for e in &group.entries {
+            if let Some(res) = slice_entry(e)? {
+                return Ok(Some(res));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reg_decl_line(
+        &self,
+        async_resets: &HashMap<SignalId, AsyncResetEntries<'a>>,
+        name: &str,
+        fty: &str,
+        clk_expr: &str,
+        sig: SignalId,
+        lo: u32,
+        hi: u32,
+    ) -> Result<String, FirrtlError> {
+        match self.async_reset_init(async_resets, sig, lo, hi)? {
             Some((rst, init)) => {
                 let rst_name = self.sig_name(rst);
-                let init_s = self
-                    .format_bit_const(&init)
-                    .unwrap_or_else(|_| format!("UInt<{}>(0)", init.width));
-                format!("    regreset {name} : {fty}, {clk_expr}, asAsyncReset({rst_name}), {init_s}")
+                let init_s = self.format_bit_const(&init)?;
+                Ok(format!(
+                    "    regreset {name} : {fty}, {clk_expr}, asAsyncReset({rst_name}), {init_s}"
+                ))
             }
-            None => format!("    reg {name} : {fty}, {clk_expr}"),
+            None => Ok(format!("    reg {name} : {fty}, {clk_expr}")),
         }
     }
 
@@ -669,17 +813,15 @@ impl<'a> ModuleEmitter<'a> {
                             LValue::Whole { .. } => (0, sig.width),
                             LValue::Slice { lo, width, .. } => (*lo, lo.saturating_add(*width)),
                         };
-                        for leaf in &split.leaves {
-                            if leaf.lo >= lo && leaf.hi_excl <= hi_excl {
-                                targets
-                                    .entry(leaf.name.clone())
-                                    .and_modify(|e| e.zero_init |= needs_zero_init)
-                                    .or_insert(CombTargetInfo {
-                                        width: leaf.width(),
-                                        is_clock: false,
-                                        zero_init: needs_zero_init,
-                                    });
-                            }
+                        for leaf in split.contained_leaves(lo, hi_excl) {
+                            targets
+                                .entry(leaf.name.clone())
+                                .and_modify(|e| e.zero_init |= needs_zero_init)
+                                .or_insert(CombTargetInfo {
+                                    width: leaf.width(),
+                                    is_clock: false,
+                                    zero_init: needs_zero_init,
+                                });
                         }
                     } else {
                         let name = self.sig_name(sig_id).to_string();
@@ -706,9 +848,10 @@ impl<'a> ModuleEmitter<'a> {
                         let mut else_targets = BTreeMap::new();
                         self.collect_comb_targets(then_stmts, false, &mut then_targets);
                         self.collect_comb_targets(else_stmts, false, &mut else_targets);
-                        let then_keys: HashSet<String> = then_targets.keys().cloned().collect();
                         for (name, mut info) in then_targets {
-                            if !else_targets.contains_key(&name) {
+                            if let Some(else_info) = else_targets.remove(&name) {
+                                info.zero_init |= else_info.zero_init;
+                            } else {
                                 info.zero_init = true;
                             }
                             targets
@@ -717,9 +860,7 @@ impl<'a> ModuleEmitter<'a> {
                                 .or_insert(info);
                         }
                         for (name, mut info) in else_targets {
-                            if !then_keys.contains(&name) {
-                                info.zero_init = true;
-                            }
+                            info.zero_init = true;
                             targets
                                 .entry(name)
                                 .and_modify(|e| e.zero_init |= info.zero_init)
@@ -740,40 +881,48 @@ impl<'a> ModuleEmitter<'a> {
         }
     }
 
+    fn emit_if(
+        &mut self,
+        cond: &Expr,
+        then_stmts: &[Stmt],
+        else_stmts: &[Stmt],
+        indent: usize,
+        out: &mut String,
+    ) -> Result<(), FirrtlError> {
+        let cond_s = self.lower_expr(cond, indent, out)?;
+        push_indent(out, indent);
+        let _ = writeln!(out, "when {cond_s} :");
+        let then_start = out.len();
+        for s in then_stmts {
+            self.emit_stmt(s, indent + 1, out)?;
+        }
+        if out.len() == then_start {
+            push_indent(out, indent + 1);
+            out.push_str("skip\n");
+        }
+        if !else_stmts.is_empty() {
+            push_indent(out, indent);
+            out.push_str("else :\n");
+            let else_start = out.len();
+            for s in else_stmts {
+                self.emit_stmt(s, indent + 1, out)?;
+            }
+            if out.len() == else_start {
+                push_indent(out, indent + 1);
+                out.push_str("skip\n");
+            }
+        }
+        Ok(())
+    }
+
     fn emit_stmt(&mut self, stmt: &Stmt, indent: usize, out: &mut String) -> Result<(), FirrtlError> {
-        let pad = "  ".repeat(indent);
         match stmt {
             Stmt::Assign { lhs, rhs } => self.emit_lvalue_connect(lhs, rhs, indent, out),
             Stmt::If {
                 cond,
                 then_stmts,
                 else_stmts,
-            } => {
-                let cond_s = self.lower_expr(cond, indent, out)?;
-                let _ = writeln!(out, "{pad}when {cond_s} :");
-                let mut then_buf = String::new();
-                for s in then_stmts {
-                    self.emit_stmt(s, indent + 1, &mut then_buf)?;
-                }
-                if then_buf.is_empty() {
-                    let _ = writeln!(out, "{pad}  skip");
-                } else {
-                    out.push_str(&then_buf);
-                }
-                if !else_stmts.is_empty() {
-                    let _ = writeln!(out, "{pad}else :");
-                    let mut else_buf = String::new();
-                    for s in else_stmts {
-                        self.emit_stmt(s, indent + 1, &mut else_buf)?;
-                    }
-                    if else_buf.is_empty() {
-                        let _ = writeln!(out, "{pad}  skip");
-                    } else {
-                        out.push_str(&else_buf);
-                    }
-                }
-                Ok(())
-            }
+            } => self.emit_if(cond, then_stmts, else_stmts, indent, out),
             Stmt::Case {
                 scrutinee,
                 items,
@@ -794,47 +943,55 @@ impl<'a> ModuleEmitter<'a> {
         indent: usize,
         out: &mut String,
     ) -> Result<(), FirrtlError> {
-        let pad = "  ".repeat(indent);
-        let Some((first, rest)) = items.split_first() else {
+        if items.is_empty() {
             for s in default {
                 self.emit_stmt(s, indent, out)?;
             }
             return Ok(());
-        };
-
-        let mut cond_parts = Vec::with_capacity(first.patterns.len());
-        for pat in &first.patterns {
-            let pat_s = self.format_bit_const(pat)?;
-            cond_parts.push(format!("eq({scr_s}, {pat_s})"));
-        }
-        let cond = if cond_parts.is_empty() {
-            "UInt<1>(0)".to_string()
-        } else {
-            cond_parts
-                .into_iter()
-                .reduce(|acc, c| format!("or({acc}, {c})"))
-                .unwrap()
-        };
-
-        let _ = writeln!(out, "{pad}when {cond} :");
-        let mut arm_buf = String::new();
-        for s in &first.stmts {
-            self.emit_stmt(s, indent + 1, &mut arm_buf)?;
-        }
-        if arm_buf.is_empty() {
-            let _ = writeln!(out, "{pad}  skip");
-        } else {
-            out.push_str(&arm_buf);
         }
 
-        if !rest.is_empty() || !default.is_empty() {
-            let _ = writeln!(out, "{pad}else :");
-            let mut else_buf = String::new();
-            self.emit_case_chain(scr_s, rest, default, indent + 1, &mut else_buf)?;
-            if else_buf.is_empty() {
-                let _ = writeln!(out, "{pad}  skip");
+        for (idx, item) in items.iter().enumerate() {
+            let cur_indent = indent + idx;
+            let cond = if item.patterns.is_empty() {
+                "UInt<1>(0)".to_string()
             } else {
-                out.push_str(&else_buf);
+                let mut acc = String::new();
+                for (p_idx, pat) in item.patterns.iter().enumerate() {
+                    let pat_s = self.format_bit_const(pat)?;
+                    if p_idx == 0 {
+                        let _ = write!(acc, "eq({scr_s}, {pat_s})");
+                    } else {
+                        acc = format!("or({acc}, eq({scr_s}, {pat_s}))");
+                    }
+                }
+                acc
+            };
+
+            push_indent(out, cur_indent);
+            let _ = writeln!(out, "when {cond} :");
+            let arm_start = out.len();
+            for s in &item.stmts {
+                self.emit_stmt(s, cur_indent + 1, out)?;
+            }
+            if out.len() == arm_start {
+                push_indent(out, cur_indent + 1);
+                out.push_str("skip\n");
+            }
+
+            if idx + 1 < items.len() {
+                push_indent(out, cur_indent);
+                out.push_str("else :\n");
+            } else if !default.is_empty() {
+                push_indent(out, cur_indent);
+                out.push_str("else :\n");
+                let def_start = out.len();
+                for s in default {
+                    self.emit_stmt(s, cur_indent + 1, out)?;
+                }
+                if out.len() == def_start {
+                    push_indent(out, cur_indent + 1);
+                    out.push_str("skip\n");
+                }
             }
         }
         Ok(())
@@ -859,31 +1016,32 @@ impl<'a> ModuleEmitter<'a> {
         if sig_width == 0 || rhs.width() == 0 {
             return Ok(());
         }
-        let pad = "  ".repeat(indent);
 
-        if let Some(split) = self.split_plan.splits.get(&sig_id).cloned() {
+        if let Some(split) = self.split_plan.splits.get(&sig_id) {
             let (lo, hi_excl) = match lhs {
                 LValue::Whole { .. } => (0, sig_width),
                 LValue::Slice { lo, width, .. } => (*lo, lo.saturating_add(*width)),
             };
-            let covered: Vec<_> = split
-                .leaves
-                .iter()
-                .filter(|leaf| leaf.lo >= lo && leaf.hi_excl <= hi_excl)
-                .collect();
+            let covered = split.contained_leaves(lo, hi_excl);
 
             if covered.len() == 1 && covered[0].lo == lo && covered[0].hi_excl == hi_excl {
+                let leaf_name = covered[0].name.clone();
                 let rhs_s = self.lower_expr(rhs, indent, out)?;
-                let _ = writeln!(out, "{pad}connect {}, {rhs_s}", covered[0].name);
+                push_indent(out, indent);
+                let _ = writeln!(out, "connect {leaf_name}, {rhs_s}");
             } else if !covered.is_empty() {
+                let covered: Vec<(String, u32, u32)> = covered
+                    .iter()
+                    .map(|l| (l.name.clone(), l.lo, l.hi_excl))
+                    .collect();
                 let rhs_val = self.lower_expr_node_if_complex(rhs, "_rhs_", indent, out)?;
-                for leaf in covered {
-                    let rel_lo = leaf.lo - lo;
-                    let rel_hi = leaf.hi_excl - 1 - lo;
+                for (leaf_name, leaf_lo, leaf_hi_excl) in covered {
+                    let rel_lo = leaf_lo - lo;
+                    let rel_hi = leaf_hi_excl - 1 - lo;
+                    push_indent(out, indent);
                     let _ = writeln!(
                         out,
-                        "{pad}connect {}, bits({rhs_val}, {rel_hi}, {rel_lo})",
-                        leaf.name
+                        "connect {leaf_name}, bits({rhs_val}, {rel_hi}, {rel_lo})"
                     );
                 }
             }
@@ -892,10 +1050,11 @@ impl<'a> ModuleEmitter<'a> {
 
         let target = self.sig_name(sig_id).to_string();
         let rhs_s = self.lower_expr(rhs, indent, out)?;
+        push_indent(out, indent);
         if sig_is_clock {
-            let _ = writeln!(out, "{pad}connect {target}, asClock({rhs_s})");
+            let _ = writeln!(out, "connect {target}, asClock({rhs_s})");
         } else {
-            let _ = writeln!(out, "{pad}connect {target}, {rhs_s}");
+            let _ = writeln!(out, "connect {target}, {rhs_s}");
         }
         Ok(())
     }
@@ -911,21 +1070,16 @@ impl<'a> ModuleEmitter<'a> {
         if matches!(expr, Expr::Signal { .. } | Expr::Const(_)) {
             return Ok(rendered);
         }
-        let pad = "  ".repeat(indent);
         let node_name = self.fresh_node(prefix);
-        let _ = writeln!(out, "{pad}node {node_name} = {rendered}");
+        push_indent(out, indent);
+        let _ = writeln!(out, "node {node_name} = {rendered}");
         Ok(node_name)
     }
 
     fn format_bit_const(&self, c: &BitConst) -> Result<String, FirrtlError> {
+        self.validate_bit_const(c)?;
         if c.width == 0 {
             return Ok("UInt<1>(0)".to_string());
-        }
-        if !c.bits.bytes().all(|b| b == b'0' || b == b'1') {
-            return Err(FirrtlError::InvalidIr(format!(
-                "module '{}': non-binary BitConst \"{}\"",
-                self.module.name, c.bits
-            )));
         }
 
         // Use concise decimal when it fits in u64, otherwise 0h<hex>.
@@ -959,9 +1113,9 @@ impl<'a> ModuleEmitter<'a> {
         // Periodically hoist deep subexpressions into `node` bindings so FIRRTL trees stay shallow
         // and `firtool` never hits recursion limits on long combinational chains.
         if depth > 0 && depth.is_multiple_of(12) {
-            let pad = "  ".repeat(indent);
             let node_name = self.fresh_node("_e_");
-            let _ = writeln!(out, "{pad}node {node_name} = {rendered}");
+            push_indent(out, indent);
+            let _ = writeln!(out, "node {node_name} = {rendered}");
             Ok(node_name)
         } else {
             Ok(rendered)
@@ -1063,17 +1217,15 @@ impl<'a> ModuleEmitter<'a> {
                 if let Some((sig_id, abs_lo, abs_hi)) = self.peel_split_signal_slice(expr) {
                     let split = &self.split_plan.splits[&sig_id];
                     let mut parts = Vec::new();
-                    for leaf in split.leaves.iter().rev() {
-                        if leaf.hi_excl > abs_lo && leaf.lo <= abs_hi {
-                            let seg_lo = abs_lo.max(leaf.lo);
-                            let seg_hi_excl = (abs_hi + 1).min(leaf.hi_excl);
-                            let rel_lo = seg_lo - leaf.lo;
-                            let rel_hi = seg_hi_excl - 1 - leaf.lo;
-                            if rel_lo == 0 && rel_hi + 1 == leaf.width() {
-                                parts.push(leaf.name.clone());
-                            } else {
-                                parts.push(format!("bits({}, {rel_hi}, {rel_lo})", leaf.name));
-                            }
+                    for leaf in split.overlapping_leaves(abs_lo, abs_hi).iter().rev() {
+                        let seg_lo = abs_lo.max(leaf.lo);
+                        let seg_hi_excl = abs_hi.saturating_add(1).min(leaf.hi_excl);
+                        let rel_lo = seg_lo - leaf.lo;
+                        let rel_hi = seg_hi_excl - 1 - leaf.lo;
+                        if rel_lo == 0 && rel_hi + 1 == leaf.width() {
+                            parts.push(leaf.name.clone());
+                        } else {
+                            parts.push(format!("bits({}, {rel_hi}, {rel_lo})", leaf.name));
                         }
                     }
                     return Ok(fold_cat(&parts));
@@ -1096,13 +1248,25 @@ impl<'a> ModuleEmitter<'a> {
                 Ok(fold_cat(&rendered))
             }
             Expr::Repeat { operand, count, .. } => {
+                if *count == 0 {
+                    return Ok("UInt<1>(0)".to_string());
+                }
                 let x = if *count > 1 {
                     self.lower_expr_node_if_complex(operand, "_rep_", indent, out)?
                 } else {
                     self.lower_expr(operand, indent, out)?
                 };
-                let parts: Vec<String> = (0..*count).map(|_| x.clone()).collect();
-                Ok(fold_cat(&parts))
+                if *count == 1 {
+                    return Ok(x);
+                }
+                let n = *count as usize;
+                let cap = x
+                    .len()
+                    .saturating_mul(n)
+                    .saturating_add(n.saturating_sub(1).saturating_mul(7));
+                let mut out_rep = String::with_capacity(cap);
+                write_fold_repeat(&x, *count, &mut out_rep);
+                Ok(out_rep)
             }
             Expr::ZeroExtend { operand, width } => {
                 let ow = operand.width();
@@ -1199,9 +1363,9 @@ impl<'a> ModuleEmitter<'a> {
         };
         let mux_expr = format!("mux({cond}, {lo}, {hi})");
         if elems.len() >= 8 {
-            let pad = "  ".repeat(indent);
             let node_name = self.fresh_node("_sel_");
-            let _ = writeln!(out, "{pad}node {node_name} = {mux_expr}");
+            push_indent(out, indent);
+            let _ = writeln!(out, "node {node_name} = {mux_expr}");
             node_name
         } else {
             mux_expr
@@ -1220,12 +1384,7 @@ impl<'a> ModuleEmitter<'a> {
         out: &mut String,
     ) -> Result<String, FirrtlError> {
         if let Expr::Const(c) = rhs {
-            if !c.bits.bytes().all(|b| b == b'0' || b == b'1') {
-                return Err(FirrtlError::InvalidIr(format!(
-                    "module '{}': non-binary BitConst \"{}\"",
-                    self.module.name, c.bits
-                )));
-            }
+            self.validate_bit_const(c)?;
             let shift_amt = c.as_u128().unwrap_or(u128::MAX);
             if shift_amt >= w as u128 {
                 return Ok(format!("UInt<{w}>(0)"));
@@ -1283,15 +1442,56 @@ fn firrtl_type(ty: &HwType, width: u32) -> String {
     }
 }
 
-fn fold_cat(parts: &[String]) -> String {
+fn push_indent(out: &mut String, indent: usize) {
+    const SPACES: &str = "                                                                ";
+    let mut rem = indent * 2;
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        out.push_str(&SPACES[..n]);
+        rem -= n;
+    }
+}
+
+fn write_fold_cat<S: AsRef<str>>(parts: &[S], out: &mut String) {
     match parts.len() {
-        0 => "UInt<1>(0)".to_string(),
-        1 => parts[0].clone(),
+        0 => out.push_str("UInt<1>(0)"),
+        1 => out.push_str(parts[0].as_ref()),
         n => {
             let mid = n / 2;
-            let hi = fold_cat(&parts[..mid]);
-            let lo = fold_cat(&parts[mid..]);
-            format!("cat({hi}, {lo})")
+            out.push_str("cat(");
+            write_fold_cat(&parts[..mid], out);
+            out.push_str(", ");
+            write_fold_cat(&parts[mid..], out);
+            out.push(')');
+        }
+    }
+}
+
+fn fold_cat<S: AsRef<str>>(parts: &[S]) -> String {
+    if parts.is_empty() {
+        return "UInt<1>(0)".to_string();
+    }
+    let cap = parts
+        .iter()
+        .map(|s| s.as_ref().len())
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(parts.len().saturating_sub(1).saturating_mul(7));
+    let mut out = String::with_capacity(cap);
+    write_fold_cat(parts, &mut out);
+    out
+}
+
+fn write_fold_repeat(elem: &str, count: u32, out: &mut String) {
+    match count {
+        0 => out.push_str("UInt<1>(0)"),
+        1 => out.push_str(elem),
+        n => {
+            let mid = n / 2;
+            out.push_str("cat(");
+            write_fold_repeat(elem, mid, out);
+            out.push_str(", ");
+            write_fold_repeat(elem, n - mid, out);
+            out.push(')');
         }
     }
 }

@@ -853,3 +853,868 @@ fn firrtl_balanced_select_cat_hoisting_and_source_locators() {
     assert!(fir.contains("node _e_"), "expected deep expr node hoisting:\n{fir}");
     assert!(fir.contains("node _sel_"), "expected balanced select node hoisting:\n{fir}");
 }
+
+#[test]
+fn firrtl_async_reset_invalid_bitconst_returns_error() {
+    let make_design = |lhs: LValue, rhs_const: BitConst| {
+        let m = IrModule {
+            id: ModuleId(0),
+            name: "BadAsyncReset".into(),
+            source_name: "BadAsyncReset".into(),
+            is_top: true,
+            ports: vec![
+                port(0, "clk", PortDir::Input),
+                port(1, "rst", PortDir::Input),
+                port(2, "d", PortDir::Input),
+                port(3, "q", PortDir::Output),
+            ],
+            interfaces: vec![],
+            signals: vec![
+                sig(0, "clk", SignalKind::PortInput, HwType::Clock),
+                sig(1, "rst", SignalKind::PortInput, HwType::Bits { width: 1 }),
+                sig(2, "d", SignalKind::PortInput, HwType::Bits { width: 8 }),
+                sig(3, "q", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+                sig(4, "r", SignalKind::Reg, HwType::Bits { width: 8 }),
+            ],
+            instances: vec![],
+            assigns: vec![IrAssign {
+                lhs: LValue::Whole { signal: SignalId(3) },
+                rhs: Expr::Signal {
+                    id: SignalId(4),
+                    width: 8,
+                },
+            }],
+            comb_blocks: vec![],
+            implementation: Default::default(),
+            properties: Vec::new(),
+            seq_blocks: vec![IrSeqBlock {
+                name: None,
+                clock: SignalId(0),
+                edge: ClockEdge::Posedge,
+                reset: Some(IrReset {
+                    signal: SignalId(1),
+                    kind: IrResetKind::Async,
+                    stmts: vec![Stmt::Assign {
+                        lhs,
+                        rhs: Expr::Const(rhs_const),
+                    }],
+                }),
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: SignalId(4) },
+                    rhs: Expr::Signal {
+                        id: SignalId(2),
+                        width: 8,
+                    },
+                }],
+            }],
+        };
+        IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            top_modules: vec![ModuleId(0)],
+            modules: vec![m],
+            module_locs: Default::default(),
+            module_timing: Default::default(),
+        }
+    };
+
+    // (a) non-binary BitConst
+    let d_non_bin = make_design(
+        LValue::Whole { signal: SignalId(4) },
+        BitConst {
+            width: 8,
+            bits: "01xz0101".into(),
+        },
+    );
+    assert!(matches!(
+        emit_firrtl(&d_non_bin, &FirrtlOptions::default()),
+        Err(FirrtlError::InvalidIr(_))
+    ));
+
+    // (b) length-mismatched BitConst
+    let d_len_mismatch = make_design(
+        LValue::Whole { signal: SignalId(4) },
+        BitConst {
+            width: 8,
+            bits: "01".into(),
+        },
+    );
+    assert!(matches!(
+        emit_firrtl(&d_len_mismatch, &FirrtlOptions::default()),
+        Err(FirrtlError::InvalidIr(_))
+    ));
+
+    // (c) slice-width-mismatched LValue::Slice with 4-bit BitConst
+    let d_slice_mismatch = make_design(
+        LValue::Slice {
+            signal: SignalId(4),
+            lo: 0,
+            width: 8,
+        },
+        BitConst::from_u64(0x5, 4),
+    );
+    assert!(matches!(
+        emit_firrtl(&d_slice_mismatch, &FirrtlOptions::default()),
+        Err(FirrtlError::InvalidIr(_))
+    ));
+
+    // (d) malformed LValue::Whole with smaller bogus BitConst must still be validated
+    let d_whole_small_bad = make_design(
+        LValue::Whole { signal: SignalId(4) },
+        BitConst {
+            width: 4,
+            bits: "01xz".into(),
+        },
+    );
+    assert!(matches!(
+        emit_firrtl(&d_whole_small_bad, &FirrtlOptions::default()),
+        Err(FirrtlError::InvalidIr(_))
+    ));
+
+    // (e) valid 0-width BitConst does not fail validation
+    let d_zero_const = make_design(
+        LValue::Slice {
+            signal: SignalId(4),
+            lo: 0,
+            width: 0,
+        },
+        BitConst::zero(0),
+    );
+    assert!(emit_firrtl(&d_zero_const, &FirrtlOptions::default()).is_ok());
+}
+
+#[test]
+fn firrtl_large_case_and_empty_arms_and_default() {
+    let mut items = Vec::with_capacity(256);
+    for i in 0..256u64 {
+        let stmts = if i == 1 {
+            // Empty arm should emit `skip`
+            vec![]
+        } else {
+            vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: SignalId(2) },
+                rhs: Expr::Const(BitConst::from_u64(i & 0xff, 8)),
+            }]
+        };
+        let patterns = if i == 0 {
+            // Multi-pattern arm
+            vec![BitConst::from_u64(0, 9), BitConst::from_u64(256, 9)]
+        } else {
+            vec![BitConst::from_u64(i, 9)]
+        };
+        items.push(CaseItem { patterns, stmts });
+    }
+
+    let zero_assign = Stmt::Assign {
+        lhs: LValue::Whole { signal: SignalId(4) },
+        rhs: Expr::Const(BitConst::zero(0)),
+    };
+
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "LargeCase".into(),
+        source_name: "LargeCase".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "sel", PortDir::Input),
+            port(1, "x", PortDir::Input),
+            port(2, "out_a", PortDir::Output),
+            port(3, "out_b", PortDir::Output),
+            port(4, "zero_out", PortDir::Output),
+            port(5, "out_c", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "sel", SignalKind::PortInput, HwType::Bits { width: 9 }),
+            sig(1, "x", SignalKind::PortInput, HwType::Bits { width: 8 }),
+            sig(2, "out_a", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(3, "out_b", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(4, "zero_out", SignalKind::PortOutput, HwType::Bits { width: 0 }),
+            sig(5, "out_c", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![
+                // (a) 256-arm Case with multi-pattern, empty arm, and zero-width-only default
+                Stmt::Case {
+                    scrutinee: Expr::Signal {
+                        id: SignalId(0),
+                        width: 9,
+                    },
+                    unique: true,
+                    items,
+                    default: vec![zero_assign.clone()],
+                },
+                // Normal default on non-empty items
+                Stmt::Case {
+                    scrutinee: Expr::Signal {
+                        id: SignalId(0),
+                        width: 9,
+                    },
+                    unique: true,
+                    items: vec![CaseItem {
+                        patterns: vec![BitConst::from_u64(0, 9)],
+                        stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(3) },
+                            rhs: Expr::Const(BitConst::from_u64(1, 8)),
+                        }],
+                    }],
+                    default: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(3) },
+                        rhs: Expr::Signal {
+                            id: SignalId(1),
+                            width: 8,
+                        },
+                    }],
+                },
+                // (b) 0-item Case with empty/zero-width default (emits nothing)
+                Stmt::Case {
+                    scrutinee: Expr::Signal {
+                        id: SignalId(0),
+                        width: 9,
+                    },
+                    unique: true,
+                    items: vec![],
+                    default: vec![zero_assign],
+                },
+                // (b) 0-item Case with non-empty default (emits directly at base indent)
+                Stmt::Case {
+                    scrutinee: Expr::Signal {
+                        id: SignalId(0),
+                        width: 9,
+                    },
+                    unique: true,
+                    items: vec![],
+                    default: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(5) },
+                        rhs: Expr::Const(BitConst::from_u64(7, 8)),
+                    }],
+                },
+            ],
+        }],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![],
+    };
+
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
+    assert!(
+        fir.contains("    when or(eq(sel, UInt<9>(0)), eq(sel, UInt<9>(256))) :\n"),
+        "{fir}"
+    );
+    assert!(
+        fir.contains("    else :\n      when eq(sel, UInt<9>(1)) :\n        skip\n"),
+        "{fir}"
+    );
+    let deep_indent = "  ".repeat(2 + 255);
+    let arm_indent = "  ".repeat(2 + 256);
+    assert!(
+        fir.contains(&format!(
+            "{deep_indent}when eq(sel, UInt<9>(255)) :\n{arm_indent}connect out_a, UInt<8>(255)\n{deep_indent}else :\n{arm_indent}skip\n"
+        )),
+        "expected exact 256-deep indentation and zero-width default skip"
+    );
+    assert!(
+        fir.contains("    when eq(sel, UInt<9>(0)) :\n      connect out_b, UInt<8>(1)\n    else :\n      connect out_b, x\n"),
+        "{fir}"
+    );
+    assert!(
+        fir.contains("    connect out_c, UInt<8>(7)\n"),
+        "expected 0-item Case non-empty default at indent 2:\n{fir}"
+    );
+}
+
+#[test]
+fn firrtl_64_slice_split_reg_async_reset_and_multi_clock_domains() {
+    // 64-bit register split into 64 1-bit slices, with whole + partial writes,
+    // slice reads, and both whole-reg & per-slice async resets; plus a multi-clock-domain split reg.
+    let mut seq_stmts_64 = Vec::with_capacity(66);
+    for bit in 0..64u32 {
+        seq_stmts_64.push(Stmt::Assign {
+            lhs: LValue::Slice {
+                signal: SignalId(5),
+                lo: bit,
+                width: 1,
+            },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal {
+                    id: SignalId(3),
+                    width: 64,
+                }),
+                hi: bit,
+                lo: bit,
+            },
+        });
+    }
+    // Nested whole write + partial range [8..16) inside if/else.
+    seq_stmts_64.push(Stmt::If {
+        cond: Expr::Signal {
+            id: SignalId(2),
+            width: 1,
+        },
+        then_stmts: vec![Stmt::Assign {
+            lhs: LValue::Whole { signal: SignalId(5) },
+            rhs: Expr::Signal {
+                id: SignalId(3),
+                width: 64,
+            },
+        }],
+        else_stmts: vec![Stmt::Assign {
+            lhs: LValue::Slice {
+                signal: SignalId(5),
+                lo: 8,
+                width: 8,
+            },
+            rhs: Expr::Const(BitConst::from_u64(0xAA, 8)),
+        }],
+    });
+
+    // Multi-clock-domain 16-bit split reg:
+    // - bits [0..8) driven by clk1 (posedge)
+    // - bits [8..16) driven by clk2 (negedge)
+    // - plus `r_ov` with nested whole + partial writes in clk1 and `r_slice_rst` with per-slice async resets.
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "Split64MultiClk".into(),
+        source_name: "Split64MultiClk".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "clk1", PortDir::Input),
+            port(1, "clk2", PortDir::Input),
+            port(2, "rst", PortDir::Input),
+            port(3, "d64", PortDir::Input),
+            port(4, "d16", PortDir::Input),
+            port(6, "q64_slice", PortDir::Output),
+            port(7, "q16", PortDir::Output),
+            port(9, "q_ov", PortDir::Output),
+            port(12, "q_slice_rst", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "clk1", SignalKind::PortInput, HwType::Clock),
+            sig(1, "clk2", SignalKind::PortInput, HwType::Clock),
+            sig(2, "rst", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(3, "d64", SignalKind::PortInput, HwType::Bits { width: 64 }),
+            sig(4, "d16", SignalKind::PortInput, HwType::Bits { width: 16 }),
+            sig(5, "r64", SignalKind::Reg, HwType::Bits { width: 64 }),
+            sig(6, "q64_slice", SignalKind::PortOutput, HwType::Bits { width: 16 }),
+            sig(7, "q16", SignalKind::PortOutput, HwType::Bits { width: 16 }),
+            sig(8, "r16", SignalKind::Reg, HwType::Bits { width: 16 }),
+            sig(9, "q_ov", SignalKind::PortOutput, HwType::Bits { width: 16 }),
+            sig(10, "r_ov", SignalKind::Reg, HwType::Bits { width: 16 }),
+            sig(11, "r64_slice_rst", SignalKind::Reg, HwType::Bits { width: 8 }),
+            sig(12, "q_slice_rst", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(6) },
+                rhs: Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(5),
+                        width: 64,
+                    }),
+                    hi: 23,
+                    lo: 8,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(7) },
+                rhs: Expr::Signal {
+                    id: SignalId(8),
+                    width: 16,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(9) },
+                rhs: Expr::Signal {
+                    id: SignalId(10),
+                    width: 16,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(12) },
+                rhs: Expr::Signal {
+                    id: SignalId(11),
+                    width: 8,
+                },
+            },
+        ],
+        comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![
+            // 64-bit split reg with whole-reg async reset, plus per-slice disjoint async resets on r64_slice_rst
+            IrSeqBlock {
+                name: None,
+                clock: SignalId(0),
+                edge: ClockEdge::Posedge,
+                reset: Some(IrReset {
+                    signal: SignalId(2),
+                    kind: IrResetKind::Async,
+                    stmts: vec![
+                        Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(5) },
+                            rhs: Expr::Const(BitConst::from_u64(0xDEAD_BEEF_CAFE_BABE, 64)),
+                        },
+                        Stmt::Assign {
+                            lhs: LValue::Slice {
+                                signal: SignalId(11),
+                                lo: 4,
+                                width: 4,
+                            },
+                            rhs: Expr::Const(BitConst::from_u64(0xA, 4)),
+                        },
+                        Stmt::Assign {
+                            lhs: LValue::Slice {
+                                signal: SignalId(11),
+                                lo: 0,
+                                width: 4,
+                            },
+                            rhs: Expr::Const(BitConst::from_u64(0x5, 4)),
+                        },
+                    ],
+                }),
+                stmts: {
+                    let mut stmts = seq_stmts_64;
+                    stmts.push(Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(11),
+                            lo: 0,
+                            width: 4,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(0x3, 4)),
+                    });
+                    stmts.push(Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(11),
+                            lo: 4,
+                            width: 4,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(0xC, 4)),
+                    });
+                    stmts
+                },
+            },
+            // clk1 posedge drives r16[7:0] and nested intervals on r_ov ([0,16) + [4,8))
+            IrSeqBlock {
+                name: None,
+                clock: SignalId(0),
+                edge: ClockEdge::Posedge,
+                reset: None,
+                stmts: vec![
+                    Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(8),
+                            lo: 0,
+                            width: 8,
+                        },
+                        rhs: Expr::Slice {
+                            operand: Box::new(Expr::Signal {
+                                id: SignalId(4),
+                                width: 16,
+                            }),
+                            hi: 7,
+                            lo: 0,
+                        },
+                    },
+                    Stmt::Assign {
+                        lhs: LValue::Whole {
+                            signal: SignalId(10),
+                        },
+                        rhs: Expr::Signal {
+                            id: SignalId(4),
+                            width: 16,
+                        },
+                    },
+                    Stmt::Assign {
+                        lhs: LValue::Slice {
+                            signal: SignalId(10),
+                            lo: 4,
+                            width: 4,
+                        },
+                        rhs: Expr::Const(BitConst::from_u64(0xF, 4)),
+                    },
+                ],
+            },
+            // clk2 negedge drives r16[15:8]
+            IrSeqBlock {
+                name: None,
+                clock: SignalId(1),
+                edge: ClockEdge::Negedge,
+                reset: None,
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(8),
+                        lo: 8,
+                        width: 8,
+                    },
+                    rhs: Expr::Slice {
+                        operand: Box::new(Expr::Signal {
+                            id: SignalId(4),
+                            width: 16,
+                        }),
+                        hi: 15,
+                        lo: 8,
+                    },
+                }],
+            },
+        ],
+    };
+
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
+    // 0xDEAD_BEEF_CAFE_BABE: bit 0 is 0, bit 1 is 1, bit 63 is 1
+    assert!(
+        fir.contains("regreset r64__s0_0 : UInt<1>, clk1, asAsyncReset(rst), UInt<1>(0)"),
+        "{fir}"
+    );
+    assert!(
+        fir.contains("regreset r64__s1_1 : UInt<1>, clk1, asAsyncReset(rst), UInt<1>(1)"),
+        "{fir}"
+    );
+    assert!(
+        fir.contains("regreset r64__s63_63 : UInt<1>, clk1, asAsyncReset(rst), UInt<1>(1)"),
+        "{fir}"
+    );
+    // Disjoint per-slice async resets on r64_slice_rst
+    assert!(
+        fir.contains("regreset r64_slice_rst__s0_3 : UInt<4>, clk1, asAsyncReset(rst), UInt<4>(5)"),
+        "{fir}"
+    );
+    assert!(
+        fir.contains("regreset r64_slice_rst__s4_7 : UInt<4>, clk1, asAsyncReset(rst), UInt<4>(10)"),
+        "{fir}"
+    );
+    // Partial slice write of r64[15:8]
+    assert!(
+        fir.contains("connect r64__s8_8, bits(UInt<8>(170), 0, 0)"),
+        "{fir}"
+    );
+    assert!(
+        fir.contains("connect r64__s15_15, bits(UInt<8>(170), 7, 7)"),
+        "{fir}"
+    );
+    // Slice read of r64[23:8] via cat over leaves s8_8..s23_23
+    assert!(fir.contains("connect q64_slice, cat("), "{fir}");
+    assert!(fir.contains("r64__s23_23"), "{fir}");
+    // Multi-clock-domain split register `r16`
+    assert!(fir.contains("reg r16__s0_7 : UInt<8>, clk1"), "{fir}");
+    assert!(fir.contains("reg r16__s8_15 : UInt<8>, _negclk_0"), "{fir}");
+    // Nested intervals on `r_ov`
+    assert!(fir.contains("reg r_ov__s0_3 : UInt<4>, clk1"), "{fir}");
+    assert!(fir.contains("reg r_ov__s4_7 : UInt<4>, clk1"), "{fir}");
+    assert!(fir.contains("reg r_ov__s8_15 : UInt<8>, clk1"), "{fir}");
+    assert!(
+        fir.contains("connect r_ov, cat(r_ov__s8_15, cat(r_ov__s4_7, r_ov__s0_3))"),
+        "{fir}"
+    );
+
+    // Also verify overlapping multi-clock-domain sweep-line tie-breaking + overlapping async resets
+    let overlap_mod = IrModule {
+        id: ModuleId(0),
+        name: "OverlapSweep".into(),
+        source_name: "OverlapSweep".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "clk1", PortDir::Input),
+            port(1, "clk2", PortDir::Input),
+            port(2, "rst", PortDir::Input),
+            port(3, "d", PortDir::Input),
+            port(4, "q", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "clk1", SignalKind::PortInput, HwType::Clock),
+            sig(1, "clk2", SignalKind::PortInput, HwType::Clock),
+            sig(2, "rst", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(3, "d", SignalKind::PortInput, HwType::Bits { width: 16 }),
+            sig(4, "q", SignalKind::PortOutput, HwType::Bits { width: 16 }),
+            sig(5, "r", SignalKind::Reg, HwType::Bits { width: 16 }),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(4) },
+            rhs: Expr::Signal {
+                id: SignalId(5),
+                width: 16,
+            },
+        }],
+        comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![
+            IrSeqBlock {
+                name: None,
+                clock: SignalId(0),
+                edge: ClockEdge::Posedge,
+                reset: Some(IrReset {
+                    signal: SignalId(2),
+                    kind: IrResetKind::Async,
+                    stmts: vec![
+                        Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(5) },
+                            rhs: Expr::Const(BitConst::from_u64(0x1234, 16)),
+                        },
+                        // Overlapping reset slice after whole reset: earlier whole reset must win
+                        Stmt::Assign {
+                            lhs: LValue::Slice {
+                                signal: SignalId(5),
+                                lo: 4,
+                                width: 4,
+                            },
+                            rhs: Expr::Const(BitConst::from_u64(0xF, 4)),
+                        },
+                    ],
+                }),
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: SignalId(5) },
+                    rhs: Expr::Signal {
+                        id: SignalId(3),
+                        width: 16,
+                    },
+                }],
+            },
+            IrSeqBlock {
+                name: None,
+                clock: SignalId(1),
+                edge: ClockEdge::Negedge,
+                reset: None,
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: SignalId(5),
+                        lo: 4,
+                        width: 4,
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(0xA, 4)),
+                }],
+            },
+        ],
+    };
+    let overlap_design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![overlap_mod],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    let overlap_fir =
+        emit_firrtl(&overlap_design, &FirrtlOptions::default()).expect("emit overlap firrtl");
+    // 0x1234 bits [7:4] == 3, [3:0] == 4, [15:8] == 0x12 (18), and clk1 wins over clk2 on [4,8).
+    assert!(
+        overlap_fir.contains("regreset r__s0_3 : UInt<4>, clk1, asAsyncReset(rst), UInt<4>(4)"),
+        "{overlap_fir}"
+    );
+    assert!(
+        overlap_fir.contains("regreset r__s4_7 : UInt<4>, clk1, asAsyncReset(rst), UInt<4>(3)"),
+        "{overlap_fir}"
+    );
+    assert!(
+        overlap_fir.contains("regreset r__s8_15 : UInt<8>, clk1, asAsyncReset(rst), UInt<8>(18)"),
+        "{overlap_fir}"
+    );
+}
+
+#[test]
+fn firrtl_sync_reset_comb_if_else_and_repeat_cat() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "SyncCombRepeat".into(),
+        source_name: "SyncCombRepeat".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "clk", PortDir::Input),
+            port(1, "rst", PortDir::Input),
+            port(2, "cond_a", PortDir::Input),
+            port(3, "cond_b", PortDir::Input),
+            port(4, "x", PortDir::Input),
+            port(5, "comb_mix", PortDir::Output),
+            port(6, "comb_full", PortDir::Output),
+            port(7, "rep1", PortDir::Output),
+            port(8, "rep2", PortDir::Output),
+            port(9, "rep3", PortDir::Output),
+            port(10, "rep5", PortDir::Output),
+            port(11, "reg_q", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "clk", SignalKind::PortInput, HwType::Clock),
+            sig(1, "rst", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(2, "cond_a", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(3, "cond_b", SignalKind::PortInput, HwType::Bits { width: 1 }),
+            sig(4, "x", SignalKind::PortInput, HwType::Bits { width: 4 }),
+            sig(5, "comb_mix", SignalKind::PortOutput, HwType::Bits { width: 4 }),
+            sig(6, "comb_full", SignalKind::PortOutput, HwType::Bits { width: 4 }),
+            sig(7, "rep1", SignalKind::PortOutput, HwType::Bits { width: 4 }),
+            sig(8, "rep2", SignalKind::PortOutput, HwType::Bits { width: 8 }),
+            sig(9, "rep3", SignalKind::PortOutput, HwType::Bits { width: 12 }),
+            sig(10, "rep5", SignalKind::PortOutput, HwType::Bits { width: 20 }),
+            sig(11, "reg_q", SignalKind::PortOutput, HwType::Bits { width: 4 }),
+            sig(12, "r_sync", SignalKind::Reg, HwType::Bits { width: 4 }),
+        ],
+        instances: vec![],
+        assigns: vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(7) },
+                rhs: Expr::Repeat {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(4),
+                        width: 4,
+                    }),
+                    count: 1,
+                    width: 4,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(8) },
+                rhs: Expr::Repeat {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(4),
+                        width: 4,
+                    }),
+                    count: 2,
+                    width: 8,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(9) },
+                rhs: Expr::Repeat {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(4),
+                        width: 4,
+                    }),
+                    count: 3,
+                    width: 12,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(10) },
+                rhs: Expr::Repeat {
+                    operand: Box::new(Expr::Signal {
+                        id: SignalId(4),
+                        width: 4,
+                    }),
+                    count: 5,
+                    width: 20,
+                },
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(11) },
+                rhs: Expr::Signal {
+                    id: SignalId(12),
+                    width: 4,
+                },
+            },
+        ],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::If {
+                cond: Expr::Signal {
+                    id: SignalId(2),
+                    width: 1,
+                },
+                then_stmts: vec![
+                    Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(5) },
+                        rhs: Expr::Signal {
+                            id: SignalId(4),
+                            width: 4,
+                        },
+                    },
+                    Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(6) },
+                        rhs: Expr::Signal {
+                            id: SignalId(4),
+                            width: 4,
+                        },
+                    },
+                ],
+                else_stmts: vec![
+                    Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(6) },
+                        rhs: Expr::Const(BitConst::from_u64(3, 4)),
+                    },
+                    // comb_mix assigned only conditionally in else -> must get zero-init!
+                    Stmt::If {
+                        cond: Expr::Signal {
+                            id: SignalId(3),
+                            width: 1,
+                        },
+                        then_stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: SignalId(5) },
+                            rhs: Expr::Const(BitConst::from_u64(9, 4)),
+                        }],
+                        else_stmts: vec![],
+                    },
+                ],
+            }],
+        }],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![IrSeqBlock {
+            name: None,
+            clock: SignalId(0),
+            edge: ClockEdge::Posedge,
+            reset: Some(IrReset {
+                signal: SignalId(1),
+                kind: IrResetKind::Sync,
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: SignalId(12) },
+                    rhs: Expr::Const(BitConst::from_u64(0, 4)),
+                }],
+            }),
+            stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: SignalId(12) },
+                rhs: Expr::Signal {
+                    id: SignalId(4),
+                    width: 4,
+                },
+            }],
+        }],
+    };
+
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let fir = emit_firrtl(&design, &FirrtlOptions::default()).expect("emit firrtl");
+    // comb_full assigned unconditionally in both branches -> invalidate; comb_mix conditional in else -> zero-init
+    assert!(fir.contains("    invalidate comb_full\n"), "{fir}");
+    assert!(fir.contains("    connect comb_mix, UInt<4>(0)\n"), "{fir}");
+    // Sync reset emits when/else inside seq emission
+    assert!(
+        fir.contains("    when rst :\n      connect r_sync, UInt<4>(0)\n    else :\n      connect r_sync, x\n"),
+        "{fir}"
+    );
+    // Exact balanced cat(...) structures for Repeat counts 1, 2, 3, 5
+    assert!(fir.contains("    connect rep1, x\n"), "{fir}");
+    assert!(fir.contains("    connect rep2, cat(x, x)\n"), "{fir}");
+    assert!(fir.contains("    connect rep3, cat(x, cat(x, x))\n"), "{fir}");
+    assert!(
+        fir.contains("    connect rep5, cat(cat(x, x), cat(x, cat(x, x)))\n"),
+        "{fir}"
+    );
+}

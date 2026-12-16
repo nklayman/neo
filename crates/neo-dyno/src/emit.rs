@@ -291,6 +291,7 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
 
         // 3. Deduplicated triggers (immediately follow registers for ModuleIRef::header_end()).
         let mut trigger_map: HashMap<TriggerKey, TrigHandle> = HashMap::new();
+        let mut active_seqs: Vec<(&'a IrSeqBlock, TrigHandle)> = Vec::new();
         for seq in &self.module.seq_blocks {
             if !self.seq_block_has_work(seq) {
                 continue;
@@ -307,21 +308,26 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                 edge: seq.edge,
                 async_reset,
             };
-            if let Entry::Vacant(entry) = trigger_map.entry(key) {
-                let clk_reg = self.sig_reg(key.clock)?;
-                let clk_mode = match key.edge {
-                    ClockEdge::Posedge => FfiSensMode::Posedge,
-                    ClockEdge::Negedge => FfiSensMode::Negedge,
-                };
-                let mut entries = vec![(clk_reg, clk_mode)];
-                if let Some(rst_id) = key.async_reset {
-                    let rst_reg = self.sig_reg(rst_id)?;
-                    entries.push((rst_reg, FfiSensMode::Posedge));
+            let trig_h = match trigger_map.entry(key) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let clk_reg = self.sig_reg(key.clock)?;
+                    let clk_mode = match key.edge {
+                        ClockEdge::Posedge => FfiSensMode::Posedge,
+                        ClockEdge::Negedge => FfiSensMode::Negedge,
+                    };
+                    let mut entries = vec![(clk_reg, clk_mode)];
+                    if let Some(rst_id) = key.async_reset {
+                        let rst_reg = self.sig_reg(rst_id)?;
+                        entries.push((rst_reg, FfiSensMode::Posedge));
+                    }
+                    let trig_h = self.builder.build_trigger(&entries)?;
+                    *entry.insert(trig_h)
                 }
-                let trig_h = self.builder.build_trigger(&entries)?;
-                entry.insert(trig_h);
-            }
+            };
+            active_seqs.push((seq, trig_h));
         }
+        drop(trigger_map);
 
         // 4. Child module instances.
         for (inst_name, child_mod_h, port_regs) in planned_instances {
@@ -340,23 +346,7 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
         }
 
         // 7. Sequential procedural blocks.
-        for seq in &self.module.seq_blocks {
-            if !self.seq_block_has_work(seq) {
-                continue;
-            }
-            let async_reset = seq.reset.as_ref().and_then(|r| {
-                if r.kind == IrResetKind::Async {
-                    Some(r.signal)
-                } else {
-                    None
-                }
-            });
-            let key = TriggerKey {
-                clock: seq.clock,
-                edge: seq.edge,
-                async_reset,
-            };
-            let trig_h = trigger_map[&key];
+        for (seq, trig_h) in active_seqs {
             self.emit_seq_block(mod_h, seq, trig_h)?;
         }
 
@@ -841,19 +831,63 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                 let mut cur_op = operand.as_ref();
                 let mut eff_lo = *lo;
                 let mut eff_hi = *hi;
+                if eff_lo > eff_hi || eff_hi >= cur_op.width() {
+                    return Err(DynoError::InvalidIr(format!(
+                        "module '{}': slice [{eff_hi}:{eff_lo}] out of bounds for {}-bit operand",
+                        self.module.name,
+                        cur_op.width()
+                    )));
+                }
                 while let Expr::Slice {
                     operand: inner,
                     lo: inner_lo,
-                    ..
+                    hi: inner_hi,
                 } = cur_op
                 {
-                    eff_lo += inner_lo;
-                    eff_hi += inner_lo;
+                    let inner_w = inner.width();
+                    if *inner_lo > *inner_hi || *inner_hi >= inner_w {
+                        return Err(DynoError::InvalidIr(format!(
+                            "module '{}': slice [{inner_hi}:{inner_lo}] out of bounds for {inner_w}-bit operand",
+                            self.module.name
+                        )));
+                    }
+                    eff_lo = eff_lo.checked_add(*inner_lo).ok_or_else(|| {
+                        DynoError::InvalidIr(format!(
+                            "module '{}': nested slice offset overflow",
+                            self.module.name
+                        ))
+                    })?;
+                    eff_hi = eff_hi.checked_add(*inner_lo).ok_or_else(|| {
+                        DynoError::InvalidIr(format!(
+                            "module '{}': nested slice offset overflow",
+                            self.module.name
+                        ))
+                    })?;
                     cur_op = inner.as_ref();
                 }
                 let ow = cur_op.width();
-                let slice_w = eff_hi - eff_lo + 1;
+                if eff_hi >= ow {
+                    return Err(DynoError::InvalidIr(format!(
+                        "module '{}': slice [{eff_hi}:{eff_lo}] out of bounds for {ow}-bit operand",
+                        self.module.name
+                    )));
+                }
+                let slice_w = eff_hi
+                    .checked_sub(eff_lo)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or_else(|| {
+                        DynoError::InvalidIr(format!(
+                            "module '{}': invalid slice width [{eff_hi}:{eff_lo}]",
+                            self.module.name
+                        ))
+                    })?;
                 if let Expr::Signal { id, .. } = cur_op {
+                    if !self.sig_map.get(id).is_some_and(|s| eff_hi < s.width) {
+                        return Err(DynoError::InvalidIr(format!(
+                            "module '{}': slice [{eff_hi}:{eff_lo}] out of bounds for SignalId({})",
+                            self.module.name, id.0
+                        )));
+                    }
                     let reg_h = self.sig_reg(*id)?;
                     let val_h = self.builder.build_load(reg_h, slice_w, eff_lo)?;
                     return Ok(Val::Handle(val_h));
@@ -863,7 +897,12 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                     return Ok(x);
                 }
                 if let Val::Const(c) = &x {
-                    return Ok(Val::Const(slice_bit_const(c, eff_hi, eff_lo)));
+                    return Ok(Val::Const(slice_bit_const(
+                        c,
+                        eff_hi,
+                        eff_lo,
+                        &self.module.name,
+                    )?));
                 }
                 let x_h = self.materialize(&x)?;
                 Ok(Val::Handle(self.builder.build_splice(x_h, slice_w, eff_lo)?))
@@ -922,6 +961,12 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
             }
             Expr::ZeroExtend { operand, width } => {
                 let ow = operand.width();
+                if *width < ow {
+                    return Err(DynoError::InvalidIr(format!(
+                        "module '{}': ZeroExtend target width {width} is smaller than operand width {ow}",
+                        self.module.name
+                    )));
+                }
                 if ow == 0 {
                     return Ok(Val::Const(BitConst::zero(*width)));
                 }
@@ -930,6 +975,13 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                     return Ok(x);
                 }
                 if let Val::Const(c) = &x {
+                    validate_bit_const(c, &self.module.name)?;
+                    if c.width != ow {
+                        return Err(DynoError::InvalidIr(format!(
+                            "module '{}': ZeroExtend operand width mismatch ({} vs {ow})",
+                            self.module.name, c.width
+                        )));
+                    }
                     let pad_len = (*width - ow) as usize;
                     let mut bits = String::with_capacity(*width as usize);
                     for _ in 0..pad_len {
@@ -946,6 +998,12 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
             }
             Expr::SignExtend { operand, width } => {
                 let ow = operand.width();
+                if *width < ow {
+                    return Err(DynoError::InvalidIr(format!(
+                        "module '{}': SignExtend target width {width} is smaller than operand width {ow}",
+                        self.module.name
+                    )));
+                }
                 if ow == 0 {
                     return Ok(Val::Const(BitConst::zero(*width)));
                 }
@@ -954,6 +1012,13 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                     return Ok(x);
                 }
                 if let Val::Const(c) = &x {
+                    validate_bit_const(c, &self.module.name)?;
+                    if c.width != ow {
+                        return Err(DynoError::InvalidIr(format!(
+                            "module '{}': SignExtend operand width mismatch ({} vs {ow})",
+                            self.module.name, c.width
+                        )));
+                    }
                     let sign_ch = c.bits.chars().next().unwrap_or('0');
                     let pad_len = (*width - ow) as usize;
                     let mut bits = String::with_capacity(*width as usize);
@@ -976,12 +1041,13 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                 ..
             } => {
                 let c = self.lower_expr(cond)?;
+                if let Val::Const(cc) = &c {
+                    validate_bit_const(cc, &self.module.name)?;
+                    let taken = cc.bits.bytes().any(|b| b == b'1');
+                    return self.lower_expr(if taken { then_val } else { else_val });
+                }
                 let t = self.lower_expr(then_val)?;
                 let e = self.lower_expr(else_val)?;
-                if let Val::Const(cc) = &c {
-                    let taken = cc.bits.bytes().any(|b| b == b'1');
-                    return Ok(if taken { t } else { e });
-                }
                 let c_h = self.materialize(&c)?;
                 let t_h = self.materialize(&t)?;
                 let e_h = self.materialize(&e)?;
@@ -993,14 +1059,29 @@ impl<'a, 'b> ModuleEmitter<'a, 'b> {
                 default_zero,
                 width,
             } => {
+                if elements.is_empty() {
+                    return Ok(Val::Const(BitConst::zero(*width)));
+                }
                 let idx_w = index.width();
                 let idx = self.lower_expr(index)?;
+                if let Val::Const(c) = &idx {
+                    validate_bit_const(c, &self.module.name)?;
+                    if let Some(elem) = c
+                        .as_u128()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .and_then(|i| elements.get(i))
+                    {
+                        return self.lower_expr(elem);
+                    }
+                    return if *default_zero {
+                        Ok(Val::Const(BitConst::zero(*width)))
+                    } else {
+                        self.lower_expr(elements.last().unwrap())
+                    };
+                }
                 let mut lowered_elems = Vec::with_capacity(elements.len());
                 for elem in elements {
                     lowered_elems.push(self.lower_expr(elem)?);
-                }
-                if lowered_elems.is_empty() {
-                    return Ok(Val::Const(BitConst::zero(*width)));
                 }
                 let idx_h = self.materialize(&idx)?;
                 let tree = self.emit_balanced_select_mux(idx_h, idx_w, &lowered_elems, 0)?;
@@ -1229,15 +1310,34 @@ fn eval_unary_const(op: UnaryOp, c: &BitConst) -> BitConst {
     }
 }
 
-fn slice_bit_const(c: &BitConst, hi: u32, lo: u32) -> BitConst {
-    // `c.bits` is MSB-first: bit `c.width - 1` is at index 0, bit `0` is at index `c.width - 1`.
-    let n = c.bits.len() as u32;
-    let start = (n - 1 - hi) as usize;
-    let end = (n - lo) as usize;
-    BitConst {
-        width: hi - lo + 1,
-        bits: c.bits[start..end].to_string(),
+fn slice_bit_const(
+    c: &BitConst,
+    hi: u32,
+    lo: u32,
+    module_name: &str,
+) -> Result<BitConst, DynoError> {
+    validate_bit_const(c, module_name)?;
+    if lo > hi || hi >= c.width {
+        return Err(DynoError::InvalidIr(format!(
+            "module '{module_name}': slice [{hi}:{lo}] out of bounds for {}-bit BitConst",
+            c.width
+        )));
     }
+    let slice_w = hi
+        .checked_sub(lo)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| {
+            DynoError::InvalidIr(format!(
+                "module '{module_name}': invalid slice width [{hi}:{lo}]"
+            ))
+        })?;
+    // `c.bits` is MSB-first: bit `c.width - 1` is at index 0, bit `0` is at index `c.width - 1`.
+    let start = (c.width - 1 - hi) as usize;
+    let end = (c.width - lo) as usize;
+    Ok(BitConst {
+        width: slice_w,
+        bits: c.bits[start..end].to_string(),
+    })
 }
 
 fn is_valid_dyno_src_loc_file(file: &str) -> bool {

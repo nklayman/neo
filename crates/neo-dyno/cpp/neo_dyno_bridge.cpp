@@ -56,18 +56,27 @@ void print_note(const char *, std::optional<dyno::DebugSourceLoc>) {}
 void print_note(const std::string &, std::optional<dyno::DebugSourceLoc>) {}
 
 __attribute__((noreturn)) void report_fatal_error(const char *reason) {
-  g_last_fatal_reason = reason ? reason : "dyno fatal error";
-  for (auto cb : Range{g_fatal_callbacks}.reverse())
+  g_last_fatal_reason =
+      (reason && reason[0] != '\0') ? reason : "dyno fatal error";
+  auto callbacks = std::move(g_fatal_callbacks);
+  g_fatal_callbacks.clear();
+  for (auto cb : Range{callbacks}.reverse())
     cb();
-  throw NeoDynoFatalError(g_last_fatal_reason);
+  std::string msg = std::move(g_last_fatal_reason);
+  g_last_fatal_reason.clear();
+  throw NeoDynoFatalError(msg);
 }
 
 __attribute__((noreturn)) void report_fatal_error() {
   if (g_last_fatal_reason.empty())
     g_last_fatal_reason = "dyno fatal error";
-  for (auto cb : Range{g_fatal_callbacks}.reverse())
+  auto callbacks = std::move(g_fatal_callbacks);
+  g_fatal_callbacks.clear();
+  for (auto cb : Range{callbacks}.reverse())
     cb();
-  throw NeoDynoFatalError(g_last_fatal_reason);
+  std::string msg = std::move(g_last_fatal_reason);
+  g_last_fatal_reason.clear();
+  throw NeoDynoFatalError(msg);
 }
 
 __attribute__((noreturn)) void report_fatal_error(const std::string &reason) {
@@ -89,7 +98,22 @@ __attribute__((noreturn)) void report_fatal_error(dyno::Context &ctx,
 void push_fatal_error_callback(CallableRef<void()> cb) {
   g_fatal_callbacks.emplace_back(cb);
 }
-void pop_fatal_error_callback() { g_fatal_callbacks.pop_back(); }
+void pop_fatal_error_callback() {
+  if (!g_fatal_callbacks.empty())
+    g_fatal_callbacks.pop_back();
+}
+
+struct InsertPointGuard {
+  dyno::HWInstrBuilderStack &build;
+  InsertPointGuard(dyno::HWInstrBuilderStack &b,
+                   dyno::BlockRef_iterator<true> pt)
+      : build(b) {
+    build.pushInsertPoint(pt);
+  }
+  ~InsertPointGuard() { build.popInsertPoint(); }
+  InsertPointGuard(const InsertPointGuard &) = delete;
+  InsertPointGuard &operator=(const InsertPointGuard &) = delete;
+};
 
 struct NeoDynoCtx {
   // Dialect contexts must outlive `ctx` and `build`, so declare them first.
@@ -124,10 +148,24 @@ struct NeoDynoCtx {
         dyno::DIALECT_HW, dyno::hw::hwTypeDialectTypeNames);
   }
 
-  uint32_t push_val(dyno::HWValue v) {
-    uint32_t idx = static_cast<uint32_t>(vals.size());
-    vals.push_back(v);
+private:
+  template <typename T>
+  static uint32_t push_handle(std::vector<T> &vec, T val) {
+    if (vec.size() >= kInvalidHandle)
+      throw std::overflow_error("Dyno handle table exhausted");
+    uint32_t idx = static_cast<uint32_t>(vec.size());
+    vec.push_back(std::move(val));
     return idx;
+  }
+
+public:
+  uint32_t push_val(dyno::HWValue v) { return push_handle(vals, v); }
+  uint32_t push_mod(dyno::ModuleRef m) { return push_handle(modules, m); }
+  uint32_t push_reg(dyno::RegisterRef r) { return push_handle(regs, r); }
+  uint32_t push_trig(dyno::TriggerIRef t) { return push_handle(triggers, t); }
+  uint32_t push_if(dyno::IfInstrRef i) { return push_handle(ifs, i); }
+  uint32_t push_switch(dyno::SwitchInstrRef s) {
+    return push_handle(switches, s);
   }
 
   dyno::HWValue get_val(uint32_t h) const {
@@ -210,7 +248,13 @@ neo_dyno_build_module(NeoDynoCtx *ctx, const char *name_ptr, size_t name_len,
                       const char *file_ptr, size_t file_len, uint32_t line,
                       uint32_t col) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
-    std::string_view name(name_ptr ? name_ptr : "", name_len);
+    if (!name_ptr && name_len > 0)
+      throw std::invalid_argument("null module name pointer");
+    if (!file_ptr && file_len > 0)
+      throw std::invalid_argument("null source file pointer");
+    std::string_view name = (name_ptr && name_len > 0)
+                                ? std::string_view(name_ptr, name_len)
+                                : std::string_view{};
     auto mod = c.build.buildModule(name);
     if (file_ptr && file_len > 0) {
       std::string_view file(file_ptr, file_len);
@@ -218,9 +262,7 @@ neo_dyno_build_module(NeoDynoCtx *ctx, const char *name_ptr, size_t name_len,
                                               col);
     }
     c.build.setInsertPoint(mod.iref().block().end());
-    uint32_t idx = static_cast<uint32_t>(c.modules.size());
-    c.modules.push_back(mod);
-    return idx;
+    return c.push_mod(mod);
   });
 }
 
@@ -236,16 +278,17 @@ __attribute__((visibility("default"))) uint32_t
 neo_dyno_build_port(NeoDynoCtx *ctx, uint32_t mod_handle, int is_output,
                     uint32_t width, const char *name_ptr, size_t name_len) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
+    if (!name_ptr && name_len > 0)
+      throw std::invalid_argument("null port name pointer");
     auto mod = c.get_mod(mod_handle);
     auto opc = is_output ? dyno::HW_OUTPUT_REGISTER_DEF
                          : dyno::HW_INPUT_REGISTER_DEF;
+    InsertPointGuard ip_guard(c.build, mod.iref().ports_end());
     auto reg = c.build.buildPort(mod.iref(), opc, width);
     if (name_ptr && name_len > 0) {
       c.hw_ctx.regNameInfo.addName(reg, std::string_view(name_ptr, name_len));
     }
-    uint32_t idx = static_cast<uint32_t>(c.regs.size());
-    c.regs.push_back(reg);
-    return idx;
+    return c.push_reg(reg);
   });
 }
 
@@ -253,13 +296,13 @@ __attribute__((visibility("default"))) uint32_t
 neo_dyno_build_register(NeoDynoCtx *ctx, uint32_t width, const char *name_ptr,
                         size_t name_len) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
+    if (!name_ptr && name_len > 0)
+      throw std::invalid_argument("null register name pointer");
     auto reg = c.build.buildRegister(width);
     if (name_ptr && name_len > 0) {
       c.hw_ctx.regNameInfo.addName(reg, std::string_view(name_ptr, name_len));
     }
-    uint32_t idx = static_cast<uint32_t>(c.regs.size());
-    c.regs.push_back(reg);
-    return idx;
+    return c.push_reg(reg);
   });
 }
 
@@ -267,6 +310,10 @@ __attribute__((visibility("default"))) uint32_t
 neo_dyno_build_trigger(NeoDynoCtx *ctx, const uint32_t *reg_handles,
                        const uint8_t *sens_modes, size_t count) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
+    if (count == 0)
+      throw std::invalid_argument("trigger sensitivity list cannot be empty");
+    if (!reg_handles || !sens_modes)
+      throw std::invalid_argument("null trigger pointer");
     dyno::SensList sens;
     for (size_t i = 0; i < count; i++) {
       auto reg = c.get_reg(reg_handles[i]);
@@ -276,9 +323,9 @@ neo_dyno_build_trigger(NeoDynoCtx *ctx, const uint32_t *reg_handles,
       sens.signals.emplace_back(reg, mode);
     }
     auto trig = c.build.buildTrigger(sens);
-    uint32_t idx = static_cast<uint32_t>(c.triggers.size());
-    c.triggers.push_back(trig);
-    return idx;
+    if (!trig)
+      throw std::runtime_error("buildTrigger returned nullref");
+    return c.push_trig(trig);
   });
 }
 
@@ -287,6 +334,10 @@ neo_dyno_build_instance(NeoDynoCtx *ctx, uint32_t child_mod_handle,
                         const uint32_t *port_reg_handles, size_t port_count,
                         const char *name_ptr, size_t name_len) {
   return guard_status(ctx, [&](NeoDynoCtx &c) {
+    if (port_count > 0 && !port_reg_handles)
+      throw std::invalid_argument("null instance port handle array");
+    if (!name_ptr && name_len > 0)
+      throw std::invalid_argument("null instance name pointer");
     auto child_mod = c.get_mod(child_mod_handle);
     SmallVec<dyno::RegisterRef, 16> port_regs;
     port_regs.reserve(port_count);
@@ -325,6 +376,8 @@ neo_dyno_const_from_bits(NeoDynoCtx *ctx, const char *bits_ptr, size_t width) {
     if (width == 0) {
       return c.push_val(dyno::ConstantRef::zeroBitZero());
     }
+    if (!bits_ptr)
+      throw std::invalid_argument("null bit string pointer");
     auto parsed = dyno::BigInt::parseBin(ArrayRef<const char>(bits_ptr, width));
     if (!parsed)
       throw std::invalid_argument("invalid binary bit string for Dyno constant");
@@ -488,6 +541,8 @@ __attribute__((visibility("default"))) uint32_t
 neo_dyno_build_concat(NeoDynoCtx *ctx, const uint32_t *val_handles,
                       size_t count) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
+    if (count > 0 && !val_handles)
+      throw std::invalid_argument("null concat handle array");
     SmallVec<dyno::HWValue, 8> vals;
     vals.reserve(count);
     for (size_t i = 0; i < count; i++) {
@@ -543,9 +598,8 @@ neo_dyno_begin_if(NeoDynoCtx *ctx, uint32_t cond_handle, int has_else) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
     auto cond = c.get_val(cond_handle);
     auto if_instr = has_else ? c.build.buildIfElse(cond) : c.build.buildIf(cond);
+    uint32_t idx = c.push_if(if_instr);
     c.build.pushInsertPoint(if_instr.getTrueBlock().end());
-    uint32_t idx = static_cast<uint32_t>(c.ifs.size());
-    c.ifs.push_back(if_instr);
     return idx;
   });
 }
@@ -568,9 +622,8 @@ neo_dyno_begin_switch(NeoDynoCtx *ctx, uint32_t cond_handle) {
   return guard_handle(ctx, [&](NeoDynoCtx &c) -> uint32_t {
     auto cond = c.get_val(cond_handle);
     auto sw = c.build.buildSwitch(cond);
+    uint32_t idx = c.push_switch(sw);
     c.build.pushInsertPoint(sw.block().end());
-    uint32_t idx = static_cast<uint32_t>(c.switches.size());
-    c.switches.push_back(sw);
     return idx;
   });
 }
@@ -579,6 +632,8 @@ __attribute__((visibility("default"))) int
 neo_dyno_begin_case(NeoDynoCtx *ctx, uint32_t switch_handle,
                     const uint32_t *label_handles, size_t label_count) {
   return guard_status(ctx, [&](NeoDynoCtx &c) {
+    if (label_count > 0 && !label_handles)
+      throw std::invalid_argument("null case label handle array");
     if (switch_handle >= c.switches.size())
       throw std::out_of_range("invalid Dyno Switch handle");
     auto sw = c.switches[switch_handle];
@@ -645,10 +700,16 @@ neo_dyno_verify_parse_text(const char *text_ptr, size_t text_len,
                            char **err_out) {
   if (err_out)
     *err_out = nullptr;
+  if (text_len > 0 && !text_ptr) {
+    if (err_out)
+      *err_out = dup_string("null Dyno text pointer");
+    return -1;
+  }
   try {
     NeoDynoCtx parsed;
     dyno::HWParser parser{parsed.ctx};
-    parser.parse(ArrayRef<char>(const_cast<char *>(text_ptr), text_len),
+    const char *safe_ptr = (text_ptr && text_len > 0) ? text_ptr : "";
+    parser.parse(ArrayRef<char>(const_cast<char *>(safe_ptr), text_len),
                  "<neo-dyno>");
     for (auto mod : parsed.ctx.getStore<dyno::Module>()) {
       mod.iref().rebuildCache();

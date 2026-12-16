@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use neo_ir::{ClockEdge, IrModule, IrSignal, LValue, SignalId, SignalKind, Stmt, alloc_unique_ident};
 
@@ -25,6 +26,25 @@ pub struct SignalSplit {
     pub total_width: u32,
     /// Disjoint contiguous intervals covering `[0, total_width)` in ascending LSB-to-MSB order.
     pub leaves: Vec<LeafSlice>,
+}
+
+impl SignalSplit {
+    /// Returns the contiguous sub-slice of leaves fully contained in `[lo, hi_excl)`.
+    pub fn contained_leaves(&self, lo: u32, hi_excl: u32) -> &[LeafSlice] {
+        let start = self.leaves.partition_point(|l| l.lo < lo);
+        let end = start + self.leaves[start..].partition_point(|l| l.hi_excl <= hi_excl);
+        &self.leaves[start..end]
+    }
+
+    /// Returns the contiguous sub-slice of leaves overlapping `[lo, hi_incl]`.
+    pub fn overlapping_leaves(&self, lo: u32, hi_incl: u32) -> &[LeafSlice] {
+        if lo > hi_incl {
+            return &[];
+        }
+        let start = self.leaves.partition_point(|l| l.hi_excl <= lo);
+        let end = start + self.leaves[start..].partition_point(|l| l.lo <= hi_incl);
+        &self.leaves[start..end]
+    }
 }
 
 /// Module-wide result of the `split_partial_lvalues` pre-emission pass.
@@ -111,6 +131,40 @@ impl SplitPlan {
                 .get(&sig.id)
                 .map(String::as_str)
                 .unwrap_or("_sig");
+            let fallback_clk = reg_clocks.get(&sig.id).copied();
+            let reg_clock_list = if sig.kind == SignalKind::Reg {
+                reg_bit_clocks.get(&sig.id)
+            } else {
+                None
+            };
+            let uniform_clk = reg_clock_list.and_then(|list| {
+                let &(_, _, first_clk, first_edge) = list.first()?;
+                if list
+                    .iter()
+                    .all(|&(_, _, clk, edge)| clk == first_clk && edge == first_edge)
+                {
+                    Some((first_clk, first_edge))
+                } else {
+                    None
+                }
+            });
+            let sorted_clocks: Vec<(u32, u32, usize)> = if sig.kind == SignalKind::Reg
+                && uniform_clk.is_none()
+                && let Some(list) = reg_clock_list
+            {
+                let mut entries: Vec<(u32, u32, usize)> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(ord, &(rlo, rhi, _, _))| (rlo, rhi, ord))
+                    .collect();
+                entries.sort_by_key(|&(rlo, _, ord)| (rlo, ord));
+                entries
+            } else {
+                Vec::new()
+            };
+            let mut clock_cursor = 0usize;
+            let mut active_clocks: BinaryHeap<(Reverse<usize>, u32)> = BinaryHeap::new();
+
             let mut leaves = Vec::with_capacity(pts.len() - 1);
             for window in pts.windows(2) {
                 let lo = window[0];
@@ -121,14 +175,32 @@ impl SplitPlan {
                 let raw_leaf_name = format!("{base_name}__s{lo}_{}", hi_excl - 1);
                 let leaf_name = alloc_unique_ident(&raw_leaf_name, used_names);
                 let clock = if sig.kind == SignalKind::Reg {
-                    reg_bit_clocks
-                        .get(&sig.id)
-                        .and_then(|list| {
-                            list.iter()
-                                .find(|&&(rlo, rhi, _, _)| rlo < hi_excl && lo < rhi)
-                                .map(|&(_, _, clk, edge)| (clk, edge))
-                        })
-                        .or_else(|| reg_clocks.get(&sig.id).copied())
+                    if let Some(clk_pair) = uniform_clk {
+                        Some(clk_pair)
+                    } else if let Some(list) = reg_clock_list {
+                        while clock_cursor < sorted_clocks.len()
+                            && sorted_clocks[clock_cursor].0 < hi_excl
+                        {
+                            let (_, rhi, ord) = sorted_clocks[clock_cursor];
+                            if rhi > lo {
+                                active_clocks.push((Reverse(ord), rhi));
+                            }
+                            clock_cursor += 1;
+                        }
+                        while let Some(&(_, rhi)) = active_clocks.peek() {
+                            if rhi <= lo {
+                                active_clocks.pop();
+                            } else {
+                                break;
+                            }
+                        }
+                        active_clocks
+                            .peek()
+                            .map(|&(Reverse(ord), _)| (list[ord].2, list[ord].3))
+                            .or(fallback_clk)
+                    } else {
+                        fallback_clk
+                    }
                 } else {
                     None
                 };

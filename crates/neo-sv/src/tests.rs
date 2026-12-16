@@ -1028,3 +1028,191 @@ fn uniquifies_sanitized_module_names_and_rohd_param_structs_and_dart_members() {
     assert!(stub.contains("abstract class PacketHelper_1 {"), "{stub}");
     assert!(stub.contains("abstract class InnerHelper {"), "{stub}");
 }
+
+#[test]
+fn sv_property_fatal_escapes_newlines_cr_and_controls() {
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "PropEscape".into(),
+        source_name: "PropEscape".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "clk", PortDir::Input),
+            port(1, "pred", PortDir::Input),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "clk", SignalKind::PortInput, HwType::Clock),
+            sig(1, "pred", SignalKind::PortInput, HwType::Bits { width: 1 }),
+        ],
+        instances: vec![],
+        assigns: vec![],
+        comb_blocks: vec![],
+        implementation: Default::default(),
+        properties: vec![
+            IrProperty {
+                kind: PropertyKind::Assert,
+                predicate: SignalId(1),
+                clock: SignalId(0),
+                reset: None,
+                message: "line1\nline2\r\t\"%\\\x07".into(),
+                loc: IrLoc {
+                    file: "a\nb.neo".into(),
+                    line: 3,
+                    col: 4,
+                },
+            },
+            IrProperty {
+                kind: PropertyKind::Assume,
+                predicate: SignalId(1),
+                clock: SignalId(0),
+                reset: None,
+                message: "unused\nmsg".into(),
+                loc: IrLoc {
+                    file: "c.neo".into(),
+                    line: 5,
+                    col: 1,
+                },
+            },
+        ],
+        seq_blocks: vec![],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let sv = emit_sv(&design, &SvOptions::default());
+    let fatal_line = sv
+        .lines()
+        .find(|line| line.contains("$fatal(1, "))
+        .expect("expected $fatal line");
+    assert!(
+        fatal_line.ends_with("\");"),
+        "expected $fatal on a single line, got: {fatal_line}"
+    );
+    assert!(fatal_line.contains("a\\nb.neo:3:4: "), "{fatal_line}");
+    assert!(fatal_line.contains("\\n"), "{fatal_line}");
+    assert!(fatal_line.contains("\\x0d"), "{fatal_line}");
+    assert!(fatal_line.contains("\\t"), "{fatal_line}");
+    assert!(fatal_line.contains("\\\""), "{fatal_line}");
+    assert!(fatal_line.contains("%%"), "{fatal_line}");
+    assert!(fatal_line.contains("\\\\"), "{fatal_line}");
+    assert!(fatal_line.contains("\\x07"), "{fatal_line}");
+    assert!(!fatal_line.contains('\r'), "{fatal_line}");
+    assert!(sv.contains("`ifndef SYNTHESIS\n  always @(posedge clk) begin"), "{sv}");
+    assert!(sv.contains("assume (pred);"), "{sv}");
+}
+
+#[test]
+fn sv_unified_stmt_case_in_comb_and_seq_with_hoisted_subexprs() {
+    let hoisted_scrutinee = Expr::Binary {
+        op: BinaryOp::Add,
+        lhs: Box::new(Expr::Signal {
+            id: SignalId(1),
+            width: 3,
+        }),
+        rhs: Box::new(Expr::Const(BitConst::from_u64(1, 3))),
+        width: 3,
+    };
+    let hoisted_rhs = Expr::Binary {
+        op: BinaryOp::AShr,
+        lhs: Box::new(Expr::Signal {
+            id: SignalId(2),
+            width: 8,
+        }),
+        rhs: Box::new(Expr::Signal {
+            id: SignalId(1),
+            width: 3,
+        }),
+        width: 8,
+    };
+    let m = IrModule {
+        id: ModuleId(0),
+        name: "CaseCombSeq".into(),
+        source_name: "CaseCombSeq".into(),
+        is_top: true,
+        ports: vec![
+            port(0, "clk", PortDir::Input),
+            port(1, "sel", PortDir::Input),
+            port(2, "x", PortDir::Input),
+            port(3, "comb_y", PortDir::Output),
+            port(4, "seq_y", PortDir::Output),
+        ],
+        interfaces: vec![],
+        signals: vec![
+            sig(0, "clk", SignalKind::PortInput, HwType::Clock),
+            sig(1, "sel", SignalKind::PortInput, HwType::Bits { width: 3 }),
+            sig(2, "x", SignalKind::PortInput, HwType::Int { width: 8 }),
+            sig(3, "comb_y", SignalKind::PortOutput, HwType::Int { width: 8 }),
+            sig(4, "seq_y", SignalKind::PortOutput, HwType::Int { width: 8 }),
+            sig(5, "r_y", SignalKind::Reg, HwType::Int { width: 8 }),
+        ],
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: SignalId(4) },
+            rhs: Expr::Signal {
+                id: SignalId(5),
+                width: 8,
+            },
+        }],
+        comb_blocks: vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::Case {
+                scrutinee: hoisted_scrutinee.clone(),
+                unique: false,
+                items: vec![CaseItem {
+                    patterns: vec![BitConst::from_u64(0, 3), BitConst::from_u64(1, 3)],
+                    stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(3) },
+                        rhs: hoisted_rhs.clone(),
+                    }],
+                }],
+                default: vec![],
+            }],
+        }],
+        implementation: Default::default(),
+        properties: Vec::new(),
+        seq_blocks: vec![IrSeqBlock {
+            name: None,
+            clock: SignalId(0),
+            edge: ClockEdge::Posedge,
+            reset: None,
+            stmts: vec![Stmt::Case {
+                scrutinee: hoisted_scrutinee,
+                unique: false,
+                items: vec![CaseItem {
+                    patterns: vec![BitConst::from_u64(2, 3), BitConst::from_u64(3, 3)],
+                    stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: SignalId(5) },
+                        rhs: hoisted_rhs,
+                    }],
+                }],
+                default: vec![],
+            }],
+        }],
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let sv = emit_sv(&design, &SvOptions::default());
+    assert!(sv.contains("always_comb begin"), "{sv}");
+    assert!(sv.contains("always_ff @(posedge clk) begin"), "{sv}");
+    assert!(sv.contains("case (_t0)"), "{sv}");
+    assert!(sv.contains("3'd0, 3'b001: begin"), "{sv}");
+    assert!(sv.contains("comb_y = _t1;"), "{sv}");
+    assert!(sv.contains("3'b010, 3'b011: begin"), "{sv}");
+    assert!(sv.contains("r_y <= _t3;"), "{sv}");
+    assert_eq!(sv.matches("default: ;").count(), 2, "{sv}");
+    assert!(!sv.contains("unique case"), "{sv}");
+}
