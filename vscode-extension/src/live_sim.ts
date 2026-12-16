@@ -14,6 +14,8 @@ import { InlineValueOverlayManager } from './inline_decorations';
 import { SignalInlineValue } from './inline_values';
 import { buildWaveWebviewHtml } from './wave_webview_html';
 
+const MAX_STDERR_BUF = 16 * 1024;
+
 interface RpcPending {
 	resolve: (val: Record<string, unknown>) => void;
 	reject: (err: Error) => void;
@@ -27,16 +29,19 @@ interface RpcPending {
 export class LiveSimSession implements Disposable {
 	private readonly panel: WebviewPanel;
 	private proc: cp.ChildProcessWithoutNullStreams | undefined;
+	private rl: readline.Interface | undefined;
 	private readonly pending: RpcPending[] = [];
 	private readonly disposables: Disposable[] = [];
 	private topName = 'sim';
 	private disposed = false;
+	private panelDisposed = false;
 
 	constructor(
 		private readonly neoBinary: string,
 		private readonly targetFile: Uri,
 		private readonly overlays: InlineValueOverlayManager,
 		private readonly log: LogOutputChannel,
+		private readonly onDispose?: () => void,
 	) {
 		const base = path.basename(targetFile.fsPath);
 		this.panel = Window.createWebviewPanel(
@@ -52,13 +57,14 @@ export class LiveSimSession implements Disposable {
 				void this.handleWebviewMessage(msg);
 			}),
 			this.panel.onDidDispose(() => {
+				this.panelDisposed = true;
 				this.dispose();
 			}),
 		);
 	}
 
 	private startProcess(): void {
-		if (this.proc) {
+		if (this.disposed || this.proc) {
 			return;
 		}
 		const cwd = path.dirname(this.targetFile.fsPath);
@@ -72,6 +78,7 @@ export class LiveSimSession implements Disposable {
 		this.proc = child;
 
 		const rl = readline.createInterface({ input: child.stdout });
+		this.rl = rl;
 		rl.on('line', (line) => {
 			const trimmed = line.trim();
 			if (!trimmed) {
@@ -92,21 +99,57 @@ export class LiveSimSession implements Disposable {
 		child.stderr.on('data', (chunk: Buffer) => {
 			const text = chunk.toString('utf8');
 			stderrBuf += text;
+			if (stderrBuf.length > MAX_STDERR_BUF) {
+				stderrBuf = stderrBuf.slice(-MAX_STDERR_BUF);
+			}
 			this.log.warn(`[neo-sim stderr] ${text.trimEnd()}`);
 		});
 
-		child.on('error', (err) => {
-			this.failAllPending(new Error(`Failed to launch "${this.neoBinary}": ${err.message}`));
-			void this.panel.webview.postMessage({
-				type: 'error',
-				message: `Failed to launch "${this.neoBinary}": ${err.message}. Check "neoTooling.binaryPath" in Settings.`,
-			});
+		child.stdin.on('error', (err) => {
+			if (!this.disposed) {
+				this.log.warn(`[neo-sim stdin error] ${err.message}`);
+			}
+			if (this.proc === child) {
+				this.failAllPending(new Error(`Failed to write to interactive simulator: ${err.message}`));
+			}
 		});
 
-		child.on('exit', (code) => {
-			if (!this.disposed && code !== 0) {
-				const detail = stderrBuf.trim() || `Process exited with code ${String(code)}`;
-				this.failAllPending(new Error(detail));
+		let spawnErrored = false;
+		const cleanupProcess = (): void => {
+			rl.close();
+			if (this.proc === child) {
+				this.proc = undefined;
+			}
+			if (this.rl === rl) {
+				this.rl = undefined;
+			}
+		};
+
+		child.on('error', (err) => {
+			spawnErrored = true;
+			cleanupProcess();
+			const msg = `Failed to launch "${this.neoBinary}": ${err.message}`;
+			this.failAllPending(new Error(msg));
+			if (!this.disposed) {
+				void this.panel.webview.postMessage({
+					type: 'error',
+					message: `${msg}. Check "neoTooling.binaryPath" in Settings.`,
+				});
+			}
+		});
+
+		child.on('close', (code, signal) => {
+			cleanupProcess();
+			if (this.disposed || spawnErrored) {
+				return;
+			}
+			const detail =
+				stderrBuf.trim() ||
+				(signal
+					? `Process terminated by signal ${signal}`
+					: `Process exited with code ${String(code)}`);
+			this.failAllPending(new Error(detail));
+			if (code !== 0 || signal !== null) {
 				void this.panel.webview.postMessage({ type: 'error', message: detail });
 			}
 		});
@@ -120,15 +163,69 @@ export class LiveSimSession implements Disposable {
 	}
 
 	private sendRpc(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+		if (this.disposed) {
+			return Promise.reject(new Error('Simulation session closed'));
+		}
 		this.startProcess();
 		const child = this.proc;
-		if (!child || !child.stdin.writable) {
+		if (!child || !child.stdin.writable || child.stdin.destroyed) {
 			return Promise.reject(new Error('Interactive simulator is not running'));
 		}
 		return new Promise((resolve, reject) => {
-			this.pending.push({ resolve, reject });
-			child.stdin.write(JSON.stringify(payload) + '\n');
+			const entry: RpcPending = { resolve, reject };
+			this.pending.push(entry);
+			child.stdin.write(JSON.stringify(payload) + '\n', (err) => {
+				if (err) {
+					const idx = this.pending.indexOf(entry);
+					if (idx >= 0) {
+						this.pending.splice(idx, 1);
+						reject(err);
+					}
+				}
+			});
 		});
+	}
+
+	private async runCycles(cmd: 'step' | 'reset', cycles: unknown): Promise<void> {
+		const resp = await this.sendRpc({ cmd, cycles: Number(cycles ?? 1) });
+		if (!resp.ok) {
+			throw new Error(String(resp.error ?? `${cmd} failed`));
+		}
+		if (!this.disposed) {
+			void this.panel.webview.postMessage({
+				type: 'liveAppendFrames',
+				cycle: resp.cycle,
+				frames: resp.frames,
+			});
+		}
+	}
+
+	private async exportWaveform(
+		format: 'neowave' | 'vcd',
+		filterName: string,
+		saveLabel: string,
+		successPrefix: string,
+	): Promise<void> {
+		const defaultUri = Uri.file(this.targetFile.fsPath.replace(/\.neo$/i, '') + `.${format}`);
+		const dest = await Window.showSaveDialog({
+			defaultUri,
+			filters: { [filterName]: [format] },
+			saveLabel,
+		});
+		if (!dest || this.disposed) {
+			return;
+		}
+		const resp = await this.sendRpc({
+			cmd: 'export',
+			format,
+			path: dest.fsPath,
+		});
+		if (!resp.ok) {
+			throw new Error(String(resp.error ?? 'export failed'));
+		}
+		if (!this.disposed) {
+			void Window.showInformationMessage(`${successPrefix} to ${path.basename(dest.fsPath)}`);
+		}
 	}
 
 	private async handleWebviewMessage(msg: Record<string, unknown>): Promise<void> {
@@ -141,13 +238,15 @@ export class LiveSimSession implements Disposable {
 					}
 					const hdr = resp.header as { top?: string } | undefined;
 					this.topName = hdr?.top ?? path.basename(this.targetFile.fsPath, '.neo');
-					void this.panel.webview.postMessage({
-						type: 'liveInit',
-						header: resp.header,
-						inputs: resp.inputs,
-						frame: resp.frame,
-						cycle: resp.cycle,
-					});
+					if (!this.disposed) {
+						void this.panel.webview.postMessage({
+							type: 'liveInit',
+							header: resp.header,
+							inputs: resp.inputs,
+							frame: resp.frame,
+							cycle: resp.cycle,
+						});
+					}
 					break;
 				}
 				case 'setInput': {
@@ -159,41 +258,21 @@ export class LiveSimSession implements Disposable {
 					if (!resp.ok) {
 						throw new Error(String(resp.error ?? 'set failed'));
 					}
-					void this.panel.webview.postMessage({
-						type: 'liveUpdateFrame',
-						cycle: resp.cycle,
-						values: resp.values,
-					});
+					if (!this.disposed) {
+						void this.panel.webview.postMessage({
+							type: 'liveUpdateFrame',
+							cycle: resp.cycle,
+							values: resp.values,
+						});
+					}
 					break;
 				}
 				case 'step': {
-					const resp = await this.sendRpc({
-						cmd: 'step',
-						cycles: Number(msg.cycles ?? 1),
-					});
-					if (!resp.ok) {
-						throw new Error(String(resp.error ?? 'step failed'));
-					}
-					void this.panel.webview.postMessage({
-						type: 'liveAppendFrames',
-						cycle: resp.cycle,
-						frames: resp.frames,
-					});
+					await this.runCycles('step', msg.cycles);
 					break;
 				}
 				case 'reset': {
-					const resp = await this.sendRpc({
-						cmd: 'reset',
-						cycles: Number(msg.cycles ?? 1),
-					});
-					if (!resp.ok) {
-						throw new Error(String(resp.error ?? 'reset failed'));
-					}
-					void this.panel.webview.postMessage({
-						type: 'liveAppendFrames',
-						cycle: resp.cycle,
-						frames: resp.frames,
-					});
+					await this.runCycles('reset', msg.cycles);
 					break;
 				}
 				case 'goto': {
@@ -204,71 +283,40 @@ export class LiveSimSession implements Disposable {
 					if (!resp.ok) {
 						throw new Error(String(resp.error ?? 'goto failed'));
 					}
-					void this.panel.webview.postMessage({
-						type: 'liveGoto',
-						cycle: resp.cycle,
-						values: resp.values,
-					});
+					if (!this.disposed) {
+						void this.panel.webview.postMessage({
+							type: 'liveGoto',
+							cycle: resp.cycle,
+							values: resp.values,
+						});
+					}
 					break;
 				}
 				case 'cursorChanged': {
+					if (this.disposed) {
+						return;
+					}
 					const cycle = Number(msg.cycle ?? 0);
 					const values = (msg.values as SignalInlineValue[]) ?? [];
-					this.overlays.update(cycle, values, this.topName);
+					this.overlays.update(cycle, values, this.topName, this);
 					break;
 				}
 				case 'saveNeoWave': {
-					const defaultUri = Uri.file(
-						this.targetFile.fsPath.replace(/\.neo$/i, '') + '.neowave',
-					);
-					const dest = await Window.showSaveDialog({
-						defaultUri,
-						filters: { 'Neo Waveform': ['neowave'] },
-						saveLabel: 'Save .neowave',
-					});
-					if (!dest) {
-						return;
-					}
-					const resp = await this.sendRpc({
-						cmd: 'export',
-						format: 'neowave',
-						path: dest.fsPath,
-					});
-					if (!resp.ok) {
-						throw new Error(String(resp.error ?? 'export failed'));
-					}
-					void Window.showInformationMessage(`Saved waveform to ${path.basename(dest.fsPath)}`);
+					await this.exportWaveform('neowave', 'Neo Waveform', 'Save .neowave', 'Saved waveform');
 					break;
 				}
 				case 'exportVcd': {
-					const defaultUri = Uri.file(
-						this.targetFile.fsPath.replace(/\.neo$/i, '') + '.vcd',
-					);
-					const dest = await Window.showSaveDialog({
-						defaultUri,
-						filters: { 'Value Change Dump': ['vcd'] },
-						saveLabel: 'Export VCD',
-					});
-					if (!dest) {
-						return;
-					}
-					const resp = await this.sendRpc({
-						cmd: 'export',
-						format: 'vcd',
-						path: dest.fsPath,
-					});
-					if (!resp.ok) {
-						throw new Error(String(resp.error ?? 'export failed'));
-					}
-					void Window.showInformationMessage(`Exported VCD to ${path.basename(dest.fsPath)}`);
+					await this.exportWaveform('vcd', 'Value Change Dump', 'Export VCD', 'Exported VCD');
 					break;
 				}
 			}
 		} catch (err) {
-			void this.panel.webview.postMessage({
-				type: 'error',
-				message: err instanceof Error ? err.message : String(err),
-			});
+			if (!this.disposed) {
+				void this.panel.webview.postMessage({
+					type: 'error',
+					message: err instanceof Error ? err.message : String(err),
+				});
+			}
 		}
 	}
 
@@ -277,10 +325,14 @@ export class LiveSimSession implements Disposable {
 			return;
 		}
 		this.disposed = true;
-		this.overlays.clear();
+		this.overlays.clear(this);
+		this.rl?.close();
+		this.rl = undefined;
 		if (this.proc) {
 			try {
-				this.proc.stdin.write('{"cmd":"quit"}\n');
+				if (this.proc.stdin.writable && !this.proc.stdin.destroyed) {
+					this.proc.stdin.write('{"cmd":"quit"}\n');
+				}
 				this.proc.kill();
 			} catch {
 				// Ignore teardown errors.
@@ -291,5 +343,11 @@ export class LiveSimSession implements Disposable {
 		for (const d of this.disposables) {
 			d.dispose();
 		}
+		this.disposables.length = 0;
+		if (!this.panelDisposed) {
+			this.panelDisposed = true;
+			this.panel.dispose();
+		}
+		this.onDispose?.();
 	}
 }

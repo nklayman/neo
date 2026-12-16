@@ -67,7 +67,7 @@ export class NeoWaveEditorProvider implements CustomReadonlyEditorProvider<NeoWa
 				} else if (msg.type === 'cursorChanged') {
 					const cycle = Number(msg.cycle ?? 0);
 					const values = (msg.values as SignalInlineValue[]) ?? [];
-					this.overlays.update(cycle, values, document.parsed.header.top);
+					this.overlays.update(cycle, values, document.parsed.header.top, webviewPanel);
 				} else if (msg.type === 'exportVcd') {
 					const defaultUri = Uri.file(
 						document.uri.fsPath.replace(/\.neowave$/i, '') + '.vcd',
@@ -92,6 +92,7 @@ export class NeoWaveEditorProvider implements CustomReadonlyEditorProvider<NeoWa
 		);
 
 		webviewPanel.onDidDispose(() => {
+			this.overlays.clear(webviewPanel);
 			for (const d of disposables) {
 				d.dispose();
 			}

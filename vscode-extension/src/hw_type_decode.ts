@@ -547,6 +547,9 @@ export function parseNeoWave(text: string): ParsedNeoWave {
 		throw new Error('Empty .neowave file');
 	}
 	const header = JSON.parse(lines[0]) as NeoWaveHeader;
+	if (!header || typeof header !== 'object') {
+		throw new Error('Invalid .neowave header');
+	}
 	if (header.format !== 'neowave') {
 		throw new Error(`Unexpected waveform format "${header.format}" (expected "neowave")`);
 	}
@@ -555,6 +558,9 @@ export function parseNeoWave(text: string): ParsedNeoWave {
 	}
 	if (!header.hierarchy) {
 		throw new Error('Missing required "hierarchy" field in .neowave header');
+	}
+	if (!Array.isArray(header.signals)) {
+		throw new Error('Missing or invalid "signals" array in .neowave header');
 	}
 	validateScope(header.hierarchy, header.signals.length);
 	const frames: NeoWaveFrame[] = [];
@@ -608,7 +614,8 @@ export function neowaveToVcd(parsed: ParsedNeoWave): string {
 				continue;
 			}
 			const kind = ssig.kind === 'Reg' ? 'reg' : 'wire';
-			lines.push(`$var ${kind} ${sig.width} ${codes[ssig.signal]} ${ssig.name} $end`);
+			const vcdWidth = Math.max(1, sig.width);
+			lines.push(`$var ${kind} ${vcdWidth} ${codes[ssig.signal]} ${ssig.name} $end`);
 		}
 		for (const child of scope.children ?? []) {
 			emitScope(child);
@@ -632,7 +639,7 @@ export function neowaveToVcd(parsed: ParsedNeoWave): string {
 			}
 			for (let sid = 0; sid < parsed.header.signals.length; sid++) {
 				const sig = parsed.header.signals[sid];
-				lines.push(sig.width === 1 ? `${curBin[sid]}${codes[sid]}` : `b${curBin[sid]} ${codes[sid]}`);
+				lines.push(sig.width <= 1 ? `${curBin[sid]}${codes[sid]}` : `b${curBin[sid]} ${codes[sid]}`);
 			}
 			lines.push('$end');
 		} else {
@@ -644,7 +651,7 @@ export function neowaveToVcd(parsed: ParsedNeoWave): string {
 				const bin = bigIntToBin(hexToBigInt(hex), sig.width);
 				if (bin !== curBin[sid]) {
 					curBin[sid] = bin;
-					lines.push(sig.width === 1 ? `${bin}${codes[sid]}` : `b${bin} ${codes[sid]}`);
+					lines.push(sig.width <= 1 ? `${bin}${codes[sid]}` : `b${bin} ${codes[sid]}`);
 				}
 			}
 		}

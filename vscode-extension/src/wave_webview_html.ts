@@ -581,17 +581,36 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     return Boolean(ty && (ty.Struct || ty.Tuple || ty.Array || ty.Union));
   }
   function getSchemaChildren(ty) {
-    if (ty.Struct) return ty.Struct.fields.map((f, i) => ({ key: f.name, label: f.name, hwType: f.ty }));
-    if (ty.Tuple) return ty.Tuple.elements.map((e, i) => ({ key: '.' + i, label: '.' + i, hwType: e }));
-    if (ty.Array) return Array.from({ length: Math.min(ty.Array.length, 32) }, (_, i) => ({ key: '[' + i + ']', label: '[' + i + ']', hwType: ty.Array.element }));
+    if (ty.Struct) {
+      let lo = 0;
+      return ty.Struct.fields.map(f => {
+        const bitOffset = lo;
+        lo += hwWidth(f.ty);
+        return { key: f.name, label: f.name, hwType: f.ty, bitOffset };
+      });
+    }
+    if (ty.Tuple) {
+      let lo = 0;
+      return ty.Tuple.elements.map((e, i) => {
+        const bitOffset = lo;
+        lo += hwWidth(e);
+        return { key: '.' + i, label: '.' + i, hwType: e, bitOffset };
+      });
+    }
+    if (ty.Array) {
+      const ew = hwWidth(ty.Array.element);
+      return Array.from({ length: Math.min(ty.Array.length, 32) }, (_, i) => ({
+        key: '[' + i + ']', label: '[' + i + ']', hwType: ty.Array.element, bitOffset: i * ew
+      }));
+    }
     if (ty.Union) {
       // Collect union payload field schema from the first variant carrying a payload.
       const withPayload = ty.Union.variants.find(v => v.payload);
       if (!withPayload || !withPayload.payload) return [];
       if (withPayload.payload.Struct) {
-        return withPayload.payload.Struct.fields.map(f => ({ key: f.name, label: f.name, hwType: f.ty }));
+        return withPayload.payload.Struct.fields.map(f => ({ key: f.name, label: f.name, hwType: f.ty, bitOffset: null }));
       }
-      return [{ key: 'payload', label: 'payload', hwType: withPayload.payload }];
+      return [{ key: 'payload', label: 'payload', hwType: withPayload.payload, bitOffset: null }];
     }
     return [];
   }
@@ -698,22 +717,24 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
       return false;
     }
 
-    function pushChildren(sigRowKey, sig, path, depth, ty) {
+    function pushChildren(sigRowKey, sig, path, depth, ty, baseBitLo) {
       const kids = getSchemaChildren(ty);
       for (const k of kids) {
         const key = sigRowKey + ':' + path.concat(k.key).join('/');
         if (hidden.has(key)) continue;
+        const childBitLo = (baseBitLo !== null && k.bitOffset !== null) ? baseBitLo + k.bitOffset : null;
         rows.push({
           rowKind: 'field',
           fullPath: sigRowKey.slice(4).split('/').concat(path, k.key).join('.'),
           key, sig, path: path.concat(k.key), depth,
           label: k.label, hwType: k.hwType, kind: 'Field',
+          bitLo: childBitLo,
           timingOffset: sig.timing && sig.timing.kind === 'SingleCycle' ? (sig.timing.offset || 0) : 0,
           hasTiming: Boolean(sig.timing && sig.timing.kind === 'SingleCycle'),
           expandable: isExpandable(k.hwType)
         });
         if (expanded.has(key)) {
-          pushChildren(sigRowKey, sig, path.concat(k.key), depth + 1, k.hwType);
+          pushChildren(sigRowKey, sig, path.concat(k.key), depth + 1, k.hwType, childBitLo);
         }
       }
     }
@@ -730,12 +751,13 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
           rowKind: 'signal',
           key, sig, path: [], depth,
           label: ssig.name, fullPath, hwType: sig.hw_type, kind: ssig.kind,
+          bitLo: 0,
           timingOffset: sig.timing && sig.timing.kind === 'SingleCycle' ? (sig.timing.offset || 0) : 0,
           hasTiming: Boolean(sig.timing && sig.timing.kind === 'SingleCycle'),
           expandable: isExpandable(sig.hw_type)
         });
         if (expanded.has(key)) {
-          pushChildren(key, sig, [], depth + 1, sig.hw_type);
+          pushChildren(key, sig, [], depth + 1, sig.hw_type, 0);
         }
       }
       for (const child of (scope.children || [])) {
@@ -775,13 +797,39 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
     return rows;
   }
 
-  function decodeRowAt(row, cycleIdx) {
+  function decodeRowAt(row, cycleIdx, cache) {
     const effCycle = alignPipeline ? cycleIdx + row.timingOffset : cycleIdx;
     if (effCycle < 0 || effCycle >= frames.length) {
       return { missing: true, summary: '·', isBubble: true, kind: 'bits', width: 0 };
     }
     const hex = valueAt(row.sig.id, effCycle);
-    let cur = decodeBig(hexToBig(hex), row.sig.hw_type, radix);
+    const parseHex = h => {
+      if (!cache) return hexToBig(h);
+      let v = cache.hexBig.get(h);
+      if (v === undefined) {
+        v = hexToBig(h);
+        cache.hexBig.set(h, v);
+      }
+      return v;
+    };
+    if (row.path.length > 0 && row.bitLo !== null && row.bitLo !== undefined) {
+      return decodeBig(sliceBig(parseHex(hex), row.bitLo, hwWidth(row.hwType)), row.hwType, radix);
+    }
+    let cur;
+    if (cache) {
+      let byHex = cache.rootDec.get(row.sig.id);
+      if (!byHex) {
+        byHex = new Map();
+        cache.rootDec.set(row.sig.id, byHex);
+      }
+      cur = byHex.get(hex);
+      if (!cur) {
+        cur = decodeBig(parseHex(hex), row.sig.hw_type, radix);
+        byHex.set(hex, cur);
+      }
+    } else {
+      cur = decodeBig(parseHex(hex), row.sig.hw_type, radix);
+    }
     for (const step of row.path) {
       if (cur.isBubble || !cur.children || cur.children.length === 0) {
         return { kind: 'union', summary: '—', isBubble: true, width: hwWidth(row.hwType) };
@@ -1010,6 +1058,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
   }
 
   function paint() {
+    const paintCache = { hexBig: new Map(), rootDec: new Map() };
     const w = scroll.clientWidth, h = scroll.clientHeight;
     const left = origin(), top = scroll.scrollTop;
     const first = Math.floor(top / rowH);
@@ -1087,21 +1136,31 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
         return next;
       }
       // Skip constant runs by index. Mark unresolved transitions at subpixel zoom.
+      let prevEnd = -1, prevSummary = null, pendingCycle = -1, pendingDecoded = null;
       for (let c = start; c < stop;) {
         let next = runEnd(c);
         const x = xAt(c);
         if ((next - c) * cellW < 1) {
           rect(accent, x, high, 1, low - high, .65);
+          prevEnd = -1;
+          pendingCycle = -1;
+          pendingDecoded = null;
           c += Math.ceil(1 / cellW);
           continue;
         }
-        const d = decodeRowAt(row, c);
+        const d = (pendingCycle === c && pendingDecoded) ? pendingDecoded : decodeRowAt(row, c, paintCache);
+        pendingCycle = -1;
+        pendingDecoded = null;
         // Packed siblings can change without affecting this field. Merge their
         // runs at cycle resolution, keeping overview work bounded by pixel count.
         if (row.path.length && cellW >= 1) {
           while (next < stop) {
-            const following = decodeRowAt(row, next);
-            if (following.rawHex !== d.rawHex || following.summary !== d.summary || following.missing !== d.missing) break;
+            const following = decodeRowAt(row, next, paintCache);
+            if (following.rawHex !== d.rawHex || following.summary !== d.summary || following.missing !== d.missing) {
+              pendingCycle = next;
+              pendingDecoded = following;
+              break;
+            }
             next = runEnd(next);
           }
         }
@@ -1112,7 +1171,8 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
           const on = d.summary === '1';
           if (on) rect(ink, x, high, width, low - high, .14);
           rect(ink, x, on ? high : low - 1, width, 1.6);
-          if (c > 0 && decodeRowAt(row, c - 1).summary !== d.summary) rect(ink, x, high, 1.4, low - high);
+          const beforeSummary = prevEnd === c ? prevSummary : (c > 0 ? decodeRowAt(row, c - 1, paintCache).summary : null);
+          if (c > 0 && beforeSummary !== d.summary) rect(ink, x, high, 1.4, low - high);
         } else if (!d.missing) {
           const bevel = Math.min(4, width / 3);
           ctx.beginPath();
@@ -1136,6 +1196,8 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
             ctx.fillText(d.summary.length > limit ? d.summary.slice(0, limit - 1) + '…' : d.summary, tx, y + rowH / 2);
           }
         }
+        prevEnd = next;
+        prevSummary = d.summary;
         c = next;
       }
     }
@@ -1287,7 +1349,13 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
 
       const head = document.createElement('div');
       head.className = 'input-card-head';
-      head.innerHTML = '<span>' + inp.name + (inp.is_reset ? (inp.active_low ? ' (rst_n)' : ' (rst)') : '') + '</span><span class="input-card-type">' + shortTypeName(inp.hw_type) + '</span>';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = inp.name + (inp.is_reset ? (inp.active_low ? ' (rst_n)' : ' (rst)') : '');
+      const typeSpan = document.createElement('span');
+      typeSpan.className = 'input-card-type';
+      typeSpan.textContent = shortTypeName(inp.hw_type);
+      head.appendChild(nameSpan);
+      head.appendChild(typeSpan);
       card.appendChild(head);
 
       const pushPortUpdate = () => {
@@ -1521,7 +1589,7 @@ ${embed ? `<script nonce="${nonce}">${embed.script}</script>` : ''}
       header = msg.header;
       inputsMeta = msg.inputs || [];
       inputState = {};
-      applyFrames([msg.frame], true);
+      applyFrames(msg.frame ? [msg.frame] : [], true);
       cursor = msg.cycle || 0;
       renderInputs();
       render();

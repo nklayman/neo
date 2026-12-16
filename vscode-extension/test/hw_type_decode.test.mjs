@@ -219,3 +219,56 @@ test('parseNeoWave rejects missing hierarchy or out-of-range hierarchy signal id
 	});
 	assert.throws(() => parseNeoWave(badRef), /out-of-range/);
 });
+
+test('parseNeoWave rejects missing or non-array signals field', () => {
+	const missingSignals = JSON.stringify({
+		format: 'neowave',
+		version: 1,
+		top: 'Top',
+		fused: false,
+		clocks: [],
+		hierarchy: { name: 'Top', module: 'Top', signals: [] },
+	});
+	assert.throws(() => parseNeoWave(missingSignals), /signals/);
+
+	const nullSignals = JSON.stringify({
+		format: 'neowave',
+		version: 1,
+		top: 'Top',
+		fused: false,
+		clocks: [],
+		signals: null,
+		hierarchy: { name: 'Top', module: 'Top', signals: [] },
+	});
+	assert.throws(() => parseNeoWave(nullSignals), /signals/);
+});
+
+test('neowaveToVcd clamps 0-width signals consistently to 1-bit scalar', () => {
+	const vcd = neowaveToVcd({
+		header: {
+			format: 'neowave',
+			version: 1,
+			top: 'Top',
+			fused: false,
+			clocks: [],
+			signals: [
+				{
+					id: 0,
+					name: 'unit_sig',
+					kind: 'Wire',
+					width: 0,
+					hw_type: { Tuple: { elements: [] } },
+				},
+			],
+			hierarchy: {
+				name: 'Top',
+				module: 'Top',
+				signals: [{ name: 'unit_sig', kind: 'Wire', signal: 0 }],
+			},
+		},
+		frames: [{ c: 0, d: [[0, '0']] }],
+	});
+	assert.ok(vcd.includes('$var wire 1 ! unit_sig $end'));
+	assert.ok(!vcd.includes('$var wire 0 '));
+	assert.ok(vcd.includes('$dumpvars\n0!\n$end'));
+});

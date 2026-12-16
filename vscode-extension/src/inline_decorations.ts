@@ -22,6 +22,7 @@ export class InlineValueOverlayManager implements Disposable {
 	private readonly disposables: Disposable[] = [];
 	private activeCycle: number | undefined;
 	private activeSource: string | undefined;
+	private activeOwner: object | undefined;
 	private activeValues: InlineValueIndex = buildInlineValueIndex([]);
 
 	constructor() {
@@ -50,14 +51,19 @@ export class InlineValueOverlayManager implements Disposable {
 		);
 	}
 
-	public update(cycle: number, values: SignalInlineValue[], sourceLabel?: string): void {
+	public update(cycle: number, values: SignalInlineValue[], sourceLabel?: string, owner?: object): void {
 		this.activeCycle = cycle;
 		this.activeSource = sourceLabel;
+		this.activeOwner = owner;
 		this.activeValues = buildInlineValueIndex(values);
 		this.applyToAllEditors();
 	}
 
-	public clear(): void {
+	public clear(owner?: object): void {
+		if (owner !== undefined && this.activeOwner !== owner) {
+			return;
+		}
+		this.activeOwner = undefined;
 		this.activeCycle = undefined;
 		this.activeSource = undefined;
 		this.activeValues = buildInlineValueIndex([]);
