@@ -3,6 +3,7 @@
   "displayName": "neo Tooling",
   "description": "Syntax highlighting, linting, and more for neo.",
   "version": "0.0.1",
+  "icon": "images/icon.png",
   "main": "./out/lsp_client.js",
   "engines": {
     "vscode": "^1.146.0"
@@ -62,7 +63,25 @@
         "extensions": [
           ".neo"
         ],
+        "icon": {
+          "light": "./images/neo-file-icon.svg",
+          "dark": "./images/neo-file-icon.svg"
+        },
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "neowave",
+        "aliases": [
+          "Neo Waveform",
+          "neowave"
+        ],
+        "extensions": [
+          ".neowave"
+        ],
+        "icon": {
+          "light": "./images/neo-file-icon.svg",
+          "dark": "./images/neo-file-icon.svg"
+        }
       }
     ],
     "grammars": [

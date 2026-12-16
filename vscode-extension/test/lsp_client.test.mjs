@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import Module from 'node:module';
 import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 function deferred() {
 	let resolve;
@@ -388,6 +391,8 @@ test('startInteractiveSim tracks activeSessions without leaking context.subscrip
 
 	assert.equal(ctx.subscriptions.length, initialSubCount, 'subscriptions must not grow per simulation session');
 	assert.equal(state.panels.length, 2);
+	assert.equal(state.panels[0].iconPath?.fsPath, '/repo/images/neo-file-icon.svg');
+	assert.equal(state.panels[1].iconPath?.fsPath, '/repo/images/neo-file-icon.svg');
 
 	// Closing panel 1 via onDidDispose removes it; disposing context disposes remaining panel 2 once.
 	state.panels[0].dispose();
@@ -401,4 +406,30 @@ test('startInteractiveSim tracks activeSessions without leaking context.subscrip
 	assert.equal(state.panels[1].disposeCalls, 1);
 
 	await deactivate();
+});
+
+test('package manifest icon and language file icons exist on disk', () => {
+	const extRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+	const pkg = JSON.parse(fs.readFileSync(path.join(extRoot, 'package.json'), 'utf8'));
+
+	assert.ok(pkg.icon, 'package.json must define extension icon');
+	const iconPngPath = path.join(extRoot, pkg.icon);
+	assert.equal(fs.existsSync(iconPngPath), true, `Missing extension icon at ${pkg.icon}`);
+	const pngBuf = fs.readFileSync(iconPngPath);
+	assert.equal(pngBuf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'Extension icon must be PNG');
+	const width = pngBuf.readUInt32BE(16);
+	const height = pngBuf.readUInt32BE(20);
+	assert.equal(width, 256);
+	assert.equal(height, 256);
+
+	const langs = pkg.contributes?.languages ?? [];
+	for (const id of ['neo', 'neowave']) {
+		const lang = langs.find((entry) => entry.id === id);
+		assert.ok(lang, `Missing language entry for ${id}`);
+		assert.ok(lang.icon?.light && lang.icon?.dark, `Missing light/dark file icons for ${id}`);
+		for (const rel of [lang.icon.light, lang.icon.dark]) {
+			const abs = path.join(extRoot, rel);
+			assert.equal(fs.existsSync(abs), true, `Missing language icon ${rel}`);
+		}
+	}
 });

@@ -33,7 +33,10 @@ class NeoWaveDocument implements CustomDocument {
 export class NeoWaveEditorProvider implements CustomReadonlyEditorProvider<NeoWaveDocument> {
 	public static readonly viewType = 'neoTooling.neowaveViewer';
 
-	constructor(private readonly overlays: InlineValueOverlayManager) {}
+	constructor(
+		private readonly overlays: InlineValueOverlayManager,
+		private readonly iconPath?: Uri | { readonly light: Uri; readonly dark: Uri },
+	) {}
 
 	public async openCustomDocument(
 		uri: Uri,
@@ -51,6 +54,9 @@ export class NeoWaveEditorProvider implements CustomReadonlyEditorProvider<NeoWa
 		_token: CancellationToken,
 	): Promise<void> {
 		webviewPanel.webview.options = { enableScripts: true };
+		if (this.iconPath) {
+			webviewPanel.iconPath = this.iconPath;
+		}
 		const baseName = path.basename(document.uri.fsPath);
 		webviewPanel.webview.html = buildWaveWebviewHtml('viewer', baseName);
 

@@ -97,9 +97,10 @@ function isNeoDocument(document: TextDocument): boolean {
 export function activate(context: ExtensionContext): void {
 	isDeactivated = false;
 	const repoDir = context.asAbsolutePath('..');
+	const iconPath = Uri.file(context.asAbsolutePath(path.join('images', 'neo-file-icon.svg')));
 	const outputChannel: LogOutputChannel = Window.createOutputChannel('neo-lsp', { log: true });
 	const overlays = new InlineValueOverlayManager();
-	const waveProvider = new NeoWaveEditorProvider(overlays);
+	const waveProvider = new NeoWaveEditorProvider(overlays, iconPath);
 	const activeSessions = new Set<LiveSimSession>();
 	context.subscriptions.push(
 		outputChannel,
@@ -465,9 +466,16 @@ export function activate(context: ExtensionContext): void {
 				return;
 			}
 			const settings = readSettings(targetUri);
-			const session = new LiveSimSession(settings.binaryPath, targetUri, overlays, outputChannel, () => {
-				activeSessions.delete(session);
-			});
+			const session = new LiveSimSession(
+				settings.binaryPath,
+				targetUri,
+				overlays,
+				outputChannel,
+				() => {
+					activeSessions.delete(session);
+				},
+				iconPath,
+			);
 			activeSessions.add(session);
 		}),
 		Commands.registerCommand('neoTooling.clearInlineValues', () => {

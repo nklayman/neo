@@ -42,6 +42,7 @@ export class LiveSimSession implements Disposable {
 		private readonly overlays: InlineValueOverlayManager,
 		private readonly log: LogOutputChannel,
 		private readonly onDispose?: () => void,
+		iconPath?: Uri | { readonly light: Uri; readonly dark: Uri },
 	) {
 		const base = path.basename(targetFile.fsPath);
 		this.panel = Window.createWebviewPanel(
@@ -50,6 +51,9 @@ export class LiveSimSession implements Disposable {
 			ViewColumn.Beside,
 			{ enableScripts: true, retainContextWhenHidden: true },
 		);
+		if (iconPath) {
+			this.panel.iconPath = iconPath;
+		}
 		this.panel.webview.html = buildWaveWebviewHtml('live', base);
 
 		this.disposables.push(

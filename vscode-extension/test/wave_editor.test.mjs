@@ -188,3 +188,18 @@ test('disposing an older .neowave panel preserves overlays owned by a newer pane
 	assert.equal(editor.getApplied(normalDeco).length, 0);
 	overlays.dispose();
 });
+
+test('NeoWaveEditorProvider assigns iconPath when provided', async () => {
+	visibleEditors.length = 0;
+	decorationTypes.length = 0;
+	const { Uri } = require('vscode');
+	const iconUri = Uri.file('/repo/images/neo-file-icon.svg');
+	const overlays = new InlineValueOverlayManager();
+	const provider = new NeoWaveEditorProvider(overlays, iconUri);
+	const panel = createMockPanel();
+	await provider.resolveCustomEditor(makeDoc('Top'), panel, {});
+
+	assert.equal(panel.iconPath, iconUri);
+	panel.dispose();
+	overlays.dispose();
+});
