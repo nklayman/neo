@@ -96,6 +96,7 @@ pub struct HoverInfo {
     pub span: Span,
     pub title: String,
     pub detail: String,
+    pub doc_key: Option<&'static str>,
 }
 
 /// Classification of a completion candidate (powers LSP `textDocument/completion`).

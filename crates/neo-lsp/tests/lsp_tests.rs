@@ -3107,3 +3107,228 @@ fn lsp_evicts_closed_dependent_caches_on_did_change_and_did_close() {
         refs_for(6)
     );
 }
+
+#[test]
+fn lsp_keyword_syntax_hovers_and_docs_base_url_links() {
+    let mut session = neo_lsp::LspSession::new();
+    let init_msgs = session
+        .handle_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {},
+                    "initializationOptions": {
+                        "docsBaseUrl": "https://example.com/"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("initialize");
+    assert_eq!(init_msgs.len(), 1);
+    session
+        .handle_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {}
+            })
+            .to_string(),
+        )
+        .expect("initialized");
+
+    let src = concat!(
+        "@top\n",
+        "module Demo(fast: Bool, clk: Clock(reset: sync), t: Timing) {\n",
+        "  input a(t): Bits(8);\n",
+        "  output reg y(Dynamic(clk)): Int(8) = 0#8;\n",
+        "} {\n",
+        "  seq clk {\n",
+        "    if fast { y = a.asInt(); };\n",
+        "  }\n",
+        "}\n",
+    );
+    let uri = "untitled:///doc_hover_demo.neo";
+    session
+        .handle_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "neo",
+                        "version": 1,
+                        "text": src
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("didOpen");
+
+    let hover_at = |id: i64, line: u32, character: u32, sess: &mut neo_lsp::LspSession| -> String {
+        let msgs = sess
+            .handle_json_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "textDocument/hover",
+                    "params": {
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line, "character": character }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("hover request");
+        let parsed: Value = serde_json::from_str(&msgs[0]).expect("valid json response");
+        parsed["result"]["contents"]["value"]
+            .as_str()
+            .expect("hover markdown string")
+            .to_string()
+    };
+
+    // Annotation `@top`
+    let top_hover = hover_at(2, 0, 1, &mut session);
+    assert!(top_hover.contains("@top"), "{top_hover}");
+    assert!(
+        top_hover.contains("https://example.com/guide/modules#top-modules"),
+        "{top_hover}"
+    );
+
+    // Keyword `module`
+    let mod_hover = hover_at(3, 1, 2, &mut session);
+    assert!(mod_hover.contains("Declares a hardware module"), "{mod_hover}");
+    assert!(
+        mod_hover.contains("[Guide: Modules](https://example.com/guide/modules)"),
+        "{mod_hover}"
+    );
+
+    // Compile-time type `Bool` and contextual `sync`
+    let bool_hover = hover_at(4, 1, 19, &mut session);
+    assert!(bool_hover.contains("Bool"), "{bool_hover}");
+    assert!(
+        bool_hover.contains("https://example.com/guide/parameterization#bool-parameters-and-compile-time-if"),
+        "{bool_hover}"
+    );
+
+    let sync_hover = hover_at(5, 1, 43, &mut session);
+    assert!(sync_hover.contains("Clock(reset: sync"), "{sync_hover}");
+    assert!(
+        sync_hover.contains("https://example.com/guide/registers-and-resets#resets-belong-to-clocks"),
+        "{sync_hover}"
+    );
+
+    // Sized literal `#`
+    let hash_col = src.lines().nth(3).unwrap().find('#').unwrap() as u32;
+    let hash_hover = hover_at(6, 3, hash_col, &mut session);
+    assert!(hash_hover.contains("value#width"), "{hash_hover}");
+    assert!(
+        hash_hover.contains("https://example.com/guide/bits-and-int#sized-integer-constants-value-width-and-hex-literals"),
+        "{hash_hover}"
+    );
+
+    // Semantic symbol `y` gets both compiler info and doc link
+    let y_hover = hover_at(7, 3, 13, &mut session);
+    assert!(y_hover.contains("output reg y: Int(8)"), "{y_hover}");
+    assert!(
+        y_hover.contains("https://example.com/guide/registers-and-resets"),
+        "{y_hover}"
+    );
+}
+
+#[test]
+fn doc_catalog_and_snippet_annotation_merge_semantics_and_syntax() {
+    let catalog_raw = neo_lsp::doc_catalog_json();
+    let catalog: Value = serde_json::from_str(&catalog_raw).expect("valid catalog json");
+    assert!(catalog.get("module").is_some());
+    assert!(catalog.get("Reg").is_some());
+    assert!(catalog.get(".slt").is_some());
+
+    // 1. Complete module with a preambled dependency (HeroCode pattern).
+    let preamble = concat!(
+        "module Mult(fast: Bool, t: Timing) { input a(t): Int(32); input b(t): Int(32); output out(t + (if fast { 2 } else { 5 })): Int(32); } {}\n",
+        "module Adder(t: Timing) { input a(t): Int(32); input b(t): Int(32); output out(t + 1): Int(32); } {}",
+    );
+    let hero_src = concat!(
+        "module MultiplyAdd(fast: Bool, t: Timing) {\n",
+        "  let latency = if fast { 2 } else { 5 };\n",
+        "  input a(t): Int(32);\n",
+        "  input b(t): Int(32);\n",
+        "  input c(t): Int(32);\n",
+        "  output out(t + latency + 1): Int(32);\n",
+        "} {\n",
+        "  mod mult = Mult(fast, t);\n",
+        "  mod add = Adder(t + latency);\n",
+        "  assign {\n",
+        "    mult.a = a; mult.b = b;\n",
+        "    add.a = mult.out;\n",
+        "    add.b = Reg(c, cycles: latency);\n",
+        "    out = add.out;\n",
+        "  }\n",
+        "}",
+    );
+    let spans = neo_lsp::annotate_snippet_hovers(hero_src, Some(preamble));
+    assert!(
+        spans.iter().any(|s| {
+            s.line == 0
+                && s.symbol
+                    .as_ref()
+                    .is_some_and(|sym| sym.signature.contains("MultiplyAdd"))
+        }),
+        "expected MultiplyAdd symbol hover: {spans:?}"
+    );
+    assert!(
+        spans.iter().any(|s| {
+            s.line == 1
+                && s.symbol
+                    .as_ref()
+                    .is_some_and(|sym| sym.signature == "latency: UInt")
+        }),
+        "expected latency symbol hover: {spans:?}"
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.line == 12 && s.doc_key.as_deref() == Some("Reg")),
+        "expected Reg catalog hover on line 12: {spans:?}"
+    );
+
+    // 2. Module with intentional CDC error still gets semantic + syntax hovers.
+    let cdc_src = concat!(
+        "module EventCounter(fast: Clock, slow: Clock) {\n",
+        "  input event(Dynamic(fast)): Bits(1);\n",
+        "  output reg snapshot(Dynamic(slow)): Int(16) = 0#16;\n",
+        "} {\n",
+        "  reg count(Dynamic(fast)): Int(16) = 0#16;\n",
+        "  seq fast { if event { count = count + 1#16; }; }\n",
+        "  seq slow { snapshot = count; }\n",
+        "}",
+    );
+    let cdc_spans = neo_lsp::annotate_snippet_hovers(cdc_src, None);
+    assert!(
+        cdc_spans.iter().any(|s| {
+            s.symbol
+                .as_ref()
+                .is_some_and(|sym| sym.signature.contains("EventCounter"))
+        }),
+        "expected EventCounter symbol hover despite CDC error: {cdc_spans:?}"
+    );
+    assert!(
+        cdc_spans
+            .iter()
+            .any(|s| s.doc_key.as_deref() == Some("seq")),
+        "expected seq keyword hover: {cdc_spans:?}"
+    );
+
+    // 3. Inline documentation fragment still gets syntax hovers.
+    let frag_spans = neo_lsp::annotate_snippet_hovers("reg ptr(Dynamic(clk)): Int(4) noreset;", None);
+    let frag_keys: Vec<&str> = frag_spans
+        .iter()
+        .filter_map(|s| s.doc_key.as_deref())
+        .collect();
+    assert_eq!(frag_keys, vec!["reg", "Dynamic", "Int", "noreset"]);
+}

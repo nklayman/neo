@@ -264,6 +264,16 @@ async function initializeWasm(wasmBaseUrl: string): Promise<void> {
     wasmMod = mod
     playgroundPtr = ptr
 
+    let docsBaseUrl: string | undefined
+    try {
+      const origin = self.location?.origin
+      const refUrl =
+        origin && origin !== 'null' ? origin : self.location.href
+      docsBaseUrl = new URL('..', new URL(base, refUrl)).href.replace(/\/$/, '')
+    } catch {
+      docsBaseUrl = undefined
+    }
+
     // Perform LSP initialize + initialized handshake
     const initMessages = invokeLspRaw({
       jsonrpc: '2.0',
@@ -272,6 +282,7 @@ async function initializeWasm(wasmBaseUrl: string): Promise<void> {
       params: {
         processId: null,
         rootUri: 'file:///playground',
+        initializationOptions: docsBaseUrl ? { docsBaseUrl } : {},
         capabilities: {
           textDocument: {
             publishDiagnostics: {

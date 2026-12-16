@@ -32,6 +32,16 @@ impl Checker<'_> {
         self.ide.record_hover(span, title, detail);
     }
 
+    pub(crate) fn record_hover_with_doc(
+        &mut self,
+        span: Span,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        doc_key: Option<&'static str>,
+    ) {
+        self.ide.record_hover_with_doc(span, title, detail, doc_key);
+    }
+
     pub(crate) fn record_hover_with<T, D>(
         &mut self,
         span: Span,
@@ -317,7 +327,12 @@ impl Checker<'_> {
             MetaVal::LogicVal(lv) => {
                 let ty_str = self.format_ty(&lv.ty);
                 let detail = self.format_logic_val_detail(&lv.ty, &lv.timing);
-                self.record_hover(span, format!("{name}: {ty_str}"), detail);
+                self.record_hover_with_doc(
+                    span,
+                    format!("{name}: {ty_str}"),
+                    detail,
+                    logic_ty_doc_key(&lv.ty),
+                );
             }
             MetaVal::UInt(n) => {
                 self.record_hover(span, format!("{name}: UInt"), format!("value: {n}"));
@@ -382,8 +397,8 @@ impl Checker<'_> {
                 self.record_hover(span, format!("interface {ty_str}"), detail);
             }
             MetaVal::BuiltinFn(kind) => {
-                let (title, detail) = format_builtin_hover(kind);
-                self.record_hover(span, title, detail);
+                let (title, detail, doc_key) = format_builtin_hover(kind);
+                self.record_hover_with_doc(span, title, detail, doc_key);
             }
             MetaVal::Lambda(_) => {
                 self.record_hover(span, format!("{name}: Lambda"), "compile-time function");
@@ -762,89 +777,92 @@ fn format_decl_header(kw: &str, name: &str, params: &neo_syntax::ParamBlock) -> 
     }
 }
 
-fn format_builtin_hover(kind: &BuiltinKind) -> (String, String) {
+fn logic_ty_doc_key(ty: &LogicTy) -> Option<&'static str> {
+    match ty {
+        LogicTy::Bits(_) => Some("Bits"),
+        LogicTy::Int(_) => Some("Int"),
+        LogicTy::Enum(_) => Some("enum"),
+        LogicTy::Struct { .. } => Some("struct"),
+        LogicTy::Union { .. } => Some("union"),
+        LogicTy::Option(_) => Some("Option"),
+        LogicTy::Tuple(_) => Some("Tuple"),
+        LogicTy::Array { .. } => Some("Array"),
+        LogicTy::Generic(_) => Some("LogicType"),
+        LogicTy::Invalid => None,
+    }
+}
+
+fn doc_entry_parts(key: &str) -> (String, String, Option<&'static str>) {
+    let doc = neo_syntax::docs::lookup_hover_doc(key)
+        .unwrap_or_else(|| panic!("missing canonical hover doc for `{key}`"));
+    (
+        doc.signature.to_string(),
+        doc.excerpt.to_string(),
+        Some(doc.key),
+    )
+}
+
+fn format_builtin_hover(kind: &BuiltinKind) -> (String, String, Option<&'static str>) {
     match kind {
-        BuiltinKind::Bits => (
-            "Bits(w: UInt) -> LogicType".to_string(),
-            "built-in unsigned bit-vector type".to_string(),
-        ),
-        BuiltinKind::Int => (
-            "Int(w: UInt) -> LogicType".to_string(),
-            "built-in integer hardware type".to_string(),
-        ),
-        BuiltinKind::Array => (
-            "Array(T: LogicType, n: UInt) -> LogicType".to_string(),
-            "built-in fixed-length hardware array type".to_string(),
-        ),
-        BuiltinKind::Option => (
-            "Option(T: LogicType) -> LogicType".to_string(),
-            "built-in optional hardware type (Valid(T) | Invalid)".to_string(),
-        ),
-        BuiltinKind::Decoupled => (
-            "Decoupled(T: LogicType, clk: Clock) -> Interface".to_string(),
-            "built-in ready/valid handshake interface; both fields are `Dynamic(clk)`".to_string(),
-        ),
-        BuiltinKind::Tuple => (
-            "Tuple(T0, ...) -> LogicType".to_string(),
-            "built-in hardware tuple type".to_string(),
-        ),
-        BuiltinKind::Clog2 => (
-            "clog2(n: UInt) -> UInt".to_string(),
-            "ceiling base-2 logarithm (requires `n >= 1`)".to_string(),
-        ),
-        BuiltinKind::Timing => (
-            "Timing(clk: Clock) -> Timing".to_string(),
-            "fresh single-cycle trigger on `clk`".to_string(),
-        ),
-        BuiltinKind::Dynamic => (
-            "Dynamic(clk: Clock) -> Timing".to_string(),
-            "a value that may change on any cycle of `clk`".to_string(),
-        ),
-        BuiltinKind::Reg => (
-            "Reg(x[, cycles: n][, reset: v | noreset]) -> LogicVal".to_string(),
-            "`cycles` (default 1) register delay on the clock of `x`".to_string(),
-        ),
-        BuiltinKind::Connect => (
-            "connect(a, b)".to_string(),
-            "connects matching provider and consumer interfaces".to_string(),
-        ),
-        BuiltinKind::ClockGate { clock } => (
-            "gate(en: Bits(1)) -> Clock".to_string(),
-            format!("`{clock}` gated: ticks only on edges where `en` is 1"),
-        ),
-        BuiltinKind::LogicValMethod { method, .. } => {
-            let sig = match method {
-                ValueMethodKind::Operation(op) => op.signature().2,
-                ValueMethodKind::CastTo => "castTo(T: LogicType) -> T",
-                ValueMethodKind::Repeat => "repeat(n: UInt)",
-                ValueMethodKind::ZExtend => "zextend(w: UInt)",
-                ValueMethodKind::SExtend => "sextend(w: UInt)",
-                ValueMethodKind::AsInt => "asInt() -> Int(w)",
-                ValueMethodKind::Slt => "slt(rhs) -> Bits(1)",
-                ValueMethodKind::Slte => "slte(rhs) -> Bits(1)",
-                ValueMethodKind::Sgt => "sgt(rhs) -> Bits(1)",
-                ValueMethodKind::Sgte => "sgte(rhs) -> Bits(1)",
-                ValueMethodKind::Select => "select(idx) -> elem",
-                ValueMethodKind::Map => "map(fn) -> Array",
-            };
-            (sig.to_string(), "built-in hardware method".to_string())
+        BuiltinKind::Bits => doc_entry_parts("Bits"),
+        BuiltinKind::Int => doc_entry_parts("Int"),
+        BuiltinKind::Array => doc_entry_parts("Array"),
+        BuiltinKind::Option => doc_entry_parts("Option"),
+        BuiltinKind::Decoupled => doc_entry_parts("Decoupled"),
+        BuiltinKind::Tuple => doc_entry_parts("Tuple"),
+        BuiltinKind::Clog2 => doc_entry_parts("clog2"),
+        BuiltinKind::Timing => doc_entry_parts("Timing"),
+        BuiltinKind::Dynamic => doc_entry_parts("Dynamic"),
+        BuiltinKind::Reg => doc_entry_parts("Reg"),
+        BuiltinKind::Connect => doc_entry_parts("connect"),
+        BuiltinKind::ClockGate { clock } => {
+            let doc = neo_syntax::docs::lookup_hover_doc(".gate")
+                .expect("missing canonical hover doc for `.gate`");
+            (
+                doc.signature.to_string(),
+                format!("`{clock}` gated: {}", doc.excerpt),
+                Some(doc.key),
+            )
         }
-        BuiltinKind::UIntMethod { method, .. } => {
-            let sig = match method {
-                UIntMethodKind::ToBits => "toBits(w: UInt) -> Bits(w)",
-                UIntMethodKind::ToInt => "toInt(w: UInt) -> Int(w)",
+        BuiltinKind::LogicValMethod { method, .. } => match method {
+            ValueMethodKind::Operation(op) => {
+                let doc = neo_syntax::docs::operation_doc(*op);
+                (
+                    doc.signature.to_string(),
+                    doc.excerpt.to_string(),
+                    Some(doc.key),
+                )
+            }
+            ValueMethodKind::CastTo => doc_entry_parts(".castTo"),
+            ValueMethodKind::Repeat => doc_entry_parts(".repeat"),
+            ValueMethodKind::ZExtend => doc_entry_parts(".zextend"),
+            ValueMethodKind::SExtend => doc_entry_parts(".sextend"),
+            ValueMethodKind::AsInt => doc_entry_parts(".asInt"),
+            ValueMethodKind::Slt => doc_entry_parts(".slt"),
+            ValueMethodKind::Slte => doc_entry_parts(".slte"),
+            ValueMethodKind::Sgt => doc_entry_parts(".sgt"),
+            ValueMethodKind::Sgte => doc_entry_parts(".sgte"),
+            ValueMethodKind::Select => doc_entry_parts(".select"),
+            ValueMethodKind::Map => doc_entry_parts(".map"),
+        },
+        BuiltinKind::UIntMethod { method, .. } => match method {
+            UIntMethodKind::ToBits => doc_entry_parts(".toBits"),
+            UIntMethodKind::ToInt => doc_entry_parts(".toInt"),
+        },
+        BuiltinKind::BoolMethod { method, .. } => match method {
+            BoolMethodKind::ToBits => doc_entry_parts(".toBits"),
+        },
+        BuiltinKind::UnionVariantCtor { variant_name, .. } => {
+            let doc_key = match variant_name.as_str() {
+                "Valid" => Some("Valid"),
+                "Invalid" => Some("Invalid"),
+                _ => Some("union"),
             };
-            (sig.to_string(), "built-in UInt method".to_string())
+            (
+                format!("{variant_name}(payload)"),
+                "union variant constructor".to_string(),
+                doc_key,
+            )
         }
-        BuiltinKind::BoolMethod { method, .. } => {
-            let sig = match method {
-                BoolMethodKind::ToBits => "toBits() -> Bits(1)",
-            };
-            (sig.to_string(), "built-in Bool method".to_string())
-        }
-        BuiltinKind::UnionVariantCtor { variant_name, .. } => (
-            format!("{variant_name}(payload)"),
-            "union variant constructor".to_string(),
-        ),
     }
 }

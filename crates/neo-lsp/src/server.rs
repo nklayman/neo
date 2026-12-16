@@ -72,6 +72,7 @@ pub(crate) struct LspServer<W: Write, P: SourceProvider = PhysicalSourceProvider
     pub(crate) pending_jobs: HashMap<PathBuf, u64>,
     pub(crate) check_options: CheckOptions,
     pub(crate) inlay_hints_enabled: bool,
+    pub(crate) docs_base_url: Option<String>,
     pub(crate) supports_related_info: bool,
     pub(crate) supports_dynamic_file_watchers: bool,
     pub(crate) supports_hierarchical_document_symbols: bool,
@@ -115,6 +116,7 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             pending_jobs: HashMap::new(),
             check_options: CheckOptions::default(),
             inlay_hints_enabled: true,
+            docs_base_url: None,
             supports_related_info: false,
             supports_dynamic_file_watchers: false,
             supports_hierarchical_document_symbols: true,
@@ -597,6 +599,12 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
             }
             if let Some(hints) = init_opts.get("inlayHints").and_then(Value::as_bool) {
                 self.inlay_hints_enabled = hints;
+            }
+            if let Some(base) = init_opts.get("docsBaseUrl").and_then(Value::as_str) {
+                let trimmed = base.trim().trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    self.docs_base_url = Some(trimmed.to_string());
+                }
             }
         }
 

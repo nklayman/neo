@@ -1,4 +1,5 @@
 import { createMarkdownRenderer, type SiteConfig } from 'vitepress'
+import { withNeoHoverPreamble } from './neoHoverTransformer.mts'
 
 /**
  * Returns a highlighter using the same Shiki setup as the docs' own code
@@ -12,6 +13,9 @@ export async function createHighlight() {
     config.site.base,
     config.logger,
   )
-  return (src: string, lang: string) =>
-    md.render('```' + lang + '\n' + src + '\n```').match(/<pre[^]*<\/pre>/)![0]
+  return (src: string, lang: string, preamble?: string) =>
+    withNeoHoverPreamble(
+      preamble,
+      () => md.render('```' + lang + '\n' + src + '\n```').match(/<pre[^]*<\/pre>/)![0],
+    )
 }

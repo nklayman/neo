@@ -16,6 +16,7 @@ use crate::convert::{
     location, offset_from_position, parse_uri, position_from_offset, range_from_span,
 };
 use crate::server::{CachedFileCheck, LspServer};
+use crate::uri::lsp_uri_to_path;
 
 /// Permissive `textDocument/inlayHint` params allowing clients to omit `range`.
 #[derive(Debug, Deserialize)]
@@ -48,6 +49,35 @@ fn span_match_key(span: Span, offset: usize) -> (usize, usize) {
     (usize::from(offset == span.end), span.len())
 }
 
+fn format_hover_markdown(
+    title: &str,
+    detail: &str,
+    doc_key: Option<&str>,
+    docs_base_url: Option<&str>,
+) -> String {
+    let mut out = if detail.is_empty() {
+        format!("```neo\n{title}\n```")
+    } else {
+        format!("```neo\n{title}\n```\n\n{detail}")
+    };
+
+    if let Some(base) = docs_base_url
+        && let Some(key) = doc_key
+        && let Some(doc) = neo_syntax::docs::lookup_hover_doc(key)
+        && !doc.links.is_empty()
+    {
+        let links: Vec<String> = doc
+            .links
+            .iter()
+            .map(|l| format!("[{}: {}]({}{})", l.kind, l.label, base, l.href))
+            .collect();
+        out.push_str("\n\n");
+        out.push_str(&links.join(" · "));
+    }
+
+    out
+}
+
 impl<W: Write, P: SourceProvider> LspServer<W, P> {
     pub(crate) fn handle_definition(
         &mut self,
@@ -75,29 +105,74 @@ impl<W: Write, P: SourceProvider> LspServer<W, P> {
     }
 
     pub(crate) fn handle_hover(&mut self, params: TextDocumentPositionParams) -> Option<Hover> {
-        let key = self.ensure_checked_uri(params.text_document.uri.as_str())?;
-        let (cached, file) = self.checked_doc(&key)?;
-        let offset = offset_from_position(file, params.position);
+        let uri_str = params.text_document.uri.as_str();
+        if let Some(key) = self.ensure_checked_uri(uri_str)
+            && let Some((cached, file)) = self.checked_doc(&key)
+        {
+            let offset = offset_from_position(file, params.position);
 
-        let hover = cached
-            .checked
-            .hovers
-            .iter()
-            .filter(|h| span_contains_offset(h.span, cached.file_id, offset))
-            .min_by_key(|h| span_match_key(h.span, offset))?;
+            if let Some(hover) = cached
+                .checked
+                .hovers
+                .iter()
+                .filter(|h| span_contains_offset(h.span, cached.file_id, offset))
+                .min_by_key(|h| span_match_key(h.span, offset))
+            {
+                let value = format_hover_markdown(
+                    &hover.title,
+                    &hover.detail,
+                    hover.doc_key,
+                    self.docs_base_url.as_deref(),
+                );
+                return Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: Some(range_from_span(file, hover.span)),
+                });
+            }
 
-        let value = if hover.detail.is_empty() {
-            format!("```neo\n{}\n```", hover.title)
-        } else {
-            format!("```neo\n{}\n```\n\n{}", hover.title, hover.detail)
-        };
+            if let Some((span, doc)) =
+                neo_syntax::docs::syntax_hover_at(cached.file_id, &file.text, offset)
+            {
+                let value = format_hover_markdown(
+                    doc.signature,
+                    doc.excerpt,
+                    Some(doc.key),
+                    self.docs_base_url.as_deref(),
+                );
+                return Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value,
+                    }),
+                    range: Some(range_from_span(file, span)),
+                });
+            }
+            return None;
+        }
 
+        // Fallback for open overlay buffers even when project loading failed.
+        let path = lsp_uri_to_path(uri_str)?;
+        let key = self.canonical_key(&path);
+        let text = self.overlay_texts.get(&key)?;
+        let name = path.display().to_string();
+        let temp_file = neo_diag::SourceFile::new(FileId(0), name, Some(path), text.clone());
+        let offset = offset_from_position(&temp_file, params.position);
+        let (span, doc) = neo_syntax::docs::syntax_hover_at(temp_file.id, &temp_file.text, offset)?;
+        let value = format_hover_markdown(
+            doc.signature,
+            doc.excerpt,
+            Some(doc.key),
+            self.docs_base_url.as_deref(),
+        );
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
                 value,
             }),
-            range: Some(range_from_span(file, hover.span)),
+            range: Some(range_from_span(&temp_file, span)),
         })
     }
 

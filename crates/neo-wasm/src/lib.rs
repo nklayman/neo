@@ -435,8 +435,34 @@ pub extern "C" fn neo_playground_compile(
     into_c_string(output)
 }
 
-/// Frees a C string previously returned by [`neo_playground_lsp_message`] or
-/// [`neo_playground_compile`].
+/// Returns a newly allocated UTF-8 C string containing the canonical JSON hover documentation
+/// catalog keyed by construct key. Caller must free with [`neo_playground_free_string`].
+#[unsafe(no_mangle)]
+pub extern "C" fn neo_playground_doc_catalog() -> *mut c_char {
+    let output = std::panic::catch_unwind(neo_lsp::doc_catalog_json)
+        .unwrap_or_else(|_| "{}".to_string());
+    into_c_string(output)
+}
+
+/// Annotates a JSON `{ "source": ..., "preamble": ... }` snippet request with compiler semantic
+/// and syntax hover spans, returning a newly allocated UTF-8 C string JSON array. Caller must
+/// free with [`neo_playground_free_string`].
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn neo_playground_annotate_hovers(req_json_ptr: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let Ok(req_json) = (unsafe { read_c_str(req_json_ptr) }) else {
+            return "[]".to_string();
+        };
+        neo_lsp::annotate_snippet_hovers_request_json(req_json)
+    }));
+    let output = result.unwrap_or_else(|_| "[]".to_string());
+    into_c_string(output)
+}
+
+/// Frees a C string previously returned by [`neo_playground_lsp_message`],
+/// [`neo_playground_compile`], [`neo_playground_doc_catalog`], or
+/// [`neo_playground_annotate_hovers`].
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn neo_playground_free_string(ptr: *mut c_char) {
@@ -997,6 +1023,43 @@ mod tests {
                 .contains("= note: for example, when `len = 0`"),
             "expected sample parameter note in formattedDiagnostics, got:\n{}",
             compiled["formattedDiagnostics"]
+        );
+    }
+
+    #[test]
+    fn c_abi_doc_catalog_and_annotate_hovers_roundtrip() {
+        let cat_ptr = neo_playground_doc_catalog();
+        assert!(!cat_ptr.is_null());
+        let cat_json = unsafe { CStr::from_ptr(cat_ptr) }.to_str().unwrap().to_string();
+        neo_playground_free_string(cat_ptr);
+        let cat: Value = serde_json::from_str(&cat_json).expect("valid catalog JSON");
+        assert!(cat.get("module").is_some());
+        assert!(cat.get("Reg").is_some());
+
+        let req = CString::new(
+            json!({
+                "source": "module M(t: Timing) { input x(t): Bits(4); output y(t + 1): Bits(4); } { assign y = Reg(x); }"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let spans_ptr = neo_playground_annotate_hovers(req.as_ptr());
+        assert!(!spans_ptr.is_null());
+        let spans_json = unsafe { CStr::from_ptr(spans_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        neo_playground_free_string(spans_ptr);
+        let spans: Vec<Value> = serde_json::from_str(&spans_json).expect("valid spans JSON");
+        assert!(
+            spans.iter().any(|s| s["docKey"] == "module"),
+            "missing module docKey: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s["symbol"]["signature"].as_str().is_some_and(|sig| sig.contains("module M"))),
+            "missing M symbol hover: {spans:?}"
         );
     }
 }

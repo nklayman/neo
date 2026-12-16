@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData } from 'vitepress'
 import { neowaveToVcd, parseNeoWave } from '../../../vscode-extension/src/hw_type_decode'
 import {
@@ -9,7 +9,7 @@ import {
   type SignalInlineValue,
 } from '../../../vscode-extension/src/inline_values'
 import type { WaveViewOptions } from '../../../vscode-extension/src/wave_webview_html'
-import { SIM_SHOWCASE_DEMOS, type SourceLineMeta } from './simDemos'
+import { SIM_SHOWCASE_DEMOS } from './simDemos'
 import { data as highlighted } from './simDemos.data.mts'
 import { data as viewerHtml } from './waveViewer.data.mts'
 
@@ -24,7 +24,6 @@ const { isDark } = useData()
 const activeDemoId = ref(SIM_SHOWCASE_DEMOS[0].id)
 const codePaneTab = ref<'neo' | 'rust'>('neo')
 const failureTriggered = ref(false)
-const hoveredLine = shallowRef<SourceLineMeta | null>(null)
 const showFullControls = ref(!props.compact)
 
 const viewer = ref<HTMLIFrameElement | null>(null)
@@ -35,7 +34,6 @@ const values = ref<SignalInlineValue[]>([])
 const currentDemo = computed(
   () => SIM_SHOWCASE_DEMOS.find((d) => d.id === activeDemoId.value) ?? SIM_SHOWCASE_DEMOS[0],
 )
-const hoverLines = computed(() => currentDemo.value.neoLines.filter(line => line.lspHover))
 const trace = computed(() => parseNeoWave(currentDemo.value.neowave))
 
 const annotations = computed(() => {
@@ -70,7 +68,6 @@ function openTrace(view: WaveViewOptions) {
 
 function openDemo() {
   failureTriggered.value = false
-  hoveredLine.value = null
   openTrace({
     cursor: 2,
     expanded: currentDemo.value.expanded,
@@ -207,11 +204,8 @@ function downloadNeoWave() {
                   :key="idx"
                   class="code-line"
                   :class="{
-                    'has-hover': line.lspHover,
                     'is-failing': isFailing(idx),
                   }"
-                  @mouseenter="line.lspHover ? (hoveredLine = line) : null"
-                  @mouseleave="hoveredLine === line ? (hoveredLine = null) : null"
                 >
                   <span class="line-text" v-html="highlighted[activeDemoId].neoLines[idx] || ' '" />
                   <span
@@ -223,20 +217,11 @@ function downloadNeoWave() {
                 </div>
               </div>
             </div>
-            <div class="pane-footer source-footer">
-              <div
-                v-for="line in hoverLines"
-                :key="line.code"
-                class="source-detail"
-                :class="{ inactive: hoveredLine !== line }"
-              >
-                <code>{{ line.lspHover?.signature }}</code>
-                <span>{{ line.lspHover?.detail }}</span>
-              </div>
-              <span :class="{ inactive: hoveredLine?.lspHover }">
+            <div class="pane-footer">
+              <span>
                 The highlighted values are a real editor feature: Neo's VS Code extension shows them
                 in your source as you move through a waveform or live simulation.
-                Hover a declaration to see its type and timing.
+                Hover any keyword, type, or signal for documentation and timing.
               </span>
             </div>
           </template>
@@ -434,10 +419,6 @@ function downloadNeoWave() {
   white-space: pre;
 }
 
-.code-line.has-hover:hover {
-  background: var(--vp-c-default-soft);
-}
-
 .code-line.is-failing {
   background: var(--vp-c-danger-soft);
 }
@@ -497,29 +478,6 @@ function downloadNeoWave() {
   border-top: 1px solid var(--vp-c-divider);
   font-size: 14px;
   color: var(--vp-c-text-2);
-}
-
-/* Share one grid cell so the tallest wrapped detail reserves space even when hidden. */
-.source-footer {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  overflow-wrap: anywhere;
-}
-
-.source-footer > * {
-  grid-area: 1 / 1;
-}
-
-.source-footer .inactive {
-  visibility: hidden;
-}
-
-.source-detail {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
 }
 
 .panic-output {

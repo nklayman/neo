@@ -1,10 +1,5 @@
 export interface SourceLineMeta {
   code: string
-  /** Optional LSP hover signature shown on hover/focus */
-  lspHover?: {
-    signature: string
-    detail: string
-  }
 }
 
 export interface FailureReplayInfo {
@@ -43,35 +38,11 @@ export const SIM_SHOWCASE_DEMOS: SimShowcaseDemo[] = [
       { code: '' },
       { code: '@top' },
       { code: 'module UnionPipe(t: Timing) {' },
-      {
-        code: '  input pkt(t): Packet;',
-        lspHover: {
-          signature: 'input pkt(t): Packet  // 27 bits (2b tag + 25b payload)',
-          detail: 'SingleCycle timing offset: t + 0 · Verified LSB-first packing',
-        },
-      },
-      {
-        code: '  output out(t + 2): Option(Int(12));',
-        lspHover: {
-          signature: 'output out(t + 2): Option(Int(12))  // 13 bits (1b tag + 12b Int)',
-          detail: 'SingleCycle timing offset: t + 2 · Valid-guarded fusion eligible',
-        },
-      },
+      { code: '  input pkt(t): Packet;' },
+      { code: '  output out(t + 2): Option(Int(12));' },
       { code: '} {' },
-      {
-        code: '  reg s1(t + 1): Packet;',
-        lspHover: {
-          signature: 'reg s1(t + 1): Packet',
-          detail: 'Stage 1 register · SingleCycle offset: t + 1',
-        },
-      },
-      {
-        code: '  reg s2(t + 2): Option(Int(12));',
-        lspHover: {
-          signature: 'reg s2(t + 2): Option(Int(12))',
-          detail: 'Stage 2 register · SingleCycle offset: t + 2',
-        },
-      },
+      { code: '  reg s1(t + 1): Packet;' },
+      { code: '  reg s2(t + 2): Option(Int(12));' },
       { code: '  seq t.clock {' },
       { code: '    s1 = pkt;' },
       { code: '    s2 = match s1 {' },
@@ -134,43 +105,13 @@ fn union_pipe_add_and_sub() {
       { code: '// AluOp, AluReq, and AluResp are defined above' },
       { code: 'pub module PipelinedAlu(w: UInt, t: Timing)' },
       { code: '  where w >= 4 {' },
-      {
-        code: '  input req(t): AluReq(w);',
-        lspHover: {
-          signature: 'input req(t): AluReq(16)  // 39 bits (3b op + 16b a + 16b b + 4b shamt)',
-          detail: 'SingleCycle timing offset: t + 0',
-        },
-      },
-      {
-        code: '  output resp(t + 2): AluResp(w);',
-        lspHover: {
-          signature: 'output resp(t + 2): AluResp(16)  // 18 bits (16b result + 1b zero + 1b lt_signed)',
-          detail: 'SingleCycle timing offset: t + 2',
-        },
-      },
+      { code: '  input req(t): AluReq(w);' },
+      { code: '  output resp(t + 2): AluResp(w);' },
       { code: '} {' },
-      {
-        code: '  reg s1_result(t + 1): Int(w);',
-        lspHover: {
-          signature: 'reg s1_result(t + 1): Int(16)',
-          detail: 'Stage 1 pipeline register · SingleCycle offset: t + 1',
-        },
-      },
-      {
-        code: '  reg s1_lt(t + 1): Bits(1);',
-        lspHover: {
-          signature: 'reg s1_lt(t + 1): Bits(1)',
-          detail: 'Stage 1 signed less-than flag · SingleCycle offset: t + 1',
-        },
-      },
+      { code: '  reg s1_result(t + 1): Int(w);' },
+      { code: '  reg s1_lt(t + 1): Bits(1);' },
       { code: '  seq t.clock {' },
-      {
-        code: '    logic comb_res(t): Int(w) = case req.op {',
-        lspHover: {
-          signature: 'logic comb_res(t): Int(16)',
-          detail: 'Stage 0 combinational ALU output · SingleCycle offset: t + 0',
-        },
-      },
+      { code: '    logic comb_res(t): Int(w) = case req.op {' },
       { code: '      .Add => req.a + req.b,' },
       { code: '      .Sub => req.a - req.b,' },
       { code: '      // And, Or, Xor, Shl, Shr, Sar' },

@@ -7,6 +7,22 @@ import { createHighlight } from './highlight.mts'
 //   `{-...-}` text the fix removes
 //   `<<...>>` span the compiler reports in the rejected program
 // Errors come verbatim from `neo check`.
+const HERO_PREAMBLE = `module Mult(fast: Bool, t: Timing) {
+  let latency = if fast { 2 } else { 5 };
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out(t + latency): Int(32);
+} {
+  assign out = Reg(a + b, cycles: latency);
+}
+module Adder(t: Timing) {
+  input a(t): Int(32);
+  input b(t): Int(32);
+  output out(t + 1): Int(32);
+} {
+  assign out = Reg(a + b);
+}`
+
 const example = {
   file: 'multiply_add.neo',
   foldRange: [3, 7] as [number, number],
@@ -118,14 +134,16 @@ function tokenizeShiki(html: string) {
   const tokens: StyledChar[] = []
   let prefix = ''
   let openSpan = ''
-  const re = /<[^>]*>|&[^;]+;|[^]/g
+  const re = /<(?:[^>"']|"[^"]*"|'[^']*')*>|&[^;]+;|[^]/g
   let m: RegExpExecArray | null
   while ((m = re.exec(html)) !== null) {
     const tok = m[0]
     if (tok.startsWith('<')) {
       prefix += tok
-      if (tok.startsWith('<span style=')) openSpan = tok
-      else if (tok === '</span>') openSpan = ''
+      if (tok.startsWith('<span ') && tok.includes('style=')) {
+        const styleMatch = /style="[^"]*"/.exec(tok)
+        openSpan = styleMatch ? `<span ${styleMatch[0]}>` : ''
+      } else if (tok === '</span>') openSpan = ''
     } else {
       tokens.push({ prefix, char: tok, openSpan })
       prefix = ''
@@ -203,7 +221,11 @@ export default {
     const highlight = await createHighlight()
     const { source, message, bug, fix, ...rest } = example
     const { bugText, fixText, marks, typed } = parse(source)
-    const rawHtml = mergeHighlighted(highlight(bugText, 'neo'), highlight(fixText, 'neo'), marks)
+    const rawHtml = mergeHighlighted(
+      highlight(bugText, 'neo', HERO_PREAMBLE),
+      highlight(fixText, 'neo', HERO_PREAMBLE),
+      marks,
+    )
     const lines = rawHtml.replace(/^<pre[^>]*><code[^>]*>|<\/code><\/pre>$/g, '').split('\n')
     if (lines.length !== fixText.split('\n').length) {
       throw new Error(

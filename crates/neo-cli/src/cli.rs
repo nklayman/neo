@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{BufReader, IsTerminal, Write};
+use std::io::{BufReader, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -59,6 +59,9 @@ pub enum Command {
     Init(InitArgs),
     /// Start the Neo Language Server Protocol (LSP) server over stdio.
     Lsp(LspArgs),
+    /// Internal build helper exporting compiler hover docs and snippet annotations as JSON.
+    #[command(hide = true)]
+    DocHovers(DocHoversArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -108,6 +111,13 @@ pub struct LspArgs {
     /// Communicate over stdio (accepted for compatibility with LSP clients such as VS Code).
     #[arg(long)]
     pub stdio: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DocHoversArgs {
+    /// Print the canonical JSON hover catalog instead of annotating a JSON snippet from stdin.
+    #[arg(long)]
+    pub catalog: bool,
 }
 
 #[derive(Debug, Args)]
@@ -359,6 +369,23 @@ where
                     1
                 }
             }
+        }
+        Command::DocHovers(args) => {
+            let output = if args.catalog {
+                neo_lsp::doc_catalog_json()
+            } else {
+                let mut input = String::new();
+                if let Err(err) = std::io::stdin().read_to_string(&mut input) {
+                    let _ = writeln!(stderr, "error: failed to read stdin: {err}");
+                    return 1;
+                }
+                neo_lsp::annotate_snippet_hovers_request_json(&input)
+            };
+            if let Err(err) = writeln!(stdout, "{output}") {
+                let _ = writeln!(stderr, "error: failed to write output: {err}");
+                return 1;
+            }
+            0
         }
     }
 }

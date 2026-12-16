@@ -94,6 +94,18 @@ impl IdeCollector {
         title: impl Into<String>,
         detail: impl Into<String>,
     ) {
+        let title = title.into();
+        let doc_key = infer_doc_key_from_title(&title);
+        self.record_hover_with_doc(span, title, detail, doc_key);
+    }
+
+    pub(crate) fn record_hover_with_doc(
+        &mut self,
+        span: Span,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        doc_key: Option<&'static str>,
+    ) {
         if self.suppressed || span.is_empty() {
             return;
         }
@@ -101,8 +113,53 @@ impl IdeCollector {
             span,
             title: title.into(),
             detail: detail.into(),
+            doc_key,
         });
     }
+}
+
+fn infer_doc_key_from_title(title: &str) -> Option<&'static str> {
+    if title.starts_with("output reg ") || title.starts_with("reg ") {
+        return Some("reg");
+    }
+    for (prefix, key) in [
+        ("logic ", "logic"),
+        ("input ", "input"),
+        ("output ", "output"),
+        ("provides ", "provides"),
+        ("consumes ", "consumes"),
+        ("mod ", "mod"),
+        ("module ", "module"),
+        ("enum ", "enum"),
+        ("struct ", "struct"),
+        ("union ", "union"),
+        ("interface ", "interface"),
+        ("let ", "let"),
+        ("get ", "get"),
+    ] {
+        if title.starts_with(prefix) {
+            return Some(key);
+        }
+    }
+    for (suffix, key) in [
+        (": Clock", "Clock"),
+        (": Timing", "Timing"),
+        (": UInt", "UInt"),
+        (": Bool", "Bool"),
+        (": LogicType", "LogicType"),
+        (": Range", "Range"),
+    ] {
+        if title.ends_with(suffix) {
+            return Some(key);
+        }
+    }
+    if title.starts_with("Option.Valid(") || (title.starts_with("Option(") && title.contains(".Valid(")) {
+        return Some("Valid");
+    }
+    if title.starts_with("Option(") && title.ends_with(".Invalid") {
+        return Some("Invalid");
+    }
+    None
 }
 
 /// Active state scoped to checking a single `module` declaration.

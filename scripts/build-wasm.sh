@@ -30,7 +30,7 @@ fi
 Z3_VERSION="${Z3_VERSION}" OUT_DIR="${Z3_OUT_DIR}" "${SCRIPT_DIR}/build-wasm-z3.sh"
 
 # 2. Build neo-wasm targeting wasm32-unknown-emscripten.
-EXPORTED_FUNCS='["_malloc","_free","_neo_playground_create","_neo_playground_destroy","_neo_playground_lsp_message","_neo_playground_compile","_neo_playground_free_string"]'
+EXPORTED_FUNCS='["_malloc","_free","_neo_playground_create","_neo_playground_destroy","_neo_playground_lsp_message","_neo_playground_compile","_neo_playground_doc_catalog","_neo_playground_annotate_hovers","_neo_playground_free_string"]'
 EXPORTED_RUNTIME='["UTF8ToString","stringToUTF8","lengthBytesUTF8"]'
 
 # Note: Rust links `wasm32-unknown-emscripten` via `emcc`; `-sDEFAULT_TO_CXX` ensures

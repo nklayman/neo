@@ -1,6 +1,8 @@
 import { defineConfig } from 'vitepress'
 import neoSyntax from "../../vscode-extension/syntaxes/neo.tmLanguage.json"
 import neoDiagSyntax from "./theme/neoDiag.tmLanguage.json"
+import { initNeoHoverBackend } from "./theme/neoHoverBackend.mts"
+import { createNeoDocHoverTransformer } from "./theme/neoHoverTransformer.mts"
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
@@ -28,7 +30,11 @@ export default defineConfig({
     }
   },
   markdown: {
-    languages: [neoSyntax, neoDiagSyntax]
+    languages: [neoSyntax, neoDiagSyntax],
+    shikiSetup: async () => {
+      await initNeoHoverBackend()
+    },
+    codeTransformers: [createNeoDocHoverTransformer()]
   },
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
