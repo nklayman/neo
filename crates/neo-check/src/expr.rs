@@ -588,13 +588,13 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         };
 
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(fields.len());
         let mut timing = TimingVal::Constant;
 
         let mut tag_only = TagPaths::default();
         for lit_field in fields {
-            let fname = &lit_field.name.name;
-            if !seen.insert(fname.clone()) {
+            let fname = lit_field.name.name.as_str();
+            if !seen.insert(fname) {
                 self.emit_error(
                     "duplicate_field",
                     lit_field.name.span,
@@ -614,17 +614,18 @@ impl Checker<'_> {
                 continue;
             };
             self.record_ref(lit_field.name.span, *def_span);
-            let fty_str = self.format_ty(expected_field_ty);
-            let sname = self.decls.get(decl).name.clone();
-            let width_suffix = self
-                .compute_bit_width_silent(expected_field_ty)
-                .map(|w| format!(", width: {w}"))
-                .unwrap_or_default();
-            self.record_hover(
-                lit_field.name.span,
-                format!("{fname}: {fty_str}"),
-                format!("field of struct {sname}{width_suffix}"),
-            );
+            self.record_hover_with(lit_field.name.span, |this| {
+                let fty_str = this.format_ty(expected_field_ty);
+                let width_suffix = this
+                    .compute_bit_width_silent(expected_field_ty)
+                    .map(|w| format!(", width: {w}"))
+                    .unwrap_or_default();
+                let sname = &this.decls.get(decl).name;
+                (
+                    format!("{fname}: {fty_str}"),
+                    format!("field of struct {sname}{width_suffix}"),
+                )
+            });
 
             let val = if let Some(ref val_expr) = lit_field.value {
                 self.eval_expr(val_expr, scope, Some(expected_field_ty))
@@ -659,7 +660,7 @@ impl Checker<'_> {
 
         let missing: Vec<&str> = decl_fields
             .iter()
-            .filter(|(n, _, _)| !seen.contains(n))
+            .filter(|(n, _, _)| !seen.contains(n.as_str()))
             .map(|(n, _, _)| n.as_str())
             .collect();
         if !missing.is_empty() {
@@ -754,11 +755,9 @@ impl Checker<'_> {
                 if ident.name == "width" {
                     return match self.compute_bit_width(&ty) {
                         Some(w) => {
-                            self.record_hover(
-                                ident.span,
-                                "width: UInt",
-                                format!("bit width = {w}"),
-                            );
+                            self.record_hover_with(ident.span, |_| {
+                                ("width: UInt", format!("bit width = {w}"))
+                            });
                             MetaVal::UInt(w)
                         }
                         None => MetaVal::Invalid,
@@ -904,39 +903,18 @@ impl Checker<'_> {
                 if let Some(port) = inst.ports.get(&ident.name) {
                     self.record_ref(ident.span, port.def_span);
                     // On a submodule instance, inputs are assignable and outputs are read-only.
-                    let mut info = if !port.is_output {
-                        LogicValInfo::assignable(
-                            port.ty.clone(),
-                            port.timing.clone(),
-                            AssignPath::submodule_port(
-                                inst.inst_id,
-                                inst.inst_name.clone(),
-                                port.name.clone(),
-                            ),
-                        )
-                    } else {
-                        LogicValInfo::rvalue_with_path(
-                            port.ty.clone(),
-                            port.timing.clone(),
-                            AssignPath::submodule_port(
-                                inst.inst_id,
-                                inst.inst_name.clone(),
-                                port.name.clone(),
-                            ),
-                        )
-                    };
-                    if !self.logic_ctx.in_assign_lhs {
-                        self.check_seq_read_clock(&mut info, ident.span);
-                    }
-                    let dir = if port.is_output { "output" } else { "input" };
-                    let ty_str = self.format_ty(&info.ty);
-                    let detail = self.format_logic_val_detail(&info.ty, &info.timing);
-                    self.record_hover(
+                    return self.finish_member_access(
+                        port.ty.clone(),
+                        port.timing.clone(),
+                        AssignPath::submodule_port(
+                            inst.inst_id,
+                            inst.inst_name.clone(),
+                            port.name.clone(),
+                        ),
+                        !port.is_output,
+                        port.is_output,
                         ident.span,
-                        format!("{dir} {}.{}: {ty_str}", inst.inst_name, port.name),
-                        detail,
                     );
-                    return MetaVal::LogicVal(info);
                 }
                 if let Some(intf) = inst.interfaces.get(&ident.name) {
                     self.record_ref(ident.span, intf.def_span);
@@ -974,39 +952,19 @@ impl Checker<'_> {
                     return MetaVal::Invalid;
                 };
                 self.record_ref(ident.span, finfo.span);
-                let mut info = if intf.field_is_assignable(finfo) {
-                    LogicValInfo::assignable(
-                        finfo.ty.clone(),
-                        finfo.timing.clone(),
-                        AssignPath::interface_field(
-                            intf.inst_id,
-                            intf.inst_name.clone(),
-                            finfo.name.clone(),
-                        ),
-                    )
-                } else {
-                    LogicValInfo::rvalue_with_path(
-                        finfo.ty.clone(),
-                        finfo.timing.clone(),
-                        AssignPath::interface_field(
-                            intf.inst_id,
-                            intf.inst_name.clone(),
-                            finfo.name.clone(),
-                        ),
-                    )
-                };
-                if !self.logic_ctx.in_assign_lhs {
-                    self.check_seq_read_clock(&mut info, ident.span);
-                }
-                let dir = if finfo.is_output { "output" } else { "input" };
-                let ty_str = self.format_ty(&info.ty);
-                let detail = self.format_logic_val_detail(&info.ty, &info.timing);
-                self.record_hover(
+                let assignable = intf.field_is_assignable(finfo);
+                self.finish_member_access(
+                    finfo.ty.clone(),
+                    finfo.timing.clone(),
+                    AssignPath::interface_field(
+                        intf.inst_id,
+                        intf.inst_name.clone(),
+                        finfo.name.clone(),
+                    ),
+                    assignable,
+                    finfo.is_output,
                     ident.span,
-                    format!("{dir} {}.{}: {ty_str}", intf.inst_name, finfo.name),
-                    detail,
-                );
-                MetaVal::LogicVal(info)
+                )
             }
 
             MetaVal::LogicVal(val) => {
@@ -1050,6 +1008,35 @@ impl Checker<'_> {
         }
     }
 
+    fn finish_member_access(
+        &mut self,
+        ty: LogicTy,
+        timing: TimingVal,
+        path: AssignPath,
+        assignable: bool,
+        is_output: bool,
+        span: Span,
+    ) -> MetaVal {
+        let mut info = if assignable {
+            LogicValInfo::assignable(ty, timing, path)
+        } else {
+            LogicValInfo::rvalue_with_path(ty, timing, path)
+        };
+        if !self.logic_ctx.in_assign_lhs {
+            self.check_seq_read_clock(&mut info, span);
+        }
+        self.record_hover_with(span, |this| {
+            let dir = if is_output { "output" } else { "input" };
+            let name = info
+                .effective_path()
+                .map_or_else(String::new, AssignPath::display_name);
+            let ty_str = this.format_ty(&info.ty);
+            let detail = this.format_logic_val_detail(&info.ty, &info.timing);
+            (format!("{dir} {name}: {ty_str}"), detail)
+        });
+        MetaVal::LogicVal(info)
+    }
+
     fn resolve_type_variant(&mut self, ty: &LogicTy, ident: &neo_syntax::Ident) -> MetaVal {
         match ty {
             LogicTy::Invalid => MetaVal::Invalid,
@@ -1067,11 +1054,15 @@ impl Checker<'_> {
                             },
                         );
                     }
-                    self.record_hover(
-                        ident.span,
-                        format!("{}.{}: {}", enum_decl.name.name, v.name.name, enum_decl.name.name),
-                        format!("enum variant = {}, timing: Constant", v.value),
-                    );
+                    self.record_hover_with(ident.span, |_| {
+                        (
+                            format!(
+                                "{}.{}: {}",
+                                enum_decl.name.name, v.name.name, enum_decl.name.name
+                            ),
+                            format!("enum variant = {}, timing: Constant", v.value),
+                        )
+                    });
                     MetaVal::LogicVal(LogicValInfo::rvalue_const(LogicTy::Enum(*decl_id), v.value))
                 } else {
                     self.emit_error(
@@ -1114,15 +1105,16 @@ impl Checker<'_> {
                         },
                     );
                 }
-                let union_str = self.format_ty(ty);
                 match payload {
                     Some(payload_ty) => {
-                        let pty_str = self.format_ty(&payload_ty);
-                        self.record_hover(
-                            ident.span,
-                            format!("{union_str}.{}({pty_str})", ident.name),
-                            "union variant constructor",
-                        );
+                        self.record_hover_with(ident.span, |this| {
+                            let union_str = this.format_ty(ty);
+                            let pty_str = this.format_ty(&payload_ty);
+                            (
+                                format!("{union_str}.{}({pty_str})", ident.name),
+                                "union variant constructor",
+                            )
+                        });
                         MetaVal::BuiltinFn(BuiltinKind::UnionVariantCtor {
                             union_ty: ty.clone(),
                             variant_name: ident.name.clone(),
@@ -1130,23 +1122,26 @@ impl Checker<'_> {
                         })
                     }
                     None => {
-                        self.record_hover(
-                            ident.span,
-                            format!("{union_str}.{}", ident.name),
-                            "unit union variant, timing: Constant",
-                        );
+                        self.record_hover_with(ident.span, |this| {
+                            let union_str = this.format_ty(ty);
+                            (
+                                format!("{union_str}.{}", ident.name),
+                                "unit union variant, timing: Constant",
+                            )
+                        });
                         MetaVal::LogicVal(LogicValInfo::zero_payload_variant(ty.clone()))
                     }
                 }
             }
             LogicTy::Option(inner) => match ident.name.as_str() {
                 "Valid" => {
-                    let inner_str = self.format_ty(inner);
-                    self.record_hover(
-                        ident.span,
-                        format!("Option.Valid({inner_str})"),
-                        "Option variant constructor",
-                    );
+                    self.record_hover_with(ident.span, |this| {
+                        let inner_str = this.format_ty(inner);
+                        (
+                            format!("Option.Valid({inner_str})"),
+                            "Option variant constructor",
+                        )
+                    });
                     MetaVal::BuiltinFn(BuiltinKind::UnionVariantCtor {
                         union_ty: ty.clone(),
                         variant_name: "Valid".to_string(),
@@ -1154,12 +1149,13 @@ impl Checker<'_> {
                     })
                 }
                 "Invalid" => {
-                    let opt_str = self.format_ty(ty);
-                    self.record_hover(
-                        ident.span,
-                        format!("{opt_str}.Invalid"),
-                        "Option unit variant, timing: Constant",
-                    );
+                    self.record_hover_with(ident.span, |this| {
+                        let opt_str = this.format_ty(ty);
+                        (
+                            format!("{opt_str}.Invalid"),
+                            "Option unit variant, timing: Constant",
+                        )
+                    });
                     MetaVal::LogicVal(LogicValInfo::zero_payload_variant(ty.clone()))
                 }
                 other => {
@@ -1209,9 +1205,11 @@ impl Checker<'_> {
                     info.assign_path = val.assign_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
                     info.read_path = val.read_path.map(|p| p.push(AssignStep::TupleIndex(*idx)));
                     info.is_seq_local = val.is_seq_local;
-                    let elem_str = self.format_ty(&info.ty);
-                    let detail = self.format_logic_val_detail(&info.ty, &info.timing);
-                    self.record_hover(*idx_span, format!(".{idx}: {elem_str}"), detail);
+                    self.record_hover_with(*idx_span, |this| {
+                        let elem_str = this.format_ty(&info.ty);
+                        let detail = this.format_logic_val_detail(&info.ty, &info.timing);
+                        (format!(".{idx}: {elem_str}"), detail)
+                    });
                     MetaVal::LogicVal(info)
                 }
                 LogicTy::Invalid => MetaVal::Invalid,
@@ -1231,23 +1229,33 @@ impl Checker<'_> {
             unreachable!();
         };
 
-        if let Some(op) = val
+        let method = if let Some(op) = val
             .ty
             .receiver()
             .and_then(|ty| neo_syntax::operations::Operation::lookup(&ident.name, ty))
         {
+            Some(ValueMethodKind::Operation(op))
+        } else if ident.name == "castTo" {
+            Some(ValueMethodKind::CastTo)
+        } else {
+            match (&val.ty, ident.name.as_str()) {
+                (LogicTy::Bits(_) | LogicTy::Int(_), "repeat") => Some(ValueMethodKind::Repeat),
+                (LogicTy::Bits(_) | LogicTy::Int(_), "zextend") => Some(ValueMethodKind::ZExtend),
+                (LogicTy::Bits(_) | LogicTy::Int(_), "asInt") => Some(ValueMethodKind::AsInt),
+                (LogicTy::Int(_), "sextend") => Some(ValueMethodKind::SExtend),
+                (LogicTy::Int(_), "slt") => Some(ValueMethodKind::Slt),
+                (LogicTy::Int(_), "slte") => Some(ValueMethodKind::Slte),
+                (LogicTy::Int(_), "sgt") => Some(ValueMethodKind::Sgt),
+                (LogicTy::Int(_), "sgte") => Some(ValueMethodKind::Sgte),
+                (LogicTy::Array { .. }, "select") => Some(ValueMethodKind::Select),
+                (LogicTy::Array { .. }, "map") => Some(ValueMethodKind::Map),
+                _ => None,
+            }
+        };
+        if let Some(method) = method {
             let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
                 receiver: Box::new(val),
-                method: ValueMethodKind::Operation(op),
-            });
-            self.record_meta_val_hover(ident.span, &ident.name, &m);
-            return m;
-        }
-        // Universal method on any LogicVal: `.castTo(T)`
-        if ident.name == "castTo" {
-            let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                receiver: Box::new(val),
-                method: ValueMethodKind::CastTo,
+                method,
             });
             self.record_meta_val_hover(ident.span, &ident.name, &m);
             return m;
@@ -1256,145 +1264,15 @@ impl Checker<'_> {
         match &val.ty {
             LogicTy::Invalid => MetaVal::Invalid,
 
-            LogicTy::Bits(_) => match ident.name.as_str() {
-                "repeat" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Repeat,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "zextend" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::ZExtend,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "asInt" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::AsInt,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                other => {
-                    let tname = self.format_ty(&val.ty);
-                    self.emit_error(
-                        "unknown_field",
-                        ident.span,
-                        format!("Type `{tname}` has no method named `{other}`."),
-                    );
-                    MetaVal::Invalid
-                }
-            },
-
-            LogicTy::Int(_) => match ident.name.as_str() {
-                "repeat" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Repeat,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "zextend" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::ZExtend,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "sextend" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::SExtend,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "asInt" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::AsInt,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "slt" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Slt,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "slte" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Slte,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "sgt" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Sgt,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "sgte" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Sgte,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                other => {
-                    let tname = self.format_ty(&val.ty);
-                    self.emit_error(
-                        "unknown_field",
-                        ident.span,
-                        format!("Type `{tname}` has no method named `{other}`."),
-                    );
-                    MetaVal::Invalid
-                }
-            },
-
-            LogicTy::Array { .. } => match ident.name.as_str() {
-                "select" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Select,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                "map" => {
-                    let m = MetaVal::BuiltinFn(BuiltinKind::LogicValMethod {
-                        receiver: Box::new(val),
-                        method: ValueMethodKind::Map,
-                    });
-                    self.record_meta_val_hover(ident.span, &ident.name, &m);
-                    m
-                }
-                other => {
-                    let tname = self.format_ty(&val.ty);
-                    self.emit_error(
-                        "unknown_field",
-                        ident.span,
-                        format!("Type `{tname}` has no method named `{other}`."),
-                    );
-                    MetaVal::Invalid
-                }
-            },
+            LogicTy::Bits(_) | LogicTy::Int(_) | LogicTy::Array { .. } => {
+                let tname = self.format_ty(&val.ty);
+                self.emit_error(
+                    "unknown_field",
+                    ident.span,
+                    format!("Type `{tname}` has no method named `{}`.", ident.name),
+                );
+                MetaVal::Invalid
+            }
 
             LogicTy::Struct { decl, args } => {
                 let decl = *decl;
@@ -1425,9 +1303,11 @@ impl Checker<'_> {
                         .read_path
                         .map(|p| p.push(AssignStep::Field(ident.name.clone())));
                     info.is_seq_local = val.is_seq_local;
-                    let fty_str = self.format_ty(&info.ty);
-                    let detail = self.format_logic_val_detail(&info.ty, &info.timing);
-                    self.record_hover(ident.span, format!("{}: {fty_str}", ident.name), detail);
+                    self.record_hover_with(ident.span, |this| {
+                        let fty_str = this.format_ty(&info.ty);
+                        let detail = this.format_logic_val_detail(&info.ty, &info.timing);
+                        (format!("{}: {fty_str}", ident.name), detail)
+                    });
                     return MetaVal::LogicVal(info);
                 }
 
@@ -1449,9 +1329,11 @@ impl Checker<'_> {
                         return MetaVal::Invalid;
                     }
                     let info = LogicValInfo::rvalue(gty, val.timing);
-                    let gty_str = self.format_ty(&info.ty);
-                    let detail = self.format_logic_val_detail(&info.ty, &info.timing);
-                    self.record_hover(ident.span, format!("get {}: {gty_str}", ident.name), detail);
+                    self.record_hover_with(ident.span, |this| {
+                        let gty_str = this.format_ty(&info.ty);
+                        let detail = this.format_logic_val_detail(&info.ty, &info.timing);
+                        (format!("get {}: {gty_str}", ident.name), detail)
+                    });
                     return MetaVal::LogicVal(info);
                 }
 
@@ -1663,8 +1545,7 @@ impl Checker<'_> {
         // When used on the LHS of an assignment, ranges within a single bit-select must
         // be pairwise disjoint (e.g., reject `assign x{3:0, 1:0} = ...`).
         if self.logic_ctx.in_assign_lhs && resolved_ranges.len() > 1 {
-            let mut reported_overlap = false;
-            for i in 0..resolved_ranges.len() {
+            'overlap: for i in 0..resolved_ranges.len() {
                 for j in (i + 1)..resolved_ranges.len() {
                     let (hi1, lo1) = &resolved_ranges[i];
                     let (hi2, lo2) = &resolved_ranges[j];
@@ -1672,25 +1553,21 @@ impl Checker<'_> {
                     match self.solver.check_validity(&disjoint) {
                         Validity::Valid => {}
                         Validity::Invalid => {
-                            if !reported_overlap {
-                                self.emit_error_with_counterexample(
-                                    "multi_assignment",
-                                    span,
-                                    "Bit-select assignment target contains overlapping bit ranges.",
-                                    &disjoint,
-                                );
-                                reported_overlap = true;
-                            }
+                            self.emit_error_with_counterexample(
+                                "multi_assignment",
+                                span,
+                                "Bit-select assignment target contains overlapping bit ranges.",
+                                &disjoint,
+                            );
+                            break 'overlap;
                         }
                         Validity::Unknown => {
-                            if !reported_overlap {
-                                self.emit_error(
-                                    "solver_unknown",
-                                    span,
-                                    "Z3 could not prove that bit-select assignment ranges are disjoint.",
-                                );
-                                reported_overlap = true;
-                            }
+                            self.emit_error(
+                                "solver_unknown",
+                                span,
+                                "Z3 could not prove that bit-select assignment ranges are disjoint.",
+                            );
+                            break 'overlap;
                         }
                     }
                 }
@@ -2530,6 +2407,7 @@ impl Checker<'_> {
                             inclusive,
                         })
                     }
+                    (MetaVal::Void, MetaVal::Void) => MetaVal::Void,
                     (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
                     (a, c) => {
                         self.emit_error(
@@ -2640,16 +2518,15 @@ impl Checker<'_> {
             }
         }
 
-        if !arms.is_empty() {
-            self.check_case_exhaustiveness(&scrutinee.ty, &case_state, span);
+        if arms.is_empty() {
+            self.emit_error("empty_case", span, "`case` expression must have at least one arm.");
+            return MetaVal::Invalid;
         }
+        self.check_case_exhaustiveness(&scrutinee.ty, &case_state, span);
 
         match acc_ty {
             Some(ty) => MetaVal::LogicVal(LogicValInfo::rvalue(ty, acc_timing).with_tags(tag_only)),
-            None => {
-                self.emit_error("empty_case", span, "`case` expression must have at least one arm.");
-                MetaVal::Invalid
-            }
+            None => MetaVal::Invalid,
         }
     }
 
@@ -2685,13 +2562,17 @@ impl Checker<'_> {
                 None
             }
             CasePattern::Expr(Expr::BitString { value, span }) if value.contains('?') => {
-                let Some(LogicTy::Bits(w) | LogicTy::Int(w)) = scrutinee_ty else {
-                    self.emit_error(
-                        "invalid_case_mask",
-                        *span,
-                        "Masked patterns require Bits or Int.",
-                    );
-                    return None;
+                let w = match scrutinee_ty {
+                    Some(LogicTy::Bits(w) | LogicTy::Int(w)) => w,
+                    None | Some(LogicTy::Invalid) => return None,
+                    Some(_) => {
+                        self.emit_error(
+                            "invalid_case_mask",
+                            *span,
+                            "Masked patterns require Bits or Int.",
+                        );
+                        return None;
+                    }
                 };
                 if value.len() > 128 || !value.bytes().all(|c| matches!(c, b'0' | b'1' | b'?')) {
                     self.emit_error(
@@ -2701,12 +2582,14 @@ impl Checker<'_> {
                     );
                     return None;
                 }
-                self.require_valid(
+                if !self.require_valid(
                     &w.eq(&self.ctx.int_val(value.len() as i64)),
                     *span,
                     "type_mismatch",
                     || format!("Masked pattern must be `{w}` bits wide."),
-                );
+                ) {
+                    return None;
+                }
                 let (mask, bits) = value.bytes().fold((0u128, 0u128), |(m, b), c| {
                     (
                         (m << 1) | u128::from(c != b'?'),
@@ -3064,16 +2947,18 @@ impl Checker<'_> {
                 if let Some(ds) = variant.def_span {
                     self.record_ref(name.span, ds);
                 }
-                let scrutinee_ty_str = self.format_ty(&scrutinee.ty);
-                let variant_title = match &variant.payload {
-                    Some(pty) => format!(
-                        "{scrutinee_ty_str}.{}({})",
-                        name.name,
-                        self.format_ty(pty)
-                    ),
-                    None => format!("{scrutinee_ty_str}.{}", name.name),
-                };
-                self.record_hover(name.span, variant_title, "match variant pattern");
+                self.record_hover_with(name.span, |this| {
+                    let scrutinee_ty_str = this.format_ty(&scrutinee.ty);
+                    let variant_title = match &variant.payload {
+                        Some(pty) => format!(
+                            "{scrutinee_ty_str}.{}({})",
+                            name.name,
+                            this.format_ty(pty)
+                        ),
+                        None => format!("{scrutinee_ty_str}.{}", name.name),
+                    };
+                    (variant_title, "match variant pattern")
+                });
                 if !covered.insert(name.name.clone()) {
                     self.emit_error(
                         "duplicate_match_arm",
@@ -3303,7 +3188,6 @@ impl Checker<'_> {
                     &fn_scope,
                     LogicMode::Comb,
                     ret_target.as_ref(),
-                    &AssignTracker::new(),
                 )
             },
         );

@@ -5898,3 +5898,987 @@ module Top(clk: Clock(reset: sync)) {
         checked.diagnostics
     );
 }
+
+#[test]
+fn array_map_replays_external_reads_and_preserves_ctrl_path_and_union_tags() {
+    // 1. Combinational loop via captured read in `Array.map`.
+    let comb_loop = check_single(
+        r#"
+module MapCombLoop(t: Timing) {
+  input arr(t): Array(Bits(8), 2);
+  output res(t): Array(Bits(8), 2);
+} {
+  logic out(t): Array(Bits(8), 2);
+  let f = #(input x(t): Bits(8)) -> output y(t): Bits(8) => x | out[0];
+  assign out = arr.map(f);
+  assign res = out;
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_loop).contains(&"combinational_loop"),
+        "expected combinational_loop via Array.map external read, got: {:?}",
+        comb_loop.diagnostics
+    );
+
+    // 2. `comb_read_before_write` via captured read inside `comb`.
+    let comb_rbw = check_single(
+        r#"
+module MapCombRbw(t: Timing) {
+  input arr(t): Array(Bits(8), 2);
+  input d(t): Bits(8);
+  output out(t): Array(Bits(8), 2);
+} {
+  logic tmp(t): Bits(8);
+  let f = #(input x(t): Bits(8)) -> output y(t): Bits(8) => x | tmp;
+  comb {
+    out = arr.map(f);
+    tmp = d;
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&comb_rbw).contains(&"comb_read_before_write"),
+        "expected comb_read_before_write via Array.map external read, got: {:?}",
+        comb_rbw.diagnostics
+    );
+
+    // 3. `unreset_control_register` via captured unreset reg `r`.
+    let unreset_ctrl = check_single(
+        r#"
+@top module MapUnresetCtrl(clk: Clock(reset: sync)) {
+  input arr(Dynamic(clk)): Array(Bits(8), 2);
+  input d(Dynamic(clk)): Bits(8);
+  output y(Dynamic(clk)): Bits(1);
+} {
+  let t = Dynamic(clk);
+  reg r(t): Bits(8);
+  seq clk { r = d; }
+  let f = #(input x(t): Bits(8)) -> output o(t): Bits(8) => x | r;
+  assign y = if (arr.map(f)[0] == 0#8) { 1 } else { 0 };
+}
+"#,
+    );
+    assert!(
+        error_codes(&unreset_ctrl).contains(&"unreset_control_register"),
+        "expected unreset_control_register via Array.map external read, got: {:?}",
+        unreset_ctrl.diagnostics
+    );
+
+    // 4. Clock domain mismatch when calling `arr.map(f)` inside `seq clk_b` where `f` captures `Dynamic(clk_a)`.
+    let cdc_bad = check_single(
+        r#"
+module MapCdc(clk_a: Clock, clk_b: Clock) {
+  input d_a(Dynamic(clk_a)): Bits(8);
+  input arr_b(Dynamic(clk_b)): Array(Bits(8), 2);
+  output reg q_b(Dynamic(clk_b)): Array(Bits(8), 2);
+} {
+  let f = #(input x(Dynamic(clk_b)): Bits(8)) -> output y(Dynamic(clk_b)): Bits(8) => {
+    let _unused = d_a;
+    x
+  };
+  seq clk_b {
+    q_b = arr_b.map(f);
+  }
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&cdc_bad),
+        vec!["clock_domain_mismatch"],
+        "expected only clock_domain_mismatch via Array.map external read, got: {:?}",
+        cdc_bad.diagnostics
+    );
+
+    // 5. No false-positive `unreset_control_register` on `Array(Option(Bits(8)), 2)` with default tag reset.
+    let opt_arr_ok = check_single(
+        r#"
+@top module MapOptionArray(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): Array(Option(Bits(8)), 2);
+  output out(Dynamic(clk)): Array(Bits(1), 2);
+} {
+  reg arr(Dynamic(clk)): Array(Option(Bits(8)), 2);
+  seq clk { arr = d; }
+  assign out = arr.map(#(input x(Dynamic(clk)): Option(Bits(8))) -> output y(Dynamic(clk)): Bits(1) => match x {
+    Valid(_) => 1#1,
+    Invalid => 0#1,
+  });
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&opt_arr_ok),
+        Vec::<&str>::new(),
+        "expected zero errors for Option array map tag match, got: {:?}",
+        opt_arr_ok.diagnostics
+    );
+
+    // 6. No false-positive `unreset_control_register` when mapping a reset struct field alongside an Invalid Option field.
+    let struct_field_ok = check_single(
+        r#"
+struct S {
+  a: Array(Bits(8), 2),
+  b: Option(Bits(8)),
+}
+@top module MapStructField(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): S;
+  output out(Dynamic(clk)): Array(Bits(1), 2);
+} {
+  reg s(Dynamic(clk)): S = .{ a: (0#16).castTo(Array(Bits(8), 2)), b: .Invalid };
+  seq clk { s = d; }
+  assign out = s.a.map(#(input x(Dynamic(clk)): Bits(8)) -> output y(Dynamic(clk)): Bits(1) => if (x == 0#8) { 1 } else { 0 });
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&struct_field_ok),
+        Vec::<&str>::new(),
+        "expected zero errors for struct field array map, got: {:?}",
+        struct_field_ok.diagnostics
+    );
+}
+
+#[test]
+fn wide_uint_to_bits_preserves_const_val_over_i64_max() {
+    let q64 = "?".repeat(64);
+
+    // 1. Masked `case` on `Bits(65)` with `0x10000000000000000.toBits(65)` and disjoint masked pattern + `_`.
+    let case_ok = check_single(&format!(
+        r#"
+module WideCaseOk(t: Timing) {{
+  input x(t): Bits(65);
+  output y(t): Bits(8);
+}} {{
+  comb {{
+    y = case x {{
+      0x10000000000000000.toBits(65) => 1#8,
+      "0{q64}" => 2#8,
+      _ => 3#8,
+    }};
+  }}
+}}
+"#
+    ));
+    assert_eq!(
+        error_codes(&case_ok),
+        Vec::<&str>::new(),
+        "expected zero errors for >63-bit case arm, got: {:?}",
+        case_ok.diagnostics
+    );
+
+    // 2a. Masked `case` overlap with `0x10000000000000000.toBits(65)` and `"1" + 64 '?'`.
+    let case_overlap = check_single(&format!(
+        r#"
+module WideCaseOverlap(t: Timing) {{
+  input x(t): Bits(65);
+  output y(t): Bits(8);
+}} {{
+  comb {{
+    y = case x {{
+      0x10000000000000000.toBits(65) => 1#8,
+      "1{q64}" => 2#8,
+      _ => 3#8,
+    }};
+  }}
+}}
+"#
+    ));
+    assert!(
+        error_codes(&case_overlap).contains(&"overlapping_case_pattern"),
+        "expected overlapping_case_pattern for >63-bit case arm, got: {:?}",
+        case_overlap.diagnostics
+    );
+
+    // 2b. Duplicate `0x10000000000000000.toBits(65)` arms emit `duplicate_case_arm` warning.
+    let case_dup = check_single(
+        r#"
+module WideCaseDup(t: Timing) {
+  input x(t): Bits(65);
+  output y(t): Bits(8);
+} {
+  comb {
+    y = case x {
+      0x10000000000000000.toBits(65) => 1#8,
+      0x10000000000000000.toBits(65) => 2#8,
+      _ => 3#8,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        warning_codes(&case_dup).contains(&"duplicate_case_arm"),
+        "expected duplicate_case_arm warning for >63-bit case arm, got: {:?}",
+        case_dup.diagnostics
+    );
+
+    // 3. Packed reset `.castTo(...)` with >63-bit literal sets tag bit at bit 64.
+    let packed_ok = check_single(
+        r#"
+struct Wide {
+  pad: Bits(64),
+  opt: Option(Bits(1)),
+}
+@top module WidePackedResetOk(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): Wide;
+  output y(Dynamic(clk)): Bits(1);
+} {
+  reg q(Dynamic(clk)): Wide = 0x10000000000000000.toBits(66).castTo(Wide);
+  seq clk { q = d; }
+  assign y = if (q.opt.castTo(Bits(2)) == 0#2) { 1 } else { 0 };
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&packed_ok),
+        Vec::<&str>::new(),
+        "expected zero errors when bit 64 Valid tag is set, got: {:?}",
+        packed_ok.diagnostics
+    );
+
+    let packed_bad = check_single(
+        r#"
+struct Wide {
+  pad: Bits(64),
+  opt: Option(Bits(1)),
+}
+@top module WidePackedResetBad(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): Wide;
+  output y(Dynamic(clk)): Bits(1);
+} {
+  reg q(Dynamic(clk)): Wide = 0x0.toBits(66).castTo(Wide);
+  seq clk { q = d; }
+  assign y = if (q.opt.castTo(Bits(2)) == 0#2) { 1 } else { 0 };
+}
+"#,
+    );
+    assert!(
+        error_codes(&packed_bad).contains(&"unreset_control_register"),
+        "expected unreset_control_register when bit 64 Valid tag is 0, got: {:?}",
+        packed_bad.diagnostics
+    );
+}
+
+#[test]
+fn reduce_control_follows_multi_level_tree_values() {
+    for (len, step, unsafe_control) in [
+        (2, "if a { b } else { seed }", false),
+        (3, "if a { b } else { seed }", true),
+        (3, "if b { a } else { seed }", false),
+        (4, "if b { a } else { seed }", true),
+        (3, "a ^ b", false),
+    ] {
+        let checked = check_single(&format!(
+            r#"
+@top module Reduce(clk: Clock(reset: sync)) {{
+  input flags(Dynamic(clk)): Array(Bits(1), {len});
+  input d(Dynamic(clk));
+  output y(Dynamic(clk));
+}} {{
+  let t = Dynamic(clk);
+  reg seed(t);
+  seq clk {{ seed = d; }}
+  let step = #(input a(t), input b(t)) -> output result(t) => {step};
+  assign y = flags.reduce(step);
+}}"#
+        ));
+        let expected = if unsafe_control {
+            vec!["unreset_control_register"]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            error_codes(&checked),
+            expected,
+            "{len} {step}: {:?}",
+            checked.diagnostics
+        );
+    }
+
+    let symbolic = check_single(
+        r#"
+@top module ReduceSym(n: UInt, clk: Clock(reset: sync)) where n >= 1 {
+  input flags(Dynamic(clk)): Array(Bits(1), n);
+  input d(Dynamic(clk));
+  output y(Dynamic(clk));
+} {
+  let t = Dynamic(clk);
+  reg seed(t);
+  seq clk { seed = d; }
+  let step = #(input a(t), input b(t)) -> output result(t) => if b { a } else { seed };
+  assign y = flags.reduce(step);
+}"#,
+    );
+    assert_eq!(
+        error_codes(&symbolic),
+        vec!["unreset_control_register"],
+        "symbolic n >= 1 reduce branching on b: {:?}",
+        symbolic.diagnostics
+    );
+}
+
+#[test]
+fn invalid_reg_of_constant_does_not_emit_cascading_reset_errors() {
+    let enum_const = check_single(
+        r#"
+enum Mode { A = 0, B = 1 }
+module RegEnumConst(clk: Clock) {
+  output out(Dynamic(clk)): Mode;
+} {
+  assign out = Reg(Mode.A);
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&enum_const),
+        vec!["reg_of_constant"],
+        "expected only reg_of_constant without cascading unreset_state_register, got: {:?}",
+        enum_const.diagnostics
+    );
+
+    let ctrl_const = check_single(
+        r#"
+module RegCtrlConst(clk: Clock) {
+  output y(Dynamic(clk)): Bits(1);
+} {
+  logic x(Dynamic(clk)): Bits(1);
+  assign x = Reg(1#1);
+  assign y = if x { 1 } else { 0 };
+}
+"#,
+    );
+    let codes = error_codes(&ctrl_const);
+    assert!(
+        codes.contains(&"reg_of_constant"),
+        "expected reg_of_constant, got: {:?}",
+        ctrl_const.diagnostics
+    );
+    assert!(
+        !codes.contains(&"unreset_control_register"),
+        "expected no cascading unreset_control_register, got: {:?}",
+        ctrl_const.diagnostics
+    );
+}
+
+#[test]
+fn symbolic_if_else_void_branches_succeed_in_block_and_reject_value_position() {
+    let ok = check_single(
+        r#"
+module M(B: Bool) {
+  output y: Bits(8);
+} {
+  assign y = {
+    if B {
+      let a = 1;
+    } else {
+      let b = 2;
+    }
+    0#8
+  };
+}
+"#,
+    );
+    assert!(
+        error_codes(&ok).is_empty(),
+        "expected zero errors for Void-valued symbolic if/else stmt, got: {:?}",
+        ok.diagnostics
+    );
+
+    let bad = check_single(
+        r#"
+module M(B: Bool) {
+  output y: Bits(8);
+} {
+  assign y = if B {
+    let a = 1;
+  } else {
+    let b = 2;
+  };
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&bad),
+        vec!["type_mismatch"],
+        "expected type_mismatch for Void RHS, got: {:?}",
+        bad.diagnostics
+    );
+    assert!(
+        !bad.diagnostics[0].message.contains("Incompatible"),
+        "expected Void RHS type_mismatch rather than branch kind mismatch, got: {:?}",
+        bad.diagnostics
+    );
+}
+
+#[test]
+fn case_with_non_logic_arms_does_not_emit_spurious_empty_case() {
+    let non_logic = check_single(
+        r#"
+module M {
+  input x: Bits(2);
+  output y: Bits(8);
+} {
+  assign y = case x {
+    _ => 2,
+  };
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&non_logic),
+        vec!["type_mismatch"],
+        "expected only type_mismatch without spurious empty_case, got: {:?}",
+        non_logic.diagnostics
+    );
+
+    let empty = check_single(
+        r#"
+module M {
+  input x: Bits(2);
+  output y: Bits(8);
+} {
+  assign y = case x {};
+}
+"#,
+    );
+    assert!(
+        error_codes(&empty).contains(&"empty_case"),
+        "expected empty_case for empty case expression, got: {:?}",
+        empty.diagnostics
+    );
+}
+
+#[test]
+fn masked_case_patterns_avoid_cascade_invalid_mask_and_cross_width_overlap() {
+    let unknown_scrutinee = check_single(
+        r#"
+module M {
+  output y: Bits(1);
+} {
+  comb {
+    case missing {
+      "1?" => y = 1,
+      _ => y = 0,
+    };
+  }
+}
+"#,
+    );
+    let unknown_codes = error_codes(&unknown_scrutinee);
+    assert!(
+        unknown_codes.contains(&"unknown_identifier"),
+        "expected unknown_identifier, got: {:?}",
+        unknown_scrutinee.diagnostics
+    );
+    assert!(
+        !unknown_codes.contains(&"invalid_case_mask"),
+        "expected no cascade invalid_case_mask, got: {:?}",
+        unknown_scrutinee.diagnostics
+    );
+
+    let bad_width = check_single(
+        r#"
+module M {
+  input x: Bits(4);
+  output y: Bits(4);
+} {
+  assign y = case x {
+    "00?" => 0#4,
+    "100?" => 1#4,
+    _ => 2#4,
+  };
+}
+"#,
+    );
+    let bad_width_codes = error_codes(&bad_width);
+    assert!(
+        bad_width_codes.contains(&"type_mismatch"),
+        "expected type_mismatch for 3-bit mask on 4-bit scrutinee, got: {:?}",
+        bad_width.diagnostics
+    );
+    assert!(
+        !bad_width_codes.contains(&"overlapping_case_pattern"),
+        "expected no false cross-width overlapping_case_pattern, got: {:?}",
+        bad_width.diagnostics
+    );
+}
+
+#[test]
+fn lazy_hover_collection_matches_diagnostics_and_hir_across_expressions() {
+    let src = r#"
+enum Mode { Idle = 0, Run = 3 }
+struct Pair {
+  a: Int(4),
+  b: Int(4),
+  get sum: Int(4) => a + b,
+}
+union Msg { Empty, Val(Int(8)) }
+interface Bus(t: Timing) {
+  input req(t): Int(4);
+  output resp(t): Int(4);
+}
+module Sub(t: Timing) {
+  input d(t): Int(4);
+  output q(t): Int(4);
+  provides bus: Bus(t);
+} {
+  assign q = d;
+  assign bus.resp = bus.req;
+}
+module Top(t: Timing) {
+  input in_a(t): Int(4);
+  input in_b(t): Int(4);
+  input tup(t): Tuple(Int(4), Int(4));
+  input opt(t): Option(Bits(4));
+  output out_bits(t): Int(8);
+  output out_mode(t): Mode;
+  output out_opt(t): Option(Bits(4));
+  output out_sub(t): Int(4);
+} {
+  let w = Pair.width;
+  logic p(t): Pair = Pair.{ a: in_a, b: in_b };
+  logic u(t): Msg = Msg.Val(p.a.zextend(8) + p.sum.zextend(8));
+  logic u_empty(t): Msg = Msg.Empty;
+  mod sub = Sub(t);
+  assign sub.d = tup.0;
+  assign sub.bus.req = in_b;
+  assign out_sub = sub.q + sub.bus.resp;
+  assign out_mode = Mode.Run;
+  assign out_opt = match opt {
+    Valid(v) => Option(Bits(4)).Valid(v),
+    Invalid => Option(Bits(4)).Invalid,
+  };
+  assign out_bits = match u {
+    Empty => 0#w,
+    Val(v) => v,
+  };
+}
+"#;
+    let with_ide = check_single_with_opts(
+        src,
+        &CheckOptions {
+            collect_ide_info: true,
+            ..CheckOptions::default()
+        },
+    );
+    let no_ide = check_single_with_opts(
+        src,
+        &CheckOptions {
+            collect_ide_info: false,
+            ..CheckOptions::default()
+        },
+    );
+
+    assert!(
+        with_ide.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        with_ide.diagnostics
+    );
+    assert_eq!(with_ide.diagnostics, no_ide.diagnostics);
+    assert_eq!(with_ide.hir.resolutions, no_ide.hir.resolutions);
+    assert!(no_ide.hovers.is_empty());
+    assert!(no_ide.references.is_empty());
+    assert!(no_ide.dot_targets.is_empty());
+
+    assert!(!with_ide.hovers.is_empty());
+    for expected_title in [
+        "width: UInt",
+        "a: Int(4)",
+        "get sum: Int(4)",
+        ".0: Int(4)",
+        "input sub.d: Int(4)",
+        "output sub.q: Int(4)",
+        "input bus.req: Int(4)",
+        "output bus.resp: Int(4)",
+        "Mode.Run: Mode",
+        "Msg.Val(Int(8))",
+        "Msg.Empty",
+        "Option.Valid(Bits(4))",
+        "Option(Bits(4)).Invalid",
+    ] {
+        assert!(
+            with_ide.hovers.iter().any(|h| h.title == expected_title),
+            "missing expected hover title `{expected_title}` in {:?}",
+            with_ide.hovers
+        );
+    }
+    assert!(
+        with_ide
+            .hovers
+            .iter()
+            .any(|h| h.detail == "match variant pattern" && h.title.contains("Val(Int(8))")),
+        "missing match variant pattern hover in {:?}",
+        with_ide.hovers
+    );
+}
+
+#[test]
+fn bit_select_overlap_reports_multi_assignment_once() {
+    let checked = check_single(
+        r#"
+module M {
+  output x: Bits(8);
+} {
+  assign x{3:0, 2:0, 1:0, 0:0} = 0#10;
+}
+"#,
+    );
+    let codes = error_codes(&checked);
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "multi_assignment").count(),
+        1,
+        "expected exactly one multi_assignment diagnostic, got: {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn parameterized_struct_and_union_cache_distinguishes_module_symbolic_params() {
+    let struct_checked = check_single(
+        r#"
+struct S(W: UInt) {
+  x: Bits(W),
+}
+
+module M1(N: UInt) where N == 8 {
+  input a: Bits(8);
+  output y: S(N);
+} {
+  assign y = S(N).{ x: a };
+}
+
+module M2(N: UInt) where N == 16 {
+  input a: Bits(16);
+  output y: S(N);
+} {
+  assign y = S(N).{ x: a };
+}
+
+module M3(N: UInt) {
+  input a: S(N);
+  output y: Bits(N);
+} {
+  assign y = a.x;
+}
+
+module M4(N: UInt) {
+  input a: S(N);
+  output y: Bits(N);
+} {
+  assign y = a.x;
+}
+"#,
+    );
+    assert!(
+        error_codes(&struct_checked).is_empty(),
+        "expected zero errors for parameterized struct across modules, got: {:?}",
+        struct_checked.diagnostics
+    );
+
+    let union_checked = check_single(
+        r#"
+union U(W: UInt) {
+  A(Bits(W)),
+  B,
+}
+
+module U1(N: UInt) where N == 8 {
+  input a: Bits(8);
+  output y: U(N);
+} {
+  assign y = U(N).A(a);
+}
+
+module U2(N: UInt) where N == 16 {
+  input a: Bits(16);
+  output y: U(N);
+} {
+  assign y = U(N).A(a);
+}
+
+module U3(N: UInt) {
+  input a: U(N);
+  output y: Bits(N);
+} {
+  comb {
+    y = match a {
+      A(v) => v,
+      B => 0#N,
+    };
+  }
+}
+
+module U4(N: UInt) {
+  input a: U(N);
+  output y: Bits(N);
+} {
+  comb {
+    y = match a {
+      A(v) => v,
+      B => 0#N,
+    };
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&union_checked).is_empty(),
+        "expected zero errors for parameterized union across modules, got: {:?}",
+        union_checked.diagnostics
+    );
+}
+
+#[test]
+fn logic_call_checks_ret_vs_external_conflict_and_avoids_duplicate_multi_assignment() {
+    let ret_vs_ext = check_single(
+        r#"
+module M(t: Timing) {
+  output x(t): Bits(8);
+} {
+  comb {
+    let f = #[x]() -> output r(t): Bits(8) => {
+      x = 1#8;
+      2#8
+    };
+    x = f#();
+  }
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&ret_vs_ext),
+        vec!["multi_assignment"],
+        "expected single multi_assignment when LogicCall return target overlaps external assign, got: {:?}",
+        ret_vs_ext.diagnostics
+    );
+
+    let local_prior = check_single(
+        r#"
+module M(t: Timing) {
+  output y(t): Bits(8);
+} {
+  comb {
+    logic x(t): Bits(8) = 0#8;
+    let f = #[x]() => {
+      x = 1#8;
+    };
+    f#();
+    y = x;
+  }
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&local_prior),
+        vec!["multi_assignment"],
+        "expected single multi_assignment (not duplicate) for LogicCall after local init, got: {:?}",
+        local_prior.diagnostics
+    );
+
+    let outer_prior = check_single(
+        r#"
+module M(t: Timing) {
+  output x(t): Bits(8);
+} {
+  assign x = 0#8;
+  comb {
+    let f = #[x]() => {
+      x = 1#8;
+    };
+    f#();
+  }
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&outer_prior),
+        vec!["multi_assignment"],
+        "expected single multi_assignment (not duplicate) for LogicCall after outer assign, got: {:?}",
+        outer_prior.diagnostics
+    );
+}
+
+#[test]
+fn module_port_and_interface_collide_with_module_parameters() {
+    let uint_param_collision = check_single(
+        r#"
+module M1(N: UInt) where N == 8 {
+  input N: Bits(8);
+  output y: Bits(N);
+} {
+  assign y = 0#8;
+}
+"#,
+    );
+    let m1_codes = error_codes(&uint_param_collision);
+    assert!(
+        m1_codes.contains(&"duplicate_declaration"),
+        "expected duplicate_declaration for port colliding with UInt param, got: {:?}",
+        uint_param_collision.diagnostics
+    );
+    assert!(
+        !m1_codes.contains(&"type_mismatch"),
+        "expected no cascade type_mismatch, got: {:?}",
+        uint_param_collision.diagnostics
+    );
+
+    let timing_param_collision = check_single(
+        r#"
+module M2(t: Timing) {
+  input t(t): Bits(8);
+  output y(t): Bits(8);
+} {
+  assign y = 0#8;
+}
+"#,
+    );
+    let m2_codes = error_codes(&timing_param_collision);
+    assert!(
+        m2_codes.contains(&"duplicate_declaration"),
+        "expected duplicate_declaration for port colliding with Timing param, got: {:?}",
+        timing_param_collision.diagnostics
+    );
+    assert!(
+        !m2_codes.contains(&"type_mismatch"),
+        "expected no cascade type_mismatch, got: {:?}",
+        timing_param_collision.diagnostics
+    );
+
+    let connect_port_ok = check_single(
+        r#"
+module M3() {
+  input connect: Bits(1);
+  output y: Bits(1);
+} {
+  assign y = connect;
+}
+"#,
+    );
+    assert!(
+        error_codes(&connect_port_ok).is_empty(),
+        "port named `connect` should be allowed, got: {:?}",
+        connect_port_ok.diagnostics
+    );
+
+    let clock_port_collision = check_single(
+        r#"
+module M4(clk: Clock) {
+  input clk(Dynamic(clk)): Bits(1);
+  output y(Dynamic(clk)): Bits(1);
+} {
+  assign y = 0;
+}
+"#,
+    );
+    assert!(
+        error_codes(&clock_port_collision).contains(&"clock_port_collision"),
+        "expected clock_port_collision to be preserved, got: {:?}",
+        clock_port_collision.diagnostics
+    );
+
+    let interface_clock_param_collision = check_single(
+        r#"
+interface Bus {
+  req: Bits(1);
+  output resp: Bits(1);
+}
+module M5(clk: Clock) {
+  provides clk: Bus;
+} {
+  assign clk.resp = clk.req;
+}
+"#,
+    );
+    let m5_codes = error_codes(&interface_clock_param_collision);
+    assert!(
+        m5_codes.contains(&"duplicate_declaration"),
+        "expected duplicate_declaration for interface colliding with Clock param, got: {:?}",
+        interface_clock_param_collision.diagnostics
+    );
+    assert!(
+        !m5_codes.contains(&"clock_port_collision"),
+        "expected duplicate_declaration rather than clock_port_collision, got: {:?}",
+        interface_clock_param_collision.diagnostics
+    );
+}
+
+#[test]
+fn comb_cycle_analysis_handles_repeated_reads_in_nested_if_and_for_and_feedthrough() {
+    let acyclic = check_single(
+        r#"
+module AcyclicFor(t: Timing, cond: Bool) {
+  input seed(t): Int(8);
+  output stage(t): Array(Int(8), 4);
+} {
+  comb {
+    stage[0] = seed;
+    for i in 1..4 {
+      if cond {
+        stage[i] = stage[i - 1] + stage[i - 1] + stage[i - 1];
+      } else {
+        stage[i] = stage[i - 1] - stage[i - 1];
+      }
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&acyclic).is_empty(),
+        "expected zero errors for acyclic repeated-read loop, got: {:?}",
+        acyclic.diagnostics
+    );
+
+    let cyclic = check_single(
+        r#"
+module CyclicFor(t: Timing) {
+  input en(t): Bits(1);
+  output stage(t): Array(Int(8), 4);
+} {
+  comb {
+    for i in 0..4 {
+      if en {
+        if i == 0 {
+          stage[i] = stage[3] + stage[3];
+        } else {
+          stage[i] = stage[i - 1] + stage[i - 1];
+        }
+      } else {
+        stage[i] = stage[i];
+      }
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&cyclic).contains(&"combinational_loop"),
+        "expected combinational_loop for cyclic repeated-read loop, got: {:?}",
+        cyclic.diagnostics
+    );
+
+    let feedthrough = check_single(
+        r#"
+module SubFeed(t: Timing) {
+  input a(t): Int(8);
+  output b(t): Int(8);
+} {
+  assign b = a + a + a;
+}
+
+module TopFeed(t: Timing) {
+  output y(t): Int(8);
+} {
+  mod s = SubFeed(t);
+  assign s.a = s.b + s.b;
+  assign y = s.b;
+}
+"#,
+    );
+    assert!(
+        error_codes(&feedthrough).contains(&"combinational_loop"),
+        "expected combinational_loop for submodule feedthrough loop, got: {:?}",
+        feedthrough.diagnostics
+    );
+}

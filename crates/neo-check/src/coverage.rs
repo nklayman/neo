@@ -23,7 +23,7 @@ impl Checker<'_> {
             return None;
         }
         let mut scoped = AssignTracker::new();
-        for writer in tracker.assigned_paths().iter().filter(|w| &w.root == root) {
+        for writer in tracker.paths_for_root(root) {
             let mut path = writer.clone();
             path.bound_vars
                 .retain(|v| !self.active_loop_vars.contains(v));
@@ -120,9 +120,10 @@ impl Checker<'_> {
     /// covering as many distinct locations as the destination is surjective.
     /// This avoids quantified nonlinear arithmetic for flat[i * n + j].
     fn loop_fills_target(&self, ty: &LogicTy, root: &AssignRoot, tracker: &AssignTracker) -> bool {
-        let mut paths = tracker.assigned_paths().iter().filter(|p| &p.root == root);
-        let Some(p) = paths.next() else { return false };
-        if paths.next().is_some() || p.bound_vars.is_empty() {
+        let [p] = tracker.paths_for_root(root) else {
+            return false;
+        };
+        if p.bound_vars.is_empty() {
             return false;
         }
         let Some(guard) = &p.guard else { return false };

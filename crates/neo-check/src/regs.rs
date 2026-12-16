@@ -385,7 +385,7 @@ impl Checker<'_> {
             if self.ctx.is_cancelled() {
                 break;
             }
-            if !visited.insert(trace.clone()) {
+            if visited.contains(&trace) {
                 continue;
             }
             let Trace {
@@ -486,6 +486,8 @@ impl Checker<'_> {
                     }
                 }
             }
+            // Mark visited after borrowing `trace` (no outer-loop early continues above).
+            visited.insert(trace);
         }
     }
 }

@@ -609,6 +609,25 @@ impl Checker<'_> {
                     );
                     continue;
                 }
+                let is_clock_port_collision = matches!(io, ModuleIo::Port { .. })
+                    && clock_port_names.contains_key(&io_ident.name);
+                if !is_clock_port_collision
+                    && let Some(prev) = mod_scope.get_local(&io_ident.name)
+                    && let Some(prev_span) = prev.def_span
+                {
+                    this.diagnostics.push(
+                        Diagnostic::error(
+                            "duplicate_declaration",
+                            io_ident.span,
+                            format!(
+                                "Port or interface `{}` collides with parameter `{}` on module `{}`.",
+                                io_ident.name, io_ident.name, decl.name.name
+                            ),
+                        )
+                        .with_related(prev_span, "first declared here"),
+                    );
+                    continue;
+                }
                 seen_io.insert(io_ident.name.clone(), io_ident.span);
 
                 match io {
@@ -1625,7 +1644,7 @@ impl Checker<'_> {
             );
             return None;
         }
-        let cache_key = format!("{}:{args:?}", decl_id.0);
+        let cache_key = (decl_id, args.to_vec());
         if let Some(cached) = self.struct_fields_cache.get(&cache_key) {
             return Some(cached.clone());
         }
@@ -1680,7 +1699,7 @@ impl Checker<'_> {
             );
             return None;
         }
-        let cache_key = format!("{}:{args:?}", decl_id.0);
+        let cache_key = (decl_id, args.to_vec());
         if let Some(cached) = self.union_variants_cache.get(&cache_key) {
             return Some(cached.clone());
         }
@@ -2010,26 +2029,24 @@ impl Checker<'_> {
             },
 
             Stmt::Comb { body, .. } => {
-                let outer = self.mod_ctx.assigns.take().unwrap_or_default();
+                let mut outer = self.mod_ctx.assigns.take().unwrap_or_default();
                 let (block_assigns, _) =
                     self.with_logic_block_ctx(crate::context::LogicBlockCtx::for_comb(), |this| {
-                        this.check_logic_block_expr(body, scope, LogicMode::Comb, None, &outer)
+                        this.check_logic_block_expr(body, scope, LogicMode::Comb, None)
                     });
-                let mut merged = outer;
-                self.merge_block_assigns(&block_assigns, body.span(), &mut merged);
-                self.mod_ctx.assigns = Some(merged);
+                self.merge_block_assigns(&block_assigns, body.span(), &mut outer);
+                self.mod_ctx.assigns = Some(outer);
             }
 
             Stmt::Seq { clock, body, .. } => {
                 let seq_clock = self.expect_clock_arg(clock, scope);
-                let outer = self.mod_ctx.assigns.take().unwrap_or_default();
+                let mut outer = self.mod_ctx.assigns.take().unwrap_or_default();
                 let (block_assigns, _) = self.with_logic_block_ctx(
                     crate::context::LogicBlockCtx::for_seq(seq_clock),
-                    |this| this.check_logic_block_expr(body, scope, LogicMode::Seq, None, &outer),
+                    |this| this.check_logic_block_expr(body, scope, LogicMode::Seq, None),
                 );
-                let mut merged = outer;
-                self.merge_block_assigns(&block_assigns, body.span(), &mut merged);
-                self.mod_ctx.assigns = Some(merged);
+                self.merge_block_assigns(&block_assigns, body.span(), &mut outer);
+                self.mod_ctx.assigns = Some(outer);
             }
 
             Stmt::ModInst { name, expr, .. } => {
@@ -2292,7 +2309,7 @@ impl Checker<'_> {
                 span,
                 ..
             } => {
-                self.check_module_if(cond, then_branch, else_branch.as_deref(), *span, &mut child);
+                self.check_module_if(cond, then_branch, else_branch.as_deref(), *span, &child);
             }
             other => {
                 self.emit_error(
@@ -2316,13 +2333,14 @@ impl Checker<'_> {
         }
     }
 
-    fn check_module_if(
+    fn check_compile_time_if(
         &mut self,
         cond: &Expr,
         then_branch: &Expr,
         else_branch: Option<&Expr>,
-        _span: Span,
-        scope: &mut Scope,
+        scope: &Scope,
+        err_prefix: &str,
+        mut check_branch: impl FnMut(&mut Self, &Expr),
     ) {
         let cond_bool = match self.eval_expr(cond, scope, None) {
             MetaVal::Bool(b) => b,
@@ -2331,30 +2349,45 @@ impl Checker<'_> {
                 self.emit_error(
                     "type_mismatch",
                     cond.span(),
-                    format!(
-                        "Module-level `if` condition must be a compile-time `Bool`, got `{}`.",
-                        other.kind_name()
-                    ),
+                    format!("{err_prefix}, got `{}`.", other.kind_name()),
                 );
                 return;
             }
         };
         if let Some(v) = cond_bool.as_bool() {
             if v {
-                self.check_module_branch_expr(then_branch, scope);
+                check_branch(self, then_branch);
             } else if let Some(eb) = else_branch {
-                self.check_module_branch_expr(eb, scope);
+                check_branch(self, eb);
             }
             return;
         }
         self.with_path_guard(cond_bool.clone(), |this| {
-            this.check_module_branch_expr(then_branch, scope);
+            check_branch(this, then_branch);
         });
         if let Some(eb) = else_branch {
             self.with_path_guard(cond_bool.not(), |this| {
-                this.check_module_branch_expr(eb, scope);
+                check_branch(this, eb);
             });
         }
+    }
+
+    fn check_module_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        _span: Span,
+        scope: &Scope,
+    ) {
+        self.check_compile_time_if(
+            cond,
+            then_branch,
+            else_branch,
+            scope,
+            "Module-level `if` condition must be a compile-time `Bool`",
+            |this, branch| this.check_module_branch_expr(branch, scope),
+        );
     }
 
     fn collect_loop_inner_vars(
@@ -2457,21 +2490,16 @@ impl Checker<'_> {
         });
     }
 
-    fn check_module_for(
+    fn with_for_loop_scope<R>(
         &mut self,
         var: &Ident,
         iter: &Expr,
-        body: &BlockExpr,
         span: Span,
         scope: &Scope,
-    ) {
-        let Some((i1, iter_guard)) = self.eval_for_range_header(var, iter, scope) else {
-            return;
-        };
-        let outer_assigns = self.mod_ctx.assigns.take().unwrap_or_default();
-        self.mod_ctx.assigns = Some(AssignTracker::new());
-
-        let (mut loop_assigns, loop_clog2_args) = self.with_solver_scope(|this| {
+        body_fn: impl FnOnce(&mut Self, &mut Scope) -> (AssignTracker, R),
+    ) -> Option<ForLoopScopeResult<R>> {
+        let (i1, iter_guard) = self.eval_for_range_header(var, iter, scope)?;
+        let (assigns, extra, clog2_args) = self.with_solver_scope(|this| {
             let clog2_start = this.seen_clog2_args.len();
             this.solver.assert(&iter_guard);
             this.active_path_guards.push(iter_guard);
@@ -2484,10 +2512,38 @@ impl Checker<'_> {
             let mut child = scope.child();
             child.insert(var.name.clone(), MetaVal::UInt(i1.clone()), Some(var.span));
 
+            let (tracker, extra) = body_fn(this, &mut child);
+
+            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
+            this.active_loop_vars.pop();
+            this.active_path_guards.pop();
+            (tracker, extra, clog2_args)
+        });
+        self.check_loop_self_conflicts(&var.name, &i1, &assigns, &clog2_args, span);
+        Some(ForLoopScopeResult {
+            iter_var: i1,
+            assigns,
+            clog2_args,
+            extra,
+        })
+    }
+
+    fn check_module_for(
+        &mut self,
+        var: &Ident,
+        iter: &Expr,
+        body: &BlockExpr,
+        span: Span,
+        scope: &Scope,
+    ) {
+        let Some(res) = self.with_for_loop_scope(var, iter, span, scope, |this, child| {
+            let outer_assigns = this.mod_ctx.assigns.take().unwrap_or_default();
+            this.mod_ctx.assigns = Some(AssignTracker::new());
+
             let sinks_start = this.mod_ctx.sinks.len();
             let roots_start = this.mod_ctx.local_roots.len();
 
-            this.check_module_block_body(body, &mut child);
+            this.check_module_block_body(body, child);
 
             let local_sinks = this.mod_ctx.sinks.split_off(sinks_start);
             let local_roots: HashSet<AssignRoot> = this
@@ -2499,19 +2555,13 @@ impl Checker<'_> {
             let mut tracker = this.mod_ctx.assigns.take().unwrap_or_default();
             this.check_sinks_driven(local_sinks, &tracker);
             tracker.remove_roots(&local_roots);
+            (tracker, outer_assigns)
+        }) else {
+            return;
+        };
 
-            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
-            this.active_loop_vars.pop();
-            this.active_path_guards.pop();
-            (tracker, clog2_args)
-        });
-
-        self.check_loop_self_conflicts(&var.name, &i1, &loop_assigns, &loop_clog2_args, span);
-
-        let mut merged = outer_assigns;
-        self.merge_block_assigns(&loop_assigns, span, &mut merged);
-        // Clear so compiler knows it's consumed
-        let _ = &mut loop_assigns;
+        let mut merged = res.extra;
+        self.merge_block_assigns(&res.assigns, span, &mut merged);
         self.mod_ctx.assigns = Some(merged);
     }
 
@@ -2860,37 +2910,14 @@ impl Checker<'_> {
         scope: &Scope,
         tracker: &mut AssignTracker,
     ) {
-        let cond_bool = match self.eval_expr(cond, scope, None) {
-            MetaVal::Bool(b) => b,
-            MetaVal::Invalid => return,
-            other => {
-                self.emit_error(
-                    "type_mismatch",
-                    cond.span(),
-                    format!(
-                        "`if` inside an `assign` block requires a compile-time `Bool`, got `{}`.",
-                        other.kind_name()
-                    ),
-                );
-                return;
-            }
-        };
-        if let Some(v) = cond_bool.as_bool() {
-            if v {
-                self.check_assign_branch_expr(then_branch, scope, tracker);
-            } else if let Some(eb) = else_branch {
-                self.check_assign_branch_expr(eb, scope, tracker);
-            }
-            return;
-        }
-        self.with_path_guard(cond_bool.clone(), |this| {
-            this.check_assign_branch_expr(then_branch, scope, tracker);
-        });
-        if let Some(eb) = else_branch {
-            self.with_path_guard(cond_bool.not(), |this| {
-                this.check_assign_branch_expr(eb, scope, tracker);
-            });
-        }
+        self.check_compile_time_if(
+            cond,
+            then_branch,
+            else_branch,
+            scope,
+            "`if` inside an `assign` block requires a compile-time `Bool`",
+            |this, branch| this.check_assign_branch_expr(branch, scope, tracker),
+        );
     }
 
     fn check_assign_for(
@@ -2902,45 +2929,27 @@ impl Checker<'_> {
         scope: &Scope,
         outer_tracker: &mut AssignTracker,
     ) {
-        let Some((i1, iter_guard)) = self.eval_for_range_header(var, iter, scope) else {
+        let Some(res) = self.with_for_loop_scope(var, iter, span, scope, |this, child| {
+            let mut local_tracker = AssignTracker::new();
+            this.check_assign_block(body, child, &mut local_tracker);
+            (local_tracker, ())
+        }) else {
             return;
         };
-        let (loop_assigns, loop_clog2_args) = self.with_solver_scope(|this| {
-            let clog2_start = this.seen_clog2_args.len();
-            this.solver.assert(&iter_guard);
-            this.active_path_guards.push(iter_guard);
-            this.active_loop_vars.push(i1.clone());
-            this.active_symbolic_params.push(SymbolicVar::Int {
-                name: var.name.clone(),
-                expr: i1.clone(),
-            });
-
-            let mut child = scope.child();
-            child.insert(var.name.clone(), MetaVal::UInt(i1.clone()), Some(var.span));
-            let mut local_tracker = AssignTracker::new();
-            this.check_assign_block(body, &mut child, &mut local_tracker);
-
-            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
-            this.active_loop_vars.pop();
-            this.active_path_guards.pop();
-            (local_tracker, clog2_args)
-        });
-
-        self.check_loop_self_conflicts(&var.name, &i1, &loop_assigns, &loop_clog2_args, span);
-        self.merge_block_assigns(&loop_assigns, span, outer_tracker);
+        self.merge_block_assigns(&res.assigns, span, outer_tracker);
     }
 
-    fn record_module_assign(
+    fn report_assign_outcome(
         &mut self,
-        path: AssignPath,
+        outcome: AssignOutcome,
+        path: &AssignPath,
+        tracker: &AssignTracker,
         span: Span,
-        tracker: &mut AssignTracker,
     ) {
-        let path = self.stamp_path(&path);
-        match tracker.record(path.clone(), &self.solver) {
+        match outcome {
             AssignOutcome::Ok => {}
             AssignOutcome::Conflict => {
-                let cond = tracker.conflict_condition(&path, &self.solver);
+                let cond = tracker.conflict_condition(path, &self.solver);
                 self.emit_error_with_opt_counterexample(
                     "multi_assignment",
                     span,
@@ -2964,6 +2973,17 @@ impl Checker<'_> {
         }
     }
 
+    fn record_module_assign(
+        &mut self,
+        path: AssignPath,
+        span: Span,
+        tracker: &mut AssignTracker,
+    ) {
+        let path = self.stamp_path(&path);
+        let outcome = tracker.record(path.clone(), &self.solver);
+        self.report_assign_outcome(outcome, &path, tracker, span);
+    }
+
     fn merge_block_assigns(
         &mut self,
         block_assigns: &AssignTracker,
@@ -2973,31 +2993,8 @@ impl Checker<'_> {
         // Check each path written by this block against prior module-level assignments (`outer`)
         // without flagging mutually-exclusive branch paths from the same block against each other.
         for path in block_assigns.assigned_paths() {
-            match outer.check_conflict(path, &self.solver) {
-                AssignOutcome::Ok => {}
-                AssignOutcome::Conflict => {
-                    let cond = outer.conflict_condition(path, &self.solver);
-                    self.emit_error_with_opt_counterexample(
-                        "multi_assignment",
-                        span,
-                        format!(
-                            "Signal `{}` may have already been assigned.",
-                            path.display_name()
-                        ),
-                        cond.as_ref(),
-                    );
-                }
-                AssignOutcome::SolverUnknown => {
-                    self.emit_error(
-                        "solver_unknown",
-                        span,
-                        format!(
-                            "Z3 solver could not prove `{}` is disjoint from prior assignments.",
-                            path.display_name()
-                        ),
-                    );
-                }
-            }
+            let outcome = outer.check_conflict(path, &self.solver);
+            self.report_assign_outcome(outcome, path, outer, span);
         }
         for path in block_assigns.assigned_paths() {
             outer.insert_unchecked(path.clone(), &self.solver);
@@ -3036,14 +3033,41 @@ impl Checker<'_> {
         }
     }
 
-    pub(crate) fn record_comb_dep(&mut self, dst: AssignPath, mut srcs: Vec<AssignPath>, span: Span) {
-        for gr in &self.logic_ctx.active_guard_reads {
-            srcs.extend(gr.iter().cloned());
+    pub(crate) fn record_comb_dep(&mut self, dst: AssignPath, srcs: Vec<AssignPath>, span: Span) {
+        let has_guards = self
+            .logic_ctx
+            .active_guard_reads
+            .iter()
+            .any(|gr| !gr.is_empty());
+        if srcs.is_empty() && !has_guards {
+            return;
         }
-        if !srcs.is_empty() {
-            let dst = self.stamp_path(&dst);
-            let srcs = srcs.into_iter().map(|s| self.stamp_path(&s)).collect();
-            self.mod_ctx.comb_edges.push(ModuleCombEdge { dst, srcs, span });
+        let guard = self.current_path_guard();
+        let loop_vars = &self.active_loop_vars;
+        let stamp = |p: &AssignPath| {
+            if guard.is_none() && loop_vars.is_empty() {
+                p.clone()
+            } else {
+                p.with_context(guard.as_ref(), loop_vars)
+            }
+        };
+        let mut seen: HashSet<&AssignPath> = HashSet::new();
+        let mut deduped: Vec<AssignPath> = Vec::new();
+        for s in srcs
+            .iter()
+            .chain(self.logic_ctx.active_guard_reads.iter().flatten())
+        {
+            if seen.insert(s) {
+                deduped.push(stamp(s));
+            }
+        }
+        if !deduped.is_empty() {
+            let dst = stamp(&dst);
+            self.mod_ctx.comb_edges.push(ModuleCombEdge {
+                dst,
+                srcs: deduped,
+                span,
+            });
         }
     }
 
@@ -3077,6 +3101,15 @@ impl Checker<'_> {
                     continue;
                 };
                 for &j in cand_dsts {
+                    if let Some((_, existing_rel)) = adj[i].iter().find(|(v, _)| *v == j) {
+                        match existing_rel {
+                            None => continue,
+                            Some(rels) if rels.iter().all(|&(lt, eq, gt)| lt && eq && gt) => {
+                                continue;
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     let shared_len = edge
                         .dst
                         .bound_vars
@@ -3482,6 +3515,27 @@ impl Checker<'_> {
         }
     }
 
+    fn with_expr_depth(
+        &mut self,
+        span: Span,
+        f: impl FnOnce(&mut Self) -> AssignTracker,
+    ) -> AssignTracker {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.emit_error(
+                "max_expression_depth_exceeded",
+                span,
+                format!(
+                    "Expression nesting depth exceeded maximum limit of {MAX_EXPR_DEPTH}."
+                ),
+            );
+            return AssignTracker::new();
+        }
+        self.expr_depth += 1;
+        let res = f(self);
+        self.expr_depth -= 1;
+        res
+    }
+
     /// Recursively checks expressions inside `comb` / `seq` blocks and returns the set of
     /// assigned targets produced by this expression.
     pub(crate) fn check_logic_block_expr(
@@ -3490,22 +3544,10 @@ impl Checker<'_> {
         scope: &Scope,
         mode: LogicMode,
         ret: Option<&LogicValInfo>,
-        outer_assigns: &AssignTracker,
     ) -> AssignTracker {
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.emit_error(
-                "max_expression_depth_exceeded",
-                expr.span(),
-                format!(
-                    "Expression nesting depth exceeded maximum limit of {MAX_EXPR_DEPTH}."
-                ),
-            );
-            return AssignTracker::new();
-        }
-        self.expr_depth += 1;
-        let res = self.check_logic_block_expr_inner(expr, scope, mode, ret, outer_assigns);
-        self.expr_depth -= 1;
-        res
+        self.with_expr_depth(expr.span(), |this| {
+            this.check_logic_block_expr_inner(expr, scope, mode, ret)
+        })
     }
 
     fn check_logic_block_expr_inner(
@@ -3514,7 +3556,6 @@ impl Checker<'_> {
         scope: &Scope,
         mode: LogicMode,
         ret: Option<&LogicValInfo>,
-        outer_assigns: &AssignTracker,
     ) -> AssignTracker {
         if let Some((kind, args, span)) = expr.property_call() {
             if mode != LogicMode::Seq || ret.is_some() {
@@ -3608,15 +3649,13 @@ impl Checker<'_> {
             path.span = Some(name);
             target.ty = (**elem).clone();
             return self.with_guard(Some((addr.timing, args[0].span())), None, |this| {
-                this.check_logic_block_expr(&args[1], scope, mode, Some(&target), outer_assigns)
+                this.check_logic_block_expr(&args[1], scope, mode, Some(&target))
             });
         }
         match expr {
             Expr::Error(_) => AssignTracker::new(),
 
-            Expr::Paren { expr, .. } => {
-                self.check_logic_block_expr(expr, scope, mode, ret, outer_assigns)
-            }
+            Expr::Paren { expr, .. } => self.check_logic_block_expr(expr, scope, mode, ret),
 
             Expr::Assign { lhs, rhs, span } => {
                 if ret.is_some() {
@@ -3696,140 +3735,10 @@ impl Checker<'_> {
                 if let Some(ref mut p) = target.assign_path {
                     p.span = Some(lhs.span());
                 }
-                self.check_logic_block_expr(rhs, scope, mode, Some(&target), outer_assigns)
+                self.check_logic_block_expr(rhs, scope, mode, Some(&target))
             }
 
-            Expr::Block(block) => {
-                let mut child = scope.child();
-                let mut block_tracker = AssignTracker::new();
-                let mut combined_prior = outer_assigns.clone();
-                let mut local_ids = Vec::new();
-                let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
-
-                for stmt in &block.stmts {
-                    match stmt {
-                        Stmt::RegDecl { span, .. } => {
-                            self.emit_error(
-                                "reg_in_block",
-                                *span,
-                                "Registers are declared at module level (`reg x(t + 1): T;`), not inside a block.",
-                            );
-                        }
-                        Stmt::Comb { span, .. }
-                        | Stmt::Seq { span, .. }
-                        | Stmt::Assign { span, .. } => {
-                            self.emit_error(
-                                "nested_logic_block",
-                                *span,
-                                "Logic blocks (`assign`, `comb`, `seq`) cannot be nested.",
-                            );
-                        }
-                        Stmt::ModInst { span, .. } => {
-                            self.emit_error(
-                                "invalid_statement",
-                                *span,
-                                "Module instantiation is not allowed inside a `comb`/`seq` block.",
-                            );
-                        }
-                        Stmt::Let { name, expr, .. } => {
-                            let v = self.eval_let_binding(expr, name, &child);
-                            if let MetaVal::Timing(ref tv) = v {
-                                self.record_trigger_name(tv, &name.name);
-                            }
-                            self.record_meta_val_hover(name.span, &name.name, &v);
-                            self.record_type_inlay_hint(name.span, &v);
-                            self.record_dot_target(name.span, &v);
-                            child.insert(name.name.clone(), v, Some(name.span));
-                        }
-                        Stmt::LogicDecl {
-                            name,
-                            timing,
-                            ty,
-                            init,
-                            span,
-                        } => {
-                            // Q9: local `logic` inside `seq` is a combinational wire.
-                            if let Some((sid, lty)) = self.check_logic_decl_stmt(
-                                name,
-                                timing,
-                                ty.as_ref(),
-                                init.as_ref(),
-                                *span,
-                                &mut child,
-                                &mut block_tracker,
-                                mode == LogicMode::Seq,
-                            ) {
-                                local_ids.push(sid);
-                                if init.is_some() {
-                                    let sig_path =
-                                        self.stamp_path(&AssignPath::signal(sid, name.name.clone()));
-                                    combined_prior.insert_unchecked(sig_path, &self.solver);
-                                } else {
-                                    uninit_locals.push((name.name.clone(), lty, sid, name.span));
-                                }
-                            }
-                        }
-                        Stmt::For {
-                            var,
-                            iter,
-                            body,
-                            span,
-                        } => {
-                            let loop_assigns = self.check_logic_for(
-                                var,
-                                iter,
-                                body,
-                                *span,
-                                &child,
-                                mode,
-                                &combined_prior,
-                            );
-                            self.merge_block_assigns(&loop_assigns, *span, &mut block_tracker);
-                            for path in loop_assigns.assigned_paths() {
-                                combined_prior.insert_unchecked(path.clone(), &self.solver);
-                            }
-                        }
-                        Stmt::ExprStmt { expr, span } => {
-                            let stmt_assigns = self.check_logic_block_expr(
-                                expr,
-                                &child,
-                                mode,
-                                None,
-                                &combined_prior,
-                            );
-                            self.merge_block_assigns(&stmt_assigns, *span, &mut block_tracker);
-                            for path in stmt_assigns.assigned_paths() {
-                                combined_prior.insert_unchecked(path.clone(), &self.solver);
-                            }
-                        }
-                    }
-                }
-
-                if let Some(ref tail) = block.tail {
-                    let tail_assigns =
-                        self.check_logic_block_expr(tail, &child, mode, ret, &combined_prior);
-                    self.merge_block_assigns(&tail_assigns, tail.span(), &mut block_tracker);
-                }
-
-                for (lname, lty, sid, lspan) in uninit_locals {
-                    let root = AssignRoot::Signal {
-                        id: sid,
-                        name: lname.clone(),
-                    };
-                    self.require_coverage(&lty, root, &block_tracker, lspan, "undriven_logic");
-                }
-
-                for sid in local_ids {
-                    block_tracker.remove_signal_root(sid);
-                    if let Some(ref mut reads) = self.logic_ctx.active_comb_reads {
-                        reads.written.remove_signal_root(sid);
-                        reads.read_before_write.retain(|p| {
-                            !matches!(p.root, AssignRoot::Signal { id, .. } if id == sid)
-                        });
-                    }
-                }
-                block_tracker
-            }
+            Expr::Block(block) => self.check_logic_block(block, scope, mode, ret),
 
             Expr::If {
                 cond,
@@ -3842,19 +3751,11 @@ impl Checker<'_> {
                 let (guard_timing, guard_reads, symbolic_bool_cond) =
                     match self.resolve_if_condition(cond, scope, true) {
                         crate::expr::ResolvedIfCond::ConstBool(true) => {
-                            return self.check_logic_block_expr(
-                                then_branch,
-                                scope,
-                                mode,
-                                ret,
-                                outer_assigns,
-                            );
+                            return self.check_logic_block_expr(then_branch, scope, mode, ret);
                         }
                         crate::expr::ResolvedIfCond::ConstBool(false) => {
                             return match else_branch {
-                                Some(eb) => {
-                                    self.check_logic_block_expr(eb, scope, mode, ret, outer_assigns)
-                                }
+                                Some(eb) => self.check_logic_block_expr(eb, scope, mode, ret),
                                 None => AssignTracker::new(),
                             };
                         }
@@ -3872,16 +3773,10 @@ impl Checker<'_> {
                     }
                     let then_assigns = if let Some(ref b) = symbolic_bool_cond {
                         this.with_path_guard(b.clone(), |this| {
-                            this.check_logic_block_expr(
-                                then_branch,
-                                scope,
-                                mode,
-                                ret,
-                                outer_assigns,
-                            )
+                            this.check_logic_block_expr(then_branch, scope, mode, ret)
                         })
                     } else {
-                        this.check_logic_block_expr(then_branch, scope, mode, ret, outer_assigns)
+                        this.check_logic_block_expr(then_branch, scope, mode, ret)
                     };
                     let then_reads = this.logic_ctx.active_comb_reads.take();
 
@@ -3891,10 +3786,10 @@ impl Checker<'_> {
                         }
                         let else_assigns = if let Some(ref b) = symbolic_bool_cond {
                             this.with_path_guard(b.not(), |this| {
-                                this.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
+                                this.check_logic_block_expr(else_e, scope, mode, ret)
                             })
                         } else {
-                            this.check_logic_block_expr(else_e, scope, mode, ret, outer_assigns)
+                            this.check_logic_block_expr(else_e, scope, mode, ret)
                         };
                         let else_reads = this.logic_ctx.active_comb_reads.take();
                         if let (Some(base), Some(tr), Some(er)) =
@@ -4032,7 +3927,7 @@ impl Checker<'_> {
                             &mut case_state,
                         );
                         let arm_assigns = this.with_guard(pat_guard, None, |this| {
-                            this.check_logic_block_expr(&arm.body, scope, mode, ret, outer_assigns)
+                            this.check_logic_block_expr(&arm.body, scope, mode, ret)
                         });
                         groups.push(BranchAssigns {
                             kind_label: "`case` arm",
@@ -4098,7 +3993,6 @@ impl Checker<'_> {
                                 &arm_scope,
                                 mode,
                                 ret,
-                                outer_assigns,
                             );
                             groups.push(BranchAssigns {
                                 kind_label: "`match` arm",
@@ -4175,20 +4069,6 @@ impl Checker<'_> {
                         self.record_comb_dep(stamped_ext.clone(), call_reads.clone(), *span);
                     }
                     self.check_and_record_comb_write(&stamped_ext, *span);
-                    if outer_assigns.check_conflict(&stamped_ext, &self.solver)
-                        == AssignOutcome::Conflict
-                    {
-                        let cond = outer_assigns.conflict_condition(&stamped_ext, &self.solver);
-                        self.emit_error_with_opt_counterexample(
-                            "multi_assignment",
-                            *span,
-                            format!(
-                                "Signal `{}` assigned by logic function may have already been assigned.",
-                                stamped_ext.display_name()
-                            ),
-                            cond.as_ref(),
-                        );
-                    }
                     tracker.insert_unchecked(stamped_ext, &self.solver);
                 }
 
@@ -4318,7 +4198,7 @@ impl Checker<'_> {
                                 self.record_comb_dep(p.clone(), call_reads.clone(), *span);
                             }
                             self.check_and_record_comb_write(p, *span);
-                            tracker.insert_unchecked(self.stamp_path(p), &self.solver);
+                            self.record_module_assign(p.clone(), *span, &mut tracker);
                         } else {
                             let effective_src_timing =
                                 self.effective_source_timing(&out.timing, mode, target);
@@ -4448,7 +4328,119 @@ impl Checker<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn check_logic_block(
+        &mut self,
+        block: &BlockExpr,
+        scope: &Scope,
+        mode: LogicMode,
+        ret: Option<&LogicValInfo>,
+    ) -> AssignTracker {
+        let mut child = scope.child();
+        let mut block_tracker = AssignTracker::new();
+        let mut local_ids = Vec::new();
+        let mut uninit_locals: Vec<(String, LogicTy, u32, Span)> = Vec::new();
+
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::RegDecl { span, .. } => {
+                    self.emit_error(
+                        "reg_in_block",
+                        *span,
+                        "Registers are declared at module level (`reg x(t + 1): T;`), not inside a block.",
+                    );
+                }
+                Stmt::Comb { span, .. }
+                | Stmt::Seq { span, .. }
+                | Stmt::Assign { span, .. } => {
+                    self.emit_error(
+                        "nested_logic_block",
+                        *span,
+                        "Logic blocks (`assign`, `comb`, `seq`) cannot be nested.",
+                    );
+                }
+                Stmt::ModInst { span, .. } => {
+                    self.emit_error(
+                        "invalid_statement",
+                        *span,
+                        "Module instantiation is not allowed inside a `comb`/`seq` block.",
+                    );
+                }
+                Stmt::Let { name, expr, .. } => {
+                    let v = self.eval_let_binding(expr, name, &child);
+                    if let MetaVal::Timing(ref tv) = v {
+                        self.record_trigger_name(tv, &name.name);
+                    }
+                    self.record_meta_val_hover(name.span, &name.name, &v);
+                    self.record_type_inlay_hint(name.span, &v);
+                    self.record_dot_target(name.span, &v);
+                    child.insert(name.name.clone(), v, Some(name.span));
+                }
+                Stmt::LogicDecl {
+                    name,
+                    timing,
+                    ty,
+                    init,
+                    span,
+                } => {
+                    // Q9: local `logic` inside `seq` is a combinational wire.
+                    if let Some((sid, lty)) = self.check_logic_decl_stmt(
+                        name,
+                        timing,
+                        ty.as_ref(),
+                        init.as_ref(),
+                        *span,
+                        &mut child,
+                        &mut block_tracker,
+                        mode == LogicMode::Seq,
+                    ) {
+                        local_ids.push(sid);
+                        if init.is_none() {
+                            uninit_locals.push((name.name.clone(), lty, sid, name.span));
+                        }
+                    }
+                }
+                Stmt::For {
+                    var,
+                    iter,
+                    body,
+                    span,
+                } => {
+                    let loop_assigns =
+                        self.check_logic_for(var, iter, body, *span, &child, mode);
+                    self.merge_block_assigns(&loop_assigns, *span, &mut block_tracker);
+                }
+                Stmt::ExprStmt { expr, span } => {
+                    let stmt_assigns = self.check_logic_block_expr(expr, &child, mode, None);
+                    self.merge_block_assigns(&stmt_assigns, *span, &mut block_tracker);
+                }
+            }
+        }
+
+        if let Some(ref tail) = block.tail {
+            let tail_assigns = self.check_logic_block_expr(tail, &child, mode, ret);
+            self.merge_block_assigns(&tail_assigns, tail.span(), &mut block_tracker);
+        }
+
+        for (lname, lty, sid, lspan) in uninit_locals {
+            let root = AssignRoot::Signal {
+                id: sid,
+                name: lname.clone(),
+            };
+            self.require_coverage(&lty, root, &block_tracker, lspan, "undriven_logic");
+        }
+
+        for sid in local_ids {
+            block_tracker.remove_signal_root(sid);
+            if let Some(ref mut reads) = self.logic_ctx.active_comb_reads {
+                reads.written.remove_signal_root(sid);
+                reads
+                    .read_before_write
+                    .retain(|p| !matches!(p.root, AssignRoot::Signal { id, .. } if id == sid));
+            }
+        }
+        block_tracker
+    }
+
     fn check_logic_for(
         &mut self,
         var: &Ident,
@@ -4457,49 +4449,31 @@ impl Checker<'_> {
         span: Span,
         scope: &Scope,
         mode: LogicMode,
-        outer_assigns: &AssignTracker,
     ) -> AssignTracker {
-        let Some((i1, iter_guard)) = self.eval_for_range_header(var, iter, scope) else {
-            return AssignTracker::new();
-        };
-
-        let rbw_start_len = self
-            .logic_ctx
-            .active_comb_reads
-            .as_ref()
-            .map_or(0, |s| s.read_before_write.len());
-
-        let (loop_assigns, loop_rbw, loop_clog2_args) = self.with_solver_scope(|this| {
-            let clog2_start = this.seen_clog2_args.len();
-            this.solver.assert(&iter_guard);
-            this.active_path_guards.push(iter_guard);
-            this.active_loop_vars.push(i1.clone());
-            this.active_symbolic_params.push(SymbolicVar::Int {
-                name: var.name.clone(),
-                expr: i1.clone(),
+        let Some(res) = self.with_for_loop_scope(var, iter, span, scope, |this, child| {
+            let rbw_start_len = this
+                .logic_ctx
+                .active_comb_reads
+                .as_ref()
+                .map_or(0, |s| s.read_before_write.len());
+            let assigns = this.with_expr_depth(body.span, |this| {
+                this.check_logic_block(body, child, mode, None)
             });
-
-            let mut child = scope.child();
-            child.insert(var.name.clone(), MetaVal::UInt(i1.clone()), Some(var.span));
-
-            let body_expr = Expr::Block(body.clone());
-            let assigns =
-                this.check_logic_block_expr(&body_expr, &child, mode, None, outer_assigns);
-
             let loop_rbw: Vec<AssignPath> = this
                 .logic_ctx
                 .active_comb_reads
                 .as_ref()
                 .map(|s| s.read_before_write[rbw_start_len..].to_vec())
                 .unwrap_or_default();
+            (assigns, loop_rbw)
+        }) else {
+            return AssignTracker::new();
+        };
 
-            let clog2_args = this.seen_clog2_args[clog2_start..].to_vec();
-            this.active_loop_vars.pop();
-            this.active_path_guards.pop();
-            (assigns, loop_rbw, clog2_args)
-        });
-
-        self.check_loop_self_conflicts(&var.name, &i1, &loop_assigns, &loop_clog2_args, span);
+        let i1 = res.iter_var;
+        let loop_assigns = res.assigns;
+        let loop_clog2_args = res.clog2_args;
+        let loop_rbw = res.extra;
 
         // Directional cross-iteration `comb` read-before-write check: an earlier iteration `i1`
         // must not read a signal before a later iteration `i2 > i1` writes it.
@@ -4682,6 +4656,13 @@ impl Checker<'_> {
     }
 }
 
+struct ForLoopScopeResult<R> {
+    iter_var: neo_z3::IntExpr,
+    assigns: AssignTracker,
+    clog2_args: Vec<neo_z3::IntExpr>,
+    extra: R,
+}
+
 struct BranchAssigns {
     kind_label: &'static str,
     other_noun: &'static str,
@@ -4821,26 +4802,7 @@ fn collect_getter_refs<'a>(
                 collect_getter_refs(&arm.body, getter_names, out);
             }
         }
-        Expr::Block(b) => {
-            for s in &b.stmts {
-                match s {
-                    Stmt::ExprStmt { expr, .. } | Stmt::Let { expr, .. } => {
-                        collect_getter_refs(expr, getter_names, out);
-                    }
-                    Stmt::LogicDecl { init: Some(e), .. } => {
-                        collect_getter_refs(e, getter_names, out);
-                    }
-                    Stmt::For { iter, body, .. } => {
-                        collect_getter_refs(iter, getter_names, out);
-                        collect_getter_refs(&Expr::Block(body.clone()), getter_names, out);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(ref t) = b.tail {
-                collect_getter_refs(t, getter_names, out);
-            }
-        }
+        Expr::Block(b) => collect_getter_refs_block(b, getter_names, out),
         Expr::Range { start, end, .. } => {
             collect_getter_refs(start, getter_names, out);
             collect_getter_refs(end, getter_names, out);
@@ -4849,6 +4811,31 @@ fn collect_getter_refs<'a>(
             collect_getter_refs(body, getter_names, out);
         }
         Expr::Number { .. } | Expr::BitString { .. } | Expr::Error(_) => {}
+    }
+}
+
+fn collect_getter_refs_block<'a>(
+    b: &BlockExpr,
+    getter_names: &HashSet<&'a str>,
+    out: &mut Vec<(&'a str, Span)>,
+) {
+    for s in &b.stmts {
+        match s {
+            Stmt::ExprStmt { expr, .. } | Stmt::Let { expr, .. } => {
+                collect_getter_refs(expr, getter_names, out);
+            }
+            Stmt::LogicDecl { init: Some(e), .. } => {
+                collect_getter_refs(e, getter_names, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_getter_refs(iter, getter_names, out);
+                collect_getter_refs_block(body, getter_names, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref t) = b.tail {
+        collect_getter_refs(t, getter_names, out);
     }
 }
 

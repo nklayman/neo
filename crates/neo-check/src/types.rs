@@ -61,7 +61,7 @@ impl DeclStore {
 }
 
 /// Concrete or symbolic argument passed to a parameterized `struct`, `union`, `interface`, or `module`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeArg {
     UInt(IntExpr),
     Bool(BoolExpr),
@@ -72,7 +72,7 @@ pub enum TypeArg {
 }
 
 /// Hardware logic type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LogicTy {
     Bits(IntExpr),
     Int(IntExpr),
@@ -106,7 +106,7 @@ pub enum AssignRoot {
 }
 
 /// Single projection step in a hierarchical assignment path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AssignStep {
     Field(String),
     TupleIndex(u32),
@@ -138,6 +138,15 @@ impl PartialEq for AssignPath {
 }
 
 impl Eq for AssignPath {}
+
+impl std::hash::Hash for AssignPath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.root.hash(state);
+        self.steps.hash(state);
+        self.guard.hash(state);
+        self.bound_vars.hash(state);
+    }
+}
 
 impl AssignPath {
     pub fn signal(id: u32, name: impl Into<String>) -> Self {

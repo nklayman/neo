@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use neo_z3::{BoolExpr, IntExpr, Validity, Z3Solver};
 
@@ -44,6 +45,15 @@ impl PartialEq for ClockDomain {
 }
 
 impl Eq for ClockDomain {}
+
+impl Hash for ClockDomain {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        if let Self::Clock { id, .. } = self {
+            id.hash(state);
+        }
+    }
+}
 
 impl ClockDomain {
     /// Returns `true` if two clock domains are compatible (`Any` matches any domain; otherwise identical).
@@ -128,7 +138,7 @@ impl fmt::Display for ClockDomain {
 ///
 /// Lattice order: `Constant <= SingleCycle(trigger, offset, clock) <= Dynamic(clock)`.
 /// `Invalid` is an error-recovery poison value compatible with all timings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TimingVal {
     Constant,
     Dynamic {

@@ -157,6 +157,10 @@ impl CheckedProgram {
     }
 }
 
+type InstCacheKey = (DeclId, Vec<TypeArg>);
+type CachedStructField = (String, LogicTy, Span);
+type CachedUnionVariant = (String, Option<LogicTy>, Span);
+
 /// Central stateful checker driving symbolic validation across a loaded program.
 pub(crate) struct Checker<'a> {
     pub(crate) program: &'a LoadedProgram,
@@ -182,8 +186,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) active_path_guards: Vec<BoolExpr>,
     pub(crate) active_loop_vars: Vec<IntExpr>,
     pub(crate) loop_domains: HashMap<IntExpr, (BoolExpr, IntExpr)>,
-    pub(crate) struct_fields_cache: HashMap<String, Vec<(String, LogicTy, Span)>>,
-    pub(crate) union_variants_cache: HashMap<String, Vec<(String, Option<LogicTy>, Span)>>,
+    pub(crate) struct_fields_cache: HashMap<InstCacheKey, Vec<CachedStructField>>,
+    pub(crate) union_variants_cache: HashMap<InstCacheKey, Vec<CachedUnionVariant>>,
 }
 
 impl<'a> Checker<'a> {

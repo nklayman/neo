@@ -32,6 +32,21 @@ impl Checker<'_> {
         self.ide.record_hover(span, title, detail);
     }
 
+    pub(crate) fn record_hover_with<T, D>(
+        &mut self,
+        span: Span,
+        build: impl FnOnce(&mut Self) -> (T, D),
+    ) where
+        T: Into<String>,
+        D: Into<String>,
+    {
+        if self.ide.is_suppressed() || span.is_empty() {
+            return;
+        }
+        let (title, detail) = build(self);
+        self.ide.record_hover(span, title, detail);
+    }
+
     pub(crate) fn record_type_inlay_hint(&mut self, name_span: Span, val: &MetaVal) {
         if self.ide.is_suppressed() || name_span.is_empty() {
             return;

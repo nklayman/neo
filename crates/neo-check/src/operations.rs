@@ -209,6 +209,28 @@ impl Checker<'_> {
                             );
                         }
                     }
+                    if op == Reduce {
+                        let out_read = CtrlRead {
+                            root: AssignPath::signal(out.sid, &out.name).root,
+                            fields: Vec::new(),
+                            guarded: false,
+                            is_union: crate::regs::ty_can_carry_tag(&out.ty),
+                        };
+                        let two = self.ctx.int_val(2);
+                        if self.solver.check_validity(&len.le(&two)) != Validity::Valid {
+                            self.record_ctrl_edge(
+                                &AssignPath::signal(a.sid, &a.name),
+                                &[(out_read.clone(), false)],
+                            );
+                        }
+                        let three = self.ctx.int_val(3);
+                        if self.solver.check_validity(&len.le(&three)) != Validity::Valid {
+                            self.record_ctrl_edge(
+                                &AssignPath::signal(b.sid, &b.name),
+                                &[(out_read, false)],
+                            );
+                        }
+                    }
                     if op == MapIndexed {
                         timing = out.timing.clone();
                         LogicTy::Array {

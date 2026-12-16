@@ -501,25 +501,6 @@ impl Checker<'_> {
         let Some(val) = val_opt else {
             return MetaVal::Invalid;
         };
-        // The register is anonymous: track it as its own signal for the reset rules.
-        let sid = self.fresh_signal_id();
-        let reg_path = AssignPath::signal(sid, "Reg(...)");
-        self.record_ctrl_edge(&reg_path, &x_reads);
-        let decision = if noreset {
-            crate::types::RegResetDecision::NoReset
-        } else if let Some(v) = reset_expr {
-            self.warn_ineffective_reset(&val.timing, v.span());
-            self.check_reset_value(v, &val.ty, scope)
-        } else {
-            self.default_reset_decision(&val.ty)
-        };
-        self.declare_register(sid, "Reg(...)", call_span, val.ty.clone(), decision);
-        self.record_ctrl_read(crate::types::CtrlRead {
-            fields: Vec::new(),
-            root: reg_path.root,
-            guarded: false,
-            is_union: crate::regs::ty_can_carry_tag(&val.ty),
-        });
         // `Reg(x)` registers on `x`'s clock, so `x` must have one.
         match val.timing.clock_domain() {
             Some(ClockDomain::Clock { param, .. }) => {
@@ -544,6 +525,25 @@ impl Checker<'_> {
                 return MetaVal::Invalid;
             }
         }
+        // The register is anonymous: track it as its own signal for the reset rules.
+        let sid = self.fresh_signal_id();
+        let reg_path = AssignPath::signal(sid, "Reg(...)");
+        self.record_ctrl_edge(&reg_path, &x_reads);
+        let decision = if noreset {
+            crate::types::RegResetDecision::NoReset
+        } else if let Some(v) = reset_expr {
+            self.warn_ineffective_reset(&val.timing, v.span());
+            self.check_reset_value(v, &val.ty, scope)
+        } else {
+            self.default_reset_decision(&val.ty)
+        };
+        self.declare_register(sid, "Reg(...)", call_span, val.ty.clone(), decision);
+        self.record_ctrl_read(crate::types::CtrlRead {
+            fields: Vec::new(),
+            root: reg_path.root,
+            guarded: false,
+            is_union: crate::regs::ty_can_carry_tag(&val.ty),
+        });
         let timing = match cycles {
             Some(n) => val.timing.add_cycles(&n),
             None => TimingVal::Invalid,
@@ -672,7 +672,11 @@ impl Checker<'_> {
         // and record combinational dependencies between connected interface fields.
         let mut paths = Vec::new();
         for field_name in &a_intf.field_order {
-            let a_field = &a_intf.fields[field_name];
+            let (Some(a_field), Some(b_field)) =
+                (a_intf.fields.get(field_name), b_intf.fields.get(field_name))
+            else {
+                continue;
+            };
             let a_path = AssignPath::interface_field(
                 a_intf.inst_id,
                 a_intf.inst_name.clone(),
@@ -681,45 +685,31 @@ impl Checker<'_> {
             let b_path = AssignPath::interface_field(
                 b_intf.inst_id,
                 b_intf.inst_name.clone(),
-                a_field.name.clone(),
+                b_field.name.clone(),
             );
-            if a_intf.field_is_assignable(a_field) {
-                let stamped_a = self.stamp_path(&a_path);
-                let stamped_b = self.stamp_path(&b_path);
-                paths.push(stamped_a.clone());
-                self.record_ctrl_edge(
-                    &stamped_a,
-                    &[(
-                        crate::types::CtrlRead {
-                            fields: Vec::new(),
-                            root: stamped_b.root.clone(),
-                            guarded: false,
-                            is_union: crate::regs::ty_can_carry_tag(&a_field.ty),
-                        },
-                        false,
-                    )],
-                );
-                self.record_comb_dep(stamped_a, vec![stamped_b], call_span);
-            } else if let Some(b_field) = b_intf.fields.get(field_name)
-                && b_intf.field_is_assignable(b_field)
-            {
-                let stamped_a = self.stamp_path(&a_path);
-                let stamped_b = self.stamp_path(&b_path);
-                paths.push(stamped_b.clone());
-                self.record_ctrl_edge(
-                    &stamped_b,
-                    &[(
-                        crate::types::CtrlRead {
-                            fields: Vec::new(),
-                            root: stamped_a.root.clone(),
-                            guarded: false,
-                            is_union: crate::regs::ty_can_carry_tag(&a_field.ty),
-                        },
-                        false,
-                    )],
-                );
-                self.record_comb_dep(stamped_b, vec![stamped_a], call_span);
-            }
+            let (dst_path, src_path, field_ty) = if a_intf.field_is_assignable(a_field) {
+                (a_path, b_path, &a_field.ty)
+            } else if b_intf.field_is_assignable(b_field) {
+                (b_path, a_path, &b_field.ty)
+            } else {
+                continue;
+            };
+            let stamped_dst = self.stamp_path(&dst_path);
+            let stamped_src = self.stamp_path(&src_path);
+            paths.push(stamped_dst.clone());
+            self.record_ctrl_edge(
+                &stamped_dst,
+                &[(
+                    crate::types::CtrlRead {
+                        fields: Vec::new(),
+                        root: stamped_src.root.clone(),
+                        guarded: false,
+                        is_union: crate::regs::ty_can_carry_tag(field_ty),
+                    },
+                    false,
+                )],
+            );
+            self.record_comb_dep(stamped_dst, vec![stamped_src], call_span);
         }
 
         if let Some(mut tracker) = self.mod_ctx.assigns.take() {
@@ -816,7 +806,12 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         }
         // Literals can exceed `i64`, so read the numeral itself rather than `as_i64`.
-        if let Ok(v) = value.to_smtlib().parse::<u128>() {
+        let parsed_u128 = value
+            .to_smtlib()
+            .parse::<u128>()
+            .ok()
+            .or_else(|| value.simplify().to_smtlib().parse::<u128>().ok());
+        if let Some(v) = parsed_u128 {
             let req = (128 - v.leading_zeros()) as i64;
             self.warn_if_truncated(v, req, &w, call_span);
         } else {
@@ -838,13 +833,10 @@ impl Checker<'_> {
                 || format!("Value `{value}` may not fit in `{w}` bits."),
             );
         }
-        let const_val = value.as_i64().filter(|&v| v >= 0).map(|v| {
-            let u = v as u128;
-            match w.as_i64() {
-                Some(0) => 0,
-                Some(cw) if cw > 0 && cw < 128 => u & ((1u128 << cw) - 1),
-                _ => u,
-            }
+        let const_val = parsed_u128.map(|u| match w.as_i64() {
+            Some(0) => 0,
+            Some(cw) if cw > 0 && cw < 128 => u & ((1u128 << cw) - 1),
+            _ => u,
         });
         let ty = match method {
             UIntMethodKind::ToBits => LogicTy::Bits(w),
@@ -889,126 +881,10 @@ impl Checker<'_> {
             ValueMethodKind::Operation(op) => self
                 .check_operation(receiver, op, args, call_span, scope)
                 .unwrap_or(MetaVal::Invalid),
-            ValueMethodKind::CastTo => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let Some(target_ty) = self.expect_logic_type_arg(&args[0], scope) else {
-                    return MetaVal::Invalid;
-                };
-                if matches!(receiver.ty, LogicTy::Invalid) || matches!(target_ty, LogicTy::Invalid)
-                {
-                    return MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing));
-                }
-                let src_w = self.compute_bit_width(&receiver.ty);
-                let dst_w = self.compute_bit_width(&target_ty);
-                if let (Some(sw), Some(dw)) = (src_w, dst_w) {
-                    let src_name = self.format_ty(&receiver.ty);
-                    let dst_name = self.format_ty(&target_ty);
-                    self.require_valid(&sw.eq(&dw), call_span, "type_mismatch", || {
-                        format!(
-                            "Cannot `castTo`: width of `{src_name}` ({sw}) does not match width of `{dst_name}` ({dw})."
-                        )
-                    });
-                }
-                let mut result = LogicValInfo::rvalue(target_ty, receiver.timing);
-                if matches!(result.timing, TimingVal::Constant) {
-                    result.const_val = receiver.const_val;
-                    result.tag_only = self.packed_reset_tags(&result.ty, receiver.const_val);
-                }
-                MetaVal::LogicVal(result)
-            }
-            ValueMethodKind::Repeat => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let Some(n) = self.expect_uint_arg(&args[0], scope) else {
-                    return MetaVal::Invalid;
-                };
-                let (w, is_int) = match &receiver.ty {
-                    LogicTy::Bits(w) => (w.clone(), false),
-                    LogicTy::Int(w) => (w.clone(), true),
-                    LogicTy::Invalid => return MetaVal::Invalid,
-                    _ => unreachable!("repeat only bound on Bits/Int"),
-                };
-                let one = self.ctx.int_val(1);
-                if !self.require_valid(
-                    &w.ge(&one),
-                    call_span,
-                    "argument_invariant_error",
-                    || format!("`repeat` requires receiver width `{w}` >= 1."),
-                ) {
-                    return MetaVal::Invalid;
-                }
-                if !self.require_valid(
-                    &n.ge(&one),
-                    args[0].span(),
-                    "argument_invariant_error",
-                    || format!("`repeat` count `{n}` must be at least 1."),
-                ) {
-                    return MetaVal::Invalid;
-                }
-                let res_w = w.mul(&n).simplify();
-                let ty = if is_int {
-                    LogicTy::Int(res_w)
-                } else {
-                    LogicTy::Bits(res_w)
-                };
-                MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
-            }
-            ValueMethodKind::ZExtend => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let Some(w2) = self.expect_uint_arg(&args[0], scope) else {
-                    return MetaVal::Invalid;
-                };
-                let (w, is_int) = match &receiver.ty {
-                    LogicTy::Bits(w) => (w.clone(), false),
-                    LogicTy::Int(w) => (w.clone(), true),
-                    LogicTy::Invalid => return MetaVal::Invalid,
-                    _ => unreachable!("zextend only bound on Bits/Int"),
-                };
-                self.require_valid(
-                    &w2.ge(&w),
-                    args[0].span(),
-                    "argument_invariant_error",
-                    || format!("`zextend` target width `{w2}` must be >= source width `{w}`."),
-                );
-                let ty = if is_int {
-                    LogicTy::Int(w2)
-                } else {
-                    LogicTy::Bits(w2)
-                };
-                MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
-            }
-            ValueMethodKind::SExtend => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let Some(w2) = self.expect_uint_arg(&args[0], scope) else {
-                    return MetaVal::Invalid;
-                };
-                let w = match &receiver.ty {
-                    LogicTy::Int(w) => w.clone(),
-                    LogicTy::Invalid => return MetaVal::Invalid,
-                    _ => unreachable!("sextend only bound on Int"),
-                };
-                let one = self.ctx.int_val(1);
-                self.require_valid(
-                    &w.ge(&one),
-                    call_span,
-                    "argument_invariant_error",
-                    || format!("`sextend` requires source width `{w}` >= 1."),
-                );
-                self.require_valid(
-                    &w2.ge(&w),
-                    args[0].span(),
-                    "argument_invariant_error",
-                    || format!("`sextend` target width `{w2}` must be >= source width `{w}`."),
-                );
-                MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w2), receiver.timing))
-            }
+            ValueMethodKind::CastTo => self.builtin_cast_to(receiver, args, call_span, scope),
+            ValueMethodKind::Repeat => self.builtin_repeat(receiver, args, call_span, scope),
+            ValueMethodKind::ZExtend => self.builtin_zextend(receiver, args, call_span, scope),
+            ValueMethodKind::SExtend => self.builtin_sextend(receiver, args, call_span, scope),
             ValueMethodKind::AsInt => {
                 if !self.check_arg_count(0, args.len(), call_span) {
                     return MetaVal::Invalid;
@@ -1023,205 +899,381 @@ impl Checker<'_> {
             ValueMethodKind::Slt
             | ValueMethodKind::Slte
             | ValueMethodKind::Sgt
-            | ValueMethodKind::Sgte => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let w = match &receiver.ty {
-                    LogicTy::Int(w) => w.clone(),
-                    LogicTy::Invalid => return MetaVal::Invalid,
-                    _ => unreachable!("signed comparisons only bound on Int"),
-                };
-                let Some(other) = self.expect_logic_val_arg(&args[0], scope, Some(&receiver.ty))
-                else {
-                    return MetaVal::Invalid;
-                };
-                let one = self.ctx.int_val(1);
-                self.require_valid(
-                    &w.ge(&one),
-                    call_span,
-                    "argument_invariant_error",
-                    || format!("Signed comparison requires width `{w}` >= 1."),
+            | ValueMethodKind::Sgte => self.builtin_signed_cmp(receiver, args, call_span, scope),
+            ValueMethodKind::Select => self.builtin_array_select(receiver, args, call_span, scope),
+            ValueMethodKind::Map => self.builtin_array_map(receiver, args, call_span, scope),
+        }
+    }
+
+    fn builtin_cast_to(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(target_ty) = self.expect_logic_type_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        if matches!(receiver.ty, LogicTy::Invalid) || matches!(target_ty, LogicTy::Invalid) {
+            return MetaVal::LogicVal(LogicValInfo::rvalue(target_ty, receiver.timing));
+        }
+        let src_w = self.compute_bit_width(&receiver.ty);
+        let dst_w = self.compute_bit_width(&target_ty);
+        if let (Some(sw), Some(dw)) = (src_w, dst_w) {
+            let src_name = self.format_ty(&receiver.ty);
+            let dst_name = self.format_ty(&target_ty);
+            self.require_valid(&sw.eq(&dw), call_span, "type_mismatch", || {
+                format!(
+                    "Cannot `castTo`: width of `{src_name}` ({sw}) does not match width of `{dst_name}` ({dw})."
+                )
+            });
+        }
+        let mut result = LogicValInfo::rvalue(target_ty, receiver.timing);
+        if matches!(result.timing, TimingVal::Constant) {
+            result.const_val = receiver.const_val;
+            result.tag_only = self.packed_reset_tags(&result.ty, receiver.const_val);
+        }
+        MetaVal::LogicVal(result)
+    }
+
+    fn builtin_repeat(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(n) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let (w, is_int) = match &receiver.ty {
+            LogicTy::Bits(w) => (w.clone(), false),
+            LogicTy::Int(w) => (w.clone(), true),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            _ => unreachable!("repeat only bound on Bits/Int"),
+        };
+        let one = self.ctx.int_val(1);
+        if !self.require_valid(
+            &w.ge(&one),
+            call_span,
+            "argument_invariant_error",
+            || format!("`repeat` requires receiver width `{w}` >= 1."),
+        ) {
+            return MetaVal::Invalid;
+        }
+        if !self.require_valid(
+            &n.ge(&one),
+            args[0].span(),
+            "argument_invariant_error",
+            || format!("`repeat` count `{n}` must be at least 1."),
+        ) {
+            return MetaVal::Invalid;
+        }
+        let res_w = w.mul(&n).simplify();
+        let ty = if is_int {
+            LogicTy::Int(res_w)
+        } else {
+            LogicTy::Bits(res_w)
+        };
+        MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
+    }
+
+    fn builtin_zextend(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(w2) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let (w, is_int) = match &receiver.ty {
+            LogicTy::Bits(w) => (w.clone(), false),
+            LogicTy::Int(w) => (w.clone(), true),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            _ => unreachable!("zextend only bound on Bits/Int"),
+        };
+        self.require_valid(
+            &w2.ge(&w),
+            args[0].span(),
+            "argument_invariant_error",
+            || format!("`zextend` target width `{w2}` must be >= source width `{w}`."),
+        );
+        let ty = if is_int {
+            LogicTy::Int(w2)
+        } else {
+            LogicTy::Bits(w2)
+        };
+        MetaVal::LogicVal(LogicValInfo::rvalue(ty, receiver.timing))
+    }
+
+    fn builtin_sextend(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(w2) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let w = match &receiver.ty {
+            LogicTy::Int(w) => w.clone(),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            _ => unreachable!("sextend only bound on Int"),
+        };
+        let one = self.ctx.int_val(1);
+        self.require_valid(
+            &w.ge(&one),
+            call_span,
+            "argument_invariant_error",
+            || format!("`sextend` requires source width `{w}` >= 1."),
+        );
+        self.require_valid(
+            &w2.ge(&w),
+            args[0].span(),
+            "argument_invariant_error",
+            || format!("`sextend` target width `{w2}` must be >= source width `{w}`."),
+        );
+        MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Int(w2), receiver.timing))
+    }
+
+    fn builtin_signed_cmp(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let w = match &receiver.ty {
+            LogicTy::Int(w) => w.clone(),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            _ => unreachable!("signed comparisons only bound on Int"),
+        };
+        let Some(other) = self.expect_logic_val_arg(&args[0], scope, Some(&receiver.ty)) else {
+            return MetaVal::Invalid;
+        };
+        let one = self.ctx.int_val(1);
+        self.require_valid(
+            &w.ge(&one),
+            call_span,
+            "argument_invariant_error",
+            || format!("Signed comparison requires width `{w}` >= 1."),
+        );
+        match &other.ty {
+            LogicTy::Int(w2) => {
+                self.require_valid(&w.eq(w2), args[0].span(), "type_mismatch", || {
+                    format!(
+                        "Signed comparison requires equal widths, got `Int({w})` and `Int({w2})`."
+                    )
+                });
+            }
+            LogicTy::Invalid => {}
+            _ => {
+                let got = self.format_ty(&other.ty);
+                self.emit_error(
+                    "type_mismatch",
+                    args[0].span(),
+                    format!("Signed comparison expects `Int({w})`, but got `{got}`."),
                 );
-                match &other.ty {
-                    LogicTy::Int(w2) => {
-                        self.require_valid(&w.eq(w2), args[0].span(), "type_mismatch", || {
-                            format!(
-                                "Signed comparison requires equal widths, got `Int({w})` and `Int({w2})`."
-                            )
-                        });
-                    }
-                    LogicTy::Invalid => {}
-                    _ => {
-                        let got = self.format_ty(&other.ty);
-                        self.emit_error(
-                            "type_mismatch",
-                            args[0].span(),
-                            format!("Signed comparison expects `Int({w})`, but got `{got}`."),
-                        );
-                    }
-                }
-                let timing = self.join_timings(&receiver.timing, &other.timing, call_span);
-                MetaVal::LogicVal(LogicValInfo::rvalue(
-                    LogicTy::Bits(self.ctx.int_val(1)),
-                    timing,
-                ))
-            }
-            ValueMethodKind::Select => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let (elem_ty, len) = match receiver.ty {
-                    LogicTy::Array { elem, len } => (*elem, len),
-                    LogicTy::Invalid => return MetaVal::Invalid,
-                    _ => unreachable!("select only bound on Array"),
-                };
-                let one = self.ctx.int_val(1);
-                if !self.require_valid(
-                    &len.ge(&one),
-                    call_span,
-                    "argument_invariant_error",
-                    || format!("`select` requires non-empty array (length `{len}` >= 1)."),
-                ) {
-                    return MetaVal::Invalid;
-                }
-                let Some(idx_val) = self.dynamic_address(&args[0], scope, &len, "select") else {
-                    return MetaVal::Invalid;
-                };
-                let timing = self.join_timings(&receiver.timing, &idx_val.timing, call_span);
-                MetaVal::LogicVal(LogicValInfo::rvalue(elem_ty, timing))
-            }
-            ValueMethodKind::Map => {
-                if !self.check_arg_count(1, args.len(), call_span) {
-                    return MetaVal::Invalid;
-                }
-                let recv_root = receiver.effective_path().map(|p| p.root.clone());
-                let (elem_ty, len) = match receiver.ty {
-                    LogicTy::Array { elem, len } => (*elem, len),
-                    LogicTy::Invalid => return MetaVal::Invalid,
-                    _ => unreachable!("map only bound on Array"),
-                };
-                let fn_val = match self.eval_expr(&args[0], scope, None) {
-                    MetaVal::LogicFn(info) => info,
-                    MetaVal::Invalid => return MetaVal::Invalid,
-                    other => {
-                        self.emit_error(
-                            "type_mismatch",
-                            args[0].span(),
-                            format!(
-                                "`Array.map` expects a logic function, but got `{}`.",
-                                other.kind_name()
-                            ),
-                        );
-                        return MetaVal::Invalid;
-                    }
-                };
-                if !fn_val.external_assigns.is_empty() {
-                    self.emit_error(
-                        "invalid_map_function",
-                        args[0].span(),
-                        "Function passed to `Array.map` cannot perform external assignments.",
-                    );
-                }
-                if fn_val.inputs.len() != 1 {
-                    self.emit_error(
-                        "argument_count_mismatch",
-                        args[0].span(),
-                        format!(
-                            "Function passed to `Array.map` must take exactly 1 input, got {}.",
-                            fn_val.inputs.len()
-                        ),
-                    );
-                    return MetaVal::Invalid;
-                }
-                let Some(out_param) = fn_val.output else {
-                    self.emit_error(
-                        "missing_return",
-                        args[0].span(),
-                        "Function passed to `Array.map` must declare an output.",
-                    );
-                    return MetaVal::Invalid;
-                };
-                let in_param = &fn_val.inputs[0];
-                // The function's parameter takes each element's value (for the reset rules).
-                if let Some(root) = recv_root {
-                    let read = crate::types::CtrlRead {
-                        fields: Vec::new(),
-                        root,
-                        guarded: false,
-                        is_union: false,
-                    };
-                    self.record_ctrl_edge(
-                        &AssignPath::signal(in_param.sid, &in_param.name),
-                        &[(read, false)],
-                    );
-                }
-                match is_assignable_to(&elem_ty, &in_param.ty, &self.solver) {
-                    Validity::Valid => {}
-                    Validity::Invalid => {
-                        let e_str = self.format_ty(&elem_ty);
-                        let p_str = self.format_ty(&in_param.ty);
-                        let cond = failing_cond_assignable_to(&elem_ty, &in_param.ty, &self.solver);
-                        self.emit_error_with_opt_counterexample(
-                            "type_mismatch",
-                            in_param.span,
-                            format!(
-                                "`Array.map` function input expects `{p_str}`, incompatible with element type `{e_str}`."
-                            ),
-                            cond.as_ref(),
-                        );
-                    }
-                    Validity::Unknown => {
-                        self.emit_error(
-                            "solver_unknown",
-                            in_param.span,
-                            "Z3 solver could not verify `Array.map` input element type.",
-                        );
-                    }
-                }
-                match in_param.timing.can_assign_from(&receiver.timing, &self.solver) {
-                    TimingAssign::Ok => {}
-                    TimingAssign::ClockMismatch { target, source } => {
-                        self.emit_error(
-                            "clock_domain_mismatch",
-                            in_param.span,
-                            format!(
-                                "`Array.map` function input expects {}, incompatible with array in {}.",
-                                target.describe_domain(),
-                                source.describe_domain()
-                            ),
-                        );
-                    }
-                    TimingAssign::TimingMismatch => {
-                        let param_t = self.format_timing(&in_param.timing);
-                        let recv_t = self.format_timing(&receiver.timing);
-                        let cond = in_param.timing.failing_offset_cond(&receiver.timing);
-                        self.emit_error_with_opt_counterexample(
-                            "timing_mismatch",
-                            in_param.span,
-                            format!(
-                                "`Array.map` function input timing `{param_t}` cannot accept array timing `{recv_t}`."
-                            ),
-                            cond.as_ref(),
-                        );
-                    }
-                    TimingAssign::Unknown => {
-                        self.emit_error(
-                            "solver_unknown",
-                            in_param.span,
-                            "Z3 solver could not verify `Array.map` input timing.",
-                        );
-                    }
-                }
-                MetaVal::LogicVal(LogicValInfo::rvalue(
-                    LogicTy::Array {
-                        elem: Box::new(out_param.ty),
-                        len,
-                    },
-                    out_param.timing,
-                ))
             }
         }
+        let timing = self.join_timings(&receiver.timing, &other.timing, call_span);
+        MetaVal::LogicVal(LogicValInfo::rvalue(
+            LogicTy::Bits(self.ctx.int_val(1)),
+            timing,
+        ))
+    }
+
+    fn builtin_array_select(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let (elem_ty, len) = match receiver.ty {
+            LogicTy::Array { elem, len } => (*elem, len),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            _ => unreachable!("select only bound on Array"),
+        };
+        let one = self.ctx.int_val(1);
+        if !self.require_valid(
+            &len.ge(&one),
+            call_span,
+            "argument_invariant_error",
+            || format!("`select` requires non-empty array (length `{len}` >= 1)."),
+        ) {
+            return MetaVal::Invalid;
+        }
+        let Some(idx_val) = self.dynamic_address(&args[0], scope, &len, "select") else {
+            return MetaVal::Invalid;
+        };
+        let timing = self.join_timings(&receiver.timing, &idx_val.timing, call_span);
+        MetaVal::LogicVal(LogicValInfo::rvalue(elem_ty, timing))
+    }
+
+    fn builtin_array_map(
+        &mut self,
+        receiver: LogicValInfo,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let recv_path = receiver.effective_path().cloned();
+        let (elem_ty, len) = match receiver.ty {
+            LogicTy::Array { elem, len } => (*elem, len),
+            LogicTy::Invalid => return MetaVal::Invalid,
+            _ => unreachable!("map only bound on Array"),
+        };
+        let fn_val = match self.eval_expr(&args[0], scope, None) {
+            MetaVal::LogicFn(info) => info,
+            MetaVal::Invalid => return MetaVal::Invalid,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    args[0].span(),
+                    format!(
+                        "`Array.map` expects a logic function, but got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        };
+        if !fn_val.external_assigns.is_empty() {
+            self.emit_error(
+                "invalid_map_function",
+                args[0].span(),
+                "Function passed to `Array.map` cannot perform external assignments.",
+            );
+        }
+        if fn_val.inputs.len() != 1 {
+            self.emit_error(
+                "argument_count_mismatch",
+                args[0].span(),
+                format!(
+                    "Function passed to `Array.map` must take exactly 1 input, got {}.",
+                    fn_val.inputs.len()
+                ),
+            );
+            return MetaVal::Invalid;
+        }
+        let Some(out_param) = fn_val.output else {
+            self.emit_error(
+                "missing_return",
+                args[0].span(),
+                "Function passed to `Array.map` must declare an output.",
+            );
+            return MetaVal::Invalid;
+        };
+        self.replay_logic_fn_external_reads(
+            &fn_val.external_reads,
+            Some(&out_param.timing),
+            call_span,
+        );
+        let in_param = &fn_val.inputs[0];
+        // The function's parameter takes each element's value (for the reset rules).
+        if let Some(src) = recv_path {
+            let fields = src.fields();
+            let read = crate::types::CtrlRead {
+                fields,
+                root: src.root,
+                guarded: false,
+                is_union: crate::regs::ty_can_carry_tag(&elem_ty),
+            };
+            self.record_ctrl_edge(
+                &AssignPath::signal(in_param.sid, &in_param.name),
+                &[(read, false)],
+            );
+        }
+        match is_assignable_to(&elem_ty, &in_param.ty, &self.solver) {
+            Validity::Valid => {}
+            Validity::Invalid => {
+                let e_str = self.format_ty(&elem_ty);
+                let p_str = self.format_ty(&in_param.ty);
+                let cond = failing_cond_assignable_to(&elem_ty, &in_param.ty, &self.solver);
+                self.emit_error_with_opt_counterexample(
+                    "type_mismatch",
+                    in_param.span,
+                    format!(
+                        "`Array.map` function input expects `{p_str}`, incompatible with element type `{e_str}`."
+                    ),
+                    cond.as_ref(),
+                );
+            }
+            Validity::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    in_param.span,
+                    "Z3 solver could not verify `Array.map` input element type.",
+                );
+            }
+        }
+        match in_param.timing.can_assign_from(&receiver.timing, &self.solver) {
+            TimingAssign::Ok => {}
+            TimingAssign::ClockMismatch { target, source } => {
+                self.emit_error(
+                    "clock_domain_mismatch",
+                    in_param.span,
+                    format!(
+                        "`Array.map` function input expects {}, incompatible with array in {}.",
+                        target.describe_domain(),
+                        source.describe_domain()
+                    ),
+                );
+            }
+            TimingAssign::TimingMismatch => {
+                let param_t = self.format_timing(&in_param.timing);
+                let recv_t = self.format_timing(&receiver.timing);
+                let cond = in_param.timing.failing_offset_cond(&receiver.timing);
+                self.emit_error_with_opt_counterexample(
+                    "timing_mismatch",
+                    in_param.span,
+                    format!(
+                        "`Array.map` function input timing `{param_t}` cannot accept array timing `{recv_t}`."
+                    ),
+                    cond.as_ref(),
+                );
+            }
+            TimingAssign::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    in_param.span,
+                    "Z3 solver could not verify `Array.map` input timing.",
+                );
+            }
+        }
+        MetaVal::LogicVal(LogicValInfo::rvalue(
+            LogicTy::Array {
+                elem: Box::new(out_param.ty),
+                len,
+            },
+            out_param.timing,
+        ))
     }
 
     pub(crate) fn join_timings(&mut self, a: &TimingVal, b: &TimingVal, span: Span) -> TimingVal {

@@ -38,14 +38,12 @@ impl AssignTracker {
 
     /// Returns true if this tracker has at least one path whose guard is satisfiable.
     pub fn has_any_satisfiable(&self, solver: &Z3Solver) -> bool {
-        self.assigned.iter().any(|p| {
-            p.guard
-                .as_ref()
-                .is_none_or(|g| solver.check_validity(&g.not()) != Validity::Valid)
-        })
+        self.assigned
+            .iter()
+            .any(|p| is_guard_satisfiable(p.guard.as_ref(), solver))
     }
 
-    fn paths_for_root(&self, root: &AssignRoot) -> &[AssignPath] {
+    pub(crate) fn paths_for_root(&self, root: &AssignRoot) -> &[AssignPath] {
         self.by_root.get(root).map_or(&[], Vec::as_slice)
     }
 
@@ -157,124 +155,81 @@ impl AssignTracker {
 
     /// Returns whether any satisfiable assignment targets `root` directly or via sub-paths.
     pub fn has_any_for_root(&self, root: &AssignRoot, solver: &Z3Solver) -> bool {
-        self.paths_for_root(root).iter().any(|p| {
-            p.guard
-                .as_ref()
-                .is_none_or(|g| solver.check_validity(&g.not()) != Validity::Valid)
-        })
+        self.paths_for_root(root)
+            .iter()
+            .any(|p| is_guard_satisfiable(p.guard.as_ref(), solver))
     }
 
     /// Returns whether any satisfiable assignment targets a strict sub-path under `prefix`
     /// (such as an array element `arr[i]` or bit-slice `x{hi:lo}`).
     pub fn has_any_strict_subpath(&self, prefix: &AssignPath, solver: &Z3Solver) -> bool {
         self.paths_for_root(&prefix.root).iter().any(|p| {
-            if p.steps.len() <= prefix.steps.len() {
-                return false;
-            }
-            let steps_match = prefix
-                .steps
-                .iter()
-                .zip(p.steps.iter())
-                .all(|(a, b)| match (a, b) {
-                    (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
-                    (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
-                    _ => false,
-                });
-            if !steps_match {
-                return false;
-            }
-            p.guard
-                .as_ref()
-                .is_none_or(|g| solver.check_validity(&g.not()) != Validity::Valid)
+            p.steps.len() > prefix.steps.len()
+                && is_field_tuple_prefix(&prefix.steps, &p.steps)
+                && is_guard_satisfiable(p.guard.as_ref(), solver)
         })
     }
 
-    /// Returns whether `root` itself (with empty step list) has been directly assigned.
-    pub fn has_full_root(&self, root: &AssignRoot, solver: &Z3Solver) -> bool {
+    fn is_steps_covered(
+        &self,
+        root: &AssignRoot,
+        steps: &[AssignStep],
+        solver: &Z3Solver,
+    ) -> bool {
         let mut guards: Vec<&BoolExpr> = Vec::new();
         for p in self.paths_for_root(root) {
-            if p.steps.is_empty() {
+            if is_field_tuple_prefix(&p.steps, steps) {
                 match &p.guard {
                     None => return true,
                     Some(g) => guards.push(g),
                 }
             }
         }
-        if let Some(disj) = guards
+        guards
             .into_iter()
             .cloned()
             .reduce(|acc, g| acc.or(&g))
-        {
-            solver.check_validity(&disj) == Validity::Valid
-        } else {
-            false
-        }
+            .is_some_and(|disj| solver.check_validity(&disj) == Validity::Valid)
+    }
+
+    /// Returns whether `root` itself (with empty step list) has been directly assigned.
+    pub fn has_full_root(&self, root: &AssignRoot, solver: &Z3Solver) -> bool {
+        self.is_steps_covered(root, &[], solver)
     }
 
     /// Returns whether `prefix` (or any ancestor of `prefix`) is completely covered across all
     /// compile-time parameter values (used for undriven-sink checks).
     pub fn is_path_covered(&self, prefix: &AssignPath, solver: &Z3Solver) -> bool {
-        let mut guards: Vec<&BoolExpr> = Vec::new();
-        for p in self.paths_for_root(&prefix.root) {
-            if p.steps.len() > prefix.steps.len() {
-                continue;
-            }
-            let is_ancestor = p
-                .steps
-                .iter()
-                .zip(prefix.steps.iter())
-                .all(|(a, b)| match (a, b) {
-                    (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
-                    (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
-                    _ => false,
-                });
-            if is_ancestor {
-                match &p.guard {
-                    None => return true,
-                    Some(g) => guards.push(g),
-                }
-            }
-        }
-        if let Some(disj) = guards
-            .into_iter()
-            .cloned()
-            .reduce(|acc, g| acc.or(&g))
-        {
-            solver.check_validity(&disj) == Validity::Valid
-        } else {
-            false
-        }
+        self.is_steps_covered(&prefix.root, &prefix.steps, solver)
     }
 
     /// Z3-aware coverage check: returns `true` iff the recorded paths in `self` provably
     /// cover all instances of `target` (handling symbolic array indices, bit-select ranges,
     /// path guards, and quantified loop variables).
     pub fn covers_path(&self, target: &AssignPath, ctx: &Z3Context, solver: &Z3Solver) -> bool {
-        let candidates = self.paths_for_root(&target.root);
-        let tg = target.guard.clone().unwrap_or_else(|| ctx.bool_val(true));
-
         // Fast check: if target's guard is unsatisfiable (e.g. empty loop `0..0`), it is vacuously covered.
-        if let Some(ref g) = target.guard
-            && solver.check_validity(&g.not()) == Validity::Valid
-        {
+        if !is_guard_satisfiable(target.guard.as_ref(), solver) {
             return true;
         }
 
+        let candidates = self.paths_for_root(&target.root);
         if candidates.is_empty() {
             return false;
         }
 
+        let single_covers = |w: &AssignPath| {
+            let Some(cover_cond) = path_covers_expr(w, target, ctx) else {
+                return false;
+            };
+            let rhs = conjoin_opt_guard(w.guard.as_ref(), cover_cond);
+            check_with_opt_guard(target.guard.as_ref(), &rhs, solver) == Validity::Valid
+        };
+
         // Fast path 1: quantifier-free single-wrapper coverage (exact or alpha-matched loop vars).
         for w in candidates {
             if w.bound_vars.is_empty() {
-                if let Some(cover_cond) = path_covers_expr(w, target, ctx) {
-                    let rhs = match &w.guard {
-                        Some(wg) => wg.and(&cover_cond),
-                        None => cover_cond,
-                    };
-                    if solver.check_implies(&tg, &rhs) == Validity::Valid {
-                        return true;
-                    }
+                if single_covers(w) {
+                    return true;
                 }
             } else if w.bound_vars.len() == target.bound_vars.len() {
                 let subs: Vec<(&IntExpr, &IntExpr)> = w
@@ -283,14 +238,8 @@ impl AssignTracker {
                     .zip(target.bound_vars.iter())
                     .collect();
                 let w_alpha = w.substitute(&subs);
-                if let Some(cover_cond) = path_covers_expr(&w_alpha, target, ctx) {
-                    let rhs = match &w_alpha.guard {
-                        Some(wg) => wg.and(&cover_cond),
-                        None => cover_cond,
-                    };
-                    if solver.check_implies(&tg, &rhs) == Validity::Valid {
-                        return true;
-                    }
+                if single_covers(&w_alpha) {
+                    return true;
                 }
             }
         }
@@ -309,11 +258,7 @@ impl AssignTracker {
         for w in candidates {
             if w.bound_vars.is_empty() {
                 if let Some(cover_cond) = path_covers_expr(w, target, ctx) {
-                    let term = match &w.guard {
-                        Some(wg) => wg.and(&cover_cond),
-                        None => cover_cond,
-                    };
-                    disjuncts.push(term);
+                    disjuncts.push(conjoin_opt_guard(w.guard.as_ref(), cover_cond));
                 }
             } else {
                 let fresh: Vec<IntExpr> = w
@@ -326,10 +271,7 @@ impl AssignTracker {
                     w.bound_vars.iter().zip(fresh.iter()).collect();
                 let w_fresh = w.substitute(&subs);
                 if let Some(cover_cond) = path_covers_expr(&w_fresh, target, ctx) {
-                    let body = match &w_fresh.guard {
-                        Some(wg) => wg.and(&cover_cond),
-                        None => cover_cond,
-                    };
+                    let body = conjoin_opt_guard(w_fresh.guard.as_ref(), cover_cond);
                     let fresh_refs: Vec<&IntExpr> = fresh.iter().collect();
                     disjuncts.push(ctx.exists_ints(&fresh_refs, &body));
                 }
@@ -341,6 +283,37 @@ impl AssignTracker {
             .reduce(|acc, d| acc.or(&d))
             .unwrap_or_else(|| ctx.bool_val(false));
         tg.implies(&covered)
+    }
+}
+
+fn is_guard_satisfiable(guard: Option<&BoolExpr>, solver: &Z3Solver) -> bool {
+    guard.is_none_or(|g| solver.check_validity(&g.not()) != Validity::Valid)
+}
+
+fn is_field_tuple_prefix(short: &[AssignStep], long: &[AssignStep]) -> bool {
+    short.len() <= long.len()
+        && short.iter().zip(long.iter()).all(|(a, b)| match (a, b) {
+            (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
+            (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
+            _ => false,
+        })
+}
+
+fn conjoin_opt_guard(guard: Option<&BoolExpr>, cond: BoolExpr) -> BoolExpr {
+    match guard {
+        Some(g) => g.and(&cond),
+        None => cond,
+    }
+}
+
+fn check_with_opt_guard(
+    guard: Option<&BoolExpr>,
+    cond: &BoolExpr,
+    solver: &Z3Solver,
+) -> Validity {
+    match guard {
+        Some(g) => solver.check_implies(g, cond),
+        None => solver.check_validity(cond),
     }
 }
 
@@ -395,12 +368,8 @@ pub fn path_covers(wrapper: &AssignPath, target: &AssignPath, solver: &Z3Solver)
     if wrapper.root != target.root || wrapper.steps.len() > target.steps.len() {
         return false;
     }
-    let check = |cond: &BoolExpr| match &target.guard {
-        Some(tg) => solver.check_implies(tg, cond),
-        None => solver.check_validity(cond),
-    };
     if let Some(ref wg) = wrapper.guard
-        && check(wg) != Validity::Valid
+        && check_with_opt_guard(target.guard.as_ref(), wg, solver) != Validity::Valid
     {
         return false;
     }
@@ -412,11 +381,16 @@ pub fn path_covers(wrapper: &AssignPath, target: &AssignPath, solver: &Z3Solver)
             (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
             (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
-                check(&i1.eq(i2)) == Validity::Valid
+                check_with_opt_guard(target.guard.as_ref(), &i1.eq(i2), solver) == Validity::Valid
             }
             (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => r2.iter().all(|(m2, l2)| {
-                r1.iter()
-                    .any(|(m1, l1)| check(&m1.ge(m2).and(&l1.le(l2))) == Validity::Valid)
+                r1.iter().any(|(m1, l1)| {
+                    check_with_opt_guard(
+                        target.guard.as_ref(),
+                        &m1.ge(m2).and(&l1.le(l2)),
+                        solver,
+                    ) == Validity::Valid
+                })
             }),
             _ => false,
         })
@@ -440,10 +414,6 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
         return Validity::Valid;
     }
     let combined_guard = combine_guards(a.guard.as_ref(), b.guard.as_ref());
-    let check = |cond: &BoolExpr| match combined_guard {
-        Some(ref g) => solver.check_implies(g, cond),
-        None => solver.check_validity(cond),
-    };
 
     let mut saw_unknown = false;
     let mut disjuncts: Vec<BoolExpr> = Vec::new();
@@ -461,7 +431,7 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
             }
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
                 let cond = i1.neq(i2);
-                match check(&cond) {
+                match check_with_opt_guard(combined_guard.as_ref(), &cond, solver) {
                     Validity::Valid => return Validity::Valid,
                     Validity::Unknown => {
                         // Do not early-bail: a deeper step like `.a` vs `.b` may still prove disjointness.
@@ -477,7 +447,7 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
                 let Some(cond) = bit_ranges_disjoint_expr(r1, r2) else {
                     return Validity::Valid;
                 };
-                match check(&cond) {
+                match check_with_opt_guard(combined_guard.as_ref(), &cond, solver) {
                     Validity::Valid => return Validity::Valid,
                     Validity::Unknown => {
                         saw_unknown = true;
@@ -506,7 +476,7 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
     if disjuncts.len() > 1
         && let Some(combined) = disjuncts.into_iter().reduce(|acc, c| acc.or(&c))
     {
-        match check(&combined) {
+        match check_with_opt_guard(combined_guard.as_ref(), &combined, solver) {
             Validity::Valid => return Validity::Valid,
             Validity::Unknown => return Validity::Unknown,
             Validity::Invalid => return Validity::Invalid,
@@ -538,13 +508,9 @@ fn bit_ranges_equal(
     if r1.len() != r2.len() {
         return Validity::Invalid;
     }
-    let check = |cond: &BoolExpr| match guard {
-        Some(g) => solver.check_implies(g, cond),
-        None => solver.check_validity(cond),
-    };
     let mut acc = Validity::Valid;
     for ((m1, l1), (m2, l2)) in r1.iter().zip(r2.iter()) {
-        match check(&m1.eq(m2).and(&l1.eq(l2))) {
+        match check_with_opt_guard(guard, &m1.eq(m2).and(&l1.eq(l2)), solver) {
             Validity::Valid => {}
             Validity::Invalid => return Validity::Invalid,
             Validity::Unknown => acc = Validity::Unknown,
@@ -624,14 +590,10 @@ fn bit_ranges_disjoint_failing_cond(
     guard: Option<&BoolExpr>,
     solver: &Z3Solver,
 ) -> Option<BoolExpr> {
-    let check = |cond: &BoolExpr| match guard {
-        Some(g) => solver.check_implies(g, cond),
-        None => solver.check_validity(cond),
-    };
     for (m1, l1) in r1 {
         for (m2, l2) in r2 {
             let cond = m1.lt(l2).or(&m2.lt(l1));
-            if check(&cond) == Validity::Invalid {
+            if check_with_opt_guard(guard, &cond, solver) == Validity::Invalid {
                 return Some(cond);
             }
         }
@@ -648,10 +610,6 @@ pub fn paths_disjoint_failing_cond(
         return None;
     }
     let combined_guard = combine_guards(a.guard.as_ref(), b.guard.as_ref());
-    let check = |cond: &BoolExpr| match combined_guard {
-        Some(ref g) => solver.check_implies(g, cond),
-        None => solver.check_validity(cond),
-    };
     let mut disjuncts: Vec<BoolExpr> = Vec::new();
     for (s1, s2) in a.steps.iter().zip(b.steps.iter()) {
         match (s1, s2) {
@@ -659,7 +617,9 @@ pub fn paths_disjoint_failing_cond(
             (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) if i1 == i2 => {}
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
                 let cond = i1.neq(i2);
-                if check(&cond) == Validity::Invalid {
+                if check_with_opt_guard(combined_guard.as_ref(), &cond, solver)
+                    == Validity::Invalid
+                {
                     disjuncts.push(cond);
                 } else {
                     return None;
