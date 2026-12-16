@@ -1667,3 +1667,1674 @@ fn optimize_design_folds_constants_propagates_aliases_and_prunes_dead_wires() {
         }
     );
 }
+
+fn make_base_memory_module(
+    id: u32,
+    name: &str,
+    clock: SignalId,
+    enable: Option<SignalId>,
+    initial: Option<BitConst>,
+) -> IrModule {
+    let clk = SignalId(0);
+    let raddr = SignalId(1);
+    let waddr = SignalId(2);
+    let rdata = SignalId(3);
+    let wdata = SignalId(4);
+    let wmask = SignalId(5);
+    let cond_a = SignalId(6);
+    let cond_b = SignalId(7);
+    IrModule {
+        id: ModuleId(id),
+        name: name.to_string(),
+        source_name: name.to_string(),
+        is_top: true,
+        ports: vec![
+            IrPort {
+                signal: clk,
+                name: "clk".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: raddr,
+                name: "raddr".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: waddr,
+                name: "waddr".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: rdata,
+                name: "rdata".to_string(),
+                dir: PortDir::Output,
+            },
+            IrPort {
+                signal: wdata,
+                name: "wdata".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: wmask,
+                name: "wmask".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: cond_a,
+                name: "cond_a".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: cond_b,
+                name: "cond_b".to_string(),
+                dir: PortDir::Input,
+            },
+        ],
+        interfaces: vec![],
+        signals: vec![
+            IrSignal {
+                id: clk,
+                name: "clk".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Clock,
+            },
+            IrSignal {
+                id: raddr,
+                name: "raddr".to_string(),
+                kind: SignalKind::PortInput,
+                width: 2,
+                hw_type: HwType::Bits { width: 2 },
+            },
+            IrSignal {
+                id: waddr,
+                name: "waddr".to_string(),
+                kind: SignalKind::PortInput,
+                width: 2,
+                hw_type: HwType::Bits { width: 2 },
+            },
+            IrSignal {
+                id: rdata,
+                name: "rdata".to_string(),
+                kind: SignalKind::PortOutput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: wdata,
+                name: "wdata".to_string(),
+                kind: SignalKind::PortInput,
+                width: 8,
+                hw_type: HwType::Bits { width: 8 },
+            },
+            IrSignal {
+                id: wmask,
+                name: "wmask".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            },
+            IrSignal {
+                id: cond_a,
+                name: "cond_a".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            },
+            IrSignal {
+                id: cond_b,
+                name: "cond_b".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            },
+        ],
+        instances: vec![],
+        assigns: vec![],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+        implementation: Implementation::Memory {
+            clock,
+            depth: 4,
+            width: 8,
+            reads: 1,
+            writes: 1,
+            synchronous: true,
+            initial,
+            enable,
+        },
+        properties: vec![],
+    }
+}
+
+fn drop_expr_iteratively(root: Expr) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Const(_) | Expr::Signal { .. } => {}
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(*operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+            Expr::Concat { parts, .. } => stack.extend(parts),
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(*cond);
+                stack.push(*then_val);
+                stack.push(*else_val);
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.push(*index);
+                stack.extend(elements);
+            }
+        }
+    }
+}
+
+#[test]
+fn optimize_design_preserves_memory_wire_enable_and_clock() {
+    // Variant 1: computed 1-bit Wire enable (cond_a & cond_b) + dead wire + timing metadata.
+    let en_wire = SignalId(10);
+    let dead_wire = SignalId(11);
+    let mut m1 = make_base_memory_module(0, "MemComputedEn", SignalId(0), Some(en_wire), None);
+    m1.signals.push(IrSignal {
+        id: en_wire,
+        name: "_gate_en".to_string(),
+        kind: SignalKind::Wire,
+        width: 1,
+        hw_type: HwType::Bits { width: 1 },
+    });
+    m1.signals.push(IrSignal {
+        id: dead_wire,
+        name: "dead_wire".to_string(),
+        kind: SignalKind::Wire,
+        width: 1,
+        hw_type: HwType::Bits { width: 1 },
+    });
+    m1.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: en_wire },
+        rhs: Expr::Binary {
+            op: BinaryOp::BitAnd,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(6),
+                width: 1,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: SignalId(7),
+                width: 1,
+            }),
+            width: 1,
+        },
+    });
+    m1.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: dead_wire },
+        rhs: Expr::Binary {
+            op: BinaryOp::BitXor,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(6),
+                width: 1,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: SignalId(7),
+                width: 1,
+            }),
+            width: 1,
+        },
+    });
+    let mut timing_map = std::collections::BTreeMap::new();
+    let mut m1_timing = IrModuleTiming::default();
+    m1_timing
+        .signal_timings
+        .insert(en_wire, IrTiming::Dynamic { clock: "clk".into() });
+    m1_timing
+        .signal_timings
+        .insert(dead_wire, IrTiming::Dynamic { clock: "clk".into() });
+    timing_map.insert(ModuleId(0), m1_timing);
+
+    let mut d1 = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m1],
+        module_locs: Default::default(),
+        module_timing: timing_map,
+    };
+    assert_eq!(verify_design(&d1), Ok(()));
+    optimize_design(&mut d1);
+    assert_eq!(verify_design(&d1), Ok(()));
+    let opt1 = &d1.modules[0];
+    assert!(opt1.signal(en_wire).is_some(), "en_wire must remain live");
+    assert!(
+        opt1.assigns
+            .iter()
+            .any(|a| a.lhs == LValue::Whole { signal: en_wire }),
+        "en_wire driving assign must survive"
+    );
+    assert!(opt1.signal(dead_wire).is_none(), "dead wire must be pruned");
+    assert!(
+        !opt1
+            .assigns
+            .iter()
+            .any(|a| a.lhs == LValue::Whole { signal: dead_wire }),
+        "dead wire assign must be pruned"
+    );
+    let t1 = &d1.module_timing[&ModuleId(0)].signal_timings;
+    assert!(t1.contains_key(&en_wire));
+    assert!(!t1.contains_key(&dead_wire));
+
+    // Variant 2: alias 1-bit Wire enable (assign en_alias = cond_a) + Wire clock.
+    let en_alias = SignalId(10);
+    let clk_wire = SignalId(12);
+    let mut m2 = make_base_memory_module(0, "MemAliasEn", clk_wire, Some(en_alias), None);
+    m2.signals.push(IrSignal {
+        id: en_alias,
+        name: "en_alias".to_string(),
+        kind: SignalKind::Wire,
+        width: 1,
+        hw_type: HwType::Bits { width: 1 },
+    });
+    m2.signals.push(IrSignal {
+        id: clk_wire,
+        name: "clk_wire".to_string(),
+        kind: SignalKind::Wire,
+        width: 1,
+        hw_type: HwType::Clock,
+    });
+    m2.signals.push(IrSignal {
+        id: dead_wire,
+        name: "dead_wire".to_string(),
+        kind: SignalKind::Wire,
+        width: 1,
+        hw_type: HwType::Bits { width: 1 },
+    });
+    m2.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: en_alias },
+        rhs: Expr::Signal {
+            id: SignalId(6),
+            width: 1,
+        },
+    });
+    m2.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: clk_wire },
+        rhs: Expr::Signal {
+            id: SignalId(0),
+            width: 1,
+        },
+    });
+    m2.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: dead_wire },
+        rhs: Expr::Signal {
+            id: SignalId(7),
+            width: 1,
+        },
+    });
+
+    let mut d2 = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m2],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&d2), Ok(()));
+    optimize_design(&mut d2);
+    assert_eq!(verify_design(&d2), Ok(()));
+    let opt2 = &d2.modules[0];
+    assert!(
+        opt2.signal(en_alias).is_some(),
+        "en_alias must remain pinned and live"
+    );
+    assert!(
+        opt2.assigns
+            .iter()
+            .any(|a| a.lhs == LValue::Whole { signal: en_alias }),
+        "en_alias assign must survive"
+    );
+    assert!(
+        opt2.signal(clk_wire).is_some(),
+        "memory clock wire must remain live"
+    );
+    assert!(
+        opt2.assigns
+            .iter()
+            .any(|a| a.lhs == LValue::Whole { signal: clk_wire }),
+        "memory clock wire assign must survive"
+    );
+    assert!(opt2.signal(dead_wire).is_none(), "dead wire must be pruned");
+}
+
+#[test]
+fn optimize_design_propagates_alias_and_preserves_wire_in_seq_block() {
+    let mut m = make_simple_module(0, "SeqAliasAndLiveWire");
+    m.assigns.clear();
+    let reg_out = SignalId(10);
+    let alias_a = SignalId(11);
+    let expr_w = SignalId(12);
+    let dead_w = SignalId(13);
+    m.signals.extend([
+        IrSignal {
+            id: reg_out,
+            name: "reg_out".to_string(),
+            kind: SignalKind::Reg,
+            width: 8,
+            hw_type: HwType::Int { width: 8 },
+        },
+        IrSignal {
+            id: alias_a,
+            name: "alias_a".to_string(),
+            kind: SignalKind::Wire,
+            width: 8,
+            hw_type: HwType::Int { width: 8 },
+        },
+        IrSignal {
+            id: expr_w,
+            name: "expr_w".to_string(),
+            kind: SignalKind::Wire,
+            width: 8,
+            hw_type: HwType::Int { width: 8 },
+        },
+        IrSignal {
+            id: dead_w,
+            name: "dead_w".to_string(),
+            kind: SignalKind::Wire,
+            width: 8,
+            hw_type: HwType::Int { width: 8 },
+        },
+    ]);
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: alias_a },
+        rhs: Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: expr_w },
+        rhs: Expr::Binary {
+            op: BinaryOp::BitAnd,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: SignalId(2),
+                width: 8,
+            }),
+            width: 8,
+        },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: dead_w },
+        rhs: Expr::Binary {
+            op: BinaryOp::BitOr,
+            lhs: Box::new(Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: SignalId(2),
+                width: 8,
+            }),
+            width: 8,
+        },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: Expr::Signal {
+            id: reg_out,
+            width: 8,
+        },
+    });
+    m.seq_blocks.push(IrSeqBlock {
+        name: None,
+        clock: SignalId(0),
+        edge: ClockEdge::Posedge,
+        reset: None,
+        stmts: vec![Stmt::Assign {
+            lhs: LValue::Whole { signal: reg_out },
+            rhs: Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(Expr::Signal {
+                    id: alias_a,
+                    width: 8,
+                }),
+                rhs: Box::new(Expr::Signal {
+                    id: expr_w,
+                    width: 8,
+                }),
+                width: 8,
+            },
+        }],
+    });
+
+    let mut design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt = &design.modules[0];
+    assert!(
+        opt.signal(alias_a).is_none(),
+        "alias wire read in seq_block RHS must be copy-propagated and pruned"
+    );
+    assert!(
+        opt.signal(expr_w).is_some(),
+        "non-alias wire read in seq_block RHS must stay live"
+    );
+    assert!(opt.signal(dead_w).is_none(), "dead wire must be pruned");
+    assert_eq!(
+        opt.seq_blocks[0].stmts[0],
+        Stmt::Assign {
+            lhs: LValue::Whole { signal: reg_out },
+            rhs: Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                }),
+                rhs: Box::new(Expr::Signal {
+                    id: expr_w,
+                    width: 8,
+                }),
+                width: 8,
+            },
+        }
+    );
+}
+
+#[test]
+fn verifier_validates_memory_initial_bit_const_and_non_clock_enable() {
+    let make_design = |m: IrModule| IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+
+    // 1. 4-state 'x' character in Memory.initial
+    let m_four_state = make_base_memory_module(
+        0,
+        "MemFourStateInit",
+        SignalId(0),
+        None,
+        Some(BitConst {
+            width: 8,
+            bits: "10x10101".into(),
+        }),
+    );
+    let errs = verify_design(&make_design(m_four_state)).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("invalid non-binary character 'x'")),
+        "expected non-binary char error, got: {errs:?}"
+    );
+
+    // 2. BitConst width != bits.len() in Memory.initial
+    let m_len_mismatch = make_base_memory_module(
+        0,
+        "MemLenMismatchInit",
+        SignalId(0),
+        None,
+        Some(BitConst {
+            width: 8,
+            bits: "101".into(),
+        }),
+    );
+    let errs = verify_design(&make_design(m_len_mismatch)).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("BitConst width 8 does not match bit string length 3")),
+        "expected BitConst width/len error, got: {errs:?}"
+    );
+
+    // 3. HwType::Clock used as Memory.enable
+    let m_clock_en = make_base_memory_module(0, "MemClockEn", SignalId(0), Some(SignalId(0)), None);
+    let errs = verify_design(&make_design(m_clock_en)).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("invalid memory ports, dimensions or initialization")),
+        "expected invalid memory error for clock enable, got: {errs:?}"
+    );
+
+    // 4. Valid 8-bit binary initial and 1-bit non-clock enable
+    let m_ok = make_base_memory_module(
+        0,
+        "MemOk",
+        SignalId(0),
+        Some(SignalId(6)),
+        Some(BitConst {
+            width: 8,
+            bits: "10101010".into(),
+        }),
+    );
+    assert_eq!(verify_design(&make_design(m_ok)), Ok(()));
+}
+
+#[test]
+fn optimize_design_handles_deep_expr_without_stack_overflow() {
+    let mut m = make_simple_module(0, "DeepOptExpr");
+    m.assigns.clear();
+    let alias_a = SignalId(10);
+    m.signals.push(IrSignal {
+        id: alias_a,
+        name: "alias_a".to_string(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Int { width: 8 },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: alias_a },
+        rhs: Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        },
+    });
+
+    let mut expr = Expr::Signal {
+        id: alias_a,
+        width: 8,
+    };
+    for _ in 0..2500 {
+        expr = Expr::Binary {
+            op: BinaryOp::BitXor,
+            lhs: Box::new(expr),
+            rhs: Box::new(Expr::Const(BitConst::from_u128(1, 8))),
+            width: 8,
+        };
+    }
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: expr,
+    });
+
+    let mut design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt_m = &mut design.modules[0];
+    assert!(
+        opt_m.signal(alias_a).is_none(),
+        "alias_a in deep expr should be substituted and pruned"
+    );
+    assert_eq!(opt_m.assigns.len(), 1);
+    let mut reads = Vec::new();
+    crate::opt::collect_expr_signals(&opt_m.assigns[0].rhs, &mut reads);
+    assert_eq!(reads, vec![SignalId(1)]);
+
+    if let Some(a) = opt_m.assigns.pop() {
+        drop_expr_iteratively(a.rhs);
+    }
+}
+
+#[test]
+fn fold_const_expr_select_wide_index_does_not_truncate() {
+    let idx = Expr::Const(BitConst::from_u128(1u128 << 64, 65));
+    let elements = vec![
+        Expr::Const(BitConst::from_u64(0xAA, 8)),
+        Expr::Const(BitConst::from_u64(0xBB, 8)),
+    ];
+
+    let sel_zero = Expr::Select {
+        index: Box::new(idx.clone()),
+        elements: elements.clone(),
+        default_zero: true,
+        width: 8,
+    };
+    assert_eq!(fold_const_expr(&sel_zero), Some(BitConst::zero(8)));
+
+    let sel_last = Expr::Select {
+        index: Box::new(idx),
+        elements,
+        default_zero: false,
+        width: 8,
+    };
+    assert_eq!(
+        fold_const_expr(&sel_last),
+        Some(BitConst::from_u64(0xBB, 8))
+    );
+
+    // Empty elements with !default_zero must stay unchanged (None from fold_const_expr).
+    let sel_empty = Expr::Select {
+        index: Box::new(Expr::Const(BitConst::from_u64(0, 1))),
+        elements: vec![],
+        default_zero: false,
+        width: 8,
+    };
+    assert_eq!(fold_const_expr(&sel_empty), None);
+}
+
+#[test]
+fn fold_const_expr_slice_through_concat_mux_and_nested_slice() {
+    // 1. Slice(Concat(Const, Const)) -> Const
+    let slice_concat_const = Expr::Slice {
+        operand: Box::new(Expr::Concat {
+            parts: vec![
+                Expr::Const(BitConst::from_u64(0xAB, 8)),
+                Expr::Const(BitConst::from_u64(0xCD, 8)),
+            ],
+            width: 16,
+        }),
+        hi: 11,
+        lo: 4,
+    };
+    assert_eq!(
+        fold_const_expr(&slice_concat_const),
+        Some(BitConst::from_u64(0xBC, 8))
+    );
+
+    // 2. Non-ascii malformed BitConst in Slice must not panic on byte indexing
+    let malformed_slice = Expr::Slice {
+        operand: Box::new(Expr::Const(BitConst {
+            width: 3,
+            bits: "é0".to_string(),
+        })),
+        hi: 1,
+        lo: 0,
+    };
+    assert_eq!(fold_const_expr(&malformed_slice), None);
+
+    // 3. Slice(Concat), Slice(Mux), and nested Slice(Slice) in optimize_design
+    let mut m = make_simple_module(0, "SliceFoldOpt");
+    m.assigns.clear();
+    let cond = SignalId(10);
+    let wide = SignalId(11);
+    let out_concat = SignalId(12);
+    let out_mux = SignalId(13);
+    let out_nested = SignalId(14);
+    m.signals.extend([
+        IrSignal {
+            id: cond,
+            name: "cond".to_string(),
+            kind: SignalKind::PortInput,
+            width: 1,
+            hw_type: HwType::Bits { width: 1 },
+        },
+        IrSignal {
+            id: wide,
+            name: "wide".to_string(),
+            kind: SignalKind::PortInput,
+            width: 16,
+            hw_type: HwType::Bits { width: 16 },
+        },
+        IrSignal {
+            id: out_concat,
+            name: "out_concat".to_string(),
+            kind: SignalKind::PortOutput,
+            width: 16,
+            hw_type: HwType::Bits { width: 16 },
+        },
+        IrSignal {
+            id: out_mux,
+            name: "out_mux".to_string(),
+            kind: SignalKind::PortOutput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+        IrSignal {
+            id: out_nested,
+            name: "out_nested".to_string(),
+            kind: SignalKind::PortOutput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        },
+    ]);
+    m.ports.extend([
+        IrPort {
+            signal: cond,
+            name: "cond".to_string(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: wide,
+            name: "wide".to_string(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: out_concat,
+            name: "out_concat".to_string(),
+            dir: PortDir::Output,
+        },
+        IrPort {
+            signal: out_mux,
+            name: "out_mux".to_string(),
+            dir: PortDir::Output,
+        },
+        IrPort {
+            signal: out_nested,
+            name: "out_nested".to_string(),
+            dir: PortDir::Output,
+        },
+    ]);
+
+    // out_concat = Slice(Concat([0xAB (8b), Signal(1, 8b), 0xCD (8b)]), 19, 4)
+    //           -> Concat([0xB (4b), Signal(1, 8b), 0xC (4b)], 16)
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_concat },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Concat {
+                parts: vec![
+                    Expr::Const(BitConst::from_u64(0xAB, 8)),
+                    Expr::Signal {
+                        id: SignalId(1),
+                        width: 8,
+                    },
+                    Expr::Const(BitConst::from_u64(0xCD, 8)),
+                ],
+                width: 24,
+            }),
+            hi: 19,
+            lo: 4,
+        },
+    });
+    // out_mux = Slice(Mux(cond, Concat([0xAA, 0xBB]), 0x1234), 7, 0) -> Mux(cond, 0xBB, 0x34)
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_mux },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Mux {
+                cond: Box::new(Expr::Signal { id: cond, width: 1 }),
+                then_val: Box::new(Expr::Concat {
+                    parts: vec![
+                        Expr::Const(BitConst::from_u64(0xAA, 8)),
+                        Expr::Const(BitConst::from_u64(0xBB, 8)),
+                    ],
+                    width: 16,
+                }),
+                else_val: Box::new(Expr::Const(BitConst::from_u64(0x1234, 16))),
+                width: 16,
+            }),
+            hi: 7,
+            lo: 0,
+        },
+    });
+    // out_nested = Slice(Slice(Slice(wide, 13, 2), 9, 2), 7, 0) -> Slice(wide, 11, 4)
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_nested },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Slice {
+                operand: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: wide,
+                        width: 16,
+                    }),
+                    hi: 13,
+                    lo: 2,
+                }),
+                hi: 9,
+                lo: 2,
+            }),
+            hi: 7,
+            lo: 0,
+        },
+    });
+    // Drive unused `out` port so everything stays valid
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        },
+    });
+
+    let mut design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt = &design.modules[0];
+    assert_eq!(
+        opt.assigns[0].rhs,
+        Expr::Concat {
+            parts: vec![
+                Expr::Const(BitConst::from_u64(0xB, 4)),
+                Expr::Signal {
+                    id: SignalId(1),
+                    width: 8,
+                },
+                Expr::Const(BitConst::from_u64(0xC, 4)),
+            ],
+            width: 16,
+        }
+    );
+    assert_eq!(
+        opt.assigns[1].rhs,
+        Expr::Mux {
+            cond: Box::new(Expr::Signal { id: cond, width: 1 }),
+            then_val: Box::new(Expr::Const(BitConst::from_u64(0xBB, 8))),
+            else_val: Box::new(Expr::Const(BitConst::from_u64(0x34, 8))),
+            width: 8,
+        }
+    );
+    assert_eq!(
+        opt.assigns[2].rhs,
+        Expr::Slice {
+            operand: Box::new(Expr::Signal {
+                id: wide,
+                width: 16,
+            }),
+            hi: 11,
+            lo: 4,
+        }
+    );
+}
+
+#[test]
+fn eliminate_dead_wires_handles_long_wire_chain_and_multi_slice_drivers() {
+    let mut m = make_simple_module(0, "LongDceChain");
+    m.assigns.clear();
+
+    let mut prev_live = SignalId(1);
+    for i in 0..1000u32 {
+        let sid = SignalId(100 + i);
+        m.signals.push(IrSignal {
+            id: sid,
+            name: format!("live_{i}"),
+            kind: SignalKind::Wire,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        });
+        m.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: sid },
+            rhs: Expr::Binary {
+                op: BinaryOp::BitXor,
+                lhs: Box::new(Expr::Signal {
+                    id: prev_live,
+                    width: 8,
+                }),
+                rhs: Box::new(Expr::Const(BitConst::from_u64(1, 8))),
+                width: 8,
+            },
+        });
+        prev_live = sid;
+    }
+
+    let mut prev_dead = SignalId(2);
+    for i in 0..1000u32 {
+        let sid = SignalId(2000 + i);
+        m.signals.push(IrSignal {
+            id: sid,
+            name: format!("dead_{i}"),
+            kind: SignalKind::Wire,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        });
+        m.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: sid },
+            rhs: Expr::Binary {
+                op: BinaryOp::BitXor,
+                lhs: Box::new(Expr::Signal {
+                    id: prev_dead,
+                    width: 8,
+                }),
+                rhs: Box::new(Expr::Const(BitConst::from_u64(2, 8))),
+                width: 8,
+            },
+        });
+        prev_dead = sid;
+    }
+
+    let multi = SignalId(5000);
+    m.signals.push(IrSignal {
+        id: multi,
+        name: "multi_slice".to_string(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Slice {
+            signal: multi,
+            lo: 0,
+            width: 4,
+        },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            }),
+            hi: 3,
+            lo: 0,
+        },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Slice {
+            signal: multi,
+            lo: 4,
+            width: 4,
+        },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Signal {
+                id: SignalId(2),
+                width: 8,
+            }),
+            hi: 7,
+            lo: 4,
+        },
+    });
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: Expr::Binary {
+            op: BinaryOp::BitXor,
+            lhs: Box::new(Expr::Signal {
+                id: prev_live,
+                width: 8,
+            }),
+            rhs: Box::new(Expr::Signal {
+                id: multi,
+                width: 8,
+            }),
+            width: 8,
+        },
+    });
+
+    let mut design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+
+    let opt = &design.modules[0];
+    for i in 0..1000u32 {
+        assert!(
+            opt.signal(SignalId(100 + i)).is_some(),
+            "live chain wire {i} must survive"
+        );
+        assert!(
+            opt.signal(SignalId(2000 + i)).is_none(),
+            "dead chain wire {i} must be pruned"
+        );
+    }
+    assert!(opt.signal(multi).is_some());
+    assert_eq!(
+        opt.assigns
+            .iter()
+            .filter(|a| a.lhs.signal() == multi)
+            .count(),
+        2
+    );
+    assert_eq!(opt.assigns.len(), 1003);
+}
+
+#[test]
+fn fold_expr_handles_deep_nested_identity_wrappers() {
+    let wrap_identity_1500 = |mut expr: Expr| -> Expr {
+        for i in 0..1500u32 {
+            expr = match i % 5 {
+                0 => Expr::ZeroExtend {
+                    operand: Box::new(expr),
+                    width: 8,
+                },
+                1 => Expr::SignExtend {
+                    operand: Box::new(expr),
+                    width: 8,
+                },
+                2 => Expr::Slice {
+                    operand: Box::new(expr),
+                    hi: 7,
+                    lo: 0,
+                },
+                3 => Expr::Repeat {
+                    operand: Box::new(expr),
+                    count: 1,
+                    width: 8,
+                },
+                _ => Expr::Mux {
+                    cond: Box::new(Expr::Const(BitConst::from_u64(1, 1))),
+                    then_val: Box::new(expr),
+                    else_val: Box::new(Expr::Const(BitConst::zero(8))),
+                    width: 8,
+                },
+            };
+        }
+        expr
+    };
+
+    let const_wrapped = wrap_identity_1500(Expr::Const(BitConst::from_u64(0x5A, 8)));
+    assert_eq!(
+        fold_const_expr(&const_wrapped),
+        Some(BitConst::from_u64(0x5A, 8))
+    );
+    drop_expr_iteratively(const_wrapped);
+
+    let mut m = make_simple_module(0, "DeepIdentity");
+    m.assigns.clear();
+    m.assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: SignalId(3) },
+        rhs: wrap_identity_1500(Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        }),
+    });
+    let mut design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&design), Ok(()));
+    optimize_design(&mut design);
+    assert_eq!(verify_design(&design), Ok(()));
+    assert_eq!(
+        design.modules[0].assigns[0].rhs,
+        Expr::Signal {
+            id: SignalId(1),
+            width: 8,
+        }
+    );
+}
+
+#[test]
+fn verifier_handles_many_sliced_outputs_and_cross_instance_feedthrough() {
+    let clk = SignalId(0);
+    let x = SignalId(1);
+    let reg_out = SignalId(2);
+    let mut child_ports = vec![
+        IrPort {
+            signal: clk,
+            name: "clk".to_string(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: x,
+            name: "x".to_string(),
+            dir: PortDir::Input,
+        },
+        IrPort {
+            signal: reg_out,
+            name: "reg_out".to_string(),
+            dir: PortDir::Output,
+        },
+    ];
+    let mut child_signals = vec![
+        IrSignal {
+            id: clk,
+            name: "clk".to_string(),
+            kind: SignalKind::PortInput,
+            width: 1,
+            hw_type: HwType::Clock,
+        },
+        IrSignal {
+            id: x,
+            name: "x".to_string(),
+            kind: SignalKind::PortInput,
+            width: 64,
+            hw_type: HwType::Bits { width: 64 },
+        },
+        IrSignal {
+            id: reg_out,
+            name: "reg_out".to_string(),
+            kind: SignalKind::PortOutput,
+            width: 64,
+            hw_type: HwType::Bits { width: 64 },
+        },
+        IrSignal {
+            id: SignalId(3),
+            name: "reg_state".to_string(),
+            kind: SignalKind::Reg,
+            width: 64,
+            hw_type: HwType::Bits { width: 64 },
+        },
+    ];
+    let mut child_assigns = vec![IrAssign {
+        lhs: LValue::Whole { signal: reg_out },
+        rhs: Expr::Signal {
+            id: SignalId(3),
+            width: 64,
+        },
+    }];
+    for i in 0..64u32 {
+        let osid = SignalId(10 + i);
+        child_ports.push(IrPort {
+            signal: osid,
+            name: format!("o{i}"),
+            dir: PortDir::Output,
+        });
+        child_signals.push(IrSignal {
+            id: osid,
+            name: format!("o{i}"),
+            kind: SignalKind::PortOutput,
+            width: 1,
+            hw_type: HwType::Bits { width: 1 },
+        });
+        child_assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: osid },
+            rhs: Expr::Slice {
+                operand: Box::new(Expr::Signal { id: x, width: 64 }),
+                hi: i,
+                lo: i,
+            },
+        });
+    }
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "WideSlicedChild".to_string(),
+        source_name: "WideSlicedChild".to_string(),
+        is_top: false,
+        ports: child_ports,
+        interfaces: vec![],
+        signals: child_signals,
+        instances: vec![],
+        assigns: child_assigns,
+        comb_blocks: vec![],
+        seq_blocks: vec![IrSeqBlock {
+            name: None,
+            clock: clk,
+            edge: ClockEdge::Posedge,
+            reset: None,
+            stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole {
+                    signal: SignalId(3),
+                },
+                rhs: Expr::Signal { id: x, width: 64 },
+            }],
+        }],
+        implementation: Implementation::Rtl,
+        properties: vec![],
+    };
+
+    let build_parent = |cyclic: bool| {
+        let mut p = make_simple_module(0, if cyclic { "ParentCyclic" } else { "ParentAcyclic" });
+        p.assigns.clear();
+        let in64 = SignalId(10);
+        let u_x = SignalId(11);
+        let u_reg = SignalId(12);
+        let out64 = SignalId(13);
+        p.ports.push(IrPort {
+            signal: in64,
+            name: "in64".to_string(),
+            dir: PortDir::Input,
+        });
+        p.ports.push(IrPort {
+            signal: out64,
+            name: "out64".to_string(),
+            dir: PortDir::Output,
+        });
+        p.signals.extend([
+            IrSignal {
+                id: in64,
+                name: "in64".to_string(),
+                kind: SignalKind::PortInput,
+                width: 64,
+                hw_type: HwType::Bits { width: 64 },
+            },
+            IrSignal {
+                id: u_x,
+                name: "u_x".to_string(),
+                kind: SignalKind::Wire,
+                width: 64,
+                hw_type: HwType::Bits { width: 64 },
+            },
+            IrSignal {
+                id: u_reg,
+                name: "u_reg".to_string(),
+                kind: SignalKind::Wire,
+                width: 64,
+                hw_type: HwType::Bits { width: 64 },
+            },
+            IrSignal {
+                id: out64,
+                name: "out64".to_string(),
+                kind: SignalKind::PortOutput,
+                width: 64,
+                hw_type: HwType::Bits { width: 64 },
+            },
+        ]);
+        let mut conns = vec![
+            ("clk".to_string(), SignalId(0)),
+            ("x".to_string(), u_x),
+            ("reg_out".to_string(), u_reg),
+        ];
+        let mut u_o_sids = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            let sid = SignalId(100 + i);
+            u_o_sids.push(sid);
+            p.signals.push(IrSignal {
+                id: sid,
+                name: format!("u_o_{i}"),
+                kind: SignalKind::Wire,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            });
+            conns.push((format!("o{i}"), sid));
+        }
+        p.instances.push(IrInstance {
+            name: "u".to_string(),
+            module: ModuleId(1),
+            connections: conns,
+        });
+        // Lower 32 bits of u_x come from in64[31:0]; bit 32..63 come from u_o_0..31 (acyclic),
+        // or if `cyclic`, bit 17 of u_x also depends on u_o_17 (loop!).
+        p.assigns.push(IrAssign {
+            lhs: LValue::Slice {
+                signal: u_x,
+                lo: 0,
+                width: 32,
+            },
+            rhs: if cyclic {
+                Expr::Concat {
+                    parts: vec![
+                        Expr::Slice {
+                            operand: Box::new(Expr::Signal {
+                                id: in64,
+                                width: 64,
+                            }),
+                            hi: 31,
+                            lo: 18,
+                        },
+                        Expr::Signal {
+                            id: u_o_sids[17],
+                            width: 1,
+                        },
+                        Expr::Slice {
+                            operand: Box::new(Expr::Signal {
+                                id: in64,
+                                width: 64,
+                            }),
+                            hi: 16,
+                            lo: 0,
+                        },
+                    ],
+                    width: 32,
+                }
+            } else {
+                Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: in64,
+                        width: 64,
+                    }),
+                    hi: 31,
+                    lo: 0,
+                }
+            },
+        });
+        for i in 0..32u32 {
+            p.assigns.push(IrAssign {
+                lhs: LValue::Slice {
+                    signal: u_x,
+                    lo: 32 + i,
+                    width: 1,
+                },
+                rhs: Expr::Signal {
+                    id: u_o_sids[i as usize],
+                    width: 1,
+                },
+            });
+        }
+        p.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: out64 },
+            rhs: Expr::Binary {
+                op: BinaryOp::BitXor,
+                lhs: Box::new(Expr::Signal {
+                    id: u_reg,
+                    width: 64,
+                }),
+                rhs: Box::new(Expr::Concat {
+                    parts: u_o_sids
+                        .iter()
+                        .rev()
+                        .map(|&id| Expr::Signal { id, width: 1 })
+                        .collect(),
+                    width: 64,
+                }),
+                width: 64,
+            },
+        });
+        p.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: SignalId(3) },
+            rhs: Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            },
+        });
+        p
+    };
+
+    let acyclic_design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child.clone(), build_parent(false)],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    assert_eq!(verify_design(&acyclic_design), Ok(()));
+
+    let cyclic_design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child, build_parent(true)],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    };
+    let errs = verify_design(&cyclic_design).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("combinational loop")),
+        "expected combinational loop error, got: {errs:?}"
+    );
+}
+
+#[test]
+fn verifier_merges_same_source_drives_and_caches_child_ports() {
+    // Part 1: 2,000-arm Stmt::Case + 64 out-of-order adjacent 8-bit slices on 512-bit Reg.
+    let make_reg_module = |omit_slice: Option<u32>, second_seq_slice: Option<u32>| {
+        let mut m = make_simple_module(0, "SameSourceMerge");
+        m.assigns.clear();
+        let sel = SignalId(10);
+        let reg_big = SignalId(11);
+        let out_big = SignalId(12);
+        m.ports.push(IrPort {
+            signal: sel,
+            name: "sel".to_string(),
+            dir: PortDir::Input,
+        });
+        m.ports.push(IrPort {
+            signal: out_big,
+            name: "out_big".to_string(),
+            dir: PortDir::Output,
+        });
+        m.signals.extend([
+            IrSignal {
+                id: sel,
+                name: "sel".to_string(),
+                kind: SignalKind::PortInput,
+                width: 11,
+                hw_type: HwType::Bits { width: 11 },
+            },
+            IrSignal {
+                id: reg_big,
+                name: "reg_big".to_string(),
+                kind: SignalKind::Reg,
+                width: 512,
+                hw_type: HwType::Bits { width: 512 },
+            },
+            IrSignal {
+                id: out_big,
+                name: "out_big".to_string(),
+                kind: SignalKind::PortOutput,
+                width: 512,
+                hw_type: HwType::Bits { width: 512 },
+            },
+        ]);
+        m.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: out_big },
+            rhs: Expr::Signal {
+                id: reg_big,
+                width: 512,
+            },
+        });
+        m.assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: SignalId(3) },
+            rhs: Expr::Signal {
+                id: SignalId(1),
+                width: 8,
+            },
+        });
+
+        let mut case_items = Vec::with_capacity(2000);
+        for i in 0..2000u64 {
+            case_items.push(CaseItem {
+                patterns: vec![BitConst::from_u64(i, 11)],
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: reg_big,
+                        lo: 0,
+                        width: 8,
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(i & 0xff, 8)),
+                }],
+            });
+        }
+        let mut stmts = vec![Stmt::Case {
+            scrutinee: Expr::Signal {
+                id: sel,
+                width: 11,
+            },
+            unique: false,
+            items: case_items,
+            default: vec![],
+        }];
+        // Out-of-order: even slices first, then odd slices
+        for parity in [0u32, 1u32] {
+            for i in (parity..64).step_by(2) {
+                if omit_slice == Some(i) {
+                    continue;
+                }
+                stmts.push(Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: reg_big,
+                        lo: i * 8,
+                        width: 8,
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(u64::from(i), 8)),
+                });
+            }
+        }
+        let mut seq_blocks = vec![IrSeqBlock {
+            name: Some("blk0".into()),
+            clock: SignalId(0),
+            edge: ClockEdge::Posedge,
+            reset: None,
+            stmts,
+        }];
+        if let Some(slice_idx) = second_seq_slice {
+            seq_blocks.push(IrSeqBlock {
+                name: Some("blk1".into()),
+                clock: SignalId(0),
+                edge: ClockEdge::Posedge,
+                reset: None,
+                stmts: vec![Stmt::Assign {
+                    lhs: LValue::Slice {
+                        signal: reg_big,
+                        lo: slice_idx * 8,
+                        width: 8,
+                    },
+                    rhs: Expr::Const(BitConst::from_u64(0xFF, 8)),
+                }],
+            });
+        }
+        m.seq_blocks = seq_blocks;
+        IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            top_modules: vec![ModuleId(0)],
+            modules: vec![m],
+            module_locs: Default::default(),
+            module_timing: Default::default(),
+        }
+    };
+
+    assert_eq!(verify_design(&make_reg_module(None, None)), Ok(()));
+    let conflict_errs = verify_design(&make_reg_module(None, Some(25))).unwrap_err();
+    assert!(
+        conflict_errs
+            .iter()
+            .any(|e| e.message.contains("multiple/conflicting drivers")
+                && e.message.contains("[200..208]")),
+        "expected conflict on bits [200..208], got: {conflict_errs:?}"
+    );
+    // Leaving a gap at slice 62 and having seq_block #1 drive only slice 62 succeeds.
+    assert_eq!(verify_design(&make_reg_module(Some(62), Some(62))), Ok(()));
+
+    // Part 2: many child ports cached in child_port_maps.
+    let mut child_ports = Vec::new();
+    let mut child_signals = Vec::new();
+    for i in 0..64u32 {
+        let sid = SignalId(i);
+        child_ports.push(IrPort {
+            signal: sid,
+            name: format!("p{i}"),
+            dir: PortDir::Input,
+        });
+        child_signals.push(IrSignal {
+            id: sid,
+            name: format!("p{i}"),
+            kind: SignalKind::PortInput,
+            width: 8,
+            hw_type: HwType::Bits { width: 8 },
+        });
+    }
+    let q_id = SignalId(64);
+    child_ports.push(IrPort {
+        signal: q_id,
+        name: "q".to_string(),
+        dir: PortDir::Output,
+    });
+    child_signals.push(IrSignal {
+        id: q_id,
+        name: "q".to_string(),
+        kind: SignalKind::PortOutput,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    let child = IrModule {
+        id: ModuleId(1),
+        name: "ManyPortsChild".to_string(),
+        source_name: "ManyPortsChild".to_string(),
+        is_top: false,
+        ports: child_ports,
+        interfaces: vec![],
+        signals: child_signals,
+        instances: vec![],
+        assigns: vec![IrAssign {
+            lhs: LValue::Whole { signal: q_id },
+            rhs: Expr::Signal {
+                id: SignalId(0),
+                width: 8,
+            },
+        }],
+        comb_blocks: vec![],
+        seq_blocks: vec![],
+        implementation: Implementation::Rtl,
+        properties: vec![],
+    };
+
+    let mut parent_ok = make_simple_module(0, "ParentManyPortsOk");
+    let mut conns_ok: Vec<(String, SignalId)> =
+        (0..64).map(|i| (format!("p{i}"), SignalId(1))).collect();
+    conns_ok.push(("q".to_string(), SignalId(10)));
+    parent_ok.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "u_q".to_string(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    parent_ok.instances.push(IrInstance {
+        name: "u".to_string(),
+        module: ModuleId(1),
+        connections: conns_ok,
+    });
+    assert_eq!(
+        verify_design(&IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            top_modules: vec![ModuleId(0)],
+            modules: vec![child.clone(), parent_ok],
+            module_locs: Default::default(),
+            module_timing: Default::default(),
+        }),
+        Ok(())
+    );
+
+    let mut parent_bad = make_simple_module(0, "ParentManyPortsBad");
+    parent_bad.signals.push(IrSignal {
+        id: SignalId(10),
+        name: "u_q".to_string(),
+        kind: SignalKind::Wire,
+        width: 8,
+        hw_type: HwType::Bits { width: 8 },
+    });
+    parent_bad.signals.push(IrSignal {
+        id: SignalId(11),
+        name: "narrow".to_string(),
+        kind: SignalKind::Wire,
+        width: 4,
+        hw_type: HwType::Bits { width: 4 },
+    });
+    parent_bad.assigns.push(IrAssign {
+        lhs: LValue::Whole {
+            signal: SignalId(11),
+        },
+        rhs: Expr::Const(BitConst::zero(4)),
+    });
+    let mut conns_bad: Vec<(String, SignalId)> = (0..64)
+        .filter(|&i| i != 2) // missing input p2
+        .map(|i| {
+            let sid = if i == 1 { SignalId(11) } else { SignalId(1) }; // width mismatch on p1
+            (format!("p{i}"), sid)
+        })
+        .collect();
+    conns_bad.push(("p0".to_string(), SignalId(1))); // duplicate p0
+    conns_bad.push(("bogus".to_string(), SignalId(1))); // unknown port
+    conns_bad.push(("q".to_string(), SignalId(10)));
+    parent_bad.instances.push(IrInstance {
+        name: "u".to_string(),
+        module: ModuleId(1),
+        connections: conns_bad,
+    });
+    let bad_errs = verify_design(&IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![child, parent_bad],
+        module_locs: Default::default(),
+        module_timing: Default::default(),
+    })
+    .unwrap_err();
+    assert!(
+        bad_errs
+            .iter()
+            .any(|e| e.message.contains("connects port 'p0' multiple times")),
+        "expected duplicate port error, got: {bad_errs:?}"
+    );
+    assert!(
+        bad_errs
+            .iter()
+            .any(|e| e.message.contains("connects unknown port 'bogus'")),
+        "expected unknown port error, got: {bad_errs:?}"
+    );
+    assert!(
+        bad_errs
+            .iter()
+            .any(|e| e.message.contains("port 'p1' width mismatch")),
+        "expected width mismatch error, got: {bad_errs:?}"
+    );
+    assert!(
+        bad_errs
+            .iter()
+            .any(|e| e.message.contains("missing connection for input port 'p2'")),
+        "expected missing port error, got: {bad_errs:?}"
+    );
+}

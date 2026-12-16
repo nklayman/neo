@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use crate::{
-    BinaryOp, BitConst, ClockEdge, Expr, HwType, IR_SCHEMA_VERSION, IrDesign, IrModule, IrSignal,
-    LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
+    BinaryOp, BitConst, ClockEdge, Expr, HwType, IR_SCHEMA_VERSION, IrDesign, IrModule, IrPort,
+    IrSignal, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt, UnaryOp,
 };
 
 /// Structural or semantic invariant violation found in an [`IrDesign`].
@@ -110,11 +110,12 @@ pub fn verify_design(design: &IrDesign) -> Result<(), Vec<VerifyError>> {
 
     let (topo_order, cyclic_mods) = verify_module_cycles(design, &module_map, &mut errors);
 
+    let mut child_port_maps: HashMap<ModuleId, HashMap<&str, &IrPort>> = HashMap::new();
     for m in &design.modules {
-        verify_module(m, &module_map, &mut errors);
+        verify_module(m, &module_map, &mut child_port_maps, &mut errors);
     }
 
-    verify_comb_loops(design, &module_map, &topo_order, &cyclic_mods, &mut errors);
+    verify_comb_loops(&module_map, &topo_order, &cyclic_mods, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -228,8 +229,15 @@ struct CombEdge {
 type SliceFeedthrough = (u32, u32, Vec<(String, u32, u32)>);
 type PortFeedthroughs = HashMap<String, Vec<SliceFeedthrough>>;
 
+type BitSegMap = HashMap<SignalId, Vec<(u32, u32, usize)>>;
+
+struct BitSegGraph {
+    sig_segs: BitSegMap,
+    node_sig: Vec<Option<SignalId>>,
+    adj: Vec<Vec<usize>>,
+}
+
 fn verify_comb_loops(
-    _design: &IrDesign,
     module_map: &HashMap<ModuleId, &IrModule>,
     topo_order: &[ModuleId],
     cyclic_mods: &HashSet<ModuleId>,
@@ -246,299 +254,353 @@ fn verify_comb_loops(
         let sig_map: HashMap<SignalId, &IrSignal> =
             m.signals.iter().map(|s| (s.id, s)).collect();
 
-        let mut raw_edges: Vec<CombEdge> = Vec::new();
+        let raw_edges =
+            collect_module_comb_edges(m, &sig_map, cyclic_mods, &module_feedthroughs);
+        let graph = build_bit_segment_graph(m, &sig_map, raw_edges);
+        let found_cycle = find_comb_cycle(m, &sig_map, &graph, errors);
 
-        // 1. Continuous assigns.
-        for assign in &m.assigns {
-            if let Some(dst) = comb_lvalue_range(&assign.lhs, &sig_map) {
-                let mut reads = Vec::new();
-                collect_expr_comb_reads(&assign.rhs, &sig_map, &mut reads);
-                if !reads.is_empty() {
-                    raw_edges.push(CombEdge { dst, srcs: reads });
-                }
-            }
-        }
-
-        // 2. Combinational blocks.
-        let mut ctrl_reads = Vec::new();
-        for block in &m.comb_blocks {
-            collect_stmt_comb_edges(&block.stmts, &sig_map, &mut ctrl_reads, &mut raw_edges);
-        }
-
-        // 3. Cross-instance bit-accurate combinational feedthroughs (only for acyclic child modules).
-        if !cyclic_mods.contains(&mod_id) {
-            for inst in &m.instances {
-                if cyclic_mods.contains(&inst.module) {
-                    continue;
-                }
-                let Some(child_ft) = module_feedthroughs.get(&inst.module) else {
-                    continue;
-                };
-                let conn_map: HashMap<&str, SignalId> = inst
-                    .connections
-                    .iter()
-                    .map(|(p, s)| (p.as_str(), *s))
-                    .collect();
-                for (out_port, out_slices) in child_ft {
-                    let Some(&parent_out_id) = conn_map.get(out_port.as_str()) else {
-                        continue;
-                    };
-                    let Some(&parent_out_sig) = sig_map.get(&parent_out_id) else {
-                        continue;
-                    };
-                    if parent_out_sig.kind == SignalKind::Reg || parent_out_sig.width == 0 {
-                        continue;
-                    }
-                    for (olo, ohi, in_slices) in out_slices {
-                        let dlo = (*olo).min(parent_out_sig.width);
-                        let dhi = (*ohi).min(parent_out_sig.width);
-                        if dlo >= dhi {
-                            continue;
-                        }
-                        let mut srcs = Vec::new();
-                        for (in_port, ilo, ihi) in in_slices {
-                            let Some(&parent_in_id) = conn_map.get(in_port.as_str()) else {
-                                continue;
-                            };
-                            let Some(&parent_in_sig) = sig_map.get(&parent_in_id) else {
-                                continue;
-                            };
-                            if parent_in_sig.kind != SignalKind::Reg && parent_in_sig.width > 0 {
-                                let slo = (*ilo).min(parent_in_sig.width);
-                                let shi = (*ihi).min(parent_in_sig.width);
-                                if slo < shi {
-                                    srcs.push((parent_in_id, slo, shi));
-                                }
-                            }
-                        }
-                        if !srcs.is_empty() {
-                            raw_edges.push(CombEdge {
-                                dst: (parent_out_id, dlo, dhi),
-                                srcs,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Partition each referenced signal into disjoint atomic bit-segments at all observed cut points.
-        let mut cuts: HashMap<SignalId, BTreeSet<u32>> = HashMap::new();
-        for edge in &raw_edges {
-            let (dst, dlo, dhi) = edge.dst;
-            let e = cuts.entry(dst).or_default();
-            e.insert(dlo);
-            e.insert(dhi);
-            for &(src, slo, shi) in &edge.srcs {
-                let se = cuts.entry(src).or_default();
-                se.insert(slo);
-                se.insert(shi);
-            }
-        }
-        // Ensure all non-zero-width ports appear in the segment map for feedthrough calculation.
-        for port in &m.ports {
-            if let Some(&sig) = sig_map.get(&port.signal)
-                && sig.width > 0
-            {
-                let e = cuts.entry(sig.id).or_default();
-                e.insert(0);
-                e.insert(sig.width);
-            }
-        }
-
-        let mut sig_segs: HashMap<SignalId, Vec<(u32, u32, usize)>> = HashMap::new();
-        let mut node_sig: Vec<Option<SignalId>> = Vec::new();
-        for sig in &m.signals {
-            if sig.width == 0 {
-                continue;
-            }
-            let Some(mut pts_set) = cuts.remove(&sig.id) else {
-                continue;
-            };
-            pts_set.insert(0);
-            pts_set.insert(sig.width);
-            let pts: Vec<u32> = pts_set.into_iter().filter(|&p| p <= sig.width).collect();
-            let mut segs = Vec::with_capacity(pts.len().saturating_sub(1));
-            for w in pts.windows(2) {
-                if w[0] < w[1] {
-                    let node_id = node_sig.len();
-                    node_sig.push(Some(sig.id));
-                    segs.push((w[0], w[1], node_id));
-                }
-            }
-            if !segs.is_empty() {
-                sig_segs.insert(sig.id, segs);
-            }
-        }
-
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); node_sig.len()];
-        for edge in raw_edges {
-            let (dst, dlo, dhi) = edge.dst;
-            let dst_nodes = covering_segments(&sig_segs, dst, dlo, dhi);
-            if dst_nodes.is_empty() {
-                continue;
-            }
-            let mut src_nodes: Vec<usize> = Vec::new();
-            for (src, slo, shi) in edge.srcs {
-                src_nodes.extend(covering_segments(&sig_segs, src, slo, shi));
-            }
-            src_nodes.sort_unstable();
-            src_nodes.dedup();
-            if src_nodes.is_empty() {
-                continue;
-            }
-            if dst_nodes.len() == 1 {
-                adj[dst_nodes[0]].extend(src_nodes);
-            } else if src_nodes.len() == 1 {
-                let s = src_nodes[0];
-                for d in dst_nodes {
-                    adj[d].push(s);
-                }
-            } else {
-                // Hub node avoids quadratic edge blowup when both sides span many segments.
-                let hub = adj.len();
-                adj.push(src_nodes);
-                node_sig.push(None);
-                for d in dst_nodes {
-                    adj[d].push(hub);
-                }
-            }
-        }
-
-        // Iterative 3-color DFS to detect any combinational cycle.
-        let mut color: Vec<u8> = vec![0; adj.len()];
-        let mut path: Vec<usize> = Vec::new();
-        let mut frames: Vec<(usize, usize)> = Vec::new();
-        let mut found_cycle = false;
-
-        'outer: for start in 0..adj.len() {
-            if color[start] != 0 {
-                continue;
-            }
-            color[start] = 1;
-            path.push(start);
-            frames.push((start, 0));
-
-            while let Some((u, idx)) = frames.last_mut() {
-                let u = *u;
-                if *idx < adj[u].len() {
-                    let v = adj[u][*idx];
-                    *idx += 1;
-                    match color[v] {
-                        0 => {
-                            color[v] = 1;
-                            path.push(v);
-                            frames.push((v, 0));
-                        }
-                        1 => {
-                            if let Some(pos) = path.iter().position(|&n| n == v) {
-                                let mut names: Vec<String> = Vec::new();
-                                for &n in &path[pos..] {
-                                    if let Some(sid) = node_sig[n]
-                                        && let Some(&sig) = sig_map.get(&sid)
-                                        && names.last().map(String::as_str)
-                                            != Some(sig.name.as_str())
-                                    {
-                                        names.push(sig.name.clone());
-                                    }
-                                }
-                                if let Some(first) = names.first().cloned() {
-                                    names.push(first);
-                                }
-                                errors.push(VerifyError::in_module(
-                                    &m.name,
-                                    format!(
-                                        "combinational loop detected involving signal(s): {}",
-                                        names.join(" -> ")
-                                    ),
-                                ));
-                                found_cycle = true;
-                                break 'outer;
-                            }
-                        }
-                        _ => {}
-                    }
-                } else {
-                    frames.pop();
-                    path.pop();
-                    color[u] = 2;
-                }
-            }
-        }
-
-        // Compute bit-accurate input-to-output combinational feedthrough map for parent modules.
         if !found_cycle && !cyclic_mods.contains(&mod_id) {
-            let mut node_input_seg: Vec<Option<(&str, u32, u32)>> = vec![None; adj.len()];
-            for port in m.ports.iter().filter(|p| p.dir == PortDir::Input) {
-                if let Some(segs) = sig_segs.get(&port.signal) {
-                    for &(slo, shi, nid) in segs {
-                        node_input_seg[nid] = Some((port.name.as_str(), slo, shi));
-                    }
-                }
-            }
-            let mut ft: PortFeedthroughs = HashMap::new();
-            for out_port in m.ports.iter().filter(|p| p.dir == PortDir::Output) {
-                let Some(out_segs) = sig_segs.get(&out_port.signal) else {
-                    continue;
-                };
-                let mut port_slices: Vec<SliceFeedthrough> = Vec::new();
-                for &(olo, ohi, start_nid) in out_segs {
-                    let mut visited = vec![false; adj.len()];
-                    let mut queue = VecDeque::new();
-                    visited[start_nid] = true;
-                    queue.push_back(start_nid);
-                    let mut reached_by_port: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
-                    while let Some(u) = queue.pop_front() {
-                        if let Some((in_name, ilo, ihi)) = node_input_seg[u] {
-                            reached_by_port.entry(in_name).or_default().push((ilo, ihi));
-                        }
-                        for &v in &adj[u] {
-                            if !visited[v] {
-                                visited[v] = true;
-                                queue.push_back(v);
-                            }
-                        }
-                    }
-                    let mut in_intervals: Vec<(String, u32, u32)> = Vec::new();
-                    for (in_name, mut ivals) in reached_by_port {
-                        ivals.sort_unstable();
-                        for (lo, hi) in ivals {
-                            if let Some((prev_name, _, prev_hi)) = in_intervals.last_mut()
-                                && prev_name == in_name
-                                && lo <= *prev_hi
-                            {
-                                *prev_hi = (*prev_hi).max(hi);
-                            } else {
-                                in_intervals.push((in_name.to_string(), lo, hi));
-                            }
-                        }
-                    }
-                    if !in_intervals.is_empty() {
-                        port_slices.push((olo, ohi, in_intervals));
-                    }
-                }
-                if !port_slices.is_empty() {
-                    ft.insert(out_port.name.clone(), port_slices);
-                }
-            }
+            let ft = compute_port_feedthroughs(m, &graph);
             module_feedthroughs.insert(mod_id, ft);
         }
     }
 }
 
-fn covering_segments(
-    sig_segs: &HashMap<SignalId, Vec<(u32, u32, usize)>>,
+fn collect_module_comb_edges(
+    m: &IrModule,
+    sig_map: &HashMap<SignalId, &IrSignal>,
+    cyclic_mods: &HashSet<ModuleId>,
+    module_feedthroughs: &HashMap<ModuleId, PortFeedthroughs>,
+) -> Vec<CombEdge> {
+    let mut raw_edges: Vec<CombEdge> = Vec::new();
+
+    // 1. Continuous assigns.
+    for assign in &m.assigns {
+        if let Some(dst) = comb_lvalue_range(&assign.lhs, sig_map) {
+            let mut reads = Vec::new();
+            collect_expr_comb_reads(&assign.rhs, sig_map, &mut reads);
+            if !reads.is_empty() {
+                raw_edges.push(CombEdge { dst, srcs: reads });
+            }
+        }
+    }
+
+    // 2. Combinational blocks.
+    let mut ctrl_reads = Vec::new();
+    for block in &m.comb_blocks {
+        collect_stmt_comb_edges(&block.stmts, sig_map, &mut ctrl_reads, &mut raw_edges);
+    }
+
+    // 3. Cross-instance bit-accurate combinational feedthroughs (only for acyclic child modules).
+    if !cyclic_mods.contains(&m.id) {
+        for inst in &m.instances {
+            if cyclic_mods.contains(&inst.module) {
+                continue;
+            }
+            let Some(child_ft) = module_feedthroughs.get(&inst.module) else {
+                continue;
+            };
+            let conn_map: HashMap<&str, SignalId> = inst
+                .connections
+                .iter()
+                .map(|(p, s)| (p.as_str(), *s))
+                .collect();
+            for (out_port, out_slices) in child_ft {
+                let Some(&parent_out_id) = conn_map.get(out_port.as_str()) else {
+                    continue;
+                };
+                let Some(&parent_out_sig) = sig_map.get(&parent_out_id) else {
+                    continue;
+                };
+                if parent_out_sig.kind == SignalKind::Reg || parent_out_sig.width == 0 {
+                    continue;
+                }
+                for (olo, ohi, in_slices) in out_slices {
+                    let dlo = (*olo).min(parent_out_sig.width);
+                    let dhi = (*ohi).min(parent_out_sig.width);
+                    if dlo >= dhi {
+                        continue;
+                    }
+                    let mut srcs = Vec::new();
+                    for (in_port, ilo, ihi) in in_slices {
+                        let Some(&parent_in_id) = conn_map.get(in_port.as_str()) else {
+                            continue;
+                        };
+                        let Some(&parent_in_sig) = sig_map.get(&parent_in_id) else {
+                            continue;
+                        };
+                        if parent_in_sig.kind != SignalKind::Reg && parent_in_sig.width > 0 {
+                            let slo = (*ilo).min(parent_in_sig.width);
+                            let shi = (*ihi).min(parent_in_sig.width);
+                            if slo < shi {
+                                srcs.push((parent_in_id, slo, shi));
+                            }
+                        }
+                    }
+                    if !srcs.is_empty() {
+                        raw_edges.push(CombEdge {
+                            dst: (parent_out_id, dlo, dhi),
+                            srcs,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    raw_edges
+}
+
+fn build_bit_segment_graph(
+    m: &IrModule,
+    sig_map: &HashMap<SignalId, &IrSignal>,
+    raw_edges: Vec<CombEdge>,
+) -> BitSegGraph {
+    // Partition each referenced signal into disjoint atomic bit-segments at all observed cut points.
+    let mut cuts: HashMap<SignalId, BTreeSet<u32>> = HashMap::new();
+    for edge in &raw_edges {
+        let (dst, dlo, dhi) = edge.dst;
+        let e = cuts.entry(dst).or_default();
+        e.insert(dlo);
+        e.insert(dhi);
+        for &(src, slo, shi) in &edge.srcs {
+            let se = cuts.entry(src).or_default();
+            se.insert(slo);
+            se.insert(shi);
+        }
+    }
+    // Ensure all non-zero-width ports appear in the segment map for feedthrough calculation.
+    for port in &m.ports {
+        if let Some(&sig) = sig_map.get(&port.signal)
+            && sig.width > 0
+        {
+            let e = cuts.entry(sig.id).or_default();
+            e.insert(0);
+            e.insert(sig.width);
+        }
+    }
+
+    let mut sig_segs: BitSegMap = HashMap::new();
+    let mut node_sig: Vec<Option<SignalId>> = Vec::new();
+    for sig in &m.signals {
+        if sig.width == 0 {
+            continue;
+        }
+        let Some(mut pts_set) = cuts.remove(&sig.id) else {
+            continue;
+        };
+        pts_set.insert(0);
+        pts_set.insert(sig.width);
+        let pts: Vec<u32> = pts_set.into_iter().filter(|&p| p <= sig.width).collect();
+        let mut segs = Vec::with_capacity(pts.len().saturating_sub(1));
+        for w in pts.windows(2) {
+            if w[0] < w[1] {
+                let node_id = node_sig.len();
+                node_sig.push(Some(sig.id));
+                segs.push((w[0], w[1], node_id));
+            }
+        }
+        if !segs.is_empty() {
+            sig_segs.insert(sig.id, segs);
+        }
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); node_sig.len()];
+    let mut dst_nodes: Vec<usize> = Vec::new();
+    let mut src_nodes: Vec<usize> = Vec::new();
+    for edge in raw_edges {
+        let (dst, dlo, dhi) = edge.dst;
+        dst_nodes.clear();
+        push_covering_segments(&sig_segs, dst, dlo, dhi, &mut dst_nodes);
+        if dst_nodes.is_empty() {
+            continue;
+        }
+        src_nodes.clear();
+        for (src, slo, shi) in edge.srcs {
+            push_covering_segments(&sig_segs, src, slo, shi, &mut src_nodes);
+        }
+        src_nodes.sort_unstable();
+        src_nodes.dedup();
+        if src_nodes.is_empty() {
+            continue;
+        }
+        if dst_nodes.len() == 1 {
+            adj[dst_nodes[0]].extend_from_slice(&src_nodes);
+        } else if src_nodes.len() == 1 {
+            let s = src_nodes[0];
+            for &d in &dst_nodes {
+                adj[d].push(s);
+            }
+        } else {
+            // Hub node avoids quadratic edge blowup when both sides span many segments.
+            let hub = adj.len();
+            adj.push(src_nodes.clone());
+            node_sig.push(None);
+            for &d in &dst_nodes {
+                adj[d].push(hub);
+            }
+        }
+    }
+
+    BitSegGraph {
+        sig_segs,
+        node_sig,
+        adj,
+    }
+}
+
+fn find_comb_cycle(
+    m: &IrModule,
+    sig_map: &HashMap<SignalId, &IrSignal>,
+    graph: &BitSegGraph,
+    errors: &mut Vec<VerifyError>,
+) -> bool {
+    // Iterative 3-color DFS to detect any combinational cycle.
+    let mut color: Vec<u8> = vec![0; graph.adj.len()];
+    let mut path: Vec<usize> = Vec::new();
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..graph.adj.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        path.push(start);
+        frames.push((start, 0));
+
+        while let Some((u, idx)) = frames.last_mut() {
+            let u = *u;
+            if *idx < graph.adj[u].len() {
+                let v = graph.adj[u][*idx];
+                *idx += 1;
+                match color[v] {
+                    0 => {
+                        color[v] = 1;
+                        path.push(v);
+                        frames.push((v, 0));
+                    }
+                    1 => {
+                        if let Some(pos) = path.iter().position(|&n| n == v) {
+                            let mut names: Vec<String> = Vec::new();
+                            for &n in &path[pos..] {
+                                if let Some(sid) = graph.node_sig[n]
+                                    && let Some(&sig) = sig_map.get(&sid)
+                                    && names.last().map(String::as_str) != Some(sig.name.as_str())
+                                {
+                                    names.push(sig.name.clone());
+                                }
+                            }
+                            if let Some(first) = names.first().cloned() {
+                                names.push(first);
+                            }
+                            errors.push(VerifyError::in_module(
+                                &m.name,
+                                format!(
+                                    "combinational loop detected involving signal(s): {}",
+                                    names.join(" -> ")
+                                ),
+                            ));
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                frames.pop();
+                path.pop();
+                color[u] = 2;
+            }
+        }
+    }
+
+    false
+}
+
+fn compute_port_feedthroughs(m: &IrModule, graph: &BitSegGraph) -> PortFeedthroughs {
+    // Compute bit-accurate input-to-output combinational feedthrough map for parent modules.
+    let mut node_input_seg: Vec<Option<(&str, u32, u32)>> = vec![None; graph.adj.len()];
+    for port in m.ports.iter().filter(|p| p.dir == PortDir::Input) {
+        if let Some(segs) = graph.sig_segs.get(&port.signal) {
+            for &(slo, shi, nid) in segs {
+                node_input_seg[nid] = Some((port.name.as_str(), slo, shi));
+            }
+        }
+    }
+    let mut ft: PortFeedthroughs = HashMap::new();
+    let mut seen_epoch: Vec<u32> = vec![0; graph.adj.len()];
+    let mut epoch: u32 = 0;
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for out_port in m.ports.iter().filter(|p| p.dir == PortDir::Output) {
+        let Some(out_segs) = graph.sig_segs.get(&out_port.signal) else {
+            continue;
+        };
+        let mut port_slices: Vec<SliceFeedthrough> = Vec::new();
+        for &(olo, ohi, start_nid) in out_segs {
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                seen_epoch.fill(0);
+                epoch = 1;
+            }
+            queue.clear();
+            seen_epoch[start_nid] = epoch;
+            queue.push_back(start_nid);
+            let mut reached_by_port: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+            while let Some(u) = queue.pop_front() {
+                if let Some((in_name, ilo, ihi)) = node_input_seg[u] {
+                    reached_by_port.entry(in_name).or_default().push((ilo, ihi));
+                }
+                for &v in &graph.adj[u] {
+                    if seen_epoch[v] != epoch {
+                        seen_epoch[v] = epoch;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            let mut in_intervals: Vec<(String, u32, u32)> = Vec::new();
+            for (in_name, mut ivals) in reached_by_port {
+                ivals.sort_unstable();
+                for (lo, hi) in ivals {
+                    if let Some((prev_name, _, prev_hi)) = in_intervals.last_mut()
+                        && prev_name == in_name
+                        && lo <= *prev_hi
+                    {
+                        *prev_hi = (*prev_hi).max(hi);
+                    } else {
+                        in_intervals.push((in_name.to_string(), lo, hi));
+                    }
+                }
+            }
+            if !in_intervals.is_empty() {
+                port_slices.push((olo, ohi, in_intervals));
+            }
+        }
+        if !port_slices.is_empty() {
+            ft.insert(out_port.name.clone(), port_slices);
+        }
+    }
+    ft
+}
+
+fn push_covering_segments(
+    sig_segs: &BitSegMap,
     sig: SignalId,
     lo: u32,
     hi: u32,
-) -> Vec<usize> {
+    out: &mut Vec<usize>,
+) {
+    if lo >= hi {
+        return;
+    }
     let Some(segs) = sig_segs.get(&sig) else {
-        return Vec::new();
+        return;
     };
-    segs.iter()
-        .filter(|&&(slo, shi, _)| slo < hi && lo < shi)
-        .map(|&(_, _, nid)| nid)
-        .collect()
+    let start = segs.partition_point(|&(_, shi, _)| shi <= lo);
+    for &(slo, _, nid) in &segs[start..] {
+        if slo >= hi {
+            break;
+        }
+        out.push(nid);
+    }
 }
 
 fn comb_lvalue_range(
@@ -724,9 +786,10 @@ fn collect_expr_comb_reads(
     }
 }
 
-fn verify_module(
-    m: &IrModule,
-    module_map: &HashMap<ModuleId, &IrModule>,
+fn verify_module<'a>(
+    m: &'a IrModule,
+    module_map: &HashMap<ModuleId, &'a IrModule>,
+    child_port_maps: &mut HashMap<ModuleId, HashMap<&'a str, &'a IrPort>>,
     errors: &mut Vec<VerifyError>,
 ) {
     let mut sig_map: HashMap<SignalId, &IrSignal> = HashMap::new();
@@ -760,6 +823,9 @@ fn verify_module(
         ..
     } = &m.implementation
     {
+        if let Some(init) = initial {
+            verify_bit_const(m, init, errors);
+        }
         let aw = u32::BITS - depth.saturating_sub(1).leading_zeros();
         let valid_port = |name: &str, count: u32, w: u32| {
             m.port_by_name(name)
@@ -788,7 +854,11 @@ fn verify_module(
             || !valid_port("wdata", *writes, *width)
             || !valid_port("wmask", *writes, *width / 8)
             || initial.as_ref().is_some_and(|v| v.width != *width)
-            || enable.is_some_and(|en| !sig_map.get(&en).is_some_and(|s| s.width == 1))
+            || enable.is_some_and(|en| {
+                !sig_map
+                    .get(&en)
+                    .is_some_and(|s| s.width == 1 && !matches!(s.hw_type, HwType::Clock))
+            })
         {
             errors.push(VerifyError::in_module(
                 &m.name,
@@ -895,6 +965,13 @@ fn verify_module(
             ));
             continue;
         };
+        let child_ports = child_port_maps.entry(inst.module).or_insert_with(|| {
+            let mut map = HashMap::with_capacity(child.ports.len());
+            for p in &child.ports {
+                map.entry(p.name.as_str()).or_insert(p);
+            }
+            map
+        });
         let mut connected_ports: HashSet<&str> = HashSet::new();
         for (port_name, parent_sig_id) in &inst.connections {
             if !connected_ports.insert(port_name.as_str()) {
@@ -906,7 +983,7 @@ fn verify_module(
                     ),
                 ));
             }
-            let Some(child_port) = child.port_by_name(port_name) else {
+            let Some(child_port) = child_ports.get(port_name.as_str()).copied() else {
                 errors.push(VerifyError::in_module(
                     &m.name,
                     format!(
@@ -943,7 +1020,7 @@ fn verify_module(
                     parent_sig,
                     0,
                     parent_sig.width,
-                    DriverSource::InstanceOutput(inst_idx, port_name.clone()),
+                    &DriverSource::InstanceOutput(inst_idx, port_name.clone()),
                     &mut drives,
                     errors,
                 );
@@ -982,7 +1059,7 @@ fn verify_module(
                 sig,
                 lo,
                 lo.saturating_add(width),
-                DriverSource::Assign(assign_idx),
+                &DriverSource::Assign(assign_idx),
                 &mut drives,
                 errors,
             );
@@ -1097,7 +1174,7 @@ fn verify_stmt(
                     sig,
                     lo,
                     lo.saturating_add(width),
-                    source.clone(),
+                    source,
                     drives,
                     errors,
                 );
@@ -1204,7 +1281,7 @@ fn record_drive(
     sig: &IrSignal,
     lo: u32,
     hi_excl: u32,
-    source: DriverSource,
+    source: &DriverSource,
     drives: &mut HashMap<SignalId, Vec<BitDrive>>,
     errors: &mut Vec<VerifyError>,
 ) {
@@ -1220,7 +1297,7 @@ fn record_drive(
         return;
     }
 
-    match (&sig.kind, &source) {
+    match (&sig.kind, source) {
         (SignalKind::Reg, DriverSource::SeqBlock { .. }) => {}
         (SignalKind::Reg, _) => {
             errors.push(VerifyError::in_module(
@@ -1254,16 +1331,18 @@ fn record_drive(
     }
 
     let entry = drives.entry(sig.id).or_default();
+    if entry
+        .iter()
+        .any(|prev| prev.source == *source && prev.lo <= lo && prev.hi_excl >= hi_excl)
+    {
+        return;
+    }
     for prev in entry.iter() {
         let overlaps = prev.lo < hi_excl && lo < prev.hi_excl;
-        if !overlaps {
+        if !overlaps || prev.source == *source {
             continue;
         }
-        // Multiple writes within the exact same procedural block (e.g., if/else branches) are valid.
-        if prev.source == source {
-            continue;
-        }
-        match (&prev.source, &source) {
+        match (&prev.source, source) {
             (
                 DriverSource::SeqBlock {
                     clock: c1,
@@ -1303,10 +1382,21 @@ fn record_drive(
             }
         }
     }
+    let mut merged_lo = lo;
+    let mut merged_hi = hi_excl;
+    entry.retain(|prev| {
+        if prev.source == *source && prev.lo <= merged_hi && merged_lo <= prev.hi_excl {
+            merged_lo = merged_lo.min(prev.lo);
+            merged_hi = merged_hi.max(prev.hi_excl);
+            false
+        } else {
+            true
+        }
+    });
     entry.push(BitDrive {
-        lo,
-        hi_excl,
-        source,
+        lo: merged_lo,
+        hi_excl: merged_hi,
+        source: source.clone(),
     });
 }
 
