@@ -16,7 +16,7 @@ When validation passes with no errors, `neo build` specializes your parameterize
 
 ## Backend support
 
-| Feature | SystemVerilog | FIRRTL and Dyno | `neo-sim` & `rust-test` |
+| Feature | SystemVerilog | FIRRTL and Dyno | `neo-sim` (`sim`, `sim-gpu`) & `rust-test` |
 | --- | --- | --- | --- |
 | Fixed projections, decoded register writes and vector or array operations | Supported | Lowered through shared IR | Supported (with O(1) / bit-scan lowering) |
 | Masked `case` | Disjoint comparisons | Disjoint comparisons | Disjoint comparisons |
@@ -60,6 +60,16 @@ Emits a self-contained C++20 simulator header (`.sim.hpp`) with zero external de
 - [Fuses verified pipelines](/guide/simulation-and-testing#which-pipelines-can-fuse) of two or more stages using `SingleCycle` offsets or inferred `Dynamic` register dependencies. The generated kernels preserve latency with output ring buffers and support both batch APIs.
 - Models synchronous and asynchronous RAM and checks clocked assertions. Fused batches still process each memory access and assertion in edge order. External modules need a SystemVerilog model.
 - Supports `--sim-no-fuse` (cycle-accurate unfused reference mode) and `--sim-trace` (adds `.neowave` / `.vcd` waveform writers and state snapshots).
+
+### GPU Simulator (`--format sim-gpu`)
+
+Emits a freestanding C++20 GPU simulator header (`.gpu.hpp`) compilable to NVIDIA PTX via Clang (`clang++ --target=nvptx64-nvidia-cuda`) or `nvcc`:
+
+- Organizes device state into warp-coalesced `AoSoA-32` tiles (`WarpScalar`, `WarpWide`, `WarpWideSlot`, `WarpArr`, `WarpMem`, and `<Class>WarpPipeRing_<id>` pipeline rings) backed by native 32-bit `BitVec<W>` limbs (`limbs_32bit: true` default) and a thin per-lane handle (`_tile`, `_lane`, `_asserted`).
+- Emits built-in device kernels (`neo_gpu_layout`, `neo_gpu_init`, `neo_gpu_eval_comb`, `neo_gpu_async_reset_<clk>`, `neo_gpu_reset_<clk>`, unified `io_mode` `neo_gpu_step_<clk>`, and race-free 3-phase `neo_gpu_batch_open_loop_<clk>_{soa,aos}_{small,drain,map,refill}`) behind `#ifndef NEO_GPU_NO_DEFAULT_KERNELS` so custom testbench megakernels can omit unused kernels.
+- Captures per-lane clocked assertions in device flags and propagates host-side reporting via `assert_count`.
+- When included with `#define NEO_GPU_HOST_DRIVER`, provides zero-toolkit host wrappers dynamically loading `libcuda.so.1` (`neo_gpu::CudaDriver`, `neo_gpu::CudaModule`, `neo_gpu::DeviceBuffer`, `neo_gpu::FuncStats`, and `neo_gpu::<Top>GpuSimRunner`).
+- Supports `--sim-no-fuse` and rejects `--sim-trace`. Do not `#include` both `.sim.hpp` (64-bit `BitVec` limbs) and `.gpu.hpp` (32-bit `BitVec` limbs) in the same C++ translation unit, as both share the `NEO_SIM_RUNTIME_DEFINED` guard with incompatible limb widths.
 
 ### Typed Rust Test Bindings (`--format rust-test`)
 

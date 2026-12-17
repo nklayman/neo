@@ -129,6 +129,7 @@ To simulate or synthesize Neo's generated output, you may also want:
 
 - **Verilator** or **Icarus Verilog (`iverilog`)** for linting and simulating generated SystemVerilog (`--format sv`)
 - **CIRCT (`firtool`)** for working with generated FIRRTL (`--format firrtl`)
+- **Clang (NVPTX target)** and the **NVIDIA GPU driver (`libcuda.so.1`)** for compiling and running `--format sim-gpu` headers (no CUDA Toolkit required)
 
 ## CLI Commands
 
@@ -177,6 +178,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 | `firrtl` | `.fir` | FIRRTL circuit output (for CIRCT) |
 | `dyno` | `.dyno` | Textual Dyno-IR (for [Dyno](https://github.com/dyno-ir/dyno)) |
 | `sim` | `.sim.hpp` | Self-contained C++20 compiled hardware simulator |
+| `sim-gpu` | `.gpu.hpp` | Self-contained GPU simulator header (NVIDIA PTX and `libcuda.so.1` host driver) |
 | `rust-test` | `.sim.rs` | Type-safe Rust hardware types and `neo-test` DUT bindings |
 | `ir` | `.neo.ir.json` | Concrete hardware IR in JSON format |
 | `layout` | `.layout.json` | [Generated signal names and packed leaf paths, offsets and widths](/language-reference/code-generation#signal-layout-format-layout) |
@@ -185,8 +187,8 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 - `--out <path>`: Write output to a file, or into a directory (an existing directory, or any path ending in `/`) using a file named after the top module. Without `--out`, output goes to `stdout`.
 - `--top <module>`: Build this module from the entry file instead of the `@top` modules.
 - `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
-- `--sim-no-fuse`: With `--format sim`, disable `SingleCycle` and `Dynamic` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
-- `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks.
+- `--sim-no-fuse`: With `--format sim` or `--format sim-gpu`, disable `SingleCycle` and `Dynamic` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
+- `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks (rejected with `--format sim-gpu`).
 
 See [Code Generation](/language-reference/code-generation) for details on each format.
 
@@ -210,6 +212,9 @@ neo build src/main.neo --format ir --out build/design.neo.ir.json
 
 # Emit C++20 simulator header with waveform tracing hooks
 neo build src/main.neo --format sim --sim-trace --out build/design.sim.hpp
+
+# Emit GPU simulator header (NVIDIA PTX + libcuda.so.1 host driver)
+neo build src/main.neo --format sim-gpu --out build/design.gpu.hpp
 
 # Emit typed Rust unit-test bindings
 neo build src/main.neo --format rust-test --out build/design.sim.rs

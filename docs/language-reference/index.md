@@ -9,7 +9,7 @@ The **Language Design** section explains Neo's compilation model, type system, c
 - [Registers & Resets](/language-reference/registers-and-resets): Register declarations, clock-bound resets, `@reset` union defaults, and control-reset analysis.
 - [Static Validation](/language-reference/verification): Complete list of compile-time Z3 and structural checks, plus clocked properties (`assert`, `assume`, `cover`).
 - [Memory & External Modules](/language-reference/hardware-modules): Typed `memory` ports and linking `external` SystemVerilog modules.
-- [Code Generation](/language-reference/code-generation): Specialization, bit packing, and output formats (SystemVerilog, FIRRTL, Dyno-IR, C++20 `neo-sim`, Rust `neo-test`, Hardware IR, signal layout, and ROHD stubs).
+- [Code Generation](/language-reference/code-generation): Specialization, bit packing, and output formats (SystemVerilog, FIRRTL, Dyno-IR, C++20 CPU and GPU `neo-sim`, Rust `neo-test`, Hardware IR, signal layout, and ROHD stubs).
 
 The **Logic Types Reference** documents exact bit layouts, operators, and methods for every hardware type:
 

@@ -145,8 +145,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
             </div>
             <h3 class="nh-pillar-title">Fast native simulation</h3>
             <p class="nh-pillar-desc">
-              Compile designs to standalone simulators that outperform Verilator, write typed unit
-              tests in Rust, and inspect decoded waveforms in VS Code.
+              Compile designs to standalone CPU and GPU simulators that outperform Verilator, write
+              typed unit tests in Rust, and inspect decoded waveforms in VS Code.
             </p>
             <span class="nh-pillar-link">Simulation &amp; testing →</span>
           </a>
@@ -196,7 +196,9 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
             Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at
             compile time, its built-in simulator (<code>neo-sim</code>) compiles designs directly to
             standalone C++ headers, avoiding Verilator’s multi-pass settle loops and
-            bit-flattening overhead.
+            bit-flattening overhead. For multi-instance swarms and batched feed-forward pipelines,
+            <code>--format sim-gpu</code> compiles the same RTL directly to NVIDIA PTX with zero
+            CUDA Toolkit dependency.
             <a class="nh-inline-link" :href="withBase('/guide/simulation-and-testing')">
               Read the simulation and testing guide →
             </a>

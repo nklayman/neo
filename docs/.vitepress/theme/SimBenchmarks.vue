@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { withBase } from 'vitepress'
 
-type BenchmarkMetric = 'throughput' | 'build'
+type BenchmarkMetric = 'throughput' | 'build' | 'gpu'
 
 interface BenchmarkRow {
   design: string
@@ -16,6 +16,19 @@ interface BenchmarkRow {
   verilatorBuildSec: number
   neoBuildSec: number
   buildSpeedup: string
+}
+
+interface GpuBenchmarkRow {
+  design: string
+  detail: string
+  featured?: boolean
+  baseLabel: string
+  baseMcyc: number
+  baseRate: string
+  gpuMcyc: number
+  gpuRate: string
+  speedup: string
+  extraNote: string
 }
 
 const allRows: BenchmarkRow[] = [
@@ -86,6 +99,91 @@ const allRows: BenchmarkRow[] = [
 
 const featuredRows = allRows.filter((row) => row.featured)
 
+const gpuRows: GpuBenchmarkRow[] = [
+  {
+    design: 'Out-of-order CPU (65,536 instances)',
+    detail: '2,000 cyc · RTX 5080',
+    featured: true,
+    baseLabel: 'CPU 24c',
+    baseMcyc: 504.31,
+    baseRate: '504 Mcyc/s',
+    gpuMcyc: 6785.14,
+    gpuRate: '6,785 Mcyc/s',
+    speedup: '13.5×',
+    extraNote: '80.0× vs 1c CPU',
+  },
+  {
+    design: 'BoomCached (10,752 cores, lockstep)',
+    detail: '98,734 cyc · 185× vs Verilator 1c',
+    featured: true,
+    baseLabel: 'CPU 16c',
+    baseMcyc: 8.05,
+    baseRate: '8.05 Mcyc/s',
+    gpuMcyc: 55.55,
+    gpuRate: '55.6 Mcyc/s',
+    speedup: '6.9×',
+    extraNote: '185.2× vs Verilator 1c',
+  },
+  {
+    design: '16-stage fused pipeline (16.8M cycles)',
+    detail: 'Device-resident · 799 GB/s',
+    featured: true,
+    baseLabel: 'CPU 1c',
+    baseMcyc: 514.49,
+    baseRate: '514 Mcyc/s',
+    gpuMcyc: 49912.88,
+    gpuRate: '49,913 Mcyc/s',
+    speedup: '97.0×',
+    extraNote: '1.9× end-to-end (962 Mcyc/s)',
+  },
+  {
+    design: 'BoomCached (10,752 cores, 32-way div)',
+    detail: '98,734 cyc · RTX 5080',
+    baseLabel: 'CPU 16c',
+    baseMcyc: 8.05,
+    baseRate: '8.05 Mcyc/s',
+    gpuMcyc: 26.94,
+    gpuRate: '26.9 Mcyc/s',
+    speedup: '3.3×',
+    extraNote: '89.8× vs Verilator 1c',
+  },
+  {
+    design: 'BoomSoc cache_branch_short (8,192 inst)',
+    detail: '167,736 cyc · RTX 5080',
+    baseLabel: 'CPU 24c',
+    baseMcyc: 8.64,
+    baseRate: '8.64 Mcyc/s',
+    gpuMcyc: 36.68,
+    gpuRate: '36.7 Mcyc/s',
+    speedup: '4.2×',
+    extraNote: '53.9× vs 1c CPU',
+  },
+  {
+    design: 'BoomSoc soc_io_short (8,192 inst)',
+    detail: '120,089 cyc · RTX 5080',
+    baseLabel: 'CPU 24c',
+    baseMcyc: 7.19,
+    baseRate: '7.19 Mcyc/s',
+    gpuMcyc: 48.85,
+    gpuRate: '48.9 Mcyc/s',
+    speedup: '6.8×',
+    extraNote: '64.3× vs 1c CPU',
+  },
+  {
+    design: 'WidePipe16 256-bit (1.05M cycles)',
+    detail: 'Device-resident · 815 GB/s',
+    baseLabel: 'CPU 1c',
+    baseMcyc: 100.17,
+    baseRate: '100 Mcyc/s',
+    gpuMcyc: 8484.52,
+    gpuRate: '8,485 Mcyc/s',
+    speedup: '84.7×',
+    extraNote: '1.5× end-to-end (151 Mcyc/s)',
+  },
+]
+
+const featuredGpuRows = gpuRows.filter((row) => row.featured)
+
 const mode = ref<BenchmarkMetric>('throughput')
 
 function formatSec(val: number): string {
@@ -118,21 +216,62 @@ function barWidth(part: number, total: number): string {
         >
           Build time
         </button>
+        <button
+          type="button"
+          class="sb-toggle-btn"
+          :aria-pressed="mode === 'gpu'"
+          @click="mode = 'gpu'"
+        >
+          GPU throughput
+        </button>
       </div>
 
       <div class="sb-legend" aria-hidden="true">
         <span class="sb-legend-item">
           <span class="sb-swatch sb-swatch-neo" />
-          <span>neo-sim</span>
+          <span>{{ mode === 'gpu' ? 'neo-sim GPU' : 'neo-sim' }}</span>
         </span>
         <span class="sb-legend-item">
           <span class="sb-swatch sb-swatch-ver" />
-          <span>Verilator</span>
+          <span>{{ mode === 'gpu' ? 'neo-sim CPU' : 'Verilator' }}</span>
         </span>
       </div>
     </div>
 
-    <div class="sb-rows">
+    <div v-if="mode === 'gpu'" class="sb-rows">
+      <div v-for="row in featuredGpuRows" :key="row.design" class="sb-row">
+        <div class="sb-row-head">
+          <div class="sb-row-label">
+            <span class="sb-row-name">{{ row.design }}</span>
+            <span class="sb-row-detail">{{ row.detail }}</span>
+          </div>
+          <span class="sb-speedup">{{ row.speedup }} vs {{ row.baseLabel }}</span>
+        </div>
+
+        <div class="sb-bars">
+          <div class="sb-bar-line">
+            <span class="sb-bar-name">GPU</span>
+            <div class="sb-track">
+              <div class="sb-fill sb-fill-neo" style="width: 100%" />
+            </div>
+            <span class="sb-bar-val sb-bar-val-neo">{{ row.gpuRate }}</span>
+          </div>
+
+          <div class="sb-bar-line">
+            <span class="sb-bar-name">{{ row.baseLabel }}</span>
+            <div class="sb-track">
+              <div
+                class="sb-fill sb-fill-ver"
+                :style="{ width: barWidth(row.baseMcyc, row.gpuMcyc) }"
+              />
+            </div>
+            <span class="sb-bar-val">{{ row.baseRate }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-else class="sb-rows">
       <div v-for="row in featuredRows" :key="row.design" class="sb-row">
         <div class="sb-row-head">
           <div class="sb-row-label">
@@ -194,7 +333,39 @@ function barWidth(part: number, total: number): string {
 
     <details class="sb-details">
       <summary class="sb-summary">View exact benchmark numbers &amp; methodology</summary>
-      <div class="sb-details-body">
+      <div v-if="mode === 'gpu'" class="sb-details-body">
+        <div class="sb-table-wrap">
+          <table class="sb-table">
+            <thead>
+              <tr>
+                <th>Design</th>
+                <th class="num">Baseline</th>
+                <th class="num">neo-sim GPU</th>
+                <th class="num">vs Baseline</th>
+                <th class="num">Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in gpuRows" :key="row.design">
+                <td>{{ row.design }}</td>
+                <td class="num">{{ row.baseLabel }} ({{ row.baseRate }})</td>
+                <td class="num"><strong>{{ row.gpuRate }}</strong></td>
+                <td class="num sb-td-speedup">{{ row.speedup }}</td>
+                <td class="num">{{ row.extraNote }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="sb-footnote">
+          Measured on an NVIDIA RTX 5080 (<code>sm_120</code>) using Clang 22 NVPTX +
+          <code>libcuda.so.1</code> (<code>--format sim-gpu</code>). Single-instance latency still
+          favors CPU (1 warp of <code>BoomCached</code> runs at 0.34 vs 0.80 Mcyc/s on 1 CPU core).
+          See the
+          <a :href="withBase('/guide/simulation-and-testing#gpu-simulation-format-sim-gpu')">GPU simulation guide</a>
+          for workflow and reproduction details.
+        </p>
+      </div>
+      <div v-else class="sb-details-body">
         <div class="sb-table-wrap">
           <table class="sb-table">
             <thead>
@@ -254,6 +425,7 @@ function barWidth(part: number, total: number): string {
 
 .sb-toggle {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: 3px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 8px;
@@ -371,7 +543,7 @@ function barWidth(part: number, total: number): string {
 
 .sb-bar-line {
   display: grid;
-  grid-template-columns: 68px minmax(0, 1fr) 104px;
+  grid-template-columns: 68px minmax(0, 1fr) 110px;
   align-items: center;
   gap: 12px;
 }
@@ -510,7 +682,7 @@ function barWidth(part: number, total: number): string {
   }
 
   .sb-bar-line {
-    grid-template-columns: 62px minmax(0, 1fr) 96px;
+    grid-template-columns: 62px minmax(0, 1fr) 100px;
     gap: 8px;
   }
 
@@ -538,7 +710,7 @@ function barWidth(part: number, total: number): string {
   }
 
   .sb-bar-line {
-    grid-template-columns: 58px minmax(0, 1fr) 88px;
+    grid-template-columns: 58px minmax(0, 1fr) 92px;
     gap: 6px;
   }
 

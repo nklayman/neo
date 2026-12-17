@@ -40,7 +40,7 @@ neo build main.neo --format sv --out PipelinedAdd.sv
 - **Cycle-accurate timing and clock domains.** Signals carry their cycle timing (`t`, `t + 1`, `Dynamic(clk)`) and clock domain in their types, so pipeline misalignment and accidental clock-domain crossings are compile errors. This includes stallable pipelines on gated clocks (`clk.gate(en)`).
 - **Latch-free, reset-checked 2-state RTL.** No `x` or `z`. Neo enforces complete drivers and exhaustive matches, prevents inferred latches in `comb`, and requires resets on control registers without forcing reset fanout onto wide datapaths.
 - **Readable output, no lock-in.** Emit synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT), **Dyno-IR**, versioned hardware IR JSON, signal layout JSON, or **ROHD** wrapper stubs. Module hierarchy, reset policies, and signal names are preserved.
-- **Fast native simulation and Rust tests.** `neo-sim` compiles designs to standalone C++20 headers that run **10×–49× faster than Verilator** on Neo's out-of-order CPU (up to **60×** on fused pipelines). Waveforms are typed `.neowave` traces, and unit tests are written in Rust with `neo-test`.
+- **Fast native simulation and Rust tests.** `neo-sim` compiles designs to standalone C++20 CPU headers (`--format sim`) that run **10×–49× faster than Verilator** on Neo's out-of-order CPU (up to **60×** on fused pipelines), or GPU headers (`--format sim-gpu`) targeting NVIDIA PTX for multi-instance swarms and batched pipelines. Waveforms are typed `.neowave` traces, and unit tests are written in Rust with `neo-test`.
 - **Editor support built in.** `neo lsp` provides live diagnostics, hovers, go-to-definition, rename, and inlay hints. The VS Code extension adds a typed waveform viewer and a live interactive simulator.
 
 ### Bugs Neo catches before you simulate
@@ -120,6 +120,7 @@ neo sim --cycles 16                    # simulate natively and print a typed wav
 | `firrtl` | FIRRTL 3.3.0 for CIRCT / `firtool` |
 | `dyno` | Textual [Dyno](https://github.com/dyno-ir/dyno) IR |
 | `sim` | Self-contained C++20 simulator header (`--sim-trace` adds waveform hooks) |
+| `sim-gpu` | Self-contained GPU simulator header (`.gpu.hpp`, NVIDIA PTX via Clang and `libcuda.so.1`) |
 | `rust-test` | Typed Rust bindings for `neo-test` |
 | `ir` | Concrete hardware IR as JSON |
 | `layout` | Generated signal names with packed leaf paths, offsets, and widths |
@@ -138,6 +139,8 @@ neo wave build/trace.neowave --to-vcd build/trace.vcd
 ```
 
 `neo-test` generates Rust types that mirror your structs, enums, and tagged unions, so you can unit-test hardware with ordinary `#[test]` functions. When an assertion fails, it replays the stimulus and writes a typed waveform of the failure. See [Simulation, Waveforms & Rust Testing](https://neo-hdl.dev/guide/simulation-and-testing).
+
+For high-throughput swarm verification and time-parallel pipeline batches, `neo build --format sim-gpu` emits a freestanding `.gpu.hpp` header using coalesced 32-lane warp tiles (`AoSoA-32`) and native 32-bit `BitVec` limbs, compiling to NVIDIA PTX with Clang and loading `libcuda.so.1` dynamically without the CUDA Toolkit. See [GPU Simulation](https://neo-hdl.dev/guide/simulation-and-testing#gpu-simulation-format-sim-gpu).
 
 ## Editor Support
 
@@ -187,7 +190,7 @@ cargo build --release --bin neo      # binary at target/release/neo
 cargo test --workspace
 ```
 
-Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-test`, Icarus Verilog (`iverilog`, `vvp`) for `neo test`, and Verilator, Yosys, or CIRCT (`firtool`) for working with generated output.
+Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-test`, Clang with the NVPTX target and the NVIDIA driver (`libcuda.so.1`) for `--format sim-gpu`, Icarus Verilog (`iverilog`, `vvp`) for `neo test`, and Verilator, Yosys, or CIRCT (`firtool`) for working with generated output.
 
 ### Workspace crates
 
@@ -204,7 +207,7 @@ Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-tes
 | `neo-sv` | SystemVerilog emitter and ROHD stub generator |
 | `neo-firrtl` | FIRRTL 3.3.0 emitter |
 | `neo-dyno` | Dyno-IR backend built on Dyno's C++ builder |
-| `neo-sim` | C++20 simulator emitter, `.neowave` / `.vcd` trace runtime, and Rust binding generator |
+| `neo-sim` | CPU and GPU C++20 simulator emitters, `.neowave` / `.vcd` trace runtime, and Rust binding generator |
 | `neo-test` / `neo-test-macros` | Rust unit-testing runtime and the `neo_dut!` macro |
 | `neo-lsp` | Language server |
 | `neo-wasm` | WebAssembly build of the compiler and language server for the browser playground |

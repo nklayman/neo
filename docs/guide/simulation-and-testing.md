@@ -93,6 +93,63 @@ neo build examples/advanced/alu_pipeline/alu_pipeline.neo \
 
 ---
 
+## GPU Simulation (`--format sim-gpu`)
+
+For throughput-oriented workloads with abundant parallelism, `neo build --format sim-gpu` emits a freestanding GPU simulator header (`.gpu.hpp`) targeting NVIDIA PTX.
+
+### When to Choose GPU vs. CPU
+
+- **Single-instance latency (`N = 1` or 1 warp) belongs on CPU:** A single out-of-order core (`BoomCached`) runs at `0.80 Mcyc/s` on 1 CPU core vs. `0.34 Mcyc/s` in a single 32-lane GPU warp, because cycle-by-cycle stepping is dependency-bound and needs many concurrent warps to hide GPU latency.
+- **Multi-instance swarms and time-parallel pipelines thrive on GPU:** Running thousands of independent DUT instances in parallel (multi-seed fuzzing, regression suites, fault injection, or parameter sweeps), or batching `OpenLoopVectorized` feed-forward pipelines across GPU threads, saturates SM occupancy and memory bandwidth cleanly.
+
+### Generating and Running `.gpu.hpp`
+
+```bash
+# Emit a standalone GPU simulator header
+neo build examples/advanced/processor/src/main.neo --format sim-gpu --out build/processor.gpu.hpp
+```
+
+- Supports `--sim-no-fuse` (unfused reference mode); `--sim-trace` is rejected with `--format sim-gpu`.
+- Organizes state in coalesced 32-lane warp tiles (`AoSoA-32` `WarpTile`) with native 32-bit `BitVec` limbs (`limbs_32bit: true`), thin per-lane handles (`_tile`, `_lane`), and per-lane assertion flags.
+- Defining `NEO_GPU_HOST_DRIVER` before including `.gpu.hpp` compiles PTX with Clang (`clang++ --target=nvptx64-nvidia-cuda`, overridable with `NEO_GPU_CLANG`) and dynamically loads `libcuda.so.1`, requiring no CUDA Toolkit headers (`nvcc` or `cuda_runtime.h`).
+- Define `NEO_GPU_NO_DEFAULT_KERNELS` when embedding a `.gpu.hpp` header inside custom testbench kernels (for example, external DRAM/MMIO harnesses) so Clang compiles only your custom kernel.
+- **Separate translation units rule:** Do not `#include` both `.sim.hpp` (64-bit `BitVec` limbs) and `.gpu.hpp` (32-bit `BitVec` limbs) in the same C++ translation unit, as they share the `NEO_SIM_RUNTIME_DEFINED` guard.
+
+```cpp
+#define NEO_GPU_HOST_DRIVER
+#include "build/processor.gpu.hpp"
+
+int main() {
+  neo_gpu::CudaDriver drv;
+  std::string ptx = drv.compile_cpp_to_ptx(
+      /* build/processor.gpu.hpp source (with optional custom kernels) */);
+  neo_gpu::CudaModule mod;
+  mod.load_ptx(&drv, ptx);
+
+  neo_gpu::TopGpuSimRunner runner(drv, mod, /*n_inst=*/4096);
+  runner.init();
+  runner.reset(/*d_in=*/0, /*d_out=*/0, /*cycles=*/10);
+  runner.step(/*d_in=*/0, /*d_out=*/0, /*cycles=*/2000, /*io_mode=*/0);
+  drv.sync();
+}
+```
+
+### Measured Throughput (`NVIDIA RTX 5080`, `sm_120`)
+
+Reproducible locally with `cargo run --release -p neo-sim --example bench_gpu` (with `clang-22` and `libcuda.so.1` available; BOOM benchmarks require `../boom-neo`):
+
+| Design | Workload / Mode | CPU / Verilator Baseline | GPU Peak (`RTX 5080`) | GPU vs. Baseline |
+| --- | --- | --- | --- | --- |
+| `DeepPipe16` | `OpenLoopVectorized` (`16.8M` cycles) | `514.49 Mcyc/s` (CPU 1c) | `49,912.88 Mcyc/s` dev / `962.05 Mcyc/s` e2e | `97.0x` dev / `1.9x` e2e |
+| `WidePipe16` (256b) | `OpenLoopVectorized` (`1.05M` cycles) | `100.17 Mcyc/s` (CPU 1c) | `8,484.52 Mcyc/s` dev / `151.13 Mcyc/s` e2e | `84.7x` dev / `1.5x` e2e |
+| `examples/advanced/processor` | Multi-instance (`N=65,536`, `2,000` cyc) | `84.88` (1c) / `504.31` (24c) `Mcyc/s` | `6,785.14 Mcyc/s` (`19.3 ms`) | `80.0x` vs. 1c / `13.5x` vs. 24c |
+| `BoomCached` | `cache_branch_short` (`N=10,752`, lockstep) | `0.30` (Verilator 1c) / `0.80` (1c) / `8.05` (16c) `Mcyc/s` | `55.55 Mcyc/s` (`19.1s`) | `185.2x` Verilator / `69.4x` 1c / `6.9x` 16c |
+| `BoomCached` | `cache_branch_short` (`N=10,752`, 32-way div) | `8.05 Mcyc/s` (CPU 16c) | `26.94 Mcyc/s` (`44.3s`) | `89.8x` Verilator / `3.3x` vs. 16c |
+| `BoomSoc` | `cache_branch_short` (`N=8,192`, lockstep) | `0.68` (1c) / `8.64` (24c) `Mcyc/s` | `36.68 Mcyc/s` (`37.5s`) | `53.9x` vs. 1c / `4.2x` vs. 24c |
+| `BoomSoc` | `soc_io_short` (`N=8,192`, lockstep) | `0.76` (1c) / `7.19` (24c) `Mcyc/s` | `48.85 Mcyc/s` (`20.1s`) | `64.3x` vs. 1c / `6.8x` vs. 24c |
+
+---
+
 ## Typed `.neowave` Waveforms & `.vcd` Export
 
 Standard `.vcd` files flatten every signal into raw bitstrings (`b100110101...`), discarding struct fields, enum variant names, signedness, tagged-union discriminants, and pipeline timing offsets.

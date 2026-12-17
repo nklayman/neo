@@ -13,7 +13,7 @@ Neo checks **every valid configuration of a module** before you instantiate it. 
 | **Drivers & latches** | Checked for all configurations | Lint warnings | Checked per instance | Checked per instance |
 | **Resets** | Checked on state and control registers | Not checked | Not checked | Not checked |
 | **Logic values** | 2-state, tagged unions | 4-state (`x`, `z`) | 2-state | 2-state |
-| **Simulation** | Built in, compiled C++20 | External (Verilator, VCS, …) | External (Verilator, …) or built-in Dart (ROHD) | External (Verilator) |
+| **Simulation** | Built in, compiled C++20 (CPU and GPU) | External (Verilator, VCS, …) | External (Verilator, …) or built-in Dart (ROHD) | External (Verilator) |
 | **Output** | SystemVerilog, FIRRTL | — | SystemVerilog, Verilog, VHDL, FIRRTL | Verilog (via Calyx) |
 
 ## What Neo Does That None of Them Do
@@ -53,7 +53,7 @@ In Neo, a [`union`](/guide/unions) keeps its tag and payload together in one typ
 
 ### Native simulation and typed Rust tests
 
-SystemVerilog, Chisel, SpinalHDL, and Filament hand the design to an external simulator, usually Verilator, and ROHD's built-in simulator runs as Dart. Neo compiles hardware [directly to standalone C++20 headers](/guide/simulation-and-testing) (`neo-sim`) that preserve clock domains, reset policies, gated clocks, array layouts, and `SingleCycle` pipeline structure. In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), `neo-sim` ran **10–49 times as many cycles per second** as Verilator. You can watch the two simulators run side by side in the [live RV32IM Doom demo](/doom).
+SystemVerilog, Chisel, SpinalHDL, and Filament hand the design to an external simulator, usually Verilator, and ROHD's built-in simulator runs as Dart. Neo compiles hardware [directly to standalone C++20 headers](/guide/simulation-and-testing) (`neo-sim`) that preserve clock domains, reset policies, gated clocks, array layouts, and `SingleCycle` pipeline structure. In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), `neo-sim` ran **10–49 times as many cycles per second** as Verilator. You can watch the two simulators run side by side in the [live RV32IM Doom demo](/doom). For multi-instance swarms and batched feed-forward pipelines, `--format sim-gpu` compiles the same RTL directly to NVIDIA PTX GPU kernels without the CUDA Toolkit.
 
 The tooling around it stays typed as well:
 
