@@ -1557,7 +1557,7 @@ fn clock_domain_and_timing_display() {
             expr: ctx.fresh_int("clk_a"),
             param: Some("clk_a".to_string()),
             has_reset: ctx.bool_val(false),
-            root: None,
+            family: None,
             reset_source: None,
         };
         let clk_b = ClockDomain::Clock {
@@ -1566,7 +1566,7 @@ fn clock_domain_and_timing_display() {
             expr: ctx.fresh_int("clk_b"),
             param: Some("clk_b".to_string()),
             has_reset: ctx.bool_val(false),
-            root: None,
+            family: None,
             reset_source: None,
         };
         assert_eq!(clk_a.to_string(), "clk_a");
@@ -7426,4 +7426,633 @@ module TestEq(clk_a: Clock(reset: async), clk_b: Clock) {
         clock_eq_mismatch.diagnostics
     );
     assert_eq!(eq_errs[0].code, "argument_invariant_error");
+}
+
+// =============================================================================
+// Divided clocks (`c.divide(k [, phase: p])`, `t.on(c2)`, §4.1-§4.5)
+// =============================================================================
+
+#[test]
+fn clock_families_divide_on_aligned_crossings_and_where_clauses() {
+    // 1. Valid aligned crossings: `Downsample` (§4.3), `Upsample`, phase-shifted mod-4 -> mod-2,
+    //    `c.divide(1) == c`, composition `(k1*k2, k1*p2 + p1)`, symbolic `k`, chained out-of-order
+    //    `where` clauses, `Dynamic` crossings, `hasReset` propagation, `.gate`/`.withResetFrom`,
+    //    and hover display in local divided-clock cycles.
+    let ok = r#"
+module Downsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) = 0#8;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+
+module Upsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts): Int(8);
+  output reg y(ts.on(fast) + 1): Int(8) = 0#8;
+  output comb_out(ts.on(fast)): Int(8);
+} {
+  seq fast {
+    y = x;
+  }
+  assign comb_out = x;
+}
+
+module SymDownsample(k: UInt, ts: Timing, fast: Clock)
+where k >= 1, ts.clock == fast.divide(k) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) noreset;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+
+module ChainedDiv(tb: Timing, fast: Clock, b: Clock, a: Clock)
+where tb.clock == b, b == a.divide(3), a == fast.divide(2) {
+  input x(tb.on(fast)): Int(8);
+  output reg y(tb + 1): Int(8) noreset;
+} {
+  seq b {
+    y = x;
+  }
+}
+
+module RequireResetDiv(slow: Clock) where slow.hasReset {
+  input x(Dynamic(slow)): Int(8);
+  output reg y(Dynamic(slow)): Int(8) = 0#8;
+} {
+  seq slow {
+    y = x;
+  }
+}
+
+@top
+module TopDivOk(
+  fast: Clock(reset: sync),
+  aux: Clock,
+) {
+  let slow = fast.divide(2);
+  let ts = Timing(slow);
+  let tf = ts.on(fast);
+  let d4 = fast.divide(4);
+  let t4 = Timing(d4);
+  let d6 = fast.divide(6);
+  let t6 = Timing(d6);
+  let d4_p1 = fast.divide(4, phase: 1);
+  let d2_p1 = fast.divide(2, phase: 1);
+  let td4 = Timing(d4_p1);
+
+  input en(Dynamic(fast)): Bits(1);
+  input x(Dynamic(fast)): Int(8);
+  input x_s(tf): Int(8);
+  input x_4(t4.on(fast)): Int(8);
+  input x_6(t6.on(fast)): Int(8);
+  input x_d4p1(td4.on(fast)): Int(8);
+  output y_down(Dynamic(fast)): Int(8);
+  output y_up_reg(Dynamic(fast)): Int(8);
+  output y_up_comb(Dynamic(fast)): Int(8);
+  output y_sym(Dynamic(fast)): Int(8);
+  output y_chain(Dynamic(fast)): Int(8);
+  output y_phase(Dynamic(fast)): Int(8);
+  output y_dyn(Dynamic(fast)): Int(8);
+  output y_rst(Dynamic(fast)): Int(8);
+  output y_aux(Dynamic(aux)): Int(8);
+} {
+  reg fast_reg(tf + 1): Int(8) = 0#8;
+  seq fast {
+    fast_reg = x_s;
+  }
+
+  // Compile-time clock identities: divide(1) and composition formulas.
+  let _id_ok = if fast.divide(1) == fast { 1#1 } else { 0#1 };
+  let _comp1 = if fast.divide(2).divide(3) == fast.divide(6) { 1#1 } else { 0#1 };
+  let _comp2 = if fast.divide(2, phase: 1).divide(2, phase: 1) == fast.divide(4, phase: 3) {
+    1#1
+  } else {
+    0#1
+  };
+  logic slow_sig(ts): Int(8) = x_s;
+  let ts_back = tf.on(slow);
+  logic slow_back(ts_back): Int(8) = slow_sig;
+
+  mod down = Downsample(ts, fast);
+  assign down.x = x_s;
+
+  mod up = Upsample(ts + 1, fast);
+  assign up.x = down.y;
+
+  mod sym = SymDownsample(4, t4, fast);
+  assign sym.x = x_4;
+
+  mod chain = ChainedDiv(t6, fast, d6, fast.divide(2));
+  assign chain.x = x_6;
+
+  // Phase-shifted aligned crossing: div4(phase: 1) ticks at n mod 4 == 1, which falls on div2(phase: 1).
+  reg r_d4(td4 + 1): Int(8) = 0#8;
+  reg r_d2((td4 + 1).on(d2_p1) + 1): Int(8) = 0#8;
+  seq d4_p1 { r_d4 = x_d4p1; }
+  seq d2_p1 { r_d2 = r_d4; }
+
+  // Dynamic crossing between fast and slow (including SingleCycle fast -> Dynamic slow).
+  reg slow_dyn(Dynamic(slow)): Int(8) = 0#8;
+  seq slow {
+    slow_dyn = fast_reg;
+  }
+
+  // `hasReset` propagates through `where` division and `withResetFrom`.
+  mod r_child = RequireResetDiv(slow);
+  assign r_child.x = slow_back;
+  let aux_div = aux.divide(2).withResetFrom(fast);
+  reg r_aux(Dynamic(aux_div)): Int(8) = 0#8;
+  seq aux_div { r_aux = 7#8; }
+
+  // Divided + gated runs in the same family as fast.
+  let div_gated = fast.divide(2).gate(en);
+  reg r_dg(Dynamic(div_gated)): Int(8) = 0#8;
+  seq div_gated { r_dg = x; }
+
+  assign y_down = down.y + r_dg;
+  assign y_up_reg = up.y;
+  assign y_up_comb = up.comb_out;
+  assign y_sym = sym.y;
+  assign y_chain = chain.y;
+  assign y_phase = r_d2;
+  assign y_dyn = slow_dyn;
+  assign y_rst = r_child.y;
+  assign y_aux = r_aux;
+}
+"#;
+    let checked = check_single(ok);
+    assert!(
+        error_codes(&checked).is_empty(),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    // Hover on `y` in `Downsample` shows `ts + 1` in slow-clock cycles, not `ts + 2`.
+    let y_decl_pos = ok.find("output reg y(ts + 1)").unwrap() + "output reg ".len();
+    let y_hover = checked
+        .hovers
+        .iter()
+        .find(|h| h.span.start <= y_decl_pos && y_decl_pos < h.span.end)
+        .expect("hover on Downsample.y");
+    assert!(
+        y_hover.detail.contains("ts + 1 (on ts.clock)"),
+        "expected divided-clock hover `ts + 1 (on ts.clock)`, got: {y_hover:?}"
+    );
+}
+
+#[test]
+fn clock_families_reject_invalid_divide_unaligned_crossings_and_bad_where() {
+    let cases: &[(&str, &str)] = &[
+        // 1. Divisor 0 -> argument_invariant_error.
+        (
+            r#"
+@top module DivZero(clk: Clock) {
+  output o(Dynamic(clk)): Bits(1);
+} {
+  let bad = clk.divide(0);
+  assign o = 0#1;
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // 2. Phase >= k -> argument_invariant_error.
+        (
+            r#"
+@top module PhaseOob(clk: Clock) {
+  output o(Dynamic(clk)): Bits(1);
+} {
+  let bad = clk.divide(4, phase: 4);
+  assign o = 0#1;
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // 3. Symbolic phase without `p < k` bound -> argument_invariant_error.
+        (
+            r#"
+module SymPhaseBad(p: UInt, clk: Clock) {
+  output o(Dynamic(clk)): Bits(1);
+} {
+  let bad = clk.divide(2, phase: p);
+  assign o = 0#1;
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // 4. Unknown named argument on divide -> invalid_divide_argument.
+        (
+            r#"
+@top module BadNamedArg(clk: Clock) {
+  output o(Dynamic(clk)): Bits(1);
+} {
+  let bad = clk.divide(2, offset: 1);
+  assign o = 0#1;
+}
+"#,
+            "invalid_divide_argument",
+        ),
+        // 5. `.on` to an unrelated clock -> clock_domain_mismatch.
+        (
+            r#"
+@top module OnUnrelated(a: Clock, b: Clock) {
+  output o(Dynamic(b)): Bits(1);
+} {
+  let t = Timing(a);
+  logic w(t.on(b)): Bits(1) = 1#1;
+  assign o = w;
+}
+"#,
+            "clock_domain_mismatch",
+        ),
+        // 6. `.on` to a gated clock -> clock_domain_mismatch.
+        (
+            r#"
+@top module OnGated(a: Clock) {
+  input en(Dynamic(a)): Bits(1);
+  output o(Dynamic(a)): Bits(1);
+} {
+  let g = a.gate(en);
+  let t = Timing(a);
+  logic w(t.on(g)): Bits(1) = 1#1;
+  assign o = w;
+}
+"#,
+            "clock_domain_mismatch",
+        ),
+        // 7. `(ts.on(fast) + 1).on(slow)` when slow ticks every 2 fast cycles -> unaligned_clock_crossing.
+        (
+            r#"
+@top module UnalignedOn(fast: Clock) {
+  output o(Dynamic(fast)): Bits(1);
+} {
+  let slow = fast.divide(2);
+  let ts = Timing(slow);
+  let bad = (ts.on(fast) + 1).on(slow);
+  logic w(bad): Bits(1) = 1#1;
+  assign o = w;
+}
+"#,
+            "unaligned_clock_crossing",
+        ),
+        // 8. Seq capture 1 fast cycle after slow edge into slow register -> unaligned_clock_crossing.
+        (
+            r#"
+module BadDownsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts.on(fast) + 1): Int(8);
+  output reg y(ts + 1): Int(8) noreset;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+"#,
+            "unaligned_clock_crossing",
+        ),
+        // 9. `div2(phase: 0)` -> `div4(phase: 0)` fails (2 does not divide 4 the other way).
+        (
+            r#"
+@top module Div2ToDiv4Bad(fast: Clock) {
+  output y(Dynamic(fast)): Int(8);
+} {
+  let d2 = fast.divide(2);
+  let d4 = fast.divide(4);
+  let t2 = Timing(d2);
+  let t4 = Timing(d4);
+  reg r2(t2 + 1): Int(8) noreset;
+  reg r4(t4 + 1): Int(8) noreset;
+  seq d2 { r2 = 1#8; }
+  seq d4 { r4 = r2; }
+  assign y = r4;
+}
+"#,
+            "unaligned_clock_crossing",
+        ),
+        // 10. Instantiating `Downsample` with `divide(3)` instead of `divide(2)` -> argument_invariant_error.
+        (
+            r#"
+module Down2(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) noreset;
+} {
+  seq ts.clock { y = x; }
+}
+@top module BadInst(fast: Clock) {
+  input x(Dynamic(fast)): Int(8);
+  output y(Dynamic(fast)): Int(8);
+} {
+  mod d = Down2(Timing(fast.divide(3)), fast);
+  assign d.x = x;
+  assign y = d.y;
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // 11. Contradictory `where` dividing the same clock two incompatible ways -> unsatisfiable_where_clause.
+        (
+            r#"
+module ContraDiv(fast: Clock, slow: Clock)
+where slow == fast.divide(2), slow == fast.divide(3) {
+  output o(Dynamic(fast)): Bits(1);
+} {
+  assign o = 0#1;
+}
+"#,
+            "unsatisfiable_where_clause",
+        ),
+        // 12. Crossing between `c.divide(2)` and `c.divide(2).gate(en)` single-cycle -> clock_domain_mismatch.
+        (
+            r#"
+@top module DivVsDivGated(clk: Clock) {
+  input en(Dynamic(clk)): Bits(1);
+  output y(Dynamic(clk)): Int(8);
+} {
+  let d2 = clk.divide(2);
+  let td = Timing(d2);
+  let dg = d2.gate(en);
+  reg r(Timing(dg) + 1): Int(8) noreset;
+  seq dg { r = 1#8; }
+  reg dst(td + 1): Int(8) noreset;
+  seq d2 { dst = r; }
+  assign y = dst;
+}
+"#,
+            "clock_domain_mismatch",
+        ),
+        // 13. Combinational read of `ts.on(fast) + 1` in `ts` fails (both time & unaligned) -> timing_mismatch.
+        (
+            r#"
+@top module UnalignedCombRead(fast: Clock) {
+  output y(Dynamic(fast)): Int(8);
+} {
+  let slow = fast.divide(2);
+  let ts = Timing(slow);
+  reg xf(ts.on(fast) + 1): Int(8) noreset;
+  seq fast { xf = 1#8; }
+  logic bad(ts): Int(8) = xf;
+  assign y = bad;
+}
+"#,
+            "timing_mismatch",
+        ),
+        // 14. Symbolic divisor k >= 2 capturing at `ts.on(fast) + 1` fails -> unaligned_clock_crossing.
+        (
+            r#"
+module SymUnalignedCapture(k: UInt, ts: Timing, fast: Clock)
+where k >= 2, ts.clock == fast.divide(k) {
+  input x(ts.on(fast) + 1): Int(8);
+  output reg y(ts + 1): Int(8) noreset;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+"#,
+            "unaligned_clock_crossing",
+        ),
+    ];
+
+    for (idx, (src, expected_code)) in cases.iter().enumerate() {
+        let checked = check_single(src);
+        let codes = error_codes(&checked);
+        assert!(
+            codes.contains(expected_code),
+            "case #{idx} expected error `{expected_code}`, got {:?}\nsource:\n{src}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn module_clock_outputs_external_pll_osc_and_ide_info() {
+    // 1. Positive checks: RTL `ClockDiv`, external `Pll`, external `Osc` + `withResetFrom`,
+    //    `Synchronize` across independent oscillators, and aligned crossings on outputs.
+    let ok = r#"
+module ClockDiv(clk_in: Clock) {
+  output clk_out: Clock = clk_in.divide(4);
+  output reg phase_q(Dynamic(clk_out)): Int(8) = 0#8;
+} {
+  seq clk_out { phase_q = phase_q + 1#8; }
+}
+
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2);
+} {
+  external(clk_in, clk_out);
+}
+
+module Osc() {
+  output clk_out: Clock;
+} {
+  external(clk_out);
+}
+
+module RequireReset(c: Clock) where c.hasReset {
+  output reg q(Dynamic(c)): Bits(1) = 0#1;
+} {
+  seq c { q = 1#1; }
+}
+
+@top
+module Top(sys: Clock(reset: sync)) {
+  let t_div4 = Timing(sys.divide(4));
+  let t_pll2 = Timing(sys.divide(2));
+  input x4(t_div4.on(sys)): Int(8);
+  input x2(t_pll2.on(sys)): Int(8);
+  output y(Dynamic(sys)): Int(8);
+  output osc_out(Dynamic(sys)): Bits(1);
+} {
+  mod div = ClockDiv(sys);
+  reg cap_div(t_div4 + 1): Int(8) = 0#8;
+  seq div.clk_out { cap_div = x4; }
+  reg cap_div_dyn(Dynamic(div.clk_out)): Int(8) = 0#8;
+  seq div.clk_out { cap_div_dyn = cap_div; }
+
+  mod pll = Pll(sys);
+  mod req_pll = RequireReset(pll.clk_out);
+  reg cap_pll(t_pll2 + 1): Int(8) = 0#8;
+  seq pll.clk_out { cap_pll = x2; }
+  reg cap_pll_dyn(Dynamic(pll.clk_out)): Int(8) = 0#8;
+  seq pll.clk_out { cap_pll_dyn = cap_pll; }
+
+  mod osc1 = Osc();
+  mod osc2 = Osc();
+  let c1 = osc1.clk_out.withResetFrom(sys);
+  let c2 = osc2.clk_out.withResetFrom(sys);
+  reg r1(Dynamic(c1)): Bits(1) = 0#1;
+  seq c1 { r1 = 1#1; }
+  let r1_s = Synchronize(r1, c2);
+  reg r2(Dynamic(c2)): Bits(1) = 0#1;
+  seq c2 { r2 = r1_s; }
+
+  assign y = cap_div_dyn + cap_pll_dyn + div.phase_q + (if req_pll.q == 1#1 { 1#8 } else { 0#8 });
+  assign osc_out = Synchronize(r2, sys);
+}
+"#;
+    let ok_checked = check_single_with_opts(
+        ok,
+        &CheckOptions {
+            collect_ide_info: true,
+            ..CheckOptions::default()
+        },
+    );
+    assert!(
+        ok_checked.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        ok_checked.diagnostics
+    );
+    assert!(
+        ok_checked
+            .hovers
+            .iter()
+            .any(|h| h.title.contains("clk_out: Clock")),
+        "expected ClockOutput hover title in {:?}",
+        ok_checked.hovers
+    );
+    assert!(
+        ok_checked
+            .dot_targets
+            .iter()
+            .any(|d| d.members.iter().any(|c| c.label == "clk_out")),
+        "expected `clk_out` dot completion in {:?}",
+        ok_checked.dot_targets
+    );
+
+    // 2. Undeclared external oscillator starts with `hasReset == false`.
+    let osc_no_reset = check_single(
+        r#"
+module Osc() {
+  output clk_out: Clock;
+} {
+  external(clk_out);
+}
+@top module Top(sys: Clock(reset: sync)) {
+  output out(Dynamic(sys)): Bits(1);
+} {
+  mod osc = Osc();
+  reg r(Dynamic(osc.clk_out)): Bits(1) = 1#1;
+  seq osc.clk_out { r = 0#1; }
+  assign out = Synchronize(r, sys);
+}
+"#,
+    );
+    assert!(
+        warning_codes(&osc_no_reset).contains(&"ineffective_reset"),
+        "expected ineffective_reset warning, got {:?}",
+        osc_no_reset.diagnostics
+    );
+
+    // 3. Negative checks for clock outputs, PLL alignment, and oscillator family isolation.
+    let err_cases: &[(&str, &str)] = &[
+        // Misaligned capture from sys at phase +1 into ClockDiv(divide: 4).
+        (
+            r#"
+module ClockDiv(clk_in: Clock) {
+  output clk_out: Clock = clk_in.divide(4);
+} {}
+@top module Bad(sys: Clock) {
+  let t = Timing(sys.divide(4));
+  input x_bad(t.on(sys) + 1): Int(8);
+  output y(Dynamic(sys)): Int(8);
+} {
+  mod div = ClockDiv(sys);
+  reg dst(t + 1): Int(8) noreset;
+  seq div.clk_out { dst = x_bad; }
+  assign y = dst;
+}
+"#,
+            "unaligned_clock_crossing",
+        ),
+        // Misaligned capture from sys into Pll(divide: 2).
+        (
+            r#"
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2);
+} { external(clk_in, clk_out); }
+@top module Bad(sys: Clock) {
+  let t = Timing(sys.divide(2));
+  input x_bad(t.on(sys) + 1): Int(8);
+  output y(Dynamic(sys)): Int(8);
+} {
+  mod pll = Pll(sys);
+  reg dst(t + 1): Int(8) noreset;
+  seq pll.clk_out { dst = x_bad; }
+  assign y = dst;
+}
+"#,
+            "unaligned_clock_crossing",
+        ),
+        // Two instances of `Osc` have distinct fresh clock families -> clock_domain_mismatch.
+        (
+            r#"
+module Osc() {
+  output clk_out: Clock;
+} { external(clk_out); }
+@top module Bad() {
+  output y: Bits(1);
+} {
+  mod o1 = Osc();
+  mod o2 = Osc();
+  reg r1(Dynamic(o1.clk_out)): Bits(1) noreset;
+  seq o1.clk_out { r1 = 1#1; }
+  reg r2(Dynamic(o2.clk_out)): Bits(1) noreset;
+  seq o2.clk_out { r2 = r1; }
+  assign y = 0#1;
+}
+"#,
+            "clock_domain_mismatch",
+        ),
+        // Non-external bare clock output -> invalid_clock_output.
+        (
+            "module Bad(c: Clock) { output clk_out: Clock; } {}",
+            "invalid_clock_output",
+        ),
+        // Non-external trusted Clock(...) -> invalid_clock_output.
+        (
+            "module Bad(c: Clock) { output clk_out: Clock(family: c, divide: 2); } {}",
+            "invalid_clock_output",
+        ),
+        // External with `= expr` -> invalid_clock_output.
+        (
+            "module Bad(c: Clock) { output clk_out: Clock = c.divide(2); } { external(c, clk_out); }",
+            "invalid_clock_output",
+        ),
+        // Both Clock(...) and `= expr` -> invalid_clock_output.
+        (
+            "module Bad(c: Clock) { output clk_out: Clock(family: c, divide: 2) = c.divide(2); } {}",
+            "invalid_clock_output",
+        ),
+        // External Clock(...) missing divide -> invalid_clock_output.
+        (
+            "module Bad(c: Clock) { output clk_out: Clock(family: c); } { external(c, clk_out); }",
+            "invalid_clock_output",
+        ),
+        // External Clock(...) invalid phase >= divide -> argument_invariant_error.
+        (
+            "module Bad(c: Clock) { output clk_out: Clock(family: c, divide: 2, phase: 2); } { external(c, clk_out); }",
+            "argument_invariant_error",
+        ),
+        // `input bad: Clock` still emits `clock_not_logic_type`.
+        (
+            "module Bad(c: Clock) { input bad: Clock; } {}",
+            "clock_not_logic_type",
+        ),
+    ];
+
+    for (idx, (src, expected_code)) in err_cases.iter().enumerate() {
+        let checked = check_single(src);
+        let codes = error_codes(&checked);
+        assert!(
+            codes.contains(expected_code),
+            "case #{idx} expected error `{expected_code}`, got {:?}\nsource:\n{src}",
+            checked.diagnostics
+        );
+    }
 }

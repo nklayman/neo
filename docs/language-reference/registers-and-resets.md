@@ -51,7 +51,7 @@ A clock domain is a clock plus an optional reset. Modules never take separate re
   ```
 
   `reset: sync` or `reset: async` sets the kind; `active: high` (the default) or `active: low` sets polarity. Declaring a reset on a clock parameter of a non-`@top` module is an error.
-- `c.hasReset` is a compile-time `Bool`. A module that requires a reset says so with `where clk.hasReset`, which is checked at every instantiation. A module can also branch on it (`if clk.hasReset { ... } else { ... }`); both branches are checked.
+- `c.hasReset` is a compile-time `Bool`. A module that requires a reset says so with `where clk.hasReset`, which is checked at every instantiation. A module can also branch on it (`if clk.hasReset { ... } else { ... }`); both branches are checked. Divided clocks (`c.divide(...)`), gated clocks (`c.gate(...)`), and trusted external PLL outputs (`Clock(family: clk_in, divide: k)`) inherit `hasReset` from their source clock, whereas undeclared external clock outputs (`output clk_out: Clock;` in an `external(...)` module) start with `hasReset == false`.
 - The kind and polarity only affect code generation and port names. Module bodies never see them, so a module works with any kind of reset.
 - Whoever drives the chip's reset pins is responsible for releasing an `@top` async reset in step with its clock.
 
@@ -158,6 +158,8 @@ Every other register (datapath values) needs no annotation and is not reset.
 - A module is specialized for the reset kind of each of its clocks, since the generated registers differ (for example `Counter_sync` and `Counter_async`).
 - Synchronous reset: `always_ff @(posedge clk) if (clk_rst) ... else ...`.
 - Asynchronous reset: `always_ff @(posedge clk or posedge clk_rst)`. FIRRTL output uses `regreset` with an `AsyncReset`.
+- Derived clocks in `--clock-mode clock` (`neo_clock_gate`): when a derived clock's source uses a synchronous reset, `neo_clock_gate` receives `en | rst` so registers reset immediately on the first clock edge even if the gate or divider enable is `0`.
+- Divided external PLLs (`output clk_out: Clock(family: clk_in, divide: k)`): when `clk_in` uses a synchronous reset, Neo emits a reset stretcher (`_<clk>_rst_stretch_cnt` / `_<clk>_rst_stretched`) holding the active-high reset for `k` source clock cycles so even a 1-cycle reset pulse captures on `clk_out`.
 - Reset synchronizers (`clk.withResetFrom(other)`): Neo generates a deduplicated 2-stage reset synchronizer (`_<clk>_rst_sync_0` and `_<clk>_rst_sync_1`) clocked by `clk` that asserts asynchronously on `other`'s reset and releases synchronously over two rising edges of `clk`. Registers on `clk.withResetFrom(other)` reset asynchronously from `_<clk>_rst_sync_1` (even when `other`'s own reset is synchronous), and child modules are specialized accordingly.
 - Registers without a reset (and registers with distinct reset sources on the same clock) are emitted in separate `always_ff` blocks on that clock, so unreset data registers and synchronizer chains don't pick up resets in their sensitivity list or logic.
 - Tag-only resets reset just the tag bits of a union register (for example `pipe_q[0] <= 1'b0`).

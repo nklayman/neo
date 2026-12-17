@@ -1153,3 +1153,86 @@ fn build_sim_gpu_writes_gpu_hpp_and_validates_flags() {
         "stderr: {bad_err}"
     );
 }
+
+#[test]
+fn cli_build_and_test_support_clock_mode_flag() {
+    let tmp = TempDir::new("clock_mode_cli");
+    let src = tmp.write_file(
+        "div_top.neo",
+        r#"
+module ClockDiv(clk_in: Clock) {
+  output clk_out: Clock = clk_in.divide(2);
+} {}
+
+@top
+module Top(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): Int(8);
+  output out(Dynamic(clk)): Int(8);
+} {
+  mod div = ClockDiv(clk);
+  reg q(Dynamic(div.clk_out)): Int(8) = 0#8;
+  seq div.clk_out { q = d; }
+  assign out = q;
+}
+"#,
+    );
+
+    let (st_en, sv_en, err_en) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--clock-mode",
+        "enable",
+        src.to_str().unwrap(),
+    ]);
+    assert_eq!(st_en, 0, "stderr: {err_en}");
+    assert!(!sv_en.contains("module neo_clock_gate"), "SV:\n{sv_en}");
+
+    let (st_clk, sv_clk, err_clk) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--clock-mode",
+        "clock",
+        src.to_str().unwrap(),
+    ]);
+    assert_eq!(st_clk, 0, "stderr: {err_clk}");
+    assert!(sv_clk.contains("module neo_clock_gate"), "SV:\n{sv_clk}");
+
+    let tb = tmp.write_file(
+        "tb.sv",
+        r#"
+module tb;
+  logic clk = 0;
+  logic clk_rst = 1;
+  logic [7:0] d = 0;
+  logic [7:0] out;
+  Top dut(.clk(clk), .clk_rst(clk_rst), .d(d), .out(out));
+  task tick; begin #5; clk = 1; #5; clk = 0; #1; end endtask
+  initial begin
+    tick();
+    clk_rst = 0;
+    d = 8'd42; tick(); // div phase 0 updates out=42
+    if (out !== 8'd42) $display("FAIL p0=%0d", out);
+    d = 8'd99; tick(); // div phase 1 holds out=42
+    if (out !== 8'd42) $display("FAIL p1=%0d", out);
+    d = 8'd77; tick(); // div phase 0 updates out=77
+    if (out !== 8'd77) $display("FAIL p2=%0d", out);
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#,
+    );
+    let (st_test, out_test, err_test) = run_cli_capture(&[
+        "neo",
+        "test",
+        src.to_str().unwrap(),
+        "--clock-mode",
+        "clock",
+        "--tb",
+        tb.to_str().unwrap(),
+        "--bench",
+        "tb",
+    ]);
+    assert_eq!(st_test, 0, "{out_test}\n{err_test}");
+    assert!(out_test.contains("PASS") && !out_test.contains("FAIL"), "{out_test}");
+}

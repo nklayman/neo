@@ -564,6 +564,14 @@ pub enum BuiltinKind {
     Reg,
     Synchronize,
     Connect,
+    /// `c.divide`: derives a divided aligned clock from `c` (§4.2 of the clocks spec).
+    ClockDivide {
+        clock: ClockDomain,
+    },
+    /// `t.on`: views a single-cycle instant on another aligned clock in the same family (§4.3).
+    TimingOn {
+        timing: TimingVal,
+    },
     /// `c.gate`: derives a gated clock from `c` (§4.2 of the clocks spec).
     ClockGate {
         clock: ClockDomain,
@@ -668,6 +676,8 @@ pub struct ModuleInstInfo {
     pub inst_name: String,
     pub ports: HashMap<String, PortInfo>,
     pub port_order: Vec<String>,
+    pub clock_outputs: HashMap<String, (crate::timing::ClockDomain, neo_diag::Span)>,
+    pub clock_output_order: Vec<String>,
     pub interfaces: HashMap<String, InterfaceInstInfo>,
     pub interface_order: Vec<String>,
     /// Output-to-input paths after substituting this instance's parameters.

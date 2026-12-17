@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use neo_diag::{FileId, Span};
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, InterfaceFieldPort, InterfacePortMeta, IrTimingBinding,
-    LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
+    BitConst, CaseItem, ClockEdge, Expr, HwType, InterfaceFieldPort, InterfacePortMeta, IrAssign,
+    IrResetKind, IrTiming, IrTimingBinding, LValue, ModuleId, PortDir, SignalId, SignalKind, Stmt,
 };
 use neo_syntax::{
     AssignBody, BlockExpr, CasePattern, Expr as AstExpr, MatchPattern, ModuleIo, Stmt as AstStmt,
@@ -18,7 +18,10 @@ use crate::value::{
     AssignTarget, Builtin, CallArg, ConcreteArg, ElabClock, ElabTiming, ElabType, HwExpr,
     InterfaceFieldVal, InterfaceInstVal, ModuleInstVal, ModulePortInfo, Scope, Val,
 };
-use crate::{ElaboratedIfaceMeta, ElaboratedModMeta, Elaborator, MAX_ELAB_DEPTH, MAX_EVAL_DEPTH};
+use crate::{
+    ClockMode, ClockOutputKind, ElaboratedClockOutput, ElaboratedIfaceMeta, ElaboratedModMeta,
+    Elaborator, MAX_ELAB_DEPTH, MAX_EVAL_DEPTH,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogicMode {
@@ -220,8 +223,10 @@ impl<'a> Elaborator<'a> {
             &mut builder,
         );
 
-        // 1. Elaborate module IO (scalar ports & flattened interfaces) in a separate stack frame.
-        let mod_meta = self.elaborate_module_io(&decl.io, &mut mod_scope, &mut builder);
+        // 1. Elaborate module IO (scalar ports, clock outputs & flattened interfaces).
+        let is_external = matches!(decl.implementation(), Some(("external", _)));
+        let mod_meta =
+            self.elaborate_module_io(&decl.io, is_top, is_external, &mut mod_scope, &mut builder);
 
         // Record metadata early so sibling lookups see port signatures.
         self.module_meta.insert(mod_id, mod_meta);
@@ -265,17 +270,275 @@ impl<'a> Elaborator<'a> {
     fn elaborate_module_io(
         &mut self,
         ios: &[ModuleIo],
+        is_top: bool,
+        is_external: bool,
         mod_scope: &mut Scope,
         builder: &mut ModuleBuilder,
     ) -> ElaboratedModMeta {
         let mut meta_ports: Vec<(String, bool, ElabType, Option<String>)> = Vec::new();
         let mut meta_ifaces: Vec<ElaboratedIfaceMeta> = Vec::new();
+        let mut meta_clock_outputs: Vec<ElaboratedClockOutput> = Vec::new();
 
         for io in ios {
             match io {
                 ModuleIo::Let { name, expr, .. } => {
                     let val = self.eval_expr(expr, mod_scope, None, Some(builder));
                     mod_scope.insert(name.name.clone(), val);
+                }
+                ModuleIo::ClockOutput {
+                    name,
+                    ty_args,
+                    expr,
+                    span,
+                } => {
+                    if is_external {
+                        let out_sig =
+                            builder.add_port(&name.name, PortDir::Output, HwType::Clock);
+                        if let Some(loc) = self.span_to_loc(*span) {
+                            builder.set_signal_loc(out_sig, loc);
+                        }
+                        let mut fam_clk: Option<ElabClock> = None;
+                        let mut div_k: u64 = 1;
+                        for arg in ty_args {
+                            if let AstExpr::NamedArg {
+                                name: arg_name,
+                                value,
+                                ..
+                            } = arg
+                            {
+                                match arg_name.name.as_str() {
+                                    "family" => {
+                                        if let Val::Clock(c) =
+                                            self.eval_expr(value, mod_scope, None, Some(builder))
+                                        {
+                                            fam_clk = Some(c);
+                                        }
+                                    }
+                                    "divide" => {
+                                        if let Some(k) =
+                                            self.eval_uint(value, mod_scope, Some(builder))
+                                            && let Ok(ku) = u64::try_from(k)
+                                        {
+                                            div_k = ku.max(1);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let scale = if fam_clk.is_some() { div_k } else { 1 };
+                        builder.register_local_clock(&name.name, out_sig, scale);
+                        mod_scope.insert(
+                            name.name.clone(),
+                            Val::Clock(ElabClock {
+                                port: name.name.clone(),
+                                param: name.name.clone(),
+                                reset: fam_clk.as_ref().and_then(|c| c.reset),
+                                gated: false,
+                                gate: None,
+                                divide: (1, 0),
+                                cycle_scale: scale,
+                                reset_signal: None,
+                            }),
+                        );
+                        let family_source = fam_clk.map(|c| {
+                            let src_param = builder
+                                .param_for_clock_port(&c.port)
+                                .unwrap_or(&c.param)
+                                .to_string();
+                            (src_param, scale)
+                        });
+                        meta_clock_outputs.push(ElaboratedClockOutput {
+                            name: name.name.clone(),
+                            kind: ClockOutputKind::ClockPort {
+                                port_name: name.name.clone(),
+                                rst_port: None,
+                                family_source,
+                                stretch_sync_reset: true,
+                                reset: None,
+                                scale,
+                            },
+                        });
+                        continue;
+                    }
+
+                    let Some(def_expr) = expr else {
+                        self.emit_error(
+                            "elab_invalid_clock",
+                            *span,
+                            format!("Clock output `{}` requires a `= <clock>` definition.", name.name),
+                        );
+                        continue;
+                    };
+                    let raw_clk = match self.eval_expr(def_expr, mod_scope, None, Some(builder)) {
+                        Val::Clock(c) => c,
+                        Val::Invalid => continue,
+                        _ => {
+                            self.emit_error(
+                                "elab_invalid_clock",
+                                def_expr.span(),
+                                format!("Clock output `{}` did not evaluate to a `Clock`.", name.name),
+                            );
+                            continue;
+                        }
+                    };
+
+                    if self.options.clock_mode == ClockMode::Enable
+                        && !is_top
+                        && !builder.is_local_clock(&raw_clk.port)
+                    {
+                        let en_sig = builder.clock_enable(&raw_clk);
+                        let en_port = en_sig.map(|en| {
+                            let en_name = builder.alloc_unique_name(&format!("{}_en", name.name));
+                            let en_out = builder.add_port(
+                                &en_name,
+                                PortDir::Output,
+                                HwType::Bits { width: 1 },
+                            );
+                            if let Some(loc) = self.span_to_loc(*span) {
+                                builder.set_signal_loc(en_out, loc);
+                            }
+                            builder.set_signal_timing(
+                                en_out,
+                                IrTiming::Dynamic {
+                                    clock: raw_clk.port.clone(),
+                                },
+                            );
+                            builder.push_assign_raw(IrAssign {
+                                lhs: LValue::Whole { signal: en_out },
+                                rhs: Expr::Signal { id: en, width: 1 },
+                            });
+                            en_name
+                        });
+                        let rst_port = raw_clk.reset_signal.map(|rst_sig| {
+                            let rst_name = builder.alloc_unique_name(&format!("{}_rst", name.name));
+                            let rst_out = builder.add_port(
+                                &rst_name,
+                                PortDir::Output,
+                                HwType::Bits { width: 1 },
+                            );
+                            if let Some(loc) = self.span_to_loc(*span) {
+                                builder.set_signal_loc(rst_out, loc);
+                            }
+                            builder.push_assign_raw(IrAssign {
+                                lhs: LValue::Whole { signal: rst_out },
+                                rhs: Expr::Signal {
+                                    id: rst_sig,
+                                    width: 1,
+                                },
+                            });
+                            rst_name
+                        });
+                        let src_param = builder
+                            .param_for_clock_port(&raw_clk.port)
+                            .unwrap_or(&raw_clk.param)
+                            .to_string();
+                        mod_scope.insert(
+                            name.name.clone(),
+                            Val::Clock(ElabClock {
+                                port: raw_clk.port.clone(),
+                                param: name.name.clone(),
+                                reset: raw_clk.reset,
+                                gated: en_sig.is_some(),
+                                gate: en_sig,
+                                divide: (1, 0),
+                                cycle_scale: raw_clk.cycle_scale,
+                                reset_signal: raw_clk.reset_signal,
+                            }),
+                        );
+                        meta_clock_outputs.push(ElaboratedClockOutput {
+                            name: name.name.clone(),
+                            kind: ClockOutputKind::EnablePassThrough {
+                                src_param,
+                                en_port,
+                                rst_port,
+                                scale: raw_clk.cycle_scale,
+                                reset: raw_clk.reset,
+                            },
+                        });
+                    } else {
+                        let out_sig =
+                            builder.add_port(&name.name, PortDir::Output, HwType::Clock);
+                        if let Some(loc) = self.span_to_loc(*span) {
+                            builder.set_signal_loc(out_sig, loc);
+                        }
+                        let clock_wire = self.materialize_clock_force(&raw_clk, builder);
+                        let src_sig = builder.ensure_clock_port(&clock_wire.port);
+                        builder.push_assign_raw(IrAssign {
+                            lhs: LValue::Whole { signal: out_sig },
+                            rhs: Expr::Signal {
+                                id: src_sig,
+                                width: 1,
+                            },
+                        });
+                        let family_source = if let Some(root_p) =
+                            builder.param_for_clock_port(&raw_clk.port)
+                        {
+                            Some((root_p.to_string(), raw_clk.cycle_scale))
+                        } else {
+                            meta_clock_outputs.iter().find_map(|co| {
+                                if co.name == raw_clk.param
+                                    && let ClockOutputKind::ClockPort {
+                                        family_source: Some((root_p, _)),
+                                        ..
+                                    } = &co.kind
+                                {
+                                    Some((root_p.clone(), raw_clk.cycle_scale))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        let rst_port = if !is_top {
+                            let export_rst = raw_clk.reset_signal.or_else(|| {
+                                if family_source.is_none() {
+                                    builder.clock_reset(&raw_clk).map(|(s, _)| s)
+                                } else {
+                                    None
+                                }
+                            });
+                            export_rst.map(|rst_sig| {
+                                let rst_name =
+                                    builder.alloc_unique_name(&format!("{}_rst", name.name));
+                                let rst_out = builder.add_port(
+                                    &rst_name,
+                                    PortDir::Output,
+                                    HwType::Bits { width: 1 },
+                                );
+                                if let Some(loc) = self.span_to_loc(*span) {
+                                    builder.set_signal_loc(rst_out, loc);
+                                }
+                                builder.push_assign_raw(IrAssign {
+                                    lhs: LValue::Whole { signal: rst_out },
+                                    rhs: Expr::Signal {
+                                        id: rst_sig,
+                                        width: 1,
+                                    },
+                                });
+                                rst_name
+                            })
+                        } else {
+                            None
+                        };
+                        mod_scope.insert(
+                            name.name.clone(),
+                            Val::Clock(ElabClock {
+                                param: name.name.clone(),
+                                ..clock_wire
+                            }),
+                        );
+                        meta_clock_outputs.push(ElaboratedClockOutput {
+                            name: name.name.clone(),
+                            kind: ClockOutputKind::ClockPort {
+                                port_name: name.name.clone(),
+                                rst_port,
+                                family_source,
+                                stretch_sync_reset: false,
+                                reset: raw_clk.reset,
+                                scale: raw_clk.cycle_scale,
+                            },
+                        });
+                    }
                 }
                 ModuleIo::Port {
                     is_output,
@@ -403,6 +666,7 @@ impl<'a> Elaborator<'a> {
         ElaboratedModMeta {
             ports: meta_ports,
             interfaces: meta_ifaces,
+            clock_outputs: meta_clock_outputs,
             clock_ports: Vec::new(),
             reset_ports: Vec::new(),
             enable_ports: Vec::new(),
@@ -510,7 +774,7 @@ impl<'a> Elaborator<'a> {
             }
 
             AstStmt::Seq { clock, body, span } => {
-                let seq_clock = match self.eval_expr(clock, scope, None, Some(builder)) {
+                let raw_seq_clock = match self.eval_expr(clock, scope, None, Some(builder)) {
                     Val::Clock(c) => c,
                     Val::Invalid => return,
                     _ => {
@@ -522,6 +786,7 @@ impl<'a> Elaborator<'a> {
                         return;
                     }
                 };
+                let seq_clock = self.materialize_clock(&raw_seq_clock, builder);
                 let _ = span;
                 let clk_port = seq_clock.port.clone();
                 let enable = builder.clock_enable(&seq_clock);
@@ -783,6 +1048,8 @@ impl<'a> Elaborator<'a> {
                             reset: canon_reset,
                             gated,
                             gate: None,
+                            divide: (1, 0),
+                            cycle_scale: 1,
                             reset_signal: None,
                         }
                     }
@@ -792,6 +1059,8 @@ impl<'a> Elaborator<'a> {
                         reset: *reset,
                         gated,
                         gate: None,
+                        divide: (1, 0),
+                        cycle_scale: 1,
                         reset_signal: None,
                     },
                 }
@@ -1019,13 +1288,132 @@ impl<'a> Elaborator<'a> {
                 ),
             }
         }
+        let child_clock_outputs = self.module_meta[&child_id].clock_outputs.clone();
+        let mut clock_outputs: HashMap<String, ElabClock> = HashMap::new();
+        let mut port_clocks: HashMap<String, ElabClock> = child_clocks.clone();
+        for out in child_clock_outputs {
+            let resolved = match out.kind {
+                ClockOutputKind::EnablePassThrough {
+                    src_param,
+                    en_port,
+                    rst_port,
+                    scale,
+                    reset,
+                } => {
+                    let Some(src_clk) = port_clocks.get(&src_param).cloned() else {
+                        self.emit_error(
+                            "elab_invalid_clock",
+                            span,
+                            format!(
+                                "No source clock is bound to `{src_param}` for `{inst_name}.{}`.",
+                                out.name
+                            ),
+                        );
+                        continue;
+                    };
+                    let en_wire = en_port.map(|ep| {
+                        let wname = format!("{inst_name}_{ep}");
+                        let wid = builder.add_signal(&wname, SignalKind::Wire, HwType::Bits { width: 1 });
+                        connections.push((ep, wid));
+                        wid
+                    });
+                    let rst_wire = rst_port.map(|rp| {
+                        let wname = format!("{inst_name}_{rp}");
+                        let wid = builder.add_signal(&wname, SignalKind::Wire, HwType::Bits { width: 1 });
+                        connections.push((rp, wid));
+                        wid
+                    });
+                    let out_reset = if rst_wire.is_some() {
+                        Some((reset.map(|(k, _)| k).unwrap_or(IrResetKind::Async), false))
+                    } else {
+                        src_clk.reset
+                    };
+                    ElabClock {
+                        port: src_clk.port.clone(),
+                        param: out.name.clone(),
+                        reset: out_reset,
+                        gated: en_wire.is_some() || src_clk.gated,
+                        gate: en_wire.or(src_clk.gate),
+                        divide: if en_wire.is_some() { (1, 0) } else { src_clk.divide },
+                        cycle_scale: src_clk.cycle_scale.saturating_mul(scale),
+                        reset_signal: rst_wire.or(src_clk.reset_signal),
+                    }
+                }
+                ClockOutputKind::ClockPort {
+                    port_name,
+                    rst_port,
+                    family_source,
+                    stretch_sync_reset,
+                    reset,
+                    scale,
+                } => {
+                    let wire_base = format!("{inst_name}_{port_name}");
+                    let wire_id = builder.add_signal(&wire_base, SignalKind::Wire, HwType::Clock);
+                    let wire_name = builder
+                        .signal_name(wire_id)
+                        .expect("just allocated clock wire")
+                        .to_string();
+                    connections.push((port_name, wire_id));
+                    let cycle_scale = match &family_source {
+                        Some((sp, k)) => port_clocks
+                            .get(sp)
+                            .map_or(scale, |c| c.cycle_scale.saturating_mul(*k)),
+                        None => scale,
+                    };
+                    builder.register_local_clock(&wire_name, wire_id, cycle_scale);
+                    let out_reset = if let Some(rp) = rst_port {
+                        let rst_wname = format!("{inst_name}_{rp}");
+                        let rst_wire = builder.add_signal(
+                            &rst_wname,
+                            SignalKind::Wire,
+                            HwType::Bits { width: 1 },
+                        );
+                        connections.push((rp, rst_wire));
+                        let kind = reset.map(|(k, _)| k).unwrap_or(IrResetKind::Async);
+                        builder.register_local_clock_reset(&wire_name, rst_wire, kind);
+                        Some((kind, false))
+                    } else if let Some((ref sp, k)) = family_source {
+                        if let Some(fam_clk) = port_clocks.get(sp).cloned()
+                            && let Some((src_rst, kind)) = builder.clock_reset(&fam_clk)
+                        {
+                            let eff_rst = if stretch_sync_reset
+                                && kind == IrResetKind::Sync
+                                && k > 1
+                            {
+                                builder.ensure_sync_reset_stretcher(&fam_clk.port, src_rst, k)
+                            } else {
+                                src_rst
+                            };
+                            builder.register_local_clock_reset(&wire_name, eff_rst, kind);
+                            Some((kind, false))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    ElabClock {
+                        port: wire_name,
+                        param: out.name.clone(),
+                        reset: out_reset,
+                        gated: false,
+                        gate: None,
+                        divide: (1, 0),
+                        cycle_scale,
+                        reset_signal: None,
+                    }
+                }
+            };
+            port_clocks.insert(out.name.clone(), resolved.clone());
+            clock_outputs.insert(out.name, resolved);
+        }
         let meta = &self.module_meta[&child_id];
 
         for (pname, is_output, ty, clk_param) in &meta.ports {
             let wire_name = format!("{inst_name}_{pname}");
             let wire_id = builder.add_signal(&wire_name, SignalKind::Wire, ty.to_hw_type());
             if let Some(param) = clk_param
-                && let Some(clk) = child_clocks.get(param)
+                && let Some(clk) = port_clocks.get(param)
             {
                 builder.set_signal_clock(wire_id, &clk.port);
                 builder.set_signal_gate(wire_id, Some(clk));
@@ -1048,7 +1436,7 @@ impl<'a> Elaborator<'a> {
                 let wire_name = format!("{inst_name}_{flat_port_name}");
                 let wire_id = builder.add_signal(&wire_name, SignalKind::Wire, fty.to_hw_type());
                 if let Some(param) = clk_param
-                    && let Some(clk) = child_clocks.get(param)
+                    && let Some(clk) = port_clocks.get(param)
                 {
                     builder.set_signal_clock(wire_id, &clk.port);
                     builder.set_signal_gate(wire_id, Some(clk));
@@ -1081,6 +1469,7 @@ impl<'a> Elaborator<'a> {
             inst_name: inst_name.to_string(),
             ports,
             interfaces,
+            clock_outputs,
         }
     }
 
@@ -2071,6 +2460,7 @@ fn module_may_depend_on_reset(decl: &neo_syntax::ModuleDecl) -> bool {
         }
         ModuleIo::Interface { ty, .. } => expr_may_depend_on_reset(ty),
         ModuleIo::Let { expr, .. } => expr_may_depend_on_reset(expr),
+        ModuleIo::ClockOutput { .. } => true,
     }) {
         return true;
     }
@@ -2164,7 +2554,6 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
                                         | "fullMul"
                                         | "sdiv"
                                         | "srem"
-                                        | "gate"
                                         | "write"
                                         | "Valid"
                                         | "Invalid"

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use neo_check::check_program;
 use neo_diag::DiagnosticFormatter;
-use neo_elab::elaborate;
+use neo_elab::{ClockMode, ElabOptions, elaborate, elaborate_with_options};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, verify_design};
 use neo_sv::{SvOptions, emit_sv};
@@ -2617,4 +2617,466 @@ module tb;
 endmodule
 "#;
     diff_sim(sync_src, "SyncSrcCrossTop", sync_tb);
+}
+
+#[test]
+fn sim_divided_clocks_and_aligned_crossings() {
+    let src = r#"
+module Downsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) = 0#8;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+
+module Upsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts): Int(8);
+  output reg y(ts.on(fast) + 1): Int(8) = 0#8;
+  output comb_out(ts.on(fast)): Int(8);
+} {
+  seq fast {
+    y = x;
+  }
+  assign comb_out = x;
+}
+
+@top
+module DivSimTop(
+  fast: Clock(reset: sync),
+  aux: Clock,
+) {
+  let slow = fast.divide(2);
+  let ts = Timing(slow);
+  input en(Dynamic(fast)): Bits(1);
+  input x(Dynamic(fast)): Int(8);
+  input x_s(ts.on(fast)): Int(8);
+  output out_down(Dynamic(fast)): Int(8);
+  output out_up_reg(Dynamic(fast)): Int(8);
+  output out_up_comb(Dynamic(fast)): Int(8);
+  output out_p1(Dynamic(fast)): Int(8);
+  output out_m3(Dynamic(fast)): Int(8);
+  output out_c4(Dynamic(fast)): Int(8);
+  output out_d4_p2(Dynamic(fast)): Int(8);
+  output out_dg(Dynamic(fast)): Int(8);
+  output out_gd(Dynamic(fast)): Int(8);
+  output out_reg(Dynamic(fast)): Int(8);
+  output out_aux(Dynamic(aux)): Int(8);
+} {
+  mod down = Downsample(ts, fast);
+  assign down.x = x_s;
+
+  mod up = Upsample(ts + 1, fast);
+  assign up.x = down.y;
+
+  let d2_p1 = fast.divide(2, phase: 1);
+  reg r_p1(Dynamic(d2_p1)): Int(8) = 0#8;
+  seq d2_p1 { r_p1 = x; }
+
+  let m3 = fast.divide(3, phase: 1);
+  reg r_m3(Dynamic(m3)): Int(8) = 0#8;
+  seq m3 { r_m3 = x; }
+
+  let c4 = slow.divide(2);
+  reg r_c4(Dynamic(c4)): Int(8) = 0#8;
+  seq c4 { r_c4 = x; }
+
+  let d4_p2 = fast.divide(4, phase: 2);
+  reg r_d4_p2(Dynamic(d4_p2)): Int(8) = 0#8;
+  seq d4_p2 { r_d4_p2 = x; }
+
+  let dg = slow.gate(en);
+  let gd = fast.gate(en).divide(2);
+  reg r_dg(Dynamic(dg)): Int(8) = 0#8;
+  reg r_gd(Dynamic(gd)): Int(8) = 0#8;
+  seq dg { r_dg = x; }
+  seq gd { r_gd = x; }
+
+  logic slow_in(ts): Int(8) = x_s;
+  assign out_reg = Reg(slow_in, reset: 0#8);
+
+  let aux_r = aux.divide(2).withResetFrom(fast);
+  reg r_aux(Dynamic(aux_r)): Int(8) = 5#8;
+  seq aux_r { r_aux = r_aux + 1#8; }
+
+  assign {
+    out_down = down.y;
+    out_up_reg = up.y;
+    out_up_comb = up.comb_out;
+    out_p1 = r_p1;
+    out_m3 = r_m3;
+    out_c4 = r_c4;
+    out_d4_p2 = r_d4_p2;
+    out_dg = r_dg;
+    out_gd = r_gd;
+    out_aux = r_aux;
+  }
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic fast, fast_rst, aux, en;
+  logic [7:0] x, x_s;
+  wire [7:0] out_down, out_up_reg, out_up_comb, out_p1, out_m3, out_c4, out_d4_p2, out_dg, out_gd, out_reg, out_aux;
+
+  DivSimTop dut (
+    .fast(fast),
+    .fast_rst(fast_rst),
+    .aux(aux),
+    .en(en),
+    .x(x),
+    .x_s(x_s),
+    .out_down(out_down),
+    .out_up_reg(out_up_reg),
+    .out_up_comb(out_up_comb),
+    .out_p1(out_p1),
+    .out_m3(out_m3),
+    .out_c4(out_c4),
+    .out_d4_p2(out_d4_p2),
+    .out_dg(out_dg),
+    .out_gd(out_gd),
+    .out_reg(out_reg),
+    .out_aux(out_aux)
+  );
+
+  task tick_fast;
+    begin
+      #5; fast = 1'b1; #5; fast = 1'b0; #1;
+    end
+  endtask
+
+  task tick_aux;
+    begin
+      #5; aux = 1'b1; #5; aux = 1'b0; #1;
+    end
+  endtask
+
+  task check_vals(
+    input int cyc,
+    input logic [7:0] e_down,
+    input logic [7:0] e_up_reg,
+    input logic [7:0] e_up_comb,
+    input logic [7:0] e_p1,
+    input logic [7:0] e_m3,
+    input logic [7:0] e_c4,
+    input logic [7:0] e_d4_p2,
+    input logic [7:0] e_dg,
+    input logic [7:0] e_gd,
+    input logic [7:0] e_reg
+  );
+    begin
+      if (out_down !== e_down || out_up_reg !== e_up_reg || out_up_comb !== e_up_comb ||
+          out_p1 !== e_p1 || out_m3 !== e_m3 || out_c4 !== e_c4 || out_d4_p2 !== e_d4_p2 ||
+          out_dg !== e_dg || out_gd !== e_gd || out_reg !== e_reg) begin
+        $display("FAIL cyc=%0d got=(%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d) exp=(%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d)",
+          cyc, out_down, out_up_reg, out_up_comb, out_p1, out_m3, out_c4, out_d4_p2, out_dg, out_gd, out_reg,
+          e_down, e_up_reg, e_up_comb, e_p1, e_m3, e_c4, e_d4_p2, e_dg, e_gd, e_reg);
+      end
+    end
+  endtask
+
+  initial begin
+    fast = 0; aux = 0; fast_rst = 1; en = 0; x = 0; x_s = 0;
+    tick_fast();
+    fast_rst = 0;
+
+    // Cycle 0 (en=0, x=1): div2_p0, div4_p0 active; dg & gd disabled.
+    x = 8'd1; x_s = 8'd1; en = 1'b0; tick_fast();
+    check_vals(0, 8'd1, 8'd0, 8'd1, 8'd0, 8'd0, 8'd1, 8'd0, 8'd0, 8'd0, 8'd1);
+
+    // Cycle 1 (en=1, x=11): div2_p1, div3_p1, gd(cnt=0) active.
+    x = 8'd11; x_s = 8'd11; en = 1'b1; tick_fast();
+    check_vals(1, 8'd1, 8'd1, 8'd1, 8'd11, 8'd11, 8'd1, 8'd0, 8'd0, 8'd11, 8'd1);
+
+    // Cycle 2 (en=1, x=21): div2_p0, div4_p2, dg active; gd(cnt=1) holds.
+    x = 8'd21; x_s = 8'd21; en = 1'b1; tick_fast();
+    check_vals(2, 8'd21, 8'd1, 8'd21, 8'd11, 8'd11, 8'd1, 8'd21, 8'd21, 8'd11, 8'd21);
+
+    // Cycle 3 (en=1, x=31): div2_p1, gd(cnt=0) active.
+    x = 8'd31; x_s = 8'd31; en = 1'b1; tick_fast();
+    check_vals(3, 8'd21, 8'd21, 8'd21, 8'd31, 8'd11, 8'd1, 8'd21, 8'd21, 8'd31, 8'd21);
+
+    // Cycle 4 (en=1, x=41): div2_p0, div3_p1, div4_p0, dg active.
+    x = 8'd41; x_s = 8'd41; en = 1'b1; tick_fast();
+    check_vals(4, 8'd41, 8'd21, 8'd41, 8'd31, 8'd41, 8'd41, 8'd21, 8'd41, 8'd31, 8'd41);
+
+    // Cycle 5 (en=0, x=51): div2_p1 active; gd disabled so gd_cnt stays 0.
+    x = 8'd51; x_s = 8'd51; en = 1'b0; tick_fast();
+    check_vals(5, 8'd41, 8'd41, 8'd41, 8'd51, 8'd41, 8'd41, 8'd21, 8'd41, 8'd31, 8'd41);
+
+    // Cycle 6 (en=1, x=61): div2_p0, div4_p2, dg active; gd(cnt=0) captures 61 and flips gd_cnt->1.
+    x = 8'd61; x_s = 8'd61; en = 1'b1; tick_fast();
+    check_vals(6, 8'd61, 8'd41, 8'd61, 8'd51, 8'd41, 8'd41, 8'd61, 8'd61, 8'd61, 8'd61);
+
+    // Cycle 7 (en=1, x=71): div2_p1, div3_p1 active; gd(cnt=1) holds 61 and flips gd_cnt->0.
+    x = 8'd71; x_s = 8'd71; en = 1'b1; tick_fast();
+    check_vals(7, 8'd61, 8'd61, 8'd61, 8'd71, 8'd71, 8'd41, 8'd61, 8'd61, 8'd61, 8'd61);
+
+    // Verify aux.divide(2).withResetFrom(fast): 2 release edges stay 5, then even aux ticks increment.
+    tick_aux(); tick_aux();
+    if (out_aux !== 8'd5) $display("FAIL aux release=%0d", out_aux);
+    tick_aux(); // aux edge 0 after release -> r_aux = 6, aux_div2_cnt = 1
+    if (out_aux !== 8'd6) $display("FAIL aux step 0=%0d", out_aux);
+    tick_aux(); // aux edge 1 after release -> hold 6, aux_div2_cnt = 0
+    if (out_aux !== 8'd6) $display("FAIL aux step 1=%0d", out_aux);
+    tick_aux(); // aux edge 2 after release -> r_aux = 7
+    if (out_aux !== 8'd7) $display("FAIL aux step 2=%0d", out_aux);
+
+    $display("PASS divsim %0d %0d %0d %0d %0d %0d", out_down, out_m3, out_c4, out_dg, out_gd, out_aux);
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "DivSimTop", tb);
+}
+
+#[test]
+fn sim_module_clock_outputs_clock_mode_and_external_pll_osc() {
+    let compile_mode =
+        |source: &str, top: &str, mode: ClockMode, ext_stub: Option<&str>| -> String {
+            let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", source);
+            let mut ws = Workspace::new();
+            let prog = ws
+                .load_program(
+                    Path::new("/proj/src/main.neo"),
+                    Path::new("/proj/src"),
+                    &provider,
+                )
+                .expect("load_program failed");
+            let checked = check_program(&prog);
+            if checked.has_errors() {
+                let fmt = DiagnosticFormatter::new(false);
+                panic!(
+                    "Check errors:\n{}",
+                    fmt.format_all(&checked.diagnostics, ws.source_db())
+                );
+            }
+            let res =
+                elaborate_with_options(&prog, &checked, None, ElabOptions { clock_mode: mode });
+            if !res.diagnostics.is_empty() || res.design.is_none() {
+                let fmt = DiagnosticFormatter::new(false);
+                panic!(
+                    "Elab errors:\n{}",
+                    fmt.format_all(&res.diagnostics, ws.source_db())
+                );
+            }
+            let design = res.design.unwrap();
+            verify_design(&design).expect("verify_design");
+            let sv = emit_sv(&design, &SvOptions::default());
+            let lint_sv = match ext_stub {
+                Some(stub) => format!("{sv}\n{stub}"),
+                None => sv.clone(),
+            };
+            verilator_lint(&lint_sv, top, false);
+            sv
+        };
+
+    // A. RTL `ClockDiv` + `gate(en)` with syncReset in Enable vs Clock mode.
+    let src_div = r#"
+module ClockDiv(clk_in: Clock) {
+  output clk_out: Clock = clk_in.divide(4);
+  output reg tick_cnt(Dynamic(clk_out)): Int(8) = 0#8;
+} {
+  seq clk_out { tick_cnt = tick_cnt + 1#8; }
+}
+
+@top
+module DivModeTop(clk: Clock(reset: sync)) {
+  let td = Timing(clk.divide(4));
+  input en(Dynamic(clk)): Bits(1);
+  input x(Dynamic(clk)): Int(8);
+  input x_s(td.on(clk)): Int(8);
+  output out_div(Dynamic(clk)): Int(8);
+  output out_cnt(Dynamic(clk)): Int(8);
+  output out_gate(Dynamic(clk)): Int(8);
+} {
+  mod d = ClockDiv(clk);
+  reg cap(td + 1): Int(8) = 0#8;
+  seq d.clk_out { cap = x_s; }
+
+  let g = clk.gate(en);
+  reg rg(Dynamic(g)): Int(8) = 0x5a#8;
+  seq g { rg = x; }
+
+  assign out_div = cap;
+  assign out_cnt = d.tick_cnt;
+  assign out_gate = rg;
+}
+"#;
+    let sv_en = compile_mode(src_div, "DivModeTop", ClockMode::Enable, None);
+    let sv_clk = compile_mode(src_div, "DivModeTop", ClockMode::Clock, None);
+    assert!(!sv_en.contains("module neo_clock_gate"));
+    assert!(sv_clk.contains("module neo_clock_gate"));
+
+    let tb_div = r#"
+module tb;
+  logic clk = 0;
+  logic clk_rst = 1;
+  logic en = 0;
+  logic [7:0] x = 8'd0;
+  logic [7:0] x_s = 8'd0;
+  logic [7:0] out_div, out_cnt, out_gate;
+
+  DivModeTop dut(
+    .clk(clk), .clk_rst(clk_rst), .en(en), .x(x), .x_s(x_s),
+    .out_div(out_div), .out_cnt(out_cnt), .out_gate(out_gate)
+  );
+
+  task tick; begin #5; clk = 1; #5; clk = 0; #1; end endtask
+
+  initial begin
+    // Even with en=0 during syncReset, gated register must reset to 8'h5a!
+    x = 8'hff; x_s = 8'hff; en = 0; tick();
+    if (out_gate !== 8'h5a || out_cnt !== 8'd0 || out_div !== 8'd0)
+      $display("FAIL rst gate=%h cnt=%0d div=%0d", out_gate, out_cnt, out_div);
+    clk_rst = 0;
+
+    for (int i = 0; i < 12; i++) begin
+      x = 8'(i * 7 + 3);
+      x_s = 8'(i * 11 + 5);
+      en = (i % 3 == 1);
+      tick();
+      $display("CYC %0d div=%0d cnt=%0d gate=%0d", i, out_div, out_cnt, out_gate);
+    end
+    if (out_cnt !== 8'd3) $display("FAIL final cnt=%0d", out_cnt);
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+    let out_en = normalize_vvp_output(&run_iverilog_tb(&sv_en, tb_div));
+    let out_clk = normalize_vvp_output(&run_iverilog_tb(&sv_clk, tb_div));
+    assert_eq!(
+        out_en, out_clk,
+        "Enable vs Clock mode trace mismatch:\nENABLE:\n{out_en}\nCLOCK:\n{out_clk}"
+    );
+
+    // B. External Verilog `Pll` (both initial toggle phases) with 1-cycle `syncReset`,
+    //    verifying `ensure_sync_reset_stretcher` resets registers on `pll.clk_out` regardless of phase.
+    let src_pll = r#"
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2);
+} {
+  external(clk_in, clk_out);
+}
+
+@top
+module PllTop(clk: Clock(reset: sync)) {
+  input d(Dynamic(clk)): Int(8);
+  output out(Dynamic(clk)): Int(8);
+} {
+  mod pll = Pll(clk);
+  reg q(Dynamic(pll.clk_out)): Int(8) = 55#8;
+  seq pll.clk_out { q = d; }
+  assign out = q;
+}
+"#;
+    let pll_lint_stub = r#"
+module Pll(input logic clk_in, output logic clk_out);
+  logic phase = 1'b0;
+  assign clk_out = phase;
+  always @(posedge clk_in) phase <= ~phase;
+endmodule
+"#;
+    let sv_pll = compile_mode(src_pll, "PllTop", ClockMode::Enable, Some(pll_lint_stub));
+    for init_q in [0u8, 1u8] {
+        let ext_and_tb = format!(
+            r#"
+module Pll(input logic clk_in, output logic clk_out);
+  logic phase = 1'b{init_q};
+  assign clk_out = phase;
+  always @(posedge clk_in) phase <= ~phase;
+endmodule
+
+module tb;
+  logic clk = 0;
+  logic clk_rst = 1;
+  logic [7:0] d = 8'd99;
+  logic [7:0] out;
+  PllTop dut(.clk(clk), .clk_rst(clk_rst), .d(d), .out(out));
+  task tick; begin #5; clk = 1; #5; clk = 0; #1; end endtask
+  initial begin
+    // Single 1-cycle sync reset pulse on clk.
+    clk_rst = 1; tick();
+    clk_rst = 0;
+    // Allow 1 more clk cycle while stretcher is active so both PLL phases see a rising edge.
+    tick();
+    if (out !== 8'd55) $display("FAIL phase={init_q} post-reset out=%0d", out);
+    // Steady state: stretcher releases, d captures on subsequent PLL edges.
+    d = 8'd88; tick(); tick(); tick(); tick();
+    if (out !== 8'd88) $display("FAIL phase={init_q} steady out=%0d", out);
+    $display("PASS pll_{init_q}");
+    $finish;
+  end
+endmodule
+"#
+        );
+        run_iverilog_tb(&sv_pll, &ext_and_tb);
+    }
+
+    // C. External Verilog `Osc` + `withResetFrom(sys)`: async assert, 2-cycle sync release.
+    let src_osc = r#"
+module Osc() {
+  output clk_out: Clock;
+} {
+  external(clk_out);
+}
+
+@top
+module OscTop(sys: Clock(reset: sync)) {
+  output out_sync(Dynamic(sys)): Bits(1);
+} {
+  mod osc = Osc();
+  let c_osc = osc.clk_out.withResetFrom(sys);
+  reg r(Dynamic(c_osc)): Int(8) = 33#8;
+  seq c_osc { r = r + 1#8; }
+  let r_changed = if r == 33#8 { 0#1 } else { 1#1 };
+  assign out_sync = Synchronize(r_changed, sys);
+}
+"#;
+    let osc_lint_stub = r#"
+/* verilator lint_off UNDRIVEN */
+module Osc(output logic clk_out);
+  logic osc_drv;
+  assign clk_out = osc_drv;
+endmodule
+/* verilator lint_on UNDRIVEN */
+"#;
+    let sv_osc = compile_mode(src_osc, "OscTop", ClockMode::Enable, Some(osc_lint_stub));
+    let tb_osc = r#"
+module Osc(output logic clk_out);
+  initial clk_out = 1'b0;
+  always #7 clk_out = ~clk_out;
+endmodule
+
+module tb;
+  logic sys = 0;
+  logic sys_rst = 0;
+  logic out_sync;
+  OscTop dut(.sys(sys), .sys_rst(sys_rst), .out_sync(out_sync));
+  initial begin
+    // Async assert resets immediately while sys edge occurs.
+    #1 sys_rst = 1;
+    #1;
+    if (dut.r !== 8'd33) $display("FAIL async assert r=%0d", dut.r);
+    // Sync release needs sys edge to clear sys_rst, then 2 posedges of osc.clk_out before incrementing.
+    #2 sys = 1; #2 sys = 0;
+    sys_rst = 0;
+    @(posedge dut.osc_clk_out); #1;
+    if (dut.r !== 8'd33) $display("FAIL release stage 1 r=%0d", dut.r);
+    @(posedge dut.osc_clk_out); #1;
+    if (dut.r !== 8'd33) $display("FAIL release stage 2 r=%0d", dut.r);
+    @(posedge dut.osc_clk_out); #1;
+    if (dut.r !== 8'd34) $display("FAIL post-release r=%0d", dut.r);
+    $display("PASS osc");
+    $finish;
+  end
+endmodule
+"#;
+    run_iverilog_tb(&sv_osc, tb_osc);
 }

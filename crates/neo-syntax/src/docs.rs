@@ -837,8 +837,8 @@ impl BuiltinTypeDoc {
             Self::Clock => HoverDoc {
                 key: "Clock",
                 category: "Compile-Time Type",
-                signature: "Clock[(reset: sync | async[, active: high | low])]",
-                excerpt: "Clock domain handle passed as a module parameter or extracted via `t.clock`. Optionally carries a synchronous or asynchronous reset policy.",
+                signature: "Clock[(reset: sync | async[, active: high | low])] | output c: Clock = ...",
+                excerpt: "Clock domain handle passed as a module parameter, declared as a clock output (`output c: Clock = ...`), or extracted via `t.clock`.",
                 links: &[
                     link_guide!("Clocks", "/guide/modules#clocks"),
                     link_ref!("Clock Reference", "/language-reference/timing#clocks"),
@@ -961,7 +961,7 @@ impl BuiltinFnDoc {
                 key: "external",
                 category: "Module Directive",
                 signature: "external([clk1, ...]);",
-                excerpt: "Declares a black-box module whose implementation is provided by external SystemVerilog while keeping typed and timed Neo ports.",
+                excerpt: "Declares a black-box module whose implementation is provided by external SystemVerilog while keeping typed and timed Neo ports, plus optional trusted clock outputs `output clk_out: Clock(family: clk_in, divide: k)`.",
                 links: &[link_ref!(
                     "External Modules",
                     "/language-reference/hardware-modules#external-modules",
@@ -1074,8 +1074,10 @@ impl ContextKeywordDoc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DotBuiltinDoc {
     Clock,
+    On,
     Width,
     HasReset,
+    Divide,
     Gate,
     WithResetFrom,
     CastTo,
@@ -1097,8 +1099,10 @@ enum DotBuiltinDoc {
 impl DotBuiltinDoc {
     const ALL: &'static [Self] = &[
         Self::Clock,
+        Self::On,
         Self::Width,
         Self::HasReset,
+        Self::Divide,
         Self::Gate,
         Self::WithResetFrom,
         Self::CastTo,
@@ -1129,6 +1133,16 @@ impl DotBuiltinDoc {
                     link_ref!("Clocks", "/language-reference/timing#clocks"),
                 ],
             },
+            Self::On => HoverDoc {
+                key: ".on",
+                category: "Timing Method",
+                signature: "t.on(c2: Clock) -> Timing",
+                excerpt: "Reinterprets the single-cycle instant `t` on aligned clock `c2` in the same family when Z3 proves the instant falls on an edge of `c2` (`(offset + p1 - p2) mod k2 == 0`).",
+                links: &[
+                    link_guide!("Timing & Clock Domains", "/guide/timing-and-clocks"),
+                    link_ref!("Aligned Clocks", "/language-reference/timing#clocks"),
+                ],
+            },
             Self::Width => HoverDoc {
                 key: ".width",
                 category: "Type Property",
@@ -1156,6 +1170,16 @@ impl DotBuiltinDoc {
                         "/guide/registers-and-resets#resets-belong-to-clocks",
                     ),
                     link_ref!("Clock Type", "/language-reference/type-system#clock"),
+                ],
+            },
+            Self::Divide => HoverDoc {
+                key: ".divide",
+                category: "Clock Method",
+                signature: "clk.divide(k: UInt[, phase: p]) -> Clock",
+                excerpt: "Derives an aligned divided clock ticking on root cycles `n mod k == p` (`k >= 1`, `0 <= p < k`), composing cleanly and inheriting `clk`'s reset.",
+                links: &[
+                    link_guide!("Timing & Clock Domains", "/guide/timing-and-clocks"),
+                    link_ref!("Clocks", "/language-reference/timing#clocks"),
                 ],
             },
             Self::Gate => HoverDoc {
@@ -1556,7 +1580,9 @@ fn is_dot_property(name: &str) -> bool {
 fn is_dot_method(name: &str) -> bool {
     matches!(
         name,
-        "gate"
+        "divide"
+            | "on"
+            | "gate"
             | "withResetFrom"
             | "castTo"
             | "asInt"
@@ -1845,6 +1871,10 @@ mod tests {
         assert_eq!(
             scan_keys("let s = Synchronize(x, clk_b); let c = clk_b.withResetFrom(clk_a);"),
             vec!["let", "Synchronize", "let", ".withResetFrom"]
+        );
+        assert_eq!(
+            scan_keys("let slow = fast.divide(2, phase: 1); let ts = t.on(slow);"),
+            vec!["let", ".divide", "let", ".on"]
         );
     }
 

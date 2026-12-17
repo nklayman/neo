@@ -1246,3 +1246,66 @@ where
         "expected parse error for old `where param: cond` syntax"
     );
 }
+
+#[test]
+fn parses_module_clock_outputs_and_preserves_clock_inputs() {
+    let src = r#"
+module ClockDiv(clk_in: Clock) {
+  output clk_out: Clock = clk_in.divide(4);
+} {}
+
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2, phase: 1);
+} {
+  external(clk_in, clk_out);
+}
+
+module Osc() {
+  output clk_out: Clock;
+} {
+  external(clk_out);
+}
+
+module InputClock(clk: Clock) {
+  input bad: Clock;
+} {}
+"#;
+    let parsed = parse_file(FileId(0), src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    let Some(TopLevelItem::Module(cdiv)) = parsed.ast.find_item("ClockDiv") else {
+        panic!("expected ClockDiv");
+    };
+    assert!(matches!(
+        &cdiv.io[0],
+        ModuleIo::ClockOutput { name, ty_args, expr: Some(_), .. }
+        if name.name == "clk_out" && ty_args.is_empty()
+    ));
+
+    let Some(TopLevelItem::Module(pll)) = parsed.ast.find_item("Pll") else {
+        panic!("expected Pll");
+    };
+    assert!(matches!(
+        &pll.io[0],
+        ModuleIo::ClockOutput { name, ty_args, expr: None, .. }
+        if name.name == "clk_out" && ty_args.len() == 3
+    ));
+
+    let Some(TopLevelItem::Module(osc)) = parsed.ast.find_item("Osc") else {
+        panic!("expected Osc");
+    };
+    assert!(matches!(
+        &osc.io[0],
+        ModuleIo::ClockOutput { name, ty_args, expr: None, .. }
+        if name.name == "clk_out" && ty_args.is_empty()
+    ));
+
+    // `input bad: Clock` remains a regular `ModuleIo::Port` so checker emits `clock_not_logic_type`.
+    let Some(TopLevelItem::Module(inp)) = parsed.ast.find_item("InputClock") else {
+        panic!("expected InputClock");
+    };
+    assert!(matches!(
+        &inp.io[0],
+        ModuleIo::Port { is_output: false, name, .. } if name.name == "bad"
+    ));
+}

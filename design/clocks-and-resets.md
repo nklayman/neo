@@ -194,19 +194,21 @@ A module may output a clock:
 
 ```neo
 module ClockDiv(clk_in: Clock) {
-  output clk_out: Clock = clk_in.divide(4),
-} { }
+  output clk_out: Clock = clk_in.divide(4);
+} {}
 ```
 
-Each instance's `clk_out` belongs to the family its definition implies. Neo can't analyze vendor PLLs or other black boxes, so they declare the relationship as a trusted assumption:
+Each instance's `clk_out` belongs to the family its definition implies. Neo can't analyze vendor PLLs or other black boxes, so `external(...)` modules declare the relationship as a trusted assumption:
 
 ```neo
-extern module Pll(clk_in: Clock) {
-  output clk_out: Clock(family: clk_in, divide: 2),
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2);
+} {
+  external(clk_in, clk_out);
 }
 ```
 
-A clock output with no declared relationship starts a new family.
+An undeclared external clock output (`output clk_out: Clock;`) starts a new family with `hasReset == false`.
 
 ### 4.5 Relationships across module boundaries
 
@@ -221,14 +223,14 @@ where slow: slow == fast.divide(2) {
 
 ### 4.6 Code generation
 
-- **Dividers** are emitted in one of two modes, chosen by a build flag:
-  - **Clock mode** (typical for ASICs): a counter drives a new clock net through a clock buffer.
-  - **Enable mode** (typical for FPGAs): the divided domain runs on the source clock with a generated clock enable, so no extra clock net is created.
+- **Dividers** are emitted in one of two modes, chosen by `--clock-mode`:
+  - **Enable mode (`--clock-mode enable`, default)** (typical for FPGAs and required for native simulation / FIRRTL): divided domains run on the root clock with shared deduplicated counters and phase enables (`<name>_en` passthrough on RTL child modules), so no extra clock net is created.
+  - **Clock mode (`--clock-mode clock`)** (typical for ASICs): a counter drives a derived `Clock` net through `neo_clock_gate(clk, en, gclk)` (and real `Clock` output ports on child clock dividers).
 
   Checked behavior is identical in both modes.
 - **Gating** has the same two modes:
-  - **Enable mode** (implemented, the only mode for now): registers on `c.gate(en)` run on `c` and update under `if (en)`. Resets are not gated. A module that receives a gated clock is specialized (`M_gated_<param>`) with one extra input per gated clock, `<clock port>_en`, connected at each instance to the caller's enable. Gating a gated clock ANDs the enables. Clocked properties on a gated clock are checked only on enabled edges. A `memory` on a gated clock records the enable (`Implementation::Memory { enable }`): it writes and samples synchronous reads only on enabled edges, so a synchronous read output holds otherwise. `external` implementations reject gated clocks.
-  - **Clock mode** (not implemented): emits a named primitive module, `neo_clock_gate`, which users can replace with their library's clock-gating cell. The standard implementation contains a latch, so it would be the one place where Neo's output is not latch-free. Its enable must be forced on during a synchronous reset to keep resets ungated.
+  - **Enable mode (default)**: registers on `c.gate(en)` run on `c` and update under `if (en)`. Resets are not gated. A module that receives a gated clock is specialized (`M_gated_<param>`) with one extra input per gated clock, `<clock port>_en`, connected at each instance to the caller's enable. Gating a gated clock ANDs the enables. Clocked properties on a gated clock are checked only on enabled edges. A `memory` on a gated clock records the enable (`Implementation::Memory { enable }`): it writes and samples synchronous reads only on enabled edges, so a synchronous read output holds otherwise. `external` implementations reject gated clocks.
+  - **Clock mode (`--clock-mode clock`)**: emits a named primitive module, `neo_clock_gate`, which users can replace with their library's clock-gating cell. The standard implementation contains a latch (`always_latch`), so it is the one place where Neo's output uses a latch-based ICG. Its enable is ORed with synchronous reset (`en | rst`) to keep resets ungated.
 
 ## 5. Resets
 
@@ -452,5 +454,5 @@ All examples, playground examples, docs pages, and the landing page need updatin
 1. **Clocks** (done). Compile-time `Clock`, `t.clock`, independent timing-parameter clocks, `where` on clocks, removing the default clock, `seq c`, `Dynamic(c)`, `Decoupled(T, c)`, `@top` clock parameters, and clock-port generation. Migrate examples and docs.
 2. **Registers and resets** (done). `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
 3. **Crossings** (done). `Synchronize` and `withResetFrom`.
-4. **Clock families.** `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation, and trusted PLL relationships. `gate` is done, with enable-mode code generation; clock-mode gating and the rest remain.
+4. **Clock families** (done). `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation (`--clock-mode enable|clock` with `neo_clock_gate`), module clock outputs, trusted external PLL relationships (including sync reset stretching), and undeclared external clock outputs.
 5. **Later:** validity windows and the other §9 items.

@@ -99,7 +99,7 @@ impl Checker<'_> {
                 self.emit_error(
                     "unexpected_named_argument",
                     *span,
-                    "Named arguments are only allowed in `Reg(x, cycles: n, reset: v)`, `Synchronize(x, clk, stages: n)`, and `@top` clock parameters.",
+                    "Named arguments are only allowed in `Reg(x, cycles: n, reset: v)`, `Synchronize(x, clk, stages: n)`, `c.divide(k, phase: p)`, and `@top` clock parameters.",
                 );
                 MetaVal::Invalid
             }
@@ -849,21 +849,30 @@ impl Checker<'_> {
                     );
                     return MetaVal::Invalid;
                 };
-                if ident.name != "clock" {
-                    self.emit_error(
-                        "unknown_field",
-                        ident.span,
-                        format!("`Timing` has no property named `{}`. Did you mean `clock`?", ident.name),
-                    );
-                    return MetaVal::Invalid;
-                }
-                match t.clock_domain() {
-                    Some(clock) => {
-                        let m = MetaVal::Clock(clock.clone());
+                match ident.name.as_str() {
+                    "clock" => match t.clock_domain() {
+                        Some(clock) => {
+                            let m = MetaVal::Clock(clock.clone());
+                            self.record_meta_val_hover(ident.span, &ident.name, &m);
+                            m
+                        }
+                        None => MetaVal::Invalid,
+                    },
+                    "on" => {
+                        let m = MetaVal::BuiltinFn(BuiltinKind::TimingOn { timing: t });
                         self.record_meta_val_hover(ident.span, &ident.name, &m);
                         m
                     }
-                    None => MetaVal::Invalid,
+                    other => {
+                        self.emit_error(
+                            "unknown_field",
+                            ident.span,
+                            format!(
+                                "`Timing` has no property or method named `{other}`. Did you mean `clock` or `on`?"
+                            ),
+                        );
+                        MetaVal::Invalid
+                    }
                 }
             }
 
@@ -881,6 +890,13 @@ impl Checker<'_> {
                         m
                     }
                     (ClockDomain::Any, "hasReset") => MetaVal::Invalid,
+                    (_, "divide") => {
+                        let m = MetaVal::BuiltinFn(BuiltinKind::ClockDivide { clock });
+                        if let FieldName::Named(ident) = field {
+                            self.record_meta_val_hover(ident.span, &ident.name, &m);
+                        }
+                        m
+                    }
                     (_, "gate") => {
                         let m = MetaVal::BuiltinFn(BuiltinKind::ClockGate { clock });
                         if let FieldName::Named(ident) = field {
@@ -899,7 +915,7 @@ impl Checker<'_> {
                         self.emit_error(
                             "unknown_field",
                             field.span(),
-                            format!("`Clock` has no property or method named `{name}`. Did you mean `hasReset`, `gate`, or `withResetFrom`?"),
+                            format!("`Clock` has no property or method named `{name}`. Did you mean `hasReset`, `divide`, `gate`, or `withResetFrom`?"),
                         );
                         MetaVal::Invalid
                     }
@@ -930,6 +946,13 @@ impl Checker<'_> {
                         port.is_output,
                         ident.span,
                     );
+                }
+                if let Some((clk, def_span)) = inst.clock_outputs.get(&ident.name) {
+                    self.record_ref(ident.span, *def_span);
+                    let res = MetaVal::Clock(clk.clone());
+                    self.record_meta_val_hover(ident.span, &ident.name, &res);
+                    self.record_dot_target(ident.span, &res);
+                    return res;
                 }
                 if let Some(intf) = inst.interfaces.get(&ident.name) {
                     self.record_ref(ident.span, intf.def_span);
@@ -1850,14 +1873,37 @@ impl Checker<'_> {
 
             // Timing + UInt
             (MetaVal::Timing(t), MetaVal::UInt(n)) if op == Operator::Plus => {
-                MetaVal::Timing(t.add_cycles(&n))
+                MetaVal::Timing(t.add_cycles(&n, &self.ctx))
             }
 
             // Clock == Clock, Clock != Clock (compile-time `Bool`, e.g. in `where` clauses)
             (MetaVal::Clock(a), MetaVal::Clock(b)) if matches!(op, Operator::Eq | Operator::Ne) => {
                 let eq = match (&a, &b) {
-                    (ClockDomain::Clock { expr: ea, .. }, ClockDomain::Clock { expr: eb, .. }) => {
-                        if ClockDomain::same_clock_and_reset(&a, &b) {
+                    (
+                        ClockDomain::Clock {
+                            expr: ea,
+                            reset_source: rs1,
+                            ..
+                        },
+                        ClockDomain::Clock {
+                            expr: eb,
+                            reset_source: rs2,
+                            ..
+                        },
+                    ) => {
+                        if let (
+                            ClockDomain::Clock { id: ra, .. },
+                            ClockDomain::Clock { id: rb, .. },
+                        ) = (a.family_root(), b.family_root())
+                            && ra == rb
+                            && rs1 == rs2
+                            && let (Some((ka, pa)), Some((kb, pb))) = (
+                                a.aligned_schedule(&self.ctx),
+                                b.aligned_schedule(&self.ctx),
+                            )
+                        {
+                            ka.eq(&kb).and(&pa.eq(&pb))
+                        } else if ClockDomain::same_clock_and_reset(&a, &b) {
                             self.ctx.bool_val(true)
                         } else {
                             ea.eq(eb)
@@ -3133,11 +3179,13 @@ impl Checker<'_> {
                         sid: param_sid,
                     });
                 }
-                ModuleIo::Interface { span: io_span, .. } | ModuleIo::Let { span: io_span, .. } => {
+                ModuleIo::Interface { span: io_span, .. }
+                | ModuleIo::Let { span: io_span, .. }
+                | ModuleIo::ClockOutput { span: io_span, .. } => {
                     self.emit_error(
                         "invalid_logic_fn_io",
                         *io_span,
-                        "Interfaces and `let` bindings are not supported as logic function parameters.",
+                        "Interfaces, `let` bindings, and clock outputs are not supported as logic function parameters.",
                     );
                 }
             }
@@ -3173,12 +3221,14 @@ impl Checker<'_> {
                 })
             }
             Some(
-                ModuleIo::Interface { span: io_span, .. } | ModuleIo::Let { span: io_span, .. },
+                ModuleIo::Interface { span: io_span, .. }
+                | ModuleIo::Let { span: io_span, .. }
+                | ModuleIo::ClockOutput { span: io_span, .. },
             ) => {
                 self.emit_error(
                     "invalid_logic_fn_io",
                     *io_span,
-                    "Interfaces and `let` bindings are not supported as logic function outputs.",
+                    "Interfaces, `let` bindings, and clock outputs are not supported as logic function outputs.",
                 );
                 None
             }
@@ -3436,10 +3486,17 @@ impl Checker<'_> {
                 target: target_clk,
                 source: source_clk,
             } => {
-                let hint = if ClockDomain::same_family(&target_clk, &source_clk) {
-                    " A gated clock ticks on an unknown subset of its source's edges, so a value crossing between them can only go to a `Dynamic` target."
+                let hint = if ClockDomain::same_aligned_family(&target_clk, &source_clk) {
+                    format!(
+                        " Use `.on({})` or capture inside `seq {}` if the instant aligns with an edge of {}.",
+                        target_clk.name(),
+                        target_clk.name(),
+                        target_clk.describe_clock()
+                    )
+                } else if ClockDomain::same_family(&target_clk, &source_clk) {
+                    " A gated clock ticks on an unknown subset of its source's edges, so a value crossing between them can only go to a `Dynamic` target.".to_string()
                 } else {
-                    ""
+                    String::new()
                 };
                 self.emit_error(
                     "clock_domain_mismatch",

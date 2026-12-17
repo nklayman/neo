@@ -310,12 +310,18 @@ pub struct ElabClock {
     /// inside other modules resets are active high.
     pub reset: Option<(neo_ir::IrResetKind, bool)>,
     /// Whether the clock is gated (§4.2 of the clocks spec): its registers update only on edges
-    /// where its enable is 1. Gated clocks are lowered in enable mode: they run on `port`.
+    /// where its enable is 1. Divided clocks run in enable mode and also set `gated: true`.
     pub gated: bool,
     /// For a gated clock created in this module (`c.gate(en)`), its 1-bit enable signal.
     /// `None` with `gated` set means the caller passes a gated clock for `port`, whose enable
-    /// is the module's generated `<port>_en` input.
+    /// is the module's generated `<port>_en` input, or a divided clock driven by `divide`.
     pub gate: Option<neo_ir::SignalId>,
+    /// Clock division `(divisor, phase)` relative to `(port, gate / port_enable)`. `(1, 0)` means
+    /// undivided. Chained `.divide(...)` calls compose lazily without emitting hardware until used.
+    pub divide: (u64, u64),
+    /// Total frequency divisor from the family's root clock (`divide.0` before materialization,
+    /// or preserved on materialized clock-mode wires and external PLL outputs).
+    pub cycle_scale: u64,
     /// For a reset-synchronized clock created in this module (`c.withResetFrom(other)`), its
     /// local 1-bit active-high reset signal. `None` uses the clock port's own reset.
     pub reset_signal: Option<neo_ir::SignalId>,
@@ -353,11 +359,14 @@ impl ElabTiming {
                 trigger,
                 offset,
                 clock,
-            } => Some(Self::SingleCycle {
-                trigger: *trigger,
-                offset: offset.checked_add(delta)?,
-                clock: clock.clone(),
-            }),
+            } => {
+                let step = i64::try_from(clock.cycle_scale).ok()?.checked_mul(delta)?;
+                Some(Self::SingleCycle {
+                    trigger: *trigger,
+                    offset: offset.checked_add(step)?,
+                    clock: clock.clone(),
+                })
+            }
         }
     }
 
@@ -576,6 +585,10 @@ pub enum Builtin {
     Reg,
     Synchronize,
     Connect,
+    /// `c.divide(k [, phase: p])`: derives a divided clock from `c`.
+    ClockDivide {
+        clock: ElabClock,
+    },
     /// `c.gate`: derives a gated clock from `c`.
     ClockGate {
         clock: ElabClock,
@@ -583,6 +596,10 @@ pub enum Builtin {
     /// `c.withResetFrom`: attaches another clock's reset through a reset synchronizer.
     ClockWithResetFrom {
         clock: ElabClock,
+    },
+    /// `t.on(c2)`: views timing `t` on aligned clock `c2`.
+    TimingOn {
+        timing: ElabTiming,
     },
     UnionVariantCtor {
         union_ty: ElabType,
@@ -654,6 +671,7 @@ pub struct ModuleInstVal {
     pub inst_name: String,
     pub ports: HashMap<String, ModulePortInfo>,
     pub interfaces: HashMap<String, InterfaceInstVal>,
+    pub clock_outputs: HashMap<String, ElabClock>,
 }
 
 #[derive(Debug, Clone)]

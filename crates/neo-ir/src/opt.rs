@@ -1091,7 +1091,7 @@ fn collect_module_root_signals(
         }
     }
     match &m.implementation {
-        Implementation::Rtl | Implementation::External => {}
+        Implementation::Rtl | Implementation::External | Implementation::ClockGate => {}
         Implementation::Memory { clock, enable, .. } => {
             out.insert(*clock);
             out.extend(*enable);

@@ -196,9 +196,20 @@ A clock and the clocks gated from it are synchronous, since every edge of a gate
 
 ### Hardware
 
-A gated clock is generated in *enable mode*: its registers run on the source clock and update under `if (en)`, so no gated clock net or latch is created. A module that receives a gated clock is specialized with one extra input per gated clock, `<clock port>_en` (for example `t_clk_en` in `Stages_gated_t_sync`), and its instances are connected to the caller's enable. A [memory](/language-reference/hardware-modules#memory) on a gated clock writes and samples synchronous reads only on enabled edges. An `external` module can't run on a gated clock yet.
+By default (`--clock-mode enable`), gated and divided clocks are lowered in *enable mode*: registers run on the root source clock and update under `if (en)` (or a shared divider phase enable), so no derived clock net or latch is created. A module that receives a gated clock is specialized with one extra input per gated clock, `<clock port>_en` (for example `t_clk_en` in `Stages_gated_t_sync`), and its instances are connected to the caller's enable. An RTL child module returning `output clk_out: Clock = ...` exports an `<clk_out>_en` enable wire in enable mode, whereas passing `--clock-mode clock` materializes derived clocks as `neo_clock_gate(clk, en, gclk)` clock nets (with synchronous resets ORed into `en`). A [memory](/language-reference/hardware-modules#memory) on a gated or divided clock writes and samples synchronous reads only on enabled edges. An `external` module can't run on a gated input clock yet.
 
-The [native simulator](/guide/simulation-and-testing#which-pipelines-can-fuse) fuses pipelines on a gated clock (evaluating stages only for enabled edges in batch mode) and coalesces a gated clock domain's combinational cones, synchronous RAM accesses, and sequential updates into a single `if (en)` block.
+The [native simulator](/guide/simulation-and-testing#which-pipelines-can-fuse) requires enable mode (`--clock-mode enable`, the default), fusing pipelines on gated/divided clocks and coalescing combinational cones, synchronous RAM accesses, and sequential updates under each enable condition.
+
+## Divided Clocks and Module Clock Outputs
+
+- `c.divide(k)` and `c.divide(k, phase: p)`: returns a clock in `c`'s synchronous family ticking every `k`-th edge of `c` at `phase: p` (default `0`, with `1 <= k <= 1 << 24` and `0 <= p < k`). Nested `.divide(...)` calls compose lazily using `(k1 * k2, k1 * p2 + p1)`.
+- `t.on(c2)`: views a `SingleCycle` timing `t` as a cycle offset on another clock `c2` of the same family, scaling offsets automatically in `t.clock`'s root-cycle grid.
+- **Aligned crossing verification**: when sequential capture or timing projection crosses clocks in the same family without converting to `Dynamic`, Z3 checks cleanly in quantifier-free integer arithmetic (`offset % k == phase`) that the source instant lands on an edge of the destination clock, or rejects the crossing with `unaligned_clock_crossing`.
+- **Module clock outputs**:
+  - `output clk_out: Clock = <clock_expr>;` on an RTL module exports a derived clock accessed as `inst.clk_out`.
+  - `output clk_out: Clock(family: clk_in, divide: k [, phase: p]);` on an `external(...)` module declares a trusted relationship (such as a PLL output) within `clk_in`'s family.
+  - `output clk_out: Clock;` on an `external(...)` module starts an unrelated clock family with `hasReset == false`.
+- Inter-module clock constraints in `where` clauses (such as `where slow == fast.divide(2)` or `where c1 ~ c2`) are verified symbolically at every instantiation.
 
 ## Generated Clock Ports
 
@@ -267,4 +278,4 @@ module DualClock(clk_a: Clock, clk_b: Clock) {
 }
 ```
 
-Single-bit crossings use `Synchronize`, and a clock and its [gated clocks](#crossing-between-a-clock-and-its-gated-clocks) follow their own rules. Aligned crossings between divided clocks (`divide`, `.on`) remain planned (see `design/clocks-and-resets.md`).
+Single-bit crossings across unrelated clock families use `Synchronize`, a clock and its [gated clocks](#crossing-between-a-clock-and-its-gated-clocks) follow their own rules, and aligned crossings between clocks of one family follow the [divided clock rules](#divided-clocks-and-module-clock-outputs).

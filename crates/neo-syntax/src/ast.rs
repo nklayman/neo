@@ -312,20 +312,33 @@ pub enum ModuleIo {
         expr: Expr,
         span: Span,
     },
+    /// `output clk_out: Clock [= expr];` or external `output clk_out: Clock(family: ..., divide: ...);`
+    ClockOutput {
+        name: Ident,
+        /// Optional trusted relationship arguments on `Clock(...)`, e.g. `family: clk_in, divide: 2, phase: 1`.
+        ty_args: Vec<Expr>,
+        /// Optional clock definition expression (`= clk_in.divide(4)`).
+        expr: Option<Expr>,
+        span: Span,
+    },
 }
 
 impl ModuleIo {
     pub fn name(&self) -> &Ident {
         match self {
-            Self::Port { name, .. } | Self::Interface { name, .. } | Self::Let { name, .. } => name,
+            Self::Port { name, .. }
+            | Self::Interface { name, .. }
+            | Self::Let { name, .. }
+            | Self::ClockOutput { name, .. } => name,
         }
     }
 
     pub fn span(&self) -> Span {
         match self {
-            Self::Port { span, .. } | Self::Interface { span, .. } | Self::Let { span, .. } => {
-                *span
-            }
+            Self::Port { span, .. }
+            | Self::Interface { span, .. }
+            | Self::Let { span, .. }
+            | Self::ClockOutput { span, .. } => *span,
         }
     }
 }

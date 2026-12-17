@@ -914,7 +914,11 @@ impl<'a> Elaborator<'a> {
                 };
                 Some((name.name.clone(), lty))
             }
-            Some(ModuleIo::Interface { .. } | ModuleIo::Let { .. }) => None,
+            Some(
+                ModuleIo::Interface { .. }
+                | ModuleIo::Let { .. }
+                | ModuleIo::ClockOutput { .. },
+            ) => None,
         };
         Val::LogicFn(Box::new(LogicFnVal {
             inputs: resolved_inputs,
@@ -1029,6 +1033,9 @@ impl<'a> Elaborator<'a> {
 
             Val::Clock(c) => match field {
                 FieldName::Named(ident) if ident.name == "hasReset" => Val::Bool(c.reset.is_some()),
+                FieldName::Named(ident) if ident.name == "divide" => {
+                    Val::builtin(Builtin::ClockDivide { clock: c })
+                }
                 FieldName::Named(ident) if ident.name == "gate" => {
                     Val::builtin(Builtin::ClockGate { clock: c })
                 }
@@ -1039,19 +1046,32 @@ impl<'a> Elaborator<'a> {
                     self.emit_error(
                         "elab_type_error",
                         field.span(),
-                        "Only `.hasReset`, `.gate(en)`, and `.withResetFrom(other)` can be used on a `Clock`.",
+                        "Only `.hasReset`, `.divide(k [, phase: p])`, `.gate(en)`, and `.withResetFrom(other)` can be used on a `Clock`.",
                     );
                     Val::Invalid
                 }
             },
 
-            Val::Timing(timing) => match (field, timing.clock()) {
-                (FieldName::Named(ident), Some(c)) if ident.name == "clock" => Val::Clock(c.clone()),
+            Val::Timing(timing) => match field {
+                FieldName::Named(ident) if ident.name == "on" => {
+                    Val::builtin(Builtin::TimingOn { timing })
+                }
+                FieldName::Named(ident) if ident.name == "clock" => match timing.clock() {
+                    Some(c) => Val::Clock(c.clone()),
+                    None => {
+                        self.emit_error(
+                            "elab_type_error",
+                            field.span(),
+                            "Constant timing does not have a `.clock`.",
+                        );
+                        Val::Invalid
+                    }
+                },
                 _ => {
                     self.emit_error(
                         "elab_type_error",
                         field.span(),
-                        "Only `.clock` can be read from a `Timing`.",
+                        "Only `.clock` and `.on(clk)` can be used on a `Timing`.",
                     );
                     Val::Invalid
                 }
@@ -1120,6 +1140,9 @@ impl<'a> Elaborator<'a> {
                 }
                 if let Some(intf) = inst.interfaces.get(&ident.name) {
                     return Val::InterfaceInst(Box::new(intf.clone()));
+                }
+                if let Some(clk) = inst.clock_outputs.get(&ident.name) {
+                    return Val::Clock(clk.clone());
                 }
                 self.emit_error(
                     "elab_unknown_field",
@@ -1639,8 +1662,20 @@ impl<'a> Elaborator<'a> {
                 Val::UInt(n) => eval_args.push(CallArg::UInt(n)),
                 Val::Bool(b) => eval_args.push(CallArg::Bool(b)),
                 Val::LogicType(t) => eval_args.push(CallArg::LogicType(t)),
-                Val::Timing(clk) => eval_args.push(CallArg::Timing(clk)),
-                Val::Clock(clk) => eval_args.push(CallArg::Clock(clk)),
+                Val::Timing(clk) => {
+                    let clk = match builder.as_deref_mut() {
+                        Some(b) => self.materialize_timing(&clk, b),
+                        None => clk,
+                    };
+                    eval_args.push(CallArg::Timing(clk));
+                }
+                Val::Clock(clk) => {
+                    let clk = match builder.as_deref_mut() {
+                        Some(b) => self.materialize_clock(&clk, b),
+                        None => clk,
+                    };
+                    eval_args.push(CallArg::Clock(clk));
+                }
                 Val::Invalid => return Val::Invalid,
                 _ => {
                     self.emit_error(
@@ -2072,6 +2107,8 @@ impl<'a> Elaborator<'a> {
                 };
                 // `Reg(x)` on a gated clock updates only on enabled edges.
                 let reg_clock = b.expr_clock(&v.expr, &clock_port, &clock_port);
+                let reg_clock = self.materialize_clock(&reg_clock, b);
+                let clock_port = reg_clock.port.clone();
                 let enable = b.clock_enable(&reg_clock);
                 // One register per cycle, each fed by the previous one and reset the same way.
                 let base_timing = b.expr_timing(&v.expr).unwrap_or_else(|| {
@@ -2119,7 +2156,10 @@ impl<'a> Elaborator<'a> {
                         b.set_signal_loc(reg_id, loc.clone());
                         b.set_seq_loc(&clock_port, ClockEdge::Posedge, loc.clone());
                     }
-                    b.set_signal_timing(reg_id, base_timing.add_cycles(step as i64));
+                    b.set_signal_timing(
+                        reg_id,
+                        base_timing.add_cycles((step as i64).saturating_mul(reg_clock.cycle_scale as i64)),
+                    );
                     b.set_signal_gate(reg_id, Some(&reg_clock));
                     b.set_signal_reset(reg_id, Some(&reg_clock));
                     self.plan_anon_reg_reset(
@@ -2178,6 +2218,7 @@ impl<'a> Elaborator<'a> {
                 let Some(stages) = self.sync_stages(&args[2..], span, scope, b) else {
                     return Val::Invalid;
                 };
+                let dst_clk = self.materialize_clock(&dst_clk, b);
                 b.ensure_clock_port(&dst_clk.port);
                 let enable = b.clock_enable(&dst_clk);
                 let sync_base: Option<String> = match &v.expr {
@@ -2232,6 +2273,96 @@ impl<'a> Elaborator<'a> {
                 }
                 Val::HwExpr(HwExpr::rvalue(out, v.ty))
             }
+            Builtin::ClockDivide { clock } => {
+                const MAX_CLOCK_DIVISOR: u64 = 1 << 24;
+                let Some(k_arg) = args.first() else {
+                    self.emit_error(
+                        "elab_invalid_divide",
+                        span,
+                        "`c.divide(k [, phase: p])` expects a positive divisor `k`.",
+                    );
+                    return Val::Invalid;
+                };
+                let mut phase_expr: Option<&AstExpr> = None;
+                for extra in &args[1..] {
+                    match extra {
+                        AstExpr::NamedArg { name, value, .. }
+                            if name.name == "phase" && phase_expr.is_none() =>
+                        {
+                            phase_expr = Some(value);
+                        }
+                        other => {
+                            self.emit_error(
+                                "elab_invalid_divide",
+                                other.span(),
+                                "`divide` takes a divisor `k` and optionally `phase: p`.",
+                            );
+                            return Val::Invalid;
+                        }
+                    }
+                }
+                let Some(k_val) = self.eval_uint(k_arg, scope, builder.as_deref_mut()) else {
+                    return Val::Invalid;
+                };
+                let Ok(k) = u64::try_from(k_val) else {
+                    self.emit_error(
+                        "elab_invalid_divide",
+                        k_arg.span(),
+                        format!("Clock divisor `{k_val}` must be between 1 and {MAX_CLOCK_DIVISOR}."),
+                    );
+                    return Val::Invalid;
+                };
+                if k == 0 || k > MAX_CLOCK_DIVISOR {
+                    self.emit_error(
+                        "elab_invalid_divide",
+                        k_arg.span(),
+                        format!("Clock divisor `{k}` must be between 1 and {MAX_CLOCK_DIVISOR}."),
+                    );
+                    return Val::Invalid;
+                }
+                let p = if let Some(pe) = phase_expr {
+                    let Some(p_val) = self.eval_uint(pe, scope, builder) else {
+                        return Val::Invalid;
+                    };
+                    match u64::try_from(p_val) {
+                        Ok(pv) if pv < k => pv,
+                        _ => {
+                            self.emit_error(
+                                "elab_invalid_divide",
+                                pe.span(),
+                                format!("Clock phase `{p_val}` must satisfy `0 <= phase < {k}`."),
+                            );
+                            return Val::Invalid;
+                        }
+                    }
+                } else {
+                    0
+                };
+                if k == 1 && p == 0 {
+                    return Val::Clock(clock);
+                }
+                let (k1, p1) = clock.divide;
+                let total = k1
+                    .checked_mul(k)
+                    .filter(|&tk| tk <= MAX_CLOCK_DIVISOR)
+                    .and_then(|tk| k1.checked_mul(p)?.checked_add(p1).map(|tp| (tk, tp)));
+                let Some((total_k, total_p)) = total else {
+                    self.emit_error(
+                        "elab_invalid_divide",
+                        span,
+                        format!(
+                            "Composed clock divisor exceeds maximum supported divisor ({MAX_CLOCK_DIVISOR})."
+                        ),
+                    );
+                    return Val::Invalid;
+                };
+                Val::Clock(ElabClock {
+                    gated: clock.gated || total_k > 1,
+                    divide: (total_k, total_p),
+                    cycle_scale: clock.cycle_scale.saturating_mul(k),
+                    ..clock
+                })
+            }
             Builtin::ClockGate { clock } => {
                 // `c.gate(en)`: `c`, updating its registers only on edges where `en` is 1.
                 let Some(en) = args.first().and_then(|a| {
@@ -2252,6 +2383,7 @@ impl<'a> Elaborator<'a> {
                 Val::Clock(ElabClock {
                     gated: true,
                     gate: Some(gate),
+                    divide: (1, 0),
                     ..clock
                 })
             }
@@ -2293,6 +2425,40 @@ impl<'a> Elaborator<'a> {
                     reset_signal: Some(sync_rst),
                     ..clock
                 })
+            }
+            Builtin::TimingOn { timing } => {
+                let Some(clk_arg) = args.first() else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        span,
+                        "`t.on(clk)` expects a destination `Clock` argument.",
+                    );
+                    return Val::Invalid;
+                };
+                let target_clk = match self.eval_expr(clk_arg, scope, None, builder) {
+                    Val::Clock(c) => c,
+                    Val::Invalid => return Val::Invalid,
+                    _ => {
+                        self.emit_error(
+                            "elab_invalid_clock",
+                            clk_arg.span(),
+                            "Expected a `Clock` argument to `.on(...)`.",
+                        );
+                        return Val::Invalid;
+                    }
+                };
+                let projected = match timing {
+                    ElabTiming::Constant => ElabTiming::Constant,
+                    ElabTiming::Dynamic { .. } => ElabTiming::Dynamic { clock: target_clk },
+                    ElabTiming::SingleCycle {
+                        trigger, offset, ..
+                    } => ElabTiming::SingleCycle {
+                        trigger,
+                        offset,
+                        clock: target_clk,
+                    },
+                };
+                Val::Timing(projected)
             }
             Builtin::Connect => {
                 if args.len() != 2 {
@@ -2907,6 +3073,8 @@ impl<'a> Elaborator<'a> {
                 a.port == b.port
                     && a.gate == b.gate
                     && a.gated == b.gated
+                    && a.divide == b.divide
+                    && a.cycle_scale == b.cycle_scale
                     && a.reset_signal == b.reset_signal
                     && a.reset == b.reset,
             ),
@@ -2914,6 +3082,8 @@ impl<'a> Elaborator<'a> {
                 a.port != b.port
                     || a.gate != b.gate
                     || a.gated != b.gated
+                    || a.divide != b.divide
+                    || a.cycle_scale != b.cycle_scale
                     || a.reset_signal != b.reset_signal
                     || a.reset != b.reset,
             ),
@@ -3729,6 +3899,59 @@ impl<'a> Elaborator<'a> {
             );
         }
         arm_scope
+    }
+
+    pub(crate) fn materialize_clock_force(
+        &mut self,
+        clock: &ElabClock,
+        builder: &mut ModuleBuilder,
+    ) -> ElabClock {
+        if clock.divide.0 > 1
+            || clock.gate.is_some()
+            || builder.is_gated_port(&clock.port)
+        {
+            let gate_mod_id = self.ensure_clock_gate_module();
+            builder.ensure_clock_gate_net(clock, gate_mod_id)
+        } else {
+            clock.clone()
+        }
+    }
+
+    pub(crate) fn materialize_clock(
+        &mut self,
+        clock: &ElabClock,
+        builder: &mut ModuleBuilder,
+    ) -> ElabClock {
+        if self.options.clock_mode == crate::ClockMode::Clock {
+            self.materialize_clock_force(clock, builder)
+        } else {
+            clock.clone()
+        }
+    }
+
+    pub(crate) fn materialize_timing(
+        &mut self,
+        timing: &ElabTiming,
+        builder: &mut ModuleBuilder,
+    ) -> ElabTiming {
+        if self.options.clock_mode != crate::ClockMode::Clock {
+            return timing.clone();
+        }
+        match timing {
+            ElabTiming::Constant => ElabTiming::Constant,
+            ElabTiming::Dynamic { clock } => ElabTiming::Dynamic {
+                clock: self.materialize_clock(clock, builder),
+            },
+            ElabTiming::SingleCycle {
+                trigger,
+                offset,
+                clock,
+            } => ElabTiming::SingleCycle {
+                trigger: *trigger,
+                offset: *offset,
+                clock: self.materialize_clock(clock, builder),
+            },
+        }
     }
 }
 

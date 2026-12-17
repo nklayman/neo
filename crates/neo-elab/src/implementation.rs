@@ -17,6 +17,7 @@ impl Elaborator<'_> {
         if kind == "external" {
             for arg in args {
                 if let Val::Clock(c) = self.eval_expr(arg, scope, None, Some(builder)) {
+                    let c = self.materialize_clock(&c, builder);
                     if c.gated {
                         self.emit_error(
                             "elab_gated_clock_unsupported",
@@ -36,6 +37,7 @@ impl Elaborator<'_> {
         let Val::Clock(c) = self.eval_expr(clk, scope, None, Some(builder)) else {
             return;
         };
+        let c = self.materialize_clock(&c, builder);
         let clock = builder.ensure_clock_port(&c.port);
         // On a gated clock, writes and synchronous reads happen only on enabled edges.
         let enable = builder.clock_enable(&c);

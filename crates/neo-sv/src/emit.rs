@@ -327,6 +327,25 @@ impl<'a> ModuleEmitter<'a> {
         if matches!(self.module.implementation, neo_ir::Implementation::External) {
             return;
         }
+        if matches!(self.module.implementation, neo_ir::Implementation::ClockGate) {
+            let mod_name = self
+                .mod_names
+                .get(&self.module.id)
+                .map(String::as_str)
+                .unwrap_or("neo_clock_gate");
+            let _ = writeln!(out, "module {mod_name} (");
+            let _ = writeln!(out, "  input  logic clk,");
+            let _ = writeln!(out, "  input  logic en,");
+            let _ = writeln!(out, "  output logic gclk");
+            let _ = writeln!(out, ");");
+            let _ = writeln!(out, "  logic en_latched;");
+            let _ = writeln!(out, "  always_latch begin");
+            let _ = writeln!(out, "    if (!clk) en_latched = en;");
+            let _ = writeln!(out, "  end");
+            let _ = writeln!(out, "  assign gclk = clk & en_latched;");
+            let _ = writeln!(out, "endmodule");
+            return;
+        }
         let mod_name = self
             .mod_names
             .get(&self.module.id)

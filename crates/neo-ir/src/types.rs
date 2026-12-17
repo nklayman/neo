@@ -1325,6 +1325,8 @@ pub enum Implementation {
     #[default]
     Rtl,
     External,
+    /// Built-in clock-gating primitive cell (`neo_clock_gate`) emitted in `--clock-mode clock`.
+    ClockGate,
     /// Byte-enabled memory. Synchronous reads sample old data. Higher write
     /// port indices win collisions independently for each byte.
     Memory {

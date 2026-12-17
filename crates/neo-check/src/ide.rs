@@ -129,7 +129,7 @@ impl Checker<'_> {
                     .get(trigger)
                     .cloned()
                     .unwrap_or_else(|| format!("t#{trigger}"));
-                let cycle = crate::timing::format_timing_offset(&base, offset);
+                let cycle = crate::timing::format_cycle_for_clock(&base, offset, clock);
                 format!("{cycle} (on {clock})")
             }
             TimingVal::Invalid => "<invalid timing>".to_string(),
@@ -193,6 +193,9 @@ impl Checker<'_> {
 
     pub(crate) fn format_module_inst_summary(&self, inst: &ModuleInstInfo) -> String {
         let mut parts = Vec::new();
+        for cname in &inst.clock_output_order {
+            parts.push(format!("output {cname}: Clock"));
+        }
         for pname in &inst.port_order {
             if let Some(p) = inst.ports.get(pname) {
                 let dir = if p.is_output { "output" } else { "input" };
@@ -296,6 +299,9 @@ impl Checker<'_> {
                                 "provides"
                             };
                             Some(format!("{dir} {}", name.name))
+                        }
+                        neo_syntax::ModuleIo::ClockOutput { name, .. } => {
+                            Some(format!("output {}: Clock", name.name))
                         }
                         neo_syntax::ModuleIo::Let { .. } => None,
                     })
@@ -435,11 +441,18 @@ impl Checker<'_> {
             MetaVal::LogicVal(lv) => self.collect_logic_val_dot_members(lv),
 
             MetaVal::Timing(t) => match t.clock_domain() {
-                Some(clock) => vec![CompletionItemInfo {
-                    label: "clock".to_string(),
-                    kind: CompletionKind::Field,
-                    detail: Some(format!("Clock ({clock})")),
-                }],
+                Some(clock) => vec![
+                    CompletionItemInfo {
+                        label: "clock".to_string(),
+                        kind: CompletionKind::Field,
+                        detail: Some(format!("Clock ({clock})")),
+                    },
+                    CompletionItemInfo {
+                        label: "on".to_string(),
+                        kind: CompletionKind::Function,
+                        detail: Some("on(clk) -> Timing".to_string()),
+                    },
+                ],
                 None => Vec::new(),
             },
 
@@ -448,6 +461,11 @@ impl Checker<'_> {
                     label: "hasReset".to_string(),
                     kind: CompletionKind::Field,
                     detail: Some("Bool".to_string()),
+                },
+                CompletionItemInfo {
+                    label: "divide".to_string(),
+                    kind: CompletionKind::Function,
+                    detail: Some("divide(k[, phase: p]) -> Clock".to_string()),
                 },
                 CompletionItemInfo {
                     label: "gate".to_string(),
@@ -463,6 +481,13 @@ impl Checker<'_> {
 
             MetaVal::ModuleInst(inst) => {
                 let mut members = Vec::new();
+                for cname in &inst.clock_output_order {
+                    members.push(CompletionItemInfo {
+                        label: cname.clone(),
+                        kind: CompletionKind::Port,
+                        detail: Some("output Clock".to_string()),
+                    });
+                }
                 for pname in &inst.port_order {
                     if let Some(port) = inst.ports.get(pname) {
                         let dir = if port.is_output { "output" } else { "input" };
@@ -821,6 +846,16 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String, Option<&'static 
         BuiltinKind::Reg => doc_entry_parts("Reg"),
         BuiltinKind::Synchronize => doc_entry_parts("Synchronize"),
         BuiltinKind::Connect => doc_entry_parts("connect"),
+        BuiltinKind::ClockDivide { clock } => {
+            let doc = neo_syntax::docs::lookup_hover_doc(".divide")
+                .expect("missing canonical hover doc for `.divide`");
+            (
+                doc.signature.to_string(),
+                format!("`{clock}` divided: {}", doc.excerpt),
+                Some(doc.key),
+            )
+        }
+        BuiltinKind::TimingOn { .. } => doc_entry_parts(".on"),
         BuiltinKind::ClockGate { clock } => {
             let doc = neo_syntax::docs::lookup_hover_doc(".gate")
                 .expect("missing canonical hover doc for `.gate`");

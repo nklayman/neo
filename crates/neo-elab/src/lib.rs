@@ -11,13 +11,29 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use neo_check::CheckedProgram;
 use neo_diag::{Diagnostic, FileId, Span};
 use neo_ir::{
-    IrDesign, IrLoc, IrModule, IrModuleTiming, ModuleId, optimize_design, sanitize_ident,
-    verify_design,
+    HwType, IrDesign, IrLoc, IrModule, IrModuleTiming, IrPort, IrSignal, ModuleId, PortDir,
+    SignalId, SignalKind, optimize_design, sanitize_ident, verify_design,
 };
 use neo_syntax::TopLevelItem;
 use neo_workspace::LoadedProgram;
 
 use crate::value::{Builtin, CallArg, ConcreteArg, ElabClock, ElabTiming, ElabType, Scope, Val};
+
+/// How derived clocks (`c.divide(...)`, `c.gate(...)`) are lowered to hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClockMode {
+    /// Emit clock enables (`clk_en`) and undivided base clocks. Required for native simulation.
+    #[default]
+    Enable,
+    /// Emit derived clock wires driven by `neo_clock_gate(clk, en, gclk)` cells.
+    Clock,
+}
+
+/// Options controlling monomorphizing elaboration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ElabOptions {
+    pub clock_mode: ClockMode,
+}
 
 /// Output of monomorphizing elaboration.
 #[derive(Debug, Clone)]
@@ -29,7 +45,7 @@ pub struct ElabResult {
 /// Elaborates all `@top` modules in `program.entry_file` and their transitive specializations
 /// into a verified [`IrDesign`].
 pub fn elaborate(program: &LoadedProgram, checked: &CheckedProgram) -> ElabResult {
-    elaborate_with_top(program, checked, None)
+    elaborate_with_options(program, checked, None, ElabOptions::default())
 }
 
 /// Elaborates either the specified `top_override` module (if `Some`) or all `@top` modules
@@ -39,6 +55,16 @@ pub fn elaborate_with_top(
     checked: &CheckedProgram,
     top_override: Option<&str>,
 ) -> ElabResult {
+    elaborate_with_options(program, checked, top_override, ElabOptions::default())
+}
+
+/// Elaborates with explicit [`ElabOptions`].
+pub fn elaborate_with_options(
+    program: &LoadedProgram,
+    checked: &CheckedProgram,
+    top_override: Option<&str>,
+    options: ElabOptions,
+) -> ElabResult {
     if checked.has_errors() {
         return ElabResult {
             design: None,
@@ -46,7 +72,7 @@ pub fn elaborate_with_top(
         };
     }
 
-    let elab = Elaborator::new(program, checked);
+    let elab = Elaborator::new(program, checked, options);
     elab.run(top_override)
 }
 
@@ -71,10 +97,40 @@ pub(crate) struct ElaboratedIfaceMeta {
     pub(crate) fields: Vec<(String, bool, ElabType, String, Option<String>)>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ClockOutputKind {
+    /// Exports a real `HwType::Clock` port (with optional local `<name>_rst` port on non-top,
+    /// non-external modules when needed, plus optional family relationship `(src_param, k)`).
+    ClockPort {
+        port_name: String,
+        rst_port: Option<String>,
+        family_source: Option<(String, u64)>,
+        stretch_sync_reset: bool,
+        reset: Option<(neo_ir::IrResetKind, bool)>,
+        scale: u64,
+    },
+    /// Enable-mode passthrough on a non-top, non-external RTL module whose derived clock
+    /// runs on one of its own clock input parameters.
+    EnablePassThrough {
+        src_param: String,
+        en_port: Option<String>,
+        rst_port: Option<String>,
+        scale: u64,
+        reset: Option<(neo_ir::IrResetKind, bool)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ElaboratedClockOutput {
+    pub(crate) name: String,
+    pub(crate) kind: ClockOutputKind,
+}
+
 pub(crate) struct ElaboratedModMeta {
     /// `(port_name, is_output, port_ty, clock_param)`
     pub(crate) ports: Vec<(String, bool, ElabType, Option<String>)>,
     pub(crate) interfaces: Vec<ElaboratedIfaceMeta>,
+    pub(crate) clock_outputs: Vec<ElaboratedClockOutput>,
     /// Generated clock input ports the module uses, as `(port name, providing parameter)`.
     pub(crate) clock_ports: Vec<(String, String)>,
     /// Generated reset input ports the module uses, as `(port name, providing parameter)`.
@@ -88,6 +144,7 @@ pub(crate) struct ElaboratedModMeta {
 pub(crate) struct Elaborator<'a> {
     pub(crate) program: &'a LoadedProgram,
     pub(crate) checked: &'a CheckedProgram,
+    pub(crate) options: ElabOptions,
     pub(crate) file_scopes: HashMap<FileId, Scope>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) spec_cache: HashMap<SpecKey, ModuleId>,
@@ -101,14 +158,19 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
     pub(crate) reserved_top_names: HashMap<SpecKey, String>,
+    pub(crate) clock_gate_module: Option<ModuleId>,
     pub(crate) next_module_id: u32,
 }
 
 impl<'a> Elaborator<'a> {
-    fn new(program: &'a LoadedProgram, checked: &'a CheckedProgram) -> Self {
+    fn new(program: &'a LoadedProgram, checked: &'a CheckedProgram, options: ElabOptions) -> Self {
+        let mut used_module_names = HashSet::new();
+        // Reserve `neo_clock_gate` so only `ensure_clock_gate_module` can emit that exact name.
+        used_module_names.insert("neo_clock_gate".to_string());
         Self {
             program,
             checked,
+            options,
             file_scopes: HashMap::new(),
             diagnostics: Vec::new(),
             spec_cache: HashMap::new(),
@@ -120,10 +182,78 @@ impl<'a> Elaborator<'a> {
             module_timing: BTreeMap::new(),
             module_debug: BTreeMap::new(),
             top_modules: Vec::new(),
-            used_module_names: HashSet::new(),
+            used_module_names,
             reserved_top_names: HashMap::new(),
+            clock_gate_module: None,
             next_module_id: 0,
         }
+    }
+
+    pub(crate) fn ensure_clock_gate_module(&mut self) -> ModuleId {
+        if let Some(id) = self.clock_gate_module {
+            return id;
+        }
+        let id = self.alloc_module_id();
+        let clk_sig = SignalId(0);
+        let en_sig = SignalId(1);
+        let gclk_sig = SignalId(2);
+        let signals = vec![
+            IrSignal {
+                id: clk_sig,
+                name: "clk".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Clock,
+            },
+            IrSignal {
+                id: en_sig,
+                name: "en".to_string(),
+                kind: SignalKind::PortInput,
+                width: 1,
+                hw_type: HwType::Bits { width: 1 },
+            },
+            IrSignal {
+                id: gclk_sig,
+                name: "gclk".to_string(),
+                kind: SignalKind::PortOutput,
+                width: 1,
+                hw_type: HwType::Clock,
+            },
+        ];
+        let ports = vec![
+            IrPort {
+                signal: clk_sig,
+                name: "clk".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: en_sig,
+                name: "en".to_string(),
+                dir: PortDir::Input,
+            },
+            IrPort {
+                signal: gclk_sig,
+                name: "gclk".to_string(),
+                dir: PortDir::Output,
+            },
+        ];
+        self.modules.push(IrModule {
+            id,
+            name: "neo_clock_gate".to_string(),
+            source_name: "neo_clock_gate".to_string(),
+            is_top: false,
+            ports,
+            interfaces: Vec::new(),
+            signals,
+            instances: Vec::new(),
+            assigns: Vec::new(),
+            comb_blocks: Vec::new(),
+            seq_blocks: Vec::new(),
+            implementation: neo_ir::Implementation::ClockGate,
+            properties: Vec::new(),
+        });
+        self.clock_gate_module = Some(id);
+        id
     }
 
     pub(crate) fn emit_error(&mut self, code: &'static str, span: Span, msg: impl Into<String>) {
@@ -348,6 +478,8 @@ impl<'a> Elaborator<'a> {
                             reset: parse_top_param_reset(p),
                             gated: false,
                             gate: None,
+                            divide: (1, 0),
+                            cycle_scale: 1,
                             reset_signal: None,
                         };
                         if p.ty.name == "Clock" {

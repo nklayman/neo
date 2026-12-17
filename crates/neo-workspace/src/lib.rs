@@ -694,6 +694,20 @@ fn hash_module_io(io: &ModuleIo, h: &mut impl Hasher) {
             name.name.hash(h);
             hash_expr(expr, h);
         }
+        ModuleIo::ClockOutput {
+            name,
+            ty_args,
+            expr,
+            ..
+        } => {
+            3u8.hash(h);
+            name.name.hash(h);
+            ty_args.len().hash(h);
+            for a in ty_args {
+                hash_expr(a, h);
+            }
+            hash_expr_opt(expr.as_ref(), h);
+        }
     }
 }
 

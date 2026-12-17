@@ -50,6 +50,9 @@ pub enum Command {
         /// Select the Neo top module.
         #[arg(long)]
         top: Option<String>,
+        /// How derived clocks (`divide`, `gate`) are lowered to hardware.
+        #[arg(long, value_enum, default_value_t = ClockModeArg::Enable)]
+        clock_mode: ClockModeArg,
     },
     /// Elaborate and compile a Neo project or file to hardware artifacts.
     Build(BuildArgs),
@@ -79,6 +82,22 @@ pub enum ColorChoice {
 pub enum MessageFormat {
     Human,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ClockModeArg {
+    #[default]
+    Enable,
+    Clock,
+}
+
+impl ClockModeArg {
+    fn to_elab(self) -> neo_elab::ClockMode {
+        match self {
+            Self::Enable => neo_elab::ClockMode::Enable,
+            Self::Clock => neo_elab::ClockMode::Clock,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -191,6 +210,10 @@ pub struct BuildArgs {
     #[arg(long, value_name = "MODULE")]
     pub top: Option<String>,
 
+    /// How derived clocks (`divide`, `gate`) are lowered to hardware (`enable` or `clock`).
+    #[arg(long, value_enum, default_value_t = ClockModeArg::Enable)]
+    pub clock_mode: ClockModeArg,
+
     /// Emit one `.sv` file per module into `--out <DIR>` (requires `--format sv` and `--out`).
     #[arg(long)]
     pub split_files: bool,
@@ -237,6 +260,10 @@ pub struct SimArgs {
     /// Elaborate a specific module in the entry file as the top module (overrides `@top`).
     #[arg(long, value_name = "MODULE")]
     pub top: Option<String>,
+
+    /// How derived clocks (`divide`, `gate`) are lowered to hardware (`enable` or `clock`).
+    #[arg(long, value_enum, default_value_t = ClockModeArg::Enable)]
+    pub clock_mode: ClockModeArg,
 
     /// Run an interactive NDJSON stdin/stdout simulation session (used by the VS Code debugger).
     #[arg(long)]
@@ -334,6 +361,7 @@ where
             tb,
             bench,
             top,
+            clock_mode,
         } => {
             let build = BuildArgs {
                 path: check.path,
@@ -341,6 +369,7 @@ where
                 format: BuildFormat::Sv,
                 out: None,
                 top,
+                clock_mode,
                 split_files: false,
                 sim_no_fuse: false,
                 sim_trace: false,
@@ -663,10 +692,11 @@ fn load_and_check<W: Write>(
 fn load_check_and_elaborate<W: Write>(
     cfg: &FrontendConfig<'_>,
     top: Option<&str>,
+    elab_options: neo_elab::ElabOptions,
     stderr: &mut W,
 ) -> Option<(neo_workspace::LoadedProgram, IrDesign)> {
     let (workspace, program, checked, use_color) = load_and_check(cfg, stderr)?;
-    let elab = neo_elab::elaborate_with_top(&program, &checked, top);
+    let elab = neo_elab::elaborate_with_options(&program, &checked, top, elab_options);
     write_diagnostics(
         stderr,
         &elab.diagnostics,
@@ -729,7 +759,12 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         z3_timeout: args.z3_timeout,
         z3_rlimit: args.z3_rlimit,
     };
-    let Some((program, design)) = load_check_and_elaborate(&cfg, args.top.as_deref(), stderr) else {
+    let elab_options = neo_elab::ElabOptions {
+        clock_mode: args.clock_mode.to_elab(),
+    };
+    let Some((program, design)) =
+        load_check_and_elaborate(&cfg, args.top.as_deref(), elab_options, stderr)
+    else {
         return 1;
     };
 
@@ -953,7 +988,12 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
         z3_timeout: args.z3_timeout,
         z3_rlimit: args.z3_rlimit,
     };
-    let Some((_program, design)) = load_check_and_elaborate(&cfg, args.top.as_deref(), stderr) else {
+    let Some((_program, design)) = load_check_and_elaborate(
+        &cfg,
+        args.top.as_deref(),
+        neo_elab::ElabOptions::default(),
+        stderr,
+    ) else {
         return 1;
     };
 

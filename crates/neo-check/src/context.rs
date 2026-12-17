@@ -184,6 +184,17 @@ pub(crate) struct ModuleCheckCtx {
     /// `c.gate(en)` and `c.withResetFrom(other).gate(en)` do not collide.
     #[allow(clippy::type_complexity)]
     pub(crate) gated_clocks: Vec<((u32, Option<u32>, String, Option<Span>), ClockDomain)>,
+    /// Divided aligned clocks created in this module, so identical `(root_id, reset_source, k, p)`
+    /// reuse one clock id and Z3 expression.
+    pub(crate) divided_clocks: Vec<ClockDomain>,
+    /// Divided gated clocks created by dividing an already-gated clock, keyed by
+    /// `(source_id, reset_source, k, p)`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) gated_divided_clocks:
+        Vec<((u32, Option<u32>, neo_z3::IntExpr, neo_z3::IntExpr), ClockDomain)>,
+    /// Symbolic positive clock periods keyed by clock `id` to detect cyclic division constraints
+    /// in `where` clauses (e.g. `a == b.divide(2), b == a.divide(2)`).
+    pub(crate) clock_scales: HashMap<u32, (neo_z3::IntExpr, neo_z3::IntExpr)>,
     /// Reset-synchronized clocks created in this module, keyed by
     /// `(target_id, source_id, source_reset_source)`, so `c.withResetFrom(other)` written twice is
     /// the same clock.

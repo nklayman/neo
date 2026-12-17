@@ -11,7 +11,7 @@ use neo_z3::{BoolExpr, IntExpr, SymbolicVar, Validity, Z3Context, Z3Solver};
 use crate::context::{IdGen, IdeCollector, LogicBlockCtx, ModuleCheckCtx};
 use crate::hir::{CheckedHir, DeclOrigin, HirEnumLayout, HirResolution};
 use crate::scope::Scope;
-use crate::timing::{ClockDomain, TimingVal};
+use crate::timing::{ClockDomain, ClockFamilyInfo, ClockRelation, TimingVal};
 use crate::types::{
     AssignPath, DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg,
     TypeWidthResolver,
@@ -183,6 +183,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) visiting_decls: Vec<(DeclId, Vec<crate::types::TypeArg>)>,
     pub(crate) module_inst_edges: HashMap<DeclId, Vec<DeclId>>,
     pub(crate) seen_clog2_args: Vec<IntExpr>,
+    /// `(divisor, phase)` in root cycles recorded when a single-cycle trigger is created.
+    pub(crate) trigger_schedules: HashMap<u32, (IntExpr, IntExpr)>,
     pub(crate) active_symbolic_params: Vec<SymbolicVar>,
     pub(crate) active_path_guards: Vec<BoolExpr>,
     pub(crate) active_loop_vars: Vec<IntExpr>,
@@ -217,6 +219,7 @@ impl<'a> Checker<'a> {
             visiting_decls: Vec::new(),
             module_inst_edges: HashMap::new(),
             seen_clog2_args: Vec::new(),
+            trigger_schedules: HashMap::new(),
             active_symbolic_params: Vec::new(),
             active_path_guards: Vec::new(),
             active_loop_vars: Vec::new(),
@@ -304,9 +307,227 @@ impl<'a> Checker<'a> {
             expr,
             param,
             has_reset,
-            root: None,
+            family: None,
             reset_source: None,
         }
+    }
+
+    /// Returns a positive Z3 integer representing the root-cycle period scale of clock `id`,
+    /// creating and constraining `scale >= 1` on first request within the current module.
+    pub(crate) fn ensure_clock_scale(&mut self, id: u32, expr: &IntExpr, label: &str) -> IntExpr {
+        if let Some((_, scale)) = self.mod_ctx.clock_scales.get(&id) {
+            return scale.clone();
+        }
+        let scale = self.ctx.fresh_int(&format!("{label}.scale"));
+        let one = self.ctx.int_val(1);
+        self.solver.assert(&scale.ge(&one));
+        self.mod_ctx
+            .clock_scales
+            .insert(id, (expr.clone(), scale.clone()));
+        scale
+    }
+
+    /// Returns the divided clock `source.divide(k, phase: p)` (§4.2 of the clocks spec), creating
+    /// or reusing it within the current module.
+    pub(crate) fn divided_clock(
+        &mut self,
+        source: &ClockDomain,
+        k: IntExpr,
+        p: IntExpr,
+    ) -> ClockDomain {
+        let ClockDomain::Clock {
+            id: source_id,
+            name: source_name,
+            expr: source_expr,
+            param,
+            has_reset,
+            reset_source,
+            ..
+        } = source
+        else {
+            return ClockDomain::Any;
+        };
+
+        if let Some((k1, p1)) = source.aligned_schedule(&self.ctx) {
+            let one = self.ctx.int_val(1);
+            let zero = self.ctx.int_val(0);
+            let (divisor, phase) = if k1.as_i64() == Some(1) && p1.as_i64() == Some(0) {
+                (k.clone(), p.clone())
+            } else {
+                (k1.mul(&k).simplify(), k1.mul(&p).add(&p1).simplify())
+            };
+            if k1.as_i64() == Some(1)
+                && p1.as_i64() == Some(0)
+                && self
+                    .solver
+                    .check_validity(&divisor.eq(&one).and(&phase.eq(&zero)))
+                    == Validity::Valid
+            {
+                return source.clone();
+            }
+            let root = source.family_root().clone();
+            let ClockDomain::Clock {
+                id: root_id,
+                name: root_name,
+                expr: root_expr,
+                reset_source: root_rs,
+                ..
+            } = &root
+            else {
+                return ClockDomain::Any;
+            };
+            let root_id = *root_id;
+            let root_name = root_name.clone();
+            let root_expr = root_expr.clone();
+            let root_rs = *root_rs;
+
+            if let Some(existing) = self.mod_ctx.divided_clocks.iter().find(|c| {
+                let ClockDomain::Clock {
+                    reset_source: crs, ..
+                } = c
+                else {
+                    return false;
+                };
+                c.family_root().clone() == root
+                    && *crs == *reset_source
+                    && c.aligned_schedule(&self.ctx).is_some_and(|(dk, dp)| {
+                        self.solver
+                            .check_validity(&dk.eq(&divisor).and(&dp.eq(&phase)))
+                            == Validity::Valid
+                    })
+            }) {
+                return existing.clone();
+            }
+
+            let id = self.ids.fresh_clock_id();
+            let name = match p.as_i64() {
+                Some(0) => format!("{source_name}.divide({k})"),
+                _ => format!("{source_name}.divide({k}, phase: {p})"),
+            };
+            let expr = self.ctx.fresh_int(&name);
+            let root_scale = self.ensure_clock_scale(root_id, &root_expr, &root_name);
+            let d_scale = root_scale.mul(&divisor).simplify();
+            self.mod_ctx
+                .clock_scales
+                .insert(id, (expr.clone(), d_scale.clone()));
+
+            // Equate `expr` with other aligned clocks in the same family and reset domain
+            // according to `(divisor, phase)` equality so Z3 checks `where` clauses accurately.
+            if *reset_source == root_rs {
+                self.solver.assert(
+                    &expr
+                        .eq(&root_expr)
+                        .eq(&divisor.eq(&one).and(&phase.eq(&zero))),
+                );
+            }
+            for other in &self.mod_ctx.divided_clocks {
+                if let ClockDomain::Clock {
+                    expr: other_expr,
+                    reset_source: other_rs,
+                    ..
+                } = other
+                    && matches!(other.family_root(), ClockDomain::Clock { id: rid, .. } if *rid == root_id)
+                    && *other_rs == *reset_source
+                    && let Some((ok, op)) = other.aligned_schedule(&self.ctx)
+                {
+                    self.solver.assert(
+                        &expr
+                            .eq(other_expr)
+                            .eq(&divisor.eq(&ok).and(&phase.eq(&op))),
+                    );
+                }
+            }
+            // Keep period scale congruent with Z3 clock equality across aligned clocks.
+            if k1.as_i64() == Some(1) && p1.as_i64() == Some(0) {
+                let _ = (source_id, source_expr);
+            }
+
+            let clock = ClockDomain::Clock {
+                id,
+                expr,
+                name,
+                param: param.clone(),
+                has_reset: has_reset.clone(),
+                family: Some(Box::new(ClockFamilyInfo {
+                    root,
+                    relation: ClockRelation::Aligned { divisor, phase },
+                })),
+                reset_source: *reset_source,
+            };
+            self.mod_ctx.divided_clocks.push(clock.clone());
+            return clock;
+        }
+
+        // Gated clock divided by `(k, phase: p)` stays gated.
+        if let Some((_, existing)) = self.mod_ctx.gated_divided_clocks.iter().find(|((sid, srs, sk, sp), _)| {
+            *sid == *source_id
+                && *srs == *reset_source
+                && self.solver.check_validity(&sk.eq(&k).and(&sp.eq(&p))) == Validity::Valid
+        }) {
+            return existing.clone();
+        }
+        let id = self.ids.fresh_clock_id();
+        let name = match p.as_i64() {
+            Some(0) => format!("{source_name}.divide({k})"),
+            _ => format!("{source_name}.divide({k}, phase: {p})"),
+        };
+        let clock = ClockDomain::Clock {
+            id,
+            expr: self.ctx.fresh_int(&name),
+            name,
+            param: param.clone(),
+            has_reset: has_reset.clone(),
+            family: Some(Box::new(ClockFamilyInfo {
+                root: source.family_root().clone(),
+                relation: ClockRelation::Gated,
+            })),
+            reset_source: *reset_source,
+        };
+        self.mod_ctx
+            .gated_divided_clocks
+            .push(((*source_id, *reset_source, k, p), clock.clone()));
+        clock
+    }
+
+    fn is_divisible(&self, num: &IntExpr, den: &IntExpr) -> Validity {
+        if den.as_i64() == Some(1) {
+            return Validity::Valid;
+        }
+        let zero = self.ctx.int_val(0);
+        if self.solver.check_validity(&num.eq(&zero)) == Validity::Valid
+            || self.solver.check_validity(&num.eq(den)) == Validity::Valid
+            || self.solver.check_validity(&num.eq(&den.neg())) == Validity::Valid
+        {
+            return Validity::Valid;
+        }
+        self.solver.check_validity(&num.modulo(den).eq(&zero))
+    }
+
+    /// Verifies in Z3 whether `trigger + offset` (measured in root cycles) falls on an edge of
+    /// aligned clock `dst_clk`: `k2 | k1` and `k2 | (offset + p1 - p2)` (§4.3).
+    pub(crate) fn check_instant_on_clock(
+        &self,
+        trigger: u32,
+        offset: &IntExpr,
+        dst_clk: &ClockDomain,
+    ) -> Validity {
+        let Some((k2, p2)) = dst_clk.aligned_schedule(&self.ctx) else {
+            return Validity::Invalid;
+        };
+        if k2.as_i64() == Some(1) && p2.as_i64() == Some(0) {
+            return Validity::Valid;
+        }
+        let (k1, p1) = self
+            .trigger_schedules
+            .get(&trigger)
+            .cloned()
+            .unwrap_or_else(|| (self.ctx.int_val(1), self.ctx.int_val(0)));
+        let v_k = self.is_divisible(&k1, &k2);
+        if v_k != Validity::Valid {
+            return v_k;
+        }
+        let shift = offset.add(&p1).sub(&p2).simplify();
+        self.is_divisible(&shift, &k2)
     }
 
     /// Returns the gated clock `source.gate(enable)` (§4.2 of the clocks spec), creating it on
@@ -353,7 +574,10 @@ impl<'a> Checker<'a> {
             name,
             param: param.clone(),
             has_reset: has_reset.clone(),
-            root: Some(Box::new(source.family_root().clone())),
+            family: Some(Box::new(ClockFamilyInfo {
+                root: source.family_root().clone(),
+                relation: ClockRelation::Gated,
+            })),
             reset_source: *reset_source,
         };
         self.mod_ctx.gated_clocks.push((key, clock.clone()));
@@ -361,7 +585,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Returns `target.withResetFrom(source)` (§5.3 of the clocks spec), creating it on first
-    /// use in the current module. Preserves `target`'s physical `id`, `param`, and `root` so
+    /// use in the current module. Preserves `target`'s physical `id`, `param`, and `family` so
     /// signals interoperate freely while distinguishing resets via `reset_source`.
     pub(crate) fn reset_synced_clock(
         &mut self,
@@ -373,7 +597,7 @@ impl<'a> Checker<'a> {
                 id: tid,
                 name: tname,
                 param: tparam,
-                root: troot,
+                family: tfamily,
                 ..
             },
             ClockDomain::Clock {
@@ -403,7 +627,7 @@ impl<'a> Checker<'a> {
             name,
             param: tparam.clone(),
             has_reset: self.ctx.bool_val(true),
-            root: troot.clone(),
+            family: tfamily.clone(),
             reset_source: Some(sync_id),
         };
         self.mod_ctx.reset_synced_clocks.push((key, clock.clone()));

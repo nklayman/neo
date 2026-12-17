@@ -812,6 +812,31 @@ fn verify_module<'a>(
         }
     }
 
+    if matches!(m.implementation, crate::Implementation::ClockGate) {
+        let port_ok = |name: &str, dir: PortDir, is_clock: bool| {
+            m.port_by_name(name)
+                .filter(|p| p.dir == dir)
+                .and_then(|p| m.signal(p.signal))
+                .is_some_and(|s| {
+                    if is_clock {
+                        matches!(s.hw_type, HwType::Clock)
+                    } else {
+                        s.width == 1 && !matches!(s.hw_type, HwType::Clock)
+                    }
+                })
+        };
+        if m.ports.len() != 3
+            || !port_ok("clk", PortDir::Input, true)
+            || !port_ok("en", PortDir::Input, false)
+            || !port_ok("gclk", PortDir::Output, true)
+        {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                "invalid neo_clock_gate ports (expected `clk: input Clock`, `en: input Bits(1)`, `gclk: output Clock`)".to_string(),
+            ));
+        }
+    }
+
     if let crate::Implementation::Memory {
         clock,
         depth,

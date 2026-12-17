@@ -2,15 +2,32 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use neo_z3::{BoolExpr, IntExpr, Validity, Z3Solver};
+use neo_z3::{BoolExpr, IntExpr, Validity, Z3Context, Z3Solver};
+
+/// Relationship between a derived clock and the root clock of its family (§4.2).
+#[derive(Debug, Clone)]
+pub enum ClockRelation {
+    /// Derived via `.divide(k [, phase: p])`, ticking on root cycles `n mod divisor == phase`.
+    Aligned { divisor: IntExpr, phase: IntExpr },
+    /// Derived via `.gate(en)` (or dividing a gated clock), ticking on an unknown subset of
+    /// root cycles.
+    Gated,
+}
+
+/// Family membership metadata for a derived clock.
+#[derive(Debug, Clone)]
+pub struct ClockFamilyInfo {
+    pub root: ClockDomain,
+    pub relation: ClockRelation,
+}
 
 /// Clock domain associated with a signal's timing, or a compile-time `Clock` value.
 ///
 /// A clock is either a *root* (a `clk: Clock` parameter or the clock of a `t: Timing`
-/// parameter) or a gated clock `c.gate(en)` derived from one, which belongs to its root's family.
-/// Two clocks are the same domain iff they have the same `id`. Parameters whose clocks a `where`
-/// clause proves equal are canonicalized to a single id when the module is bound, and repeated
-/// `c.gate(en)` of the same clock and enable signal reuse one id, so `id` equality is exactly
+/// parameter) or a derived clock (`c.divide(k, phase: p)`, `c.gate(en)`) belonging to a root's
+/// family. Two clocks are the same domain iff they have the same `id`. Parameters whose clocks a
+/// `where` clause proves equal are canonicalized when the module is bound, and repeated
+/// `.divide(...)` / `.gate(...)` with identical parameters reuse one id, so `id` equality is
 /// provable equality.
 #[derive(Debug, Clone)]
 pub enum ClockDomain {
@@ -26,8 +43,9 @@ pub enum ClockDomain {
         /// Whether the clock carries a reset (`c.hasReset`): concrete for `@top` clocks,
         /// symbolic for clock parameters of other modules.
         has_reset: BoolExpr,
-        /// For a derived clock (`c.gate(en)`), the root of its family. `None` for a root clock.
-        root: Option<Box<ClockDomain>>,
+        /// For a derived clock (`c.divide(...)`, `c.gate(en)`), its family root and relation.
+        /// `None` for a root clock (which has aligned schedule `(divisor = 1, phase = 0)`).
+        family: Option<Box<ClockFamilyInfo>>,
         /// `None` for a clock's own reset; `Some(sync_id)` when a reset was attached via
         /// `c.withResetFrom(other)`.
         reset_source: Option<u32>,
@@ -92,15 +110,54 @@ impl ClockDomain {
     pub fn family_root(&self) -> &Self {
         match self {
             Self::Clock {
-                root: Some(root), ..
-            } => root,
+                family: Some(info), ..
+            } => &info.root,
             _ => self,
         }
     }
 
-    /// Returns `true` if `a` and `b` are different clocks of the same family, at least one of
-    /// them gated (§4.2 of the clocks spec). Such clocks are synchronous: `Dynamic` values cross
-    /// freely between them, and single-cycle values only into `Dynamic` targets.
+    /// Returns `true` if this clock is gated (directly via `.gate(en)` or divided from a gated
+    /// clock), so its edges are an unknown subset of its root's edges.
+    pub fn is_gated(&self) -> bool {
+        matches!(
+            self,
+            Self::Clock {
+                family: Some(info),
+                ..
+            } if matches!(info.relation, ClockRelation::Gated)
+        )
+    }
+
+    /// Returns `(divisor, phase)` in root clock cycles if this clock is aligned in its family
+    /// (`(1, 0)` for a root clock), or `None` if gated or `Any`.
+    pub fn aligned_schedule(&self, ctx: &Z3Context) -> Option<(IntExpr, IntExpr)> {
+        match self {
+            Self::Clock { family: None, .. } => Some((ctx.int_val(1), ctx.int_val(0))),
+            Self::Clock {
+                family: Some(info), ..
+            } => match &info.relation {
+                ClockRelation::Aligned { divisor, phase } => Some((divisor.clone(), phase.clone())),
+                ClockRelation::Gated => None,
+            },
+            Self::Any => None,
+        }
+    }
+
+    /// Number of root clock cycles per single edge of this clock (`divisor` if aligned, else `1`).
+    pub fn step_in_root_cycles(&self, ctx: &Z3Context) -> IntExpr {
+        match self {
+            Self::Clock {
+                family: Some(info), ..
+            } => match &info.relation {
+                ClockRelation::Aligned { divisor, .. } => divisor.clone(),
+                ClockRelation::Gated => ctx.int_val(1),
+            },
+            _ => ctx.int_val(1),
+        }
+    }
+
+    /// Returns `true` if `a` and `b` are different clocks of the same family (aligned or gated).
+    /// `Dynamic` values cross freely between them.
     pub fn same_family(a: &Self, b: &Self) -> bool {
         match (a.family_root(), b.family_root()) {
             (Self::Clock { id: ra, .. }, Self::Clock { id: rb, .. }) => {
@@ -110,9 +167,20 @@ impl ClockDomain {
         }
     }
 
+    /// Returns `true` if `a` and `b` are different **aligned** clocks in the same family
+    /// (neither is gated). Single-cycle values can cross between them when Z3 proves alignment.
+    pub fn same_aligned_family(a: &Self, b: &Self) -> bool {
+        Self::same_family(a, b) && !a.is_gated() && !b.is_gated()
+    }
+
+    /// Returns `true` if `a` and `b` share the same aligned family (including same clock).
+    pub fn in_same_aligned_family(a: &Self, b: &Self) -> bool {
+        Self::compatible(a, b) || Self::same_aligned_family(a, b)
+    }
+
     /// Returns `true` if a value on clock `value` may be read in logic clocked by `clock`:
     /// the same clock, or another clock of its family. Timing rules then restrict where a
-    /// value read across a gated clock may go.
+    /// value read across a gated or divided clock may go.
     pub fn readable_in(clock: &Self, value: &Self) -> bool {
         Self::compatible(clock, value) || Self::same_family(clock, value)
     }
@@ -130,7 +198,7 @@ impl ClockDomain {
                     expr,
                     param,
                     has_reset: ha,
-                    root,
+                    family,
                     reset_source: rs1,
                 },
                 Self::Clock {
@@ -150,7 +218,7 @@ impl ClockDomain {
                         expr: expr.clone(),
                         param: param.clone(),
                         has_reset: ha.and(&ha.not()).simplify(),
-                        root: root.clone(),
+                        family: family.clone(),
                         reset_source: None,
                     })
                 }
@@ -274,7 +342,7 @@ impl TimingVal {
                     .get(trigger)
                     .cloned()
                     .unwrap_or_else(|| format!("t#{trigger}"));
-                let cycle = format_timing_offset(&base, offset);
+                let cycle = format_cycle_for_clock(&base, offset, clock);
                 // A timing parameter's own clock is implied by its name (`t + 1` is on `t.clock`).
                 match clock {
                     ClockDomain::Clock { name, .. } if *name != format!("{base}.clock") => {
@@ -311,7 +379,7 @@ impl TimingVal {
                     clock: c2,
                 },
             ) => {
-                if t1 == t2 && ClockDomain::compatible(c1, c2) {
+                if t1 == t2 && ClockDomain::in_same_aligned_family(c1, c2) {
                     solver.check_validity(&o1.eq(o2))
                 } else {
                     Validity::Invalid
@@ -339,14 +407,20 @@ impl TimingVal {
             (Self::Constant, _) => TimingAssign::TimingMismatch,
             (_, Self::Constant) => TimingAssign::Ok,
             (target, src) => {
-                if let (Some(tc), Some(sc)) = (target.clock_domain(), src.clock_domain())
-                    && !ClockDomain::compatible(tc, sc)
-                    && !(ClockDomain::same_family(tc, sc) && matches!(target, Self::Dynamic { .. }))
-                {
-                    return TimingAssign::ClockMismatch {
-                        target: tc.clone(),
-                        source: sc.clone(),
+                if let (Some(tc), Some(sc)) = (target.clock_domain(), src.clock_domain()) {
+                    let family_crossing_ok = match (target, src) {
+                        (Self::Dynamic { .. }, _) => ClockDomain::same_family(tc, sc),
+                        (Self::SingleCycle { .. }, Self::SingleCycle { .. }) => {
+                            ClockDomain::same_aligned_family(tc, sc)
+                        }
+                        _ => false,
                     };
+                    if !ClockDomain::compatible(tc, sc) && !family_crossing_ok {
+                        return TimingAssign::ClockMismatch {
+                            target: tc.clone(),
+                            source: sc.clone(),
+                        };
+                    }
                 }
                 match (target, src) {
                     (Self::Dynamic { .. }, _) => TimingAssign::Ok,
@@ -354,14 +428,20 @@ impl TimingVal {
                         Self::SingleCycle {
                             trigger: t1,
                             offset: o1,
-                            ..
+                            clock: c1,
                         },
                         Self::SingleCycle {
                             trigger: t2,
                             offset: o2,
-                            ..
+                            clock: c2,
                         },
                     ) => {
+                        if !ClockDomain::in_same_aligned_family(c1, c2) {
+                            return TimingAssign::ClockMismatch {
+                                target: c1.clone(),
+                                source: c2.clone(),
+                            };
+                        }
                         if t1 == t2 {
                             match solver.check_validity(&o1.eq(o2)) {
                                 Validity::Valid => TimingAssign::Ok,
@@ -398,8 +478,39 @@ impl TimingVal {
                     unreachable!()
                 };
                 if ClockDomain::same_family(ca, cb) {
-                    // Values on different clocks of one family change only on edges of the
-                    // family's root, so combining them gives a `Dynamic` root-clock value.
+                    if let (
+                        Self::SingleCycle {
+                            trigger: t1,
+                            offset: o1,
+                            ..
+                        },
+                        Self::SingleCycle {
+                            trigger: t2,
+                            offset: o2,
+                            ..
+                        },
+                    ) = (a, b)
+                        && ClockDomain::same_aligned_family(ca, cb)
+                    {
+                        if t1 != t2 {
+                            return TimingJoin::Mismatch;
+                        }
+                        return match solver.check_validity(&o1.eq(o2)) {
+                            Validity::Valid => {
+                                let root = ClockDomain::merge(ca.family_root(), cb.family_root())
+                                    .unwrap_or_else(|| ca.family_root().clone());
+                                TimingJoin::Joined(Self::SingleCycle {
+                                    trigger: *t1,
+                                    offset: o1.clone(),
+                                    clock: root,
+                                })
+                            }
+                            Validity::Invalid => TimingJoin::Mismatch,
+                            Validity::Unknown => TimingJoin::Unknown,
+                        };
+                    }
+                    // Values on gated clocks (or mixed with Dynamic) change on unknown edges of
+                    // the family's root, giving a `Dynamic` root-clock value.
                     let root = ClockDomain::merge(ca.family_root(), cb.family_root())
                         .unwrap_or_else(|| ca.family_root().clone());
                     return TimingJoin::Joined(Self::Dynamic { clock: root });
@@ -467,9 +578,9 @@ impl TimingVal {
         }
     }
 
-    /// Advances timing by `n` cycles (`Constant -> Constant`, `Dynamic -> Dynamic`,
-    /// `SingleCycle(t, o, c) -> SingleCycle(t, o + n, c)`).
-    pub fn add_cycles(&self, n: &IntExpr) -> Self {
+    /// Advances timing by `n` cycles of its clock (`n * clock.step_in_root_cycles` root cycles
+    /// for `SingleCycle`).
+    pub fn add_cycles(&self, n: &IntExpr, ctx: &Z3Context) -> Self {
         match self {
             Self::Constant => Self::Constant,
             Self::Dynamic { clock } => Self::Dynamic {
@@ -480,12 +591,53 @@ impl TimingVal {
                 trigger,
                 offset,
                 clock,
-            } => Self::SingleCycle {
-                trigger: *trigger,
-                offset: offset.add(n).simplify(),
-                clock: clock.clone(),
-            },
+            } => {
+                let step = clock.step_in_root_cycles(ctx);
+                let delta = if step.as_i64() == Some(1) {
+                    n.clone()
+                } else {
+                    n.mul(&step).simplify()
+                };
+                Self::SingleCycle {
+                    trigger: *trigger,
+                    offset: offset.add(&delta).simplify(),
+                    clock: clock.clone(),
+                }
+            }
         }
+    }
+}
+
+fn format_timing_offset_i64(base: &str, n: i64) -> String {
+    if n == 0 {
+        base.to_string()
+    } else if n < 0 {
+        format!("{base} - {}", n.unsigned_abs())
+    } else {
+        format!("{base} + {n}")
+    }
+}
+
+/// Formats a cycle offset relative to `clock`, dividing concrete multiples of `clock`'s
+/// divisor so derived-clock steps render in `clock` cycles rather than root cycles.
+pub(crate) fn format_cycle_for_clock(base: &str, offset: &IntExpr, clock: &ClockDomain) -> String {
+    match clock {
+        ClockDomain::Clock {
+            family: Some(info), ..
+        } => match &info.relation {
+            ClockRelation::Aligned { divisor, .. } => {
+                if let (Some(k), Some(o)) = (divisor.as_i64(), offset.as_i64())
+                    && k > 1
+                    && o % k == 0
+                {
+                    format_timing_offset_i64(base, o / k)
+                } else {
+                    format_timing_offset(base, offset)
+                }
+            }
+            ClockRelation::Gated => format_timing_offset(base, offset),
+        },
+        _ => format_timing_offset(base, offset),
     }
 }
 
@@ -493,13 +645,7 @@ impl TimingVal {
 /// omitting `+ 0` and rendering negative offsets using `-`.
 pub fn format_timing_offset(base: &str, offset: &IntExpr) -> String {
     if let Some(n) = offset.as_i64() {
-        if n == 0 {
-            return base.to_string();
-        }
-        if n < 0 {
-            return format!("{base} - {}", n.unsigned_abs());
-        }
-        return format!("{base} + {n}");
+        return format_timing_offset_i64(base, n);
     }
     let rendered = offset.to_string();
     if let Some(rest) = rendered.strip_prefix('-') {

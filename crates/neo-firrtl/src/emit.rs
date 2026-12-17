@@ -51,7 +51,7 @@ pub fn emit_firrtl(design: &IrDesign, opts: &FirrtlOptions) -> Result<String, Fi
         .any(|m| !matches!(m.implementation, neo_ir::Implementation::Rtl))
     {
         return Err(FirrtlError::InvalidIr(
-            "external and memory modules require SystemVerilog output".into(),
+            "external, memory, and clock-mode gate modules require SystemVerilog output".into(),
         ));
     }
     if design.modules.iter().any(|m| !m.properties.is_empty()) {

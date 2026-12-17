@@ -443,6 +443,35 @@ impl<'a> Flattener<'a> {
             }
         }
 
+        // Reject unsupported reachable implementations (ClockGate / External) before flattening
+        // sequence blocks on derived clock wires that intentionally lack a root ClockId.
+        let mut reach_seen = HashSet::new();
+        let mut reach_queue = vec![top_id];
+        while let Some(mid) = reach_queue.pop() {
+            if !reach_seen.insert(mid) {
+                continue;
+            }
+            if let Some(m) = self.module_map.get(&mid) {
+                match m.implementation {
+                    Implementation::ClockGate => {
+                        return Err(SimError::new(
+                            "clock-mode derived clocks (`neo_clock_gate`) require enable mode for native simulation; elaborate with `--clock-mode enable`",
+                        ));
+                    }
+                    Implementation::External => {
+                        return Err(SimError::new(format!(
+                            "external module `{}` has no native simulation model",
+                            m.name
+                        )));
+                    }
+                    _ => {}
+                }
+                for inst in &m.instances {
+                    reach_queue.push(inst.module);
+                }
+            }
+        }
+
         // Flatten top module body recursively while preserving the module hierarchy tree.
         let mut top_triggers: HashMap<u32, FlatTiming> = HashMap::new();
         let hierarchy = self.flatten_module_body(
@@ -772,6 +801,11 @@ impl<'a> Flattener<'a> {
                     "external module `{}` has no native simulation model",
                     m.name
                 )));
+            }
+            Implementation::ClockGate => {
+                return Err(SimError::new(
+                    "clock-mode derived clocks (`neo_clock_gate`) require enable mode for native simulation; elaborate with `--clock-mode enable`",
+                ));
             }
             Implementation::Memory {
                 clock: clk,

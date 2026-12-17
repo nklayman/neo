@@ -132,11 +132,53 @@ module Stallable(clk: Clock(reset: sync)) {
 }
 ```
 
-Neo generates gated clocks in **enable mode** (updating registers under `if (en)` on the root clock, with an extra `<clock>_en` port on specialized submodules—no gated clock trees or latches), and keeps resets ungated so resetting `Stallable` still clears or initializes `p` even when `stall` is high.
+Neo defaults to **enable mode** (`--clock-mode enable`), updating registers under `if (en)` on the root clock with an extra `<clock>_en` port on specialized submodules (no gated clock trees or latches). When targeting ASIC flow tools that expect real derived clock wires, pass `--clock-mode clock` to `neo build` or `neo test` to emit `neo_clock_gate(clk, en, gclk)` cells instead, with synchronous resets ORed into the gate enable (`en | rst`) so resets still fire when the gate is off.
+
+## Divided Clocks and Module Clock Outputs
+
+`clk.divide(k)` and `clk.divide(k, phase: p)` derive a clock ticking every `k`-th edge of `clk` at phase `p` (`0 <= p < k`), remaining in `clk`'s synchronous clock family:
+
+```neo
+module Downsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(4) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) = 0#8;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+```
+
+Use `t.on(other_clock)` to project a `SingleCycle` timing onto another clock in the same family. Neo's Z3 checker proves that every instant a slower clock captures from a faster clock falls on an edge of the destination clock, or reports `unaligned_clock_crossing`. Chained `.divide(...)` calls compose lazily into one divider counter when lowered in enable mode.
+
+Modules can also expose clocks as outputs:
+
+```neo
+module ClockDiv(clk_in: Clock) {
+  output clk_out: Clock = clk_in.divide(4);
+} {}
+
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2);
+} {
+  external(clk_in, clk_out);
+}
+
+module Osc() {
+  output clk_out: Clock;
+} {
+  external(clk_out);
+}
+```
+
+- An RTL `output clk_out: Clock = <clock>;` exports an enable passthrough (`<clk_out>_en`) in enable mode, or a real clock output via `neo_clock_gate` under `--clock-mode clock`.
+- An `external(...)` module's `output clk_out: Clock(family: clk_in, divide: k);` declares a trusted PLL relationship in `clk_in`'s family (stretching 1-cycle synchronous resets across `k` cycles of `clk_in` so `clk_out` always captures a reset edge).
+- A bare `output clk_out: Clock;` inside an `external(...)` module starts an unrelated clock family with `hasReset == false`.
 
 ## Crossing Clock Domains (`Synchronize`)
 
-To move a 1-bit control or handshake signal safely from `clk_a` to `clk_b`, wrap it in `Synchronize`:
+To move a 1-bit control or handshake signal safely from `clk_a` to `clk_b` (or from an undeclared `osc.clk_out`), wrap it in `Synchronize`:
 
 ```neo
 @top
@@ -157,6 +199,6 @@ module Bridge(clk_a: Clock(reset: async), clk_b: Clock) {
 
 ## Attaching Resets Across Domains (`withResetFrom`)
 
-When a secondary clock enters a `@top` module without its own reset pin, `clk_b.withResetFrom(clk_a)` generates a 2-stage asynchronous-assert, synchronous-release reset synchronizer on `clk_b` driven by `clk_a`'s reset (like `clk_b_r` above). Registers and child modules on `clk_b_r` interoperate freely with signals on `clk_b`, while gaining a valid synchronized reset.
+When a secondary clock (or an undeclared external clock output such as `osc.clk_out`) enters without its own reset, `clk_b.withResetFrom(clk_a)` generates a 2-stage asynchronous-assert, synchronous-release reset synchronizer on `clk_b` driven by `clk_a`'s reset (like `clk_b_r` above). Registers and child modules on `clk_b_r` interoperate freely with signals on `clk_b`, while gaining a valid synchronized reset. Divided family clocks (`clk.divide(...)`) and trusted external PLLs inherit `hasReset` from their source clock automatically.
 
 For exact subtyping rules (`Constant <= SingleCycle <= Dynamic`), `Synchronize`, generated clock port naming, and gated-clock crossing rules, see the [Timing & Clock Domains Reference](/language-reference/timing) and [Registers & Resets Reference](/language-reference/registers-and-resets).

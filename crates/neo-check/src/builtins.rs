@@ -55,6 +55,12 @@ impl Checker<'_> {
             BuiltinKind::Reg => self.builtin_reg(args, call_span, scope),
             BuiltinKind::Synchronize => self.builtin_synchronize(args, call_span, scope),
             BuiltinKind::Connect => self.builtin_connect(args, call_span, scope),
+            BuiltinKind::ClockDivide { clock } => {
+                self.builtin_clock_divide(&clock, args, call_span, scope)
+            }
+            BuiltinKind::TimingOn { timing } => {
+                self.builtin_timing_on(&timing, args, call_span, scope)
+            }
             BuiltinKind::ClockGate { clock } => {
                 self.builtin_clock_gate(&clock, args, call_span, scope)
             }
@@ -358,11 +364,177 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         };
         let trigger = self.fresh_trigger();
+        if let Some(sched) = clock.aligned_schedule(&self.ctx) {
+            self.trigger_schedules.insert(trigger, sched);
+        }
         MetaVal::Timing(TimingVal::SingleCycle {
             trigger,
             offset: self.ctx.int_val(0),
             clock,
         })
+    }
+
+    /// `c.divide(k[, phase: p])`: derives an aligned divided clock ticking on root cycles
+    /// `n mod k == p`, with `k >= 1` and `0 <= p < k` (§4.2 of the clocks spec).
+    fn builtin_clock_divide(
+        &mut self,
+        clock: &ClockDomain,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if args.is_empty() {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`divide` expects a positive divisor `k`, optionally with `phase: p`: `clk.divide(k)` or `clk.divide(k, phase: p)`.",
+            );
+            return MetaVal::Invalid;
+        }
+        let mut phase_expr: Option<&Expr> = None;
+        for a in &args[1..] {
+            match a {
+                Expr::NamedArg { name, value, .. }
+                    if name.name == "phase" && phase_expr.is_none() =>
+                {
+                    phase_expr = Some(value);
+                }
+                other => {
+                    self.emit_error(
+                        "invalid_divide_argument",
+                        other.span(),
+                        "`divide` takes a divisor `k` and optionally `phase: p`.",
+                    );
+                }
+            }
+        }
+        let Some(k) = self.expect_uint_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let one = self.ctx.int_val(1);
+        let zero = self.ctx.int_val(0);
+        if !self.require_valid(
+            &k.ge(&one),
+            args[0].span(),
+            "argument_invariant_error",
+            || format!("`divide` requires a positive divisor (`>= 1`), got `{k}`."),
+        ) {
+            return MetaVal::Invalid;
+        }
+        let phase = match phase_expr {
+            None => zero,
+            Some(pe) => {
+                let Some(p) = self.expect_uint_arg(pe, scope) else {
+                    return MetaVal::Invalid;
+                };
+                if !self.require_valid(
+                    &p.ge(&zero).and(&p.lt(&k)),
+                    pe.span(),
+                    "argument_invariant_error",
+                    || format!("`divide` phase must satisfy `0 <= phase < {k}`, got `{p}`."),
+                ) {
+                    return MetaVal::Invalid;
+                }
+                p
+            }
+        };
+        MetaVal::Clock(self.divided_clock(clock, k, phase))
+    }
+
+    /// `t.on(c2)`: views the instant `t` on aligned clock `c2` in the same family when Z3 proves
+    /// every tick of `t` falls on an edge of `c2` (§4.3 of the clocks spec).
+    fn builtin_timing_on(
+        &mut self,
+        timing: &TimingVal,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(dst_clk) = self.expect_clock_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        if matches!(dst_clk, ClockDomain::Any) {
+            return MetaVal::Timing(TimingVal::Invalid);
+        }
+        match timing {
+            TimingVal::Invalid => MetaVal::Timing(TimingVal::Invalid),
+            TimingVal::Constant => MetaVal::Timing(TimingVal::Constant),
+            TimingVal::Dynamic { clock: src_clk } => {
+                if ClockDomain::in_same_aligned_family(src_clk, &dst_clk) {
+                    MetaVal::Timing(TimingVal::Dynamic { clock: dst_clk })
+                } else {
+                    self.emit_error(
+                        "clock_domain_mismatch",
+                        call_span,
+                        format!(
+                            "Cannot view timing in {} on {}: `.on` requires aligned clocks in the same family.",
+                            src_clk.describe_domain(),
+                            dst_clk.describe_clock()
+                        ),
+                    );
+                    MetaVal::Timing(TimingVal::Invalid)
+                }
+            }
+            TimingVal::SingleCycle {
+                trigger,
+                offset,
+                clock: src_clk,
+            } => {
+                if ClockDomain::compatible(src_clk, &dst_clk) {
+                    return MetaVal::Timing(TimingVal::SingleCycle {
+                        trigger: *trigger,
+                        offset: offset.clone(),
+                        clock: dst_clk,
+                    });
+                }
+                if !ClockDomain::same_aligned_family(src_clk, &dst_clk) {
+                    self.emit_error(
+                        "clock_domain_mismatch",
+                        call_span,
+                        format!(
+                            "Cannot view timing in {} on {}: `.on` requires aligned clocks in the same family.",
+                            src_clk.describe_domain(),
+                            dst_clk.describe_clock()
+                        ),
+                    );
+                    return MetaVal::Timing(TimingVal::Invalid);
+                }
+                match self.check_instant_on_clock(*trigger, offset, &dst_clk) {
+                    Validity::Valid => MetaVal::Timing(TimingVal::SingleCycle {
+                        trigger: *trigger,
+                        offset: offset.clone(),
+                        clock: dst_clk,
+                    }),
+                    Validity::Invalid => {
+                        let t_s = self.format_timing(timing);
+                        self.emit_error(
+                            "unaligned_clock_crossing",
+                            call_span,
+                            format!(
+                                "Timing `{t_s}` is not proven to fall on an edge of {}.",
+                                dst_clk.describe_clock()
+                            ),
+                        );
+                        MetaVal::Timing(TimingVal::Invalid)
+                    }
+                    Validity::Unknown => {
+                        let t_s = self.format_timing(timing);
+                        self.emit_error(
+                            "solver_unknown",
+                            call_span,
+                            format!(
+                                "Z3 solver could not decide whether timing `{t_s}` falls on an edge of {}.",
+                                dst_clk.describe_clock()
+                            ),
+                        );
+                        MetaVal::Timing(TimingVal::Invalid)
+                    }
+                }
+            }
+        }
     }
 
     fn builtin_dynamic(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
@@ -735,7 +907,7 @@ impl Checker<'_> {
             is_union: crate::regs::ty_can_carry_tag(&val.ty),
         });
         let timing = match cycles {
-            Some(n) => val.timing.add_cycles(&n),
+            Some(n) => val.timing.add_cycles(&n, &self.ctx),
             None => TimingVal::Invalid,
         };
         MetaVal::LogicVal(LogicValInfo::rvalue(val.ty, timing))

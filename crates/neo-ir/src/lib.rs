@@ -72,14 +72,14 @@ pub fn design_module_names(design: &IrDesign) -> HashMap<ModuleId, String> {
     let mut used: HashSet<_> = design
         .modules
         .iter()
-        .filter(|m| matches!(m.implementation, Implementation::External))
+        .filter(|m| matches!(m.implementation, Implementation::External | Implementation::ClockGate))
         .map(|m| sanitize_ident(&m.source_name))
         .collect();
     design
         .modules
         .iter()
         .map(|m| {
-            if matches!(m.implementation, Implementation::External) {
+            if matches!(m.implementation, Implementation::External | Implementation::ClockGate) {
                 return (m.id, sanitize_ident(&m.source_name));
             }
             let base = sanitize_ident(&m.name);

@@ -2068,3 +2068,315 @@ int main() {
     );
     assert!(out_sync.contains("OK SyncCrossEquiv"), "{out_sync}");
 }
+
+#[test]
+fn equiv_divided_clocks_and_aligned_crossings_against_verilator() {
+    let src = r#"
+module Downsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) = 0#8;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+
+module Upsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts): Int(8);
+  output reg y(ts.on(fast) + 1): Int(8) = 0#8;
+  output comb_out(ts.on(fast)): Int(8);
+} {
+  seq fast {
+    y = x;
+  }
+  assign comb_out = x;
+}
+
+module DivRam(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(2), 1);
+  output rdata(Dynamic(clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(clk)): Array(Bits(2), 1);
+  input wdata(Dynamic(clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(clk)): Array(Bits(1), 1);
+} {
+  memory(clk, 4, true, 0);
+}
+
+@top
+module DivEquiv(fast: Clock(reset: sync)) {
+  let slow = fast.divide(2);
+  let ts = Timing(slow);
+  input en(Dynamic(fast)): Bits(1);
+  input x(Dynamic(fast)): Int(8);
+  input x_s(ts.on(fast)): Int(8);
+  input addr(Dynamic(fast)): Bits(2);
+  input wen(Dynamic(fast)): Bits(1);
+  output out_down(Dynamic(fast)): Int(8);
+  output out_up_reg(Dynamic(fast)): Int(8);
+  output out_up_comb(Dynamic(fast)): Int(8);
+  output out_p1(Dynamic(fast)): Int(8);
+  output out_m3(Dynamic(fast)): Int(8);
+  output out_c4(Dynamic(fast)): Int(8);
+  output out_d4_p2(Dynamic(fast)): Int(8);
+  output out_dg(Dynamic(fast)): Int(8);
+  output out_gd(Dynamic(fast)): Int(8);
+  output out_reg(Dynamic(fast)): Int(8);
+  output out_ram(Dynamic(fast)): Bits(8);
+} {
+  mod down = Downsample(ts, fast);
+  assign down.x = x_s;
+
+  mod up = Upsample(ts + 1, fast);
+  assign up.x = down.y;
+
+  let d2_p1 = fast.divide(2, phase: 1);
+  reg r_p1(Dynamic(d2_p1)): Int(8) = 0#8;
+  seq d2_p1 { r_p1 = x; }
+
+  let m3 = fast.divide(3, phase: 1);
+  reg r_m3(Dynamic(m3)): Int(8) = 0#8;
+  seq m3 {
+    assert(r_m3 == r_m3, "m3 tautology");
+    r_m3 = x + 3#8;
+  }
+
+  let c4 = slow.divide(2);
+  reg r_c4(Dynamic(c4)): Int(8) = 0#8;
+  seq c4 { r_c4 = x; }
+
+  let d4_p2 = fast.divide(4, phase: 2);
+  reg r_d4_p2(Dynamic(d4_p2)): Int(8) = 0#8;
+  seq d4_p2 { r_d4_p2 = r_d4_p2 + 1#8; }
+
+  let dg = slow.gate(en);
+  let gd = fast.gate(en).divide(2);
+  reg r_dg(Dynamic(dg)): Int(8) = 0#8;
+  reg r_gd(Dynamic(gd)): Int(8) = 0#8;
+  seq dg { r_dg = x; }
+  seq gd { r_gd = x; }
+
+  logic slow_in(ts): Int(8) = x_s;
+  assign out_reg = Reg(slow_in, reset: 0#8);
+
+  mod ram = DivRam(slow);
+  comb {
+    ram.raddr[0] = addr;
+    ram.waddr[0] = addr;
+    ram.wdata[0] = x.castTo(Bits(8));
+    ram.wmask[0] = wen;
+  }
+
+  assign {
+    out_down = down.y;
+    out_up_reg = up.y;
+    out_up_comb = up.comb_out;
+    out_p1 = r_p1;
+    out_m3 = r_m3;
+    out_c4 = r_c4;
+    out_d4_p2 = r_d4_p2;
+    out_dg = r_dg;
+    out_gd = r_gd;
+    out_ram = ram.rdata[0];
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, _report) = compile_source(src);
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VDivEquiv.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+static bool outputs_match(const VDivEquiv& v, const FusedSim& f, const RefSim& r) {
+  return f.out_down == v.out_down && r.out_down == v.out_down
+      && f.out_up_reg == v.out_up_reg && r.out_up_reg == v.out_up_reg
+      && f.out_up_comb == v.out_up_comb && r.out_up_comb == v.out_up_comb
+      && f.out_p1 == v.out_p1 && r.out_p1 == v.out_p1
+      && f.out_m3 == v.out_m3 && r.out_m3 == v.out_m3
+      && f.out_c4 == v.out_c4 && r.out_c4 == v.out_c4
+      && f.out_d4_p2 == v.out_d4_p2 && r.out_d4_p2 == v.out_d4_p2
+      && f.out_dg == v.out_dg && r.out_dg == v.out_dg
+      && f.out_gd == v.out_gd && r.out_gd == v.out_gd
+      && f.out_reg == v.out_reg && r.out_reg == v.out_reg
+      && f.out_ram == v.out_ram && r.out_ram == v.out_ram;
+}
+
+int main() {
+  VDivEquiv v;
+  FusedSim f;
+  RefSim r;
+  f.neo_capture_assertions = true;
+  r.neo_capture_assertions = true;
+
+  auto drive = [&](uint8_t rst, uint8_t en, int8_t x, int8_t x_s, uint8_t addr, uint8_t wen) {
+    uint8_t ux = static_cast<uint8_t>(x);
+    uint8_t uxs = static_cast<uint8_t>(x_s);
+    v.fast_rst = rst; v.en = en; v.x = ux; v.x_s = uxs; v.addr = addr; v.wen = wen;
+    f.fast_rst = rst; f.en = en; f.x = ux; f.x_s = uxs; f.addr = addr; f.wen = wen;
+    r.fast_rst = rst; r.en = en; r.x = ux; r.x_s = uxs; r.addr = addr; r.wen = wen;
+  };
+  auto step = [&]() {
+    v.fast = 0; v.eval(); v.fast = 1; v.eval(); v.fast = 0; v.eval();
+    f.step_fast_checked();
+    r.step_fast_checked();
+  };
+
+  v.fast = 0;
+  drive(1, 0, 0, 0, 0, 0);
+  v.eval();
+  step();
+
+  uint64_t rng = 0x123456789abcdef0ULL;
+  for (size_t i = 0; i < 12000; ++i) {
+    uint64_t w = xorshift(rng);
+    uint8_t rst = (i % 257 == 100 || i % 257 == 101) ? 1 : 0;
+    size_t seg = (i / 256) % 4;
+    uint8_t en = (seg == 0) ? 1 : (seg == 1) ? ((w >> 1) & 1) : (seg == 2) ? ((w % 5) == 0) : ((i % 3) != 0);
+    int8_t x = static_cast<int8_t>((w >> 8) & 0xff);
+    int8_t x_s = static_cast<int8_t>((w >> 16) & 0xff);
+    uint8_t addr = (w >> 2) & 3;
+    uint8_t wen = (w >> 4) & 1;
+
+    drive(rst, en, x, x_s, addr, wen);
+    step();
+    v.eval(); f.eval_comb(); r.eval_comb();
+    if (!outputs_match(v, f, r)) {
+      std::fprintf(stderr,
+        "div equiv mismatch at cycle %zu:\n"
+        "  down=(%lld,%lld,%lld) up_r=(%lld,%lld,%lld) up_c=(%lld,%lld,%lld)\n"
+        "  p1=(%lld,%lld,%lld) m3=(%lld,%lld,%lld) c4=(%lld,%lld,%lld) d4p2=(%lld,%lld,%lld)\n"
+        "  dg=(%lld,%lld,%lld) gd=(%lld,%lld,%lld) reg=(%lld,%lld,%lld) ram=(%lld,%lld,%lld)\n",
+        i,
+        (long long)v.out_down, (long long)f.out_down, (long long)r.out_down,
+        (long long)v.out_up_reg, (long long)f.out_up_reg, (long long)r.out_up_reg,
+        (long long)v.out_up_comb, (long long)f.out_up_comb, (long long)r.out_up_comb,
+        (long long)v.out_p1, (long long)f.out_p1, (long long)r.out_p1,
+        (long long)v.out_m3, (long long)f.out_m3, (long long)r.out_m3,
+        (long long)v.out_c4, (long long)f.out_c4, (long long)r.out_c4,
+        (long long)v.out_d4_p2, (long long)f.out_d4_p2, (long long)r.out_d4_p2,
+        (long long)v.out_dg, (long long)f.out_dg, (long long)r.out_dg,
+        (long long)v.out_gd, (long long)f.out_gd, (long long)r.out_gd,
+        (long long)v.out_reg, (long long)f.out_reg, (long long)r.out_reg,
+        (long long)v.out_ram, (long long)f.out_ram, (long long)r.out_ram);
+      return 1;
+    }
+    if (f.neo_assertion_failure || r.neo_assertion_failure) {
+      std::fprintf(stderr, "unexpected assertion failure at cycle %zu: %s\n",
+                   i, f.neo_assertion_failure ? f.neo_assertion_failure : r.neo_assertion_failure);
+      return 1;
+    }
+  }
+  std::printf("OK DivEquiv (12000 cycles)\n");
+  return 0;
+}
+"#;
+    let out = run_verilator_compare("div_equiv", "DivEquiv", &sv, &fused_hpp, &ref_hpp, harness);
+    assert!(out.contains("OK DivEquiv"), "{out}");
+}
+
+#[test]
+fn equiv_module_clock_outputs_against_verilator() {
+    let src = r#"
+module ClockDiv(clk_in: Clock) {
+  output clk4: Clock = clk_in.divide(4);
+  output clk4_p2: Clock = clk_in.divide(4, phase: 2);
+  output reg tick_cnt(Dynamic(clk4)): Int(8) = 0#8;
+} {
+  seq clk4 { tick_cnt = tick_cnt + 1#8; }
+}
+
+@top
+module ModClockOutEquiv(fast: Clock(reset: sync)) {
+  let t4 = Timing(fast.divide(4));
+  input x(Dynamic(fast)): Int(8);
+  input x_s(t4.on(fast)): Int(8);
+  output out_cap4(Dynamic(fast)): Int(8);
+  output out_p2(Dynamic(fast)): Int(8);
+  output out_cnt(Dynamic(fast)): Int(8);
+} {
+  mod div = ClockDiv(fast);
+  reg cap4(t4 + 1): Int(8) = 0#8;
+  seq div.clk4 { cap4 = x_s; }
+
+  reg rp2(Dynamic(div.clk4_p2)): Int(8) = 0#8;
+  seq div.clk4_p2 { rp2 = x ^ 0x3c#8; }
+
+  assign {
+    out_cap4 = cap4;
+    out_p2 = rp2;
+    out_cnt = div.tick_cnt;
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, _report) = compile_source(src);
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VModClockOutEquiv.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+int main() {
+  VModClockOutEquiv v;
+  FusedSim f;
+  RefSim r;
+  f.neo_capture_assertions = true;
+  r.neo_capture_assertions = true;
+
+  auto drive = [&](uint8_t rst, uint8_t x, uint8_t x_s) {
+    v.fast_rst = rst; v.x = x; v.x_s = x_s;
+    f.fast_rst = rst; f.x = x; f.x_s = x_s;
+    r.fast_rst = rst; r.x = x; r.x_s = x_s;
+  };
+  auto step = [&]() {
+    v.fast = 0; v.eval(); v.fast = 1; v.eval(); v.fast = 0; v.eval();
+    f.step_fast_checked();
+    r.step_fast_checked();
+  };
+
+  v.fast = 0;
+  drive(1, 0, 0);
+  v.eval();
+  step();
+
+  uint64_t rng = 0xfeedfacecafebeefULL;
+  for (size_t i = 0; i < 4000; ++i) {
+    uint64_t w = xorshift(rng);
+    uint8_t rst = (i % 199 == 50) ? 1 : 0;
+    uint8_t x = static_cast<uint8_t>(w & 0xff);
+    uint8_t x_s = static_cast<uint8_t>((w >> 8) & 0xff);
+    drive(rst, x, x_s);
+    step();
+    v.eval(); f.eval_comb(); r.eval_comb();
+    if (f.out_cap4 != v.out_cap4 || r.out_cap4 != v.out_cap4 ||
+        f.out_p2 != v.out_p2 || r.out_p2 != v.out_p2 ||
+        f.out_cnt != v.out_cnt || r.out_cnt != v.out_cnt) {
+      std::fprintf(stderr, "mismatch at %zu\n", i);
+      return 1;
+    }
+  }
+  std::printf("OK ModClockOutEquiv (4000 cycles)\n");
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "mod_clock_outs",
+        "ModClockOutEquiv",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK ModClockOutEquiv"), "{out}");
+}

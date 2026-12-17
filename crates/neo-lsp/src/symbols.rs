@@ -121,6 +121,13 @@ fn item_detail_and_children(item: &TopLevelItem) -> (Option<String>, Vec<ChildSy
                         *span,
                         name.span,
                     ),
+                    ModuleIo::ClockOutput { name, span, .. } => push(
+                        &name.name,
+                        Some("output Clock".into()),
+                        SymbolKind::PROPERTY,
+                        *span,
+                        name.span,
+                    ),
                 }
             }
             for stmt in &m.body.stmts {

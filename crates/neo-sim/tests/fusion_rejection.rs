@@ -736,3 +736,43 @@ fn independent_assertion_keeps_annotated_pipeline_fused_and_checks_each_lane() {
         BatchStrategy::ClosedLoopSuperStep { k_min: 2 }
     );
 }
+
+#[test]
+fn native_sim_rejects_clock_mode_clock_gate_designs() {
+    let source = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Bits(8);
+  output out(Dynamic(clk)): Bits(8);
+} {
+  let c2 = clk.divide(2);
+  reg q(Dynamic(c2)): Bits(8) = 0#8;
+  seq c2 { q = x; }
+  assign out = q;
+}
+"#;
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", source);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program");
+    let checked = check_program(&prog);
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let res = neo_elab::elaborate_with_options(
+        &prog,
+        &checked,
+        None,
+        neo_elab::ElabOptions {
+            clock_mode: neo_elab::ClockMode::Clock,
+        },
+    );
+    let design = res.design.expect("ClockMode::Clock design");
+    let err = flatten_design(&design).unwrap_err();
+    assert!(
+        err.to_string().contains("--clock-mode enable"),
+        "expected enable mode error guidance, got: {err}"
+    );
+}

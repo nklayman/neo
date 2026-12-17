@@ -609,8 +609,9 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                let is_clock_port_collision = matches!(io, ModuleIo::Port { .. })
-                    && clock_port_names.contains_key(&io_ident.name);
+                let is_clock_port_collision =
+                    matches!(io, ModuleIo::Port { .. } | ModuleIo::ClockOutput { .. })
+                        && clock_port_names.contains_key(&io_ident.name);
                 if !is_clock_port_collision
                     && let Some(prev) = mod_scope.get_local(&io_ident.name)
                     && let Some(prev_span) = prev.def_span
@@ -632,6 +633,55 @@ impl Checker<'_> {
 
                 match io {
                     ModuleIo::Let { .. } => unreachable!(),
+                    ModuleIo::ClockOutput {
+                        name,
+                        ty_args,
+                        expr,
+                        ..
+                    } => {
+                        let is_external = matches!(decl.implementation(), Some(("external", _)));
+                        if let Some(origin) = clock_port_names.get(&name.name) {
+                            this.emit_error(
+                                "clock_port_collision",
+                                name.span,
+                                format!(
+                                    "Clock output `{}` collides with {origin} on module `{}`; rename the port or the parameter.",
+                                    name.name, decl.name.name
+                                ),
+                            );
+                        }
+                        if let Some((prev_span, prev_origin)) = seen_flat_ports.get(&name.name) {
+                            this.diagnostics.push(
+                                Diagnostic::error(
+                                    "duplicate_port_name",
+                                    name.span,
+                                    format!(
+                                        "Clock output `{}` collides with flattened {prev_origin} on module `{}`.",
+                                        name.name, decl.name.name
+                                    ),
+                                )
+                                .with_related(*prev_span, format!("first declared as {prev_origin} here")),
+                            );
+                        } else {
+                            seen_flat_ports.insert(
+                                name.name.clone(),
+                                (name.span, format!("clock output `{}`", name.name)),
+                            );
+                        }
+                        let clk = this.resolve_clock_output(
+                            name,
+                            ty_args,
+                            expr.as_ref(),
+                            is_external,
+                            &mod_scope,
+                            &name.name,
+                        );
+                        let meta_val = MetaVal::Clock(clk);
+                        this.record_meta_val_hover(name.span, &name.name, &meta_val);
+                        this.record_dot_target(name.span, &meta_val);
+                        io_summaries.push(format!("output {}: Clock", name.name));
+                        mod_scope.insert(name.name.clone(), meta_val, Some(name.span));
+                    }
                     ModuleIo::Port {
                         is_output,
                         name,
@@ -968,6 +1018,9 @@ impl Checker<'_> {
                     // Each timing parameter has its own trigger and its own clock (§2.3).
                     let trigger = self.fresh_trigger();
                     self.ids.trigger_names.insert(trigger, param.name.name.clone());
+                    let one = self.ctx.int_val(1);
+                    let zero = self.ctx.int_val(0);
+                    self.trigger_schedules.insert(trigger, (one, zero.clone()));
                     // `@top` timing parameters carry no reset; elsewhere it is symbolic.
                     let clock = self.fresh_clock(
                         format!("{}.clock", param.name.name),
@@ -976,7 +1029,7 @@ impl Checker<'_> {
                     );
                     let tv = TimingVal::SingleCycle {
                         trigger,
-                        offset: self.ctx.int_val(0),
+                        offset: zero,
                         clock,
                     };
                     let timing_str = self.format_timing_hover(&tv);
@@ -1055,42 +1108,67 @@ impl Checker<'_> {
             }
         }
 
-        // Congruence: equal clocks must agree on `hasReset` (so `where b == a && b.hasReset`
-        // propagates to `a`, and contradictory resets on equal clocks are unsatisfiable).
-        let clock_vars: Vec<(&neo_z3::IntExpr, &neo_z3::BoolExpr)> = args
+        // Initialize positive period scales and congruence for all clock parameters, then evaluate
+        // `where` invariants to a fixed point (so chained `where b == a.divide(3), a == fast.divide(2)`
+        // resolves regardless of clause order).
+        let init_scales: Vec<(u32, neo_z3::IntExpr, String)> = args
             .iter()
             .filter_map(|arg| match arg {
-                TypeArg::Clock(ClockDomain::Clock { expr, has_reset, .. }) => Some((expr, has_reset)),
+                TypeArg::Clock(ClockDomain::Clock { id, expr, name, .. }) => {
+                    Some((*id, expr.clone(), name.clone()))
+                }
                 TypeArg::Timing(t) => match t.clock_domain() {
-                    Some(ClockDomain::Clock { expr, has_reset, .. }) => Some((expr, has_reset)),
+                    Some(ClockDomain::Clock { id, expr, name, .. }) => {
+                        Some((*id, expr.clone(), name.clone()))
+                    }
                     _ => None,
                 },
                 _ => None,
             })
             .collect();
-        for (i, &(ea, ha)) in clock_vars.iter().enumerate() {
-            for &(eb, hb) in &clock_vars[i + 1..] {
-                self.solver.assert(&ea.eq(eb).implies(&ha.eq(hb)));
-            }
+        for (id, expr, name) in init_scales {
+            self.ensure_clock_scale(id, &expr, &name);
         }
+        self.assert_clock_congruences(&args);
 
-        // Evaluate and assume `where` invariants inside the current solver scope.
-        for cond_expr in &param_block.invariants {
-            match self.eval_expr(cond_expr, &scope, None) {
-                MetaVal::Bool(b) => {
-                    self.solver.assert(&b);
+        let max_passes = param_block.params.len().max(1);
+        for pass in 0..=max_passes {
+            if pass == 0 {
+                for cond_expr in &param_block.invariants {
+                    match self.eval_expr(cond_expr, &scope, None) {
+                        MetaVal::Bool(b) => {
+                            self.solver.assert(&b);
+                        }
+                        MetaVal::Invalid => {}
+                        other => {
+                            self.emit_error(
+                                "type_mismatch",
+                                cond_expr.span(),
+                                format!(
+                                    "`where` invariant must evaluate to `Bool`, got `{}`.",
+                                    other.kind_name()
+                                ),
+                            );
+                        }
+                    }
                 }
-                MetaVal::Invalid => {}
-                other => {
-                    self.emit_error(
-                        "type_mismatch",
-                        cond_expr.span(),
-                        format!(
-                            "`where` invariant must evaluate to `Bool`, got `{}`.",
-                            other.kind_name()
-                        ),
-                    );
-                }
+            } else {
+                self.with_suppressed_ide_info(|this| {
+                    for cond_expr in &param_block.invariants {
+                        if let MetaVal::Bool(b) = this.eval_expr(cond_expr, &scope, None) {
+                            this.solver.assert(&b);
+                        }
+                    }
+                });
+            }
+
+            self.assert_clock_congruences(&args);
+            if param_block.invariants.is_empty() || self.solver.check() == neo_z3::CheckResult::Unsat
+            {
+                break;
+            }
+            if !self.resolve_param_clock_families(param_block, &mut scope, &mut args) {
+                break;
             }
         }
 
@@ -1111,6 +1189,250 @@ impl Checker<'_> {
         let clock_ports =
             self.canonicalize_param_clocks(param_block, &mut scope, &mut args, satisfiable);
         (scope, args, clock_ports)
+    }
+
+    fn assert_clock_congruences(&self, args: &[TypeArg]) {
+        // Congruence: equal clocks agree on `hasReset` and positive period scale.
+        let mut clock_vars: Vec<(neo_z3::IntExpr, neo_z3::BoolExpr, Option<neo_z3::IntExpr>)> =
+            Vec::new();
+        for arg in args {
+            let clk = match arg {
+                TypeArg::Clock(c) => Some(c),
+                TypeArg::Timing(t) => t.clock_domain(),
+                _ => None,
+            };
+            if let Some(ClockDomain::Clock {
+                id,
+                expr,
+                has_reset,
+                ..
+            }) = clk
+            {
+                let scale = self.mod_ctx.clock_scales.get(id).map(|(_, s)| s.clone());
+                clock_vars.push((expr.clone(), has_reset.clone(), scale));
+            }
+        }
+        for c in &self.mod_ctx.divided_clocks {
+            if let ClockDomain::Clock {
+                id,
+                expr,
+                has_reset,
+                ..
+            } = c
+            {
+                let scale = self.mod_ctx.clock_scales.get(id).map(|(_, s)| s.clone());
+                clock_vars.push((expr.clone(), has_reset.clone(), scale));
+            }
+        }
+        for (i, (ea, ha, sa)) in clock_vars.iter().enumerate() {
+            for (eb, hb, sb) in &clock_vars[i + 1..] {
+                let eq = ea.eq(eb);
+                let mut rhs = ha.eq(hb);
+                if let (Some(sa), Some(sb)) = (sa, sb) {
+                    rhs = rhs.and(&sa.eq(sb));
+                }
+                self.solver.assert(&eq.implies(&rhs));
+            }
+        }
+    }
+
+    /// Resolves parameter clocks constrained to divided clocks (e.g. `where slow == fast.divide(2)`)
+    /// or equal to earlier root parameters, returning `true` if any parameter binding changed so
+    /// chained `where` constraints can re-evaluate against the resolved family root.
+    fn resolve_param_clock_families(
+        &mut self,
+        param_block: &ParamBlock,
+        scope: &mut Scope,
+        args: &mut [TypeArg],
+    ) -> bool {
+        let mut changed = false;
+
+        // First unify parameters proven equal to an earlier parameter without an existing family.
+        for i in 0..args.len() {
+            let clk_i = match &args[i] {
+                TypeArg::Clock(c) => Some(c.clone()),
+                TypeArg::Timing(t) => t.clock_domain().cloned(),
+                _ => None,
+            };
+            let Some(ClockDomain::Clock {
+                id: id_i,
+                expr: expr_i,
+                family: None,
+                ..
+            }) = clk_i
+            else {
+                continue;
+            };
+            for j in 0..i {
+                let clk_j = match &args[j] {
+                    TypeArg::Clock(c) => Some(c.clone()),
+                    TypeArg::Timing(t) => t.clock_domain().cloned(),
+                    _ => None,
+                };
+                let Some(ClockDomain::Clock {
+                    id: id_j,
+                    expr: expr_j,
+                    has_reset: hr_j,
+                    family: fam_j,
+                    reset_source: rs_j,
+                    ..
+                }) = clk_j
+                else {
+                    continue;
+                };
+                if id_i == id_j {
+                    break;
+                }
+                if self.solver.check_validity(&expr_i.eq(&expr_j)) == Validity::Valid {
+                    let pname = param_block.params[i].name.name.clone();
+                    let pspan = param_block.params[i].name.span;
+                    let new_meta = match &mut args[i] {
+                        TypeArg::Clock(c) => {
+                            let cname = match c {
+                                ClockDomain::Clock { name, .. } => name.clone(),
+                                _ => pname.clone(),
+                            };
+                            let updated = ClockDomain::Clock {
+                                id: id_j,
+                                name: cname,
+                                expr: expr_j,
+                                param: Some(pname.clone()),
+                                has_reset: hr_j,
+                                family: fam_j,
+                                reset_source: rs_j,
+                            };
+                            *c = updated.clone();
+                            MetaVal::Clock(updated)
+                        }
+                        TypeArg::Timing(t) => {
+                            let cname = match t.clock_domain() {
+                                Some(ClockDomain::Clock { name, .. }) => name.clone(),
+                                _ => format!("{pname}.clock"),
+                            };
+                            let updated_clk = ClockDomain::Clock {
+                                id: id_j,
+                                name: cname,
+                                expr: expr_j,
+                                param: Some(pname.clone()),
+                                has_reset: hr_j,
+                                family: fam_j,
+                                reset_source: rs_j,
+                            };
+                            let updated_t = t.with_clock(updated_clk.clone());
+                            if let TimingVal::SingleCycle { trigger, .. } = &updated_t
+                                && let Some(sched) = updated_clk.aligned_schedule(&self.ctx)
+                            {
+                                self.trigger_schedules.insert(*trigger, sched);
+                            }
+                            *t = updated_t.clone();
+                            MetaVal::Timing(updated_t)
+                        }
+                        _ => unreachable!(),
+                    };
+                    scope.insert(pname, new_meta, Some(pspan));
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        // Next bind parameter clocks matching a derived clock in `divided_clocks` whose root
+        // is already terminal (not itself proven equal to another divided clock).
+        let div_snapshot = self.mod_ctx.divided_clocks.clone();
+        let root_is_terminal = |root: &ClockDomain| -> bool {
+            let ClockDomain::Clock { expr: rexpr, .. } = root else {
+                return false;
+            };
+            !div_snapshot.iter().any(|d| match d {
+                ClockDomain::Clock { expr: dexpr, .. } => {
+                    self.solver.check_validity(&rexpr.eq(dexpr)) == Validity::Valid
+                }
+                ClockDomain::Any => false,
+            })
+        };
+
+        for (param, arg) in param_block.params.iter().zip(args.iter_mut()) {
+            let pname = &param.name.name;
+            let clk = match arg {
+                TypeArg::Clock(c) => c,
+                TypeArg::Timing(t) => match t.clock_domain() {
+                    Some(c) => c,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let ClockDomain::Clock {
+                id: cur_id,
+                name: cur_name,
+                expr: cur_expr,
+                family: cur_family,
+                ..
+            } = clk
+            else {
+                continue;
+            };
+            if cur_family.is_some() {
+                continue;
+            }
+            let cur_expr = cur_expr.clone();
+            let cur_name = cur_name.clone();
+            let cur_id = *cur_id;
+            let matched = div_snapshot.iter().find(|d| {
+                let ClockDomain::Clock {
+                    id: did,
+                    expr: dexpr,
+                    ..
+                } = d
+                else {
+                    return false;
+                };
+                *did != cur_id
+                    && root_is_terminal(d.family_root())
+                    && self.solver.check_validity(&cur_expr.eq(dexpr)) == Validity::Valid
+            });
+            if let Some(ClockDomain::Clock {
+                id: did,
+                expr: dexpr,
+                has_reset: dhr,
+                family: dfam,
+                reset_source: drs,
+                ..
+            }) = matched
+            {
+                let updated_clk = ClockDomain::Clock {
+                    id: *did,
+                    name: cur_name,
+                    expr: dexpr.clone(),
+                    param: Some(pname.clone()),
+                    has_reset: dhr.clone(),
+                    family: dfam.clone(),
+                    reset_source: *drs,
+                };
+                let new_meta = match arg {
+                    TypeArg::Clock(_) => {
+                        *arg = TypeArg::Clock(updated_clk);
+                        MetaVal::Clock(match arg {
+                            TypeArg::Clock(c) => c.clone(),
+                            _ => unreachable!(),
+                        })
+                    }
+                    TypeArg::Timing(t) => {
+                        let updated_t = t.with_clock(updated_clk.clone());
+                        if let TimingVal::SingleCycle { trigger, .. } = &updated_t
+                            && let Some(sched) = updated_clk.aligned_schedule(&self.ctx)
+                        {
+                            self.trigger_schedules.insert(*trigger, sched);
+                        }
+                        *arg = TypeArg::Timing(updated_t.clone());
+                        MetaVal::Timing(updated_t)
+                    }
+                    _ => unreachable!(),
+                };
+                scope.insert(pname.clone(), new_meta, Some(param.name.span));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Merges parameter clocks that the `where` clauses prove equal
@@ -1163,7 +1485,12 @@ impl Checker<'_> {
                             MetaVal::Clock(canon_clock)
                         }
                         TypeArg::Timing(t) => {
-                            let t2 = t.with_clock(canon_clock);
+                            let t2 = t.with_clock(canon_clock.clone());
+                            if let TimingVal::SingleCycle { trigger, .. } = &t2
+                                && let Some(sched) = canon_clock.aligned_schedule(&self.ctx)
+                            {
+                                self.trigger_schedules.insert(*trigger, sched);
+                            }
                             *arg = TypeArg::Timing(t2.clone());
                             MetaVal::Timing(t2)
                         }
@@ -1825,8 +2152,11 @@ impl Checker<'_> {
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mod_inst_id = this.fresh_inst_id();
+            let is_external = matches!(decl.implementation(), Some(("external", _)));
             let mut ports = HashMap::new();
             let mut port_order = Vec::new();
+            let mut clock_outputs = HashMap::new();
+            let mut clock_output_order = Vec::new();
             let mut interfaces = HashMap::new();
             let mut interface_order = Vec::new();
 
@@ -1836,6 +2166,24 @@ impl Checker<'_> {
                     ModuleIo::Let { name, expr, .. } => {
                         let val = this.eval_expr(expr, &io_scope, None);
                         io_scope.insert(name.name.clone(), val, Some(name.span));
+                    }
+                    ModuleIo::ClockOutput {
+                        name,
+                        ty_args,
+                        expr,
+                        ..
+                    } => {
+                        let clk = this.resolve_clock_output(
+                            name,
+                            ty_args,
+                            expr.as_ref(),
+                            is_external,
+                            &io_scope,
+                            &format!("{}.{}", decl.name.name, name.name),
+                        );
+                        clock_output_order.push(name.name.clone());
+                        clock_outputs.insert(name.name.clone(), (clk.clone(), name.span));
+                        io_scope.insert(name.name.clone(), MetaVal::Clock(clk), Some(name.span));
                     }
                     ModuleIo::Port {
                         is_output,
@@ -1909,6 +2257,8 @@ impl Checker<'_> {
                 inst_name: decl.name.name.clone(),
                 ports,
                 port_order,
+                clock_outputs,
+                clock_output_order,
                 interfaces,
                 interface_order,
                 def_span: call_span,
@@ -2064,6 +2414,31 @@ impl Checker<'_> {
                 match self.eval_expr(expr, scope, None) {
                     MetaVal::ModuleInst(mut inst) => {
                         inst.inst_name = name.name.clone();
+                        let mut fresh_names: HashMap<u32, String> = HashMap::new();
+                        for (cname, (clk, _)) in &mut inst.clock_outputs {
+                            if let ClockDomain::Clock {
+                                id,
+                                name: clk_name,
+                                family: None,
+                                param: None,
+                                ..
+                            } = clk
+                            {
+                                let renamed = format!("{}.{}", name.name, cname);
+                                *clk_name = renamed.clone();
+                                fresh_names.insert(*id, renamed);
+                            }
+                        }
+                        if !fresh_names.is_empty() {
+                            for port in inst.ports.values_mut() {
+                                rename_fresh_timing_clock(&mut port.timing, &fresh_names);
+                            }
+                            for intf in inst.interfaces.values_mut() {
+                                for field in intf.fields.values_mut() {
+                                    rename_fresh_timing_clock(&mut field.timing, &fresh_names);
+                                }
+                            }
+                        }
                         for intf in inst.interfaces.values_mut() {
                             intf.inst_name = format!("{}.{}", name.name, intf.inst_name);
                         }
@@ -4129,8 +4504,7 @@ impl Checker<'_> {
                     }
 
                     let effective_src = if mode == LogicMode::Seq && !rec.target_is_seq_local {
-                        let one = self.ctx.int_val(1);
-                        source_timing.add_cycles(&one)
+                        self.capture_seq_timing(&target_timing, &source_timing, *span)
                     } else {
                         source_timing
                     };
@@ -4139,8 +4513,7 @@ impl Checker<'_> {
                     for (gt, gs) in &guards {
                         let effective_guard = if mode == LogicMode::Seq && !rec.target_is_seq_local
                         {
-                            let one = self.ctx.int_val(1);
-                            gt.add_cycles(&one)
+                            self.capture_seq_timing(&target_timing, gt, *gs)
                         } else {
                             gt.clone()
                         };
@@ -4178,7 +4551,7 @@ impl Checker<'_> {
                             };
                             if !captured_ext {
                                 let effective_src_timing =
-                                    self.effective_source_timing(&out.timing, mode, target);
+                                    self.effective_source_timing(&out.timing, mode, target, *span);
                                 self.check_timing_assignable(
                                     &target.timing,
                                     &effective_src_timing,
@@ -4186,7 +4559,7 @@ impl Checker<'_> {
                                 );
                                 for (gt, gs) in &guards {
                                     let effective_guard =
-                                        self.effective_source_timing(gt, mode, target);
+                                        self.effective_source_timing(gt, mode, target, *gs);
                                     self.check_timing_assignable(
                                         &target.timing,
                                         &effective_guard,
@@ -4201,7 +4574,7 @@ impl Checker<'_> {
                             self.record_module_assign(p.clone(), *span, &mut tracker);
                         } else {
                             let effective_src_timing =
-                                self.effective_source_timing(&out.timing, mode, target);
+                                self.effective_source_timing(&out.timing, mode, target, *span);
                             self.check_timing_assignable(
                                 &target.timing,
                                 &effective_src_timing,
@@ -4288,7 +4661,7 @@ impl Checker<'_> {
                         };
                         if !captured_ext {
                             let effective_src_timing =
-                                self.effective_source_timing(&rv.timing, mode, target);
+                                self.effective_source_timing(&rv.timing, mode, target, expr.span());
                             self.check_timing_assignable(
                                 &target.timing,
                                 &effective_src_timing,
@@ -4296,7 +4669,7 @@ impl Checker<'_> {
                             );
                             for (gt, gs) in &guards {
                                 let effective_guard =
-                                    self.effective_source_timing(gt, mode, target);
+                                    self.effective_source_timing(gt, mode, target, *gs);
                                 self.check_timing_assignable(
                                     &target.timing,
                                     &effective_guard,
@@ -4540,16 +4913,72 @@ impl Checker<'_> {
         loop_assigns
     }
 
+    /// Advances `source` by 1 cycle of the enclosing `seq` clock when assigning to a
+    /// non-local register, proving aligned crossing validity via Z3 when `source` is a
+    /// `SingleCycle` timing on another aligned clock in the same family (§4.3).
+    fn capture_seq_timing(
+        &mut self,
+        target: &TimingVal,
+        source: &TimingVal,
+        span: Span,
+    ) -> TimingVal {
+        let one = self.ctx.int_val(1);
+        if !matches!(target, TimingVal::Dynamic { .. })
+            && let TimingVal::SingleCycle {
+                trigger,
+                offset,
+                clock: src_clk,
+            } = source
+            && let Some(dst_clk) = self.logic_ctx.active_seq_clock.clone()
+            && !ClockDomain::compatible(&dst_clk, src_clk)
+            && ClockDomain::same_aligned_family(&dst_clk, src_clk)
+        {
+            return match self.check_instant_on_clock(*trigger, offset, &dst_clk) {
+                Validity::Valid => TimingVal::SingleCycle {
+                    trigger: *trigger,
+                    offset: offset.clone(),
+                    clock: dst_clk,
+                }
+                .add_cycles(&one, &self.ctx),
+                Validity::Invalid => {
+                    let s = self.format_timing(source);
+                    let dst_s = dst_clk.describe_clock();
+                    self.emit_error(
+                        "unaligned_clock_crossing",
+                        span,
+                        format!(
+                            "Timing `{s}` is not proven to fall on an edge of {dst_s} for sequential capture."
+                        ),
+                    );
+                    TimingVal::Invalid
+                }
+                Validity::Unknown => {
+                    let s = self.format_timing(source);
+                    let dst_s = dst_clk.describe_clock();
+                    self.emit_error(
+                        "solver_unknown",
+                        span,
+                        format!(
+                            "Z3 solver could not decide whether timing `{s}` falls on an edge of {dst_s}."
+                        ),
+                    );
+                    TimingVal::Invalid
+                }
+            };
+        }
+        source.add_cycles(&one, &self.ctx)
+    }
+
     /// Q5 & Q9: In `seq`, assigning to a non-local register advances source timing by `+1` cycle.
     fn effective_source_timing(
-        &self,
+        &mut self,
         source: &TimingVal,
         mode: LogicMode,
         target: &LogicValInfo,
+        span: Span,
     ) -> TimingVal {
         if mode == LogicMode::Seq && !target.is_seq_local {
-            let one = self.ctx.int_val(1);
-            source.add_cycles(&one)
+            self.capture_seq_timing(&target.timing, source, span)
         } else {
             source.clone()
         }
@@ -4653,6 +5082,178 @@ impl Checker<'_> {
                 union
             }
         }
+    }
+
+    /// Resolves a module's `output <name>: Clock[(...)] [= expr];` IO declaration (§4.4).
+    fn resolve_clock_output(
+        &mut self,
+        name: &Ident,
+        ty_args: &[Expr],
+        expr: Option<&Expr>,
+        is_external: bool,
+        scope: &Scope,
+        display_name: &str,
+    ) -> ClockDomain {
+        if expr.is_some() && !ty_args.is_empty() {
+            self.emit_error(
+                "invalid_clock_output",
+                name.span,
+                "A clock output cannot specify both a `Clock(...)` relationship and a `= <clock>` definition.",
+            );
+            return ClockDomain::Any;
+        }
+        if let Some(def_expr) = expr {
+            if is_external {
+                self.emit_error(
+                    "invalid_clock_output",
+                    def_expr.span(),
+                    "External module clock outputs cannot have a `= <expr>` definition; use `Clock(family: ..., divide: ...)` or bare `Clock`.",
+                );
+                return ClockDomain::Any;
+            }
+            return match self.eval_expr(def_expr, scope, None) {
+                MetaVal::Clock(c) => c,
+                MetaVal::Invalid => ClockDomain::Any,
+                other => {
+                    self.emit_error(
+                        "type_mismatch",
+                        def_expr.span(),
+                        format!(
+                            "Expected a `Clock` value for clock output `{}`, got `{}`.",
+                            name.name,
+                            other.kind_name()
+                        ),
+                    );
+                    ClockDomain::Any
+                }
+            };
+        }
+        if !ty_args.is_empty() {
+            if !is_external {
+                self.emit_error(
+                    "invalid_clock_output",
+                    name.span,
+                    "Trusted clock relationships `Clock(family: ..., divide: ...)` are only allowed on `external(...)` modules.",
+                );
+                return ClockDomain::Any;
+            }
+            let mut family_expr: Option<&Expr> = None;
+            let mut divide_expr: Option<&Expr> = None;
+            let mut phase_expr: Option<&Expr> = None;
+            let mut arg_err = false;
+            for arg in ty_args {
+                match arg {
+                    Expr::NamedArg {
+                        name: arg_name,
+                        value,
+                        ..
+                    } => match arg_name.name.as_str() {
+                        "family" if family_expr.is_none() => family_expr = Some(value),
+                        "divide" if divide_expr.is_none() => divide_expr = Some(value),
+                        "phase" if phase_expr.is_none() => phase_expr = Some(value),
+                        other => {
+                            self.emit_error(
+                                "invalid_clock_output",
+                                arg.span(),
+                                format!(
+                                    "Unexpected or duplicate argument `{other}` in `Clock(...)`; expected `family:`, `divide:`, and optional `phase:`."
+                                ),
+                            );
+                            arg_err = true;
+                        }
+                    },
+                    _ => {
+                        self.emit_error(
+                            "invalid_clock_output",
+                            arg.span(),
+                            "Trusted clock relationships require named arguments: `Clock(family: clk, divide: k[, phase: p])`.",
+                        );
+                        arg_err = true;
+                    }
+                }
+            }
+            if arg_err {
+                return ClockDomain::Any;
+            }
+            let (Some(fam_e), Some(div_e)) = (family_expr, divide_expr) else {
+                self.emit_error(
+                    "invalid_clock_output",
+                    name.span,
+                    "Trusted clock relationship requires both `family:` and `divide:` arguments.",
+                );
+                return ClockDomain::Any;
+            };
+            let Some(family_clk) = self.expect_clock_arg(fam_e, scope) else {
+                return ClockDomain::Any;
+            };
+            if matches!(family_clk, ClockDomain::Any) {
+                return ClockDomain::Any;
+            }
+            let Some(k) = self.expect_uint_arg(div_e, scope) else {
+                return ClockDomain::Any;
+            };
+            let one = self.ctx.int_val(1);
+            let zero = self.ctx.int_val(0);
+            if !self.require_valid(
+                &k.ge(&one),
+                div_e.span(),
+                "argument_invariant_error",
+                || format!("Clock output `divide` must be at least 1, got `{k}`."),
+            ) {
+                return ClockDomain::Any;
+            }
+            let phase = match phase_expr {
+                None => zero,
+                Some(pe) => {
+                    let Some(p) = self.expect_uint_arg(pe, scope) else {
+                        return ClockDomain::Any;
+                    };
+                    if !self.require_valid(
+                        &p.ge(&zero).and(&p.lt(&k)),
+                        pe.span(),
+                        "argument_invariant_error",
+                        || format!("Clock output `phase` must satisfy `0 <= phase < {k}`, got `{p}`."),
+                    ) {
+                        return ClockDomain::Any;
+                    }
+                    p
+                }
+            };
+            return self.divided_clock(&family_clk, k, phase);
+        }
+        if !is_external {
+            self.emit_error(
+                "invalid_clock_output",
+                name.span,
+                format!(
+                    "Clock output `{}` requires a definition (`= <clock>`), unless the module is `external(...)`.",
+                    name.name
+                ),
+            );
+            return ClockDomain::Any;
+        }
+        let clk = self.fresh_clock(display_name, None, Some(false));
+        if let ClockDomain::Clock { id, expr, name, .. } = &clk {
+            self.ensure_clock_scale(*id, expr, name);
+        }
+        clk
+    }
+}
+
+fn rename_fresh_timing_clock(timing: &mut TimingVal, fresh_names: &HashMap<u32, String>) {
+    match timing {
+        TimingVal::Dynamic {
+            clock: ClockDomain::Clock { id, name, .. },
+        }
+        | TimingVal::SingleCycle {
+            clock: ClockDomain::Clock { id, name, .. },
+            ..
+        } => {
+            if let Some(renamed) = fresh_names.get(id) {
+                *name = renamed.clone();
+            }
+        }
+        _ => {}
     }
 }
 

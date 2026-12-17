@@ -68,10 +68,30 @@ pub(crate) struct ModuleBuilder {
     enable_ports: HashMap<String, IrPort>,
     /// The local gate signal of each signal on a gated clock (`c.gate(en)`), for `Reg(x)`.
     signal_gates: HashMap<SignalId, SignalId>,
-    /// `outer && en` gate-enable wires already built, keyed by `(outer, en)`.
-    gate_ands: HashMap<(SignalId, SignalId), SignalId>,
+    /// The clock division `(k, p)` of each signal on a divided clock, for `Reg(x)`.
+    signal_divides: HashMap<SignalId, (u64, u64)>,
+    /// Total frequency divisor relative to the root clock for each signal, for `Reg(x)`.
+    signal_cycle_scales: HashMap<SignalId, u64>,
+    /// Locally generated clock signals inside this module (clock-mode gate nets and child
+    /// module `output Clock` wires) so `ensure_clock_port` never re-declares them as inputs.
+    local_clocks: HashMap<String, SignalId>,
+    /// Active-high reset `(reset_signal, kind)` for local clocks created in this module.
+    local_clock_resets: HashMap<String, (SignalId, IrResetKind)>,
+    /// Frequency divisor scale relative to root for local clocks created in this module.
+    local_clock_scales: HashMap<String, u64>,
+    /// `BitAnd` / `BitOr` 1-bit gate-enable wires already built, keyed by `(is_or, lhs, rhs)`.
+    gate_ops: HashMap<(bool, SignalId, SignalId), SignalId>,
     /// Wires holding gate enables that are expressions rather than signals.
     gate_wires: Vec<(Expr, SignalId)>,
+    /// Clock-mode gate cells (`neo_clock_gate`) created in this module, keyed by
+    /// `(source_clock_port, effective_enable, reset_opt)`.
+    clock_gates: HashMap<(String, SignalId, Option<(SignalId, IrResetKind)>), (String, SignalId)>,
+    /// Stretched synchronous reset wires, keyed by `(source_clock_port, src_rst, factor)`.
+    stretched_resets: HashMap<(String, SignalId, u64), SignalId>,
+    /// Divider counters already built, keyed by `(port, outer_en, rst_sig, divisor)`.
+    div_counters: HashMap<(String, Option<SignalId>, Option<SignalId>, u64), SignalId>,
+    /// Divider phase-enable wires already built, keyed by `(counter_sig, phase)`.
+    div_enables: HashMap<(SignalId, u64), SignalId>,
     /// Local synchronized reset `(reset_signal, kind)` for signals on `c.withResetFrom(other)`.
     signal_resets: HashMap<SignalId, (SignalId, IrResetKind)>,
     /// Reset synchronizer chains created in this module, keyed by
@@ -124,8 +144,17 @@ impl ModuleBuilder {
             gated_ports: HashSet::new(),
             enable_ports: HashMap::new(),
             signal_gates: HashMap::new(),
-            gate_ands: HashMap::new(),
+            signal_divides: HashMap::new(),
+            signal_cycle_scales: HashMap::new(),
+            local_clocks: HashMap::new(),
+            local_clock_resets: HashMap::new(),
+            local_clock_scales: HashMap::new(),
+            gate_ops: HashMap::new(),
             gate_wires: Vec::new(),
+            clock_gates: HashMap::new(),
+            stretched_resets: HashMap::new(),
+            div_counters: HashMap::new(),
+            div_enables: HashMap::new(),
             signal_resets: HashMap::new(),
             reset_syncs: HashMap::new(),
             reg_resets: HashMap::new(),
@@ -187,6 +216,14 @@ impl ModuleBuilder {
     /// Returns the clock port for module parameter `param`, if any.
     pub(crate) fn clock_port_for_param(&self, param: &str) -> Option<&str> {
         self.param_clocks.get(param).map(String::as_str)
+    }
+
+    /// Returns the canonical parameter providing clock port `port`, if any.
+    pub(crate) fn param_for_clock_port(&self, port: &str) -> Option<&str> {
+        self.declared_clocks
+            .iter()
+            .find(|(p, _)| p == port)
+            .map(|(_, param)| param.as_str())
     }
 
     /// Associates hardware signal `sig` with clock port `port`.
@@ -404,8 +441,36 @@ impl ModuleBuilder {
         id
     }
 
-    /// Returns the input port carrying clock `port`, creating it on first use.
+    /// Registers an internal clock wire (or child clock output wire) so `ensure_clock_port`
+    /// returns it instead of creating a module clock input port.
+    pub(crate) fn register_local_clock(&mut self, name: &str, sig: SignalId, cycle_scale: u64) {
+        self.local_clocks.insert(name.to_string(), sig);
+        self.local_clock_scales.insert(name.to_string(), cycle_scale);
+    }
+
+    /// Whether `port` refers to a clock generated or received locally inside this module
+    /// rather than one of this module's own clock input parameters.
+    pub(crate) fn is_local_clock(&self, port: &str) -> bool {
+        self.local_clocks.contains_key(port)
+    }
+
+    /// Records the intrinsic active-high reset `(rst_sig, kind)` for local clock `name`.
+    pub(crate) fn register_local_clock_reset(
+        &mut self,
+        name: &str,
+        rst_sig: SignalId,
+        kind: IrResetKind,
+    ) {
+        self.local_clock_resets
+            .insert(name.to_string(), (rst_sig, kind));
+    }
+
+    /// Returns the clock signal for `port`: an internal local clock if registered, or else an
+    /// input clock port (created on first use).
     pub(crate) fn ensure_clock_port(&mut self, port: &str) -> SignalId {
+        if let Some(&id) = self.local_clocks.get(port) {
+            return id;
+        }
         if let Some(&id) = self.clock_ports.get(port) {
             return id;
         }
@@ -420,6 +485,9 @@ impl ModuleBuilder {
     /// Returns the active-high reset of clock `port` and its kind, creating the reset port on
     /// first use, or `None` if the clock has no reset.
     pub(crate) fn ensure_reset(&mut self, port: &str) -> Option<(SignalId, IrResetKind)> {
+        if let Some(&res) = self.local_clock_resets.get(port) {
+            return Some(res);
+        }
         let &(kind, active_low) = self.clock_resets.get(port)?;
         if let Some((sig, _)) = self.reset_ports.get(port) {
             return Some((*sig, kind));
@@ -487,42 +555,361 @@ impl ModuleBuilder {
         sig
     }
 
-    /// The 1-bit enable of `clock`, or `None` if it is not gated.
+    /// The 1-bit enable of `clock`, or `None` if it is neither gated nor divided.
     pub(crate) fn clock_enable(&mut self, clock: &ElabClock) -> Option<SignalId> {
-        match clock.gate {
+        let outer = match clock.gate {
             Some(sig) => Some(sig),
-            None if clock.gated => Some(self.ensure_port_enable(&clock.port)),
+            None if self.is_gated_port(&clock.port) => Some(self.ensure_port_enable(&clock.port)),
             None => None,
+        };
+        let (k, p) = clock.divide;
+        if k > 1 {
+            Some(self.ensure_divider_enable(clock, outer, k, p))
+        } else {
+            outer
         }
     }
 
-    /// The gate signal of `source.gate(en)`: `en`, or `en` and the enable of `source` when
-    /// `source` is itself gated.
-    pub(crate) fn gate_signal(&mut self, source: &ElabClock, en: SignalId) -> SignalId {
-        let Some(outer) = self.clock_enable(source) else {
-            return en;
-        };
-        let key = (outer, en);
-        if let Some(&sig) = self.gate_ands.get(&key) {
+    /// Combines two 1-bit gate/enable signals via `BitAnd` (`is_or = false`) or `BitOr` (`true`),
+    /// deduplicating the resulting wire.
+    fn gate_bin_signal(&mut self, is_or: bool, port: &str, a: SignalId, b: SignalId) -> SignalId {
+        let key = (is_or, a, b);
+        if let Some(&sig) = self.gate_ops.get(&key) {
             return sig;
         }
-        let wire_prefix = format!("_{}_gate_", source.port);
+        let wire_prefix = if is_or {
+            format!("_{port}_gate_rst_")
+        } else {
+            format!("_{port}_gate_")
+        };
         let wire = self.add_temp_wire(&wire_prefix, HwType::Bits { width: 1 });
-        self.debug
-            .signal_notes
-            .insert(wire, format!("clock gate for {}", source.port));
+        self.debug.signal_notes.insert(
+            wire,
+            if is_or {
+                format!("clock gate reset override for {port}")
+            } else {
+                format!("clock gate for {port}")
+            },
+        );
         let bit = |id| Expr::Signal { id, width: 1 };
         self.push_assign_raw(IrAssign {
             lhs: LValue::Whole { signal: wire },
             rhs: Expr::Binary {
-                op: neo_ir::BinaryOp::BitAnd,
-                lhs: Box::new(bit(outer)),
-                rhs: Box::new(bit(en)),
+                op: if is_or {
+                    neo_ir::BinaryOp::BitOr
+                } else {
+                    neo_ir::BinaryOp::BitAnd
+                },
+                lhs: Box::new(bit(a)),
+                rhs: Box::new(bit(b)),
                 width: 1,
             },
         });
-        self.gate_ands.insert(key, wire);
+        self.gate_ops.insert(key, wire);
         wire
+    }
+
+    /// Emits or reuses a `neo_clock_gate` instance deriving a real `HwType::Clock` wire from
+    /// `clock`'s source port and enable (ORed with sync reset per §4.6 of the clocks spec).
+    pub(crate) fn ensure_clock_gate_net(
+        &mut self,
+        clock: &ElabClock,
+        gate_mod_id: ModuleId,
+    ) -> ElabClock {
+        let Some(raw_en) = self.clock_enable(clock) else {
+            return ElabClock {
+                divide: (1, 0),
+                ..clock.clone()
+            };
+        };
+        let src_clk_sig = self.ensure_clock_port(&clock.port);
+        let rst_info = self.clock_reset(clock);
+        let effective_en = match rst_info {
+            Some((rst_sig, IrResetKind::Sync)) => {
+                self.gate_bin_signal(true, &clock.port, raw_en, rst_sig)
+            }
+            _ => raw_en,
+        };
+        let key = (clock.port.clone(), effective_en, rst_info);
+        let (gclk_name, _) = if let Some(cached) = self.clock_gates.get(&key) {
+            cached.clone()
+        } else {
+            let gclk_sig = self.add_synthetic_signal(
+                &format!("_{}_gclk", clock.port),
+                SignalKind::Wire,
+                HwType::Clock,
+            );
+            let gclk_name = self
+                .signal_name(gclk_sig)
+                .expect("just allocated gclk signal")
+                .to_string();
+            self.set_signal_note(gclk_sig, format!("clock-mode derived clock for {}", clock.port));
+            self.register_local_clock(&gclk_name, gclk_sig, clock.cycle_scale);
+            if let Some((rst_sig, kind)) = rst_info {
+                self.register_local_clock_reset(&gclk_name, rst_sig, kind);
+            }
+            let inst_name = self.alloc_unique_name(&format!("_cg_{}", clock.port));
+            self.add_instance(
+                &inst_name,
+                gate_mod_id,
+                vec![
+                    ("clk".to_string(), src_clk_sig),
+                    ("en".to_string(), effective_en),
+                    ("gclk".to_string(), gclk_sig),
+                ],
+            );
+            self.clock_gates.insert(key, (gclk_name.clone(), gclk_sig));
+            (gclk_name, gclk_sig)
+        };
+        ElabClock {
+            port: gclk_name,
+            param: clock.param.clone(),
+            reset: clock.reset.map(|(k, _)| (k, false)),
+            gated: false,
+            gate: None,
+            divide: (1, 0),
+            cycle_scale: clock.cycle_scale,
+            reset_signal: clock.reset_signal,
+        }
+    }
+
+    /// Stretches a single-cycle active-high synchronous reset on `src_port` across `factor`
+    /// source cycles (§5.3) so a divided external PLL clock sees at least one active edge.
+    pub(crate) fn ensure_sync_reset_stretcher(
+        &mut self,
+        src_port: &str,
+        src_rst: SignalId,
+        factor: u64,
+    ) -> SignalId {
+        if factor <= 1 {
+            return src_rst;
+        }
+        let key = (src_port.to_string(), src_rst, factor);
+        if let Some(&sig) = self.stretched_resets.get(&key) {
+            return sig;
+        }
+        self.ensure_clock_port(src_port);
+        let w = (64 - factor.leading_zeros()).max(1);
+        let cnt = self.add_synthetic_signal(
+            &format!("_{src_port}_rst_stretch_cnt"),
+            SignalKind::Reg,
+            HwType::Bits { width: w },
+        );
+        self.set_signal_timing(
+            cnt,
+            IrTiming::Dynamic {
+                clock: src_port.to_string(),
+            },
+        );
+        self.set_signal_note(
+            cnt,
+            format!("sync reset stretch counter (x{factor}) on {src_port}"),
+        );
+        let cnt_expr = Expr::Signal { id: cnt, width: w };
+        let rst_expr = Expr::Signal {
+            id: src_rst,
+            width: 1,
+        };
+        let zero = Expr::Const(BitConst::zero(w));
+        let one = Expr::Const(BitConst::from_u64(1, w));
+        let hold = Expr::Const(BitConst::from_u64(factor, w));
+        let cnt_nz = Expr::Binary {
+            op: neo_ir::BinaryOp::Neq,
+            lhs: Box::new(cnt_expr.clone()),
+            rhs: Box::new(zero),
+            width: 1,
+        };
+        let cnt_dec = Expr::Binary {
+            op: neo_ir::BinaryOp::Sub,
+            lhs: Box::new(cnt_expr),
+            rhs: Box::new(one),
+            width: w,
+        };
+        self.push_seq_block(
+            src_port,
+            ClockEdge::Posedge,
+            None,
+            vec![Stmt::If {
+                cond: rst_expr.clone(),
+                then_stmts: vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: cnt },
+                    rhs: hold,
+                }],
+                else_stmts: vec![Stmt::If {
+                    cond: cnt_nz.clone(),
+                    then_stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: cnt },
+                        rhs: cnt_dec,
+                    }],
+                    else_stmts: Vec::new(),
+                }],
+            }],
+        );
+        let out = self.add_synthetic_signal(
+            &format!("_{src_port}_rst_stretched"),
+            SignalKind::Wire,
+            HwType::Bits { width: 1 },
+        );
+        self.set_signal_note(
+            out,
+            format!("stretched sync reset (x{factor}) from {src_port}"),
+        );
+        self.push_assign_raw(IrAssign {
+            lhs: LValue::Whole { signal: out },
+            rhs: Expr::Binary {
+                op: neo_ir::BinaryOp::BitOr,
+                lhs: Box::new(rst_expr),
+                rhs: Box::new(cnt_nz),
+                width: 1,
+            },
+        });
+        self.stretched_resets.insert(key, out);
+        out
+    }
+
+    /// Lazily creates or reuses an enable-mode divider counter for `(port, outer_en, rst_sig, k)`
+    /// and a phase-enable wire for `(cnt, p)`, returning `phase_en` (ANDed with `outer_en` if any).
+    pub(crate) fn ensure_divider_enable(
+        &mut self,
+        clock: &ElabClock,
+        outer_en: Option<SignalId>,
+        k: u64,
+        p: u64,
+    ) -> SignalId {
+        self.ensure_clock_port(&clock.port);
+        let w = (64 - (k - 1).leading_zeros()).max(1);
+        let rst = self.clock_reset(clock);
+        let rst_sig = rst.map(|(s, _)| s);
+        let cnt_key = (clock.port.clone(), outer_en, rst_sig, k);
+        let cnt = if let Some(&existing) = self.div_counters.get(&cnt_key) {
+            existing
+        } else {
+            let sig = self.add_synthetic_signal(
+                &format!("_{}_div{k}_cnt", clock.port),
+                SignalKind::Reg,
+                HwType::Bits { width: w },
+            );
+            self.set_signal_timing(
+                sig,
+                IrTiming::Dynamic {
+                    clock: clock.port.clone(),
+                },
+            );
+            self.set_signal_note(sig, format!("clock divider counter for {} / {k}", clock.port));
+            if let Some((rs, rk)) = rst {
+                self.set_reg_reset_explicit(
+                    sig,
+                    &clock.port,
+                    rs,
+                    rk,
+                    vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: sig },
+                        rhs: Expr::Const(BitConst::zero(w)),
+                    }],
+                );
+            }
+            let cnt_expr = Expr::Signal { id: sig, width: w };
+            let update_stmt = if k == 2 {
+                Stmt::Assign {
+                    lhs: LValue::Whole { signal: sig },
+                    rhs: Expr::Unary {
+                        op: UnaryOp::BitNot,
+                        operand: Box::new(cnt_expr),
+                        width: 1,
+                    },
+                }
+            } else {
+                let next_expr = Expr::Binary {
+                    op: neo_ir::BinaryOp::Add,
+                    lhs: Box::new(cnt_expr.clone()),
+                    rhs: Box::new(Expr::Const(BitConst::from_u64(1, w))),
+                    width: w,
+                };
+                if k.is_power_of_two() {
+                    Stmt::Assign {
+                        lhs: LValue::Whole { signal: sig },
+                        rhs: next_expr,
+                    }
+                } else {
+                    Stmt::If {
+                        cond: Expr::Binary {
+                            op: neo_ir::BinaryOp::Eq,
+                            lhs: Box::new(cnt_expr),
+                            rhs: Box::new(Expr::Const(BitConst::from_u64(k - 1, w))),
+                            width: 1,
+                        },
+                        then_stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: sig },
+                            rhs: Expr::Const(BitConst::zero(w)),
+                        }],
+                        else_stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: sig },
+                            rhs: next_expr,
+                        }],
+                    }
+                }
+            };
+            self.push_seq_block(&clock.port, ClockEdge::Posedge, outer_en, vec![update_stmt]);
+            self.div_counters.insert(cnt_key, sig);
+            sig
+        };
+
+        let phase_en = if let Some(&existing) = self.div_enables.get(&(cnt, p)) {
+            existing
+        } else {
+            let wire = self.add_synthetic_signal(
+                &format!("_{}_div{k}_p{p}_en", clock.port),
+                SignalKind::Wire,
+                HwType::Bits { width: 1 },
+            );
+            self.set_signal_timing(
+                wire,
+                IrTiming::Dynamic {
+                    clock: clock.port.clone(),
+                },
+            );
+            self.set_signal_note(
+                wire,
+                format!("clock divider enable for {} / {k} phase {p}", clock.port),
+            );
+            let cnt_expr = Expr::Signal { id: cnt, width: w };
+            let rhs = if k == 2 && p == 0 {
+                Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    operand: Box::new(cnt_expr),
+                    width: 1,
+                }
+            } else if k == 2 && p == 1 {
+                cnt_expr
+            } else {
+                Expr::Binary {
+                    op: neo_ir::BinaryOp::Eq,
+                    lhs: Box::new(cnt_expr),
+                    rhs: Box::new(Expr::Const(BitConst::from_u64(p, w))),
+                    width: 1,
+                }
+            };
+            self.push_assign_raw(IrAssign {
+                lhs: LValue::Whole { signal: wire },
+                rhs,
+            });
+            self.div_enables.insert((cnt, p), wire);
+            wire
+        };
+
+        match outer_en {
+            Some(oe) => self.gate_bin_signal(false, &clock.port, oe, phase_en),
+            None => phase_en,
+        }
+    }
+
+    /// The gate signal of `source.gate(en)`: `en`, or `en` and the enable of `source` when
+    /// `source` is itself gated or divided.
+    pub(crate) fn gate_signal(&mut self, source: &ElabClock, en: SignalId) -> SignalId {
+        let Some(outer) = self.clock_enable(source) else {
+            return en;
+        };
+        self.gate_bin_signal(false, &source.port, outer, en)
     }
 
     /// A 1-bit signal carrying gate enable `expr`: the signal itself, or a wire assigned it
@@ -543,19 +930,30 @@ impl ModuleBuilder {
         wire
     }
 
-    /// Records the local gate of `sig` if it runs on a gated clock created in this module.
+    /// Records the local gate, divider schedule, and cycle scale of `sig`.
     pub(crate) fn set_signal_gate(&mut self, sig: SignalId, clock: Option<&ElabClock>) {
-        if let Some(gate) = clock.and_then(|c| c.gate) {
-            self.signal_gates.insert(sig, gate);
+        if let Some(clk) = clock {
+            if let Some(gate) = clk.gate {
+                self.signal_gates.insert(sig, gate);
+            }
+            if clk.divide.0 > 1 {
+                self.signal_divides.insert(sig, clk.divide);
+            }
+            if clk.cycle_scale > 1 {
+                self.signal_cycle_scales.insert(sig, clk.cycle_scale);
+            }
         }
     }
 
     /// Returns the active-high reset signal and kind of `clock`, creating the reset port on
-    /// first use when `clock` uses its own port reset, or returning its synchronized reset.
+    /// first use when `clock` uses its own port reset, or returning its synchronized / local reset.
     pub(crate) fn clock_reset(&mut self, clock: &ElabClock) -> Option<(SignalId, IrResetKind)> {
         if let Some(sig) = clock.reset_signal {
             let kind = clock.reset.map(|(k, _)| k).unwrap_or(IrResetKind::Async);
             return Some((sig, kind));
+        }
+        if let Some(&res) = self.local_clock_resets.get(&clock.port) {
+            return Some(res);
         }
         if clock.reset.is_some() {
             return self.ensure_reset(&clock.port);
@@ -649,21 +1047,33 @@ impl ModuleBuilder {
         s1
     }
 
-    /// The clock `Reg(expr)` registers on, given the clock port of `expr`: the local gated
-    /// clock its signals share, or else the port's own clock. Mixing values of a gated clock
-    /// and its source gives a value on the source (as the checker's timing join does).
+    /// The clock `Reg(expr)` registers on, given the clock port of `expr`: the local gated or
+    /// divided clock its signals share, or else the port's own clock. Mixing values across clocks
+    /// of one family falls back to the port's root clock (as the checker's timing join does).
     pub(crate) fn expr_clock(&self, expr: &Expr, port: &str, param: &str) -> ElabClock {
         let mut sigs = Vec::new();
         collect_expr_signals(expr, &mut sigs);
-        let mut gates = sigs
+        let mut schedules = sigs
             .iter()
             .filter(|s| self.signal_clocks.get(s).is_some_and(|p| p == port))
-            .map(|s| self.signal_gates.get(s).copied());
-        let first_gate = gates.next().flatten();
-        let gate = if gates.all(|g| g == first_gate) {
-            first_gate
-        } else {
-            None
+            .map(|s| {
+                (
+                    self.signal_gates.get(s).copied(),
+                    self.signal_divides.get(s).copied().unwrap_or((1, 0)),
+                )
+            });
+        let (gate, divide) = match schedules.next() {
+            Some(first) if schedules.all(|item| item == first) => first,
+            _ => (None, (1, 0)),
+        };
+        let mut scales = sigs
+            .iter()
+            .filter(|s| self.signal_clocks.get(s).is_some_and(|p| p == port))
+            .map(|s| self.signal_cycle_scales.get(s).copied().unwrap_or(1));
+        let cycle_scale = match scales.next() {
+            Some(first) if scales.all(|item| item == first) => first,
+            Some(_) => 1,
+            None => self.local_clock_scales.get(port).copied().unwrap_or(1),
         };
         let mut resets = sigs
             .iter()
@@ -674,6 +1084,8 @@ impl ModuleBuilder {
             && resets.all(|r| r == first_rst)
         {
             (Some((kind, false)), Some(rst_sig))
+        } else if let Some(&(_, kind)) = self.local_clock_resets.get(port) {
+            (Some((kind, false)), None)
         } else {
             (self.clock_resets.get(port).copied(), None)
         };
@@ -681,8 +1093,10 @@ impl ModuleBuilder {
             port: port.to_string(),
             param: param.to_string(),
             reset,
-            gated: self.is_gated_port(port) || gate.is_some(),
+            gated: self.is_gated_port(port) || gate.is_some() || divide.0 > 1,
             gate,
+            divide,
+            cycle_scale,
             reset_signal,
         }
     }
@@ -931,7 +1345,7 @@ impl ModuleBuilder {
         });
     }
 
-    fn push_assign_raw(&mut self, assign: IrAssign) {
+    pub(crate) fn push_assign_raw(&mut self, assign: IrAssign) {
         let idx = self.assigns.len();
         let sig = assign.lhs.signal();
         let is_whole = matches!(assign.lhs, LValue::Whole { .. });
@@ -1256,27 +1670,29 @@ impl ModuleBuilder {
         }
 
         // Emit split reset / unreset `IrSeqBlock`s for each `(clock_port, edge)` group.
-        let mut emitted_reset_regs: HashSet<SignalId> = HashSet::new();
-        for (clock_port, edge, mut stmts) in groups {
+        let mut group_writes: Vec<BTreeMap<SignalId, Vec<(u32, u32)>>> =
+            Vec::with_capacity(groups.len());
+        let mut all_written_regs: HashSet<SignalId> = HashSet::new();
+        for (_, _, stmts) in &mut groups {
             if !full_remap.is_empty() || !slice_regs.is_empty() {
-                rewrite_seq_stmts(&mut stmts, &widths, &full_remap, &slice_regs);
+                rewrite_seq_stmts(stmts, &widths, &full_remap, &slice_regs);
             }
-            let clock = self.ensure_clock_port(&clock_port);
             let mut written = BTreeMap::new();
-            collect_stmt_writes(&stmts, &self.signals, &mut written);
+            collect_stmt_writes(stmts, &self.signals, &mut written);
+            all_written_regs.extend(written.keys().copied());
+            group_writes.push(written);
+        }
+        for ((clock_port, edge, stmts), written) in groups.into_iter().zip(group_writes) {
+            let clock = self.ensure_clock_port(&clock_port);
             let mut candidate_regs: BTreeSet<SignalId> = written
                 .keys()
                 .copied()
-                .filter(|sig| {
-                    promoted_resets
-                        .get(sig)
-                        .is_some_and(|(p, _, _)| p == &clock_port)
-                })
+                .filter(|sig| promoted_resets.contains_key(sig))
                 .collect();
             // Include dead-branch reset registers on this clock when emitting Posedge.
             if edge == ClockEdge::Posedge {
                 for (&sig, (p, _, _)) in &promoted_resets {
-                    if p == &clock_port && !emitted_reset_regs.contains(&sig) {
+                    if p == &clock_port && !all_written_regs.contains(&sig) {
                         candidate_regs.insert(sig);
                     }
                 }
@@ -1321,7 +1737,6 @@ impl ModuleBuilder {
             for (_, _, group_regs) in reset_groups.values() {
                 all_reset_regs.extend(group_regs.iter().copied());
             }
-            emitted_reset_regs.extend(all_reset_regs.iter().copied());
             for (_, (rst_sig, rst_kind, group_regs)) in reset_groups {
                 let reset_stmts: Vec<Stmt> = group_regs
                     .iter()

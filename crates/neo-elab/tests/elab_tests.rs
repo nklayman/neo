@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use neo_check::{CheckedProgram, check_program};
 use neo_diag::{DiagnosticFormatter, Severity};
-use neo_elab::{ElabResult, elaborate};
+use neo_elab::{ClockMode, ElabOptions, ElabResult, elaborate, elaborate_with_options};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{Expr, HwType, IrDesign, IrModule, PortDir, SignalKind, Stmt, verify_design};
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv};
@@ -2969,5 +2969,426 @@ module TopResetSyncFromSync(clk_a: Clock(reset: sync), clk_b: Clock) {
     assert!(
         sync_sv.contains("/* verilator lint_off SYNCASYNCNET */"),
         "expected SYNCASYNCNET lint suppression in SV:\n{sync_sv}"
+    );
+}
+
+#[test]
+fn divided_clocks_lower_lazily_share_counters_and_wire_child_modules() {
+    let src = r#"
+module Downsample(ts: Timing, fast: Clock)
+where ts.clock == fast.divide(2) {
+  input x(ts.on(fast)): Int(8);
+  output reg y(ts + 1): Int(8) = 0#8;
+} {
+  seq ts.clock {
+    y = x;
+  }
+}
+
+module DivRam(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(2), 1);
+  output rdata(Dynamic(clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(clk)): Array(Bits(2), 1);
+  input wdata(Dynamic(clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(clk)): Array(Bits(1), 1);
+} {
+  memory(clk, 4, true, 0);
+}
+
+@top
+module DivTop(
+  fast: Clock(reset: sync),
+  aux: Clock,
+) {
+  let slow = fast.divide(2);
+  let ts = Timing(slow);
+  input en(Dynamic(fast)): Bits(1);
+  input x(Dynamic(fast)): Int(8);
+  input x_s(ts.on(fast)): Int(8);
+  output out_c4(Dynamic(fast)): Int(8);
+  output out_p0(Dynamic(fast)): Int(8);
+  output out_p2(Dynamic(fast)): Int(8);
+  output out_m3(Dynamic(fast)): Int(8);
+  output out_child(Dynamic(fast)): Int(8);
+  output out_dg(Dynamic(fast)): Int(8);
+  output out_gd(Dynamic(fast)): Int(8);
+  output out_reg(Dynamic(fast)): Int(8);
+  output out_ram(Dynamic(fast)): Bits(8);
+  output out_aux(Dynamic(aux)): Int(8);
+} {
+  // 1. Lazy composition: `c2` is never used directly, so only `_fast_div4_cnt` is emitted.
+  let c2 = fast.divide(2);
+  let c4 = c2.divide(2);
+  reg r_c4(Dynamic(c4)): Int(8) = 0#8;
+  seq c4 { r_c4 = x; }
+
+  // 2. Shared counter across phases: `phase: 0` and `phase: 2` reuse the single `_fast_div4_cnt`.
+  let d4_p0 = fast.divide(4, phase: 0);
+  let d4_p2 = fast.divide(4, phase: 2);
+  reg r_p0(Dynamic(d4_p0)): Int(8) = 0#8;
+  reg r_p2(Dynamic(d4_p2)): Int(8) = 0#8;
+  seq d4_p0 { r_p0 = x; }
+  seq d4_p2 { r_p2 = x; }
+
+  // 3. Non-power-of-two divider `divide(3, phase: 1)` plus clocked `assert`.
+  let m3 = fast.divide(3, phase: 1);
+  reg r_m3(Dynamic(m3)): Int(8) = 0#8;
+  seq m3 {
+    assert(r_m3 >= 0#8, "nonnegative");
+    r_m3 = r_m3 + 1#8;
+  }
+
+  // 4. Child module specialization on `fast.divide(2)` (`ts_clk_en` wired to `_fast_div2_p0_en`).
+  mod down = Downsample(ts, fast);
+  assign down.x = x_s;
+
+  // 5. Composition with `.gate(en)` in both orders, and `.withResetFrom(fast)` on `aux.divide(2)`.
+  let dg = fast.divide(2).gate(en);
+  let gd = fast.gate(en).divide(2);
+  reg r_dg(Dynamic(dg)): Int(8) = 0#8;
+  reg r_gd(Dynamic(gd)): Int(8) = 0#8;
+  seq dg { r_dg = x; }
+  seq gd { r_gd = x; }
+
+  // 6. `Reg(val)` on a divided clock uses `_fast_div2_p0_en` and divides step count.
+  logic slow_in(ts): Int(8) = x_s;
+  assign out_reg = Reg(slow_in, reset: 0#8);
+
+  // 7. `memory` on a divided clock receives `_fast_div2_p0_en` on its `clk_en` port.
+  mod ram = DivRam(slow);
+  comb {
+    ram.raddr[0] = 0#2;
+    ram.waddr[0] = 0#2;
+    ram.wdata[0] = x.castTo(Bits(8));
+    ram.wmask[0] = en;
+  }
+
+  // 8. Divided clock with synchronized reset from another clock.
+  let aux_r = aux.divide(2).withResetFrom(fast);
+  reg r_aux(Dynamic(aux_r)): Int(8) = 5#8;
+  seq aux_r { r_aux = r_aux + 1#8; }
+
+  assign {
+    out_c4 = r_c4;
+    out_p0 = r_p0;
+    out_p2 = r_p2;
+    out_m3 = r_m3;
+    out_child = down.y;
+    out_dg = r_dg;
+    out_gd = r_gd;
+    out_ram = ram.rdata[0];
+    out_aux = r_aux;
+  }
+}
+"#;
+    let design = elaborate_ok(src);
+    let sv = emit_sv(&design, &SvOptions::default());
+    assert!(sv.contains("endmodule"), "{sv}");
+
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "DivTop")
+        .expect("DivTop");
+
+    // Unused intermediate `c2` (`fast.divide(2)`) was NOT directly used, whereas `slow` WAS used
+    // (by `down`, `out_reg`, `ram`), so `_fast_div2_cnt` exists once and `_fast_div4_cnt` exists once.
+    let div4_cnts = top
+        .signals
+        .iter()
+        .filter(|s| s.name.starts_with("_fast_div4_cnt"))
+        .count();
+    assert_eq!(div4_cnts, 1, "expected 1 shared _fast_div4_cnt, got {:?}", top.signals);
+    assert!(
+        top.signals.iter().any(|s| s.name == "_fast_div4_p0_en"),
+        "expected _fast_div4_p0_en"
+    );
+    assert!(
+        top.signals.iter().any(|s| s.name == "_fast_div4_p2_en"),
+        "expected _fast_div4_p2_en"
+    );
+    assert!(
+        top.signals.iter().any(|s| s.name == "_fast_div3_p1_en"),
+        "expected _fast_div3_p1_en"
+    );
+
+    // Separate test: purely intermediate `c2 = fast.divide(2); c4 = c2.divide(2)` with `c2` NEVER
+    // materialized emits NO `_fast_div2_cnt` at all.
+    let lazy_design = elaborate_ok(
+        r#"
+@top
+module LazyOnlyDiv4(fast: Clock(reset: sync)) {
+  input x(Dynamic(fast)): Int(8);
+  output reg q(Dynamic(fast)): Int(8) = 0#8;
+} {
+  let c2 = fast.divide(2);
+  let c4 = c2.divide(2);
+  reg r(Dynamic(c4)): Int(8) = 0#8;
+  seq c4 { r = x; }
+  seq fast { q = r; }
+}
+"#,
+    );
+    let (_, _, _) = assert_full_pipeline(&lazy_design);
+    let lazy_top = &lazy_design.modules[0];
+    assert!(
+        !lazy_top.signals.iter().any(|s| s.name.contains("div2_cnt")),
+        "unused intermediate divide(2) must not emit _div2_cnt: {:?}",
+        lazy_top.signals
+    );
+    assert!(
+        lazy_top.signals.iter().any(|s| s.name == "_fast_div4_cnt"),
+        "composed divide(4) must emit _fast_div4_cnt"
+    );
+
+    // Verify `Downsample` specialization received `ts_clk_en` wired to `_fast_div2_p0_en`.
+    let div2_en = signal_named(top, "_fast_div2_p0_en");
+    let down_inst = top
+        .instances
+        .iter()
+        .find(|i| i.name == "down")
+        .expect("down instance");
+    assert!(
+        down_inst
+            .connections
+            .iter()
+            .any(|(p, s)| p == "ts_clk_en" && *s == div2_en),
+        "expected down.ts_clk_en wired to _fast_div2_p0_en: {:?}",
+        down_inst.connections
+    );
+
+    // Verify `DivRam` specialization received `clk_en` wired to `_fast_div2_p0_en`.
+    let ram_inst = top
+        .instances
+        .iter()
+        .find(|i| i.name == "ram")
+        .expect("ram instance");
+    assert!(
+        ram_inst
+            .connections
+            .iter()
+            .any(|(p, s)| p == "clk_en" && *s == div2_en),
+        "expected ram.clk_en wired to _fast_div2_p0_en: {:?}",
+        ram_inst.connections
+    );
+
+    // Verify clocked property on `m3` is gated by `_fast_div3_p1_en`.
+    assert_eq!(top.properties.len(), 1);
+    assert!(
+        sv.contains("~_fast_div3_p1_en"),
+        "expected property on m3 gated by _fast_div3_p1_en:\n{sv}"
+    );
+
+    // Verify `aux.divide(2).withResetFrom(fast)` counter resets with `_aux_rst_sync_1`.
+    let aux_rst_sync = signal_named(top, "_aux_rst_sync_1");
+    let aux_cnt = signal_named(top, "_aux_div2_cnt");
+    let aux_blk = top
+        .seq_blocks
+        .iter()
+        .find(|sb| sb.reset.as_ref().is_some_and(|r| r.signal == aux_rst_sync))
+        .expect("seq block reset by _aux_rst_sync_1");
+    assert!(
+        aux_blk
+            .reset
+            .as_ref()
+            .unwrap()
+            .stmts
+            .iter()
+            .any(|st| matches!(st, Stmt::Assign { lhs, .. } if lhs.signal() == aux_cnt)),
+        "expected _aux_div2_cnt reset by _aux_rst_sync_1"
+    );
+}
+
+#[test]
+fn module_clock_outputs_clock_mode_and_external_pll_osc_elaborate() {
+    let elab_with_mode = |src: &str, mode: ClockMode| -> IrDesign {
+        let (ws, prog, checked) = load_and_check_single(src);
+        assert!(
+            !checked.has_errors(),
+            "check errors:\n{}",
+            DiagnosticFormatter::new(false).format_all(&checked.diagnostics, ws.source_db())
+        );
+        let res = elaborate_with_options(&prog, &checked, None, ElabOptions { clock_mode: mode });
+        assert!(
+            res.diagnostics.is_empty() && res.design.is_some(),
+            "elab errors:\n{}",
+            DiagnosticFormatter::new(false).format_all(&res.diagnostics, ws.source_db())
+        );
+        let design = res.design.unwrap();
+        verify_design(&design).expect("verify_design");
+        design
+    };
+
+    // 1. RTL `ClockDiv` with chained clock outputs + `gate(en)` on `sync` and `async` resets.
+    let rtl_src = r#"
+module ChainDiv(clk_in: Clock) {
+  output c2: Clock = clk_in.divide(2);
+  output c4: Clock = c2.divide(2);
+  output reg q(Dynamic(c4)): Int(8) = 0#8;
+} {
+  seq c4 { q = q + 1#8; }
+}
+
+@top
+module Top(
+  clk_s: Clock(reset: sync),
+  clk_a: Clock(reset: async),
+) {
+  input en_s(Dynamic(clk_s)): Bits(1);
+  input en_a(Dynamic(clk_a)): Bits(1);
+  output q_div(Dynamic(clk_s)): Int(8);
+  output q_gs(Dynamic(clk_s)): Int(8);
+  output q_ga(Dynamic(clk_a)): Int(8);
+} {
+  mod cd = ChainDiv(clk_s);
+  reg r(Dynamic(cd.c4)): Int(8) = 0#8;
+  seq cd.c4 { r = r + 1#8; }
+  assign q_div = r + cd.q;
+
+  let gs = clk_s.gate(en_s);
+  reg r_gs(Dynamic(gs)): Int(8) = 0#8;
+  seq gs { r_gs = r_gs + 1#8; }
+  assign q_gs = r_gs;
+
+  let ga = clk_a.gate(en_a);
+  reg r_ga(Dynamic(ga)): Int(8) = 0#8;
+  seq ga { r_ga = r_ga + 1#8; }
+  assign q_ga = r_ga;
+}
+"#;
+    let en_design = elab_with_mode(rtl_src, ClockMode::Enable);
+    assert!(
+        !en_design
+            .modules
+            .iter()
+            .any(|m| matches!(m.implementation, neo_ir::Implementation::ClockGate)),
+        "enable mode must not emit neo_clock_gate"
+    );
+    let en_cdiv = en_design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "ChainDiv")
+        .expect("ChainDiv");
+    assert!(en_cdiv.port_by_name("c2_en").is_some());
+    assert!(en_cdiv.port_by_name("c4_en").is_some());
+    assert_full_pipeline(&en_design);
+
+    let clk_design = elab_with_mode(rtl_src, ClockMode::Clock);
+    assert!(
+        clk_design
+            .modules
+            .iter()
+            .any(|m| m.name == "neo_clock_gate"
+                && matches!(m.implementation, neo_ir::Implementation::ClockGate)),
+        "clock mode must emit neo_clock_gate"
+    );
+    let clk_cdiv = clk_design
+        .modules
+        .iter()
+        .find(|m| m.source_name == "ChainDiv")
+        .expect("ChainDiv");
+    assert!(matches!(
+        clk_cdiv
+            .port_by_name("c4")
+            .and_then(|p| clk_cdiv.signal(p.signal))
+            .map(|s| &s.hw_type),
+        Some(HwType::Clock)
+    ));
+    let clk_top = clk_design
+        .modules
+        .iter()
+        .find(|m| m.name == "Top")
+        .expect("Top");
+    // Sync-reset gate ORs enable with sync reset; async-reset gate does not.
+    assert!(
+        clk_top
+            .signals
+            .iter()
+            .any(|s| s.name.contains("_clk_s_gate_rst_")),
+        "expected sync reset OR wire for clk_s gate"
+    );
+    assert!(
+        !clk_top
+            .signals
+            .iter()
+            .any(|s| s.name.contains("_clk_a_gate_rst_")),
+        "async reset gate must not emit OR reset override"
+    );
+    let sv = emit_sv(&clk_design, &SvOptions::default());
+    assert!(sv.contains("module neo_clock_gate"), "SV:\n{sv}");
+    let firrtl_err = emit_firrtl(&clk_design, &FirrtlOptions::default()).unwrap_err();
+    assert!(
+        firrtl_err
+            .to_string()
+            .contains("clock-mode gate modules require SystemVerilog"),
+        "expected clock-mode gate error, got: {firrtl_err}"
+    );
+
+    // 2. External `Pll` (`sync` vs `async` reset) and `Osc` + `withResetFrom`.
+    let ext_src = r#"
+module Pll(clk_in: Clock) {
+  output clk_out: Clock(family: clk_in, divide: 2);
+} {
+  external(clk_in, clk_out);
+}
+
+module Osc() {
+  output clk_out: Clock;
+} {
+  external(clk_out);
+}
+
+@top
+module ExtTop(
+  clk_s: Clock(reset: sync),
+  clk_a: Clock(reset: async),
+) {
+  output q_s(Dynamic(clk_s)): Int(8);
+  output q_a(Dynamic(clk_a)): Int(8);
+  output q_osc(Dynamic(clk_s)): Bits(1);
+} {
+  mod pll_s = Pll(clk_s);
+  reg rs(Dynamic(pll_s.clk_out)): Int(8) = 7#8;
+  seq pll_s.clk_out { rs = rs + 1#8; }
+  assign q_s = rs;
+
+  mod pll_a = Pll(clk_a);
+  reg ra(Dynamic(pll_a.clk_out)): Int(8) = 3#8;
+  seq pll_a.clk_out { ra = ra + 1#8; }
+  assign q_a = ra;
+
+  mod osc = Osc();
+  let c_osc = osc.clk_out.withResetFrom(clk_s);
+  reg r_osc(Dynamic(c_osc)): Bits(1) = 1#1;
+  seq c_osc { r_osc = 0#1; }
+  assign q_osc = Synchronize(r_osc, clk_s);
+}
+"#;
+    let ext_design = elab_with_mode(ext_src, ClockMode::Enable);
+    let ext_top = ext_design
+        .modules
+        .iter()
+        .find(|m| m.name == "ExtTop")
+        .expect("ExtTop");
+    assert!(
+        ext_top
+            .signals
+            .iter()
+            .any(|s| s.name == "_clk_s_rst_stretched"),
+        "expected sync reset stretcher for pll_s"
+    );
+    assert!(
+        !ext_top
+            .signals
+            .iter()
+            .any(|s| s.name == "_clk_a_rst_stretched"),
+        "async PLL must not emit a reset stretcher"
+    );
+    assert!(
+        ext_top
+            .signals
+            .iter()
+            .any(|s| s.name == "_osc_clk_out_rst_sync_1"),
+        "expected 2-FF synchronizer for osc.clk_out.withResetFrom(clk_s)"
     );
 }

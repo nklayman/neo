@@ -1125,6 +1125,62 @@ impl Parser {
                 let name = self.take_ident()?;
                 let timing = self.parse_timing_expr();
                 let ty = self.parse_optional_type_annotation(true);
+                let clock_ty_args = if is_output {
+                    match ty.as_ref() {
+                        Some(Expr::Ident(id)) if id.name == "Clock" => Some(Vec::new()),
+                        Some(Expr::Call { callee, args, .. })
+                            if matches!(callee.as_ref(), Expr::Ident(id) if id.name == "Clock") =>
+                        {
+                            if args.is_empty() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "invalid_clock_output",
+                                    ty.as_ref().unwrap().span(),
+                                    "`Clock()` requires `family:` and `divide:` arguments; omit `()` for an undeclared clock output.",
+                                ));
+                            }
+                            Some(args.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(ty_args) = clock_ty_args {
+                    let expr = if self.take_if_operator(Operator::Assign) {
+                        Some(self.parse_expression())
+                    } else {
+                        None
+                    };
+                    let span = self.span_from(io_start);
+                    if !allow_let {
+                        self.diagnostics.push(Diagnostic::error(
+                            "invalid_clock_output",
+                            span,
+                            "Clock outputs are only allowed in module IO blocks.",
+                        ));
+                        return None;
+                    }
+                    if is_reg {
+                        self.diagnostics.push(Diagnostic::error(
+                            "invalid_clock_output",
+                            span,
+                            "Clock outputs cannot be declared as `output reg`.",
+                        ));
+                    }
+                    if !matches!(timing, TimingExpr::Constant(_)) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "invalid_clock_output",
+                            timing.span(),
+                            "Clock outputs do not take a timing annotation.",
+                        ));
+                    }
+                    return Some(ModuleIo::ClockOutput {
+                        name,
+                        ty_args,
+                        expr,
+                        span,
+                    });
+                }
                 let reg = if is_reg {
                     Some(self.parse_reg_reset())
                 } else {
