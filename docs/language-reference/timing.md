@@ -250,6 +250,41 @@ module SyncPulse(clk_a: Clock(reset: async), clk_b: Clock) {
 - **Reset rule interaction**: the synchronizer flops themselves are unreset and exempt from the [reset rules](/language-reference/registers-and-resets#when-a-reset-decision-is-required), while unreset control registers in the source domain that flow through `Synchronize` into destination control decisions still trigger `unreset_control_register`.
 - **Reset crossings**: to bring a reset from another clock domain into a resetless clock, use [`clk.withResetFrom(other)`](/language-reference/registers-and-resets#attaching-a-reset-with-withresetfrom).
 
+## Multi-bit Clock-Domain Crossings
+
+`Synchronize` intentionally stays 1-bit so multi-bit buses cannot accidentally be synchronized bit-by-bit. Neo provides four dedicated primitives for wider crossings:
+
+### Unchecked Crossing (`UnsafeCross`)
+
+`UnsafeCross(x, clk)` or `UnsafeCross(x, clk, stages: n)` converts any `LogicType` value from another clock domain into `Dynamic(clk)`:
+
+- **`stages` default `0`**: `n >= 0` (`argument_invariant_error` otherwise). With `stages: 0`, no registers are inserted and combinational paths through `UnsafeCross` remain visible to combinational loop detection. With `stages >= 1`, unreset registers on `clk` are inserted and combinational paths are broken.
+- **No constants**: passing a `Constant` value is rejected (`unsafe_cross_of_constant`).
+- **Control-reset propagation**: unreset source registers still trace through `UnsafeCross` to downstream control decisions (`unreset_control_register`).
+
+### Gray-Code Synchronizer (`GraySync`)
+
+`GraySync(x, clk)` or `GraySync(x, clk, stages: n)` transfers counters or pointers whose value changes by at most one step per source clock edge:
+
+- **Scalar types only**: accepts `Bits(w)` or `Int(w)` with Z3-proven `w >= 1` (`type_mismatch` otherwise, and `graysync_of_constant` for constants).
+- **Stage count**: optional `stages: n` with Z3-proven `n >= 2` (default `2`).
+- **Hardware structure**: registers the binary-to-Gray encoding on `x`'s source clock (so combinational glitches are never sampled downstream), passes the Gray vector through `stages` unreset synchronizer flops on `clk`, and decodes Gray-to-binary in logarithmic-depth combinational logic.
+
+### Closed-Loop Toggle Handshake (`HandshakeSync`)
+
+`mod hs = HandshakeSync(T, src_clk, dst_clk)` or `HandshakeSync(T, src_clk, dst_clk, stages: n)` instantiates a single-item ready/valid cross-domain bridge:
+
+- **Interfaces**: `consumes enq: Decoupled(T, src_clk)` and `provides deq: Decoupled(T, dst_clk)`. Any `LogicType` `T` (including structs, arrays, and zero-width types like `Bits(0)`) is supported.
+- **Stage count and resets**: `stages` defaults to `2` (`n >= 2`). Both `src_clk` and `dst_clk` must have resets (`clock_has_no_reset`, so parametric clocks need `where src_clk.hasReset && dst_clk.hasReset`).
+- **Control-reset tracking**: `enq.req` (tag) and `deq.ready` are treated as control decisions, and payload data flows into `deq.req` for downstream reset checks.
+
+### Asynchronous FIFO (`AsyncFifo`)
+
+`mod fifo = AsyncFifo(T, depth, wr_clk, rd_clk)` or `AsyncFifo(T, depth, wr_clk, rd_clk, stages: n)` instantiates a Gray-coded dual-clock FIFO for streaming multi-bit transfers:
+
+- **Parameters**: `T` is any `LogicType`, `depth` must be proven by Z3 to be a power of two `>= 2` (`argument_invariant_error`, up to `4096` entries during elaboration), and `stages` defaults to `2` (`n >= 2`). Both `wr_clk` and `rd_clk` must have resets (`clock_has_no_reset`).
+- **Interfaces**: `consumes enq: Decoupled(T, wr_clk)` and `provides deq: Decoupled(T, rd_clk)`. Supports gated or divided clocks seamlessly via Neo's clock-enable ports and synthesizes cleanly in both SystemVerilog and FIRRTL (`firtool`).
+
 ## Catching Clock-Domain Crossings
 
 Neo reports an error for unguarded crossings between unrelated clocks:
@@ -278,4 +313,4 @@ module DualClock(clk_a: Clock, clk_b: Clock) {
 }
 ```
 
-Single-bit crossings across unrelated clock families use `Synchronize`, a clock and its [gated clocks](#crossing-between-a-clock-and-its-gated-clocks) follow their own rules, and aligned crossings between clocks of one family follow the [divided clock rules](#divided-clocks-and-module-clock-outputs).
+Crossings across unrelated clock families use `Synchronize` (1-bit), `GraySync`, `HandshakeSync`, `AsyncFifo`, `UnsafeCross`, or a dual-clock [`memory`](/language-reference/hardware-modules#memory). Clocks derived from one source follow the [gated clock rules](#crossing-between-a-clock-and-its-gated-clocks) and [divided clock rules](#divided-clocks-and-module-clock-outputs).

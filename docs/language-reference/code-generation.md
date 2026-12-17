@@ -23,7 +23,8 @@ When validation passes with no errors, `neo build` specializes your parameterize
 | Fixed projections, decoded register writes and vector or array operations | Supported | Lowered through shared IR | Supported (with O(1) / bit-scan lowering) |
 | Masked `case` | Disjoint comparisons | Disjoint comparisons | Disjoint comparisons |
 | Derived clocks (`clk.divide(...)`, `clk.gate(...)`, clock outputs) | Enable-mode (`--clock-mode enable`, default) or clock-mode (`neo_clock_gate` via `--clock-mode clock`) | Enable-mode only | Enable-mode only (coalesced + fused) |
-| `memory` | Supported | Rejected | Supported (sync/async + gated enable) |
+| CDC primitives (`Synchronize`, `GraySync`, `HandshakeSync`, `AsyncFifo`, `UnsafeCross`) | Supported (`always_ff` / RTL modules) | Supported (pure RTL lowering) | Supported (multi-clock stepping) |
+| `memory` (single-clock or dual-clock) | Supported | Rejected | Supported (single/dual-clock, sync/async + gated enable) |
 | `external` modules | Supported | Rejected | Rejected (requires SystemVerilog) |
 | `assert`, `assume` and `cover` | Omitted when `SYNTHESIS` is defined | Rejected | `assert` enforced; `assume`/`cover` ignored |
 

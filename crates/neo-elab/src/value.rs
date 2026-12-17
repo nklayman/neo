@@ -584,6 +584,10 @@ pub enum Builtin {
     Dynamic,
     Reg,
     Synchronize,
+    UnsafeCross,
+    GraySync,
+    HandshakeSync,
+    AsyncFifo,
     Connect,
     /// `c.divide(k [, phase: p])`: derives a divided clock from `c`.
     ClockDivide {

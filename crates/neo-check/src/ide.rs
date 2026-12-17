@@ -6,8 +6,8 @@ use crate::checker::{
 use crate::timing::TimingVal;
 use crate::types::{
     BoolMethodKind, BuiltinKind, DeclId, DeclKind, InterfaceInstInfo, InterfaceKind,
-    InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal, ModuleInstInfo, UIntMethodKind,
-    ValueMethodKind,
+    InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal, ModuleInstInfo, ModuleOrigin,
+    UIntMethodKind, ValueMethodKind,
 };
 
 impl Checker<'_> {
@@ -93,7 +93,10 @@ impl Checker<'_> {
                 (format!(": {ty_str}"), None)
             }
             MetaVal::ModuleInst(inst) => {
-                let decl_name = self.decls.get(inst.decl).name.clone();
+                let decl_name = match &inst.origin {
+                    ModuleOrigin::Decl(d) => self.decls.get(*d).name.clone(),
+                    ModuleOrigin::Builtin(name) => (*name).to_string(),
+                };
                 (format!(": {decl_name}"), None)
             }
             _ => return,
@@ -383,7 +386,10 @@ impl Checker<'_> {
                 self.record_decl_hover(span, *decl_id);
             }
             MetaVal::ModuleInst(inst) => {
-                let decl_name = self.decls.get(inst.decl).name.clone();
+                let decl_name = match &inst.origin {
+                    ModuleOrigin::Decl(d) => self.decls.get(*d).name.clone(),
+                    ModuleOrigin::Builtin(name) => (*name).to_string(),
+                };
                 let detail = self.format_module_inst_summary(inst);
                 self.record_hover(span, format!("mod {name}: {decl_name}"), detail);
             }
@@ -845,6 +851,10 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String, Option<&'static 
         BuiltinKind::Dynamic => doc_entry_parts("Dynamic"),
         BuiltinKind::Reg => doc_entry_parts("Reg"),
         BuiltinKind::Synchronize => doc_entry_parts("Synchronize"),
+        BuiltinKind::UnsafeCross => doc_entry_parts("UnsafeCross"),
+        BuiltinKind::GraySync => doc_entry_parts("GraySync"),
+        BuiltinKind::HandshakeSync => doc_entry_parts("HandshakeSync"),
+        BuiltinKind::AsyncFifo => doc_entry_parts("AsyncFifo"),
         BuiltinKind::Connect => doc_entry_parts("connect"),
         BuiltinKind::ClockDivide { clock } => {
             let doc = neo_syntax::docs::lookup_hover_doc(".divide")

@@ -17,7 +17,10 @@ use neo_diag::{Diagnostic, Span};
 
 use crate::checker::Checker;
 use crate::context::DecisionKind;
-use crate::types::{AssignPath, AssignRoot, CtrlRead, LogicTy, RegResetDecision, RegisterInfo, TagPaths};
+use crate::types::{
+    AssignPath, AssignRoot, CtrlRead, LogicTy, ModuleOrigin, RegResetDecision, RegisterInfo,
+    TagPaths,
+};
 
 type Ports = Vec<(String, AssignRoot)>;
 
@@ -328,7 +331,10 @@ impl Checker<'_> {
         let mut enter = HashMap::new();
         let mut leave: HashMap<AssignRoot, Vec<(u32, AssignRoot)>> = HashMap::new();
         for inst in instances {
-            let Some((inputs, outputs)) = ports.get(&inst.decl) else {
+            let ModuleOrigin::Decl(decl) = inst.origin else {
+                continue;
+            };
+            let Some((inputs, outputs)) = ports.get(&decl) else {
                 continue;
             };
             let resolve = |key: &str| -> Option<AssignRoot> {

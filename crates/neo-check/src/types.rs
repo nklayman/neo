@@ -563,6 +563,10 @@ pub enum BuiltinKind {
     Dynamic,
     Reg,
     Synchronize,
+    UnsafeCross,
+    GraySync,
+    HandshakeSync,
+    AsyncFifo,
     Connect,
     /// `c.divide`: derives a divided aligned clock from `c` (§4.2 of the clocks spec).
     ClockDivide {
@@ -667,10 +671,17 @@ pub struct PortInfo {
     pub def_span: Span,
 }
 
-/// Instantiated submodule (`mod foo = Bar(...)`).
+/// Origin of a module instantiation (a declared module or a built-in CDC module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleOrigin {
+    Decl(DeclId),
+    Builtin(&'static str),
+}
+
+/// Instantiated submodule (`mod foo = Bar(...)` or built-in CDC module).
 #[derive(Debug, Clone)]
 pub struct ModuleInstInfo {
-    pub decl: DeclId,
+    pub origin: ModuleOrigin,
     pub args: Vec<TypeArg>,
     pub inst_id: u32,
     pub inst_name: String,

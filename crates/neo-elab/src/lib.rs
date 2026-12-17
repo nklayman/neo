@@ -1,6 +1,7 @@
 //! Monomorphizing concrete elaborator lowering checked Neo programs to [`neo_ir::IrDesign`].
 
 mod builder;
+mod cdc;
 mod eval;
 mod lower;
 mod resets;
@@ -159,6 +160,7 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) used_module_names: HashSet<String>,
     pub(crate) reserved_top_names: HashMap<SpecKey, String>,
     pub(crate) clock_gate_module: Option<ModuleId>,
+    pub(crate) cdc_mod_cache: HashMap<cdc::CdcModKey, ModuleId>,
     pub(crate) next_module_id: u32,
 }
 
@@ -185,6 +187,7 @@ impl<'a> Elaborator<'a> {
             used_module_names,
             reserved_top_names: HashMap::new(),
             clock_gate_module: None,
+            cdc_mod_cache: HashMap::new(),
             next_module_id: 0,
         }
     }
@@ -302,6 +305,10 @@ impl<'a> Elaborator<'a> {
         scope.insert("Dynamic", Val::builtin(Builtin::Dynamic));
         scope.insert("Reg", Val::builtin(Builtin::Reg));
         scope.insert("Synchronize", Val::builtin(Builtin::Synchronize));
+        scope.insert("UnsafeCross", Val::builtin(Builtin::UnsafeCross));
+        scope.insert("GraySync", Val::builtin(Builtin::GraySync));
+        scope.insert("HandshakeSync", Val::builtin(Builtin::HandshakeSync));
+        scope.insert("AsyncFifo", Val::builtin(Builtin::AsyncFifo));
         scope.insert("true", Val::Bool(true));
         scope.insert("false", Val::Bool(false));
         scope

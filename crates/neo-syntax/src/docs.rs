@@ -865,6 +865,10 @@ impl BuiltinTypeDoc {
 enum BuiltinFnDoc {
     Reg,
     Synchronize,
+    UnsafeCross,
+    GraySync,
+    HandshakeSync,
+    AsyncFifo,
     Clog2,
     Connect,
     Memory,
@@ -878,6 +882,10 @@ impl BuiltinFnDoc {
     const ALL: &'static [Self] = &[
         Self::Reg,
         Self::Synchronize,
+        Self::UnsafeCross,
+        Self::GraySync,
+        Self::HandshakeSync,
+        Self::AsyncFifo,
         Self::Clog2,
         Self::Connect,
         Self::Memory,
@@ -909,15 +917,79 @@ impl BuiltinFnDoc {
                 key: "Synchronize",
                 category: "Clock-Domain Crossing",
                 signature: "Synchronize(x: Bits(1), clk: Clock[, stages: n]) -> Bits(1)",
-                excerpt: "Synchronizes a 1-bit signal from any clock into `Dynamic(clk)` through an unreset flop chain (`stages >= 2`, default `2`), exempt from register reset rules.",
+                excerpt: "Synchronizes a 1-bit signal from any clock into `Dynamic(clk)` through an unreset flop chain (`stages >= 2`, default `2`), exempt from register reset rules. For multi-bit signals use `GraySync`, `HandshakeSync`, `AsyncFifo`, or `UnsafeCross`.",
                 links: &[
                     link_guide!(
                         "Clock-Domain Crossing",
-                        "/guide/timing-and-clocks#clock-domain-crossing-synchronize",
+                        "/guide/timing-and-clocks#crossing-clock-domains-synchronize",
                     ),
                     link_ref!(
                         "Synchronizers",
-                        "/language-reference/timing#synchronizers",
+                        "/language-reference/timing#crossing-clock-domains-synchronize",
+                    ),
+                ],
+            },
+            Self::UnsafeCross => HoverDoc {
+                key: "UnsafeCross",
+                category: "Clock-Domain Crossing",
+                signature: "UnsafeCross(x: T, clk: Clock[, stages: n]) -> T",
+                excerpt: "Explicit unchecked multi-bit crossing into `Dynamic(clk)` for quasi-static configuration or handshake-held buses (`stages >= 0`, default `0`). Unlike `Synchronize`, accepts any logic type without guaranteeing glitch freedom.",
+                links: &[
+                    link_guide!(
+                        "Multi-Bit Clock Crossings",
+                        "/guide/timing-and-clocks#multi-bit-crossings",
+                    ),
+                    link_ref!(
+                        "Multi-Bit Crossings",
+                        "/language-reference/timing#multi-bit-crossings",
+                    ),
+                ],
+            },
+            Self::GraySync => HoverDoc {
+                key: "GraySync",
+                category: "Clock-Domain Crossing",
+                signature: "GraySync(x: Bits(w) | Int(w), clk: Clock[, stages: n]) -> Bits(w) | Int(w)",
+                excerpt: "Synchronizes a counter across clocks by encoding binary to Gray on `x`'s clock, passing `stages >= 2` (default `2`) flops on `clk`, and decoding Gray back to binary. Safe only when `x` steps by at most +/-1 per source cycle.",
+                links: &[
+                    link_guide!(
+                        "Multi-Bit Clock Crossings",
+                        "/guide/timing-and-clocks#multi-bit-crossings",
+                    ),
+                    link_ref!(
+                        "Multi-Bit Crossings",
+                        "/language-reference/timing#multi-bit-crossings",
+                    ),
+                ],
+            },
+            Self::HandshakeSync => HoverDoc {
+                key: "HandshakeSync",
+                category: "Clock-Domain Crossing Module",
+                signature: "HandshakeSync(T: LogicType, src_clk: Clock, dst_clk: Clock[, stages: n]) -> Module",
+                excerpt: "Closed-loop toggle-handshake synchronizer with `consumer enq: Decoupled(T, src_clk)` and `deq: Decoupled(T, dst_clk)` for coherent multi-bit transfers (`stages >= 2`, default `2`; requires resets on both clocks).",
+                links: &[
+                    link_guide!(
+                        "Multi-Bit Clock Crossings",
+                        "/guide/timing-and-clocks#multi-bit-crossings",
+                    ),
+                    link_ref!(
+                        "Multi-Bit Crossings",
+                        "/language-reference/timing#multi-bit-crossings",
+                    ),
+                ],
+            },
+            Self::AsyncFifo => HoverDoc {
+                key: "AsyncFifo",
+                category: "Clock-Domain Crossing Module",
+                signature: "AsyncFifo(T: LogicType, depth: UInt, wr_clk: Clock, rd_clk: Clock[, stages: n]) -> Module",
+                excerpt: "Gray-coded dual-clock FIFO (`depth >= 2` power of two) with `consumer enq: Decoupled(T, wr_clk)` and `deq: Decoupled(T, rd_clk)` (`stages >= 2`, default `2`; requires resets on both clocks).",
+                links: &[
+                    link_guide!(
+                        "Multi-Bit Clock Crossings",
+                        "/guide/timing-and-clocks#multi-bit-crossings",
+                    ),
+                    link_ref!(
+                        "Multi-Bit Crossings",
+                        "/language-reference/timing#multi-bit-crossings",
                     ),
                 ],
             },
@@ -950,8 +1022,8 @@ impl BuiltinFnDoc {
             Self::Memory => HoverDoc {
                 key: "memory",
                 category: "Module Directive",
-                signature: "memory(clk, depth, sync_read[, init_val]);",
-                excerpt: "Implements a module body as a parameterized multi-port RAM with byte-enable write masks and selectable sync or async reads.",
+                signature: "memory([wr_clk, ]clk_or_rd_clk, depth, sync_read[, init_val]);",
+                excerpt: "Implements a module body as a parameterized multi-port RAM (single-clock or dual-clock write/read) with byte-enable write masks and selectable sync or async reads.",
                 links: &[link_ref!(
                     "Memory Modules",
                     "/language-reference/hardware-modules#memory",
@@ -1615,6 +1687,10 @@ fn is_bare_builtin_ident(name: &str) -> bool {
         name,
         "Reg"
             | "Synchronize"
+            | "UnsafeCross"
+            | "GraySync"
+            | "HandshakeSync"
+            | "AsyncFifo"
             | "Bits"
             | "Int"
             | "Array"
@@ -1875,6 +1951,23 @@ mod tests {
         assert_eq!(
             scan_keys("let slow = fast.divide(2, phase: 1); let ts = t.on(slow);"),
             vec!["let", ".divide", "let", ".on"]
+        );
+        assert_eq!(
+            scan_keys(
+                "let u = UnsafeCross(v, clk_b); let g = GraySync(cnt, clk_b); mod hs = HandshakeSync(Int(8), clk_a, clk_b); mod ff = AsyncFifo(Int(8), 4, clk_a, clk_b);"
+            ),
+            vec![
+                "let",
+                "UnsafeCross",
+                "let",
+                "GraySync",
+                "mod",
+                "HandshakeSync",
+                "Int",
+                "mod",
+                "AsyncFifo",
+                "Int",
+            ]
         );
     }
 

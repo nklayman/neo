@@ -1092,9 +1092,17 @@ fn collect_module_root_signals(
     }
     match &m.implementation {
         Implementation::Rtl | Implementation::External | Implementation::ClockGate => {}
-        Implementation::Memory { clock, enable, .. } => {
+        Implementation::Memory {
+            clock,
+            enable,
+            read_clock,
+            read_enable,
+            ..
+        } => {
             out.insert(*clock);
             out.extend(*enable);
+            out.extend(*read_clock);
+            out.extend(*read_enable);
         }
     }
     let collect_stmts: fn(&[Stmt], &mut HashSet<SignalId>) = if include_stmt_reads {
@@ -1859,9 +1867,18 @@ fn fold_output_port_aliases(m: &mut IrModule, mut debug: Option<&mut IrModuleDeb
             ext_refs.insert(*sid);
         }
     }
-    if let Implementation::Memory { clock, enable, .. } = &m.implementation {
+    if let Implementation::Memory {
+        clock,
+        enable,
+        read_clock,
+        read_enable,
+        ..
+    } = &m.implementation
+    {
         ext_refs.insert(*clock);
         ext_refs.extend(*enable);
+        ext_refs.extend(*read_clock);
+        ext_refs.extend(*read_enable);
     }
 
     // Count all writes and reads across the module.

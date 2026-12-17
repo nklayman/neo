@@ -176,29 +176,47 @@ module Osc() {
 - An `external(...)` module's `output clk_out: Clock(family: clk_in, divide: k);` declares a trusted PLL relationship in `clk_in`'s family (stretching 1-cycle synchronous resets across `k` cycles of `clk_in` so `clk_out` always captures a reset edge).
 - A bare `output clk_out: Clock;` inside an `external(...)` module starts an unrelated clock family with `hasReset == false`.
 
-## Crossing Clock Domains (`Synchronize`)
+## Crossing Clock Domains
 
-To move a 1-bit control or handshake signal safely from `clk_a` to `clk_b` (or from an undeclared `osc.clk_out`), wrap it in `Synchronize`:
+Neo rejects unguarded crossings between unrelated clocks, keeping each primitive's role explicit:
+
+- **1-bit control/status (`Synchronize`)**: `Synchronize(x, clk[, stages: n])` builds an unreset flip-flop chain on `clk` (2 stages by default, `n >= 2`) for a 1-bit `Bits(1)` or `Int(1)` signal.
+- **Unchecked multi-bit crossing (`UnsafeCross`)**: `UnsafeCross(x, clk[, stages: n])` moves any `LogicType` value into `Dynamic(clk)` without encoding checks (`stages >= 0`, default `0`; combinational when `0`, unreset flops when `>= 1`). Use this only when external invariants keep the source stable (such as quasi-static config or valid-gated data).
+- **Gray-coded counters and pointers (`GraySync`)**: `GraySync(x, clk[, stages: n])` registers the binary-to-Gray conversion on `x`'s clock, synchronizes through `n >= 2` unreset stages (default `2`) on `clk`, and decodes Gray-to-binary in combinational logic. Supports single-bit or multi-bit `Bits(w)` and `Int(w)` (`w >= 1`) that change by at most +/-1 per source cycle.
+- **Single-item multi-bit transfer (`HandshakeSync`)**: `mod hs = HandshakeSync(T, src_clk, dst_clk[, stages: n]);` creates a closed-loop toggle handshake module with `consumes enq: Decoupled(T, src_clk)` and `provides deq: Decoupled(T, dst_clk)` (`n >= 2`, default `2`). Both clocks must have resets.
+- **Streaming multi-bit buffer (`AsyncFifo`)**: `mod fifo = AsyncFifo(T, depth, wr_clk, rd_clk[, stages: n]);` creates a Gray-coded asynchronous FIFO (`depth >= 2` a power of two, `stages >= 2`, default `2`) with `enq: Decoupled(T, wr_clk)` and `deq: Decoupled(T, rd_clk)`. Both clocks must have resets.
+- **Dual-clock RAM (`memory`)**: `memory(wr_clk, rd_clk, depth, synchronous[, initial_word])` gives write ports (`waddr`, `wdata`, `wmask`) `Dynamic(wr_clk)` timing and read ports (`raddr`, `rdata`) `Dynamic(rd_clk)` timing.
 
 ```neo
 @top
 module Bridge(clk_a: Clock(reset: async), clk_b: Clock) {
   let clk_b_r = clk_b.withResetFrom(clk_a);
   input pulse_a(Dynamic(clk_a)): Bits(1);
+  consumes stream_in: Decoupled(Int(16), clk_a);
+  provides stream_out: Decoupled(Int(16), clk_b_r);
   output reg seen_b(Dynamic(clk_b_r)): Bits(1) = 0#1;
   output seen_b3(Dynamic(clk_b)): Bits(1);
+  output gray_b(Dynamic(clk_b)): Int(8);
 } {
+  reg cnt(Dynamic(clk_a)): Int(8) = 0#8;
+  seq clk_a { cnt = cnt + 1#8; }
+
   assign seen_b3 = Synchronize(pulse_a, clk_b, stages: 3);
+  assign gray_b = GraySync(cnt, clk_b);
   seq clk_b_r {
     seen_b = Synchronize(pulse_a, clk_b); // default 2 stages
   }
+
+  mod fifo = AsyncFifo(Int(16), 4, clk_a, clk_b_r);
+  connect(stream_in, fifo.enq);
+  connect(fifo.deq, stream_out);
 }
 ```
 
-`Synchronize(x, clk)` creates a chain of unreset flip-flops on `clk` (2 stages by default, or `stages: n` where Z3 can prove `n >= 2`) and produces a `Dynamic(clk)` signal. Only 1-bit scalar values (`Bits(1)` or `Int(1)`) are accepted, and constants do not need synchronization.
+For exact signatures, reset rules, and gated-clock crossing rules, see the [Timing & Clock Domains Reference](/language-reference/timing), [Hardware Modules](/language-reference/hardware-modules), and [Registers & Resets Reference](/language-reference/registers-and-resets).
 
 ## Attaching Resets Across Domains (`withResetFrom`)
 
 When a secondary clock (or an undeclared external clock output such as `osc.clk_out`) enters without its own reset, `clk_b.withResetFrom(clk_a)` generates a 2-stage asynchronous-assert, synchronous-release reset synchronizer on `clk_b` driven by `clk_a`'s reset (like `clk_b_r` above). Registers and child modules on `clk_b_r` interoperate freely with signals on `clk_b`, while gaining a valid synchronized reset. Divided family clocks (`clk.divide(...)`) and trusted external PLLs inherit `hasReset` from their source clock automatically.
 
-For exact subtyping rules (`Constant <= SingleCycle <= Dynamic`), `Synchronize`, generated clock port naming, and gated-clock crossing rules, see the [Timing & Clock Domains Reference](/language-reference/timing) and [Registers & Resets Reference](/language-reference/registers-and-resets).
+For exact subtyping rules (`Constant <= SingleCycle <= Dynamic`), CDC primitives, generated clock port naming, and gated-clock crossing rules, see the [Timing & Clock Domains Reference](/language-reference/timing) and [Registers & Resets Reference](/language-reference/registers-and-resets).

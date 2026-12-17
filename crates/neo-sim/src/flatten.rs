@@ -177,13 +177,25 @@ pub struct FlatMemory {
     pub waddr: FlatSigId,
     pub wdata: FlatSigId,
     pub wmask: FlatSigId,
-    /// On a gated clock, the 1-bit enable of writes and synchronous reads.
+    /// On a gated clock, the 1-bit enable of writes (and synchronous reads when single-clock).
     pub enable: Option<FlatSigId>,
+    /// Clock domain driving synchronous reads (`clock` for single-clock memories).
+    pub read_clock: ClockId,
+    /// On a gated `read_clock`, the 1-bit enable of synchronous reads.
+    pub read_enable: Option<FlatSigId>,
 }
 
 impl FlatMemory {
     pub fn address_width(&self) -> u32 {
         u32::BITS - self.depth.saturating_sub(1).leading_zeros()
+    }
+
+    pub fn is_dual_clock(&self) -> bool {
+        self.read_clock != self.clock || self.read_enable != self.enable
+    }
+
+    pub fn active_on_clock(&self, clk: ClockId) -> bool {
+        self.clock == clk || (self.synchronous && self.read_clock == clk)
     }
 }
 
@@ -816,12 +828,21 @@ impl<'a> Flattener<'a> {
                 synchronous,
                 initial,
                 enable,
+                read_clock,
+                read_enable,
             } => {
                 let port = |name: &str| {
                     let p = m
                         .port_by_name(name)
                         .ok_or_else(|| SimError::new(format!("missing RAM port {name}")))?;
                     signal(p.signal)
+                };
+                let wr_en = enable.map(signal).transpose()?;
+                let rd_clk_sig = read_clock.unwrap_or(*clk);
+                let rd_en = if read_clock.is_some() {
+                    read_enable.map(signal).transpose()?
+                } else {
+                    wr_en
                 };
                 self.memories.push(FlatMemory {
                     clock: clock(*clk)?,
@@ -836,7 +857,9 @@ impl<'a> Flattener<'a> {
                     waddr: port("waddr")?,
                     wdata: port("wdata")?,
                     wmask: port("wmask")?,
-                    enable: enable.map(signal).transpose()?,
+                    enable: wr_en,
+                    read_clock: clock(rd_clk_sig)?,
+                    read_enable: rd_en,
                 });
             }
         }

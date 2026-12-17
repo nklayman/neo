@@ -9,10 +9,10 @@ use crate::checker::Checker;
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingJoin, TimingVal};
 use crate::types::{
-    AssignPath, BoolMethodKind, BuiltinKind, InterfaceFieldInfo, InterfaceKind, InterfaceRefInfo,
-    LogicTy, LogicValInfo, MetaVal, TypeArg, UIntMethodKind, ValueMethodKind,
-    failing_cond_assignable_to, failing_cond_interface_kind_eq, interface_kind_eq,
-    is_assignable_to,
+    AssignPath, BoolMethodKind, BuiltinKind, InterfaceFieldInfo, InterfaceInstInfo, InterfaceKind,
+    InterfaceRefInfo, LogicTy, LogicValInfo, MetaVal, ModuleInstInfo, ModuleOrigin, TypeArg,
+    UIntMethodKind, ValueMethodKind, failing_cond_assignable_to, failing_cond_interface_kind_eq,
+    interface_kind_eq, is_assignable_to,
 };
 
 impl Checker<'_> {
@@ -30,6 +30,10 @@ impl Checker<'_> {
         scope.insert("Dynamic", MetaVal::BuiltinFn(BuiltinKind::Dynamic), None);
         scope.insert("Reg", MetaVal::BuiltinFn(BuiltinKind::Reg), None);
         scope.insert("Synchronize", MetaVal::BuiltinFn(BuiltinKind::Synchronize), None);
+        scope.insert("UnsafeCross", MetaVal::BuiltinFn(BuiltinKind::UnsafeCross), None);
+        scope.insert("GraySync", MetaVal::BuiltinFn(BuiltinKind::GraySync), None);
+        scope.insert("HandshakeSync", MetaVal::BuiltinFn(BuiltinKind::HandshakeSync), None);
+        scope.insert("AsyncFifo", MetaVal::BuiltinFn(BuiltinKind::AsyncFifo), None);
         scope.insert("true", MetaVal::Bool(self.ctx.bool_val(true)), None);
         scope.insert("false", MetaVal::Bool(self.ctx.bool_val(false)), None);
         scope
@@ -54,6 +58,10 @@ impl Checker<'_> {
             BuiltinKind::Dynamic => self.builtin_dynamic(args, call_span, scope),
             BuiltinKind::Reg => self.builtin_reg(args, call_span, scope),
             BuiltinKind::Synchronize => self.builtin_synchronize(args, call_span, scope),
+            BuiltinKind::UnsafeCross => self.builtin_unsafe_cross(args, call_span, scope),
+            BuiltinKind::GraySync => self.builtin_gray_sync(args, call_span, scope),
+            BuiltinKind::HandshakeSync => self.builtin_handshake_sync(args, call_span, scope),
+            BuiltinKind::AsyncFifo => self.builtin_async_fifo(args, call_span, scope),
             BuiltinKind::Connect => self.builtin_connect(args, call_span, scope),
             BuiltinKind::ClockDivide { clock } => {
                 self.builtin_clock_divide(&clock, args, call_span, scope)
@@ -233,6 +241,40 @@ impl Checker<'_> {
         MetaVal::LogicType(LogicTy::Option(Box::new(inner)))
     }
 
+    fn make_decoupled_fields(
+        &mut self,
+        inner: &LogicTy,
+        clock: &ClockDomain,
+        span: Span,
+    ) -> (HashMap<String, InterfaceFieldInfo>, Vec<String>) {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "ready".to_string(),
+            InterfaceFieldInfo {
+                name: "ready".to_string(),
+                is_output: false,
+                ty: LogicTy::Bits(self.ctx.int_val(1)),
+                timing: TimingVal::Dynamic {
+                    clock: clock.clone(),
+                },
+                span,
+            },
+        );
+        fields.insert(
+            "req".to_string(),
+            InterfaceFieldInfo {
+                name: "req".to_string(),
+                is_output: true,
+                ty: LogicTy::Option(Box::new(inner.clone())),
+                timing: TimingVal::Dynamic {
+                    clock: clock.clone(),
+                },
+                span,
+            },
+        );
+        (fields, vec!["ready".to_string(), "req".to_string()])
+    }
+
     fn builtin_decoupled(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
         if args.len() == 1 {
             self.emit_error(
@@ -250,36 +292,12 @@ impl Checker<'_> {
         let (Some(inner), Some(clock)) = (inner, clock) else {
             return MetaVal::Invalid;
         };
-        let mut fields = HashMap::new();
-        fields.insert(
-            "ready".to_string(),
-            InterfaceFieldInfo {
-                name: "ready".to_string(),
-                is_output: false,
-                ty: LogicTy::Bits(self.ctx.int_val(1)),
-                timing: TimingVal::Dynamic {
-                    clock: clock.clone(),
-                },
-                span: call_span,
-            },
-        );
-        fields.insert(
-            "req".to_string(),
-            InterfaceFieldInfo {
-                name: "req".to_string(),
-                is_output: true,
-                ty: LogicTy::Option(Box::new(inner.clone())),
-                timing: TimingVal::Dynamic {
-                    clock: clock.clone(),
-                },
-                span: call_span,
-            },
-        );
+        let (fields, field_order) = self.make_decoupled_fields(&inner, &clock, call_span);
         MetaVal::InterfaceRef(InterfaceRefInfo {
             kind: InterfaceKind::Decoupled(Box::new(inner.clone())),
             args: vec![TypeArg::LogicType(inner), TypeArg::Clock(clock)],
             fields,
-            field_order: vec!["ready".to_string(), "req".to_string()],
+            field_order,
         })
     }
 
@@ -800,6 +818,383 @@ impl Checker<'_> {
         let mut result = LogicValInfo::rvalue(val.ty, TimingVal::Dynamic { clock: dst_clk });
         self.check_seq_read_clock(&mut result, call_span);
         MetaVal::LogicVal(result)
+    }
+
+    fn parse_stages_arg(
+        &mut self,
+        extra_args: &[Expr],
+        scope: &Scope,
+        min_stages: i64,
+        builtin_name: &str,
+        err_code: &'static str,
+        usage: &str,
+    ) -> (Option<IntExpr>, bool) {
+        let mut stages_expr: Option<&Expr> = None;
+        let mut args_ok = true;
+        for a in extra_args {
+            match a {
+                Expr::NamedArg { name, value, .. }
+                    if name.name == "stages" && stages_expr.is_none() =>
+                {
+                    stages_expr = Some(value);
+                }
+                other => {
+                    args_ok = false;
+                    self.emit_error(err_code, other.span(), usage);
+                }
+            }
+        }
+        let Some(e) = stages_expr else {
+            return (None, args_ok);
+        };
+        let Some(n) = self.expect_uint_arg(e, scope) else {
+            return (None, false);
+        };
+        let min_val = self.ctx.int_val(min_stages);
+        let ok = self.require_valid(&n.ge(&min_val), e.span(), "argument_invariant_error", || {
+            format!("`{builtin_name}` requires `stages` to be at least {min_stages}, got `{n}`.")
+        });
+        (ok.then_some(n), args_ok && ok)
+    }
+
+    fn require_clock_has_reset(&mut self, clk: &ClockDomain, span: Span, what: &str) -> bool {
+        let ClockDomain::Clock { has_reset, .. } = clk else {
+            return true;
+        };
+        match self.solver.check_validity(has_reset) {
+            Validity::Valid => true,
+            Validity::Invalid => {
+                if self.solver.check_validity(&has_reset.not()) == Validity::Valid {
+                    self.emit_error(
+                        "clock_has_no_reset",
+                        span,
+                        format!(
+                            "{} has no reset, so `{what}` cannot use it.",
+                            clk.describe_clock()
+                        ),
+                    );
+                } else {
+                    self.emit_error(
+                        "clock_has_no_reset",
+                        span,
+                        format!(
+                            "Cannot prove {} has a reset for `{what}`. Add `where {}.hasReset`.",
+                            clk.describe_clock(),
+                            clk.name()
+                        ),
+                    );
+                }
+                false
+            }
+            Validity::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    span,
+                    format!(
+                        "Z3 solver could not verify whether {} has a reset.",
+                        clk.describe_clock()
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    fn make_cdc_module_inst(
+        &mut self,
+        builtin_name: &'static str,
+        ty: LogicTy,
+        src_clk: ClockDomain,
+        dst_clk: ClockDomain,
+        call_span: Span,
+    ) -> MetaVal {
+        let mut interfaces = HashMap::new();
+        for (iname, is_consumer, clk) in [("enq", true, src_clk), ("deq", false, dst_clk)] {
+            let intf_inst_id = self.fresh_inst_id();
+            let (fields, field_order) = self.make_decoupled_fields(&ty, &clk, call_span);
+            interfaces.insert(
+                iname.to_string(),
+                InterfaceInstInfo {
+                    kind: InterfaceKind::Decoupled(Box::new(ty.clone())),
+                    args: vec![TypeArg::LogicType(ty.clone()), TypeArg::Clock(clk)],
+                    inst_id: intf_inst_id,
+                    inst_name: iname.to_string(),
+                    is_consumer,
+                    from_submodule: true,
+                    fields,
+                    field_order,
+                    def_span: call_span,
+                },
+            );
+        }
+        MetaVal::ModuleInst(ModuleInstInfo {
+            origin: ModuleOrigin::Builtin(builtin_name),
+            args: Vec::new(),
+            inst_id: self.fresh_inst_id(),
+            inst_name: builtin_name.to_string(),
+            ports: HashMap::new(),
+            port_order: Vec::new(),
+            clock_outputs: HashMap::new(),
+            clock_output_order: Vec::new(),
+            interfaces,
+            interface_order: vec!["enq".to_string(), "deq".to_string()],
+            comb_feedthroughs: Vec::new(),
+            def_span: call_span,
+        })
+    }
+
+    /// `UnsafeCross(x, clk[, stages: n])`: unchecked crossing of any `LogicTy` into
+    /// `Dynamic(clk)` (`stages >= 0`, default `0`).
+    fn builtin_unsafe_cross(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if args.len() < 2 {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`UnsafeCross` expects a value and a destination clock: `UnsafeCross(x, clk)` or `UnsafeCross(x, clk, stages: n)`.",
+            );
+            return MetaVal::Invalid;
+        }
+        let (stages_opt, _) = self.parse_stages_arg(
+            &args[2..],
+            scope,
+            0,
+            "UnsafeCross",
+            "invalid_unsafe_cross_argument",
+            "`UnsafeCross` takes `(x, clk)` and optionally `stages: n`.",
+        );
+        let one = self.ctx.int_val(1);
+        let breaks_comb = stages_opt
+            .as_ref()
+            .is_some_and(|n| self.solver.check_validity(&n.ge(&one)) == Validity::Valid);
+        let Some(dst_clk) = self.expect_clock_arg(&args[1], scope) else {
+            return MetaVal::Invalid;
+        };
+        let prev_comb_sink = if breaks_comb {
+            self.logic_ctx.comb_read_sink.take()
+        } else {
+            None
+        };
+        let prev_seq_clk = self.logic_ctx.active_seq_clock.take();
+        let (val_opt, x_reads) =
+            self.collect_ctrl_reads(|this| this.expect_logic_val_arg(&args[0], scope, None));
+        self.logic_ctx.active_seq_clock = prev_seq_clk;
+        if breaks_comb {
+            self.logic_ctx.comb_read_sink = prev_comb_sink;
+        }
+        let Some(val) = val_opt else {
+            return MetaVal::Invalid;
+        };
+        if matches!(val.ty, LogicTy::Invalid) {
+            return MetaVal::Invalid;
+        }
+        if val.timing.clock_domain().is_none() && !matches!(val.timing, TimingVal::Invalid) {
+            self.emit_error(
+                "unsafe_cross_of_constant",
+                call_span,
+                "`UnsafeCross` requires a clocked signal; constants already cross clock domains without crossing logic.",
+            );
+            return MetaVal::Invalid;
+        }
+        let sid = self.fresh_signal_id();
+        let sync_path = AssignPath::signal(sid, "UnsafeCross(...)");
+        self.record_ctrl_edge(&sync_path, &x_reads);
+        if breaks_comb {
+            self.declare_register(
+                sid,
+                "UnsafeCross(...)",
+                call_span,
+                val.ty.clone(),
+                crate::types::RegResetDecision::NoReset,
+            );
+        }
+        self.record_ctrl_read(crate::types::CtrlRead {
+            fields: Vec::new(),
+            root: sync_path.root,
+            guarded: false,
+            is_union: false,
+        });
+        let propagated_path = if !breaks_comb {
+            val.effective_path().cloned()
+        } else {
+            None
+        };
+        let mut result = LogicValInfo::rvalue(val.ty, TimingVal::Dynamic { clock: dst_clk });
+        result.read_path = propagated_path;
+        self.check_seq_read_clock(&mut result, call_span);
+        MetaVal::LogicVal(result)
+    }
+
+    /// `GraySync(x, clk[, stages: n])`: Gray-coded synchronizer for `Bits(w)` or `Int(w)` with
+    /// `w >= 1` and `stages >= 2` (default `2`).
+    fn builtin_gray_sync(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if args.len() < 2 {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`GraySync` expects a value and a destination clock: `GraySync(x, clk)` or `GraySync(x, clk, stages: n)`.",
+            );
+            return MetaVal::Invalid;
+        }
+        self.parse_stages_arg(
+            &args[2..],
+            scope,
+            2,
+            "GraySync",
+            "invalid_gray_sync_argument",
+            "`GraySync` takes `(x, clk)` and optionally `stages: n`.",
+        );
+        let Some(dst_clk) = self.expect_clock_arg(&args[1], scope) else {
+            return MetaVal::Invalid;
+        };
+        let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
+        let prev_seq_clk = self.logic_ctx.active_seq_clock.take();
+        let (val_opt, x_reads) =
+            self.collect_ctrl_reads(|this| this.expect_logic_val_arg(&args[0], scope, None));
+        self.logic_ctx.comb_read_sink = prev_comb_sink;
+        self.logic_ctx.active_seq_clock = prev_seq_clk;
+        let Some(val) = val_opt else {
+            return MetaVal::Invalid;
+        };
+        let one = self.ctx.int_val(1);
+        match &val.ty {
+            LogicTy::Bits(w) | LogicTy::Int(w) => {
+                if !self.require_valid(&w.ge(&one), args[0].span(), "type_mismatch", || {
+                    format!("`GraySync` requires width >= 1, got `{w}`.")
+                }) {
+                    return MetaVal::Invalid;
+                }
+            }
+            LogicTy::Invalid => return MetaVal::Invalid,
+            other => {
+                let tname = self.format_ty(other);
+                self.emit_error(
+                    "type_mismatch",
+                    args[0].span(),
+                    format!("`GraySync` only supports `Bits(w)` or `Int(w)` values, got `{tname}`."),
+                );
+                return MetaVal::Invalid;
+            }
+        }
+        match val.timing.clock_domain() {
+            Some(ClockDomain::Clock {
+                param: Some(param), ..
+            }) => {
+                self.hir.record_resolution(
+                    call_span,
+                    crate::hir::HirResolution::RegClock {
+                        param: param.clone(),
+                    },
+                );
+            }
+            Some(_) => {}
+            None => {
+                if !matches!(val.timing, TimingVal::Invalid) {
+                    self.emit_error(
+                        "graysync_of_constant",
+                        call_span,
+                        "`GraySync` requires a clocked signal; constants already cross clock domains without a synchronizer.",
+                    );
+                }
+                return MetaVal::Invalid;
+            }
+        }
+        let sid = self.fresh_signal_id();
+        let sync_path = AssignPath::signal(sid, "GraySync(...)");
+        self.record_ctrl_edge(&sync_path, &x_reads);
+        self.declare_register(
+            sid,
+            "GraySync(...)",
+            call_span,
+            val.ty.clone(),
+            crate::types::RegResetDecision::NoReset,
+        );
+        self.record_ctrl_read(crate::types::CtrlRead {
+            fields: Vec::new(),
+            root: sync_path.root,
+            guarded: false,
+            is_union: false,
+        });
+        let mut result = LogicValInfo::rvalue(val.ty, TimingVal::Dynamic { clock: dst_clk });
+        self.check_seq_read_clock(&mut result, call_span);
+        MetaVal::LogicVal(result)
+    }
+
+    /// `HandshakeSync(T, src_clk, dst_clk[, stages: n])`: closed-loop toggle-handshake module
+    /// with `enq: Decoupled(T, src_clk)` and `deq: Decoupled(T, dst_clk)`.
+    fn builtin_handshake_sync(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if args.len() < 3 {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`HandshakeSync` expects `(T, src_clk, dst_clk)` and optionally `stages: n`.",
+            );
+            return MetaVal::Invalid;
+        }
+        let (_, stages_ok) = self.parse_stages_arg(
+            &args[3..],
+            scope,
+            2,
+            "HandshakeSync",
+            "invalid_handshake_sync_argument",
+            "`HandshakeSync` takes `(T, src_clk, dst_clk)` and optionally `stages: n`.",
+        );
+        let ty = self.expect_logic_type_arg(&args[0], scope);
+        let src_clk = self.expect_clock_arg(&args[1], scope);
+        let dst_clk = self.expect_clock_arg(&args[2], scope);
+        let (Some(ty), Some(src_clk), Some(dst_clk)) = (ty, src_clk, dst_clk) else {
+            return MetaVal::Invalid;
+        };
+        let src_ok = self.require_clock_has_reset(&src_clk, args[1].span(), "HandshakeSync");
+        let dst_ok = self.require_clock_has_reset(&dst_clk, args[2].span(), "HandshakeSync");
+        if !stages_ok || !src_ok || !dst_ok {
+            return MetaVal::Invalid;
+        }
+        self.make_cdc_module_inst("HandshakeSync", ty, src_clk, dst_clk, call_span)
+    }
+
+    /// `AsyncFifo(T, depth, wr_clk, rd_clk[, stages: n])`: Gray-coded asynchronous FIFO module
+    /// (`depth >= 2` power of two, `stages >= 2`).
+    fn builtin_async_fifo(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if args.len() < 4 {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`AsyncFifo` expects `(T, depth, wr_clk, rd_clk)` and optionally `stages: n`.",
+            );
+            return MetaVal::Invalid;
+        }
+        let (_, stages_ok) = self.parse_stages_arg(
+            &args[4..],
+            scope,
+            2,
+            "AsyncFifo",
+            "invalid_async_fifo_argument",
+            "`AsyncFifo` takes `(T, depth, wr_clk, rd_clk)` and optionally `stages: n`.",
+        );
+        let ty = self.expect_logic_type_arg(&args[0], scope);
+        let depth = self.expect_uint_arg(&args[1], scope);
+        let wr_clk = self.expect_clock_arg(&args[2], scope);
+        let rd_clk = self.expect_clock_arg(&args[3], scope);
+        let depth_ok = depth.as_ref().is_some_and(|d| {
+            let one = self.ctx.int_val(1);
+            let two = self.ctx.int_val(2);
+            let d_plus_1 = d.add(&one);
+            let log_dp1 = self.clog2_with_axioms(&d_plus_1);
+            let log_d_p1 = self.clog2_with_axioms(d).add(&one);
+            let pow2 = d.ge(&two).and(&log_dp1.eq(&log_d_p1));
+            self.require_valid(&pow2, args[1].span(), "argument_invariant_error", || {
+                format!("`AsyncFifo` requires `depth` to be a power of two >= 2, got `{d}`.")
+            })
+        });
+        let (Some(ty), Some(_), Some(wr_clk), Some(rd_clk)) = (ty, depth, wr_clk, rd_clk) else {
+            return MetaVal::Invalid;
+        };
+        let wr_ok = self.require_clock_has_reset(&wr_clk, args[2].span(), "AsyncFifo");
+        let rd_ok = self.require_clock_has_reset(&rd_clk, args[3].span(), "AsyncFifo");
+        if !stages_ok || !depth_ok || !wr_ok || !rd_ok {
+            return MetaVal::Invalid;
+        }
+        self.make_cdc_module_inst("AsyncFifo", ty, wr_clk, rd_clk, call_span)
     }
 
     fn builtin_reg(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {

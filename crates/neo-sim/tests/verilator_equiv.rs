@@ -2380,3 +2380,301 @@ int main() {
     );
     assert!(out.contains("OK ModClockOutEquiv"), "{out}");
 }
+
+#[test]
+fn equiv_multibit_cdc_against_verilator() {
+    let src = r#"
+struct Pair {
+  hi: Bits(3),
+  lo: Int(5),
+}
+
+module DualRam(wr_clk: Clock, rd_clk: Clock, sync_rd: Bool) {
+  input raddr(Dynamic(rd_clk)): Array(Bits(3), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(16), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(3), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(16), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(2), 1);
+} {
+  memory(wr_clk, rd_clk, 8, sync_rd, 0);
+}
+
+@top
+module MultibitCdcEquiv(clk_a: Clock(reset: async), clk_b: Clock(reset: sync)) {
+  input en_a(Dynamic(clk_a)): Bits(1);
+  input in_hi(Dynamic(clk_a)): Bits(3);
+  input in_lo(Dynamic(clk_a)): Int(5);
+  input hs_push(Dynamic(clk_a)): Bits(1);
+  input hs_rdy_b(Dynamic(clk_b)): Bits(1);
+  input f4_push(Dynamic(clk_a)): Bits(1);
+  input f4_d(Dynamic(clk_a)): Int(8);
+  input f4_rdy_b(Dynamic(clk_b)): Bits(1);
+  input f2_push(Dynamic(clk_a)): Bits(1);
+  input f2_d(Dynamic(clk_a)): Bits(4);
+  input f2_rdy_b(Dynamic(clk_b)): Bits(1);
+  input wa(Dynamic(clk_a)): Bits(3);
+  input wd(Dynamic(clk_a)): Bits(16);
+  input wm(Dynamic(clk_a)): Bits(2);
+  input ra(Dynamic(clk_b)): Bits(3);
+
+  output uc0_hi(Dynamic(clk_b)): Bits(3);
+  output uc0_lo(Dynamic(clk_b)): Int(5);
+  output uc2_hi(Dynamic(clk_b)): Bits(3);
+  output uc2_lo(Dynamic(clk_b)): Int(5);
+  output g8(Dynamic(clk_b)): Int(8);
+  output g1(Dynamic(clk_b)): Bits(1);
+  output hs_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output hs_vld(Dynamic(clk_b)): Bits(1);
+  output hs_out_hi(Dynamic(clk_b)): Bits(3);
+  output hs_out_lo(Dynamic(clk_b)): Int(5);
+  output f4_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output f4_vld(Dynamic(clk_b)): Bits(1);
+  output f4_out_d(Dynamic(clk_b)): Int(8);
+  output f2_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output f2_vld(Dynamic(clk_b)): Bits(1);
+  output f2_out_d(Dynamic(clk_b)): Bits(4);
+  output ram_s_q(Dynamic(clk_b)): Bits(16);
+  output ram_c_q(Dynamic(clk_b)): Bits(16);
+} {
+  let g_a = clk_a.gate(en_a);
+  reg src_pair(Dynamic(clk_a)): Pair = Pair.{ hi: 0#3, lo: 0#5 };
+  reg cnt8(Dynamic(clk_a)): Int(8) = 0#8;
+  reg bit1(Dynamic(clk_a)): Bits(1) = 0#1;
+  seq clk_a {
+    src_pair = Pair.{ hi: in_hi, lo: in_lo };
+    cnt8 = cnt8 + 1#8;
+    bit1 = ~bit1;
+  }
+
+  let uc0 = UnsafeCross(src_pair, clk_b);
+  reg uc2(Dynamic(clk_b)): Pair noreset;
+  seq clk_b {
+    uc2 = UnsafeCross(src_pair, clk_b, stages: 2);
+  }
+  assign {
+    uc0_hi = uc0.hi;
+    uc0_lo = uc0.lo;
+    uc2_hi = uc2.hi;
+    uc2_lo = uc2.lo;
+    g8 = GraySync(cnt8, clk_b);
+    g1 = GraySync(bit1, clk_b, stages: 3);
+  }
+
+  mod hs = HandshakeSync(Pair, g_a, clk_b);
+  assign {
+    hs.enq.req = if hs_push { .Valid(Pair.{ hi: in_hi, lo: in_lo }) } else { .Invalid };
+    hs.deq.ready = hs_rdy_b;
+    hs_enq_rdy = hs.enq.ready;
+    hs_vld = match hs.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+    hs_out_hi = match hs.deq.req { Valid(p) => p.hi, Invalid => 0#3 };
+    hs_out_lo = match hs.deq.req { Valid(p) => p.lo, Invalid => 0#5 };
+  }
+
+  mod f4 = AsyncFifo(Int(8), 4, clk_a, clk_b);
+  assign {
+    f4.enq.req = if f4_push { .Valid(f4_d) } else { .Invalid };
+    f4.deq.ready = f4_rdy_b;
+    f4_enq_rdy = f4.enq.ready;
+    f4_vld = match f4.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+    f4_out_d = match f4.deq.req { Valid(x) => x, Invalid => 0#8 };
+  }
+
+  mod f2 = AsyncFifo(Bits(4), 2, clk_a, clk_b, stages: 3);
+  assign {
+    f2.enq.req = if f2_push { .Valid(f2_d) } else { .Invalid };
+    f2.deq.ready = f2_rdy_b;
+    f2_enq_rdy = f2.enq.ready;
+    f2_vld = match f2.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+    f2_out_d = match f2.deq.req { Valid(x) => x, Invalid => 0#4 };
+  }
+
+  mod ram_s = DualRam(clk_a, clk_b, true);
+  mod ram_c = DualRam(clk_a, clk_b, false);
+  comb {
+    ram_s.waddr[0] = wa;
+    ram_s.wdata[0] = wd;
+    ram_s.wmask[0] = wm;
+    ram_s.raddr[0] = ra;
+    ram_c.waddr[0] = wa;
+    ram_c.wdata[0] = wd;
+    ram_c.wmask[0] = wm;
+    ram_c.raddr[0] = ra;
+  }
+  assign {
+    ram_s_q = ram_s.rdata[0];
+    ram_c_q = ram_c.rdata[0];
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, _report) = compile_source(src);
+    let harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VMultibitCdcEquiv.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+static bool outputs_match(const VMultibitCdcEquiv& v, const FusedSim& f, const RefSim& r) {
+  return f.uc0_hi == v.uc0_hi && r.uc0_hi == v.uc0_hi
+      && f.uc0_lo == v.uc0_lo && r.uc0_lo == v.uc0_lo
+      && f.uc2_hi == v.uc2_hi && r.uc2_hi == v.uc2_hi
+      && f.uc2_lo == v.uc2_lo && r.uc2_lo == v.uc2_lo
+      && f.g8 == v.g8 && r.g8 == v.g8
+      && f.g1 == v.g1 && r.g1 == v.g1
+      && f.hs_enq_rdy == v.hs_enq_rdy && r.hs_enq_rdy == v.hs_enq_rdy
+      && f.hs_vld == v.hs_vld && r.hs_vld == v.hs_vld
+      && f.hs_out_hi == v.hs_out_hi && r.hs_out_hi == v.hs_out_hi
+      && f.hs_out_lo == v.hs_out_lo && r.hs_out_lo == v.hs_out_lo
+      && f.f4_enq_rdy == v.f4_enq_rdy && r.f4_enq_rdy == v.f4_enq_rdy
+      && f.f4_vld == v.f4_vld && r.f4_vld == v.f4_vld
+      && f.f4_out_d == v.f4_out_d && r.f4_out_d == v.f4_out_d
+      && f.f2_enq_rdy == v.f2_enq_rdy && r.f2_enq_rdy == v.f2_enq_rdy
+      && f.f2_vld == v.f2_vld && r.f2_vld == v.f2_vld
+      && f.f2_out_d == v.f2_out_d && r.f2_out_d == v.f2_out_d
+      && f.ram_s_q == v.ram_s_q && r.ram_s_q == v.ram_s_q
+      && f.ram_c_q == v.ram_c_q && r.ram_c_q == v.ram_c_q;
+}
+
+int main() {
+  VMultibitCdcEquiv v;
+  FusedSim f;
+  RefSim r;
+  f.neo_capture_assertions = true;
+  r.neo_capture_assertions = true;
+
+  auto drive = [&](uint8_t rst_a, uint8_t rst_b, uint8_t en_a,
+                   uint8_t in_hi, uint8_t in_lo,
+                   uint8_t hs_push, uint8_t hs_rdy_b,
+                   uint8_t f4_push, uint8_t f4_d, uint8_t f4_rdy_b,
+                   uint8_t f2_push, uint8_t f2_d, uint8_t f2_rdy_b,
+                   uint8_t wa, uint16_t wd, uint8_t wm, uint8_t ra) {
+    v.clk_a_rst = rst_a; v.clk_b_rst = rst_b; v.en_a = en_a;
+    v.in_hi = in_hi; v.in_lo = in_lo;
+    v.hs_push = hs_push; v.hs_rdy_b = hs_rdy_b;
+    v.f4_push = f4_push; v.f4_d = f4_d; v.f4_rdy_b = f4_rdy_b;
+    v.f2_push = f2_push; v.f2_d = f2_d; v.f2_rdy_b = f2_rdy_b;
+    v.wa = wa; v.wd = wd; v.wm = wm; v.ra = ra;
+
+    f.clk_a_rst = rst_a; f.clk_b_rst = rst_b; f.en_a = en_a;
+    f.in_hi = in_hi; f.in_lo = in_lo;
+    f.hs_push = hs_push; f.hs_rdy_b = hs_rdy_b;
+    f.f4_push = f4_push; f.f4_d = f4_d; f.f4_rdy_b = f4_rdy_b;
+    f.f2_push = f2_push; f.f2_d = f2_d; f.f2_rdy_b = f2_rdy_b;
+    f.wa = wa; f.wd = wd; f.wm = wm; f.ra = ra;
+
+    r.clk_a_rst = rst_a; r.clk_b_rst = rst_b; r.en_a = en_a;
+    r.in_hi = in_hi; r.in_lo = in_lo;
+    r.hs_push = hs_push; r.hs_rdy_b = hs_rdy_b;
+    r.f4_push = f4_push; r.f4_d = f4_d; r.f4_rdy_b = f4_rdy_b;
+    r.f2_push = f2_push; r.f2_d = f2_d; r.f2_rdy_b = f2_rdy_b;
+    r.wa = wa; r.wd = wd; r.wm = wm; r.ra = ra;
+  };
+  auto step_a = [&]() {
+    v.clk_a = 0; v.eval(); v.clk_a = 1; v.eval(); v.clk_a = 0; v.eval();
+    f.step_clk_a_checked();
+    r.step_clk_a_checked();
+  };
+  auto step_b = [&]() {
+    v.clk_b = 0; v.eval(); v.clk_b = 1; v.eval(); v.clk_b = 0; v.eval();
+    f.step_clk_b_checked();
+    r.step_clk_b_checked();
+  };
+
+  v.clk_a = 0; v.clk_b = 0;
+  drive(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  v.eval();
+  f.apply_async_reset_clk_a();
+  r.apply_async_reset_clk_a();
+  step_a(); step_b(); step_a(); step_b();
+  drive(0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  v.eval(); f.eval_comb(); r.eval_comb();
+  if (!outputs_match(v, f, r)) {
+    std::fprintf(stderr, "post-reset mismatch\n");
+    return 1;
+  }
+
+  uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  for (size_t i = 0; i < 4000; ++i) {
+    uint64_t w0 = xorshift(rng);
+    uint64_t w1 = xorshift(rng);
+    uint8_t rst_a = (i % 500 == 120) ? 1 : 0;
+    uint8_t rst_b = (i % 500 == 121) ? 1 : 0;
+    uint8_t en_a = (w0 >> 0) & 1;
+    uint8_t in_hi = (w0 >> 1) & 0x7;
+    uint8_t in_lo = (w0 >> 4) & 0x1f;
+    uint8_t hs_push = (w0 >> 9) & 1;
+    uint8_t hs_rdy_b = (w0 >> 10) & 1;
+    uint8_t f4_push = (w0 >> 11) & 1;
+    uint8_t f4_d = (w0 >> 12) & 0xff;
+    uint8_t f4_rdy_b = (w0 >> 20) & 1;
+    uint8_t f2_push = (w0 >> 21) & 1;
+    uint8_t f2_d = (w0 >> 22) & 0xf;
+    uint8_t f2_rdy_b = (w0 >> 26) & 1;
+    uint8_t wa = (w1 >> 0) & 0x7;
+    uint16_t wd = static_cast<uint16_t>((w1 >> 3) & 0xffff);
+    uint8_t wm = (w1 >> 19) & 0x3;
+    uint8_t ra = (w1 >> 21) & 0x7;
+
+    drive(rst_a, rst_b, en_a, in_hi, in_lo, hs_push, hs_rdy_b,
+          f4_push, f4_d, f4_rdy_b, f2_push, f2_d, f2_rdy_b, wa, wd, wm, ra);
+    if (rst_a) {
+      v.eval();
+      f.apply_async_reset_clk_a();
+      r.apply_async_reset_clk_a();
+    } else {
+      v.eval(); f.eval_comb(); r.eval_comb();
+    }
+    if (!outputs_match(v, f, r)) {
+      std::fprintf(stderr, "pre-edge comb mismatch at %zu\n", i);
+      return 1;
+    }
+
+    uint8_t edge_sel = (w0 >> 28) & 3;
+    if (edge_sel != 0) {
+      step_a();
+    }
+    if (edge_sel != 1) {
+      step_b();
+    }
+    v.eval(); f.eval_comb(); r.eval_comb();
+    if (!outputs_match(v, f, r)) {
+      std::fprintf(stderr, "post-edge mismatch at %zu (edge_sel=%u)\n", i, edge_sel);
+      std::fprintf(stderr, "  uc0=(%u,%u vs f=%u,%u r=%u,%u) uc2=(%u,%u vs f=%u,%u r=%u,%u)\n",
+                   v.uc0_hi, v.uc0_lo, f.uc0_hi, f.uc0_lo, r.uc0_hi, r.uc0_lo,
+                   v.uc2_hi, v.uc2_lo, f.uc2_hi, f.uc2_lo, r.uc2_hi, r.uc2_lo);
+      std::fprintf(stderr, "  g8=(v=%u f=%u r=%u) g1=(v=%u f=%u r=%u)\n",
+                   v.g8, f.g8, r.g8, v.g1, f.g1, r.g1);
+      std::fprintf(stderr, "  hs=(v=%u,%u,%u,%u f=%u,%u,%u,%u r=%u,%u,%u,%u)\n",
+                   v.hs_enq_rdy, v.hs_vld, v.hs_out_hi, v.hs_out_lo,
+                   f.hs_enq_rdy, f.hs_vld, f.hs_out_hi, f.hs_out_lo,
+                   r.hs_enq_rdy, r.hs_vld, r.hs_out_hi, r.hs_out_lo);
+      std::fprintf(stderr, "  f4=(v=%u,%u,%u f=%u,%u,%u r=%u,%u,%u) f2=(v=%u,%u,%u f=%u,%u,%u r=%u,%u,%u)\n",
+                   v.f4_enq_rdy, v.f4_vld, v.f4_out_d,
+                   f.f4_enq_rdy, f.f4_vld, f.f4_out_d,
+                   r.f4_enq_rdy, r.f4_vld, r.f4_out_d,
+                   v.f2_enq_rdy, v.f2_vld, v.f2_out_d,
+                   f.f2_enq_rdy, f.f2_vld, f.f2_out_d,
+                   r.f2_enq_rdy, r.f2_vld, r.f2_out_d);
+      std::fprintf(stderr, "  ram=(v=%u,%u f=%u,%u r=%u,%u)\n",
+                   v.ram_s_q, v.ram_c_q, f.ram_s_q, f.ram_c_q, r.ram_s_q, r.ram_c_q);
+      return 1;
+    }
+  }
+  std::printf("OK MultibitCdcEquiv (4000 steps)\n");
+  return 0;
+}
+"#;
+    let out = run_verilator_compare(
+        "multibit_cdc_equiv",
+        "MultibitCdcEquiv",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        harness,
+    );
+    assert!(out.contains("OK MultibitCdcEquiv"), "{out}");
+}

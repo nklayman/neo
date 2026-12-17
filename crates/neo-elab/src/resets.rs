@@ -133,6 +133,41 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Number of flop stages in a CDC synchronizer chain.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cross_stages(
+        &mut self,
+        extra_args: &[AstExpr],
+        span: Span,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+        min_stages: u32,
+        default_stages: u32,
+        name: &str,
+    ) -> Option<u32> {
+        let Some(expr) = extra_args.iter().find_map(|a| match a {
+            AstExpr::NamedArg { name, value, .. } if name.name == "stages" => Some(value),
+            _ => None,
+        }) else {
+            return Some(default_stages);
+        };
+        let n = self.eval_uint(expr, scope, Some(builder))?;
+        match u32::try_from(n) {
+            Ok(n) if (min_stages..=MAX_SYNC_STAGES).contains(&n) => Some(n),
+            _ => {
+                self.emit_error(
+                    "elab_invalid_sync_stages",
+                    span,
+                    format!(
+                        "`{name}` stages must be between {min_stages} and {MAX_SYNC_STAGES}, got `{n}`."
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     /// Number of flop stages in a `Synchronize(x, clk, stages: n)` chain (default 2).
     #[inline(never)]
     pub(crate) fn sync_stages(
@@ -142,24 +177,7 @@ impl Elaborator<'_> {
         scope: &Scope,
         builder: &mut ModuleBuilder,
     ) -> Option<u32> {
-        let Some(expr) = extra_args.iter().find_map(|a| match a {
-            AstExpr::NamedArg { name, value, .. } if name.name == "stages" => Some(value),
-            _ => None,
-        }) else {
-            return Some(2);
-        };
-        let n = self.eval_uint(expr, scope, Some(builder))?;
-        match u32::try_from(n) {
-            Ok(n) if (2..=MAX_SYNC_STAGES).contains(&n) => Some(n),
-            _ => {
-                self.emit_error(
-                    "elab_invalid_sync_stages",
-                    span,
-                    format!("`Synchronize` stages must be between 2 and {MAX_SYNC_STAGES}, got `{n}`."),
-                );
-                None
-            }
-        }
+        self.cross_stages(extra_args, span, scope, builder, 2, 2, "Synchronize")
     }
 
     /// Records the reset of an anonymous `Reg(x, reset: v)` / `Reg(x, noreset)` / `Reg(x)`

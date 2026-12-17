@@ -8056,3 +8056,481 @@ module Osc() {
         );
     }
 }
+
+#[test]
+fn multibit_cdc_unsafe_cross_and_gray_sync_pass_and_fail() {
+    let ok_src = r#"
+struct Pkt {
+  tag: Bits(4),
+  data: Int(12),
+}
+
+module SymGray(W: UInt, src_clk: Clock, dst_clk: Clock)
+where W >= 1 {
+  input cnt(Dynamic(src_clk)): Int(W);
+  output reg q(Dynamic(dst_clk)): Int(W) noreset;
+} {
+  seq dst_clk {
+    q = GraySync(cnt, dst_clk, stages: 3);
+  }
+}
+
+@top
+module Top(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  input pkt_a(Dynamic(clk_a)): Pkt;
+  input arr_a(Dynamic(clk_a)): Array(Bits(8), 2);
+  input tok_a(Dynamic(clk_a)): Bits(0);
+  input loop_in(Dynamic(clk_a)): Bits(1);
+  output reg pkt_b(Dynamic(clk_b)): Pkt noreset;
+  output arr_b(Dynamic(clk_b)): Array(Bits(8), 2);
+  output tok_b(Dynamic(clk_b)): Bits(0);
+  output gray8(Dynamic(clk_b)): Int(8);
+  output gray1(Dynamic(clk_b)): Bits(1);
+  output gray_sym(Dynamic(clk_b)): Int(6);
+  output loop_out(Dynamic(clk_a)): Bits(1);
+} {
+  seq clk_b {
+    pkt_b = UnsafeCross(pkt_a, clk_b, stages: 2);
+  }
+  assign {
+    arr_b = UnsafeCross(arr_a, clk_b);
+    tok_b = UnsafeCross(tok_a, clk_b);
+  }
+
+  reg cnt(Dynamic(clk_a)): Int(8) = 0#8;
+  reg bit1(Dynamic(clk_a)): Bits(1) = 0#1;
+  reg cnt6(Dynamic(clk_a)): Int(6) = 0#6;
+  seq clk_a {
+    cnt = cnt + 1#8;
+    bit1 = ~bit1;
+    cnt6 = cnt6 + 1#6;
+  }
+  reg g8_q(Dynamic(clk_b)): Int(8) noreset;
+  reg g1_q(Dynamic(clk_b)): Bits(1) noreset;
+  seq clk_b {
+    g8_q = GraySync(cnt, clk_b);
+    g1_q = GraySync(bit1, clk_b, stages: 3);
+  }
+  mod sg = SymGray(6, clk_a, clk_b);
+  assign {
+    sg.cnt = cnt6;
+    gray8 = g8_q;
+    gray1 = g1_q;
+    gray_sym = sg.q;
+  }
+
+  // `UnsafeCross(..., stages: 1)` breaks combinational loops across domains.
+  logic ca(Dynamic(clk_a)): Bits(1);
+  logic cb(Dynamic(clk_b)): Bits(1);
+  assign {
+    cb = UnsafeCross(ca, clk_b);
+    ca = loop_in | UnsafeCross(cb, clk_a, stages: 1);
+    loop_out = ca;
+  }
+}
+"#;
+    let checked = check_single(ok_src);
+    assert!(
+        !checked.has_errors(),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let err_cases = [
+        // Constant passed to UnsafeCross -> unsafe_cross_of_constant
+        (
+            r#"
+@top module Bad(clk_b: Clock) { output y(Dynamic(clk_b)): Bits(8); } {
+  assign y = UnsafeCross(5#8, clk_b);
+}
+"#,
+            "unsafe_cross_of_constant",
+        ),
+        // `UnsafeCross` default stages: 0 does NOT break comb loops
+        (
+            r#"
+@top module Bad(clk_a: Clock, clk_b: Clock) { output y(Dynamic(clk_a)): Bits(1); } {
+  logic ca(Dynamic(clk_a)): Bits(1);
+  logic cb(Dynamic(clk_b)): Bits(1);
+  assign {
+    cb = UnsafeCross(ca, clk_b);
+    ca = UnsafeCross(cb, clk_a);
+    y = ca;
+  }
+}
+"#,
+            "combinational_loop",
+        ),
+        // Control-reset propagation through UnsafeCross
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  input cond(Dynamic(clk_a)): Bits(1);
+  output reg y(Dynamic(clk_b)): Int(8) = 0#8;
+} {
+  reg flag(Dynamic(clk_a)): Bits(1);
+  seq clk_a { flag = cond; }
+  seq clk_b {
+    if UnsafeCross(flag, clk_b) {
+      y = y + 1#8;
+    }
+  }
+}
+"#,
+            "unreset_control_register",
+        ),
+        // GraySync rejects stages < 2
+        (
+            r#"
+@top module Bad(clk_a: Clock, clk_b: Clock) {
+  input x(Dynamic(clk_a)): Bits(4);
+  output y(Dynamic(clk_b)): Bits(4);
+} {
+  assign y = GraySync(x, clk_b, stages: 1);
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // GraySync rejects Bits(0)
+        (
+            r#"
+@top module Bad(clk_a: Clock, clk_b: Clock) {
+  input x(Dynamic(clk_a)): Bits(0);
+  output y(Dynamic(clk_b)): Bits(0);
+} {
+  assign y = GraySync(x, clk_b);
+}
+"#,
+            "type_mismatch",
+        ),
+        // GraySync rejects Struct
+        (
+            r#"
+struct S { a: Bits(4) }
+@top module Bad(clk_a: Clock, clk_b: Clock) {
+  input x(Dynamic(clk_a)): S;
+  output y(Dynamic(clk_b)): S;
+} {
+  assign y = GraySync(x, clk_b);
+}
+"#,
+            "type_mismatch",
+        ),
+        // GraySync rejects constants
+        (
+            r#"
+@top module Bad(clk_b: Clock) { output y(Dynamic(clk_b)): Bits(4); } {
+  assign y = GraySync(3#4, clk_b);
+}
+"#,
+            "graysync_of_constant",
+        ),
+        // Synchronize still rejects multi-bit values
+        (
+            r#"
+@top module Bad(clk_a: Clock, clk_b: Clock) {
+  input x(Dynamic(clk_a)): Bits(8);
+  output y(Dynamic(clk_b)): Bits(8);
+} {
+  assign y = Synchronize(x, clk_b);
+}
+"#,
+            "type_mismatch",
+        ),
+    ];
+    for (idx, (src, expected_code)) in err_cases.iter().enumerate() {
+        let checked = check_single(src);
+        let codes = error_codes(&checked);
+        assert!(
+            codes.contains(expected_code),
+            "case #{idx} expected `{expected_code}`, got {:?}\nsource:\n{src}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn multibit_cdc_handshake_async_fifo_and_dual_clock_memory() {
+    let ok_src = r#"
+struct Word {
+  hi: Bits(4),
+  lo: Int(8),
+}
+
+module DualRam(wr_clk: Clock, rd_clk: Clock) {
+  input raddr(Dynamic(rd_clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(1), 1);
+} {
+  memory(wr_clk, rd_clk, 16, true, 0);
+}
+
+module DualCombRam(wr_clk: Clock, rd_clk: Clock) {
+  input raddr(Dynamic(rd_clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(1), 1);
+} {
+  memory(wr_clk, rd_clk, 16, false);
+}
+
+module SymFifoBridge(T: LogicType, D: UInt, wr_clk: Clock, rd_clk: Clock)
+where wr_clk.hasReset && rd_clk.hasReset && (D == 4 || D == 8) {
+  consumes enq: Decoupled(T, wr_clk);
+  provides deq: Decoupled(T, rd_clk);
+} {
+  mod ff = AsyncFifo(T, D, wr_clk, rd_clk, stages: 3);
+  connect(enq, ff.enq);
+  connect(ff.deq, deq);
+}
+
+@top
+module Top(clk_a: Clock(reset: sync), clk_b: Clock(reset: async)) {
+  consumes hs_in: Decoupled(Word, clk_a);
+  provides hs_out: Decoupled(Word, clk_b);
+  consumes tok_in: Decoupled(Bits(0), clk_a);
+  provides tok_out: Decoupled(Bits(0), clk_b);
+  consumes fifo_in: Decoupled(Int(8), clk_a);
+  provides fifo_out: Decoupled(Int(8), clk_b);
+  input wa(Dynamic(clk_a)): Bits(4);
+  input wd(Dynamic(clk_a)): Bits(8);
+  input ra(Dynamic(clk_b)): Bits(4);
+  output rd_sync(Dynamic(clk_b)): Bits(8);
+  output rd_comb(Dynamic(clk_b)): Bits(8);
+} {
+  mod hs = HandshakeSync(Word, clk_a, clk_b, stages: 3);
+  connect(hs_in, hs.enq);
+  connect(hs.deq, hs_out);
+
+  mod hs_tok = HandshakeSync(Bits(0), clk_a, clk_b);
+  connect(tok_in, hs_tok.enq);
+  connect(hs_tok.deq, tok_out);
+
+  mod ff = SymFifoBridge(Int(8), 4, clk_a, clk_b);
+  connect(fifo_in, ff.enq);
+  connect(ff.deq, fifo_out);
+
+  mod ram = DualRam(clk_a, clk_b);
+  mod comb_ram = DualCombRam(clk_a, clk_b);
+  comb {
+    ram.waddr[0] = wa;
+    ram.wdata[0] = wd;
+    ram.wmask[0] = "1";
+    ram.raddr[0] = ra;
+    comb_ram.waddr[0] = wa;
+    comb_ram.wdata[0] = wd;
+    comb_ram.wmask[0] = "1";
+    comb_ram.raddr[0] = ra;
+  }
+  assign {
+    rd_sync = ram.rdata[0];
+    rd_comb = comb_ram.rdata[0];
+  }
+}
+"#;
+    let checked = check_single(ok_src);
+    assert!(
+        !checked.has_errors(),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let err_cases = [
+        // HandshakeSync wrong-clock access on deq
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  output reg seen(Dynamic(clk_a)): Bits(1) = 0#1;
+} {
+  mod hs = HandshakeSync(Bits(8), clk_a, clk_b);
+  assign hs.enq.req = .Invalid;
+  assign hs.deq.ready = 1#1;
+  seq clk_a {
+    match hs.deq.req {
+      Valid(_) => { seen = 1#1; },
+      Invalid => {},
+    };
+  }
+}
+"#,
+            "clock_domain_mismatch",
+        ),
+        // HandshakeSync requires both clocks to have resets (concrete)
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock) {
+  output out_v(Dynamic(clk_b)): Bits(1);
+} {
+  mod hs = HandshakeSync(Bits(8), clk_a, clk_b);
+  assign hs.enq.req = .Invalid;
+  assign hs.deq.ready = 1#1;
+  assign out_v = match hs.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+}
+"#,
+            "clock_has_no_reset",
+        ),
+        // HandshakeSync requires symbolic clocks to prove hasReset
+        (
+            r#"
+module BadChild(clk_a: Clock, clk_b: Clock) where clk_a.hasReset {
+  consumes enq: Decoupled(Bits(8), clk_a);
+  provides deq: Decoupled(Bits(8), clk_b);
+} {
+  mod hs = HandshakeSync(Bits(8), clk_a, clk_b);
+  connect(enq, hs.enq);
+  connect(hs.deq, deq);
+}
+"#,
+            "clock_has_no_reset",
+        ),
+        // Unreset register driving HandshakeSync deq.ready fails reset rule
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  input d(Dynamic(clk_b)): Bits(1);
+  output out_v(Dynamic(clk_b)): Bits(1);
+} {
+  reg ready_r(Dynamic(clk_b)): Bits(1);
+  seq clk_b { ready_r = d; }
+  mod hs = HandshakeSync(Bits(8), clk_a, clk_b);
+  assign hs.enq.req = .Invalid;
+  assign hs.deq.ready = ready_r;
+  assign out_v = match hs.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+}
+"#,
+            "unreset_control_register",
+        ),
+        // Unreset register inside enq payload flowing into dst decision fails reset rule
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  input d(Dynamic(clk_a)): Bits(1);
+  output reg hit(Dynamic(clk_b)): Bits(1) = 0#1;
+} {
+  reg flag(Dynamic(clk_a)): Bits(1);
+  seq clk_a { flag = d; }
+  mod hs = HandshakeSync(Bits(1), clk_a, clk_b);
+  assign hs.enq.req = .Valid(flag);
+  assign hs.deq.ready = 1#1;
+  seq clk_b {
+    match hs.deq.req {
+      Valid(v) => { if v { hit = 1#1; }; },
+      Invalid => {},
+    };
+  }
+}
+"#,
+            "unreset_control_register",
+        ),
+        // AsyncFifo rejects depth < 2
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  consumes enq: Decoupled(Bits(8), clk_a);
+  provides deq: Decoupled(Bits(8), clk_b);
+} {
+  mod ff = AsyncFifo(Bits(8), 1, clk_a, clk_b);
+  connect(enq, ff.enq);
+  connect(ff.deq, deq);
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // AsyncFifo rejects non-power-of-two depth = 3
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  consumes enq: Decoupled(Bits(8), clk_a);
+  provides deq: Decoupled(Bits(8), clk_b);
+} {
+  mod ff = AsyncFifo(Bits(8), 3, clk_a, clk_b);
+  connect(enq, ff.enq);
+  connect(ff.deq, deq);
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // AsyncFifo rejects symbolic depth not guaranteed power of two
+        (
+            r#"
+module BadSym(D: UInt, wr_clk: Clock, rd_clk: Clock)
+where wr_clk.hasReset && rd_clk.hasReset && D >= 2 {
+  consumes enq: Decoupled(Bits(8), wr_clk);
+  provides deq: Decoupled(Bits(8), rd_clk);
+} {
+  mod ff = AsyncFifo(Bits(8), D, wr_clk, rd_clk);
+  connect(enq, ff.enq);
+  connect(ff.deq, deq);
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // AsyncFifo rejects stages < 2
+        (
+            r#"
+@top module Bad(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  consumes enq: Decoupled(Bits(8), clk_a);
+  provides deq: Decoupled(Bits(8), clk_b);
+} {
+  mod ff = AsyncFifo(Bits(8), 4, clk_a, clk_b, stages: 1);
+  connect(enq, ff.enq);
+  connect(ff.deq, deq);
+}
+"#,
+            "argument_invariant_error",
+        ),
+        // Dual-clock memory rejects read port on wr_clk
+        (
+            r#"
+module BadRam(wr_clk: Clock, rd_clk: Clock) {
+  input raddr(Dynamic(wr_clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(1), 1);
+} {
+  memory(wr_clk, rd_clk, 16, true);
+}
+"#,
+            "invalid_memory",
+        ),
+        // Dual-clock comb memory preserves combinational loop detection across raddr->rdata
+        (
+            r#"
+module CombRam(wr_clk: Clock, rd_clk: Clock) {
+  input raddr(Dynamic(rd_clk)): Array(Bits(8), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(8), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(8), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(8), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(1), 1);
+} {
+  memory(wr_clk, rd_clk, 256, false);
+}
+@top module Bad(wr_clk: Clock, rd_clk: Clock) { output out_d(Dynamic(rd_clk)): Bits(8); } {
+  mod ram = CombRam(wr_clk, rd_clk);
+  assign {
+    ram.waddr[0] = 0#8;
+    ram.wdata[0] = 0#8;
+    ram.wmask[0] = "0";
+    ram.raddr[0] = ram.rdata[0];
+    out_d = ram.rdata[0];
+  }
+}
+"#,
+            "combinational_loop",
+        ),
+    ];
+
+    for (idx, (src, expected_code)) in err_cases.iter().enumerate() {
+        let checked = check_single(src);
+        let codes = error_codes(&checked);
+        assert!(
+            codes.contains(expected_code),
+            "case #{idx} expected `{expected_code}`, got {:?}\nsource:\n{src}",
+            checked.diagnostics
+        );
+    }
+}

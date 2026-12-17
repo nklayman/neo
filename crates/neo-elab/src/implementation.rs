@@ -31,24 +31,53 @@ impl Elaborator<'_> {
             builder.implementation = Implementation::External;
             return;
         }
-        let [clk, n, sync, init @ ..] = args else {
+        let [first, second, rest @ ..] = args else {
             return;
         };
-        let Val::Clock(c) = self.eval_expr(clk, scope, None, Some(builder)) else {
+        let Val::Clock(wr_c) = self.eval_expr(first, scope, None, Some(builder)) else {
             return;
         };
-        let c = self.materialize_clock(&c, builder);
-        let clock = builder.ensure_clock_port(&c.port);
+        let (rd_c, n_span, nval, sync, init) = match self.eval_expr(second, scope, None, Some(builder))
+        {
+            Val::Clock(rd_c) => {
+                let [n, sync, init @ ..] = rest else {
+                    return;
+                };
+                let Some(nval) = self.eval_uint(n, scope, Some(builder)) else {
+                    return;
+                };
+                (Some(rd_c), n.span(), nval, sync, init)
+            }
+            Val::UInt(nval) => {
+                let [sync, init @ ..] = rest else {
+                    return;
+                };
+                (None, second.span(), nval, sync, init)
+            }
+            _ => return,
+        };
+        let wr_c = self.materialize_clock(&wr_c, builder);
+        let clock = builder.ensure_clock_port(&wr_c.port);
         // On a gated clock, writes and synchronous reads happen only on enabled edges.
-        let enable = builder.clock_enable(&c);
-        let Some(nval) = self.eval_uint(n, scope, Some(builder)) else {
-            return;
-        };
-        let Some(depth) = self.check_hw_width(nval, n.span(), "Memory depth") else {
+        let enable = builder.clock_enable(&wr_c);
+        let Some(depth) = self.check_hw_width(nval, n_span, "Memory depth") else {
             return;
         };
         let Val::Bool(synchronous) = self.eval_expr(sync, scope, None, Some(builder)) else {
             return;
+        };
+        let (read_clock, read_enable) = match rd_c {
+            Some(rc) if synchronous => {
+                let rc = self.materialize_clock(&rc, builder);
+                let rd_sig = builder.ensure_clock_port(&rc.port);
+                let rd_en = builder.clock_enable(&rc);
+                if rd_sig == clock && rd_en == enable {
+                    (None, None)
+                } else {
+                    (Some(rd_sig), rd_en)
+                }
+            }
+            _ => (None, None),
         };
         let port = |name: &str| {
             let Val::HwExpr(x) = scope.lookup(name)? else {
@@ -62,7 +91,7 @@ impl Elaborator<'_> {
         let (Some((reads, width)), Some((writes, _))) = (port("rdata"), port("wdata")) else {
             self.emit_error(
                 "elab_invalid_memory",
-                clk.span(),
+                first.span(),
                 "Missing memory data port.",
             );
             return;
@@ -103,6 +132,8 @@ impl Elaborator<'_> {
             synchronous,
             initial,
             enable,
+            read_clock,
+            read_enable,
         };
     }
 }

@@ -3080,3 +3080,393 @@ endmodule
 "#;
     run_iverilog_tb(&sv_osc, tb_osc);
 }
+
+#[test]
+fn sim_multibit_cdc_gray_handshake_and_async_fifo() {
+    let src = r#"
+struct Pkt {
+  tag: Bits(4),
+  data: Int(12),
+}
+
+@top
+module MultibitCdcTop(clk_a: Clock(reset: sync), clk_b: Clock(reset: async)) {
+  input cnt_en(Dynamic(clk_a)): Bits(1);
+  input hs_push(Dynamic(clk_a)): Bits(1);
+  input hs_tag(Dynamic(clk_a)): Bits(4);
+  input hs_data(Dynamic(clk_a)): Int(12);
+  input hs_deq_rdy(Dynamic(clk_b)): Bits(1);
+  input f2_push(Dynamic(clk_a)): Bits(1);
+  input f2_data(Dynamic(clk_a)): Bits(8);
+  input f2_deq_rdy(Dynamic(clk_b)): Bits(1);
+  input f4_push(Dynamic(clk_a)): Bits(1);
+  input f4_data(Dynamic(clk_a)): Int(8);
+  input f4_deq_rdy(Dynamic(clk_b)): Bits(1);
+  input ft_push(Dynamic(clk_a)): Bits(1);
+  input ft_deq_rdy(Dynamic(clk_b)): Bits(1);
+
+  output gray8(Dynamic(clk_b)): Int(8);
+  output hs_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output hs_vld(Dynamic(clk_b)): Bits(1);
+  output hs_out_tag(Dynamic(clk_b)): Bits(4);
+  output hs_out_data(Dynamic(clk_b)): Int(12);
+  output f2_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output f2_vld(Dynamic(clk_b)): Bits(1);
+  output f2_out_data(Dynamic(clk_b)): Bits(8);
+  output f4_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output f4_vld(Dynamic(clk_b)): Bits(1);
+  output f4_out_data(Dynamic(clk_b)): Int(8);
+  output ft_enq_rdy(Dynamic(clk_a)): Bits(1);
+  output ft_vld(Dynamic(clk_b)): Bits(1);
+} {
+  reg cnt(Dynamic(clk_a)): Int(8) = 0#8;
+  seq clk_a {
+    if cnt_en {
+      cnt = cnt + 1#8;
+    };
+  }
+  assign gray8 = GraySync(cnt, clk_b);
+
+  mod hs = HandshakeSync(Pkt, clk_a, clk_b);
+  assign {
+    hs.enq.req = if hs_push { .Valid(Pkt.{ tag: hs_tag, data: hs_data }) } else { .Invalid };
+    hs.deq.ready = hs_deq_rdy;
+    hs_enq_rdy = hs.enq.ready;
+    hs_vld = match hs.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+    hs_out_tag = match hs.deq.req { Valid(p) => p.tag, Invalid => 0#4 };
+    hs_out_data = match hs.deq.req { Valid(p) => p.data, Invalid => 0#12 };
+  }
+
+  mod f2 = AsyncFifo(Bits(8), 2, clk_a, clk_b);
+  assign {
+    f2.enq.req = if f2_push { .Valid(f2_data) } else { .Invalid };
+    f2.deq.ready = f2_deq_rdy;
+    f2_enq_rdy = f2.enq.ready;
+    f2_vld = match f2.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+    f2_out_data = match f2.deq.req { Valid(d) => d, Invalid => 0#8 };
+  }
+
+  mod f4 = AsyncFifo(Int(8), 4, clk_a, clk_b, stages: 3);
+  assign {
+    f4.enq.req = if f4_push { .Valid(f4_data) } else { .Invalid };
+    f4.deq.ready = f4_deq_rdy;
+    f4_enq_rdy = f4.enq.ready;
+    f4_vld = match f4.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+    f4_out_data = match f4.deq.req { Valid(d) => d, Invalid => 0#8 };
+  }
+
+  mod ft = AsyncFifo(Bits(0), 4, clk_a, clk_b);
+  assign {
+    ft.enq.req = if ft_push { .Valid(0#0) } else { .Invalid };
+    ft.deq.ready = ft_deq_rdy;
+    ft_enq_rdy = ft.enq.ready;
+    ft_vld = match ft.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+  }
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic clk_a = 0, clk_a_rst = 1;
+  logic clk_b = 0, clk_b_rst = 1;
+  logic cnt_en = 0;
+  logic hs_push = 0, hs_deq_rdy = 0;
+  logic [3:0] hs_tag = 0;
+  logic [11:0] hs_data = 0;
+  logic f2_push = 0, f2_deq_rdy = 0;
+  logic [7:0] f2_data = 0;
+  logic f4_push = 0, f4_deq_rdy = 0;
+  logic [7:0] f4_data = 0;
+  logic ft_push = 0, ft_deq_rdy = 0;
+
+  wire [7:0] gray8;
+  wire hs_enq_rdy, hs_vld;
+  wire [3:0] hs_out_tag;
+  wire [11:0] hs_out_data;
+  wire f2_enq_rdy, f2_vld;
+  wire [7:0] f2_out_data;
+  wire f4_enq_rdy, f4_vld;
+  wire [7:0] f4_out_data;
+  wire ft_enq_rdy, ft_vld;
+
+  MultibitCdcTop dut(.*);
+
+  task tick_a; begin #5; clk_a = 1; #5; clk_a = 0; #1; end endtask
+  task tick_b; begin #5; clk_b = 1; #5; clk_b = 0; #1; end endtask
+
+  integer i, prev_gray, hs_rx, f2_rx, f4_rx, tok_rx;
+  integer hs_wait, f2_step, f4_step;
+
+  initial begin
+    #1;
+    tick_a(); tick_b(); tick_a(); tick_b();
+    clk_a_rst = 0; clk_b_rst = 0;
+    #1;
+
+    // 1. GraySync: increment counter across differing clock toggles, verify monotonic & final match.
+    prev_gray = 0;
+    cnt_en = 1;
+    for (i = 0; i < 12; i = i + 1) begin
+      tick_a();
+      if ((i % 2) == 0) begin
+        tick_b();
+        if (gray8 < prev_gray) $display("FAIL gray non-monotonic: prev=%0d cur=%0d", prev_gray, gray8);
+        prev_gray = gray8;
+      end
+    end
+    cnt_en = 0;
+    tick_a(); // flush `12` from cnt into GraySync's source launch register
+    for (i = 0; i < 5; i = i + 1) begin
+      tick_b();
+      if (gray8 < prev_gray) $display("FAIL gray settle non-monotonic: prev=%0d cur=%0d", prev_gray, gray8);
+      prev_gray = gray8;
+    end
+    if (gray8 !== 8'd12) $display("FAIL gray settle: got %0d", gray8);
+
+    // 2. HandshakeSync: send 6 struct packets under deq backpressure & interleaved clocks.
+    hs_rx = 0;
+    for (i = 0; i < 6; i = i + 1) begin
+      hs_push = 1;
+      hs_tag = i[3:0];
+      hs_data = 12'd100 + i[11:0];
+      tick_a();
+      hs_push = 0;
+      if (hs_enq_rdy !== 1'b0) $display("FAIL hs_enq_rdy stayed high while in flight");
+      hs_wait = 0;
+      hs_deq_rdy = 0;
+      while (!hs_vld && hs_wait < 20) begin
+        tick_b();
+        hs_wait = hs_wait + 1;
+      end
+      if (!hs_vld) $display("FAIL hs timeout waiting for req %0d", i);
+      // Hold one extra clk_b with ready=0 before accepting.
+      tick_b();
+      if (hs_out_tag !== i[3:0] || hs_out_data !== (12'd100 + i[11:0]))
+        $display("FAIL hs payload %0d: tag=%0d data=%0d", i, hs_out_tag, hs_out_data);
+      hs_deq_rdy = 1;
+      tick_b();
+      hs_deq_rdy = 0;
+      hs_rx = hs_rx + 1;
+      hs_wait = 0;
+      while (!hs_enq_rdy && hs_wait < 20) begin
+        tick_a();
+        hs_wait = hs_wait + 1;
+      end
+      if (!hs_enq_rdy) $display("FAIL hs timeout waiting for ack %0d", i);
+    end
+    if (hs_rx !== 6) $display("FAIL hs count %0d", hs_rx);
+
+    // 3. AsyncFifo depth = 2: test full condition, reject-on-full, and 8 items across wrap-arounds.
+    f2_deq_rdy = 0;
+    f2_push = 1; f2_data = 8'd10; tick_a();
+    f2_push = 1; f2_data = 8'd11; tick_a();
+    f2_push = 1; f2_data = 8'd99; tick_a(); // must not see ready
+    if (f2_enq_rdy !== 1'b0) $display("FAIL f2 not full at depth=2");
+    f2_push = 0;
+    for (i = 0; i < 4; i = i + 1) tick_b();
+    f2_deq_rdy = 1;
+    for (i = 0; i < 2; i = i + 1) begin
+      if (!f2_vld || f2_out_data !== (8'd10 + i[7:0]))
+        $display("FAIL f2 first batch %0d: vld=%b data=%0d", i, f2_vld, f2_out_data);
+      tick_b();
+    end
+    if (f2_vld !== 1'b0) $display("FAIL f2 not empty after 2 pops");
+    f2_deq_rdy = 0;
+    for (i = 0; i < 4; i = i + 1) tick_a();
+    f2_rx = 0;
+    for (f2_step = 0; f2_step < 6; f2_step = f2_step + 1) begin
+      hs_wait = 0;
+      while (!f2_enq_rdy && hs_wait < 10) begin
+        tick_a();
+        hs_wait = hs_wait + 1;
+      end
+      if (!f2_enq_rdy) $display("FAIL f2 unexpected full timeout at step %0d", f2_step);
+      f2_push = 1;
+      f2_data = 8'd20 + f2_step[7:0];
+      tick_a();
+      f2_push = 0;
+      tick_b(); tick_b(); tick_b();
+      if (f2_vld) begin
+        if (f2_out_data !== (8'd20 + f2_rx[7:0]))
+          $display("FAIL f2 wrap item %0d got %0d", f2_rx, f2_out_data);
+        f2_deq_rdy = 1; tick_b(); f2_deq_rdy = 0;
+        f2_rx = f2_rx + 1;
+      end
+    end
+    if (f2_rx !== 6) $display("FAIL f2 wrap count %0d", f2_rx);
+
+    // 4. AsyncFifo depth = 4 (stages: 3): fill to 4, verify full, drain all, and mixed-rate stream.
+    f4_deq_rdy = 0;
+    for (i = 0; i < 4; i = i + 1) begin
+      if (!f4_enq_rdy) $display("FAIL f4 premature full at %0d", i);
+      f4_push = 1; f4_data = 8'hA0 + i[7:0]; tick_a();
+    end
+    f4_push = 0;
+    if (f4_enq_rdy !== 1'b0) $display("FAIL f4 not full at depth=4");
+    for (i = 0; i < 5; i = i + 1) tick_b();
+    f4_deq_rdy = 1;
+    for (i = 0; i < 4; i = i + 1) begin
+      if (!f4_vld || f4_out_data !== (8'hA0 + i[7:0]))
+        $display("FAIL f4 drain %0d: vld=%b data=%0h", i, f4_vld, f4_out_data);
+      tick_b();
+    end
+    if (f4_vld !== 1'b0) $display("FAIL f4 not empty");
+    f4_deq_rdy = 0;
+    for (i = 0; i < 5; i = i + 1) tick_a();
+    f4_rx = 0;
+    f4_step = 0;
+    for (i = 0; i < 40 && f4_rx < 8; i = i + 1) begin
+      if (f4_step < 8 && f4_enq_rdy) begin
+        f4_push = 1;
+        f4_data = 8'h40 + f4_step[7:0];
+        f4_step = f4_step + 1;
+      end else begin
+        f4_push = 0;
+      end
+      tick_a();
+      f4_push = 0;
+      f4_deq_rdy = ((i % 2) == 0);
+      if (f4_vld && f4_deq_rdy) begin
+        if (f4_out_data !== (8'h40 + f4_rx[7:0]))
+          $display("FAIL f4 stream %0d got %0h", f4_rx, f4_out_data);
+        f4_rx = f4_rx + 1;
+      end
+      tick_b();
+    end
+    f4_deq_rdy = 1;
+    for (i = 0; i < 16; i = i + 1) begin
+      if (f4_vld) begin
+        if (f4_out_data !== (8'h40 + f4_rx[7:0]))
+          $display("FAIL f4 tail %0d got %0h", f4_rx, f4_out_data);
+        f4_rx = f4_rx + 1;
+      end
+      tick_b();
+    end
+    if (f4_step !== 8 || f4_rx !== 8) $display("FAIL f4 total tx=%0d rx=%0d", f4_step, f4_rx);
+
+    // 5. AsyncFifo Bits(0) token FIFO: 3 pushes -> 3 pops.
+    ft_deq_rdy = 0;
+    ft_push = 1;
+    tick_a(); tick_a(); tick_a();
+    ft_push = 0;
+    for (i = 0; i < 4; i = i + 1) tick_b();
+    tok_rx = 0;
+    ft_deq_rdy = 1;
+    for (i = 0; i < 5; i = i + 1) begin
+      if (ft_vld) tok_rx = tok_rx + 1;
+      tick_b();
+    end
+    if (tok_rx !== 3 || ft_vld !== 1'b0) $display("FAIL token fifo: rx=%0d vld=%b", tok_rx, ft_vld);
+
+    $display("PASS multibit cdc");
+    $finish;
+  end
+endmodule
+"#;
+    diff_sim(src, "MultibitCdcTop", tb);
+}
+
+#[test]
+fn sim_dual_clock_memory() {
+    let src = r#"
+module DualRam(wr_clk: Clock, rd_clk: Clock, sync_rd: Bool) {
+  input raddr(Dynamic(rd_clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(16), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(16), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(2), 1);
+} {
+  memory(wr_clk, rd_clk, 16, sync_rd, 0);
+}
+
+@top
+module DualRamSimTop(wr_clk: Clock, rd_clk: Clock) {
+  input we(Dynamic(wr_clk)): Bits(2);
+  input wa(Dynamic(wr_clk)): Bits(4);
+  input wd(Dynamic(wr_clk)): Bits(16);
+  input ra(Dynamic(rd_clk)): Bits(4);
+  output q_sync(Dynamic(rd_clk)): Bits(16);
+  output q_comb(Dynamic(rd_clk)): Bits(16);
+} {
+  mod rs = DualRam(wr_clk, rd_clk, true);
+  mod rc = DualRam(wr_clk, rd_clk, false);
+  comb {
+    rs.waddr[0] = wa;
+    rs.wdata[0] = wd;
+    rs.wmask[0] = we;
+    rs.raddr[0] = ra;
+    rc.waddr[0] = wa;
+    rc.wdata[0] = wd;
+    rc.wmask[0] = we;
+    rc.raddr[0] = ra;
+  }
+  assign {
+    q_sync = rs.rdata[0];
+    q_comb = rc.rdata[0];
+  }
+}
+"#;
+
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program failed");
+    let checked = check_program(&prog);
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let res = elaborate(&prog, &checked);
+    let design = res.design.expect("elaborate failed");
+    verify_design(&design).expect("verify_design failed");
+    let sv = emit_sv(&design, &SvOptions::default());
+    verilator_lint(&sv, "DualRamSimTop", false);
+
+    let tb = r#"
+module tb;
+  logic wr_clk = 0, rd_clk = 0;
+  logic [1:0] we = 0;
+  logic [3:0] wa = 0, ra = 0;
+  logic [15:0] wd = 0;
+  wire [15:0] q_sync, q_comb;
+
+  DualRamSimTop dut(.*);
+
+  task tick_wr; begin #5; wr_clk = 1; #5; wr_clk = 0; #1; end endtask
+  task tick_rd; begin #5; rd_clk = 1; #5; rd_clk = 0; #1; end endtask
+
+  integer i;
+  logic [15:0] exp;
+
+  initial begin
+    #1;
+    // Write 16 distinct entries on wr_clk with byte-mask tests on slot 3.
+    for (i = 0; i < 16; i = i + 1) begin
+      we = 2'b11;
+      wa = i[3:0];
+      wd = 16'h1000 + (i[15:0] * 16'h0103);
+      tick_wr();
+    end
+    // Partial low-byte then high-byte write on slot 3.
+    we = 2'b01; wa = 4'd3; wd = 16'hAA55; tick_wr();
+    we = 2'b10; wa = 4'd3; wd = 16'hBE00; tick_wr();
+    we = 2'b00;
+
+    // Verify async-read immediately upon changing `ra`, and sync-read after one `posedge rd_clk`.
+    for (i = 0; i < 16; i = i + 1) begin
+      exp = (i == 3) ? 16'hBE55 : (16'h1000 + (i[15:0] * 16'h0103));
+      ra = i[3:0];
+      #1;
+      if (q_comb !== exp) $display("FAIL q_comb addr=%0d got=%0h exp=%0h", i, q_comb, exp);
+      tick_rd();
+      if (q_sync !== exp) $display("FAIL q_sync addr=%0d got=%0h exp=%0h", i, q_sync, exp);
+    end
+    $display("PASS dual clock memory");
+    $finish;
+  end
+endmodule
+"#;
+    run_iverilog_tb(&sv, tb);
+}

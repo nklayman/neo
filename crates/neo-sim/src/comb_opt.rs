@@ -2979,6 +2979,8 @@ mod tests {
                 wdata: g,
                 wmask: g,
                 enable: None,
+                read_clock: crate::flatten::ClockId(0),
+                read_enable: None,
             }],
             comb_blocks: vec![],
             ..flat

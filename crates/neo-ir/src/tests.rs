@@ -1822,6 +1822,8 @@ fn make_base_memory_module(
             synchronous: true,
             initial,
             enable,
+            read_clock: None,
+            read_enable: None,
         },
         properties: vec![],
     }

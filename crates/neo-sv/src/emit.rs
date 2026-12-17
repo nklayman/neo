@@ -551,15 +551,24 @@ impl<'a> ModuleEmitter<'a> {
             synchronous,
             initial,
             enable,
+            read_clock,
+            read_enable,
         } = &self.module.implementation
         else {
             return;
         };
-        // On a gated clock, every update is conditional on the enable.
-        let guard = enable.map_or(String::new(), |en| format!("if ({}) ", self.sig_name(en)));
+        // On a gated clock, every update is conditional on its enable.
+        let wr_guard = enable.map_or(String::new(), |en| format!("if ({}) ", self.sig_name(en)));
+        let rd_en = if read_clock.is_some() {
+            *read_enable
+        } else {
+            *enable
+        };
+        let rd_guard = rd_en.map_or(String::new(), |en| format!("if ({}) ", self.sig_name(en)));
         let (width, depth) = (*width, *depth);
         let aw = u32::BITS - (depth - 1).leading_zeros();
-        let clock = self.sig_name(*clock);
+        let wr_clock = self.sig_name(*clock);
+        let rd_clock = self.sig_name(read_clock.unwrap_or(*clock));
         let _ = writeln!(out, "  logic [{}:0] _words [0:{}];", width - 1, depth - 1);
         if let Some(init) = initial {
             let _ = writeln!(
@@ -593,14 +602,14 @@ impl<'a> ModuleEmitter<'a> {
             if *synchronous {
                 let _ = writeln!(
                     out,
-                    "  always @(posedge {clock}) {guard}{dst} <= {};",
+                    "  always @(posedge {rd_clock}) {rd_guard}{dst} <= {};",
                     read(i)
                 );
             } else {
                 let _ = writeln!(out, "  assign {dst} = {};", read(i));
             }
         }
-        let _ = writeln!(out, "  always @(posedge {clock}) {guard}begin");
+        let _ = writeln!(out, "  always @(posedge {wr_clock}) {wr_guard}begin");
         for i in 0..*writes {
             let idx = part("waddr", i * aw, aw, *writes * aw);
             let valid = if depth.is_power_of_two() {

@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use neo_diag::{FileId, Span};
 use neo_ir::{
-    BinaryOp, BitConst, ClockEdge, Expr, LValue, SignalId, SignalKind, Stmt, UnaryOp,
+    BinaryOp, BitConst, ClockEdge, Expr, HwType, IrAssign, IrTiming, LValue, SignalId, SignalKind,
+    Stmt, UnaryOp,
 };
 use neo_syntax::{
     BitRange, BlockExpr, CasePattern, EnumDecl, Expr as AstExpr, FieldName, InterfaceDecl,
@@ -2219,59 +2222,371 @@ impl<'a> Elaborator<'a> {
                     return Val::Invalid;
                 };
                 let dst_clk = self.materialize_clock(&dst_clk, b);
-                b.ensure_clock_port(&dst_clk.port);
-                let enable = b.clock_enable(&dst_clk);
-                let sync_base: Option<String> = match &v.expr {
-                    Expr::Signal { id, .. } => {
-                        if !b.debug.synthetic_signals.contains(id) {
-                            b.signal_name(*id).map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let mut out = v.expr;
-                let reg_loc = self.span_to_loc(span);
-                for step in 1..=stages {
-                    let reg_id = if let Some(base) = &sync_base {
-                        let raw = format!("{base}_sync_{step}");
-                        let name = b.loop_suffixed_name(&raw);
-                        b.add_synthetic_signal(&name, SignalKind::Reg, v.ty.to_hw_type())
-                    } else {
-                        b.add_temp_reg("_sync_", v.ty.to_hw_type())
-                    };
-                    if let Some(ref loc) = reg_loc {
-                        b.set_signal_loc(reg_id, loc.clone());
-                        b.set_seq_loc(&dst_clk.port, ClockEdge::Posedge, loc.clone());
-                    }
-                    b.set_signal_timing(
-                        reg_id,
-                        neo_ir::IrTiming::Dynamic {
-                            clock: dst_clk.port.clone(),
-                        },
-                    );
-                    b.set_signal_gate(reg_id, Some(&dst_clk));
-                    b.set_signal_reset(reg_id, Some(&dst_clk));
-                    b.set_signal_note(
-                        reg_id,
-                        format!("synchronizer stage {step}/{stages} into {}", dst_clk.port),
-                    );
-                    b.push_seq_block(
-                        &dst_clk.port,
-                        ClockEdge::Posedge,
-                        enable,
-                        vec![Stmt::Assign {
-                            lhs: LValue::Whole { signal: reg_id },
-                            rhs: out,
-                        }],
-                    );
-                    out = Expr::Signal {
-                        id: reg_id,
-                        width: w,
-                    };
-                }
+                let sync_base = Self::named_signal_base(b, &v.expr);
+                let out = self.emit_unreset_sync_chain(
+                    b,
+                    &dst_clk,
+                    v.expr,
+                    &v.ty.to_hw_type(),
+                    stages,
+                    sync_base.as_deref(),
+                    "sync",
+                    "_sync_",
+                    "synchronizer stage",
+                    span,
+                );
                 Val::HwExpr(HwExpr::rvalue(out, v.ty))
+            }
+            Builtin::UnsafeCross => {
+                if args.len() < 2 {
+                    return Val::Invalid;
+                }
+                let Some(v) = self.eval_hw(&args[0], scope, None, builder.as_deref_mut()) else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(dst_clk) =
+                    self.eval_expr(&args[1], scope, None, builder.as_deref_mut())
+                else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[1].span(),
+                        "`UnsafeCross` destination must be a `Clock`.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_unsafe_cross",
+                        span,
+                        "`UnsafeCross(...)` cannot be used outside a module body.",
+                    );
+                    return Val::Invalid;
+                };
+                let w = v.ty.width();
+                if w == 0 {
+                    return Val::HwExpr(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), v.ty));
+                }
+                let Some(stages) =
+                    self.cross_stages(&args[2..], span, scope, b, 0, 0, "UnsafeCross")
+                else {
+                    return Val::Invalid;
+                };
+                if stages == 0 {
+                    return Val::HwExpr(HwExpr::rvalue(v.expr, v.ty));
+                }
+                let dst_clk = self.materialize_clock(&dst_clk, b);
+                let sync_base = Self::named_signal_base(b, &v.expr);
+                let out = self.emit_unreset_sync_chain(
+                    b,
+                    &dst_clk,
+                    v.expr,
+                    &v.ty.to_hw_type(),
+                    stages,
+                    sync_base.as_deref(),
+                    "ucross",
+                    "_ucross_",
+                    "unsafe cross stage",
+                    span,
+                );
+                Val::HwExpr(HwExpr::rvalue(out, v.ty))
+            }
+            Builtin::GraySync => {
+                if args.len() < 2 {
+                    return Val::Invalid;
+                }
+                let Some(v) = self.eval_hw(&args[0], scope, None, builder.as_deref_mut()) else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(dst_clk) =
+                    self.eval_expr(&args[1], scope, None, builder.as_deref_mut())
+                else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[1].span(),
+                        "`GraySync` destination must be a `Clock`.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_gray_sync",
+                        span,
+                        "`GraySync(...)` cannot be used outside a module body.",
+                    );
+                    return Val::Invalid;
+                };
+                let w = v.ty.width();
+                if w == 0 {
+                    return Val::HwExpr(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), v.ty));
+                }
+                let Some(stages) = self.cross_stages(&args[2..], span, scope, b, 2, 2, "GraySync")
+                else {
+                    return Val::Invalid;
+                };
+                let src_port = b.expr_clock_port(&v.expr).or_else(|| {
+                    match self.checked.hir.resolutions.get(&span) {
+                        Some(neo_check::HirResolution::RegClock { param }) => {
+                            b.clock_port_for_param(param).map(str::to_string)
+                        }
+                        _ => None,
+                    }
+                });
+                let Some(src_port) = src_port else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        span,
+                        "Could not determine the source clock of `GraySync(...)`.",
+                    );
+                    return Val::Invalid;
+                };
+                let src_clk = b.expr_clock(&v.expr, &src_port, &src_port);
+                let src_clk = self.materialize_clock(&src_clk, b);
+                b.ensure_clock_port(&src_clk.port);
+                let src_en = b.clock_enable(&src_clk);
+                let reg_loc = self.span_to_loc(span);
+                let bin_sig = match &v.expr {
+                    Expr::Signal { id, .. } => *id,
+                    _ => {
+                        let w_id = b.add_temp_wire("_gray_in_", HwType::Bits { width: w });
+                        if let Some(ref loc) = reg_loc {
+                            b.set_signal_loc(w_id, loc.clone());
+                        }
+                        b.set_signal_timing(
+                            w_id,
+                            IrTiming::Dynamic {
+                                clock: src_clk.port.clone(),
+                            },
+                        );
+                        b.push_assign_raw(IrAssign {
+                            lhs: LValue::Whole { signal: w_id },
+                            rhs: v.expr,
+                        });
+                        w_id
+                    }
+                };
+                let gray_d = crate::cdc::bin_to_gray_expr(bin_sig, w);
+                let gray_reg = b.add_temp_reg("_gray_tx_", HwType::Bits { width: w });
+                if let Some(ref loc) = reg_loc {
+                    b.set_signal_loc(gray_reg, loc.clone());
+                    b.set_seq_loc(&src_clk.port, ClockEdge::Posedge, loc.clone());
+                }
+                b.set_signal_timing(
+                    gray_reg,
+                    IrTiming::Dynamic {
+                        clock: src_clk.port.clone(),
+                    },
+                );
+                b.set_signal_gate(gray_reg, Some(&src_clk));
+                b.set_signal_reset(gray_reg, Some(&src_clk));
+                b.set_signal_note(
+                    gray_reg,
+                    format!("GraySync launch register on {}", src_clk.port),
+                );
+                b.push_seq_block(
+                    &src_clk.port,
+                    ClockEdge::Posedge,
+                    src_en,
+                    vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: gray_reg },
+                        rhs: gray_d,
+                    }],
+                );
+
+                let dst_clk = self.materialize_clock(&dst_clk, b);
+                let mut cur = self.emit_unreset_sync_chain(
+                    b,
+                    &dst_clk,
+                    Expr::Signal {
+                        id: gray_reg,
+                        width: w,
+                    },
+                    &HwType::Bits { width: w },
+                    stages,
+                    None,
+                    "gray_sync",
+                    "_gray_sync_",
+                    "GraySync stage",
+                    span,
+                );
+                if w > 1 {
+                    let mut shift = 1u32;
+                    while shift < w {
+                        let shifted = make_concat(vec![
+                            Expr::Const(BitConst::zero(shift)),
+                            Expr::Slice {
+                                operand: Box::new(cur.clone()),
+                                hi: w - 1,
+                                lo: shift,
+                            },
+                        ]);
+                        let rhs = Expr::Binary {
+                            op: BinaryOp::BitXor,
+                            lhs: Box::new(cur),
+                            rhs: Box::new(shifted),
+                            width: w,
+                        };
+                        let g2b_w = b.add_temp_wire("_g2b_", HwType::Bits { width: w });
+                        if let Some(ref loc) = reg_loc {
+                            b.set_signal_loc(g2b_w, loc.clone());
+                        }
+                        b.set_signal_timing(
+                            g2b_w,
+                            IrTiming::Dynamic {
+                                clock: dst_clk.port.clone(),
+                            },
+                        );
+                        b.push_assign_raw(IrAssign {
+                            lhs: LValue::Whole { signal: g2b_w },
+                            rhs,
+                        });
+                        cur = Expr::Signal {
+                            id: g2b_w,
+                            width: w,
+                        };
+                        shift = shift.saturating_mul(2);
+                    }
+                }
+                Val::HwExpr(HwExpr::rvalue(cur, v.ty))
+            }
+            Builtin::HandshakeSync => {
+                if args.len() < 3 {
+                    return Val::Invalid;
+                }
+                let Some(ty) = self.eval_logic_type(&args[0], scope, builder.as_deref_mut()) else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(src_clk) =
+                    self.eval_expr(&args[1], scope, None, builder.as_deref_mut())
+                else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(dst_clk) =
+                    self.eval_expr(&args[2], scope, None, builder.as_deref_mut())
+                else {
+                    return Val::Invalid;
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_handshake_sync",
+                        span,
+                        "`HandshakeSync(...)` cannot be used outside a module body.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some(stages) =
+                    self.cross_stages(&args[3..], span, scope, b, 2, 2, "HandshakeSync")
+                else {
+                    return Val::Invalid;
+                };
+                let src_clk = self.materialize_clock(&src_clk, b);
+                let dst_clk = self.materialize_clock(&dst_clk, b);
+                let Some((_, src_rst)) = b.clock_reset(&src_clk) else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[1].span(),
+                        "`HandshakeSync` requires source clock reset.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some((_, dst_rst)) = b.clock_reset(&dst_clk) else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[2].span(),
+                        "`HandshakeSync` requires destination clock reset.",
+                    );
+                    return Val::Invalid;
+                };
+                let src_gated = b.clock_enable(&src_clk).is_some();
+                let dst_gated = b.clock_enable(&dst_clk).is_some();
+                let mod_id = self.elaborate_handshake_sync(
+                    ty, stages, src_rst, dst_rst, src_gated, dst_gated,
+                );
+                let mut child_clocks = HashMap::new();
+                child_clocks.insert("src_clk".to_string(), src_clk);
+                child_clocks.insert("dst_clk".to_string(), dst_clk);
+                Val::ModuleSpec(mod_id, child_clocks, HashMap::new())
+            }
+            Builtin::AsyncFifo => {
+                if args.len() < 4 {
+                    return Val::Invalid;
+                }
+                let Some(ty) = self.eval_logic_type(&args[0], scope, builder.as_deref_mut()) else {
+                    return Val::Invalid;
+                };
+                let Some(depth_i128) = self.eval_uint(&args[1], scope, builder.as_deref_mut())
+                else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(wr_clk) =
+                    self.eval_expr(&args[2], scope, None, builder.as_deref_mut())
+                else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(rd_clk) =
+                    self.eval_expr(&args[3], scope, None, builder.as_deref_mut())
+                else {
+                    return Val::Invalid;
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_async_fifo",
+                        span,
+                        "`AsyncFifo(...)` cannot be used outside a module body.",
+                    );
+                    return Val::Invalid;
+                };
+                let Ok(depth) = u64::try_from(depth_i128) else {
+                    self.emit_error(
+                        "elab_invalid_async_fifo_depth",
+                        args[1].span(),
+                        format!("`AsyncFifo` depth must be between 2 and {}, got `{depth_i128}`.", crate::cdc::MAX_ASYNC_FIFO_DEPTH),
+                    );
+                    return Val::Invalid;
+                };
+                if !(2..=crate::cdc::MAX_ASYNC_FIFO_DEPTH).contains(&depth) || !depth.is_power_of_two()
+                {
+                    self.emit_error(
+                        "elab_invalid_async_fifo_depth",
+                        args[1].span(),
+                        format!(
+                            "`AsyncFifo` depth must be a power of two between 2 and {}, got `{depth}`.",
+                            crate::cdc::MAX_ASYNC_FIFO_DEPTH
+                        ),
+                    );
+                    return Val::Invalid;
+                }
+                let Some(stages) =
+                    self.cross_stages(&args[4..], span, scope, b, 2, 2, "AsyncFifo")
+                else {
+                    return Val::Invalid;
+                };
+                let wr_clk = self.materialize_clock(&wr_clk, b);
+                let rd_clk = self.materialize_clock(&rd_clk, b);
+                let Some((_, wr_rst)) = b.clock_reset(&wr_clk) else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[2].span(),
+                        "`AsyncFifo` requires write clock reset.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some((_, rd_rst)) = b.clock_reset(&rd_clk) else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[3].span(),
+                        "`AsyncFifo` requires read clock reset.",
+                    );
+                    return Val::Invalid;
+                };
+                let wr_gated = b.clock_enable(&wr_clk).is_some();
+                let rd_gated = b.clock_enable(&rd_clk).is_some();
+                let mod_id = self.elaborate_async_fifo(
+                    ty, depth, stages, wr_rst, rd_rst, wr_gated, rd_gated,
+                );
+                let mut child_clocks = HashMap::new();
+                child_clocks.insert("wr_clk".to_string(), wr_clk);
+                child_clocks.insert("rd_clk".to_string(), rd_clk);
+                Val::ModuleSpec(mod_id, child_clocks, HashMap::new())
             }
             Builtin::ClockDivide { clock } => {
                 const MAX_CLOCK_DIVISOR: u64 = 1 << 24;
@@ -3952,6 +4267,75 @@ impl<'a> Elaborator<'a> {
                 clock: self.materialize_clock(clock, builder),
             },
         }
+    }
+
+    fn named_signal_base(b: &ModuleBuilder, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Signal { id, .. } if !b.debug.synthetic_signals.contains(id) => {
+                b.signal_name(*id).map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_unreset_sync_chain(
+        &self,
+        b: &mut ModuleBuilder,
+        dst_clk: &ElabClock,
+        input: Expr,
+        hw_type: &HwType,
+        stages: u32,
+        sync_base: Option<&str>,
+        name_suffix: &str,
+        temp_prefix: &str,
+        note_prefix: &str,
+        span: Span,
+    ) -> Expr {
+        b.ensure_clock_port(&dst_clk.port);
+        let enable = b.clock_enable(dst_clk);
+        let w = hw_type.width();
+        let mut out = input;
+        let reg_loc = self.span_to_loc(span);
+        for step in 1..=stages {
+            let reg_id = if let Some(base) = sync_base {
+                let raw = format!("{base}_{name_suffix}_{step}");
+                let name = b.loop_suffixed_name(&raw);
+                b.add_synthetic_signal(&name, SignalKind::Reg, hw_type.clone())
+            } else {
+                b.add_temp_reg(temp_prefix, hw_type.clone())
+            };
+            if let Some(ref loc) = reg_loc {
+                b.set_signal_loc(reg_id, loc.clone());
+                b.set_seq_loc(&dst_clk.port, ClockEdge::Posedge, loc.clone());
+            }
+            b.set_signal_timing(
+                reg_id,
+                IrTiming::Dynamic {
+                    clock: dst_clk.port.clone(),
+                },
+            );
+            b.set_signal_gate(reg_id, Some(dst_clk));
+            b.set_signal_reset(reg_id, Some(dst_clk));
+            b.set_signal_note(
+                reg_id,
+                format!("{note_prefix} {step}/{stages} into {}", dst_clk.port),
+            );
+            b.push_seq_block(
+                &dst_clk.port,
+                ClockEdge::Posedge,
+                enable,
+                vec![Stmt::Assign {
+                    lhs: LValue::Whole { signal: reg_id },
+                    rhs: out,
+                }],
+            );
+            out = Expr::Signal {
+                id: reg_id,
+                width: w,
+            };
+        }
+        out
     }
 }
 

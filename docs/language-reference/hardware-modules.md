@@ -4,11 +4,13 @@ Use a [register array](/guide/arrays-and-tuples#decoded-register-writes) for a b
 
 Each directive must be the only statement in its module body. Declare ordinary ports, including plain outputs. The directive implements the entire module. Callers still have to drive every input with the right type and timing.
 
-Both directives require SystemVerilog for hardware generation. The [hardware IR](/language-reference/code-generation#hardware-ir-format-ir) records the implementation. FIRRTL and Dyno reject either directive.
+Both directives require SystemVerilog for hardware generation. The [hardware IR](/language-reference/code-generation#hardware-ir-format-ir) records the implementation. FIRRTL and Dyno reject either directive (use [`AsyncFifo`](/language-reference/timing#asynchronous-fifo-asyncfifo) for a dual-clock buffer that also targets FIRRTL).
 
 ## Memory
 
-The processor example defines the following reusable module in `examples/advanced/processor/src/memory.neo`.
+Neo supports both single-clock `memory(clk, depth, synchronous[, initial_word])` and dual-clock `memory(wr_clk, rd_clk, depth, synchronous[, initial_word])`.
+
+The processor example defines a reusable single-clock module in `examples/advanced/processor/src/memory.neo`:
 
 ```neo
 pub module Ram(depth: UInt, bytes: UInt, reads: UInt, writes: UInt, sync_read: Bool, clk: Clock)
@@ -23,11 +25,11 @@ where depth >= 1, bytes >= 1, reads >= 1, writes >= 1 {
 }
 ```
 
-The first three arguments are the clock, the positive number of words and a compile-time boolean selecting synchronous reads. An optional fourth argument initializes every word once. Supply a constant of the word width or bare `0` to clear all bits. Omitting it leaves the contents uninitialized. Clock reset does not clear memory. Check that the target synthesis flow supports initial contents.
+In single-clock form, the first three arguments are the clock, the positive number of words and a compile-time boolean selecting synchronous reads. In dual-clock form, the first two arguments are `wr_clk` and `rd_clk` (`memory(wr_clk, rd_clk, depth, sync_read[, initial_word])`), followed by `depth`, `sync_read`, and the optional initialization word. An optional final argument initializes every word once. Supply a constant of the word width or bare `0` to clear all bits. Omitting it leaves the contents uninitialized. Clock reset does not clear memory. Check that the target synthesis flow supports initial contents.
 
 ### Port contract
 
-All five named ports are required. Each is an array of `Bits` with `Dynamic` timing on the same clock. Read and write counts can differ. Each must be positive. A word is a positive multiple of eight bits.
+All five named ports are required. Each is an array of `Bits` with `Dynamic` timing on its domain clock (`waddr`, `wdata`, and `wmask` on `wr_clk`; `raddr` and `rdata` on `rd_clk`, or all on `clk` in single-clock form). Read and write counts can differ. Each must be positive. A word is a positive multiple of eight bits.
 
 | Port | Direction | One element per | Element width |
 | --- | --- | --- | --- |
@@ -49,7 +51,7 @@ Neo checks the read mode at each RAM instance. For a synchronous read, the outpu
 - When several writers target one word, the highest numbered enabled port wins **for each byte**. For example, port 0 writing `0xAABBCCDD` with mask `1110` and port 1 writing `0x11223344` with mask `0011` produce `0xAABB3344`.
 - Unused address codes read as zero and ignore writes. A one-word memory uses zero-width addresses. The SystemVerilog emitter omits those ports.
 
-A memory can run on a [gated clock](/language-reference/timing#gated-clocks), for example `Ram(16, 4, 1, 1, true, clk.gate(go))`. It then writes, and a synchronous read samples its address, only on edges where `go` is 1; on other edges the read output holds. Asynchronous reads are unaffected.
+A memory can run on a [gated clock](/language-reference/timing#gated-clocks), for example `Ram(16, 4, 1, 1, true, clk.gate(go))`, or on independent gated write and read clocks in dual-clock form. A write port writes only when its write clock enable is 1, and a synchronous read port samples `raddr` only when its read clock enable is 1; on disabled edges the read output holds. Asynchronous reads (`sync_read = false`) remain combinational on `raddr` and the stored contents.
 
 Native simulation supports both read modes. With no initializer, the two-state simulator starts each word at zero. Specify an explicit initial value when the design depends on startup contents. A reset edge still performs enabled writes. Use SystemVerilog for external modules.
 

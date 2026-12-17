@@ -2621,13 +2621,18 @@ impl<'a> CppEmitter<'a> {
             collect_stmt_sig_io(stm, &mut ws, &mut non_assert_readers);
         }
         for ram in &self.flat.memories {
-            if let Some(en) = ram.enable {
-                non_assert_readers.insert(en);
+            if ram.clock == dom.clock {
+                if let Some(en) = ram.enable {
+                    non_assert_readers.insert(en);
+                }
+                non_assert_readers.extend([ram.waddr, ram.wdata, ram.wmask]);
             }
-            if ram.synchronous {
+            if ram.synchronous && ram.read_clock == dom.clock {
+                if let Some(en) = ram.read_enable {
+                    non_assert_readers.insert(en);
+                }
                 non_assert_readers.insert(ram.raddr);
             }
-            non_assert_readers.extend([ram.waddr, ram.wdata, ram.wmask]);
         }
         for isl in &dom.fused_islands {
             non_assert_readers.extend(isl.input_signals.iter().copied());
@@ -3199,8 +3204,8 @@ impl<'a> CppEmitter<'a> {
     ) {
         self.emit_assertions_only(dom, reset_active, assertion_plan, scope);
         for (i, ram) in self.flat.memories.iter().enumerate() {
-            if ram.clock == dom.clock {
-                self.emit_memory_edge(i, ram, scope);
+            if ram.active_on_clock(dom.clock) {
+                self.emit_memory_edge_for_clock(i, ram, dom.clock, scope);
             }
         }
     }
@@ -3334,6 +3339,14 @@ impl<'a> CppEmitter<'a> {
             }
         }
         for ram in &self.flat.memories {
+            if ram.synchronous && ram.read_clock == dom.clock {
+                if let Some(en) = ram.read_enable {
+                    unconditional_reads.insert(en);
+                    extra_guarded_reads.push((ram.raddr, HashSet::from([en])));
+                } else {
+                    unconditional_reads.insert(ram.raddr);
+                }
+            }
             if ram.clock == dom.clock {
                 let mut ram_guard = HashSet::new();
                 if let Some(en) = ram.enable {
@@ -3347,9 +3360,6 @@ impl<'a> CppEmitter<'a> {
                         extra_guarded_reads.push((sig, gs.clone()));
                     }
                 };
-                if ram.synchronous {
-                    push_guarded_or_uncond(ram.raddr, &ram_guard);
-                }
                 push_guarded_or_uncond(ram.wmask, &ram_guard);
                 let bytes = ram.width / 8;
                 let mut w_guard = ram_guard;
@@ -3880,7 +3890,8 @@ impl<'a> CppEmitter<'a> {
             }
         }
         for ram in &self.flat.memories {
-            if ram.clock == dom.clock
+            if !ram.is_dual_clock()
+                && ram.clock == dom.clock
                 && let Some(en) = ram.enable
                 && self.flat.signal(en).width == 1
             {
@@ -3985,7 +3996,7 @@ impl<'a> CppEmitter<'a> {
                     .memories
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, m)| (m.clock == dom.clock).then_some(i))
+                    .filter_map(|(i, m)| m.active_on_clock(dom.clock).then_some(i))
                     .collect(),
                 base_island_indices: (0..dom.fused_islands.len()).collect(),
                 base_seq_stmts: combined_seq,
@@ -3995,10 +4006,11 @@ impl<'a> CppEmitter<'a> {
             };
         }
 
-        // 2. Tentatively assign memories (sync), seq statements (WAW-safe), and islands.
+        // 2. Tentatively assign memories (sync, single-clock), seq statements (WAW-safe), and islands.
         let mut cur_mem_owner: HashMap<usize, FlatSigId> = HashMap::new();
         for (i, ram) in self.flat.memories.iter().enumerate() {
-            if ram.clock == dom.clock
+            if !ram.is_dual_clock()
+                && ram.clock == dom.clock
                 && let Some(en) = ram.enable
                 && let Some(&root) = gate_to_root.get(&en)
                 && ram.synchronous
@@ -4089,7 +4101,8 @@ impl<'a> CppEmitter<'a> {
 
         // Also allow async memories if no external MemoryRead exists outside the owner group.
         for (i, ram) in self.flat.memories.iter().enumerate() {
-            if ram.clock == dom.clock
+            if !ram.is_dual_clock()
+                && ram.clock == dom.clock
                 && !ram.synchronous
                 && let Some(en) = ram.enable
                 && let Some(&root) = gate_to_root.get(&en)
@@ -4155,16 +4168,21 @@ impl<'a> CppEmitter<'a> {
                     record_owner(&mut fixed_reader_owners, s, None);
                 }
                 for (i, ram) in self.flat.memories.iter().enumerate() {
-                    if ram.clock == dom.clock {
+                    if ram.active_on_clock(dom.clock) {
                         let owner = cur_mem_owner.get(&i).copied();
-                        if let Some(en) = ram.enable {
-                            record_owner(&mut fixed_reader_owners, en, owner);
+                        if ram.clock == dom.clock {
+                            if let Some(en) = ram.enable {
+                                record_owner(&mut fixed_reader_owners, en, owner);
+                            }
+                            for s in [ram.waddr, ram.wdata, ram.wmask] {
+                                record_owner(&mut fixed_reader_owners, s, owner);
+                            }
                         }
-                        if ram.synchronous {
+                        if ram.synchronous && ram.read_clock == dom.clock {
+                            if let Some(en) = ram.read_enable {
+                                record_owner(&mut fixed_reader_owners, en, owner);
+                            }
                             record_owner(&mut fixed_reader_owners, ram.raddr, owner);
-                        }
-                        for s in [ram.waddr, ram.wdata, ram.wmask] {
-                            record_owner(&mut fixed_reader_owners, s, owner);
                         }
                     }
                 }
@@ -4374,14 +4392,19 @@ impl<'a> CppEmitter<'a> {
             let mut demoted_island = false;
             let mut base_post_reads: HashSet<FlatSigId> = HashSet::new();
             for (i, ram) in self.flat.memories.iter().enumerate() {
-                if ram.clock == dom.clock && !cur_mem_owner.contains_key(&i) {
-                    if let Some(en) = ram.enable {
-                        base_post_reads.insert(en);
+                if ram.active_on_clock(dom.clock) && !cur_mem_owner.contains_key(&i) {
+                    if ram.clock == dom.clock {
+                        if let Some(en) = ram.enable {
+                            base_post_reads.insert(en);
+                        }
+                        base_post_reads.extend([ram.waddr, ram.wdata, ram.wmask]);
                     }
-                    if ram.synchronous {
+                    if ram.synchronous && ram.read_clock == dom.clock {
+                        if let Some(en) = ram.read_enable {
+                            base_post_reads.insert(en);
+                        }
                         base_post_reads.insert(ram.raddr);
                     }
-                    base_post_reads.extend([ram.waddr, ram.wdata, ram.wmask]);
                 }
             }
             for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
@@ -4509,7 +4532,7 @@ impl<'a> CppEmitter<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
-                    (m.clock == dom.clock && !cur_mem_owner.contains_key(&i)).then_some(i)
+                    (m.active_on_clock(dom.clock) && !cur_mem_owner.contains_key(&i)).then_some(i)
                 })
                 .collect();
             let base_island_indices: Vec<usize> = (0..dom.fused_islands.len())
@@ -5055,13 +5078,18 @@ impl<'a> CppEmitter<'a> {
         }
         for &mi in &steady_plan.base_memories {
             let ram = &self.flat.memories[mi];
-            if let Some(en) = ram.enable {
-                base_external_uses.insert(en);
+            if ram.clock == dom.clock {
+                if let Some(en) = ram.enable {
+                    base_external_uses.insert(en);
+                }
+                base_external_uses.extend([ram.waddr, ram.wdata, ram.wmask]);
             }
-            if ram.synchronous {
+            if ram.synchronous && ram.read_clock == dom.clock {
+                if let Some(en) = ram.read_enable {
+                    base_external_uses.insert(en);
+                }
                 base_external_uses.insert(ram.raddr);
             }
-            base_external_uses.extend([ram.waddr, ram.wdata, ram.wmask]);
         }
         for &ii in &steady_plan.base_island_indices {
             let isl = &dom.fused_islands[ii];
@@ -5138,7 +5166,7 @@ impl<'a> CppEmitter<'a> {
             ring_elem_overrides: &empty_ring,
         };
         for &mi in &steady_plan.base_memories {
-            self.emit_memory_edge(mi, &self.flat.memories[mi], &base_edge_scope);
+            self.emit_memory_edge_for_clock(mi, &self.flat.memories[mi], dom.clock, &base_edge_scope);
         }
         for &ii in &steady_plan.base_island_indices {
             self.emit_island_eval(&dom.fused_islands[ii], None, &base_edge_scope)?;
@@ -6382,22 +6410,61 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_memory_edge(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
-        // On a gated clock, the RAM updates (and its synchronous reads sample) only on
-        // enabled edges.
-        if let Some(en) = ram.enable {
+    fn emit_guarded_mem_phase(
+        &mut self,
+        enable: Option<FlatSigId>,
+        scope: &ReadScope<'_>,
+        emit: impl FnOnce(&mut Self),
+    ) {
+        if let Some(en) = enable {
             let en = self.read_sig(en, scope);
             self.line(&format!("if ({en}) {{"));
             self.indent += 1;
-            self.emit_memory_edge_updates(i, ram, scope);
+            emit(self);
             self.indent -= 1;
             self.line("}");
         } else {
-            self.emit_memory_edge_updates(i, ram, scope);
+            emit(self);
         }
     }
 
+    fn emit_memory_edge_for_clock(
+        &mut self,
+        i: usize,
+        ram: &FlatMemory,
+        clk_id: crate::flatten::ClockId,
+        scope: &ReadScope<'_>,
+    ) {
+        if !ram.is_dual_clock() {
+            self.emit_memory_edge(i, ram, scope);
+            return;
+        }
+        if ram.synchronous && ram.read_clock == clk_id {
+            self.emit_guarded_mem_phase(ram.read_enable, scope, |this| {
+                this.emit_memory_read_updates(i, ram, scope);
+            });
+        }
+        if ram.clock == clk_id {
+            self.emit_guarded_mem_phase(ram.enable, scope, |this| {
+                this.emit_memory_write_updates(i, ram, scope);
+            });
+        }
+    }
+
+    fn emit_memory_edge(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
+        // On a gated clock, the RAM updates (and its synchronous reads sample) only on
+        // enabled edges.
+        self.emit_guarded_mem_phase(ram.enable, scope, |this| {
+            this.emit_memory_edge_updates(i, ram, scope);
+        });
+    }
+
     fn emit_memory_edge_updates(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
+        self.emit_memory_read_updates(i, ram, scope);
+        self.emit_memory_write_updates(i, ram, scope);
+    }
+
+    fn emit_memory_read_updates(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
         if ram.synchronous {
             for port in 0..ram.reads {
                 let word = self.memory_read(i, ram, port, scope);
@@ -6408,6 +6475,9 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
+    }
+
+    fn emit_memory_write_updates(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
         // Later ports overwrite only the bytes they enable.
         let bytes = ram.width / 8;
         let in_bounds = ram_addr_in_bounds(ram);

@@ -3392,3 +3392,187 @@ module ExtTop(
         "expected 2-FF synchronizer for osc.clk_out.withResetFrom(clk_s)"
     );
 }
+
+#[test]
+fn multibit_cdc_builtins_and_dual_clock_memory_elaborate() {
+    let cdc_src = r#"
+struct Pair {
+  hi: Bits(3),
+  lo: Int(5),
+}
+
+@top
+module CdcElabTop(clk_a: Clock(reset: sync), clk_b: Clock(reset: async)) {
+  input en_a(Dynamic(clk_a)): Bits(1);
+  input en_b(Dynamic(clk_b)): Bits(1);
+  input pair_in(Dynamic(clk_a)): Pair;
+  input hs_push(Dynamic(clk_a)): Bits(1);
+  input tok_push(Dynamic(clk_a)): Bits(1);
+  input f4_push(Dynamic(clk_a)): Bits(1);
+  input f4_data(Dynamic(clk_a)): Int(8);
+  consumes fifo2_in: Decoupled(Int(8), clk_a);
+  provides fifo2_out: Decoupled(Int(8), clk_b);
+  consumes fifo_tok_in: Decoupled(Bits(0), clk_a);
+  provides fifo_tok_out: Decoupled(Bits(0), clk_b);
+  output hs_ready(Dynamic(clk_a)): Bits(1);
+  output hs_seen(Dynamic(clk_b)): Bits(1);
+  output tok_ready(Dynamic(clk_a)): Bits(1);
+  output tok_seen(Dynamic(clk_b)): Bits(1);
+  output f4_ready(Dynamic(clk_a)): Bits(1);
+  output f4_seen(Dynamic(clk_b)): Int(8);
+  output ucross0(Dynamic(clk_b)): Pair;
+  output reg ucross2(Dynamic(clk_b)): Pair noreset;
+  output gray8(Dynamic(clk_b)): Int(8);
+  output gray1(Dynamic(clk_b)): Bits(1);
+} {
+  let g_a = clk_a.gate(en_a);
+  let g_b = clk_b.gate(en_b);
+
+  reg cnt8(Dynamic(clk_a)): Int(8) = 0#8;
+  reg bit1(Dynamic(clk_a)): Bits(1) = 0#1;
+  seq clk_a {
+    cnt8 = cnt8 + 1#8;
+    bit1 = ~bit1;
+  }
+
+  assign {
+    ucross0 = UnsafeCross(pair_in, clk_b);
+    gray8 = GraySync(cnt8, clk_b);
+    gray1 = GraySync(bit1, g_b, stages: 3);
+  }
+  seq clk_b {
+    ucross2 = UnsafeCross(pair_in, clk_b, stages: 2);
+  }
+
+  mod hs = HandshakeSync(Pair, g_a, clk_b, stages: 3);
+  assign {
+    hs.enq.req = if hs_push { .Valid(pair_in) } else { .Invalid };
+    hs.deq.ready = 1#1;
+    hs_ready = hs.enq.ready;
+    hs_seen = match hs.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+  }
+
+  mod hs_tok = HandshakeSync(Bits(0), clk_a, g_b);
+  assign {
+    hs_tok.enq.req = if tok_push { .Valid(0#0) } else { .Invalid };
+    hs_tok.deq.ready = 1#1;
+    tok_ready = hs_tok.enq.ready;
+    tok_seen = match hs_tok.deq.req { Valid(_) => 1#1, Invalid => 0#1 };
+  }
+
+  mod ff2 = AsyncFifo(Int(8), 2, clk_a, clk_b);
+  connect(fifo2_in, ff2.enq);
+  connect(ff2.deq, fifo2_out);
+
+  mod ff4 = AsyncFifo(Int(8), 4, g_a, clk_b, stages: 3);
+  assign {
+    ff4.enq.req = if f4_push { .Valid(f4_data) } else { .Invalid };
+    ff4.deq.ready = 1#1;
+    f4_ready = ff4.enq.ready;
+    f4_seen = match ff4.deq.req { Valid(v) => v, Invalid => 0#8 };
+  }
+
+  mod ff_tok = AsyncFifo(Bits(0), 4, clk_a, clk_b);
+  connect(fifo_tok_in, ff_tok.enq);
+  connect(ff_tok.deq, fifo_tok_out);
+}
+"#;
+    let design = elaborate_ok(cdc_src);
+    let (sv, firrtl, _stubs) = assert_full_pipeline(&design);
+    assert!(sv.contains("module HandshakeSync"), "SV:\n{sv}");
+    assert!(sv.contains("module AsyncFifo"), "SV:\n{sv}");
+    assert!(firrtl.contains("module HandshakeSync"), "FIRRTL:\n{firrtl}");
+    assert!(firrtl.contains("module AsyncFifo"), "FIRRTL:\n{firrtl}");
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "CdcElabTop")
+        .expect("CdcElabTop");
+    assert!(
+        top.signals.iter().any(|s| s.name.contains("_gray_tx_")),
+        "expected GraySync launch flop on source domain"
+    );
+    assert!(
+        top.signals.iter().any(|s| s.name.contains("_g2b_")),
+        "expected log-depth Gray-to-binary wire for multi-bit GraySync"
+    );
+    assert!(
+        top.signals.iter().any(|s| s.name.contains("_ucross_2")),
+        "expected 2-stage UnsafeCross registers"
+    );
+
+    // Dual-clock synchronous and asynchronous-read memories (with gated read clock).
+    let mem_src = r#"
+module DualRam(wr_clk: Clock, rd_clk: Clock, sync_rd: Bool) {
+  input raddr(Dynamic(rd_clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(rd_clk)): Array(Bits(16), 1);
+  input waddr(Dynamic(wr_clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(wr_clk)): Array(Bits(16), 1);
+  input wmask(Dynamic(wr_clk)): Array(Bits(2), 1);
+} {
+  memory(wr_clk, rd_clk, 16, sync_rd, 0);
+}
+
+@top
+module DualRamTop(wr_clk: Clock, rd_clk: Clock) {
+  input rd_en(Dynamic(rd_clk)): Bits(1);
+  input wa(Dynamic(wr_clk)): Bits(4);
+  input wd(Dynamic(wr_clk)): Bits(16);
+  input ra(Dynamic(rd_clk)): Bits(4);
+  output q_sync(Dynamic(rd_clk)): Bits(16);
+  output q_comb(Dynamic(rd_clk)): Bits(16);
+} {
+  mod rs = DualRam(wr_clk, rd_clk.gate(rd_en), true);
+  mod rc = DualRam(wr_clk, rd_clk, false);
+  comb {
+    rs.waddr[0] = wa;
+    rs.wdata[0] = wd;
+    rs.wmask[0] = "11";
+    rs.raddr[0] = ra;
+    rc.waddr[0] = wa;
+    rc.wdata[0] = wd;
+    rc.wmask[0] = "11";
+    rc.raddr[0] = ra;
+  }
+  assign {
+    q_sync = rs.rdata[0];
+    q_comb = rc.rdata[0];
+  }
+}
+"#;
+    let mem_design = elaborate_ok(mem_src);
+    let ram_mods: Vec<&IrModule> = mem_design
+        .modules
+        .iter()
+        .filter(|m| m.name.starts_with("DualRam"))
+        .collect();
+    assert!(
+        ram_mods.iter().any(|m| matches!(
+            m.implementation,
+            neo_ir::Implementation::Memory {
+                synchronous: true,
+                read_clock: Some(_),
+                read_enable: Some(_),
+                ..
+            }
+        )),
+        "expected gated dual-clock sync memory: {ram_mods:?}"
+    );
+    assert!(
+        ram_mods.iter().any(|m| {
+            matches!(
+                m.implementation,
+                neo_ir::Implementation::Memory {
+                    synchronous: false,
+                    read_clock: None,
+                    read_enable: None,
+                    ..
+                }
+            ) && !m.ports.iter().any(|p| p.name == "rd_clk")
+        }),
+        "expected dual-clock async-read memory without unused rd_clk port: {ram_mods:?}"
+    );
+    let mem_sv = emit_sv(&mem_design, &SvOptions::default());
+    assert!(mem_sv.contains("always @(posedge rd_clk) if (rd_clk_en) rdata <="), "{mem_sv}");
+    assert!(mem_sv.contains("always @(posedge wr_clk) begin"), "{mem_sv}");
+}

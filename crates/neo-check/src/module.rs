@@ -16,7 +16,7 @@ use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BuiltinKind, DeclId, DeclKind, ExternalAssignTiming,
     InterfaceFieldInfo, InterfaceInstInfo, InterfaceKind, InterfaceRefInfo, LogicTy, LogicValInfo,
-    MetaVal, ModuleInstInfo, PortInfo, TypeArg,
+    MetaVal, ModuleInstInfo, ModuleOrigin, PortInfo, TypeArg,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -2243,15 +2243,26 @@ impl Checker<'_> {
             // A RAM's read latency can depend on parameters and IO bindings.
             // Keep the address path unless this instance proves synchronous.
             let comb_feedthroughs = match decl.implementation() {
-                Some(("memory", [_, _, sync, ..])) => match this.eval_expr(sync, &io_scope, None) {
-                    MetaVal::Bool(b) if this.solver.check_validity(&b) == Validity::Valid => Vec::new(),
-                    _ => vec![("port:rdata".into(), "port:raddr".into())],
-                },
+                Some(("memory", args)) if args.len() >= 3 => {
+                    let sync_expr = if args.len() >= 4
+                        && matches!(this.eval_expr(&args[1], &io_scope, None), MetaVal::Clock(_))
+                    {
+                        &args[3]
+                    } else {
+                        &args[2]
+                    };
+                    match this.eval_expr(sync_expr, &io_scope, None) {
+                        MetaVal::Bool(b) if this.solver.check_validity(&b) == Validity::Valid => {
+                            Vec::new()
+                        }
+                        _ => vec![("port:rdata".into(), "port:raddr".into())],
+                    }
+                }
                 _ => this.module_comb_feedthroughs.get(&decl_id).cloned().unwrap_or_default(),
             };
             MetaVal::ModuleInst(ModuleInstInfo {
                 comb_feedthroughs,
-                decl: decl_id,
+                origin: ModuleOrigin::Decl(decl_id),
                 args: args.to_vec(),
                 inst_id: mod_inst_id,
                 inst_name: decl.name.name.clone(),
@@ -2481,6 +2492,51 @@ impl Checker<'_> {
                                     }
                                 }
                             }
+                        }
+                        if matches!(
+                            inst.origin,
+                            ModuleOrigin::Builtin("HandshakeSync" | "AsyncFifo")
+                        ) && let (Some(enq), Some(deq)) =
+                            (inst.interfaces.get("enq"), inst.interfaces.get("deq"))
+                        {
+                            let enq_req = AssignPath::interface_field(
+                                enq.inst_id,
+                                enq.inst_name.clone(),
+                                "req".to_string(),
+                            );
+                            let deq_ready = AssignPath::interface_field(
+                                deq.inst_id,
+                                deq.inst_name.clone(),
+                                "ready".to_string(),
+                            );
+                            let deq_req = AssignPath::interface_field(
+                                deq.inst_id,
+                                deq.inst_name.clone(),
+                                "req".to_string(),
+                            );
+                            let enq_req_read = crate::types::CtrlRead {
+                                root: enq_req.root,
+                                fields: Vec::new(),
+                                guarded: false,
+                                is_union: true,
+                            };
+                            let deq_ready_read = crate::types::CtrlRead {
+                                root: deq_ready.root,
+                                fields: Vec::new(),
+                                guarded: false,
+                                is_union: false,
+                            };
+                            self.record_decision(
+                                &[(enq_req_read.clone(), false)],
+                                crate::context::DecisionKind::Match,
+                                name.span,
+                            );
+                            self.record_decision(
+                                &[(deq_ready_read, false)],
+                                crate::context::DecisionKind::If,
+                                name.span,
+                            );
+                            self.record_ctrl_edge(&deq_req, &[(enq_req_read, false)]);
                         }
                         // Record cross-instance combinational feedthrough edges for cycle detection.
                         for (out_key, in_key) in std::mem::take(&mut inst.comb_feedthroughs) {

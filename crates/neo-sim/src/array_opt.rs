@@ -72,6 +72,7 @@ pub fn find_unpacked_array_regs(
     for ram in &flat.memories {
         forbidden.extend([ram.raddr, ram.rdata, ram.waddr, ram.wdata, ram.wmask]);
         forbidden.extend(ram.enable);
+        forbidden.extend(ram.read_enable);
     }
     for check in &flat.assertions {
         forbidden.insert(check.predicate);

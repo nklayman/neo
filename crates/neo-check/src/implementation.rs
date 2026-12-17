@@ -50,19 +50,55 @@ impl Checker<'_> {
 
     fn check_memory(&mut self, decl: &ModuleDecl, args: &[Expr], scope: &Scope) {
         let span = decl.body.span;
-        let [clock, depth, sync, init @ ..] = args else {
+        let [first, second, rest @ ..] = args else {
             self.emit_error(
                 "invalid_memory",
                 span,
-                "Expected memory(clk, depth, synchronous[, initial_word]).",
+                "Expected memory(clk, depth, synchronous[, initial_word]) or memory(wr_clk, rd_clk, depth, synchronous[, initial_word]).",
             );
             return;
         };
-        let Some(clk) = self.expect_clock_arg(clock, scope) else {
+        let Some(wr_clk) = self.expect_clock_arg(first, scope) else {
             return;
         };
-        let Some(depth) = self.expect_uint_arg(depth, scope) else {
-            return;
+        let (rd_clk, depth, sync, init) = match self.eval_expr(second, scope, None) {
+            MetaVal::Clock(rd_clk) => {
+                let [depth_expr, sync_expr, init @ ..] = rest else {
+                    self.emit_error(
+                        "invalid_memory",
+                        span,
+                        "Expected memory(wr_clk, rd_clk, depth, synchronous[, initial_word]).",
+                    );
+                    return;
+                };
+                let Some(depth) = self.expect_uint_arg(depth_expr, scope) else {
+                    return;
+                };
+                (rd_clk, depth, sync_expr, init)
+            }
+            MetaVal::UInt(depth) => {
+                let [sync_expr, init @ ..] = rest else {
+                    self.emit_error(
+                        "invalid_memory",
+                        span,
+                        "Expected memory(clk, depth, synchronous[, initial_word]).",
+                    );
+                    return;
+                };
+                (wr_clk.clone(), depth, sync_expr, init)
+            }
+            MetaVal::Invalid => return,
+            other => {
+                self.emit_error(
+                    "type_mismatch",
+                    second.span(),
+                    format!(
+                        "Expected a read `Clock` or `UInt` memory depth, got `{}`.",
+                        other.kind_name()
+                    ),
+                );
+                return;
+            }
         };
         let MetaVal::Bool(_) = self.eval_expr(sync, scope, None) else {
             self.emit_error(
@@ -107,10 +143,18 @@ impl Checker<'_> {
                 );
                 return;
             };
+            let expected_clk = match pname {
+                "raddr" | "rdata" => &rd_clk,
+                _ => &wr_clk,
+            };
             if *is_output != (pname == "rdata")
-                || !matches!(&v.timing,TimingVal::Dynamic{clock} if ClockDomain::compatible(clock,&clk))
+                || !matches!(&v.timing, TimingVal::Dynamic { clock } if ClockDomain::compatible(clock, expected_clk))
             {
-                self.emit_error("invalid_memory",name.span,"Memory ports require Dynamic timing on the memory clock. Only rdata is an output.");
+                self.emit_error(
+                    "invalid_memory",
+                    name.span,
+                    "Memory write ports (`waddr`, `wdata`, `wmask`) require `Dynamic` timing on the write clock, and read ports (`raddr`, `rdata`) require `Dynamic` timing on the read clock. Only `rdata` is an output.",
+                );
             }
             if let Some(p) = v.effective_path() {
                 if matches!(pname, "raddr" | "waddr" | "wmask") {

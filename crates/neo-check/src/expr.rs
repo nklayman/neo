@@ -13,8 +13,9 @@ use crate::scope::Scope;
 use crate::timing::{ClockDomain, TimingAssign, TimingVal};
 use crate::types::{
     AssignPath, AssignRoot, AssignStep, BoolMethodKind, BuiltinKind, DeclKind, LambdaInfo,
-    LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, TagPaths, UIntMethodKind, ValueMethodKind,
-    failing_cond_assignable_to, failing_cond_join_logic_ty, is_assignable_to, join_logic_ty,
+    LogicFnInfo, LogicFnParam, LogicTy, LogicValInfo, MetaVal, ModuleOrigin, TagPaths,
+    UIntMethodKind, ValueMethodKind, failing_cond_assignable_to, failing_cond_join_logic_ty,
+    is_assignable_to, join_logic_ty,
 };
 
 pub(crate) const MAX_EXPR_DEPTH: usize = 256;
@@ -99,7 +100,7 @@ impl Checker<'_> {
                 self.emit_error(
                     "unexpected_named_argument",
                     *span,
-                    "Named arguments are only allowed in `Reg(x, cycles: n, reset: v)`, `Synchronize(x, clk, stages: n)`, `c.divide(k, phase: p)`, and `@top` clock parameters.",
+                    "Named arguments are only allowed in `Reg(...)`, CDC builtins (`Synchronize`, `UnsafeCross`, `GraySync`, `HandshakeSync`, `AsyncFifo`), `c.divide(...)`, and `@top` clock parameters.",
                 );
                 MetaVal::Invalid
             }
@@ -960,7 +961,10 @@ impl Checker<'_> {
                     self.record_meta_val_hover(ident.span, &ident.name, &res);
                     return res;
                 }
-                let mname = &self.decls.get(inst.decl).name;
+                let mname = match &inst.origin {
+                    ModuleOrigin::Decl(d) => self.decls.get(*d).name.as_str(),
+                    ModuleOrigin::Builtin(name) => *name,
+                };
                 self.emit_error(
                     "unknown_field",
                     ident.span,

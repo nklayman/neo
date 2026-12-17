@@ -314,6 +314,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
     for ram in &flat.memories {
         observed.extend([ram.raddr, ram.waddr, ram.wmask, ram.wdata]);
         observed.extend(ram.enable);
+        observed.extend(ram.read_enable);
     }
     observed.extend(flat.assertions.iter().map(|a| a.predicate));
     let memory_outputs: HashSet<_> = flat.memories.iter().map(|m| m.rdata).collect();
@@ -530,7 +531,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut fused_reg_set: HashSet<FlatSigId> = HashSet::new();
 
         // Edge effects require the ordered lane loop even when all registers fuse.
-        let has_edge_effects = flat.memories.iter().any(|m| m.clock == clk_id)
+        let has_edge_effects = flat.memories.iter().any(|m| m.active_on_clock(clk_id))
             || flat.assertions.iter().any(|a| a.clock == clk_id);
         if enable_fusion {
             for (&trigger, by_offset) in &candidates {
@@ -855,11 +856,14 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         // Collect all combinational nodes needed before evaluating this clock's seq blocks
         // (for stateful regs AND stage-0 inputs of fused islands).
         let mut seq_read_seeds: HashSet<FlatSigId> = HashSet::new();
-        for ram in flat.memories.iter().filter(|m| m.clock == clk_id) {
-            seq_read_seeds.extend([ram.waddr, ram.wdata, ram.wmask]);
-            seq_read_seeds.extend(ram.enable);
-            if ram.synchronous {
+        for ram in &flat.memories {
+            if ram.clock == clk_id {
+                seq_read_seeds.extend([ram.waddr, ram.wdata, ram.wmask]);
+                seq_read_seeds.extend(ram.enable);
+            }
+            if ram.synchronous && ram.read_clock == clk_id {
                 seq_read_seeds.insert(ram.raddr);
+                seq_read_seeds.extend(ram.read_enable);
             }
         }
         for check in flat.assertions.iter().filter(|a| a.clock == clk_id) {
@@ -1263,6 +1267,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         external_reads.insert(ram.wdata);
         external_reads.insert(ram.wmask);
         external_reads.extend(ram.enable);
+        external_reads.extend(ram.read_enable);
     }
     let mut cached_state_wires: Vec<FlatSigId> = state_out_written_wires
         .intersection(&external_reads)

@@ -1337,9 +1337,15 @@ pub enum Implementation {
         writes: u32,
         synchronous: bool,
         initial: Option<BitConst>,
-        /// On a gated clock, the 1-bit enable: writes and synchronous reads happen only on
-        /// edges where it is 1, and a synchronous read output holds otherwise.
+        /// On a gated clock, the 1-bit enable of writes (and synchronous reads when
+        /// `read_clock` is `None`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enable: Option<SignalId>,
+        /// Optional separate read clock when reads run on a different clock domain than writes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_clock: Option<SignalId>,
+        /// Optional 1-bit enable for synchronous reads on a gated `read_clock`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_enable: Option<SignalId>,
     },
 }

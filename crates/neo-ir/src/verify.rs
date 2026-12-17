@@ -845,6 +845,8 @@ fn verify_module<'a>(
         writes,
         initial,
         enable,
+        read_clock,
+        read_enable,
         ..
     } = &m.implementation
     {
@@ -882,6 +884,16 @@ fn verify_module<'a>(
             || enable.is_some_and(|en| {
                 !sig_map
                     .get(&en)
+                    .is_some_and(|s| s.width == 1 && !matches!(s.hw_type, HwType::Clock))
+            })
+            || read_clock.is_some_and(|rc| {
+                !sig_map
+                    .get(&rc)
+                    .is_some_and(|s| matches!(s.hw_type, HwType::Clock))
+            })
+            || read_enable.is_some_and(|re| {
+                !sig_map
+                    .get(&re)
                     .is_some_and(|s| s.width == 1 && !matches!(s.hw_type, HwType::Clock))
             })
         {

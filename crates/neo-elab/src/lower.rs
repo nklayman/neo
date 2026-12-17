@@ -241,7 +241,7 @@ impl<'a> Elaborator<'a> {
     }
 
     #[inline(never)]
-    fn finish_module(&mut self, mod_id: ModuleId, builder: Box<ModuleBuilder>) {
+    pub(crate) fn finish_module(&mut self, mod_id: ModuleId, builder: Box<ModuleBuilder>) {
         let finalized = builder.finalize();
         if let Some(meta) = self.module_meta.get_mut(&mod_id) {
             meta.clock_ports = finalized.clock_ports;
@@ -2515,6 +2515,8 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
                         | "Timing"
                         | "Dynamic"
                         | "Synchronize"
+                        | "UnsafeCross"
+                        | "GraySync"
                         | "clog2"
                         | "connect"
                 ),

@@ -1,6 +1,6 @@
 # Clocks, Resets, and Registers
 
-**Status:** Phases 1 (clocks), 2 (registers and resets), and 3 (crossings: `Synchronize` and `withResetFrom`) implemented. From phase 4, `c.gate(en)` is implemented in enable mode (§4.6); the rest of phases 4–5 is not started.
+**Status:** Phases 1 (clocks), 2 (registers and resets), 3 (1-bit crossings & `withResetFrom`), 4 (clock families, module clock outputs, clock-mode codegen), and multi-bit CDC (`UnsafeCross`, `GraySync`, `HandshakeSync`, `AsyncFifo`, dual-clock `memory`) implemented. Only validity windows from §9 remain open.
 **Date:** 2026-11-30
 
 This spec replaces Neo's implicit default clock with explicit compile-time clocks. It adds derived clocks whose relationships Neo checks with Z3, resets bundled with clocks, and explicit register declarations.
@@ -133,7 +133,12 @@ logic flag_b3(Dynamic(clk_b)) = Synchronize(flag_a, clk_b, stages: 3);
 
 - `Synchronize(x, c)` takes a 1-bit value on any clock and returns `Dynamic(c)`.
 - It generates a flop chain on `c` (2 stages by default). The flops are not reset and are exempt from the reset rules (§6.4).
-- Multi-bit values are rejected. Safe multi-bit crossings (Gray-coded pointers, handshakes, async FIFOs) are an open question (§9).
+- Multi-bit values are rejected by `Synchronize`. For wider crossings, Neo provides:
+  - `UnsafeCross(x, c[, stages: n])` (`stages >= 0`, default `0`): unchecked crossing of any `LogicType` into `Dynamic(c)` (combinational when `0`, unreset flop chain when `>= 1`).
+  - `GraySync(x, c[, stages: n])` (`stages >= 2`, default `2`): registers binary-to-Gray on `x`'s clock, synchronizes through `n` unreset flops on `c`, and decodes Gray-to-binary in log-depth combinational logic for `Bits(w)`/`Int(w)` (`w >= 1`).
+  - `HandshakeSync(T, src_clk, dst_clk[, stages: n])` (`stages >= 2`, default `2`): closed-loop toggle-handshake module with `consumes enq: Decoupled(T, src_clk)` and `provides deq: Decoupled(T, dst_clk)` requiring resets on both clocks.
+  - `AsyncFifo(T, depth, wr_clk, rd_clk[, stages: n])` (`depth >= 2` power of two, `stages >= 2`, default `2`): Gray-coded dual-clock FIFO module with `enq: Decoupled(T, wr_clk)` and `deq: Decoupled(T, rd_clk)` requiring resets on both clocks.
+  - Dual-clock `memory(wr_clk, rd_clk, depth, synchronous[, initial_word])`: write ports on `Dynamic(wr_clk)`, read ports on `Dynamic(rd_clk)`.
 
 ## 4. Derived clocks
 
@@ -410,7 +415,7 @@ module Top(clk_a: Clock(reset: async), clk_b: Clock(reset: async)) {
 Neo guarantees:
 
 - Every register runs on a named clock.
-- Every crossing between clocks is on a proven shared edge, synchronous but untimed (into a `Dynamic` target), or through `Synchronize`.
+- Every crossing between clocks is on a proven shared edge, synchronous but untimed (into a `Dynamic` target), or through `Synchronize` / `GraySync` / `HandshakeSync` / `AsyncFifo` / `UnsafeCross` / dual-clock `memory`.
 - Every register whose type holds state, or that controls a decision, has a reset value (explicit, or its type's `@reset` variant) or an explicit `noreset`.
 - Matching a reset tag guards access to a union or `Option` payload.
 - Every derived or attached reset is synchronized to its clock.
@@ -425,7 +430,7 @@ Known gaps:
 ## 9. Open questions and TODOs
 
 - **TODO: validity windows.** A value on a slow clock is valid for several fast cycles. Add an optional second timing argument, `x(t, t + k)` for "valid from `t` through `t + k`", and allow fast-domain reads anywhere in the window. Until then, crossings are aligned-only (§4.3).
-- **Multi-bit crossings.** Gray-coded pointers, handshakes, and async FIFOs. Options: an explicitly named unchecked multi-bit `Synchronize`, built-in Gray-code types, or a built-in async FIFO.
+- **Multi-bit crossings.** Implemented via `UnsafeCross`, `GraySync`, `HandshakeSync`, `AsyncFifo`, and dual-clock `memory` while keeping `Synchronize` strictly 1-bit (§3.1).
 - **Clock muxes.** A glitch-free mux of two clocks. The result is probably a new family.
 - **Clock as data.** Reading a clock signal as a value is not supported. Decide whether any use case needs it.
 - **Partial struct reset values.** Whether a struct reset value may leave some fields unreset.
@@ -455,4 +460,5 @@ All examples, playground examples, docs pages, and the landing page need updatin
 2. **Registers and resets** (done). `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
 3. **Crossings** (done). `Synchronize` and `withResetFrom`.
 4. **Clock families** (done). `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation (`--clock-mode enable|clock` with `neo_clock_gate`), module clock outputs, trusted external PLL relationships (including sync reset stretching), and undeclared external clock outputs.
-5. **Later:** validity windows and the other §9 items.
+5. **Multi-bit crossings** (done). `UnsafeCross`, `GraySync`, `HandshakeSync`, `AsyncFifo`, and dual-clock `memory`.
+6. **Later:** validity windows and the remaining §9 items.
