@@ -12,7 +12,7 @@ const current = computed(() => data.tabs[active.value] ?? data.tabs[0])
 
 const playgroundHref = computed(() =>
   withBase(
-    `/playground?code=${encodeURIComponent(data.sourceCode)}&format=${current.value.playgroundFormat}`,
+    `/playground.html?example=skid-buf&format=${current.value.playgroundFormat}`,
   ),
 )
 

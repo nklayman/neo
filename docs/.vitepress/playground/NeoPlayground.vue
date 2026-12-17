@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useData, withBase } from 'vitepress'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useData, useRouter, withBase } from 'vitepress'
 import type * as Monaco from 'monaco-editor'
 import { PLAYGROUND_EXAMPLES } from './examples'
+import {
+  BUG_PLAYGROUND_EXAMPLES,
+  type BugPlaygroundExample,
+} from '../theme/bugShowcaseExamples'
 import {
   OUTPUT_FORMATS,
   type CompileResult,
@@ -23,18 +27,32 @@ import {
 } from './lspClient'
 
 const ACTIVE_DOC_URI = 'file:///playground/main.neo'
+const CUSTOM_EXAMPLE_ID = '__custom__'
+const DEFAULT_EXAMPLE_ID = 'alu-pipeline'
 const COMPILE_DEBOUNCE_MS = 180
 
 const { isDark } = useData()
+const router = useRouter()
 
-const selectedExampleId = ref<string>('alu-pipeline')
+const selectedExampleId = ref<string>(DEFAULT_EXAMPLE_ID)
 const selectedFormat = ref<OutputFormat>('sv')
+const customSnippet = ref<{ title: string; code: string } | null>(null)
+const isFixedVariant = ref(false)
 
-const currentExample = computed(
-  () =>
-    PLAYGROUND_EXAMPLES.find((ex) => ex.id === selectedExampleId.value) ??
-    PLAYGROUND_EXAMPLES[0],
+const currentBuiltInExample = computed(() =>
+  PLAYGROUND_EXAMPLES.find((ex) => ex.id === selectedExampleId.value),
 )
+
+const currentBugExample = computed<BugPlaygroundExample | undefined>(() =>
+  BUG_PLAYGROUND_EXAMPLES.find((ex) => ex.id === selectedExampleId.value),
+)
+
+const selectedExampleModel = computed({
+  get: () => selectedExampleId.value,
+  set: (value: string) => {
+    applyExample(value, { updateUrl: true })
+  },
+})
 
 const currentFormatInfo = computed(
   () =>
@@ -47,7 +65,6 @@ const wasmError = ref<string | null>(null)
 const loadProgress = ref<WasmLoadProgress | null>(null)
 
 const isEdited = ref(false)
-const hasCustomInitialCode = ref(false)
 const isCompiling = ref(false)
 const copied = ref(false)
 const lspDiagnostics = ref<LspDiagnostic[]>([])
@@ -72,6 +89,8 @@ let compileRequestSeq = 0
 let suppressModelChange = false
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 let isUnmounted = false
+let lastAppliedSearch = ''
+let prevAfterRouteChange: ((to: string) => void | Promise<void>) | undefined
 
 const errorCount = computed(
   () =>
@@ -83,15 +102,41 @@ const warningCount = computed(
     lspDiagnostics.value.filter((d) => d.severity === 2).length,
 )
 
+const idleNotice = computed<string | null>(() => {
+  if (wasmStatus.value !== 'idle') return null
+  if (selectedExampleId.value === CUSTOM_EXAMPLE_ID && customSnippet.value) {
+    return 'Showing a custom snippet. Start the live compiler to check and compile it.'
+  }
+  if (currentBugExample.value) {
+    if (isFixedVariant.value) {
+      return 'Showing the fixed version of this example. Start the live compiler to verify with Z3 and inspect generated output.'
+    }
+    if (isEdited.value) {
+      return 'The diagnostic still shows the original error. Start the live compiler to re-check your changes.'
+    }
+    return 'Showing the pre-checked compiler diagnostic. Start the live compiler to fix the bug and compile to SystemVerilog.'
+  }
+  if (isEdited.value) {
+    return 'The output still shows the original example. Start the live compiler to compile your changes.'
+  }
+  return null
+})
+
 const activeOutputText = computed(() => {
   if (wasmStatus.value === 'ready') {
     const live = liveOutputs.value[selectedFormat.value]
     if (live !== undefined) return live
   }
-  if (hasCustomInitialCode.value) {
-    return '// Click "Start live compiler" above to run Z3 checks and inspect generated output for this snippet.\n'
+  if (selectedExampleId.value === CUSTOM_EXAMPLE_ID && customSnippet.value) {
+    return '// Click "Start live compiler" above to run Z3 checks\n// and inspect generated output for this snippet.\n'
   }
-  return currentExample.value?.precompiled[selectedFormat.value] ?? ''
+  if (currentBugExample.value) {
+    if (isFixedVariant.value) {
+      return '// Fixed version loaded. Click "Start live compiler" above\n// to verify with Z3 and inspect generated output.\n'
+    }
+    return ''
+  }
+  return currentBuiltInExample.value?.precompiled[selectedFormat.value] ?? ''
 })
 
 const progressLabel = computed(() => {
@@ -244,25 +289,115 @@ async function enableLiveWasm(): Promise<void> {
   }
 }
 
-function applyExample(exampleId: string): void {
-  selectedExampleId.value = exampleId
-  const example = currentExample.value
-  if (!example) return
+function baselineCode(): string {
+  if (selectedExampleId.value === CUSTOM_EXAMPLE_ID && customSnippet.value) {
+    return customSnippet.value.code
+  }
+  if (currentBugExample.value) {
+    return isFixedVariant.value
+      ? currentBugExample.value.fixedCode
+      : currentBugExample.value.code
+  }
+  return (
+    currentBuiltInExample.value?.code ??
+    PLAYGROUND_EXAMPLES[0]?.code ??
+    ''
+  )
+}
 
-  isEdited.value = false
-  hasCustomInitialCode.value = false
-  compileErrorText.value = null
-  liveOutputs.value = {}
+function isPlaygroundPath(pathname: string): boolean {
+  return /\/playground(?:\.html)?\/?$/.test(pathname)
+}
 
+function readUrlSelection(): void {
+  if (typeof window === 'undefined') return
+  const params = new URLSearchParams(window.location.search)
+  const fmt = params.get('format')
+  if (fmt && OUTPUT_FORMATS.some((f) => f.id === fmt)) {
+    selectedFormat.value = fmt as OutputFormat
+  }
+
+  const codeParam = params.get('code')
+  if (codeParam && codeParam.trim().length > 0) {
+    const title = params.get('title')?.trim() || 'Custom snippet'
+    customSnippet.value = { title, code: codeParam }
+    selectedExampleId.value = CUSTOM_EXAMPLE_ID
+    isFixedVariant.value = false
+    isEdited.value = false
+    compileErrorText.value = null
+    liveOutputs.value = {}
+  } else {
+    customSnippet.value = null
+    const ex = params.get('example')
+    const bug = ex
+      ? BUG_PLAYGROUND_EXAMPLES.find((item) => item.id === ex)
+      : undefined
+    if (bug) {
+      selectedExampleId.value = bug.id
+      isFixedVariant.value = params.get('fixed') === '1'
+      isEdited.value = false
+      compileErrorText.value = isFixedVariant.value
+        ? null
+        : bug.precompiledDiag
+      liveOutputs.value = {}
+    } else if (ex && PLAYGROUND_EXAMPLES.some((item) => item.id === ex)) {
+      selectedExampleId.value = ex
+      isFixedVariant.value = false
+      isEdited.value = false
+      compileErrorText.value = null
+      liveOutputs.value = {}
+    } else {
+      selectedExampleId.value = DEFAULT_EXAMPLE_ID
+      isFixedVariant.value = false
+      isEdited.value = false
+      compileErrorText.value = null
+      liveOutputs.value = {}
+    }
+  }
+
+  lastAppliedSearch = window.location.search
+}
+
+function updateUrlForSelection(): void {
+  if (typeof window === 'undefined') return
+  const url = new URL(window.location.href)
+  url.searchParams.delete('code')
+  url.searchParams.delete('title')
+  url.searchParams.delete('fixed')
+  if (selectedExampleId.value === CUSTOM_EXAMPLE_ID) {
+    if (customSnippet.value) {
+      url.searchParams.set('code', customSnippet.value.code)
+      url.searchParams.set('title', customSnippet.value.title)
+    }
+    url.searchParams.delete('example')
+  } else {
+    url.searchParams.set('example', selectedExampleId.value)
+    if (currentBugExample.value && isFixedVariant.value) {
+      url.searchParams.set('fixed', '1')
+    }
+  }
+
+  const nextRelative = url.pathname + url.search + url.hash
+  const currentRelative =
+    window.location.pathname + window.location.search + window.location.hash
+  if (nextRelative !== currentRelative) {
+    window.history.replaceState(window.history.state ?? {}, '', nextRelative)
+  }
+  lastAppliedSearch = window.location.search
+}
+
+function applyLoadedSelectionToEditors(): void {
+  const code = baselineCode()
   if (sourceModel) {
     suppressModelChange = true
-    sourceModel.setValue(example.code)
+    sourceModel.setValue(code)
     suppressModelChange = false
     sourceEditor?.setScrollTop(0)
 
     if (wasmStatus.value === 'ready' && client) {
+      compileErrorText.value = null
       docVersion += 1
-      client.didChange(ACTIVE_DOC_URI, example.code, docVersion)
+      client.didChange(ACTIVE_DOC_URI, code, docVersion)
       void runLiveCompile()
     } else if (monacoMod) {
       lspDiagnostics.value = []
@@ -273,9 +408,36 @@ function applyExample(exampleId: string): void {
   syncOutputEditor()
 }
 
-function handleExampleChange(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value
-  applyExample(value)
+function applyExample(
+  exampleId: string,
+  options: { updateUrl?: boolean } = {},
+): void {
+  if (exampleId === CUSTOM_EXAMPLE_ID) {
+    if (!customSnippet.value) return
+    selectedExampleId.value = CUSTOM_EXAMPLE_ID
+    isFixedVariant.value = false
+    isEdited.value = false
+    compileErrorText.value = null
+    liveOutputs.value = {}
+  } else {
+    const bug = BUG_PLAYGROUND_EXAMPLES.find((item) => item.id === exampleId)
+    const builtIn = PLAYGROUND_EXAMPLES.find((item) => item.id === exampleId)
+    if (!bug && !builtIn) return
+
+    customSnippet.value = null
+    selectedExampleId.value = exampleId
+    isFixedVariant.value = false
+    isEdited.value = false
+    liveOutputs.value = {}
+    compileErrorText.value =
+      bug && wasmStatus.value !== 'ready' ? bug.precompiledDiag : null
+  }
+
+  if (options.updateUrl) {
+    updateUrlForSelection()
+  }
+
+  applyLoadedSelectionToEditors()
 }
 
 function handleFormatChange(event: Event): void {
@@ -293,7 +455,25 @@ function handleFormatChange(event: Event): void {
 }
 
 function resetExample(): void {
-  applyExample(selectedExampleId.value)
+  applyExample(selectedExampleId.value, { updateUrl: true })
+}
+
+function syncFromLocation(): void {
+  if (isUnmounted || typeof window === 'undefined') return
+  if (!isPlaygroundPath(window.location.pathname)) return
+  if (window.location.search === lastAppliedSearch) return
+
+  readUrlSelection()
+  applyLoadedSelectionToEditors()
+}
+
+function handlePopState(): void {
+  syncFromLocation()
+}
+
+async function handleAfterRouteChange(to: string): Promise<void> {
+  syncFromLocation()
+  await prevAfterRouteChange?.(to)
 }
 
 async function copyOutput(): Promise<void> {
@@ -318,27 +498,18 @@ watch(isDark, () => {
   }
 })
 
+watch(compileErrorText, (val) => {
+  if (!val) {
+    void nextTick(() => {
+      outputEditor?.layout()
+    })
+  }
+})
+
 onMounted(async () => {
   if (!sourceContainerRef.value || !outputContainerRef.value) return
 
-  let initialCodeOverride: string | null = null
-  if (typeof window !== 'undefined') {
-    const params = new URLSearchParams(window.location.search)
-    const fmt = params.get('format')
-    if (fmt && OUTPUT_FORMATS.some((f) => f.id === fmt)) {
-      selectedFormat.value = fmt as OutputFormat
-    }
-    const ex = params.get('example')
-    if (ex && PLAYGROUND_EXAMPLES.some((item) => item.id === ex)) {
-      selectedExampleId.value = ex
-    }
-    const codeParam = params.get('code')
-    if (codeParam && codeParam.trim().length > 0) {
-      initialCodeOverride = codeParam
-      hasCustomInitialCode.value = true
-      isEdited.value = true
-    }
-  }
+  readUrlSelection()
 
   const [monaco, editorWorkerMod, jsonWorkerMod] = await Promise.all([
     import('monaco-editor'),
@@ -346,13 +517,21 @@ onMounted(async () => {
     import('monaco-editor/language/json/json.worker.js?worker'),
   ])
   if (isUnmounted || !sourceContainerRef.value || !outputContainerRef.value) return
+
+  if (
+    typeof window !== 'undefined' &&
+    window.location.search !== lastAppliedSearch
+  ) {
+    readUrlSelection()
+  }
+
   monacoMod = monaco
   configureNeoMonaco(monaco, {
     EditorWorker: editorWorkerMod.default,
     JsonWorker: jsonWorkerMod.default,
   })
 
-  const initialCode = initialCodeOverride ?? currentExample.value?.code ?? ''
+  const initialCode = baselineCode()
   const initialOutput = activeOutputText.value
 
   const docUri = monaco.Uri.parse(ACTIVE_DOC_URI)
@@ -413,7 +592,7 @@ onMounted(async () => {
     sourceModel.onDidChangeContent(() => {
       if (suppressModelChange || !sourceModel) return
       const text = sourceModel.getValue()
-      isEdited.value = text !== (currentExample.value?.code ?? '')
+      isEdited.value = text !== baselineCode()
 
       if (wasmStatus.value === 'ready' && client) {
         liveOutputs.value = {}
@@ -424,11 +603,23 @@ onMounted(async () => {
     }),
   )
 
+  if (typeof window !== 'undefined') {
+    window.addEventListener('popstate', handlePopState)
+    prevAfterRouteChange = router.onAfterRouteChange
+    router.onAfterRouteChange = handleAfterRouteChange
+  }
+
   editorReady.value = true
 })
 
 onBeforeUnmount(() => {
   isUnmounted = true
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('popstate', handlePopState)
+  }
+  if (router.onAfterRouteChange === handleAfterRouteChange) {
+    router.onAfterRouteChange = prevAfterRouteChange
+  }
   if (compileTimer !== null) clearTimeout(compileTimer)
   if (copyTimer !== null) clearTimeout(copyTimer)
 
@@ -455,14 +646,13 @@ onBeforeUnmount(() => {
 <template>
   <section class="neo-playground-section" aria-label="Neo interactive playground">
     <div class="neo-playground-card">
-      <!-- Gentle prompt if user edits before enabling live compilation -->
+      <!-- Gentle prompt if user edits or views pre-checked snippet before enabling live compilation -->
       <div
-        v-if="isEdited && wasmStatus === 'idle'"
+        v-if="idleNotice"
         class="neo-pg-notice"
         role="status"
       >
-        The output still shows the original example. Start the live compiler to
-        compile your changes.
+        {{ idleNotice }}
       </div>
 
       <!-- Side-by-side Split Editor & Output -->
@@ -473,21 +663,34 @@ onBeforeUnmount(() => {
             <div class="neo-pg-pane-title">
               <select
                 id="neo-example-select"
+                v-model="selectedExampleModel"
                 class="neo-pg-select"
                 aria-label="Example"
-                :value="selectedExampleId"
-                @change="handleExampleChange"
               >
-                <option
-                  v-for="example in PLAYGROUND_EXAMPLES"
-                  :key="example.id"
-                  :value="example.id"
-                >
-                  {{ example.title }}
+                <option v-if="customSnippet" :value="CUSTOM_EXAMPLE_ID">
+                  {{ customSnippet.title }}
                 </option>
+                <optgroup label="Examples">
+                  <option
+                    v-for="example in PLAYGROUND_EXAMPLES"
+                    :key="example.id"
+                    :value="example.id"
+                  >
+                    {{ example.title }}
+                  </option>
+                </optgroup>
+                <optgroup label="Bugs Neo catches">
+                  <option
+                    v-for="bug in BUG_PLAYGROUND_EXAMPLES"
+                    :key="bug.id"
+                    :value="bug.id"
+                  >
+                    {{ bug.title }}
+                  </option>
+                </optgroup>
               </select>
               <button
-                v-if="isEdited"
+                v-if="isEdited || isFixedVariant"
                 type="button"
                 class="neo-pg-btn neo-pg-btn-subtle neo-pg-btn-sm"
                 @click="resetExample"

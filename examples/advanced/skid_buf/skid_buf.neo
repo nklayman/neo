@@ -1,0 +1,23 @@
+@top
+module SkidBuf(clk: Clock(reset: sync)) {
+  consumes inp: Decoupled(Int(32), clk);
+  provides out: Decoupled(Int(32), clk);
+} {
+  reg full(Dynamic(clk)): Bits(1) = 0;
+  reg data(Dynamic(clk)): Int(32);
+
+  assign inp.ready = !full || out.ready;
+
+  comb {
+    out.req = if full { .Valid(data) } else { inp.req };
+  }
+
+  seq clk {
+    if inp.ready {
+      match inp.req {
+        Valid(x) => { full = !out.ready; data = x; },
+        Invalid => { if out.ready { full = 0; }; },
+      };
+    };
+  }
+}

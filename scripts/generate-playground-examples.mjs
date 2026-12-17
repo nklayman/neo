@@ -57,6 +57,13 @@ const EXAMPLES = [
     path: 'examples/advanced/fsm_handshake/fsm_handshake.neo',
   },
   {
+    id: 'skid-buf',
+    title: 'Skid Buffer',
+    description:
+      'Ready/valid Decoupled skid buffer with synchronous reset on control state and unreset datapath.',
+    path: 'examples/advanced/skid_buf/skid_buf.neo',
+  },
+  {
     id: 'sync-fifo',
     title: 'Sync FIFO',
     description:
