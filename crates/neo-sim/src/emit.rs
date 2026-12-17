@@ -31,6 +31,7 @@ use crate::seq_opt::{
     collect_seq_emitted_reads, match_indexed_seq_run, match_multiport_onehot_matrix,
     optimize_seq_stmts, parse_indexed_expr, parse_indexed_guard, parse_or_mask_terms,
 };
+use crate::gpu::{self, GpuSimOptions, WarpTileLayout};
 use crate::trace;
 
 /// Options controlling simulator C++20 code generation.
@@ -67,6 +68,40 @@ pub fn emit_cpp(
     let mut em = CppEmitter::new(flat, analyzed, options);
     em.emit_all()?;
     Ok(em.out)
+}
+
+/// Emits a self-contained GPU warp-tiled C++20/CUDA/NVPTX simulator header.
+pub(crate) fn emit_gpu_cpp(
+    flat: &FlatDesign,
+    analyzed: &AnalyzedDesign,
+    gpu_options: &GpuSimOptions,
+    layout: &WarpTileLayout,
+) -> Result<String, SimError> {
+    let class_name = gpu_options
+        .class_name
+        .clone()
+        .unwrap_or_else(|| format!("{}GpuSim", flat.top_name));
+    let sim_options = SimOptions {
+        fuse_pipelines: gpu_options.fuse_pipelines,
+        class_name: Some(class_name),
+        enable_trace: false,
+    };
+    let mut em = CppEmitter::new_with_gpu(
+        flat,
+        analyzed,
+        &sim_options,
+        Some(GpuContext {
+            options: gpu_options,
+            layout,
+        }),
+    );
+    em.emit_all()?;
+    Ok(em.out)
+}
+
+struct GpuContext<'a> {
+    options: &'a GpuSimOptions,
+    layout: &'a WarpTileLayout,
 }
 
 /// How a signal reference is resolved in a given codegen scope.
@@ -199,10 +234,46 @@ struct CppEmitter<'a> {
     assert_exit_label: Option<String>,
     /// Set once an assertion exit `goto` has been emitted for `assert_exit_label`.
     assert_exit_used: bool,
+    /// Optional GPU emission context (`None` = standard CPU simulator).
+    gpu: Option<GpuContext<'a>>,
+    /// When true on GPU, non-reset `PortInput` reads use `_in.<name>` and `PortOutput`
+    /// reads/writes use `_out.<name>`. False inside `run_<clk>()` where locals shadow them.
+    gpu_port_prefix: bool,
+    /// When true on GPU (inside `run_<clk>()`), cached state wires live in local `c_*` vars
+    /// rather than `_tile->c_*`.
+    c_wires_are_locals: bool,
+    /// Input port signals that act as clock domain reset pins (remain fields on `<Class>`).
+    reset_port_sigs: HashSet<FlatSigId>,
+    /// Sequential assertion ID counter used by GPU assertion capture.
+    next_assert_id: u32,
 }
 
 impl<'a> CppEmitter<'a> {
     fn new(flat: &'a FlatDesign, analyzed: &'a AnalyzedDesign, options: &'a SimOptions) -> Self {
+        Self::new_with_gpu(flat, analyzed, options, None)
+    }
+
+    fn new_with_gpu(
+        flat: &'a FlatDesign,
+        analyzed: &'a AnalyzedDesign,
+        options: &'a SimOptions,
+        gpu: Option<GpuContext<'a>>,
+    ) -> Self {
+        let mut reset_port_sigs: HashSet<FlatSigId> = flat
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::Input && p.is_reset)
+            .map(|p| p.signal)
+            .collect();
+        for clk in &flat.clocks {
+            if let Some(ref rname) = clk.reset_port_name {
+                for p in &flat.ports {
+                    if p.dir == PortDir::Input && p.name == *rname {
+                        reset_port_sigs.insert(p.signal);
+                    }
+                }
+            }
+        }
         let class_name = options
             .class_name
             .clone()
@@ -347,6 +418,113 @@ impl<'a> CppEmitter<'a> {
             tmp_id: 0,
             assert_exit_label: None,
             assert_exit_used: false,
+            gpu,
+            gpu_port_prefix: false,
+            c_wires_are_locals: false,
+            reset_port_sigs,
+            next_assert_id: 0,
+        }
+    }
+
+    #[inline]
+    fn is_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    #[inline]
+    fn hd_prefix(&self) -> &'static str {
+        if self.is_gpu() { "NEO_GPU_HD " } else { "" }
+    }
+
+    #[inline]
+    fn inline_prefix(&self) -> &'static str {
+        if self.is_gpu() {
+            "NEO_GPU_HD NEO_GPU_INLINE "
+        } else {
+            "[[gnu::always_inline]] inline "
+        }
+    }
+
+    #[inline]
+    fn noinline_prefix(&self) -> &'static str {
+        if self.is_gpu() {
+            "NEO_GPU_HD NEO_GPU_NOINLINE "
+        } else {
+            "[[gnu::noinline]] "
+        }
+    }
+
+    fn reg_lvalue_expr(&self, sig: FlatSigId) -> String {
+        let name = &self.sig_names[sig.0 as usize];
+        if self.is_gpu() {
+            if self.unpacked_arrays.contains_key(&sig) {
+                format!("_tile->r_{name}.view(_lane)")
+            } else if self.flat.signal(sig).width <= 64 {
+                format!("_tile->r_{name}.v[_lane]")
+            } else {
+                format!("_tile->r_{name}.at(_lane)")
+            }
+        } else {
+            format!("r_{name}")
+        }
+    }
+
+    fn reg_read_expr(&self, sig: FlatSigId) -> String {
+        let name = &self.sig_names[sig.0 as usize];
+        if self.is_gpu() {
+            if self.unpacked_arrays.contains_key(&sig) {
+                format!("_tile->r_{name}.view(_lane)")
+            } else if self.flat.signal(sig).width <= 64 {
+                format!("_tile->r_{name}.v[_lane]")
+            } else {
+                format!("_tile->r_{name}.at(_lane).read()")
+            }
+        } else {
+            format!("r_{name}")
+        }
+    }
+
+    fn cached_wire_lvalue_expr(&self, sig: FlatSigId) -> String {
+        let name = &self.sig_names[sig.0 as usize];
+        if self.is_gpu() && !self.c_wires_are_locals {
+            if self.flat.signal(sig).width <= 64 {
+                format!("_tile->c_{name}.v[_lane]")
+            } else {
+                format!("_tile->c_{name}.at(_lane)")
+            }
+        } else {
+            format!("c_{name}")
+        }
+    }
+
+    fn cached_wire_read_expr(&self, sig: FlatSigId) -> String {
+        let name = &self.sig_names[sig.0 as usize];
+        if self.is_gpu() && !self.c_wires_are_locals {
+            if self.flat.signal(sig).width <= 64 {
+                format!("_tile->c_{name}.v[_lane]")
+            } else {
+                format!("_tile->c_{name}.at(_lane).read()")
+            }
+        } else {
+            format!("c_{name}")
+        }
+    }
+
+    fn port_input_expr(&self, sig: FlatSigId) -> String {
+        let ident = cpp_ident(&self.flat.signal(sig).name);
+        if self.is_gpu() && self.gpu_port_prefix && !self.reset_port_sigs.contains(&sig) {
+            format!("_in.{ident}")
+        } else {
+            ident
+        }
+    }
+
+    fn port_output_expr(&self, sig: FlatSigId) -> String {
+        let ident = cpp_ident(&self.flat.signal(sig).name);
+        if self.is_gpu() && self.gpu_port_prefix {
+            format!("_out.{ident}")
+        } else {
+            ident
         }
     }
 
@@ -377,6 +555,38 @@ impl<'a> CppEmitter<'a> {
     }
 
     fn emit_all(&mut self) -> Result<(), SimError> {
+        if let Some(gpu) = self.gpu.as_ref() {
+            let warp_size = gpu.options.warp_size;
+            let limbs_32bit = gpu.options.limbs_32bit;
+            let emit_host_driver = gpu.options.emit_host_driver;
+            let layout = gpu.layout;
+            self.line("// Generated by neo-sim (--format sim-gpu, warp-tiled CUDA/NVPTX simulator)");
+            gpu::emit_gpu_prelude(&mut self.out, warp_size, limbs_32bit);
+            gpu::emit_gpu_runtime_helpers(&mut self.out);
+            gpu::emit_gpu_warptile_helpers(&mut self.out);
+            gpu::emit_warp_tile_struct(&mut self.out, &self.class_name, layout);
+            self.emit_sim_class()?;
+            self.blank();
+            let fused_run_eligible = self.fused_run_eligible();
+            let unique_resets = self.unique_reset_ports();
+            gpu::emit_gpu_kernels(
+                &mut self.out,
+                &self.class_name,
+                self.flat,
+                self.analyzed,
+                layout,
+                self.use_state_cache,
+                !self.analyzed.input_output_comb_nodes.is_empty(),
+                fused_run_eligible,
+                &unique_resets,
+            );
+            if emit_host_driver {
+                self.blank();
+                gpu::emit_gpu_host_driver(&mut self.out, &self.class_name, self.flat);
+            }
+            return Ok(());
+        }
+
         self.line("// Generated by neo-sim (Neo-native compiled C++20 hardware simulator)");
         self.line("// Uses compile-time clock domains and structurally verified pipeline fusion.");
         self.line("#pragma once");
@@ -434,18 +644,30 @@ impl<'a> CppEmitter<'a> {
         self.line("public:");
         self.indent += 1;
 
-        // 1. Public I/O port fields (data inputs, reset pins, data outputs).
-        for p in self.data_inputs.clone() {
-            let ty = cpp_type(p.width);
-            self.line(&format!("{ty} {} = {{}};", cpp_ident(&p.name)));
-        }
-        for (ident, active_low) in self.unique_reset_ports() {
-            let init = if active_low { "1" } else { "0" };
-            self.line(&format!("uint8_t {ident} = {init};"));
-        }
-        for p in self.data_outputs.clone() {
-            let ty = cpp_type(p.width);
-            self.line(&format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+        // 1. Public I/O port fields (data inputs, reset pins, data outputs) or thin GPU handle.
+        if self.is_gpu() {
+            self.line(&format!("using WarpTile = {}WarpTile;", self.class_name));
+            self.line("WarpTile* NEO_GPU_RESTRICT _tile = nullptr;");
+            self.line("uint32_t _lane = 0u;");
+            self.line("uint32_t neo_assert_id = 0u;");
+            self.line("uint8_t neo_assert_failed = 0u;");
+            for (ident, active_low) in self.unique_reset_ports() {
+                let init = if active_low { "1" } else { "0" };
+                self.line(&format!("uint8_t {ident} = {init};"));
+            }
+        } else {
+            for p in self.data_inputs.clone() {
+                let ty = cpp_type(p.width);
+                self.line(&format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+            }
+            for (ident, active_low) in self.unique_reset_ports() {
+                let init = if active_low { "1" } else { "0" };
+                self.line(&format!("uint8_t {ident} = {init};"));
+            }
+            for p in self.data_outputs.clone() {
+                let ty = cpp_type(p.width);
+                self.line(&format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+            }
         }
         self.blank();
 
@@ -508,58 +730,109 @@ impl<'a> CppEmitter<'a> {
             self.blank();
         }
 
-        // Embedded hosts capture diagnostics instead of exiting their process.
-        self.line("bool neo_capture_assertions = false;");
-        self.line("const char* neo_assertion_failure = nullptr;");
-        for (i, ram) in self.flat.memories.iter().enumerate() {
-            let ty = cpp_type(ram.width);
-            self.line(&format!("struct Memory_{i} {{"));
-            if ram_is_inline(ram) {
-                self.line(&format!("  std::array<{ty}, {}> words{{}};", ram.depth));
-            } else {
-                self.line(&format!("  std::vector<{ty}> words;"));
+        if !self.is_gpu() {
+            // Embedded hosts capture diagnostics instead of exiting their process.
+            self.line("bool neo_capture_assertions = false;");
+            self.line("const char* neo_assertion_failure = nullptr;");
+            for (i, ram) in self.flat.memories.iter().enumerate() {
+                let ty = cpp_type(ram.width);
+                self.line(&format!("struct Memory_{i} {{"));
+                if ram_is_inline(ram) {
+                    self.line(&format!("  std::array<{ty}, {}> words{{}};", ram.depth));
+                } else {
+                    self.line(&format!("  std::vector<{ty}> words;"));
+                }
+                if ram.synchronous {
+                    self.line(&format!("  std::array<{ty}, {}> q{{}};", ram.reads));
+                }
+                self.line("};");
             }
-            if ram.synchronous {
-                self.line(&format!("  std::array<{ty}, {}> q{{}};", ram.reads));
-            }
-            self.line("};");
         }
 
-        // 4. Constructor: zero-init + prefill all fused rings + eval_comb.
-        self.line(&format!("{}() noexcept {{", self.class_name));
-        self.indent += 1;
-        for (i, ram) in self.flat.memories.iter().enumerate() {
-            let init = ram
-                .initial
-                .as_ref()
-                .map(emit_const)
-                .unwrap_or_else(|| format!("{}{{}}", cpp_type(ram.width)));
-            if ram_is_inline(ram) {
-                self.line(&format!("ram_{i}.words.fill({init});"));
-            } else {
-                self.line(&format!("ram_{i}.words.assign({}, {init});", ram.depth));
-            }
-        }
-        for isl in &all_islands {
-            self.line(&format!("init_pipe_{}(false);", isl.id));
-        }
-        self.emit_call_post_state_comb();
-        self.indent -= 1;
-        self.line("}");
-        if self.options.enable_trace {
+        // 4. Constructor: zero-init + prefill all fused rings + eval_comb (or thin handle ctors on GPU).
+        if self.is_gpu() {
             self.line(&format!(
-                "~{}() {{ close_neowave(); close_vcd(); }}",
+                "NEO_GPU_HD {}() noexcept = default;",
                 self.class_name
             ));
             self.line(&format!(
-                "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
-                self.class_name, self.class_name, self.class_name, self.class_name
+                "NEO_GPU_HD {}(WarpTile* tile, uint32_t lane) noexcept : _tile(tile), _lane(lane) {{}}",
+                self.class_name
             ));
+            self.blank();
+            self.line("NEO_GPU_HD void init_all_pipes() noexcept {");
+            self.indent += 1;
+            for isl in &all_islands {
+                self.line(&format!("init_pipe_{}(false);", isl.id));
+            }
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            self.line(&format!("{}() noexcept {{", self.class_name));
+            self.indent += 1;
+            for (i, ram) in self.flat.memories.iter().enumerate() {
+                let init = ram
+                    .initial
+                    .as_ref()
+                    .map(emit_const)
+                    .unwrap_or_else(|| format!("{}{{}}", cpp_type(ram.width)));
+                if ram_is_inline(ram) {
+                    self.line(&format!("ram_{i}.words.fill({init});"));
+                } else {
+                    self.line(&format!("ram_{i}.words.assign({}, {init});", ram.depth));
+                }
+            }
+            for isl in &all_islands {
+                self.line(&format!("init_pipe_{}(false);", isl.id));
+            }
+            self.emit_call_post_state_comb();
+            self.indent -= 1;
+            self.line("}");
+            if self.options.enable_trace {
+                self.line(&format!(
+                    "~{}() {{ close_neowave(); close_vcd(); }}",
+                    self.class_name
+                ));
+                self.line(&format!(
+                    "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
+                    self.class_name, self.class_name, self.class_name, self.class_name
+                ));
+            }
         }
         self.blank();
 
         // 5. Pure stateless fused pipeline evaluators `eval_pipe_k(...)`.
         for isl in &all_islands {
+            if self.is_gpu() {
+                let id = isl.id;
+                self.line(&format!(
+                    "NEO_GPU_HD NEO_GPU_INLINE PipeOut_{id} load_pipe_ring_{id}(uint32_t idx) const noexcept {{"
+                ));
+                self.indent += 1;
+                self.line(&format!("PipeOut_{id} _po{{}};"));
+                for (slot, _) in isl.output_regs.iter().enumerate() {
+                    self.line(&format!(
+                        "_po.o{slot} = _tile->pipe_ring_{id}.get_o{slot}(idx, _lane);"
+                    ));
+                }
+                self.line("return _po;");
+                self.indent -= 1;
+                self.line("}");
+                self.blank();
+
+                self.line(&format!(
+                    "NEO_GPU_HD NEO_GPU_INLINE void store_pipe_ring_{id}(uint32_t idx, const PipeOut_{id}& _po) noexcept {{"
+                ));
+                self.indent += 1;
+                for (slot, _) in isl.output_regs.iter().enumerate() {
+                    self.line(&format!(
+                        "_tile->pipe_ring_{id}.set_o{slot}(idx, _lane, _po.o{slot});"
+                    ));
+                }
+                self.indent -= 1;
+                self.line("}");
+                self.blank();
+            }
             self.emit_eval_pipe(isl)?;
             self.blank();
             self.emit_init_pipe(isl)?;
@@ -567,12 +840,22 @@ impl<'a> CppEmitter<'a> {
         }
 
         let domains = self.analyzed.domains.clone();
+        if self.is_gpu()
+            && let Some((isl_id, _)) = gpu::is_open_loop_gpu_eligible(self.flat, self.analyzed)
+            && let Some(isl) = domains[0].fused_islands.iter().find(|i| i.id == isl_id)
+        {
+            self.emit_pipe_out_to_outputs_helper(isl, &domains[0])?;
+            self.blank();
+        }
         let steady_plans: Vec<DomainSteadyPlan> = domains
             .iter()
             .map(|dom| self.plan_domain_steady_state(dom))
             .collect();
 
         // 6. `eval_state_comb()` (if caching enabled) and `eval_comb()`.
+        if self.is_gpu() {
+            self.gpu_port_prefix = true;
+        }
         if self.use_state_cache {
             let shared_c_guards = self.compute_eval_state_cached_guards(&domains, &steady_plans);
             self.emit_eval_state_comb(shared_c_guards.as_ref())?;
@@ -593,47 +876,84 @@ impl<'a> CppEmitter<'a> {
         if self.flat.clocks.len() == 1 {
             let clk = &self.flat.clocks[0];
             let cname = cpp_ident(&clk.name);
-            self.line(&format!(
-                "inline void step() noexcept {{ step_{cname}(); }}"
-            ));
-            if clk.reset_port_name.is_some() {
+            if self.is_gpu() {
                 self.line(&format!(
-                    "inline void step_reset() noexcept {{ step_{cname}_reset(); }}"
+                    "NEO_GPU_HD NEO_GPU_INLINE void step(const Inputs& _in, Outputs& _out) noexcept {{ step_{cname}(_in, _out); }}"
                 ));
-                self.line(&format!(
-                    "inline void step_checked() noexcept {{ step_{cname}_checked(); }}"
-                ));
-                if clk.reset_kind == Some(IrResetKind::Async) {
+                if clk.reset_port_name.is_some() {
                     self.line(&format!(
-                        "inline void apply_async_reset() noexcept {{ apply_async_reset_{cname}(); }}"
+                        "NEO_GPU_HD NEO_GPU_INLINE void step_reset(const Inputs& _in, Outputs& _out) noexcept {{ step_{cname}_reset(_in, _out); }}"
+                    ));
+                    self.line(&format!(
+                        "NEO_GPU_HD NEO_GPU_INLINE void step_checked(const Inputs& _in, Outputs& _out) noexcept {{ step_{cname}_checked(_in, _out); }}"
+                    ));
+                    if clk.reset_kind == Some(IrResetKind::Async) {
+                        self.line(&format!(
+                            "NEO_GPU_HD NEO_GPU_INLINE void apply_async_reset(Outputs& _out) noexcept {{ apply_async_reset_{cname}(_out); }}"
+                        ));
+                    }
+                } else {
+                    self.line(&format!(
+                        "NEO_GPU_HD NEO_GPU_INLINE void step_checked(const Inputs& _in, Outputs& _out) noexcept {{ step_{cname}(_in, _out); }}"
                     ));
                 }
+                if self.fused_run_eligible() {
+                    self.line(&format!(
+                        "template <class IO> NEO_GPU_HD NEO_GPU_INLINE uint64_t run(Inputs _in, Outputs& _out, IO&& io, uint64_t n) noexcept {{ return run_{cname}(_in, _out, io, n); }}"
+                    ));
+                }
+                self.blank();
             } else {
                 self.line(&format!(
-                    "inline void step_checked() noexcept {{ step_{cname}(); }}"
+                    "inline void step() noexcept {{ step_{cname}(); }}"
                 ));
-            }
-            self.line(&format!(
-                "inline void step_batch(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{ step_batch_{cname}(in, out, n); }}"
-            ));
-            if self.fused_run_eligible() {
+                if clk.reset_port_name.is_some() {
+                    self.line(&format!(
+                        "inline void step_reset() noexcept {{ step_{cname}_reset(); }}"
+                    ));
+                    self.line(&format!(
+                        "inline void step_checked() noexcept {{ step_{cname}_checked(); }}"
+                    ));
+                    if clk.reset_kind == Some(IrResetKind::Async) {
+                        self.line(&format!(
+                            "inline void apply_async_reset() noexcept {{ apply_async_reset_{cname}(); }}"
+                        ));
+                    }
+                } else {
+                    self.line(&format!(
+                        "inline void step_checked() noexcept {{ step_{cname}(); }}"
+                    ));
+                }
                 self.line(&format!(
-                    "template <class IO> [[gnu::always_inline]] inline uint64_t run(IO&& io, uint64_t n) noexcept {{ return run_{cname}(io, n); }}"
+                    "inline void step_batch(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{ step_batch_{cname}(in, out, n); }}"
                 ));
+                if self.fused_run_eligible() {
+                    self.line(&format!(
+                        "template <class IO> [[gnu::always_inline]] inline uint64_t run(IO&& io, uint64_t n) noexcept {{ return run_{cname}(io, n); }}"
+                    ));
+                }
+                // SoA alias
+                let soa_params = self.soa_param_list();
+                let soa_args = self.soa_arg_list();
+                self.line(&format!(
+                    "inline void step_batch_soa({soa_params}) noexcept {{ step_batch_{cname}_soa({soa_args}); }}"
+                ));
+                self.blank();
             }
-            // SoA alias
-            let soa_params = self.soa_param_list();
-            let soa_args = self.soa_arg_list();
-            self.line(&format!(
-                "inline void step_batch_soa({soa_params}) noexcept {{ step_batch_{cname}_soa({soa_args}); }}"
-            ));
-            self.blank();
         }
+        self.gpu_port_prefix = false;
 
         // 8b. Waveform tracing & state snapshot API (only when `enable_trace` is set).
         if self.options.enable_trace {
             self.emit_trace_methods(&domains)?;
             self.blank();
+        }
+
+        // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers (CPU only; GPU state lives in WarpTile).
+        if self.is_gpu() {
+            self.indent -= 1;
+            self.line("};");
+            return Ok(());
         }
 
         // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers.
@@ -719,8 +1039,9 @@ impl<'a> CppEmitter<'a> {
         } else {
             format!("eval_pipe_{}", isl.id)
         };
+        let inline_pfx = self.inline_prefix();
         self.line(&format!(
-            "[[gnu::always_inline]] inline PipeOut_{} {raw_name}({param_str}) const noexcept {{",
+            "{inline_pfx}PipeOut_{} {raw_name}({param_str}) const noexcept {{",
             isl.id,
         ));
         self.indent += 1;
@@ -794,8 +1115,9 @@ impl<'a> CppEmitter<'a> {
                 guard.invalid_tag,
                 isl.depth
             ));
+            let hd_pfx = self.hd_prefix();
             self.line(&format!(
-                "static constexpr PipeOut_{} invalid_pipe_out_{}() noexcept {{",
+                "{hd_pfx}static constexpr PipeOut_{} invalid_pipe_out_{}() noexcept {{",
                 isl.id, isl.id
             ));
             self.indent += 1;
@@ -812,8 +1134,9 @@ impl<'a> CppEmitter<'a> {
             let call_args: Vec<String> = (0..isl.input_signals.len())
                 .map(|i| format!("in_{i}"))
                 .collect();
+            let inline_pfx = self.inline_prefix();
             self.line(&format!(
-                "[[gnu::always_inline]] inline PipeOut_{} eval_pipe_{}({param_str}) const noexcept {{",
+                "{inline_pfx}PipeOut_{} eval_pipe_{}({param_str}) const noexcept {{",
                 isl.id, isl.id
             ));
             self.indent += 1;
@@ -836,8 +1159,9 @@ impl<'a> CppEmitter<'a> {
     }
 
     fn emit_init_pipe(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
+        let hd_pfx = self.hd_prefix();
         self.line(&format!(
-            "void init_pipe_{}(bool from_reset) noexcept {{",
+            "{hd_pfx}void init_pipe_{}(bool from_reset) noexcept {{",
             isl.id
         ));
         self.indent += 1;
@@ -867,10 +1191,17 @@ impl<'a> CppEmitter<'a> {
 
         // Slot 0 = initial/reset value of final stage.
         for (slot, &oreg) in isl.output_regs.iter().enumerate() {
-            self.line(&format!(
-                "pipe_ring_{}[0].o{slot} = {};",
-                isl.id, reg_vars[&oreg]
-            ));
+            if self.is_gpu() {
+                self.line(&format!(
+                    "_tile->pipe_ring_{}.set_o{slot}(0u, _lane, {});",
+                    isl.id, reg_vars[&oreg]
+                ));
+            } else {
+                self.line(&format!(
+                    "pipe_ring_{}[0].o{slot} = {};",
+                    isl.id, reg_vars[&oreg]
+                ));
+            }
         }
 
         // For age = 1 .. depth - 1: advance stages depth-1 down to 1 in reverse order!
@@ -904,23 +1235,43 @@ impl<'a> CppEmitter<'a> {
                 self.emit_stmts(&stage.seq_stmts, &read_scope, &reg_vars)?;
             }
             for (slot, &oreg) in isl.output_regs.iter().enumerate() {
-                self.line(&format!(
-                    "pipe_ring_{}[{age}].o{slot} = {};",
-                    isl.id, reg_vars[&oreg]
-                ));
+                if self.is_gpu() {
+                    self.line(&format!(
+                        "_tile->pipe_ring_{}.set_o{slot}({age}u, _lane, {});",
+                        isl.id, reg_vars[&oreg]
+                    ));
+                } else {
+                    self.line(&format!(
+                        "pipe_ring_{}[{age}].o{slot} = {};",
+                        isl.id, reg_vars[&oreg]
+                    ));
+                }
             }
             self.indent -= 1;
             self.line("}");
         }
 
-        self.line(&format!("pipe_head_{} = 0;", isl.id));
+        if self.is_gpu() {
+            self.line(&format!("_tile->pipe_head_{}.v[_lane] = 0u;", isl.id));
+        } else {
+            self.line(&format!("pipe_head_{} = 0;", isl.id));
+        }
         self.indent -= 1;
         self.line("}");
         Ok(())
     }
 
     fn emit_call_post_state_comb(&mut self) {
-        if self.use_state_cache {
+        if self.is_gpu() {
+            if self.use_state_cache {
+                self.line("eval_state_comb(_out);");
+                if !self.analyzed.input_output_comb_nodes.is_empty() {
+                    self.line("eval_comb(_in, _out);");
+                }
+            } else {
+                self.line("eval_comb(_in, _out);");
+            }
+        } else if self.use_state_cache {
             self.line("eval_state_comb();");
             if !self.analyzed.input_output_comb_nodes.is_empty() {
                 self.line("eval_comb();");
@@ -934,7 +1285,11 @@ impl<'a> CppEmitter<'a> {
         &mut self,
         cached_wire_guards: Option<&HashMap<FlatSigId, HashSet<FlatSigId>>>,
     ) -> Result<(), SimError> {
-        self.line("void eval_state_comb() noexcept {");
+        if self.is_gpu() {
+            self.line("NEO_GPU_HD void eval_state_comb(Outputs& _out) noexcept {");
+        } else {
+            self.line("void eval_state_comb() noexcept {");
+        }
         self.indent += 1;
         self.emit_eval_state_comb_body(false, cached_wire_guards)?;
         self.indent -= 1;
@@ -1228,6 +1583,57 @@ impl<'a> CppEmitter<'a> {
         let mut anchored_wire_decls: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
         let mut anchored_c_zero_inits: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
 
+        let mut alias_nodes: HashSet<CombNode> = HashSet::new();
+        let mut alias_exprs: HashMap<FlatSigId, String> = HashMap::new();
+        if self.is_gpu() {
+            let depth0_set: HashSet<FlatSigId> = all_written_sigs
+                .iter()
+                .copied()
+                .filter(|&sig| {
+                    let fs = self.flat.signal(sig);
+                    fs.kind == SignalKind::Wire
+                        && !self.cached_state_wire_set.contains(&sig)
+                        && !sparse_target_sigs.contains(&sig)
+                        && (case_ext_uses.contains(&sig)
+                            || compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
+                                .is_none())
+                })
+                .collect();
+            let item_nodes: Vec<Option<CombNode>> = visible_items
+                .iter()
+                .map(|it| match *it {
+                    EvalItem::Node(n) => Some(n),
+                    EvalItem::Loop(_) => None,
+                })
+                .collect();
+            let mut extra_writes: HashMap<usize, Vec<FlatSigId>> = HashMap::new();
+            for (pos, &it) in visible_items.iter().enumerate() {
+                if let EvalItem::Loop(li) = it {
+                    extra_writes.insert(
+                        pos,
+                        sparse_loops[li].targets.iter().map(|t| t.dst_sig).collect(),
+                    );
+                }
+            }
+            let empty_overrides = HashMap::new();
+            let alias_plan = self.plan_gpu_wide_wire_aliases(
+                &item_nodes,
+                &extra_writes,
+                &guards_per_pos,
+                &case_children,
+                &sig_positions,
+                &depth0_set,
+                &sparse_target_sigs,
+                as_locals,
+                &empty_overrides,
+                false,
+            );
+            alias_nodes = alias_plan.alias_nodes;
+            alias_exprs = alias_plan.alias_exprs;
+            all_written_sigs.retain(|s| !alias_exprs.contains_key(s));
+        }
+
+        let mut gpu_depth0_wires: Vec<FlatSigId> = Vec::new();
         for &sig in &all_written_sigs {
             let fs = self.flat.signal(sig);
             let decl_ty = if as_locals {
@@ -1236,53 +1642,64 @@ impl<'a> CppEmitter<'a> {
                 String::new()
             };
             if fs.kind == SignalKind::PortOutput {
-                let ident = cpp_ident(&fs.name);
+                let ident = if as_locals {
+                    cpp_ident(&fs.name)
+                } else {
+                    self.port_output_expr(sig)
+                };
                 dst_map.insert(sig, ident.clone());
                 self.line(&format!("{decl_ty}{ident} = {{}};"));
             } else if self.cached_state_wire_set.contains(&sig) {
-                let cname = format!("c_{}", self.sig_names[sig.0 as usize]);
-                local_wires.insert(sig, cname.clone());
-                dst_map.insert(sig, cname.clone());
+                if !as_locals && self.is_gpu() {
+                    let lval = self.cached_wire_lvalue_expr(sig);
+                    let rval = self.cached_wire_read_expr(sig);
+                    local_wires.insert(sig, rval);
+                    dst_map.insert(sig, lval.clone());
+                    self.line(&format!("{lval} = {}{{}};", cpp_type(fs.width)));
+                } else {
+                    let cname = format!("c_{}", self.sig_names[sig.0 as usize]);
+                    local_wires.insert(sig, cname.clone());
+                    dst_map.insert(sig, cname.clone());
 
-                let mut lazy_pos: Option<(usize, usize)> = None;
-                if as_locals
-                    && fs.kind == SignalKind::Wire
-                    && fs.width > 64
-                    && !unconditional_reads.contains(&sig)
-                    && !sparse_target_sigs.contains(&sig)
-                    && let Some(req_gs) = cached_wire_guards.and_then(|m| m.get(&sig))
-                    && !req_gs.is_empty()
-                    && let Some(span_lcp) =
-                        compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
-                {
-                    let mut req_enriched = req_gs.clone();
-                    for (&pg, zs) in &guard_plan.zero_when_guard_false {
-                        if req_gs.iter().any(|s| zs.contains(s)) {
-                            req_enriched.insert(pg);
+                    let mut lazy_pos: Option<(usize, usize)> = None;
+                    if as_locals
+                        && fs.kind == SignalKind::Wire
+                        && fs.width > 64
+                        && !unconditional_reads.contains(&sig)
+                        && !sparse_target_sigs.contains(&sig)
+                        && let Some(req_gs) = cached_wire_guards.and_then(|m| m.get(&sig))
+                        && !req_gs.is_empty()
+                        && let Some(span_lcp) =
+                            compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
+                    {
+                        let mut req_enriched = req_gs.clone();
+                        for (&pg, zs) in &guard_plan.zero_when_guard_false {
+                            if req_gs.iter().any(|s| zs.contains(s)) {
+                                req_enriched.insert(pg);
+                            }
+                        }
+                        if span_lcp.iter().all(|g| req_enriched.contains(g)) {
+                            let depth = span_lcp.len();
+                            let first_pos = *sig_positions[&sig].iter().min().unwrap();
+                            let open_pos = find_open_pos(first_pos, span_lcp, &guards_per_pos);
+                            lazy_pos = Some((open_pos, depth));
                         }
                     }
-                    if span_lcp.iter().all(|g| req_enriched.contains(g)) {
-                        let depth = span_lcp.len();
-                        let first_pos = *sig_positions[&sig].iter().min().unwrap();
-                        let open_pos = find_open_pos(first_pos, span_lcp, &guards_per_pos);
-                        lazy_pos = Some((open_pos, depth));
-                    }
-                }
 
-                if let Some(pos_key) = lazy_pos {
-                    self.line(&format!("{} {cname};", cpp_type(fs.width)));
-                    anchored_c_zero_inits.entry(pos_key).or_default().push(sig);
-                } else {
-                    self.line(&format!("{decl_ty}{cname} = {{}};"));
+                    if let Some(pos_key) = lazy_pos {
+                        self.line(&format!("{} {cname};", cpp_type(fs.width)));
+                        anchored_c_zero_inits.entry(pos_key).or_default().push(sig);
+                    } else {
+                        self.line(&format!("{decl_ty}{cname} = {{}};"));
+                    }
                 }
             } else {
                 let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
                 local_wires.insert(sig, vname.clone());
                 dst_map.insert(sig, vname.clone());
-                if case_ext_uses.contains(&sig) {
-                    self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
-                } else if let Some(span_lcp) =
-                    compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
+                if !case_ext_uses.contains(&sig)
+                    && let Some(span_lcp) =
+                        compute_span_lcp(sig_positions.get(&sig), &guards_per_pos)
                 {
                     let depth = span_lcp.len();
                     let first_pos = *sig_positions[&sig].iter().min().unwrap();
@@ -1291,10 +1708,46 @@ impl<'a> CppEmitter<'a> {
                         .entry((open_pos, depth))
                         .or_default()
                         .push(sig);
+                } else if self.is_gpu() {
+                    gpu_depth0_wires.push(sig);
                 } else {
                     self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
                 }
             }
+        }
+        for (dst, ex) in alias_exprs {
+            local_wires.insert(dst, ex);
+        }
+
+        let deferred_plan = if self.is_gpu() {
+            self.plan_gpu_deferred_depth0(
+                &sig_positions,
+                &guards_per_pos,
+                &gpu_depth0_wires,
+                |pos| match visible_items[pos] {
+                    EvalItem::Node(n) => Some(n),
+                    EvalItem::Loop(_) => None,
+                },
+                &case_children,
+                &alias_nodes,
+                &dst_map,
+            )
+        } else {
+            GpuDeferredDeclPlan::default()
+        };
+        let open_inner_scope = self.is_gpu()
+            && as_locals
+            && (!deferred_plan.top_decls.is_empty()
+                || !deferred_plan.deferred_decls.is_empty()
+                || !deferred_plan.inline_init_pos.is_empty());
+        if open_inner_scope {
+            self.line("{");
+            self.indent += 1;
+        }
+        for sig in &deferred_plan.top_decls {
+            let width = self.flat.signal(*sig).width;
+            let vname = &local_wires[sig];
+            self.line(&format!("{} {vname} = {{}};", cpp_type(width)));
         }
 
         let empty_ring = HashMap::new();
@@ -1305,10 +1758,21 @@ impl<'a> CppEmitter<'a> {
         let mut active_guards: Vec<FlatSigId> = Vec::new();
         for (pos, &it) in visible_items.iter().enumerate() {
             let desired_guards = guards_per_pos[pos];
+            let mut ran_d0 = false;
             self.transition_guard_stack(
                 &mut active_guards,
                 desired_guards,
                 &gscope,
+                |this| {
+                    ran_d0 = true;
+                    if let Some(decls) = deferred_plan.deferred_decls.get(&pos) {
+                        for &sig in decls {
+                            let width = this.flat.signal(sig).width;
+                            let vname = &local_wires[&sig];
+                            this.line(&format!("{} {vname} = {{}};", cpp_type(width)));
+                        }
+                    }
+                },
                 |this, depth| {
                     if let Some(czs) = anchored_c_zero_inits.get(&(pos, depth)) {
                         for &sig in czs {
@@ -1325,13 +1789,24 @@ impl<'a> CppEmitter<'a> {
                     }
                 },
             );
+            debug_assert!(
+                ran_d0 || !deferred_plan.deferred_decls.contains_key(&pos),
+                "deferred depth-0 decl reached inside active guard at pos {pos}"
+            );
             let scope = ReadScope::Member {
                 overrides: &local_wires,
                 ring_elem_overrides: &empty_ring,
             };
             match it {
                 EvalItem::Node(cnode) => {
-                    self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
+                    if alias_nodes.contains(&cnode) {
+                        continue;
+                    }
+                    if let Some(&sig) = deferred_plan.inline_init_pos.get(&pos) {
+                        self.emit_inline_gpu_whole_assign(sig, cnode, &scope, &dst_map)?;
+                    } else {
+                        self.emit_comb_node_with_sinks(cnode, &scope, &dst_map, &case_sinks)?;
+                    }
                 }
                 EvalItem::Loop(li) => {
                     self.emit_sparse_comb_loop(&sparse_loops[li], &scope, &dst_map)?;
@@ -1339,6 +1814,10 @@ impl<'a> CppEmitter<'a> {
             }
         }
         self.close_guard_stack(&mut active_guards);
+        if open_inner_scope {
+            self.indent -= 1;
+            self.line("}");
+        }
         Ok(())
     }
 
@@ -1347,6 +1826,7 @@ impl<'a> CppEmitter<'a> {
         active_guards: &mut Vec<FlatSigId>,
         desired_guards: &[FlatSigId],
         gscope: &ReadScope<'_>,
+        mut on_depth0: impl FnMut(&mut Self),
         mut on_open: impl FnMut(&mut Self, usize),
     ) {
         let common_len = active_guards
@@ -1358,6 +1838,9 @@ impl<'a> CppEmitter<'a> {
             active_guards.pop();
             self.indent -= 1;
             self.line("}");
+        }
+        if active_guards.is_empty() {
+            on_depth0(self);
         }
         for &g in &desired_guards[common_len..] {
             let gs = self.read_sig(g, gscope);
@@ -1604,10 +2087,18 @@ impl<'a> CppEmitter<'a> {
 
     fn emit_eval_comb(&mut self) -> Result<(), SimError> {
         if self.use_state_cache && self.analyzed.input_output_comb_nodes.is_empty() {
-            self.line("inline void eval_comb() noexcept {}");
+            if self.is_gpu() {
+                self.line("NEO_GPU_HD NEO_GPU_INLINE void eval_comb(const Inputs&, Outputs&) noexcept {}");
+            } else {
+                self.line("inline void eval_comb() noexcept {}");
+            }
             return Ok(());
         }
-        self.line("void eval_comb() noexcept {");
+        if self.is_gpu() {
+            self.line("NEO_GPU_HD void eval_comb(const Inputs& _in, Outputs& _out) noexcept {");
+        } else {
+            self.line("void eval_comb() noexcept {");
+        }
         self.indent += 1;
 
         // When tracing is enabled, evaluate all non-owned combinational nodes so every traced
@@ -1642,9 +2133,10 @@ impl<'a> CppEmitter<'a> {
         for &sig in &written {
             let fs = self.flat.signal(sig);
             if fs.kind == SignalKind::PortOutput {
-                dst_map.insert(sig, cpp_ident(&fs.name));
+                let dst = self.port_output_expr(sig);
+                dst_map.insert(sig, dst.clone());
                 // Zero-init output if only partially slice-assigned (safe & cheap).
-                self.line(&format!("{} = {{}};", cpp_ident(&fs.name)));
+                self.line(&format!("{dst} = {{}};"));
             } else {
                 let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
                 self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
@@ -1691,7 +2183,13 @@ impl<'a> CppEmitter<'a> {
         }
 
         // --- 1. Steady-state `step_<clk>()` (zero reset branches!) ---
-        self.line(&format!("void step_{cname}() noexcept {{"));
+        if self.is_gpu() {
+            self.line(&format!(
+                "NEO_GPU_HD void step_{cname}(const Inputs& _in, Outputs& _out) noexcept {{"
+            ));
+        } else {
+            self.line(&format!("void step_{cname}() noexcept {{"));
+        }
         self.indent += 1;
         self.emit_domain_steady_body(dom, steady_plan)?;
         self.emit_call_post_state_comb();
@@ -1713,7 +2211,13 @@ impl<'a> CppEmitter<'a> {
         if let Some(rst_port_name) = &clk.reset_port_name {
             let rident = cpp_ident(rst_port_name);
             if clk.reset_kind == Some(IrResetKind::Async) {
-                self.line(&format!("void apply_async_reset_{cname}() noexcept {{"));
+                if self.is_gpu() {
+                    self.line(&format!(
+                        "NEO_GPU_HD void apply_async_reset_{cname}(Outputs& _out) noexcept {{"
+                    ));
+                } else {
+                    self.line(&format!("void apply_async_reset_{cname}() noexcept {{"));
+                }
                 self.indent += 1;
                 let empty = HashMap::new();
                 let scope = ReadScope::PureLocal { locals: &empty };
@@ -1723,6 +2227,11 @@ impl<'a> CppEmitter<'a> {
                     if isl.reset_policy == IslandResetPolicy::AllConstReset {
                         self.line(&format!("init_pipe_{}(true);", isl.id));
                     }
+                }
+                if self.is_gpu()
+                    && (!self.use_state_cache || !self.analyzed.input_output_comb_nodes.is_empty())
+                {
+                    self.line("const Inputs _in{};");
                 }
                 self.emit_call_post_state_comb();
                 if self.options.enable_trace {
@@ -1735,7 +2244,13 @@ impl<'a> CppEmitter<'a> {
                 self.blank();
             }
 
-            self.line(&format!("void step_{cname}_reset() noexcept {{"));
+            if self.is_gpu() {
+                self.line(&format!(
+                    "NEO_GPU_HD void step_{cname}_reset(const Inputs& _in, Outputs& _out) noexcept {{"
+                ));
+            } else {
+                self.line(&format!("void step_{cname}_reset() noexcept {{"));
+            }
             self.indent += 1;
             self.emit_domain_step_body(dom, true)?;
             self.emit_call_post_state_comb();
@@ -1753,18 +2268,30 @@ impl<'a> CppEmitter<'a> {
             } else {
                 format!("({rident} != 0)")
             };
-            self.line(&format!("inline void step_{cname}_checked() noexcept {{"));
-            self.indent += 1;
-            self.line(&format!(
-                "if (__builtin_expect({active_cond}, 0)) {{ step_{cname}_reset(); }} else {{ step_{cname}(); }}"
-            ));
+            if self.is_gpu() {
+                self.line(&format!(
+                    "NEO_GPU_HD NEO_GPU_INLINE void step_{cname}_checked(const Inputs& _in, Outputs& _out) noexcept {{"
+                ));
+                self.indent += 1;
+                self.line(&format!(
+                    "if (__builtin_expect({active_cond}, 0)) {{ step_{cname}_reset(_in, _out); }} else {{ step_{cname}(_in, _out); }}"
+                ));
+            } else {
+                self.line(&format!("inline void step_{cname}_checked() noexcept {{"));
+                self.indent += 1;
+                self.line(&format!(
+                    "if (__builtin_expect({active_cond}, 0)) {{ step_{cname}_reset(); }} else {{ step_{cname}(); }}"
+                ));
+            }
             self.indent -= 1;
             self.line("}");
             self.blank();
         }
 
-        // --- 3. `step_batch_<clk>` and `step_batch_<clk>_soa` ---
-        self.emit_batch_methods(clk, dom)?;
+        // --- 3. `step_batch_<clk>` and `step_batch_<clk>_soa` (CPU only) ---
+        if !self.is_gpu() {
+            self.emit_batch_methods(clk, dom)?;
+        }
 
         Ok(())
     }
@@ -1800,9 +2327,15 @@ impl<'a> CppEmitter<'a> {
             "// sets the inputs; returning false stops before that edge. Returns cycles stepped.",
         );
         self.line("template <class IO>");
-        self.line(&format!(
-            "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
-        ));
+        if self.is_gpu() {
+            self.line(&format!(
+                "NEO_GPU_HD NEO_GPU_INLINE uint64_t run_{cname}(Inputs _in, Outputs& _out, IO&& io, uint64_t n) noexcept {{"
+            ));
+        } else {
+            self.line(&format!(
+                "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
+            ));
+        }
         self.indent += 1;
         let outs: Vec<String> = self
             .data_outputs
@@ -1814,11 +2347,47 @@ impl<'a> CppEmitter<'a> {
             .iter()
             .map(|p| cpp_ident(&p.name))
             .collect();
-        self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+        if !self.is_gpu() {
+            self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+        }
+        let mut undriven_outputs: Vec<(u32, String)> = Vec::new();
+        if self.is_gpu() {
+            let mut driven_outs = HashSet::new();
+            let mut ws = Vec::new();
+            for &cnode in &self.analyzed.state_output_comb_nodes {
+                ws.clear();
+                collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+                for s in &ws {
+                    if self.flat.signal(*s).kind == SignalKind::PortOutput {
+                        driven_outs.insert(*s);
+                    }
+                }
+            }
+            for p in &self.data_outputs {
+                if !driven_outs.contains(&p.signal) {
+                    undriven_outputs.push((p.width, cpp_ident(&p.name)));
+                }
+            }
+        }
         self.line("uint64_t _it = 0;");
         self.line("for (; _it < n; ++_it) {");
         self.indent += 1;
-        self.emit_eval_state_comb_body(true, Some(&steady_plan.cached_wire_guards))?;
+        let prev_port_prefix = self.gpu_port_prefix;
+        let prev_c_locals = self.c_wires_are_locals;
+        if self.is_gpu() {
+            self.gpu_port_prefix = false;
+            self.c_wires_are_locals = true;
+            for (ow, oname) in &undriven_outputs {
+                self.line(&format!("const {} {oname} = {{}};", cpp_type(*ow)));
+            }
+        }
+        let comb_res =
+            self.emit_eval_state_comb_body(true, Some(&steady_plan.cached_wire_guards));
+        if let Err(e) = comb_res {
+            self.gpu_port_prefix = prev_port_prefix;
+            self.c_wires_are_locals = prev_c_locals;
+            return Err(e);
+        }
         self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
         self.line("if (!io(_o, _in)) break;");
         self.assert_exit_label = Some(label.clone());
@@ -1831,6 +2400,8 @@ impl<'a> CppEmitter<'a> {
         let body = self.emit_domain_steady_body(dom, steady_plan);
         self.indent -= 1;
         self.assert_exit_label = None;
+        self.gpu_port_prefix = prev_port_prefix;
+        self.c_wires_are_locals = prev_c_locals;
         body?;
         self.line("}");
         self.indent -= 1;
@@ -1838,10 +2409,14 @@ impl<'a> CppEmitter<'a> {
         if self.assert_exit_used {
             self.line(&format!("{label}:"));
         }
-        for name in &ins {
-            self.line(&format!("{name} = _in.{name};"));
+        if self.is_gpu() {
+            self.line("eval_state_comb(_out);");
+        } else {
+            for name in &ins {
+                self.line(&format!("{name} = _in.{name};"));
+            }
+            self.line("eval_state_comb();");
         }
-        self.line("eval_state_comb();");
         self.line("return _it;");
         self.indent -= 1;
         self.line("}");
@@ -2387,6 +2962,19 @@ impl<'a> CppEmitter<'a> {
     }
 
     fn emit_assertion_failure(&mut self, dom: &ClockDomainAnalysis, message: &str) {
+        if self.is_gpu() {
+            let aid = self.next_assert_id;
+            self.next_assert_id += 1;
+            self.line("neo_assert_failed = 1u;");
+            self.line(&format!("neo_assert_id = {aid}u;"));
+            if let Some(label) = self.assert_exit_label.clone() {
+                self.line(&format!("goto {label};"));
+                self.assert_exit_used = true;
+            } else {
+                self.line("return;");
+            }
+            return;
+        }
         let msg = escape_c_str(message);
         self.line(&format!("neo_assertion_failure = \"{msg}\";"));
         if self.options.enable_trace {
@@ -2800,15 +3388,16 @@ impl<'a> CppEmitter<'a> {
         for &r in regs {
             let rname = &self.sig_names[r.0 as usize];
             let old_name = format!("_old_{rname}");
+            let src_expr = self.reg_read_expr(r);
             if let Some(&ua) = self.unpacked_arrays.get(&r) {
                 self.line(&format!(
-                    "std::array<{}, {}> {old_name} = r_{rname};",
+                    "std::array<{}, {}> {old_name} = {src_expr};",
                     cpp_type(ua.elem_w),
                     ua.count
                 ));
             } else {
                 let w = self.flat.signal(r).width;
-                self.line(&format!("{} {old_name} = r_{rname};", cpp_type(w)));
+                self.line(&format!("{} {old_name} = {src_expr};", cpp_type(w)));
             }
             read_overrides.insert(r, old_name);
         }
@@ -2860,13 +3449,23 @@ impl<'a> CppEmitter<'a> {
             self.line(&format!("if (_pipe_en_{id}) {{"));
             self.indent += 1;
         }
-        self.line(&format!(
-            "pipe_ring_{id}[pipe_head_{id}] = _pipe_next_{id};"
-        ));
-        self.line(&format!(
-            "if (++pipe_head_{id} == {}) pipe_head_{id} = 0;",
-            isl.depth
-        ));
+        if self.is_gpu() {
+            self.line(&format!(
+                "store_pipe_ring_{id}(_tile->pipe_head_{id}.v[_lane], _pipe_next_{id});"
+            ));
+            self.line(&format!(
+                "if (++_tile->pipe_head_{id}.v[_lane] == {}u) _tile->pipe_head_{id}.v[_lane] = 0u;",
+                isl.depth
+            ));
+        } else {
+            self.line(&format!(
+                "pipe_ring_{id}[pipe_head_{id}] = _pipe_next_{id};"
+            ));
+            self.line(&format!(
+                "if (++pipe_head_{id} == {}) pipe_head_{id} = 0;",
+                isl.depth
+            ));
+        }
         if needs_guard {
             self.indent -= 1;
             self.line("}");
@@ -2938,19 +3537,72 @@ impl<'a> CppEmitter<'a> {
         all_written_wires.dedup();
         all_written_wires.retain(|s| self.flat.signal(*s).width > 0 && !dst_map.contains_key(s));
 
-        // Partition written wires into top-level (depth 0) vs block-local at `(open_pos, depth)`.
-        let mut depth0_decls: Vec<FlatSigId> = Vec::new();
+        // On GPU, elide redundant whole-wire copies on wide (>64-bit) single-writer wires.
+        let mut alias_nodes: HashSet<CombNode> = HashSet::new();
+        let mut alias_exprs: HashMap<FlatSigId, String> = HashMap::new();
+        let mut alias_src_sig: HashMap<FlatSigId, FlatSigId> = HashMap::new();
+        if self.is_gpu() {
+            let depth0_set: HashSet<FlatSigId> = all_written_wires
+                .iter()
+                .copied()
+                .filter(|&sig| {
+                    let force_top = external_uses.contains(&sig)
+                        || self.cached_state_wire_set.contains(&sig)
+                        || self.flat.signal(sig).kind == SignalKind::PortOutput;
+                    force_top
+                        || compute_span_lcp(sig_positions.get(&sig), &guards_per_pos).is_none()
+                })
+                .collect();
+            let item_nodes: Vec<Option<CombNode>> =
+                visible_nodes.iter().copied().map(Some).collect();
+            let excluded: HashSet<FlatSigId> = dst_map.keys().copied().collect();
+            let extra_writes = HashMap::new();
+            let alias_plan = self.plan_gpu_wide_wire_aliases(
+                &item_nodes,
+                &extra_writes,
+                &guards_per_pos,
+                &case_children,
+                &sig_positions,
+                &depth0_set,
+                &excluded,
+                false,
+                base_overrides,
+                true,
+            );
+            alias_nodes = alias_plan.alias_nodes;
+            alias_exprs = alias_plan.alias_exprs;
+            alias_src_sig = alias_plan.alias_src_sig;
+            all_written_wires.retain(|s| !alias_exprs.contains_key(s));
+        }
+
+        // Partition written wires into outer scope (CPU depth 0, or externally live on GPU),
+        // GPU inner depth 0, and guard-anchored `(open_pos, depth)`.
+        let mut outer_set: HashSet<FlatSigId> = all_written_wires
+            .iter()
+            .copied()
+            .filter(|&sig| {
+                external_uses.contains(&sig)
+                    || self.cached_state_wire_set.contains(&sig)
+                    || self.flat.signal(sig).kind == SignalKind::PortOutput
+            })
+            .collect();
+        if self.is_gpu() {
+            for (&dst, &root_w) in &alias_src_sig {
+                if external_uses.contains(&dst) {
+                    outer_set.insert(root_w);
+                }
+            }
+        }
+        let mut outer_decls: Vec<FlatSigId> = Vec::new();
+        let mut inner_depth0_wires: Vec<FlatSigId> = Vec::new();
         let mut anchored_decls: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
         for &sig in &all_written_wires {
             let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
             out_local_wires.insert(sig, vname.clone());
             dst_map.insert(sig, vname);
 
-            let force_top = external_uses.contains(&sig)
-                || self.cached_state_wire_set.contains(&sig)
-                || self.flat.signal(sig).kind == SignalKind::PortOutput;
-            if force_top {
-                depth0_decls.push(sig);
+            if outer_set.contains(&sig) {
+                outer_decls.push(sig);
                 continue;
             }
             if let Some(span_lcp) = compute_span_lcp(sig_positions.get(&sig), &guards_per_pos) {
@@ -2961,14 +3613,46 @@ impl<'a> CppEmitter<'a> {
                     .entry((open_pos, depth))
                     .or_default()
                     .push(sig);
+            } else if self.is_gpu() {
+                inner_depth0_wires.push(sig);
             } else {
-                depth0_decls.push(sig);
+                outer_decls.push(sig);
             }
         }
+        for (dst, ex) in alias_exprs {
+            out_local_wires.insert(dst, ex);
+        }
 
-        for sig in depth0_decls {
+        for sig in outer_decls {
             let fs = self.flat.signal(sig);
             let vname = &out_local_wires[&sig];
+            self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+        }
+
+        let deferred_plan = if self.is_gpu() {
+            self.plan_gpu_deferred_depth0(
+                &sig_positions,
+                &guards_per_pos,
+                &inner_depth0_wires,
+                |pos| Some(visible_nodes[pos]),
+                &case_children,
+                &alias_nodes,
+                dst_map,
+            )
+        } else {
+            GpuDeferredDeclPlan::default()
+        };
+        let open_inner_scope = self.is_gpu()
+            && (!deferred_plan.top_decls.is_empty()
+                || !deferred_plan.deferred_decls.is_empty()
+                || !deferred_plan.inline_init_pos.is_empty());
+        if open_inner_scope {
+            self.line("{");
+            self.indent += 1;
+        }
+        for sig in &deferred_plan.top_decls {
+            let fs = self.flat.signal(*sig);
+            let vname = &out_local_wires[sig];
             self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
         }
 
@@ -2985,10 +3669,21 @@ impl<'a> CppEmitter<'a> {
         let mut active_guards: Vec<FlatSigId> = Vec::new();
         for (pos, &cnode) in visible_nodes.iter().enumerate() {
             let desired_guards = guards_per_pos[pos];
+            let mut ran_d0 = false;
             self.transition_guard_stack(
                 &mut active_guards,
                 desired_guards,
                 &gscope,
+                |this| {
+                    ran_d0 = true;
+                    if let Some(decls) = deferred_plan.deferred_decls.get(&pos) {
+                        for &sig in decls {
+                            let width = this.flat.signal(sig).width;
+                            let vname = &out_local_wires[&sig];
+                            this.line(&format!("{} {vname} = {{}};", cpp_type(width)));
+                        }
+                    }
+                },
                 |this, depth| {
                     if let Some(decls) = anchored_decls.get(&(pos, depth)) {
                         for &sig in decls {
@@ -2999,13 +3694,28 @@ impl<'a> CppEmitter<'a> {
                     }
                 },
             );
+            debug_assert!(
+                ran_d0 || !deferred_plan.deferred_decls.contains_key(&pos),
+                "deferred depth-0 decl reached inside active guard at pos {pos}"
+            );
+            if alias_nodes.contains(&cnode) {
+                continue;
+            }
             let scope = ReadScope::Member {
                 overrides: &read_overrides,
                 ring_elem_overrides: &empty_ring,
             };
-            self.emit_comb_node_with_sinks(cnode, &scope, dst_map, &case_sinks)?;
+            if let Some(&sig) = deferred_plan.inline_init_pos.get(&pos) {
+                self.emit_inline_gpu_whole_assign(sig, cnode, &scope, dst_map)?;
+            } else {
+                self.emit_comb_node_with_sinks(cnode, &scope, dst_map, &case_sinks)?;
+            }
         }
         self.close_guard_stack(&mut active_guards);
+        if open_inner_scope {
+            self.indent -= 1;
+            self.line("}");
+        }
         Ok(())
     }
 
@@ -4250,8 +4960,9 @@ impl<'a> CppEmitter<'a> {
             base_overrides.insert(sig, pname);
         }
         let sig_str = params.join(", ");
+        let noinline_pfx = self.noinline_prefix();
         self.line(&format!(
-            "[[gnu::noinline]] void step_gated_{cname}_{g_idx}({sig_str}) noexcept {{"
+            "{noinline_pfx}void step_gated_{cname}_{g_idx}({sig_str}) noexcept {{"
         ));
         self.indent += 1;
         let mut avail_outs = HashSet::new();
@@ -4844,8 +5555,9 @@ impl<'a> CppEmitter<'a> {
         isl: &PipelineIsland,
         dom: &ClockDomainAnalysis,
     ) -> Result<(), SimError> {
+        let inline_pfx = self.inline_prefix();
         self.line(&format!(
-            "[[gnu::always_inline]] inline Outputs materialize_out_{}(const PipeOut_{}& _po) const noexcept {{",
+            "{inline_pfx}Outputs materialize_out_{}(const PipeOut_{}& _po) const noexcept {{",
             isl.id, isl.id
         ));
         self.indent += 1;
@@ -5601,7 +6313,7 @@ impl<'a> CppEmitter<'a> {
     fn stateful_reg_member_map(&self, dom: &ClockDomainAnalysis) -> HashMap<FlatSigId, String> {
         dom.stateful_regs
             .iter()
-            .map(|&r| (r, format!("r_{}", self.sig_names[r.0 as usize])))
+            .map(|&r| (r, self.reg_lvalue_expr(r)))
             .collect()
     }
 
@@ -5618,7 +6330,18 @@ impl<'a> CppEmitter<'a> {
     fn memory_read(&self, i: usize, ram: &FlatMemory, port: u32, scope: &ReadScope<'_>) -> String {
         let addr_w = ram.address_width();
         let addr = self.packed_part(ram.raddr, port, addr_w, scope);
-        if ram_addr_in_bounds(ram) {
+        if self.is_gpu() {
+            let addr_arg = if addr_w == 0 { "0u".to_string() } else { addr };
+            if ram_addr_in_bounds(ram) {
+                format!("_tile->ram_{i}.words_read({addr_arg}, _lane)")
+            } else {
+                let zero = cpp_type(ram.width);
+                format!(
+                    "({addr_arg} < {}ULL ? _tile->ram_{i}.words_read({addr_arg}, _lane) : {zero}{{}})",
+                    ram.depth
+                )
+            }
+        } else if ram_addr_in_bounds(ram) {
             format!("ram_{i}.words[{addr}]")
         } else {
             let zero = cpp_type(ram.width);
@@ -5648,7 +6371,11 @@ impl<'a> CppEmitter<'a> {
         if ram.synchronous {
             for port in 0..ram.reads {
                 let word = self.memory_read(i, ram, port, scope);
-                self.line(&format!("ram_{i}.q[{port}] = {word};"));
+                if self.is_gpu() {
+                    self.line(&format!("_tile->ram_{i}.q_at({port}, _lane) = {word};"));
+                } else {
+                    self.line(&format!("ram_{i}.q[{port}] = {word};"));
+                }
             }
         }
         // Later ports overwrite only the bytes they enable.
@@ -5665,29 +6392,79 @@ impl<'a> CppEmitter<'a> {
                 };
                 self.line(&format!("if (auto neo_wm = {port_wmask}; neo_wm != 0) {{"));
                 self.indent += 1;
-                if in_bounds {
-                    self.line(&format!("auto& neo_word = ram_{i}.words[{addr}];"));
-                } else {
+                if self.is_gpu() {
+                    if in_bounds {
+                        self.line(&format!("const size_t neo_addr = {addr};"));
+                        self.line(&format!(
+                            "auto&& neo_word = _tile->ram_{i}.words_at(neo_addr, _lane);"
+                        ));
+                    } else {
+                        self.line(&format!(
+                            "if (const size_t neo_addr = {addr}; neo_addr < {}ULL) {{",
+                            ram.depth
+                        ));
+                        self.indent += 1;
+                        self.line(&format!(
+                            "auto&& neo_word = _tile->ram_{i}.words_at(neo_addr, _lane);"
+                        ));
+                    }
+                    let full_data = self.packed_part(ram.wdata, port, ram.width, scope);
                     self.line(&format!(
-                        "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
-                        ram.depth
+                        "if (neo_wm == {all_ones}ULL) {{ neo_word = {full_data}; }} else {{"
                     ));
                     self.indent += 1;
-                    self.line(&format!("auto& neo_word = ram_{i}.words[neo_addr];"));
-                }
-                let full_data = self.packed_part(ram.wdata, port, ram.width, scope);
-                self.line(&format!(
-                    "if (neo_wm == {all_ones}ULL) {{ neo_word = {full_data}; }} else {{"
-                ));
-                self.indent += 1;
-                for lane in 0..bytes {
-                    let index = port * bytes + lane;
-                    let data = self.packed_part(ram.wdata, index, 8, scope);
+                    if ram.width > 64 {
+                        self.line(&format!(
+                            "auto neo_tmp = _tile->ram_{i}.words_read(neo_addr, _lane);"
+                        ));
+                        for lane in 0..bytes {
+                            let index = port * bytes + lane;
+                            let data = self.packed_part(ram.wdata, index, 8, scope);
+                            self.line(&format!(
+                                "if ((neo_wm >> {lane}) & 1ULL) neo_sim::set_slice_in_place<{}, {}, 8>(neo_tmp, {data});",
+                                ram.width,
+                                lane * 8
+                            ));
+                        }
+                        self.line(&format!(
+                            "_tile->ram_{i}.words_at(neo_addr, _lane) = neo_tmp;"
+                        ));
+                    } else {
+                        for lane in 0..bytes {
+                            let index = port * bytes + lane;
+                            let data = self.packed_part(ram.wdata, index, 8, scope);
+                            self.line(&format!(
+                                "if ((neo_wm >> {lane}) & 1ULL) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
+                                ram.width,
+                                lane * 8
+                            ));
+                        }
+                    }
+                } else {
+                    if in_bounds {
+                        self.line(&format!("auto& neo_word = ram_{i}.words[{addr}];"));
+                    } else {
+                        self.line(&format!(
+                            "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
+                            ram.depth
+                        ));
+                        self.indent += 1;
+                        self.line(&format!("auto& neo_word = ram_{i}.words[neo_addr];"));
+                    }
+                    let full_data = self.packed_part(ram.wdata, port, ram.width, scope);
                     self.line(&format!(
-                        "if ((neo_wm >> {lane}) & 1ULL) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
-                        ram.width,
-                        lane * 8
+                        "if (neo_wm == {all_ones}ULL) {{ neo_word = {full_data}; }} else {{"
                     ));
+                    self.indent += 1;
+                    for lane in 0..bytes {
+                        let index = port * bytes + lane;
+                        let data = self.packed_part(ram.wdata, index, 8, scope);
+                        self.line(&format!(
+                            "if ((neo_wm >> {lane}) & 1ULL) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
+                            ram.width,
+                            lane * 8
+                        ));
+                    }
                 }
                 self.indent -= 1;
                 self.line("}");
@@ -5697,6 +6474,52 @@ impl<'a> CppEmitter<'a> {
                 }
                 self.indent -= 1;
                 self.line("}");
+            } else if self.is_gpu() {
+                if ram.width > 64 {
+                    self.line(&format!(
+                        "if (const size_t neo_addr = {addr}; neo_addr < {}ULL) {{",
+                        ram.depth
+                    ));
+                    self.indent += 1;
+                    self.line(&format!(
+                        "auto neo_tmp = _tile->ram_{i}.words_read(neo_addr, _lane);"
+                    ));
+                    self.line("bool neo_dirty = false;");
+                    for lane in 0..bytes {
+                        let index = port * bytes + lane;
+                        let en = self.packed_part(ram.wmask, index, 1, scope);
+                        let data = self.packed_part(ram.wdata, index, 8, scope);
+                        self.line(&format!(
+                            "if ({en}) {{ neo_sim::set_slice_in_place<{}, {}, 8>(neo_tmp, {data}); neo_dirty = true; }}",
+                            ram.width,
+                            lane * 8
+                        ));
+                    }
+                    self.line(&format!(
+                        "if (neo_dirty) _tile->ram_{i}.words_at(neo_addr, _lane) = neo_tmp;"
+                    ));
+                    self.indent -= 1;
+                    self.line("}");
+                } else {
+                    self.line(&format!(
+                        "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
+                        ram.depth
+                    ));
+                    self.line(&format!(
+                        "  auto&& neo_word = _tile->ram_{i}.words_at(neo_addr, _lane);"
+                    ));
+                    for lane in 0..bytes {
+                        let index = port * bytes + lane;
+                        let en = self.packed_part(ram.wmask, index, 1, scope);
+                        let data = self.packed_part(ram.wdata, index, 8, scope);
+                        self.line(&format!(
+                            "  if ({en}) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
+                            ram.width,
+                            lane * 8
+                        ));
+                    }
+                    self.line("}");
+                }
             } else {
                 self.line(&format!(
                     "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
@@ -5729,7 +6552,11 @@ impl<'a> CppEmitter<'a> {
                 let ram = &self.flat.memories[memory];
                 let dst = &dst_map[&ram.rdata];
                 let word = if ram.synchronous {
-                    format!("ram_{memory}.q[{port}]")
+                    if self.is_gpu() {
+                        format!("_tile->ram_{memory}.q_read({port}, _lane)")
+                    } else {
+                        format!("ram_{memory}.q[{port}]")
+                    }
                 } else {
                     self.memory_read(memory, ram, port, read_scope)
                 };
@@ -6593,7 +7420,11 @@ impl<'a> CppEmitter<'a> {
                         read_scope,
                     );
                     let vv = self.fresh_tmp("pv");
-                    self.line(&format!("const auto {vv} = {val_s};"));
+                    if self.is_gpu() {
+                        self.line(&format!("const {} {vv} = {val_s};", cpp_type(select.elem_w)));
+                    } else {
+                        self.line(&format!("const auto {vv} = {val_s};"));
+                    }
                     let mut coll_parts = Vec::new();
                     for q in 0..p {
                         coll_parts.push(format!(
@@ -7096,7 +7927,14 @@ impl<'a> CppEmitter<'a> {
                             let p0 = items[0].patterns[0].as_u64().unwrap_or(0);
                             let v0 = mask_expr(&self.emit_expr(r0, read_scope)?, r0.width(), dst_w);
                             let v1 = mask_expr(&self.emit_expr(r1, read_scope)?, r1.width(), dst_w);
-                            self.line(&format!("{dst} = (({sc}) == {p0}ULL) ? ({v0}) : ({v1});"));
+                            if self.is_gpu() && dst_w > 64 {
+                                let ty = cpp_type(dst_w);
+                                self.line(&format!(
+                                    "{dst} = (({sc}) == {p0}ULL) ? static_cast<{ty}>({v0}) : static_cast<{ty}>({v1});"
+                                ));
+                            } else {
+                                self.line(&format!("{dst} = (({sc}) == {p0}ULL) ? ({v0}) : ({v1});"));
+                            }
                             continue;
                         }
                     }
@@ -7129,7 +7967,11 @@ impl<'a> CppEmitter<'a> {
                         // Wide (>64-bit) scrutinee: chained if/else-if comparisons.
                         self.line("{");
                         self.indent += 1;
-                        self.line(&format!("const auto _case_v = {sc};"));
+                        if self.is_gpu() {
+                            self.line(&format!("const {} _case_v = {sc};", cpp_type(sw)));
+                        } else {
+                            self.line(&format!("const auto _case_v = {sc};"));
+                        }
                         for (idx, item) in items.iter().enumerate() {
                             let conds: Vec<String> = item
                                 .patterns
@@ -7193,6 +8035,13 @@ impl<'a> CppEmitter<'a> {
                         .collect();
                     if vals.iter().all(|v| v == &vals[0]) {
                         self.line(&format!("{dst}.fill({});", vals[0]));
+                    } else if self.is_gpu() {
+                        self.line(&format!(
+                            "{dst} = std::array<{}, {}>{{{}}};",
+                            cpp_type(ua.elem_w),
+                            ua.count,
+                            vals.join(", ")
+                        ));
                     } else {
                         self.line(&format!("{dst} = {{{}}};", vals.join(", ")));
                     }
@@ -7278,7 +8127,11 @@ impl<'a> CppEmitter<'a> {
             let ei = lo / ua.elem_w;
             let fl = lo % ua.elem_w;
             if fl == 0 && width == ua.elem_w {
-                format!("{base_s}[{ei}]")
+                if self.is_gpu() && ua.elem_w > 64 {
+                    format!("static_cast<{}>({base_s}[{ei}])", cpp_type(ua.elem_w))
+                } else {
+                    format!("{base_s}[{ei}]")
+                }
             } else {
                 format!(
                     "neo_sim::slice<{}, {}, {fl}>({base_s}[{ei}])",
@@ -7301,8 +8154,9 @@ impl<'a> CppEmitter<'a> {
                 } else {
                     let fs = self.flat.signal(sig);
                     match fs.kind {
-                        SignalKind::PortInput | SignalKind::PortOutput => cpp_ident(&fs.name),
-                        SignalKind::Reg => format!("r_{}", self.sig_names[sig.0 as usize]),
+                        SignalKind::PortInput => self.port_input_expr(sig),
+                        SignalKind::PortOutput => self.port_output_expr(sig),
+                        SignalKind::Reg => self.reg_read_expr(sig),
                         SignalKind::Wire => format!("w_{}", self.sig_names[sig.0 as usize]),
                     }
                 }
@@ -7318,15 +8172,21 @@ impl<'a> CppEmitter<'a> {
                     if let Some(ring_expr) = ring_elem_overrides.get(&island_id) {
                         return format!("{ring_expr}.o{slot}");
                     }
+                    if self.is_gpu() {
+                        return format!(
+                            "_tile->pipe_ring_{island_id}.get_o{slot}(_tile->pipe_head_{island_id}.v[_lane], _lane)"
+                        );
+                    }
                     return format!("pipe_ring_{island_id}[pipe_head_{island_id}].o{slot}");
                 }
                 let fs = self.flat.signal(sig);
                 match fs.kind {
-                    SignalKind::PortInput | SignalKind::PortOutput => cpp_ident(&fs.name),
-                    SignalKind::Reg => format!("r_{}", self.sig_names[sig.0 as usize]),
+                    SignalKind::PortInput => self.port_input_expr(sig),
+                    SignalKind::PortOutput => self.port_output_expr(sig),
+                    SignalKind::Reg => self.reg_read_expr(sig),
                     SignalKind::Wire => {
                         if self.cached_state_wire_set.contains(&sig) {
-                            format!("c_{}", self.sig_names[sig.0 as usize])
+                            self.cached_wire_read_expr(sig)
                         } else {
                             format!("w_{}", self.sig_names[sig.0 as usize])
                         }
@@ -7459,7 +8319,11 @@ impl<'a> CppEmitter<'a> {
                         let ei = *lo / ua.elem_w;
                         let fl = *lo % ua.elem_w;
                         return Ok(if fl == 0 && sw == ua.elem_w {
-                            format!("{base_s}[{ei}]")
+                            if self.is_gpu() && ua.elem_w > 64 {
+                                format!("static_cast<{}>({base_s}[{ei}])", cpp_type(ua.elem_w))
+                            } else {
+                                format!("{base_s}[{ei}]")
+                            }
                         } else {
                             format!(
                                 "neo_sim::slice<{}, {}, {fl}>({base_s}[{ei}])",
@@ -8049,6 +8913,247 @@ fn compute_span_lcp<'a>(
     }
 }
 
+impl<'a> CppEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn plan_gpu_wide_wire_aliases(
+        &self,
+        item_nodes: &[Option<CombNode>],
+        item_extra_writes: &HashMap<usize, Vec<FlatSigId>>,
+        guards_per_pos: &[&[FlatSigId]],
+        case_children: &HashMap<CombNode, Vec<CombNode>>,
+        sig_positions: &HashMap<FlatSigId, Vec<usize>>,
+        depth0_set: &HashSet<FlatSigId>,
+        excluded_sigs: &HashSet<FlatSigId>,
+        allow_cached_local: bool,
+        base_overrides: &HashMap<FlatSigId, String>,
+        allow_port_input: bool,
+    ) -> GpuAliasPlan {
+        let mut node_write_counts: HashMap<FlatSigId, usize> = HashMap::new();
+        let mut seen_nodes = HashSet::new();
+        let mut stack: Vec<CombNode> = item_nodes.iter().filter_map(|n| *n).collect();
+        while let Some(cur) = stack.pop() {
+            if !seen_nodes.insert(cur) {
+                continue;
+            }
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cur, self.flat, &mut ws);
+            ws.sort();
+            ws.dedup();
+            for s in ws {
+                *node_write_counts.entry(s).or_insert(0) += 1;
+            }
+            if let Some(children) = case_children.get(&cur) {
+                stack.extend(children.iter().copied());
+            }
+        }
+        for ws in item_extra_writes.values() {
+            for &s in ws {
+                *node_write_counts.entry(s).or_insert(0) += 1;
+            }
+        }
+
+        let first_access = build_first_access_map(sig_positions, guards_per_pos);
+        let mut plan = GpuAliasPlan::default();
+        let mut single_written_before: HashSet<FlatSigId> = HashSet::new();
+        for (pos, &maybe_node) in item_nodes.iter().enumerate() {
+            let mut aliased = false;
+            if let Some(cnode) = maybe_node
+                && guards_per_pos[pos].is_empty()
+                && !case_children.contains_key(&cnode)
+                && let CombNode::Assign(ai) = cnode
+            {
+                let a = &self.flat.assigns[ai];
+                if matches!(a.lhs, LValue::Whole { .. })
+                    && let Expr::Signal { id: src_id, .. } = &a.rhs
+                {
+                    let dst = FlatSigId(a.lhs.signal().0);
+                    let src = FlatSigId(src_id.0);
+                    let dfs = self.flat.signal(dst);
+                    let sfs = self.flat.signal(src);
+                    if dst != src
+                        && dfs.kind == SignalKind::Wire
+                        && dfs.width > 64
+                        && sfs.width == dfs.width
+                        && !self.cached_state_wire_set.contains(&dst)
+                        && !excluded_sigs.contains(&dst)
+                        && !base_overrides.contains_key(&dst)
+                        && !self.unpacked_arrays.contains_key(&dst)
+                        && !self.unpacked_arrays.contains_key(&src)
+                        && node_write_counts.get(&dst).copied().unwrap_or(0) == 1
+                        && first_access.get(&dst) == Some(&pos)
+                    {
+                        let resolved: Option<(String, Option<FlatSigId>)> =
+                            if let Some(ex) = plan.alias_exprs.get(&src) {
+                                Some((ex.clone(), plan.alias_src_sig.get(&src).copied()))
+                            } else if let Some(b) = base_overrides.get(&src) {
+                                Some((b.clone(), None))
+                            } else if allow_port_input
+                                && sfs.kind == SignalKind::PortInput
+                                && !self.reset_port_sigs.contains(&src)
+                            {
+                                Some((self.port_input_expr(src), None))
+                            } else if sfs.kind == SignalKind::Wire
+                                && !excluded_sigs.contains(&src)
+                                && single_written_before.contains(&src)
+                                && node_write_counts.get(&src).copied().unwrap_or(0) == 1
+                            {
+                                if !self.cached_state_wire_set.contains(&src)
+                                    && depth0_set.contains(&src)
+                                {
+                                    Some((format!("w_{}", self.sig_names[src.0 as usize]), Some(src)))
+                                } else if allow_cached_local
+                                    && self.cached_state_wire_set.contains(&src)
+                                {
+                                    Some((format!("c_{}", self.sig_names[src.0 as usize]), None))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some((ex, root_w)) = resolved {
+                            plan.alias_nodes.insert(cnode);
+                            plan.alias_exprs.insert(dst, ex);
+                            if let Some(rw) = root_w {
+                                plan.alias_src_sig.insert(dst, rw);
+                            }
+                            aliased = true;
+                        }
+                    }
+                }
+            }
+            if !aliased
+                && let Some(cnode) = maybe_node
+                && !case_children.contains_key(&cnode)
+            {
+                let mut ws = Vec::new();
+                collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+                for w in ws {
+                    single_written_before.insert(w);
+                }
+            }
+        }
+        plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_gpu_deferred_depth0(
+        &self,
+        sig_positions: &HashMap<FlatSigId, Vec<usize>>,
+        guards_per_pos: &[&[FlatSigId]],
+        depth0_wires: &[FlatSigId],
+        node_at_pos: impl Fn(usize) -> Option<CombNode>,
+        case_children: &HashMap<CombNode, Vec<CombNode>>,
+        alias_nodes: &HashSet<CombNode>,
+        dst_map: &HashMap<FlatSigId, String>,
+    ) -> GpuDeferredDeclPlan {
+        let first_access = build_first_access_map(sig_positions, guards_per_pos);
+        let mut plan = GpuDeferredDeclPlan::default();
+        for &sig in depth0_wires {
+            let Some(&first_pos) = first_access.get(&sig) else {
+                plan.top_decls.push(sig);
+                continue;
+            };
+            let decl_pos = if guards_per_pos[first_pos].is_empty() {
+                first_pos
+            } else {
+                find_open_pos(first_pos, &guards_per_pos[first_pos][..1], guards_per_pos)
+            };
+            let expected_name = format!("w_{}", self.sig_names[sig.0 as usize]);
+            let can_inline = decl_pos == first_pos
+                && guards_per_pos[first_pos].is_empty()
+                && !plan.inline_init_pos.contains_key(&first_pos)
+                && !self.unpacked_arrays.contains_key(&sig)
+                && dst_map.get(&sig).is_some_and(|d| d == &expected_name)
+                && node_at_pos(first_pos).is_some_and(|cnode| {
+                    if case_children.contains_key(&cnode) || alias_nodes.contains(&cnode) {
+                        return false;
+                    }
+                    let CombNode::Assign(ai) = cnode else {
+                        return false;
+                    };
+                    let a = &self.flat.assigns[ai];
+                    if FlatSigId(a.lhs.signal().0) != sig {
+                        return false;
+                    }
+                    let whole = match a.lhs {
+                        LValue::Whole { .. } => true,
+                        LValue::Slice { lo: 0, width, .. } => {
+                            width == self.flat.signal(sig).width
+                        }
+                        LValue::Slice { .. } => false,
+                    };
+                    if !whole {
+                        return false;
+                    }
+                    let mut rhs_reads = HashSet::new();
+                    collect_expr_sigs(&a.rhs, &mut rhs_reads);
+                    !rhs_reads.contains(&sig)
+                });
+            if can_inline {
+                plan.inline_init_pos.insert(first_pos, sig);
+            } else {
+                plan.deferred_decls.entry(decl_pos).or_default().push(sig);
+            }
+        }
+        plan
+    }
+
+    fn emit_inline_gpu_whole_assign(
+        &mut self,
+        sig: FlatSigId,
+        cnode: CombNode,
+        scope: &ReadScope<'_>,
+        dst_map: &HashMap<FlatSigId, String>,
+    ) -> Result<(), SimError> {
+        let CombNode::Assign(ai) = cnode else {
+            return Err(SimError::new("inline GPU init requires CombNode::Assign"));
+        };
+        let a = &self.flat.assigns[ai];
+        let dst_w = self.flat.signal(sig).width;
+        let dst = &dst_map[&sig];
+        let rhs_s = self.emit_expr(&a.rhs, scope)?;
+        let val = mask_expr(&rhs_s, a.rhs.width(), dst_w);
+        self.line(&format!("{} {dst} = {val};", cpp_type(dst_w)));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct GpuAliasPlan {
+    alias_nodes: HashSet<CombNode>,
+    alias_exprs: HashMap<FlatSigId, String>,
+    alias_src_sig: HashMap<FlatSigId, FlatSigId>,
+}
+
+#[derive(Default)]
+struct GpuDeferredDeclPlan {
+    top_decls: Vec<FlatSigId>,
+    deferred_decls: HashMap<usize, Vec<FlatSigId>>,
+    inline_init_pos: HashMap<usize, FlatSigId>,
+}
+
+fn build_first_access_map(
+    sig_positions: &HashMap<FlatSigId, Vec<usize>>,
+    guards_per_pos: &[&[FlatSigId]],
+) -> HashMap<FlatSigId, usize> {
+    let mut first_access: HashMap<FlatSigId, usize> = HashMap::new();
+    for (&sig, positions) in sig_positions {
+        if let Some(&min_p) = positions.iter().min() {
+            first_access.insert(sig, min_p);
+        }
+    }
+    for (pos, gs) in guards_per_pos.iter().enumerate() {
+        for &g in *gs {
+            first_access
+                .entry(g)
+                .and_modify(|cur| *cur = (*cur).min(pos))
+                .or_insert(pos);
+        }
+    }
+    first_access
+}
+
 fn find_open_pos(
     first_pos: usize,
     span_lcp: &[FlatSigId],
@@ -8117,7 +9222,7 @@ fn extract_const_slice(c: &BitConst, lo: u32, width: u32) -> BitConst {
     BitConst { width, bits }
 }
 
-fn emit_const(c: &BitConst) -> String {
+pub(crate) fn emit_const(c: &BitConst) -> String {
     let w = c.width;
     if w == 0 {
         return "uint8_t(0)".to_string();

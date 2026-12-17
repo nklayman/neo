@@ -1097,3 +1097,59 @@ fn sim_cache_concurrent_compile_and_install_error() {
         "leftover temp compiler artifacts after failed install: {fail_leftovers:?}"
     );
 }
+
+#[test]
+fn build_sim_gpu_writes_gpu_hpp_and_validates_flags() {
+    let tmp = TempDir::new("build_sim_gpu");
+    let src = tmp.write_file(
+        "pipe.neo",
+        "@top module GpuPipe(t: Timing) {\n  input a(t): Int(16);\n  output reg y(t+2): Int(16);\n} {\n  reg s0(t+1): Int(16);\n  seq t.clock {\n    s0 = a + 1#16;\n    y = s0 ^ 0x55#16;\n  }\n}\n",
+    );
+    let out_dir = tmp.path().join("out/");
+    let (status, _, err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim-gpu",
+        src.to_str().unwrap(),
+        "--out",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 0, "stderr: {err}");
+    let gpu_hpp = out_dir.join("GpuPipe.gpu.hpp");
+    assert!(gpu_hpp.is_file(), "expected {}", gpu_hpp.display());
+    let contents = std::fs::read_to_string(&gpu_hpp).unwrap();
+    assert!(contents.contains("struct GpuPipeGpuSimWarpTile"));
+    assert!(contents.contains("neo_gpu_step_t_clk"));
+    assert!(contents.contains("NEO_GPU_HOST_DRIVER"));
+    assert!(contents.contains("fuse_pipelines: true"));
+
+    let no_fuse_out = tmp.path().join("GpuPipe.nofuse.gpu.hpp");
+    let (nf_status, _, nf_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim-gpu",
+        "--sim-no-fuse",
+        src.to_str().unwrap(),
+        "--out",
+        no_fuse_out.to_str().unwrap(),
+    ]);
+    assert_eq!(nf_status, 0, "stderr: {nf_err}");
+    let nf_contents = std::fs::read_to_string(&no_fuse_out).unwrap();
+    assert!(nf_contents.contains("fuse_pipelines: false"));
+
+    let (bad_status, _, bad_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim-gpu",
+        "--sim-trace",
+        src.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_status, 1);
+    assert!(
+        bad_err.contains("`--sim-trace` is not supported with `--format sim-gpu`"),
+        "stderr: {bad_err}"
+    );
+}

@@ -11,6 +11,7 @@ pub(crate) mod comb_opt;
 mod delay;
 pub mod emit;
 pub mod flatten;
+pub mod gpu;
 pub mod interactive;
 pub(crate) mod patterns;
 pub mod rust_bindgen;
@@ -26,6 +27,7 @@ pub use analysis::{
 };
 pub use emit::SimOptions;
 pub use flatten::{ClockId, FlatDesign, FlatScope, FlatScopeSignal, FlatSigId, FlatTiming};
+pub use gpu::{GpuSimOptions, GpuSimReport, emit_gpu_sim, emit_gpu_sim_with_report};
 pub use interactive::emit_interactive_cpp;
 pub use rust_bindgen::{RustBindgenOptions, RustBindings, emit_rust_bindings};
 pub use trace::{

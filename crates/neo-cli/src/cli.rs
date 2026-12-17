@@ -10,8 +10,8 @@ use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
 use neo_sim::{
-    RustBindgenOptions, SimOptions, emit_interactive_cpp, emit_rust_bindings, emit_sim,
-    format_neowave_table, neowave_to_vcd,
+    GpuSimOptions, RustBindgenOptions, SimOptions, emit_gpu_sim, emit_interactive_cpp,
+    emit_rust_bindings, emit_sim, format_neowave_table, neowave_to_vcd,
 };
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
 use neo_workspace::{
@@ -87,6 +87,8 @@ pub enum BuildFormat {
     Firrtl,
     Dyno,
     Sim,
+    #[value(name = "sim-gpu")]
+    SimGpu,
     #[value(name = "rust-test")]
     RustTest,
     Ir,
@@ -102,6 +104,7 @@ impl BuildFormat {
             BuildFormat::Firrtl => "fir",
             BuildFormat::Dyno => "dyno",
             BuildFormat::Sim => "sim.hpp",
+            BuildFormat::SimGpu => "gpu.hpp",
             BuildFormat::RustTest => "sim.rs",
             BuildFormat::Ir => "neo.ir.json",
             BuildFormat::Layout => "layout.json",
@@ -192,7 +195,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub split_files: bool,
 
-    /// Disable pipeline stage fusion when emitting `--format sim` (reference mode).
+    /// Disable pipeline stage fusion when emitting `--format sim` or `--format sim-gpu` (reference mode).
     #[arg(long)]
     pub sim_no_fuse: bool,
 
@@ -709,6 +712,13 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
             return 1;
         }
     }
+    if args.sim_trace && args.format == BuildFormat::SimGpu {
+        let _ = writeln!(
+            stderr,
+            "error: `--sim-trace` is not supported with `--format sim-gpu`"
+        );
+        return 1;
+    }
 
     let cfg = FrontendConfig {
         path: &args.path,
@@ -789,6 +799,19 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
             },
         ) {
             Ok(cpp) => cpp,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        },
+        BuildFormat::SimGpu => match emit_gpu_sim(
+            &design,
+            &GpuSimOptions {
+                fuse_pipelines: !args.sim_no_fuse,
+                ..GpuSimOptions::default()
+            },
+        ) {
+            Ok(hpp) => hpp,
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");
                 return 1;
