@@ -45,7 +45,7 @@ Build time covers Neo code generation through linking each executable, with one 
 
 #### Reference measurements
 
-Measured on an Intel Core i9-13900 (Linux WSL2, pinned to one core with `taskset -c 2`), Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating-order trials × 64 replays per depth.
+Measured on 1 P-core of an Intel Core i9-13900 (Linux WSL2, pinned with `taskset -c 2`), Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating-order trials × 64 replays per depth.
 
 **GCC 13.3.0 (`c++`)**
 

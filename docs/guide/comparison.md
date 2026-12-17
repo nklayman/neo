@@ -53,7 +53,7 @@ In Neo, a [`union`](/guide/unions) keeps its tag and payload together in one typ
 
 ### Native simulation and typed Rust tests
 
-SystemVerilog, Chisel, SpinalHDL, and Filament hand the design to an external simulator, usually Verilator, and ROHD's built-in simulator runs as Dart. Neo compiles hardware [directly to standalone C++20 headers](/guide/simulation-and-testing) (`neo-sim`) that preserve clock domains, reset policies, gated clocks, array layouts, and `SingleCycle` pipeline structure. In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), `neo-sim` ran **10–49 times as many cycles per second** as Verilator. You can watch the two simulators run side by side in the [live RV32IM Doom demo](/doom). For multi-instance swarms and batched feed-forward pipelines, `--format sim-gpu` compiles the same RTL directly to NVIDIA PTX GPU kernels without the CUDA Toolkit.
+SystemVerilog, Chisel, SpinalHDL, and Filament hand the design to an external simulator, usually Verilator, and ROHD's built-in simulator runs as Dart. Neo compiles hardware [directly to standalone C++20 headers](/guide/simulation-and-testing) (`neo-sim`) that preserve clock domains, reset policies, gated clocks, array layouts, and `SingleCycle` pipeline structure. In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), `neo-sim` runs up to **48× faster** than Verilator on single-instance CPUs (**15×** on a 16-stage CORDIC pipeline) and up to **180× faster** than 8 P-core Verilator on parallel multi-instance CPU workloads on the GPU (over **830×** on exhaustive GPU pipeline sweeps). You can watch the two simulators run side by side in the [live RV32IM Doom demo](/doom).
 
 The tooling around it stays typed as well:
 

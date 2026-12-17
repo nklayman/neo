@@ -14,12 +14,13 @@ GPU acceleration in `neo-sim` therefore targets the two regimes where Neo design
 1. **Multi-Instance SIMT Swarm Simulation (`StandardLoop` / custom megakernels):** Running hundreds to tens of thousands of independent DUT instances in parallel, one instance per CUDA thread, organized into 32-lane warp tiles (`AoSoA-32`). Use cases include constrained-random verification with diverse seeds, software test suites across many ELF binaries or initial register states, fault injection, and design-space sweeps.
 2. **Time-Parallel `OpenLoopVectorized` Batch Simulation:** For designs whose single clock domain has zero cross-cycle feedback outside structural feed-forward pipelines (`PipelineIsland`s), inputs at cycle `t` can be mapped in parallel across `N` GPU threads in three race-free kernel phases (`drain`, `map`, `refill`).
 
-On single-instance latency (`N=32`, 1 warp), an RTX 5080 reaches `0.34 Mcyc/s` on `BoomCached` vs `0.80 Mcyc/s` on 1 CPU core (`2.4x` slower per single core, because GPU clock speed and per-thread `local_bytes` spill latency dominate at low warp occupancy). Once enough instances populate the 84 SMs (`N=10,752` on `BoomCached`, `N=8,192` on `BoomSoc`, `N=65,536` on `processor`), aggregate GPU throughput reaches:
-- **`DeepPipe16` (`OpenLoopVectorized`, `N=16,777,216`):** `49,912.88 Mcyc/s` device-resident (`798.6 GB/s`, `97.0x` over CPU) and `962.05 Mcyc/s` end-to-end over PCIe (`1.9x`).
-- **`WidePipe16` (256-bit, `OpenLoopVectorized`, `N=1,048,576`):** `8,484.52 Mcyc/s` device-resident (`814.5 GB/s`, `84.7x` over CPU) and `151.13 Mcyc/s` end-to-end (`1.5x`).
-- **`examples/advanced/processor` (`N=65,536`):** `6,785.14 Mcyc/s` (`80.0x` over 1c CPU, `13.5x` over 24c CPU).
-- **`BoomCached` (`N=10,752`, lockstep):** `55.55 Mcyc/s` (`185x` over Verilator 5.020 1c, `69.4x` over `neo-sim` 1c, `6.9x` over 16c CPU). Under 32-way warp divergence (distinct instruction/latency per lane), throughput is `26.94 Mcyc/s` (`N=10,752`).
-- **`BoomSoc` (`N=8,192`, lockstep):** `36.68 Mcyc/s` on `cache_branch_short` (`4.2x` over 24c CPU, `53.9x` over 1c CPU) and `48.85 Mcyc/s` on `soc_io_short` (`6.8x` over 24c CPU, `64.3x` over 1c CPU; divergent `N=5,376` sustains `41.62 Mcyc/s`, 95.4% of lockstep).
+On single-instance latency (`N=32`, 1 warp), an RTX 5080 reaches `0.34 Mcyc/s` on `BoomCached` vs `0.78 Mcyc/s` on 1 CPU P-core (`0.38 Mcyc/s` on 1 P-core Verilator; `2.3x` slower than 1 P-core `neo-sim` CPU, because GPU clock speed and per-thread `local_bytes` spill latency dominate at low warp occupancy). Once enough instances populate the 84 SMs (`N=10,752` on `BoomCached`, `N=8,192` on `BoomSoc`, `N=65,536` on `processor`), aggregate GPU throughput compared against 8 P-core Verilator 5.020 and 8 P-core `neo-sim` CPU (`clang++-22`) reaches:
+- **`examples/advanced/cordic` (`Cordic16`, exhaustive `2^31`-angle sweep, `N=65,536` x `32,768`):** `141,376.17 Mcyc/s` end-to-end over PCIe (`15.19 ms`, `832.6x` over 8 P-core Verilator, `57.0x` over 8 P-core CPU, `336.6x` over 1 P-core CPU; verified to `1.76e-5` max error and bit-for-bit against Verilator).
+- **`DeepPipe16` (`OpenLoopVectorized`, `N=16,777,216`):** `50,012.42 Mcyc/s` device-resident (`800.2 GB/s`, `313.1x` over 8 P-core Verilator, `15.6x` over 8 P-core CPU, `99.1x` over 1 P-core CPU) and `900.12 Mcyc/s` end-to-end over PCIe (`5.6x` over 8 P-core Verilator).
+- **`WidePipe16` (256-bit, `OpenLoopVectorized`, `N=1,048,576`):** `7,661.17 Mcyc/s` device-resident (`735.5 GB/s`, `53.9x` over 8 P-core Verilator, `19.3x` over 8 P-core CPU, `89.8x` over 1 P-core CPU) and `134.18 Mcyc/s` end-to-end (`0.9x` vs 8 P-core Verilator; at `N=4,194,304`, `8,682.65 Mcyc/s` dev / `157.40 Mcyc/s` e2e = `72.3x` / `1.3x` vs 8 P-core Verilator).
+- **`examples/advanced/processor` (`N=65,536`):** `6,673.95 Mcyc/s` (`180.9x` over 8 P-core Verilator, `12.2x` over 8 P-core CPU, `78.9x` over 1 P-core CPU).
+- **`BoomCached` (`N=10,752`, lockstep):** `55.89 Mcyc/s` (`27.4x` over 8 P-core Verilator, `13.6x` over 8 P-core `neo-sim` CPU, `71.7x` over 1 P-core CPU). Under 32-way warp divergence (distinct instruction/latency per lane), throughput is `27.16 Mcyc/s` (`N=10,752`, `13.3x` over 8 P-core Verilator, `6.6x` over 8 P-core CPU).
+- **`BoomSoc` (`N=8,192`, lockstep):** `36.68 Mcyc/s` on `cache_branch_short` (`23.4x` over 8 P-core Verilator, `8.9x` over 8 P-core CPU, `53.9x` over 1 P-core CPU) and `49.78 Mcyc/s` on `soc_io_short` (`26.8x` over 8 P-core Verilator, `13.2x` over 8 P-core CPU, `61.5x` over 1 P-core CPU; divergent `N=5,376` sustains `45.42 Mcyc/s`, 94.3% of lockstep).
 
 ## 2. Architecture (`crates/neo-sim/src/gpu.rs`, `emit.rs`, `lib.rs`)
 
@@ -51,7 +52,7 @@ Note a key ABI rule: because `<Top>.sim.hpp` (CPU) uses 64-bit `BitVec` limbs an
 
 ### 2.4 Built-In Kernels and Custom Testbench Megakernels
 
-Each `.gpu.hpp` emits built-in `extern "C" NEO_GPU_KERNEL` entry points guarded by `#ifndef NEO_GPU_NO_DEFAULT_KERNELS`:
+Each `.gpu.hpp` emits built-in `extern "C" NEO_GPU_KERNEL` entry points wrapped in `#if defined(__NVPTX__) || defined(__CUDACC__)` (so host translation units defining `NEO_GPU_HOST_DRIVER` skip compiling device kernels to x86-64) and guarded by `#ifndef NEO_GPU_NO_DEFAULT_KERNELS`:
 - `neo_gpu_layout`: reports `sizeof(WarpTile)`, field counts, and instance sizing.
 - `neo_gpu_init`, `neo_gpu_eval_comb`, `neo_gpu_async_reset_<clk>`, `neo_gpu_reset_<clk>`.
 - **`neo_gpu_step_<clk>`:** Uses a unified `uint32_t io_mode` parameter dispatching `io_mode == 0` (no inputs/outputs), `1` (inputs only), `2` (outputs per cycle), and `3` (both inputs and outputs) around a single inlined `run_<clk>` loop. This prevents instantiating multiple copies of the full state-machine body in PTX.
@@ -150,16 +151,31 @@ Key takeaways from the ablations:
 
 ## 5. Final Benchmark Results (RTX 5080 vs CPU vs Verilator)
 
-Measured with `cargo run --release -p neo-sim --example bench_gpu` (`sm_120`, RTX 5080, `clang-22`). CPU runs were compiled with `clang++-22 -O3 -std=c++20`.
+Measured with `cargo run --release -p neo-sim --example bench_gpu` (`sm_120`, RTX 5080, `clang-22`). Both `neo-sim` CPU and Verilator 5.020 runs were compiled with `clang++-22 -O3 -std=c++20 -march=native -DNDEBUG` and measured on 1 core and across 8 parallel single-threaded instances on the 8 P-cores of an Intel Core i9-13900 (excluding E-cores).
 
 ### 5.1 `OpenLoopVectorized` Time-Parallel Pipelines
 
-| Benchmark | Batched Cycles `N` | CPU `neo-sim` | GPU Device-Resident | GPU Bandwidth | Dev Speedup | GPU End-to-End (H2D+D2H) | E2E Speedup |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `DeepPipe16` | `1,048,576` | `539.99 Mcyc/s` | `30,713.10 Mcyc/s` | `491.4 GB/s` | `56.9x` | `1,017.72 Mcyc/s` | `1.9x` |
-| `DeepPipe16` | `16,777,216` | `514.49 Mcyc/s` | `49,912.88 Mcyc/s` | `798.6 GB/s` | `97.0x` | `962.05 Mcyc/s` | `1.9x` |
-| `WidePipe16` (256-bit) | `1,048,576` | `100.17 Mcyc/s` | `8,484.52 Mcyc/s` | `814.5 GB/s` | `84.7x` | `151.13 Mcyc/s` | `1.5x` |
-| `WidePipe16` (256-bit) | `4,194,304` | `100.20 Mcyc/s` | `7,573.13 Mcyc/s` | `727.0 GB/s` | `75.6x` | `159.21 Mcyc/s` | `1.6x` |
+`examples/advanced/cordic` (`Cordic16`, 16-stage Q2.30 circular CORDIC `sin`/`cos`) sweeps all `2^31` (`2,147,483,648`) fixed-point angles in `[-pi/2, pi/2)` across `N` independent angle streams (`32,768` angles/stream) and reduces per-stream checksums on-device (verified to `1.760e-5` max error and bit-for-bit against Verilator). GPU stats: `compile=0.248s`, `jit=0.095s`, `regs=18`, `local=0`, `max_blks_128=12`.
+
+| Engine / Config | Workload / Streams `N` | Throughput (`Mcyc/s`) | GPU E2E Time |
+| :--- | :--- | :--- | :--- |
+| Verilator 5.020 (1 P-core) | Single batch (`1,048,576`) | `28.55` | - |
+| CPU 1 P-core `neo-sim` | Single batch (`1,048,576`) | `420.07` (`14.7x`) | - |
+| Verilator 5.020 (8 P-cores) | `N=256` (`8.39M`) | `169.80` | - |
+| CPU 8 P-cores `neo-sim` | `N=1,024` (`33.55M`) | `2,480.14` (`14.6x`) | - |
+| GPU (end-to-end) | `N=256` (`8.39M`) | `1,904.64` | `4.404 ms` |
+| GPU (end-to-end) | `N=4,096` (`134.22M`) | `30,557.19` | `4.392 ms` |
+| GPU (end-to-end) | `N=16,384` (`536.87M`) | `101,078.85` | `5.311 ms` |
+| GPU (end-to-end) | `N=65,536` (`2,147.48M`, all `2^31` angles) | **`141,376.17`** (`832.6x` vs V8c, `57.0x` vs CPU8c) | `15.190 ms` |
+
+For synthetic device-resident SoA streaming baselines, CPU and Verilator 8 P-core baselines split the stream across 8 overlapped chunks (16 warmup cycles for `DeepPipe16` and `WidePipe16`).
+
+| Benchmark | Batched Cycles `N` | Verilator (1c / 8 P-cores) | CPU `neo-sim` (1c / 8 P-cores) | GPU Device-Resident | GPU Bandwidth | Dev vs V8c / CPU8c | GPU End-to-End (H2D+D2H) | E2E vs V8c |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `DeepPipe16` | `1,048,576` | `29.46` / `186.02 Mcyc/s` | `534.55` / `1,735.76 Mcyc/s` | `28,306.23 Mcyc/s` | `452.9 GB/s` | `152.2x` / `16.3x` | `963.00 Mcyc/s` | `5.2x` |
+| `DeepPipe16` | `16,777,216` | `24.56` / `159.73 Mcyc/s` | `504.54` / `3,212.47 Mcyc/s` | `50,012.42 Mcyc/s` | `800.2 GB/s` | `313.1x` / `15.6x` | `900.12 Mcyc/s` | `5.6x` |
+| `WidePipe16` (256-bit) | `1,048,576` | `23.21` / `142.23 Mcyc/s` | `85.31` / `396.25 Mcyc/s` | `7,661.17 Mcyc/s` | `735.5 GB/s` | `53.9x` / `19.3x` | `134.18 Mcyc/s` | `0.9x` |
+| `WidePipe16` (256-bit) | `4,194,304` | `19.78` / `120.03 Mcyc/s` | `93.55` / `552.46 Mcyc/s` | `8,682.65 Mcyc/s` | `833.5 GB/s` | `72.3x` / `15.7x` | `157.40 Mcyc/s` | `1.3x` |
 
 ### 5.2 Multi-Instance CPU (`examples/advanced/processor`, 2,000 cycles/instance)
 
@@ -167,54 +183,69 @@ GPU stats: `compile=0.17s`, `jit=0.00s`, `tile=16,384 B` (`0.50 KiB/inst`), `reg
 
 | Engine / Config | Instances `N` | Throughput (`Mcyc/s`) | GPU Kernel Time |
 | :--- | :--- | :--- | :--- |
-| CPU 1-thread `neo-sim` | `64` | `84.88` | - |
-| CPU 16-thread `neo-sim` | `512` | `457.81` | - |
-| CPU 24-thread `neo-sim` | `512` | `504.31` | - |
-| GPU | `32` | `14.61` | `4.379 ms` |
-| GPU | `256` | `115.55` | `4.431 ms` |
-| GPU | `1,024` | `462.18` | `4.431 ms` |
-| GPU | `4,096` | `1,841.96` | `4.447 ms` |
-| GPU | `16,384` | `5,173.60` | `6.334 ms` |
-| GPU | `65,536` | **`6,785.14`** | `19.318 ms` |
+| Verilator 5.020 (1-thread) | `64` | `7.08` | - |
+| Verilator 5.020 (8 P-cores) | `512` | `36.90` | - |
+| CPU 1-thread `neo-sim` | `64` | `84.60` | - |
+| CPU 8 P-cores `neo-sim` | `512` | `544.95` | - |
+| GPU | `32` | `14.71` | `4.352 ms` |
+| GPU | `256` | `116.42` | `4.398 ms` |
+| GPU | `1,024` | `463.00` | `4.423 ms` |
+| GPU | `4,096` | `1,855.32` | `4.415 ms` |
+| GPU | `16,384` | `5,173.33` | `6.334 ms` |
+| GPU | `65,536` | **`6,673.95`** | `19.639 ms` |
 
-Peak GPU speedup on `processor`: `80.0x` vs 1-thread CPU, `13.5x` vs 24-thread CPU.
+Peak GPU speedup on `processor`: `180.9x` vs 8 P-core Verilator, `12.2x` vs 8 P-core `neo-sim` CPU (`78.9x` vs 1 P-core `neo-sim` CPU).
 
 ### 5.3 `BoomCached` (`cache_branch_short`: 98,734 cycles, 52,216 retired)
 
-GPU stats: `compile=16.16s`, `jit=8.59s`, `ptx=2.54 MiB`, `tile=2,469,504 B` (`75.36 KiB/inst`), `regs=255`, `local=5,888 B`, `blks128=2`, `blks64=4`.
+GPU stats: `compile=17.17s`, `jit=0.01s` (driver-cached; cold `8.59s`), `ptx=2.54 MiB`, `tile=2,469,504 B` (`75.36 KiB/inst`), `regs=255`, `local=5,888 B`, `blks128=2`, `blks64=4`.
 
-| Engine / Mode | Instances `N` | Throughput (`Mcyc/s`) | Elapsed Time | Speedup vs Verilator 1c | Speedup vs CPU 1c |
+| Engine / Mode | Instances `N` | Throughput (`Mcyc/s`) | Elapsed Time | vs Verilator (8 P-cores) | vs CPU `neo-sim` (8 P-cores) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Verilator 5.020 (1c) | `1` | `0.30` | `327.3 ms` | `1.0x` | `0.38x` |
-| CPU `neo-sim` (1c) | `1` | `0.80` | `123.8 ms` | `2.7x` | `1.0x` |
-| CPU `neo-sim` (16c) | `16` | `8.05` | - | `26.8x` | `10.1x` |
-| CPU `neo-sim` (32c) | `32` | `8.22` (up to `11.99` in isolated ablate run) | - | `27.4x` | `10.3x` |
-| GPU (lockstep) | `32` | `0.34` | `9.284s` | `1.1x` | `0.43x` |
-| GPU (lockstep) | `256` | `2.25` | `11.228s` | `7.5x` | `2.8x` |
-| GPU (lockstep) | `1,024` | `8.99` | `11.243s` | `30.0x` | `11.2x` |
-| GPU (lockstep) | `2,688` | `23.49` | `11.296s` | `78.3x` | `29.4x` |
-| GPU (divergent, 32-way) | `2,688` | `13.20` | `22.601s` | `44.0x` | `16.5x` |
-| GPU (lockstep) | `5,376` | `42.20` | `12.579s` | `140.7x` | `52.8x` |
-| GPU (lockstep) | **`10,752`** | **`55.55`** | `19.112s` | **`185.2x`** | **`69.4x`** |
-| GPU (divergent, 32-way) | `10,752` | `26.94` | `44.324s` | `89.8x` | `33.7x` |
-| GPU (lockstep) | `21,504` | `52.89` | `40.142s` | `176.3x` | `66.1x` |
-| GPU (divergent, 32-way) | `21,504` | `24.10` | `99.114s` | `80.3x` | `30.1x` |
-| GPU (lockstep) | `43,008` | `53.16` | `79.882s` | `177.2x` | `66.5x` |
+| Verilator 5.020 (1c) | `1` | `0.38` | `261.8 ms` | `0.2x` | `0.09x` |
+| Verilator 5.020 (8 P-cores) | `16` | `2.04` | - | `1.0x` | `0.50x` |
+| CPU `neo-sim` (1c) | `1` | `0.78` | `127.2 ms` | `0.4x` | `0.19x` |
+| CPU `neo-sim` (8 P-cores) | `16` | `4.10` | - | `2.0x` | `1.0x` |
+| GPU (lockstep) | `32` | `0.34` | `9.252s` | `0.2x` | `0.08x` |
+| GPU (lockstep) | `256` | `2.26` | `11.204s` | `1.1x` | `0.55x` |
+| GPU (lockstep) | `1,024` | `9.00` | `11.231s` | `4.4x` | `2.2x` |
+| GPU (lockstep) | `2,688` | `23.46` | `11.313s` | `11.5x` | `5.7x` |
+| GPU (divergent, 32-way) | `2,688` | `12.95` | `23.034s` | `6.3x` | `3.2x` |
+| GPU (lockstep) | `5,376` | `43.95` | `12.076s` | `21.5x` | `10.7x` |
+| GPU (lockstep) | **`10,752`** | **`55.89`** | `18.994s` | **`27.4x`** | **`13.6x`** |
+| GPU (divergent, 32-way) | `10,752` | `27.16` | `43.970s` | `13.3x` | `6.6x` |
+| GPU (lockstep) | `21,504` | `52.81` | `40.206s` | `25.9x` | `12.9x` |
+| GPU (divergent, 32-way) | `21,504` | `24.17` | `98.827s` | `11.8x` | `5.9x` |
+| GPU (lockstep) | `43,008` | `53.06` | `80.036s` | `26.0x` | `12.9x` |
 
 ### 5.4 `BoomSoc` (`cache_branch_short` + `soc_io_short`)
 
-GPU stats: `compile=21.27s`, `jit=11.95s`, `ptx=3.34 MiB`, `tile=30,851,712 B` (`941.52 KiB/inst`), `regs=255`, `local=6,360 B`, `blks128=2`.
+GPU stats: `compile=21.77s`, `jit=0.01s` (driver-cached; cold `11.95s`), `ptx=3.34 MiB`, `tile=30,851,712 B` (`941.52 KiB/inst`), `regs=255`, `local=6,360 B`, `blks128=2`.
 
 | Program | Engine / Mode | Instances `N` | Throughput (`Mcyc/s`) | Elapsed Time |
 | :--- | :--- | :--- | :--- | :--- |
-| `cache_branch_short` (`167,736` cyc) | CPU `neo-sim` (1c / 16c / 24c) | `1` / `16` / `24` | `0.68` / `6.47` / `8.64` | `246.4 ms` (1c) |
-| `cache_branch_short` | GPU (lockstep) | `32` / `256` / `1,024` / `2,688` | `0.27` / `1.89` / `7.72` / `19.80` | `19.74s`..`22.77s` |
-| `cache_branch_short` | GPU (lockstep / divergent) | `5,376` | `32.04` / `18.40` | `28.144s` / `49.005s` |
-| `cache_branch_short` | GPU (lockstep) | **`8,192`** | **`36.68`** | `37.461s` |
-| `soc_io_short` (`120,089` cyc, UART+WFI) | CPU `neo-sim` (1c / 16c / 24c) | `1` / `16` / `24` | `0.76` / `5.55` / `7.19` | `157.9 ms` (1c) |
-| `soc_io_short` | GPU (lockstep) | `32` / `256` / `1,024` / `2,688` | `0.34` / `2.37` / `9.53` / `24.89` | `11.18s`..`12.97s` |
-| `soc_io_short` | GPU (lockstep / divergent) | `5,376` | `43.61` / `41.62` | `14.804s` / `15.513s` |
-| `soc_io_short` | GPU (lockstep) | **`8,192`** | **`48.85`** | `20.137s` |
+| `cache_branch_short` (`167,736` cyc) | Verilator 5.020 (1c / 8 P-cores) | `1` / `16` | `0.31` / `1.57` | `535.7 ms` (1c) |
+| `cache_branch_short` | CPU `neo-sim` (1c / 8 P-cores) | `1` / `16` | `0.68` / `4.11` | `248.1 ms` (1c) |
+| `cache_branch_short` | GPU (lockstep) | `32` / `256` / `1,024` / `2,688` | `0.27` / `1.89` / `7.56` / `19.98` | `19.70s`..`22.72s` |
+| `cache_branch_short` | GPU (lockstep / divergent) | `5,376` | `33.70` / `18.64` | `26.760s` / `48.365s` |
+| `cache_branch_short` | GPU (lockstep) | **`8,192`** | **`36.68`** | `37.465s` (`23.4x` vs V8c, `8.9x` vs CPU8c) |
+| `soc_io_short` (`120,089` cyc, UART+WFI) | Verilator 5.020 (1c / 8 P-cores) | `1` / `16` | `0.34` / `1.86` | `352.6 ms` (1c) |
+| `soc_io_short` | CPU `neo-sim` (1c / 8 P-cores) | `1` / `16` | `0.81` / `3.78` | `148.1 ms` (1c) |
+| `soc_io_short` | GPU (lockstep) | `32` / `256` / `1,024` / `2,688` | `0.34` / `2.37` / `9.52` / `24.84` | `11.21s`..`12.99s` |
+| `soc_io_short` | GPU (lockstep / divergent) | `5,376` | `48.14` / `45.42` | `13.411s` / `14.213s` |
+| `soc_io_short` | GPU (lockstep) | **`8,192`** | **`49.78`** | `19.762s` (`26.8x` vs V8c, `13.2x` vs CPU8c) |
+
+### 5.5 End-to-End Build Times (`-j 1`)
+
+Median of 3 single-job (`-j 1`) runs per stage using `neo build --format sim-gpu`, `clang-22 --target=nvptx64-nvidia-cuda -march=sm_120 +ptx87 -O3 -S`, `clang++-22 -O3 -std=c++20 -march=native -DNDEBUG` on the `NEO_GPU_HOST_DRIVER` host harness, and `cuModuleLoadDataEx` (`CUDA_CACHE_DISABLE=1` for cold PTX-to-SASS JIT, second uncached-env load for warm driver cache):
+
+| Design | `neo` emit | Clang PTX | Host driver | GPU AOT | Cold JIT | GPU cold total | Warm JIT | PTX size | CPU `-j 1` | Verilator `-j 1` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `Cordic16` | `0.029s` | `0.297s` | `0.855s` | `1.18s` | `0.130s` | **`1.31s`** | `0.001s` | `55.0 KiB` | `0.41s` | `3.96s` |
+| `processor` (`8 ROB`) | `0.057s` | `0.217s` | `0.777s` | `1.05s` | `0.180s` | **`1.23s`** | `0.001s` | `82.0 KiB` | `0.85s` | `5.00s` |
+| `processor` (`32 ROB`) | `0.068s` | `0.259s` | `0.796s` | `1.13s` | `0.251s` | **`1.38s`** | `0.001s` | `129.0 KiB` | `0.86s` | `10.01s` |
+| `DeepPipe16` | `0.025s` | `0.171s` | `0.831s` | `1.02s` | `0.126s` | **`1.15s`** | `0.001s` | `45.0 KiB` | `0.24s` | `4.45s` |
+| `BoomSoc` | `1.502s` | `22.170s` | `3.179s` | `26.85s` | `12.374s` | **`39.28s`** | `0.013s` | `3.35 MiB` | `14.97s` | `21.46s` |
 
 ## 6. Verification and Future Work
 

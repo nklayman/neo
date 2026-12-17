@@ -540,6 +540,7 @@ pub(crate) fn emit_gpu_kernels(
     }
 
     let _ = writeln!(out, "// --- Built-in GPU Kernels (`extern \"C\" NEO_GPU_KERNEL`) ---");
+    let _ = writeln!(out, "#if defined(__NVPTX__) || defined(__CUDACC__)");
     let _ = writeln!(
         out,
         "extern \"C\" NEO_GPU_KERNEL void neo_gpu_layout(uint64_t* out6) {{"
@@ -827,6 +828,7 @@ pub(crate) fn emit_gpu_kernels(
         emit_open_loop_gpu_kernels(out, class_name, &cname, flat, isl, depth, unique_resets);
     }
     let _ = writeln!(out, "#endif // !NEO_GPU_NO_DEFAULT_KERNELS");
+    let _ = writeln!(out, "#endif // defined(__NVPTX__) || defined(__CUDACC__)");
 }
 
 #[allow(clippy::too_many_arguments)]

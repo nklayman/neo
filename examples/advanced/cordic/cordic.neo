@@ -1,0 +1,83 @@
+// 16-stage Q2.30 circular CORDIC sin/cos pipeline.
+
+module CordicStage(shift: UInt, atan_val: UInt, t: Timing)
+where shift < 32, atan_val < 0x100000000 {
+  input x(t): Int(32);
+  input y(t): Int(32);
+  input z(t): Int(32);
+  output reg ox(t + 1): Int(32);
+  output reg oy(t + 1): Int(32);
+  output reg oz(t + 1): Int(32) noreset;
+} {
+  seq t.clock {
+    logic neg(t): Bits(1) = z{31};
+    logic xs(t): Int(32) = x >>> shift.toInt(5);
+    logic ys(t): Int(32) = y >>> shift.toInt(5);
+    ox = if neg { x + ys } else { x - ys };
+    oy = if neg { y - xs } else { y + xs };
+    oz = if neg { z + atan_val.toInt(32) } else { z - atan_val.toInt(32) };
+  }
+}
+
+module CordicFinalStage(shift: UInt, t: Timing)
+where shift < 32 {
+  input x(t): Int(32);
+  input y(t): Int(32);
+  input z(t): Int(32);
+  output reg ox(t + 1): Int(32);
+  output reg oy(t + 1): Int(32);
+} {
+  seq t.clock {
+    logic neg(t): Bits(1) = z{31};
+    logic xs(t): Int(32) = x >>> shift.toInt(5);
+    logic ys(t): Int(32) = y >>> shift.toInt(5);
+    ox = if neg { x + ys } else { x - ys };
+    oy = if neg { y - xs } else { y + xs };
+  }
+}
+
+@top
+module Cordic16(t: Timing) {
+  input angle(t): Int(32);
+  output cos_out(t + 16): Int(32);
+  output sin_out(t + 16): Int(32);
+} {
+  mod s0 = CordicStage(0, 0x20000000, t);
+  mod s1 = CordicStage(1, 0x12e4051e, t + 1);
+  mod s2 = CordicStage(2, 0x09fb385b, t + 2);
+  mod s3 = CordicStage(3, 0x051111d4, t + 3);
+  mod s4 = CordicStage(4, 0x028b0d43, t + 4);
+  mod s5 = CordicStage(5, 0x0145d7e1, t + 5);
+  mod s6 = CordicStage(6, 0x00a2f61e, t + 6);
+  mod s7 = CordicStage(7, 0x00517c55, t + 7);
+  mod s8 = CordicStage(8, 0x0028be53, t + 8);
+  mod s9 = CordicStage(9, 0x00145f2f, t + 9);
+  mod s10 = CordicStage(10, 0x000a2f98, t + 10);
+  mod s11 = CordicStage(11, 0x000517cc, t + 11);
+  mod s12 = CordicStage(12, 0x00028be6, t + 12);
+  mod s13 = CordicStage(13, 0x000145f3, t + 13);
+  mod s14 = CordicStage(14, 0x0000a2fa, t + 14);
+  mod s15 = CordicFinalStage(15, t + 15);
+  assign {
+    s0.x = 0x26dd3b6a#32;
+    s0.y = 0#32;
+    s0.z = angle;
+    s1.x = s0.ox; s1.y = s0.oy; s1.z = s0.oz;
+    s2.x = s1.ox; s2.y = s1.oy; s2.z = s1.oz;
+    s3.x = s2.ox; s3.y = s2.oy; s3.z = s2.oz;
+    s4.x = s3.ox; s4.y = s3.oy; s4.z = s3.oz;
+    s5.x = s4.ox; s5.y = s4.oy; s5.z = s4.oz;
+    s6.x = s5.ox; s6.y = s5.oy; s6.z = s5.oz;
+    s7.x = s6.ox; s7.y = s6.oy; s7.z = s6.oz;
+    s8.x = s7.ox; s8.y = s7.oy; s8.z = s7.oz;
+    s9.x = s8.ox; s9.y = s8.oy; s9.z = s8.oz;
+    s10.x = s9.ox; s10.y = s9.oy; s10.z = s9.oz;
+    s11.x = s10.ox; s11.y = s10.oy; s11.z = s10.oz;
+    s12.x = s11.ox; s12.y = s11.oy; s12.z = s11.oz;
+    s13.x = s12.ox; s13.y = s12.oy; s13.z = s12.oz;
+    s14.x = s13.ox; s14.y = s13.oy; s14.z = s13.oz;
+    s15.x = s14.ox; s15.y = s14.oy; s15.z = s14.oz;
+    cos_out = s15.ox;
+    sin_out = s15.oy;
+  }
+}

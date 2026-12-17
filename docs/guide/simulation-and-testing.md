@@ -99,7 +99,7 @@ For throughput-oriented workloads with abundant parallelism, `neo build --format
 
 ### When to Choose GPU vs. CPU
 
-- **Single-instance latency (`N = 1` or 1 warp) belongs on CPU:** A single out-of-order core (`BoomCached`) runs at `0.80 Mcyc/s` on 1 CPU core vs. `0.34 Mcyc/s` in a single 32-lane GPU warp, because cycle-by-cycle stepping is dependency-bound and needs many concurrent warps to hide GPU latency.
+- **Single-instance latency (`N = 1` or 1 warp) belongs on CPU:** A single out-of-order core (`BoomCached`) runs at `0.78 Mcyc/s` on 1 CPU P-core (`0.38 Mcyc/s` on Verilator) vs. `0.34 Mcyc/s` in a single 32-lane GPU warp, because cycle-by-cycle stepping is dependency-bound and needs many concurrent warps to hide GPU latency.
 - **Multi-instance swarms and time-parallel pipelines thrive on GPU:** Running thousands of independent DUT instances in parallel (multi-seed fuzzing, regression suites, fault injection, or parameter sweeps), or batching `OpenLoopVectorized` feed-forward pipelines across GPU threads, saturates SM occupancy and memory bandwidth cleanly.
 
 ### Generating and Running `.gpu.hpp`
@@ -136,17 +136,32 @@ int main() {
 
 ### Measured Throughput (`NVIDIA RTX 5080`, `sm_120`)
 
-Reproducible locally with `cargo run --release -p neo-sim --example bench_gpu` (with `clang-22` and `libcuda.so.1` available; BOOM benchmarks require `../boom-neo`):
+Reproducible locally with `cargo run --release -p neo-sim --example bench_gpu` (with `clang-22` and `libcuda.so.1` available; BOOM benchmarks require `../boom-neo`). Both `neo-sim` CPU and Verilator 5.020 baselines run 8 parallel single-threaded instances on the 8 P-cores of an Intel Core i9-13900 (`clang++-22 -O3 -std=c++20 -march=native -DNDEBUG`).
 
-| Design | Workload / Mode | CPU / Verilator Baseline | GPU Peak (`RTX 5080`) | GPU vs. Baseline |
+| Design | Workload / Mode | Verilator (8 P-cores) | `neo-sim` CPU (8 P-cores) | `neo-sim` GPU (`RTX 5080`) | vs. Verilator | vs. `neo-sim` CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| `examples/advanced/cordic` (`Cordic16`) | Exhaustive `2^31`-angle sweep (`N=65,536`) | `169.80 Mcyc/s` | `2,480.14 Mcyc/s` | `141,376.17 Mcyc/s` (`15.2 ms` e2e) | `832.6x` | `57.0x` |
+| `examples/advanced/processor` | Multi-instance (`N=65,536`, `2,000` cyc) | `36.90 Mcyc/s` | `544.95 Mcyc/s` | `6,673.95 Mcyc/s` (`19.6 ms`) | `180.9x` | `12.2x` |
+| `BoomCached` | `cache_branch_short` (`N=10,752`, lockstep) | `2.04 Mcyc/s` | `4.10 Mcyc/s` | `55.89 Mcyc/s` (`19.0s`) | `27.4x` | `13.6x` |
+| `BoomCached` | `cache_branch_short` (`N=10,752`, 32-way div) | `2.04 Mcyc/s` | `4.10 Mcyc/s` | `27.16 Mcyc/s` (`44.0s`) | `13.3x` | `6.6x` |
+| `BoomSoc` | `soc_io_short` (`N=8,192`, lockstep) | `1.86 Mcyc/s` | `3.78 Mcyc/s` | `49.78 Mcyc/s` (`19.8s`) | `26.8x` | `13.2x` |
+| `BoomSoc` | `cache_branch_short` (`N=8,192`, lockstep) | `1.57 Mcyc/s` | `4.11 Mcyc/s` | `36.68 Mcyc/s` (`37.5s`) | `23.4x` | `8.9x` |
+| `DeepPipe16` | `OpenLoopVectorized` (`16.8M` cycles) | `159.73 Mcyc/s` | `3,212.47 Mcyc/s` | `50,012.42 Mcyc/s` dev (`900.12` e2e) | `313.1x` dev (`5.6x` e2e) | `15.6x` dev |
+| `WidePipe16` (256b) | `OpenLoopVectorized` (`1.05M` cycles) | `142.23 Mcyc/s` | `396.25 Mcyc/s` | `7,661.17 Mcyc/s` dev (`134.18` e2e) | `53.9x` dev (`0.9x` e2e) | `19.3x` dev |
+
+### Measured Build Times (`-j 1`)
+
+Single-job (`-j 1`) build times from Neo source to a runnable binary using `clang++-22 -O3` on an Intel Core i9-13900 against Verilator 5.020:
+
+| Design | Verilator (`-j 1`) | `neo-sim` CPU (`-j 1`) | `neo-sim` GPU (AOT) | `neo-sim` GPU (cold total) |
 | --- | --- | --- | --- | --- |
-| `DeepPipe16` | `OpenLoopVectorized` (`16.8M` cycles) | `514.49 Mcyc/s` (CPU 1c) | `49,912.88 Mcyc/s` dev / `962.05 Mcyc/s` e2e | `97.0x` dev / `1.9x` e2e |
-| `WidePipe16` (256b) | `OpenLoopVectorized` (`1.05M` cycles) | `100.17 Mcyc/s` (CPU 1c) | `8,484.52 Mcyc/s` dev / `151.13 Mcyc/s` e2e | `84.7x` dev / `1.5x` e2e |
-| `examples/advanced/processor` | Multi-instance (`N=65,536`, `2,000` cyc) | `84.88` (1c) / `504.31` (24c) `Mcyc/s` | `6,785.14 Mcyc/s` (`19.3 ms`) | `80.0x` vs. 1c / `13.5x` vs. 24c |
-| `BoomCached` | `cache_branch_short` (`N=10,752`, lockstep) | `0.30` (Verilator 1c) / `0.80` (1c) / `8.05` (16c) `Mcyc/s` | `55.55 Mcyc/s` (`19.1s`) | `185.2x` Verilator / `69.4x` 1c / `6.9x` 16c |
-| `BoomCached` | `cache_branch_short` (`N=10,752`, 32-way div) | `8.05 Mcyc/s` (CPU 16c) | `26.94 Mcyc/s` (`44.3s`) | `89.8x` Verilator / `3.3x` vs. 16c |
-| `BoomSoc` | `cache_branch_short` (`N=8,192`, lockstep) | `0.68` (1c) / `8.64` (24c) `Mcyc/s` | `36.68 Mcyc/s` (`37.5s`) | `53.9x` vs. 1c / `4.2x` vs. 24c |
-| `BoomSoc` | `soc_io_short` (`N=8,192`, lockstep) | `0.76` (1c) / `7.19` (24c) `Mcyc/s` | `48.85 Mcyc/s` (`20.1s`) | `64.3x` vs. 1c / `6.8x` vs. 24c |
+| `examples/advanced/cordic` (`Cordic16`) | `3.96 s` | `0.41 s` | `1.18 s` | `1.31 s` |
+| `examples/advanced/processor` (`8 ROB`) | `5.00 s` | `0.85 s` | `1.05 s` | `1.23 s` |
+| `examples/advanced/processor` (`32 ROB`) | `10.01 s` | `0.86 s` | `1.13 s` | `1.38 s` |
+| `DeepPipe16` | `4.45 s` | `0.24 s` | `1.02 s` | `1.15 s` |
+| `BoomSoc` (`RV64IMAC`) | `21.46 s` | `14.97 s` | `26.85 s` | `39.28 s` |
+
+`neo-sim` GPU (AOT) sums `neo build --format sim-gpu`, Clang NVPTX compilation (`sm_120`), and host driver compilation (`NEO_GPU_HOST_DRIVER`). The cold total also includes first-run CUDA driver PTX-to-SASS compilation (`CUDA_CACHE_DISABLE=1`), which the driver caches on subsequent launches (`0.001 s` to `0.013 s`). At `-j 8`, Verilator builds `BoomSoc` in `6.86 s`.
 
 ---
 

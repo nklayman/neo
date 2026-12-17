@@ -2,11 +2,12 @@
 import { ref } from 'vue'
 import { withBase } from 'vitepress'
 
-type BenchmarkMetric = 'throughput' | 'build' | 'gpu'
+type BenchmarkMetric = 'single' | 'multi' | 'build'
 
 interface BenchmarkRow {
   design: string
   detail: string
+  buildDetail: string
   featured?: boolean
   verilatorMcyc: number
   verilatorRate: string
@@ -15,52 +16,108 @@ interface BenchmarkRow {
   speedup: string
   verilatorBuildSec: number
   neoBuildSec: number
+  gpuBuildAotSec: number
+  gpuBuildColdSec: number
   buildSpeedup: string
 }
 
-interface GpuBenchmarkRow {
+interface MultiBenchmarkRow {
   design: string
   detail: string
   featured?: boolean
-  baseLabel: string
-  baseMcyc: number
-  baseRate: string
+  verilatorMcyc: number
+  verilatorRate: string
+  cpuMcyc: number
+  cpuRate: string
   gpuMcyc: number
   gpuRate: string
-  speedup: string
-  extraNote: string
+  vsVerilator: string
+  vsCpu: string
 }
 
 const allRows: BenchmarkRow[] = [
   {
-    design: 'Out-of-order CPU (8 ROB slots)',
-    detail: 'Clang 22',
+    design: '16-stage CORDIC sin/cos',
+    detail: 'Fixed-point trig · vectorized batch',
+    buildDetail: 'Fixed-point trig pipeline',
     featured: true,
-    verilatorMcyc: 3.595,
-    verilatorRate: '3.60 Mcyc/s',
-    neoMcyc: 51.393,
-    neoRate: '51.4 Mcyc/s',
-    speedup: '14.3×',
+    verilatorMcyc: 28.55,
+    verilatorRate: '28.6 Mcyc/s',
+    neoMcyc: 420.07,
+    neoRate: '420 Mcyc/s',
+    speedup: '14.7×',
+    verilatorBuildSec: 3.96,
+    neoBuildSec: 0.41,
+    gpuBuildAotSec: 1.18,
+    gpuBuildColdSec: 1.31,
+    buildSpeedup: '9.6×',
+  },
+  {
+    design: 'Simple out-of-order CPU',
+    detail: '8 ROB slots · scalar',
+    buildDetail: '8 ROB slots',
+    featured: true,
+    verilatorMcyc: 7.08,
+    verilatorRate: '7.08 Mcyc/s',
+    neoMcyc: 84.60,
+    neoRate: '84.6 Mcyc/s',
+    speedup: '11.9×',
     verilatorBuildSec: 5.00,
     neoBuildSec: 0.85,
+    gpuBuildAotSec: 1.05,
+    gpuBuildColdSec: 1.23,
     buildSpeedup: '5.9×',
   },
   {
-    design: 'Out-of-order CPU (16 ROB slots)',
-    detail: 'Clang 22',
-    verilatorMcyc: 2.039,
-    verilatorRate: '2.04 Mcyc/s',
-    neoMcyc: 49.808,
-    neoRate: '49.8 Mcyc/s',
-    speedup: '24.4×',
-    verilatorBuildSec: 7.46,
-    neoBuildSec: 0.87,
-    buildSpeedup: '8.6×',
+    design: 'BOOM RISC-V SoC',
+    detail: 'RV64IMAC + L2 + peripherals',
+    buildDetail: 'RV64IMAC + L2 + peripherals',
+    featured: true,
+    verilatorMcyc: 0.34,
+    verilatorRate: '0.34 Mcyc/s',
+    neoMcyc: 0.81,
+    neoRate: '0.81 Mcyc/s',
+    speedup: '2.4×',
+    verilatorBuildSec: 21.46,
+    neoBuildSec: 14.97,
+    gpuBuildAotSec: 26.85,
+    gpuBuildColdSec: 39.28,
+    buildSpeedup: '1.4×',
   },
   {
-    design: 'Out-of-order CPU (32 ROB slots)',
-    detail: 'Clang 22',
-    featured: true,
+    design: 'BOOM RISC-V SoC (cache_branch)',
+    detail: 'RV64IMAC + L2 + L1 cache stress',
+    buildDetail: 'RV64IMAC + L2 + L1 cache stress',
+    verilatorMcyc: 0.31,
+    verilatorRate: '0.31 Mcyc/s',
+    neoMcyc: 0.68,
+    neoRate: '0.68 Mcyc/s',
+    speedup: '2.2×',
+    verilatorBuildSec: 21.46,
+    neoBuildSec: 14.97,
+    gpuBuildAotSec: 26.85,
+    gpuBuildColdSec: 39.28,
+    buildSpeedup: '1.4×',
+  },
+  {
+    design: '16-stage pipeline (DeepPipe16)',
+    detail: 'Vectorized batch',
+    buildDetail: 'Feed-forward datapath',
+    verilatorMcyc: 24.56,
+    verilatorRate: '24.6 Mcyc/s',
+    neoMcyc: 504.54,
+    neoRate: '505 Mcyc/s',
+    speedup: '20.5×',
+    verilatorBuildSec: 4.45,
+    neoBuildSec: 0.24,
+    gpuBuildAotSec: 1.02,
+    gpuBuildColdSec: 1.15,
+    buildSpeedup: '18.2×',
+  },
+  {
+    design: 'Simple out-of-order CPU (32 ROB, trace replay)',
+    detail: 'Scalar stepping',
+    buildDetail: '32 ROB slots',
     verilatorMcyc: 1.012,
     verilatorRate: '1.01 Mcyc/s',
     neoMcyc: 48.265,
@@ -68,126 +125,103 @@ const allRows: BenchmarkRow[] = [
     speedup: '47.7×',
     verilatorBuildSec: 10.01,
     neoBuildSec: 0.86,
+    gpuBuildAotSec: 1.13,
+    gpuBuildColdSec: 1.38,
     buildSpeedup: '11.6×',
-  },
-  {
-    design: '8-stage fused pipeline',
-    detail: 'Vectorized batch',
-    featured: true,
-    verilatorMcyc: 33.5,
-    verilatorRate: '33.5 Mcyc/s',
-    neoMcyc: 2019.2,
-    neoRate: '2019.2 Mcyc/s',
-    speedup: '60.3×',
-    verilatorBuildSec: 4.58,
-    neoBuildSec: 0.08,
-    buildSpeedup: '56×',
-  },
-  {
-    design: '8-stage gated pipeline',
-    detail: '10% bursty activity',
-    verilatorMcyc: 34.0,
-    verilatorRate: '34.0 Mcyc/s',
-    neoMcyc: 1702.2,
-    neoRate: '1702.2 Mcyc/s',
-    speedup: '50.0×',
-    verilatorBuildSec: 4.69,
-    neoBuildSec: 0.08,
-    buildSpeedup: '58×',
   },
 ]
 
 const featuredRows = allRows.filter((row) => row.featured)
+const buildRows = allRows.filter((row) => !row.design.includes('cache_branch'))
 
-const gpuRows: GpuBenchmarkRow[] = [
+const multiRows: MultiBenchmarkRow[] = [
   {
-    design: 'Out-of-order CPU (65,536 instances)',
-    detail: '2,000 cyc · RTX 5080',
+    design: '16-stage CORDIC sin/cos',
+    detail: '2.15B-angle sweep · 57.0× vs neo-sim CPU',
     featured: true,
-    baseLabel: 'CPU 24c',
-    baseMcyc: 504.31,
-    baseRate: '504 Mcyc/s',
-    gpuMcyc: 6785.14,
-    gpuRate: '6,785 Mcyc/s',
-    speedup: '13.5×',
-    extraNote: '80.0× vs 1c CPU',
+    verilatorMcyc: 169.80,
+    verilatorRate: '170 Mcyc/s',
+    cpuMcyc: 2480.14,
+    cpuRate: '2,480 Mcyc/s',
+    gpuMcyc: 141376.17,
+    gpuRate: '141,376 Mcyc/s',
+    vsVerilator: '832.6×',
+    vsCpu: '57.0×',
   },
   {
-    design: 'BoomCached (10,752 cores, lockstep)',
-    detail: '98,734 cyc · 185× vs Verilator 1c',
+    design: 'Simple out-of-order CPU',
+    detail: '65,536 instances · 12.2× vs neo-sim CPU',
     featured: true,
-    baseLabel: 'CPU 16c',
-    baseMcyc: 8.05,
-    baseRate: '8.05 Mcyc/s',
-    gpuMcyc: 55.55,
-    gpuRate: '55.6 Mcyc/s',
-    speedup: '6.9×',
-    extraNote: '185.2× vs Verilator 1c',
+    verilatorMcyc: 36.90,
+    verilatorRate: '36.9 Mcyc/s',
+    cpuMcyc: 544.95,
+    cpuRate: '545 Mcyc/s',
+    gpuMcyc: 6673.95,
+    gpuRate: '6,674 Mcyc/s',
+    vsVerilator: '180.9×',
+    vsCpu: '12.2×',
   },
   {
-    design: '16-stage fused pipeline (16.8M cycles)',
-    detail: 'Device-resident · 799 GB/s',
+    design: 'BOOM RISC-V SoC',
+    detail: '8,192 instances · 13.2× vs neo-sim CPU',
     featured: true,
-    baseLabel: 'CPU 1c',
-    baseMcyc: 514.49,
-    baseRate: '514 Mcyc/s',
-    gpuMcyc: 49912.88,
-    gpuRate: '49,913 Mcyc/s',
-    speedup: '97.0×',
-    extraNote: '1.9× end-to-end (962 Mcyc/s)',
+    verilatorMcyc: 1.86,
+    verilatorRate: '1.86 Mcyc/s',
+    cpuMcyc: 3.78,
+    cpuRate: '3.78 Mcyc/s',
+    gpuMcyc: 49.78,
+    gpuRate: '49.8 Mcyc/s',
+    vsVerilator: '26.8×',
+    vsCpu: '13.2×',
   },
   {
-    design: 'BoomCached (10,752 cores, 32-way div)',
-    detail: '98,734 cyc · RTX 5080',
-    baseLabel: 'CPU 16c',
-    baseMcyc: 8.05,
-    baseRate: '8.05 Mcyc/s',
-    gpuMcyc: 26.94,
-    gpuRate: '26.9 Mcyc/s',
-    speedup: '3.3×',
-    extraNote: '89.8× vs Verilator 1c',
-  },
-  {
-    design: 'BoomSoc cache_branch_short (8,192 inst)',
-    detail: '167,736 cyc · RTX 5080',
-    baseLabel: 'CPU 24c',
-    baseMcyc: 8.64,
-    baseRate: '8.64 Mcyc/s',
+    design: 'BOOM RISC-V SoC (cache_branch, 8,192 instances)',
+    detail: '167,736 cyc · 8.9× vs neo-sim CPU',
+    verilatorMcyc: 1.57,
+    verilatorRate: '1.57 Mcyc/s',
+    cpuMcyc: 4.11,
+    cpuRate: '4.11 Mcyc/s',
     gpuMcyc: 36.68,
     gpuRate: '36.7 Mcyc/s',
-    speedup: '4.2×',
-    extraNote: '53.9× vs 1c CPU',
+    vsVerilator: '23.4×',
+    vsCpu: '8.9×',
   },
   {
-    design: 'BoomSoc soc_io_short (8,192 inst)',
-    detail: '120,089 cyc · RTX 5080',
-    baseLabel: 'CPU 24c',
-    baseMcyc: 7.19,
-    baseRate: '7.19 Mcyc/s',
-    gpuMcyc: 48.85,
-    gpuRate: '48.9 Mcyc/s',
-    speedup: '6.8×',
-    extraNote: '64.3× vs 1c CPU',
+    design: '16-stage pipeline (DeepPipe16, 16.8M cyc)',
+    detail: 'Device-resident · 800.2 GB/s',
+    verilatorMcyc: 159.73,
+    verilatorRate: '160 Mcyc/s',
+    cpuMcyc: 3212.47,
+    cpuRate: '3,212 Mcyc/s',
+    gpuMcyc: 50012.42,
+    gpuRate: '50,012 Mcyc/s',
+    vsVerilator: '313.1×',
+    vsCpu: '15.6×',
   },
   {
-    design: 'WidePipe16 256-bit (1.05M cycles)',
-    detail: 'Device-resident · 815 GB/s',
-    baseLabel: 'CPU 1c',
-    baseMcyc: 100.17,
-    baseRate: '100 Mcyc/s',
-    gpuMcyc: 8484.52,
-    gpuRate: '8,485 Mcyc/s',
-    speedup: '84.7×',
-    extraNote: '1.5× end-to-end (151 Mcyc/s)',
+    design: '256-bit 16-stage pipeline (WidePipe16, 1.05M cyc)',
+    detail: 'Device-resident · 735.5 GB/s',
+    verilatorMcyc: 142.23,
+    verilatorRate: '142 Mcyc/s',
+    cpuMcyc: 396.25,
+    cpuRate: '396 Mcyc/s',
+    gpuMcyc: 7661.17,
+    gpuRate: '7,661 Mcyc/s',
+    vsVerilator: '53.9×',
+    vsCpu: '19.3×',
   },
 ]
 
-const featuredGpuRows = gpuRows.filter((row) => row.featured)
+const featuredMultiRows = multiRows.filter((row) => row.featured)
 
-const mode = ref<BenchmarkMetric>('throughput')
+const mode = ref<BenchmarkMetric>('single')
 
 function formatSec(val: number): string {
   return `${val.toFixed(2)} s`
+}
+
+function maxBuildSec(row: BenchmarkRow): number {
+  return Math.max(row.gpuBuildColdSec, row.neoBuildSec, row.verilatorBuildSec)
 }
 
 function barWidth(part: number, total: number): string {
@@ -203,10 +237,18 @@ function barWidth(part: number, total: number): string {
         <button
           type="button"
           class="sb-toggle-btn"
-          :aria-pressed="mode === 'throughput'"
-          @click="mode = 'throughput'"
+          :aria-pressed="mode === 'single'"
+          @click="mode = 'single'"
         >
-          Simulation throughput
+          Single-instance throughput
+        </button>
+        <button
+          type="button"
+          class="sb-toggle-btn"
+          :aria-pressed="mode === 'multi'"
+          @click="mode = 'multi'"
+        >
+          Multi-instance throughput
         </button>
         <button
           type="button"
@@ -216,41 +258,63 @@ function barWidth(part: number, total: number): string {
         >
           Build time
         </button>
-        <button
-          type="button"
-          class="sb-toggle-btn"
-          :aria-pressed="mode === 'gpu'"
-          @click="mode = 'gpu'"
-        >
-          GPU throughput
-        </button>
       </div>
 
       <div class="sb-legend" aria-hidden="true">
-        <span class="sb-legend-item">
-          <span class="sb-swatch sb-swatch-neo" />
-          <span>{{ mode === 'gpu' ? 'neo-sim GPU' : 'neo-sim' }}</span>
-        </span>
-        <span class="sb-legend-item">
-          <span class="sb-swatch sb-swatch-ver" />
-          <span>{{ mode === 'gpu' ? 'neo-sim CPU' : 'Verilator' }}</span>
-        </span>
+        <template v-if="mode === 'multi'">
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-neo" />
+            <span>neo-sim GPU (RTX 5080)</span>
+          </span>
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-cpu" />
+            <span>neo-sim CPU (8 P-cores)</span>
+          </span>
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-ver" />
+            <span>Verilator (8 P-cores)</span>
+          </span>
+        </template>
+        <template v-else-if="mode === 'build'">
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-neo" />
+            <span>neo-sim GPU</span>
+          </span>
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-cpu" />
+            <span>neo-sim CPU</span>
+          </span>
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-ver" />
+            <span>Verilator</span>
+          </span>
+        </template>
+        <template v-else>
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-neo" />
+            <span>neo-sim</span>
+          </span>
+          <span class="sb-legend-item">
+            <span class="sb-swatch sb-swatch-ver" />
+            <span>Verilator</span>
+          </span>
+        </template>
       </div>
     </div>
 
-    <div v-if="mode === 'gpu'" class="sb-rows">
-      <div v-for="row in featuredGpuRows" :key="row.design" class="sb-row">
+    <div v-if="mode === 'multi'" class="sb-rows">
+      <div v-for="row in featuredMultiRows" :key="row.design" class="sb-row">
         <div class="sb-row-head">
           <div class="sb-row-label">
             <span class="sb-row-name">{{ row.design }}</span>
             <span class="sb-row-detail">{{ row.detail }}</span>
           </div>
-          <span class="sb-speedup">{{ row.speedup }} vs {{ row.baseLabel }}</span>
+          <span class="sb-speedup">{{ row.vsVerilator }} vs Verilator</span>
         </div>
 
         <div class="sb-bars">
           <div class="sb-bar-line">
-            <span class="sb-bar-name">GPU</span>
+            <span class="sb-bar-name">neo-sim GPU</span>
             <div class="sb-track">
               <div class="sb-fill sb-fill-neo" style="width: 100%" />
             </div>
@@ -258,14 +322,72 @@ function barWidth(part: number, total: number): string {
           </div>
 
           <div class="sb-bar-line">
-            <span class="sb-bar-name">{{ row.baseLabel }}</span>
+            <span class="sb-bar-name">neo-sim CPU</span>
+            <div class="sb-track">
+              <div
+                class="sb-fill sb-fill-cpu"
+                :style="{ width: barWidth(row.cpuMcyc, row.gpuMcyc) }"
+              />
+            </div>
+            <span class="sb-bar-val">{{ row.cpuRate }}</span>
+          </div>
+
+          <div class="sb-bar-line">
+            <span class="sb-bar-name">Verilator</span>
             <div class="sb-track">
               <div
                 class="sb-fill sb-fill-ver"
-                :style="{ width: barWidth(row.baseMcyc, row.gpuMcyc) }"
+                :style="{ width: barWidth(row.verilatorMcyc, row.gpuMcyc) }"
               />
             </div>
-            <span class="sb-bar-val">{{ row.baseRate }}</span>
+            <span class="sb-bar-val">{{ row.verilatorRate }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="mode === 'build'" class="sb-rows">
+      <div v-for="row in featuredRows" :key="row.design" class="sb-row">
+        <div class="sb-row-head">
+          <div class="sb-row-label">
+            <span class="sb-row-name">{{ row.design }}</span>
+            <span class="sb-row-detail">{{ row.buildDetail }}</span>
+          </div>
+          <span class="sb-speedup">{{ row.buildSpeedup }} faster (CPU)</span>
+        </div>
+
+        <div class="sb-bars">
+          <div class="sb-bar-line">
+            <span class="sb-bar-name">neo-sim GPU</span>
+            <div class="sb-track">
+              <div
+                class="sb-fill sb-fill-neo"
+                :style="{ width: barWidth(row.gpuBuildColdSec, maxBuildSec(row)) }"
+              />
+            </div>
+            <span class="sb-bar-val">{{ formatSec(row.gpuBuildColdSec) }}</span>
+          </div>
+
+          <div class="sb-bar-line">
+            <span class="sb-bar-name">neo-sim CPU</span>
+            <div class="sb-track">
+              <div
+                class="sb-fill sb-fill-cpu"
+                :style="{ width: barWidth(row.neoBuildSec, maxBuildSec(row)) }"
+              />
+            </div>
+            <span class="sb-bar-val sb-bar-val-neo">{{ formatSec(row.neoBuildSec) }}</span>
+          </div>
+
+          <div class="sb-bar-line">
+            <span class="sb-bar-name">Verilator</span>
+            <div class="sb-track">
+              <div
+                class="sb-fill sb-fill-ver"
+                :style="{ width: barWidth(row.verilatorBuildSec, maxBuildSec(row)) }"
+              />
+            </div>
+            <span class="sb-bar-val">{{ formatSec(row.verilatorBuildSec) }}</span>
           </div>
         </div>
       </div>
@@ -278,32 +400,16 @@ function barWidth(part: number, total: number): string {
             <span class="sb-row-name">{{ row.design }}</span>
             <span class="sb-row-detail">{{ row.detail }}</span>
           </div>
-          <span class="sb-speedup">
-            {{
-              mode === 'throughput'
-                ? `${row.speedup} faster`
-                : `${row.buildSpeedup} faster build`
-            }}
-          </span>
+          <span class="sb-speedup">{{ row.speedup }} faster</span>
         </div>
 
         <div class="sb-bars">
           <div class="sb-bar-line">
             <span class="sb-bar-name">neo-sim</span>
             <div class="sb-track">
-              <div
-                class="sb-fill sb-fill-neo"
-                :style="{
-                  width:
-                    mode === 'throughput'
-                      ? '100%'
-                      : barWidth(row.neoBuildSec, row.verilatorBuildSec),
-                }"
-              />
+              <div class="sb-fill sb-fill-neo" style="width: 100%" />
             </div>
-            <span class="sb-bar-val sb-bar-val-neo">
-              {{ mode === 'throughput' ? row.neoRate : formatSec(row.neoBuildSec) }}
-            </span>
+            <span class="sb-bar-val sb-bar-val-neo">{{ row.neoRate }}</span>
           </div>
 
           <div class="sb-bar-line">
@@ -311,21 +417,10 @@ function barWidth(part: number, total: number): string {
             <div class="sb-track">
               <div
                 class="sb-fill sb-fill-ver"
-                :style="{
-                  width:
-                    mode === 'throughput'
-                      ? barWidth(row.verilatorMcyc, row.neoMcyc)
-                      : '100%',
-                }"
+                :style="{ width: barWidth(row.verilatorMcyc, row.neoMcyc) }"
               />
             </div>
-            <span class="sb-bar-val">
-              {{
-                mode === 'throughput'
-                  ? row.verilatorRate
-                  : formatSec(row.verilatorBuildSec)
-              }}
-            </span>
+            <span class="sb-bar-val">{{ row.verilatorRate }}</span>
           </div>
         </div>
       </div>
@@ -333,36 +428,87 @@ function barWidth(part: number, total: number): string {
 
     <details class="sb-details">
       <summary class="sb-summary">View exact benchmark numbers &amp; methodology</summary>
-      <div v-if="mode === 'gpu'" class="sb-details-body">
+      <div v-if="mode === 'multi'" class="sb-details-body">
         <div class="sb-table-wrap">
           <table class="sb-table">
             <thead>
               <tr>
                 <th>Design</th>
-                <th class="num">Baseline</th>
+                <th class="num">Verilator (8 P-cores)</th>
+                <th class="num">neo-sim CPU (8 P-cores)</th>
                 <th class="num">neo-sim GPU</th>
-                <th class="num">vs Baseline</th>
-                <th class="num">Notes</th>
+                <th class="num">vs Verilator</th>
+                <th class="num">vs neo-sim CPU</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in gpuRows" :key="row.design">
+              <tr v-for="row in multiRows" :key="row.design">
                 <td>{{ row.design }}</td>
-                <td class="num">{{ row.baseLabel }} ({{ row.baseRate }})</td>
+                <td class="num">{{ row.verilatorRate }}</td>
+                <td class="num">{{ row.cpuRate }}</td>
                 <td class="num"><strong>{{ row.gpuRate }}</strong></td>
-                <td class="num sb-td-speedup">{{ row.speedup }}</td>
-                <td class="num">{{ row.extraNote }}</td>
+                <td class="num sb-td-speedup">{{ row.vsVerilator }}</td>
+                <td class="num">{{ row.vsCpu }}</td>
               </tr>
             </tbody>
           </table>
         </div>
         <p class="sb-footnote">
-          Measured on an NVIDIA RTX 5080 (<code>sm_120</code>) using Clang 22 NVPTX +
-          <code>libcuda.so.1</code> (<code>--format sim-gpu</code>). Single-instance latency still
-          favors CPU (1 warp of <code>BoomCached</code> runs at 0.34 vs 0.80 Mcyc/s on 1 CPU core).
-          See the
+          CPU and Verilator 5.020 baselines run 8 parallel single-threaded instances on the 8
+          P-cores of an Intel Core i9-13900, maximizing aggregate throughput without intra-instance
+          barrier overhead and excluding E-cores. GPU runs on an NVIDIA RTX 5080.
+          <code>16-stage CORDIC sin/cos</code> sweeps all <code>2^31</code> (2.15 billion)
+          fixed-point angles in <code>[-pi/2, pi/2)</code> on GPU in <code>15.2 ms</code>
+          end-to-end (including PCIe result download, verified to <code>1.76e-5</code> max error
+          and bit-for-bit against Verilator). Single-instance latency still favors CPU (1 warp of
+          <code>BOOM RISC-V SoC</code> runs at 0.34 vs 0.81 Mcyc/s on 1 P-core and 0.34 Mcyc/s on
+          1 P-core Verilator). In the details table above, <code>DeepPipe16</code> and
+          <code>WidePipe16</code> GPU rates are device-resident (<code>900</code> and
+          <code>134</code> Mcyc/s end-to-end over PCIe), with CPU and Verilator 8 P-core baselines
+          splitting the stream across 8 overlapped chunks. See the
           <a :href="withBase('/guide/simulation-and-testing#gpu-simulation-format-sim-gpu')">GPU simulation guide</a>
           for workflow and reproduction details.
+        </p>
+      </div>
+      <div v-else-if="mode === 'build'" class="sb-details-body">
+        <div class="sb-table-wrap">
+          <table class="sb-table">
+            <thead>
+              <tr>
+                <th>Design</th>
+                <th class="num">Verilator (-j 1)</th>
+                <th class="num">neo-sim CPU (-j 1)</th>
+                <th class="num">neo-sim GPU (AOT)</th>
+                <th class="num">neo-sim GPU (cold)</th>
+                <th class="num">CPU speedup</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in buildRows" :key="row.design">
+                <td>{{ row.design }}</td>
+                <td class="num">{{ formatSec(row.verilatorBuildSec) }}</td>
+                <td class="num"><strong>{{ formatSec(row.neoBuildSec) }}</strong></td>
+                <td class="num">{{ formatSec(row.gpuBuildAotSec) }}</td>
+                <td class="num"><strong>{{ formatSec(row.gpuBuildColdSec) }}</strong></td>
+                <td class="num sb-td-speedup">{{ row.buildSpeedup }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="sb-footnote">
+          All build times reflect single-job (<code>-j 1</code>) compilation from Neo source to a
+          runnable binary with <code>clang++-22 -O3</code> on an Intel Core i9-13900 against
+          Verilator 5.020 (at <code>-j 8</code>, Verilator builds <code>BOOM RISC-V SoC</code> in
+          6.86 s). <code>neo-sim GPU (AOT)</code> covers Neo GPU codegen, NVPTX compilation
+          (<code>clang-22 --target=nvptx64-nvidia-cuda -march=sm_120</code>), and host driver
+          compilation. The bars and <code>neo-sim GPU (cold)</code> column also include first-run
+          CUDA driver PTX-to-SASS compilation (<code>cuModuleLoadDataEx</code> with
+          <code>CUDA_CACHE_DISABLE=1</code>), which the driver caches on subsequent runs (0.001 to
+          0.013 s). Custom testbench harnesses with <code>NEO_GPU_NO_DEFAULT_KERNELS</code> compile
+          faster (for example, the <code>BOOM RISC-V SoC</code> harness takes 21.8 s PTX and
+          12.0 s cold JIT). See the
+          <a :href="withBase('/guide/simulation-and-testing#gpu-simulation-format-sim-gpu')">GPU simulation guide</a>
+          for details.
         </p>
       </div>
       <div v-else class="sb-details-body">
@@ -392,11 +538,12 @@ function barWidth(part: number, total: number): string {
           </table>
         </div>
         <p class="sb-footnote">
-          Measured with Clang 22 (<code>-O3 -std=c++20 -march=native -DNDEBUG</code>, medians of 9
-          rotating-order trials) and verified cycle-by-cycle against Icarus or Verilator. See the
+          Throughput measured on 1 P-core of an Intel Core i9-13900 against Verilator 5.020, and
+          verified cycle-by-cycle against Icarus or Verilator. Build times reflect single-job
+          compilation (<code>-j 1</code>; Verilator builds <code>BOOM RISC-V SoC</code> in 6.86 s
+          at <code>-j 8</code>). See the
           <a :href="withBase('/guide/processor#benchmark-simulation-speed')">processor benchmarks</a>
-          for the full ROB 4–32 Clang 22 and GCC 13 tables, additional pipeline benchmarks, and
-          reproduction commands.
+          for the full ROB 4–32 sweep and reproduction commands.
         </p>
       </div>
     </details>
@@ -405,11 +552,16 @@ function barWidth(part: number, total: number): string {
 
 <style scoped>
 .sb-card {
+  --sb-cpu-bar: #4ea3ad;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
   overflow: hidden;
   background: var(--vp-c-bg-elv);
   box-shadow: var(--vp-shadow-1);
+}
+
+:global(.dark) .sb-card {
+  --sb-cpu-bar: #2e727b;
 }
 
 .sb-toolbar {
@@ -460,8 +612,9 @@ function barWidth(part: number, total: number): string {
 
 .sb-legend {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 10px 16px;
   font-size: 13px;
   color: var(--vp-c-text-2);
 }
@@ -480,6 +633,10 @@ function barWidth(part: number, total: number): string {
 
 .sb-swatch-neo {
   background: var(--vp-c-brand-1);
+}
+
+.sb-swatch-cpu {
+  background: var(--sb-cpu-bar);
 }
 
 .sb-swatch-ver {
@@ -543,7 +700,7 @@ function barWidth(part: number, total: number): string {
 
 .sb-bar-line {
   display: grid;
-  grid-template-columns: 68px minmax(0, 1fr) 110px;
+  grid-template-columns: 88px minmax(0, 1fr) 122px;
   align-items: center;
   gap: 12px;
 }
@@ -552,6 +709,7 @@ function barWidth(part: number, total: number): string {
   font-family: var(--vp-font-family-mono);
   font-size: 12px;
   color: var(--vp-c-text-2);
+  white-space: nowrap;
 }
 
 .sb-track {
@@ -569,6 +727,10 @@ function barWidth(part: number, total: number): string {
 
 .sb-fill-neo {
   background: linear-gradient(90deg, var(--vp-c-brand-3), var(--vp-c-brand-1));
+}
+
+.sb-fill-cpu {
+  background: var(--sb-cpu-bar);
 }
 
 .sb-fill-ver {
@@ -682,7 +844,7 @@ function barWidth(part: number, total: number): string {
   }
 
   .sb-bar-line {
-    grid-template-columns: 62px minmax(0, 1fr) 100px;
+    grid-template-columns: 78px minmax(0, 1fr) 108px;
     gap: 8px;
   }
 
@@ -710,7 +872,7 @@ function barWidth(part: number, total: number): string {
   }
 
   .sb-bar-line {
-    grid-template-columns: 58px minmax(0, 1fr) 92px;
+    grid-template-columns: 72px minmax(0, 1fr) 98px;
     gap: 6px;
   }
 

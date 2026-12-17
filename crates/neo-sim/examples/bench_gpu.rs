@@ -204,6 +204,70 @@ fn run_bin_capture(dir: &Path, exe: &Path, args: &[&str]) -> String {
     stdout
 }
 
+const P_CORES: u32 = 8;
+
+fn build_verilator_clang(
+    dir: &Path,
+    sv_path: &Path,
+    driver_cpp: &Path,
+    top_module: &str,
+    obj_dir_name: &str,
+    exe_name: &str,
+    enable_assert: bool,
+) -> PathBuf {
+    let v_obj = dir.join(obj_dir_name);
+    let exe_path = dir.join(exe_name);
+    let mut cmd = Command::new("verilator");
+    cmd.current_dir(dir)
+        .env("CXX", "clang++-22")
+        .env("LINK", "clang++-22")
+        .args([
+            "--cc",
+            "--exe",
+            "--build",
+            "-j",
+            "8",
+            "--compiler",
+            "clang",
+            "-O3",
+        ]);
+    if enable_assert {
+        cmd.arg("--assert");
+    }
+    cmd.args([
+        "--x-initial",
+        "0",
+        "--x-assign",
+        "0",
+        "-Wno-DECLFILENAME",
+        "-Wno-UNUSEDSIGNAL",
+        "-Wno-WIDTHEXPAND",
+        "-Wno-WIDTHTRUNC",
+        "--top-module",
+        top_module,
+        "--Mdir",
+        v_obj.to_str().unwrap(),
+        "-CFLAGS",
+        &format!("-O3 -std=c++20 -march=native -DNDEBUG -pthread -I{}", dir.display()),
+        "-LDFLAGS",
+        "-pthread",
+        "-MAKEFLAGS",
+        "CXX=clang++-22 LINK=clang++-22 OPT_FAST=-O3 OPT_SLOW=-O3 OPT_GLOBAL=-O3",
+        sv_path.to_str().unwrap(),
+        driver_cpp.to_str().unwrap(),
+        "-o",
+        exe_path.to_str().unwrap(),
+    ]);
+    let out = cmd.output().expect("spawn verilator");
+    if !out.status.success() {
+        panic!(
+            "verilator build failed for {top_module}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    exe_path
+}
+
 fn run_bin_live(dir: &Path, exe: &Path, args: &[&str]) {
     let status = Command::new(exe)
         .current_dir(dir)
@@ -257,6 +321,518 @@ fn assemble_riscv_asm(
         .expect("llvm-objcopy-22");
     assert!(c3.status.success(), "{}", String::from_utf8_lossy(&c3.stderr));
     bin
+}
+
+fn bench_cordic() {
+    println!("\n================================================================");
+    println!("1C. `examples/advanced/cordic` 16-Stage Q2.30 CORDIC sin/cos");
+    println!("================================================================");
+
+    let path = repo_root().join("examples/advanced/cordic/cordic.neo");
+    let design = elaborate_file(&path, None);
+    let dir = TempDir::new("bench_cordic");
+    let sv = emit_sv(&design, &SvOptions::default());
+    let (cpu_cpp, sim_rep) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
+    let (gpu_hpp, gpu_rep) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
+    assert!(gpu_rep.open_loop_gpu_eligible, "Cordic16 must be open_loop_gpu_eligible");
+    println!(
+        "  Cordic16 reports: fused_islands={}, max_fused_depth={}, eliminated_regs={}, stateful_regs={}, open_loop_gpu_eligible={}",
+        sim_rep.fused_islands,
+        sim_rep.max_fused_depth,
+        sim_rep.eliminated_regs,
+        sim_rep.stateful_regs,
+        gpu_rep.open_loop_gpu_eligible
+    );
+
+    let sv_path = dir.path().join("Cordic16.sv");
+    fs::write(&sv_path, &sv).unwrap();
+    fs::write(dir.path().join("Cordic16.sim.hpp"), &cpu_cpp).unwrap();
+    fs::write(dir.path().join("Cordic16.gpu.hpp"), &gpu_hpp).unwrap();
+
+    let kern_cpp = r#"
+#define NEO_GPU_NO_DEFAULT_KERNELS
+#include "Cordic16.gpu.hpp"
+
+NEO_GPU_HD NEO_GPU_INLINE uint64_t fnv_mix(uint64_t h, uint64_t v) {
+  return (h ^ v) * 0x100000001b3ULL;
+}
+
+extern "C" NEO_GPU_KERNEL void check_cordic_acc_gpu(
+    const uint32_t* angles_in, uint32_t* cos_out, uint32_t* sin_out, uint32_t n) {
+  uint32_t tid = neo_gpu_global_id();
+  if (tid >= n) return;
+  Cordic16GpuSim sim;
+  auto po = sim.eval_pipe_0(angles_in[tid]);
+  auto o = sim.materialize_out_0(po);
+  cos_out[tid] = o.cos_out;
+  sin_out[tid] = o.sin_out;
+}
+
+extern "C" NEO_GPU_KERNEL void bench_cordic_gpu(
+    uint64_t* hashes_out, uint32_t n_streams, uint32_t blocks, uint32_t base_angle) {
+  uint32_t tid = neo_gpu_global_id();
+  if (tid >= n_streams) return;
+  uint32_t stream_base = base_angle + tid * blocks;
+  Cordic16GpuSim sim;
+  uint64_t sum_c = 0, sum_s = 0;
+  uint32_t xor_cs = 0;
+  for (uint32_t k = 0; k < blocks; ++k) {
+    auto po = sim.eval_pipe_0(stream_base + k);
+    auto o = sim.materialize_out_0(po);
+    sum_c += o.cos_out;
+    sum_s += o.sin_out;
+    xor_cs ^= o.cos_out ^ ((o.sin_out << 13) | (o.sin_out >> 19));
+  }
+  uint64_t h = 0xcbf29ce484222325ULL;
+  h = fnv_mix(h, sum_c);
+  h = fnv_mix(h, sum_s);
+  h = fnv_mix(h, xor_cs);
+  hashes_out[tid] = h;
+}
+"#;
+    let kern_path = dir.path().join("cordic_kern.cpp");
+    let ptx_path = dir.path().join("cordic.ptx");
+    fs::write(&kern_path, kern_cpp).unwrap();
+    let ptx_s = clang_ptx_compile(dir.path(), &kern_path, &ptx_path);
+
+    let ver_hashes_path = dir.path().join("ver_hashes.bin");
+    let ver_bench = format!(
+        r#"
+#include "VCordic16.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <thread>
+#include <vector>
+
+static uint64_t fnv_mix(uint64_t h, uint64_t v) {{
+  return (h ^ v) * 0x100000001b3ULL;
+}}
+
+int main(int argc, char** argv) {{
+  uint32_t base_angle = (argc > 1) ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0)) : 0xc0000000u;
+
+  // Check 1: Accuracy across [-pi/2, pi/2]
+  {{
+    VerilatedContext ctx;
+    ctx.threads(1);
+    VCordic16 v(&ctx);
+    const double pi = std::acos(-1.0);
+    const double test_rad[9] = {{-pi/2, -pi/3, -pi/4, -pi/6, 0.0, pi/6, pi/4, pi/3, pi/2}};
+    uint32_t in_ang[24]{{}};
+    for (int i = 0; i < 9; ++i) {{
+      int32_t q = static_cast<int32_t>(std::llround(test_rad[i] * (double(1ULL << 31) / pi)));
+      if (q == 0x40000000LL) q -= 1;
+      in_ang[i] = static_cast<uint32_t>(q);
+    }}
+    double max_err = 0.0;
+    for (int c = 0; c < 9 + 15; ++c) {{
+      v.angle = in_ang[c];
+      v.t_clk = 0; v.eval();
+      v.t_clk = 1; v.eval();
+      if (c >= 15) {{
+        int i = c - 15;
+        double gc = static_cast<double>(static_cast<int32_t>(v.cos_out)) / double(1 << 30);
+        double gs = static_cast<double>(static_cast<int32_t>(v.sin_out)) / double(1 << 30);
+        max_err = std::max(max_err, std::max(std::fabs(gc - std::cos(test_rad[i])), std::fabs(gs - std::sin(test_rad[i]))));
+      }}
+    }}
+    if (max_err > 1e-4) {{
+      std::fprintf(stderr, "Verilator Cordic16 accuracy FAILED: max_err=%.3e\n", max_err);
+      return 1;
+    }}
+    std::printf("VER_ACC=%.3e\n", max_err);
+  }}
+
+  // Benchmark A: Single-instance throughput (1 P-core, pre-filled N=1,048,576 batch)
+  constexpr size_t N_SINGLE = 1048576;
+  std::vector<uint32_t> angles(N_SINGLE), vcos(N_SINGLE), vsin(N_SINGLE);
+  for (size_t i = 0; i < N_SINGLE; ++i) {{
+    angles[i] = base_angle + static_cast<uint32_t>(i * 2048ULL);
+  }}
+  std::vector<double> t_single;
+  for (int r = 0; r < 6; ++r) {{
+    VerilatedContext ctx;
+    ctx.threads(1);
+    VCordic16 v(&ctx);
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < N_SINGLE; ++i) {{
+      v.angle = angles[i];
+      v.t_clk = 0; v.eval();
+      v.t_clk = 1; v.eval();
+      vcos[i] = v.cos_out;
+      vsin[i] = v.sin_out;
+    }}
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (r > 0) t_single.push_back(dt);
+  }}
+  std::sort(t_single.begin(), t_single.end());
+  uint64_t sh = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i < N_SINGLE; ++i) {{
+    sh = fnv_mix(sh, vcos[i]);
+    sh = fnv_mix(sh, vsin[i]);
+  }}
+  double v1_mcyc = double(N_SINGLE) / t_single[2] / 1e6;
+  std::printf("VER_SINGLE Mcyc=%.2f HASH=%016llx\n", v1_mcyc, (unsigned long long)sh);
+
+  // Benchmark B: Multi-instance / exhaustive sweep (8 P-cores, N=256 streams x 32768)
+  constexpr uint32_t BLOCKS = 32768u;
+  constexpr uint32_t N8 = 256u;
+  constexpr unsigned THR = {pcores}u;
+  std::vector<uint64_t> h8(N8);
+  std::vector<std::unique_ptr<VerilatedContext>> ctxs(THR);
+  for (unsigned w = 0; w < THR; ++w) {{
+    ctxs[w] = std::make_unique<VerilatedContext>();
+    ctxs[w]->threads(1);
+  }}
+  std::vector<double> t8;
+  for (int r = 0; r < 6; ++r) {{
+    std::fill(h8.begin(), h8.end(), 0ULL);
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> ws;
+    ws.reserve(THR);
+    for (unsigned w = 0; w < THR; ++w) {{
+      ws.emplace_back([&, w]() {{
+        VCordic16 v(ctxs[w].get());
+        uint32_t beg = (N8 * w) / THR;
+        uint32_t end = (N8 * (w + 1)) / THR;
+        for (uint32_t tid = beg; tid < end; ++tid) {{
+          uint32_t stream_base = base_angle + tid * BLOCKS;
+          uint64_t sum_c = 0, sum_s = 0;
+          uint32_t xor_cs = 0;
+          for (uint32_t c = 0; c < BLOCKS + 15u; ++c) {{
+            v.angle = (c < BLOCKS) ? (stream_base + c) : 0u;
+            v.t_clk = 0; v.eval();
+            v.t_clk = 1; v.eval();
+            if (c >= 15u) {{
+              uint32_t co = v.cos_out;
+              uint32_t so = v.sin_out;
+              sum_c += co;
+              sum_s += so;
+              xor_cs ^= co ^ ((so << 13) | (so >> 19));
+            }}
+          }}
+          uint64_t h = 0xcbf29ce484222325ULL;
+          h = fnv_mix(h, sum_c);
+          h = fnv_mix(h, sum_s);
+          h = fnv_mix(h, xor_cs);
+          h8[tid] = h;
+        }}
+      }});
+    }}
+    for (auto& th : ws) th.join();
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (r > 0) t8.push_back(dt);
+  }}
+  std::sort(t8.begin(), t8.end());
+  {{
+    std::ofstream hf("{}", std::ios::binary);
+    hf.write(reinterpret_cast<const char*>(h8.data()), N8 * sizeof(uint64_t));
+  }}
+  double v8_mcyc = (double(N8) * BLOCKS) / t8[2] / 1e6;
+  std::printf("VER_8C Mcyc=%.2f\n", v8_mcyc);
+  return 0;
+}}
+"#,
+        ver_hashes_path.display(),
+        pcores = P_CORES
+    );
+    let vp_p = dir.path().join("ver_cordic.cpp");
+    fs::write(&vp_p, ver_bench).unwrap();
+    let v_exe = build_verilator_clang(
+        dir.path(),
+        &sv_path,
+        &vp_p,
+        "Cordic16",
+        "vobj_cordic",
+        "ver_cordic",
+        false,
+    );
+    let v_out = run_bin_capture(dir.path(), &v_exe, &["0xc0000000"]);
+    for line in v_out.lines() {
+        println!("  {line}");
+    }
+
+    let cpu_bench = format!(
+        r#"
+#include "Cordic16.sim.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
+static uint64_t fnv_mix(uint64_t h, uint64_t v) {{
+  return (h ^ v) * 0x100000001b3ULL;
+}}
+
+extern "C" void check_cordic_cpu_acc() {{
+  Cordic16Sim sim;
+  const double pi = std::acos(-1.0);
+  const double test_rad[9] = {{-pi/2, -pi/3, -pi/4, -pi/6, 0.0, pi/6, pi/4, pi/3, pi/2}};
+  uint32_t in_ang[24]{{}}, cos_o[24]{{}}, sin_o[24]{{}};
+  for (int i = 0; i < 9; ++i) {{
+    int32_t q = static_cast<int32_t>(std::llround(test_rad[i] * (double(1ULL << 31) / pi)));
+    if (q == 0x40000000LL) q -= 1;
+    in_ang[i] = static_cast<uint32_t>(q);
+  }}
+  sim.step_batch_soa(in_ang, cos_o, sin_o, 24);
+  double max_err = 0.0;
+  for (int i = 0; i < 9; ++i) {{
+    double gc = static_cast<double>(static_cast<int32_t>(cos_o[i + 15])) / double(1 << 30);
+    double gs = static_cast<double>(static_cast<int32_t>(sin_o[i + 15])) / double(1 << 30);
+    max_err = std::max(max_err, std::max(std::fabs(gc - std::cos(test_rad[i])), std::fabs(gs - std::sin(test_rad[i]))));
+  }}
+  if (max_err > 1e-4) {{
+    std::fprintf(stderr, "CPU Cordic16 accuracy FAILED: max_err=%.3e\n", max_err);
+    std::abort();
+  }}
+  std::printf("CPU_ACC=%.3e\n", max_err);
+}}
+
+extern "C" void bench_cordic_cpu_single(uint32_t base_angle, double* mcyc_out, uint64_t* hash_out) {{
+  constexpr size_t N_SINGLE = 1048576;
+  std::vector<uint32_t> angles(N_SINGLE), ccos(N_SINGLE), csin(N_SINGLE);
+  for (size_t i = 0; i < N_SINGLE; ++i) {{
+    angles[i] = base_angle + static_cast<uint32_t>(i * 2048ULL);
+  }}
+  std::vector<double> ts;
+  for (int r = 0; r < 6; ++r) {{
+    Cordic16Sim s;
+    auto t0 = std::chrono::steady_clock::now();
+    s.step_batch_soa(angles.data(), ccos.data(), csin.data(), N_SINGLE);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (r > 0) ts.push_back(dt);
+  }}
+  std::sort(ts.begin(), ts.end());
+  uint64_t sh = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i < N_SINGLE; ++i) {{
+    sh = fnv_mix(sh, ccos[i]);
+    sh = fnv_mix(sh, csin[i]);
+  }}
+  *mcyc_out = double(N_SINGLE) / ts[2] / 1e6;
+  *hash_out = sh;
+}}
+
+extern "C" void bench_cordic_cpu_8c(
+    uint32_t n_streams, uint32_t blocks, uint32_t base_angle, uint64_t* hashes_out, double* mcyc_out) {{
+  constexpr unsigned THR = {pcores}u;
+  auto run_all = [&]() {{
+    std::vector<std::thread> ws;
+    ws.reserve(THR);
+    for (unsigned w = 0; w < THR; ++w) {{
+      ws.emplace_back([&, w]() {{
+        Cordic16Sim s;
+        std::vector<uint32_t> ang(blocks + 15u, 0u), cos_o(blocks + 15u), sin_o(blocks + 15u);
+        uint32_t beg = (n_streams * w) / THR;
+        uint32_t end = (n_streams * (w + 1)) / THR;
+        for (uint32_t tid = beg; tid < end; ++tid) {{
+          uint32_t stream_base = base_angle + tid * blocks;
+          for (uint32_t k = 0; k < blocks; ++k) ang[k] = stream_base + k;
+          s.step_batch_soa(ang.data(), cos_o.data(), sin_o.data(), blocks + 15u);
+          uint64_t sum_c = 0, sum_s = 0;
+          uint32_t xor_cs = 0;
+          const uint32_t* cp = cos_o.data() + 15u;
+          const uint32_t* sp = sin_o.data() + 15u;
+          for (uint32_t k = 0; k < blocks; ++k) {{
+            uint32_t co = cp[k];
+            uint32_t so = sp[k];
+            sum_c += co;
+            sum_s += so;
+            xor_cs ^= co ^ ((so << 13) | (so >> 19));
+          }}
+          uint64_t h = 0xcbf29ce484222325ULL;
+          h = fnv_mix(h, sum_c);
+          h = fnv_mix(h, sum_s);
+          h = fnv_mix(h, xor_cs);
+          hashes_out[tid] = h;
+        }}
+      }});
+    }}
+    for (auto& th : ws) th.join();
+  }};
+  run_all();
+  std::vector<double> ts;
+  for (int r = 0; r < 5; ++r) {{
+    auto t0 = std::chrono::steady_clock::now();
+    run_all();
+    ts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }}
+  std::sort(ts.begin(), ts.end());
+  *mcyc_out = (double(n_streams) * blocks) / ts[2] / 1e6;
+}}
+"#,
+        pcores = P_CORES
+    );
+
+    let gpu_host = format!(
+        r#"
+#define NEO_GPU_HOST_DRIVER
+#include "Cordic16.gpu.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <vector>
+
+extern "C" void check_cordic_cpu_acc();
+extern "C" void bench_cordic_cpu_single(uint32_t base_angle, double* mcyc_out, uint64_t* hash_out);
+extern "C" void bench_cordic_cpu_8c(
+    uint32_t n_streams, uint32_t blocks, uint32_t base_angle, uint64_t* hashes_out, double* mcyc_out);
+
+int main(int argc, char** argv) {{
+  uint32_t base_angle = (argc > 1) ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0)) : 0xc0000000u;
+  constexpr uint32_t BLOCKS = 32768u;
+
+  check_cordic_cpu_acc();
+
+  neo_gpu::CudaDriver drv; drv.init();
+  std::ifstream pf("{}");
+  std::string ptx((std::istreambuf_iterator<char>(pf)), {{}});
+  auto tj0 = std::chrono::steady_clock::now();
+  neo_gpu::CudaModule mod; mod.load_ptx(&drv, ptx);
+  double jit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tj0).count();
+  void* fn_acc = mod.get_function("check_cordic_acc_gpu");
+  void* fn = mod.get_function("bench_cordic_gpu");
+  auto st = mod.func_stats(fn);
+  std::printf("GPU_STATS compile={ptx_s:.3}s jit=%.3fs regs=%d local=%d max_blks_128=%d\n",
+              jit_s, st.num_regs, st.local_bytes, mod.max_active_blocks(fn, 128));
+
+  {{
+    const double pi = std::acos(-1.0);
+    const double test_rad[9] = {{-pi/2, -pi/3, -pi/4, -pi/6, 0.0, pi/6, pi/4, pi/3, pi/2}};
+    uint32_t h_a[9]{{}}, h_c[9]{{}}, h_s[9]{{}};
+    for (int i = 0; i < 9; ++i) {{
+      int32_t q = static_cast<int32_t>(std::llround(test_rad[i] * (double(1ULL << 31) / pi)));
+      if (q == 0x40000000LL) q -= 1;
+      h_a[i] = static_cast<uint32_t>(q);
+    }}
+    neo_gpu::DeviceBuffer d_a, d_c, d_s;
+    d_a.alloc(&drv, 9 * 4); d_c.alloc(&drv, 9 * 4); d_s.alloc(&drv, 9 * 4);
+    d_a.upload(h_a, 9 * 4);
+    uint64_t pa = d_a.ptr(), pc = d_c.ptr(), ps = d_s.ptr();
+    uint32_t n9 = 9;
+    void* args[] = {{&pa, &pc, &ps, &n9}};
+    drv.launch(fn_acc, 1, 1, 1, 32, 1, 1, 0, nullptr, args);
+    drv.sync();
+    d_c.download(h_c, 9 * 4); d_s.download(h_s, 9 * 4);
+    double max_err = 0.0;
+    for (int i = 0; i < 9; ++i) {{
+      double gc = static_cast<double>(static_cast<int32_t>(h_c[i])) / double(1 << 30);
+      double gs = static_cast<double>(static_cast<int32_t>(h_s[i])) / double(1 << 30);
+      max_err = std::max(max_err, std::max(std::fabs(gc - std::cos(test_rad[i])), std::fabs(gs - std::sin(test_rad[i]))));
+    }}
+    if (max_err > 1e-4) {{
+      std::fprintf(stderr, "GPU Cordic16 accuracy FAILED: max_err=%.3e\n", max_err);
+      return 1;
+    }}
+    std::printf("GPU_ACC=%.3e\n", max_err);
+  }}
+
+  double c1_mcyc = 0.0;
+  uint64_t c1_hash = 0;
+  bench_cordic_cpu_single(base_angle, &c1_mcyc, &c1_hash);
+  std::printf("CPU_SINGLE Mcyc=%.2f HASH=%016llx\n", c1_mcyc, (unsigned long long)c1_hash);
+
+  std::vector<uint64_t> ver_h(256);
+  {{
+    std::ifstream vf("{}", std::ios::binary);
+    vf.read(reinterpret_cast<char*>(ver_h.data()), 256 * sizeof(uint64_t));
+  }}
+
+  std::vector<uint64_t> c_h(1024);
+  double c8_mcyc = 0.0;
+  bench_cordic_cpu_8c(1024u, BLOCKS, base_angle, c_h.data(), &c8_mcyc);
+  for (uint32_t i = 0; i < 256u; ++i) {{
+    if (c_h[i] != ver_h[i]) {{
+      std::fprintf(stderr, "Cordic16 CPU vs Verilator 8c mismatch at %u!\n", i);
+      return 1;
+    }}
+  }}
+  std::printf("CPU_8C Mcyc=%.2f\n", c8_mcyc);
+
+  for (uint32_t n_streams : {{256u, 4096u, 16384u, 65536u}}) {{
+    neo_gpu::DeviceBuffer d_h; d_h.alloc(&drv, size_t(n_streams) * 8);
+    std::vector<uint64_t> g_h(n_streams);
+    uint64_t ph = d_h.ptr();
+    uint32_t ns = n_streams, blk = BLOCKS, ba = base_angle;
+    void* args[] = {{&ph, &ns, &blk, &ba}};
+    std::vector<double> ts;
+    for (int r = 0; r < 6; ++r) {{
+      auto t0 = std::chrono::steady_clock::now();
+      drv.launch(fn, (n_streams + 127) / 128, 1, 1, 128, 1, 1, 0, nullptr, args);
+      drv.sync();
+      d_h.download(g_h.data(), size_t(n_streams) * 8);
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (r == 0) {{
+        for (uint32_t i = 0; i < 256u; ++i) {{
+          if (g_h[i] != ver_h[i]) {{
+            std::fprintf(stderr, "Cordic16 GPU vs Verilator mismatch at %u!\n", i);
+            return 1;
+          }}
+        }}
+      }}
+      if (r > 0) ts.push_back(dt);
+    }}
+    std::sort(ts.begin(), ts.end());
+    double g_mcyc = (double(n_streams) * BLOCKS) / ts[2] / 1e6;
+    std::printf("GPU_E2E N=%u ANGLES=%.2fM Mcyc=%.2f MS=%.3f\n",
+                n_streams, double(n_streams) * BLOCKS / 1e6, g_mcyc, ts[2] * 1e3);
+  }}
+  return 0;
+}}
+"#,
+        ptx_path.display(),
+        ver_hashes_path.display()
+    );
+
+    let g_p = dir.path().join("g.cpp");
+    let c_p = dir.path().join("c.cpp");
+    fs::write(&g_p, gpu_host).unwrap();
+    fs::write(&c_p, cpu_bench).unwrap();
+    let exe = clang_host_compile(dir.path(), &[&g_p, &c_p], "bench_cordic");
+    let n_out = run_bin_capture(dir.path(), &exe, &["0xc0000000"]);
+    for line in n_out.lines() {
+        println!("  {line}");
+    }
+
+    let find_val = |txt: &str, tag: &str, key: &str| -> String {
+        txt.lines()
+            .rev()
+            .find(|l| l.starts_with(tag))
+            .unwrap()
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix(&format!("{key}=")))
+            .unwrap()
+            .to_string()
+    };
+    let v_single_hash = find_val(&v_out, "VER_SINGLE", "HASH");
+    let c_single_hash = find_val(&n_out, "CPU_SINGLE", "HASH");
+    assert_eq!(
+        v_single_hash, c_single_hash,
+        "Cordic16 single-instance Verilator vs CPU hash mismatch!"
+    );
+    let v1: f64 = find_val(&v_out, "VER_SINGLE", "Mcyc").parse().unwrap();
+    let c1: f64 = find_val(&n_out, "CPU_SINGLE", "Mcyc").parse().unwrap();
+    let v8: f64 = find_val(&v_out, "VER_8C", "Mcyc").parse().unwrap();
+    let c8: f64 = find_val(&n_out, "CPU_8C", "Mcyc").parse().unwrap();
+    let g_max: f64 = find_val(&n_out, "GPU_E2E N=65536", "Mcyc").parse().unwrap();
+    println!(
+        "  Cordic16 summary: 1c CPU={c1:.2} vs Verilator={v1:.2} Mcyc/s ({:.1}x) | 8c/GPU: Verilator={v8:.2}, CPU={c8:.2}, GPU-e2e={g_max:.2} Mcyc/s ({:.1}x vs V8c, {:.1}x vs CPU8c)",
+        c1 / v1,
+        g_max / v8,
+        g_max / c8
+    );
 }
 
 fn bench_open_loop() {
@@ -348,14 +924,139 @@ where k < 64 {
     {
         let design = elaborate_source(deep16_src);
         let dir = TempDir::new("ol_deep16");
+        let sv = emit_sv(&design, &SvOptions::default());
         let (cpu_cpp, _) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
         let (gpu_hpp, _) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
+        let sv_path = dir.path().join("DeepPipe16.sv");
+        fs::write(&sv_path, &sv).unwrap();
         fs::write(dir.path().join("DeepPipe16.sim.hpp"), &cpu_cpp).unwrap();
         fs::write(dir.path().join("DeepPipe16.gpu.hpp"), &gpu_hpp).unwrap();
         let ptx_unit = dir.path().join("ptx.cpp");
         fs::write(&ptx_unit, "#include \"DeepPipe16.gpu.hpp\"\n").unwrap();
         let ptx = dir.path().join("DeepPipe16.ptx");
         clang_ptx_compile(dir.path(), &ptx_unit, &ptx);
+
+        let ver_bench = format!(
+            r#"
+#include "VDeepPipe16.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
+
+static uint64_t fnv_mix(uint64_t h, uint64_t v) {{
+  return (h ^ v) * 0x100000001b3ULL;
+}}
+
+int main() {{
+  constexpr size_t WARM = 16;
+  constexpr unsigned THR = {pcores}u;
+  for (size_t n : {{size_t(1) << 20, size_t(1) << 24}}) {{
+    std::vector<uint32_t> a(n), b(n), ox1(n), oy1(n), ox8(n), oy8(n);
+    uint64_t rng = 0xdeadbeefcafebabeULL;
+    for (size_t i = 0; i < n; ++i) {{
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      a[i] = uint32_t(rng);
+      b[i] = uint32_t(rng >> 32);
+    }}
+
+    auto run_1c = [&]() {{
+      VerilatedContext ctx;
+      ctx.threads(1);
+      VDeepPipe16 v(&ctx);
+      for (size_t i = 0; i < n; ++i) {{
+        v.a = a[i]; v.b = b[i];
+        v.t_clk = 0; v.eval();
+        v.t_clk = 1; v.eval();
+        ox1[i] = v.out_x; oy1[i] = v.out_y;
+      }}
+    }};
+    std::vector<double> t1;
+    for (int r = 0; r < 6; ++r) {{
+      auto t0 = std::chrono::steady_clock::now();
+      run_1c();
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (r > 0) t1.push_back(dt);
+    }}
+    std::sort(t1.begin(), t1.end());
+
+    std::vector<std::unique_ptr<VerilatedContext>> ctxs(THR);
+    for (unsigned w = 0; w < THR; ++w) {{
+      ctxs[w] = std::make_unique<VerilatedContext>();
+      ctxs[w]->threads(1);
+    }}
+    auto run_mt = [&]() {{
+      std::vector<std::thread> ws;
+      ws.reserve(THR);
+      for (unsigned w = 0; w < THR; ++w) {{
+        ws.emplace_back([&, w]() {{
+          size_t beg = (n * w) / THR;
+          size_t end = (n * (w + 1)) / THR;
+          VDeepPipe16 v(ctxs[w].get());
+          if (beg > 0) {{
+            size_t w0 = beg > WARM ? beg - WARM : 0;
+            for (size_t i = w0; i < beg; ++i) {{
+              v.a = a[i]; v.b = b[i];
+              v.t_clk = 0; v.eval();
+              v.t_clk = 1; v.eval();
+            }}
+          }}
+          for (size_t i = beg; i < end; ++i) {{
+            v.a = a[i]; v.b = b[i];
+            v.t_clk = 0; v.eval();
+            v.t_clk = 1; v.eval();
+            ox8[i] = v.out_x; oy8[i] = v.out_y;
+          }}
+        }});
+      }}
+      for (auto& th : ws) th.join();
+    }};
+    std::vector<double> t8;
+    for (int r = 0; r < 6; ++r) {{
+      std::fill(ox8.begin(), ox8.end(), 0u);
+      std::fill(oy8.begin(), oy8.end(), 0u);
+      auto t0 = std::chrono::steady_clock::now();
+      run_mt();
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (r == 0) {{
+        for (size_t i = 0; i < n; ++i) {{
+          if (ox8[i] != ox1[i] || oy8[i] != oy1[i]) {{
+            std::fprintf(stderr, "Verilator DeepPipe16 8c mismatch at %zu!\n", i);
+            return 1;
+          }}
+        }}
+      }}
+      if (r > 0) t8.push_back(dt);
+    }}
+    std::sort(t8.begin(), t8.end());
+
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; ++i) {{
+      h = fnv_mix(h, (uint64_t(oy1[i]) << 32) | ox1[i]);
+    }}
+    std::printf("VER_DEEP16 N=%zu V1=%.2f V8=%.2f HASH=%016llx\n",
+                n, n / t1[2] / 1e6, n / t8[2] / 1e6, (unsigned long long)h);
+  }}
+  return 0;
+}}
+"#,
+            pcores = P_CORES
+        );
+        let vp_p = dir.path().join("ver_deep16.cpp");
+        fs::write(&vp_p, ver_bench).unwrap();
+        let v_exe = build_verilator_clang(
+            dir.path(),
+            &sv_path,
+            &vp_p,
+            "DeepPipe16",
+            "vobj_deep16",
+            "ver_deep16",
+            false,
+        );
+        let v_out = run_bin_capture(dir.path(), &v_exe, &[]);
 
         let gpu_bench = format!(
             r#"
@@ -367,7 +1068,11 @@ where k < 64 {
 #include <fstream>
 #include <vector>
 
-extern "C" void run_ol_cpu_deep16(const uint32_t*, const uint32_t*, uint32_t*, uint32_t*, size_t, double*);
+extern "C" void run_ol_cpu_deep16(const uint32_t*, const uint32_t*, uint32_t*, uint32_t*, size_t, double*, double*);
+
+static uint64_t fnv_mix(uint64_t h, uint64_t v) {{
+  return (h ^ v) * 0x100000001b3ULL;
+}}
 
 int main() {{
   neo_gpu::CudaDriver drv; drv.init();
@@ -388,8 +1093,8 @@ int main() {{
       h_a[i] = uint32_t(rng);
       h_b[i] = uint32_t(rng >> 32);
     }}
-    double cpu_ms = 0.0;
-    run_ol_cpu_deep16(h_a.data(), h_b.data(), ref_ox.data(), ref_oy.data(), n, &cpu_ms);
+    double cpu1_ms = 0.0, cpu8_ms = 0.0;
+    run_ol_cpu_deep16(h_a.data(), h_b.data(), ref_ox.data(), ref_oy.data(), n, &cpu1_ms, &cpu8_ms);
 
     neo_gpu::DeviceBuffer d_a, d_b, d_ox, d_oy;
     d_a.alloc(&drv, n * 4); d_b.alloc(&drv, n * 4);
@@ -411,10 +1116,12 @@ int main() {{
     launch3();
     d_ox.download(h_ox.data(), n * 4);
     d_oy.download(h_oy.data(), n * 4);
+    uint64_t h = 0xcbf29ce484222325ULL;
     for (size_t i = 0; i < n; ++i) {{
       if (h_ox[i] != ref_ox[i] || h_oy[i] != ref_oy[i]) {{
         std::fprintf(stderr, "DeepPipe16 mismatch at %zu!\n", i); return 1;
       }}
+      h = fnv_mix(h, (uint64_t(ref_oy[i]) << 32) | ref_ox[i]);
     }}
 
     // Device-resident timing (median of 7)
@@ -436,56 +1143,255 @@ int main() {{
     std::sort(e2e_s.begin(), e2e_s.end());
     double dev_mcyc = n / dev_s[3] / 1e6;
     double e2e_mcyc = n / e2e_s[3] / 1e6;
-    double cpu_mcyc = n / (cpu_ms * 1e-3) / 1e6;
+    double cpu1_mcyc = n / (cpu1_ms * 1e-3) / 1e6;
+    double cpu8_mcyc = n / (cpu8_ms * 1e-3) / 1e6;
     double bytes_per_cyc = 16.0; // 2x4B in + 2x4B out
-    std::printf("  DeepPipe16 (N=%zu): CPU=%.2f Mcyc/s | GPU-dev=%.2f Mcyc/s (%.1f GB/s, %.1fx) | GPU-e2e=%.2f Mcyc/s (%.1fx)\n",
-                n, cpu_mcyc, dev_mcyc, dev_mcyc * bytes_per_cyc / 1e3, dev_mcyc / cpu_mcyc, e2e_mcyc, e2e_mcyc / cpu_mcyc);
+    std::printf("NEO_DEEP16 N=%zu CPU1=%.2f CPU8=%.2f DEV=%.2f BW=%.1f E2E=%.2f HASH=%016llx\n",
+                n, cpu1_mcyc, cpu8_mcyc, dev_mcyc, dev_mcyc * bytes_per_cyc / 1e3, e2e_mcyc, (unsigned long long)h);
   }}
   return 0;
 }}
 "#,
             ptx.display()
         );
-        let cpu_bench = r#"
+        let cpu_bench = format!(
+            r#"
 #include "DeepPipe16.sim.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
 #include <vector>
-extern "C" void run_ol_cpu_deep16(const uint32_t* a, const uint32_t* b, uint32_t* ox, uint32_t* oy, size_t n, double* ms_out) {
-  std::vector<double> ts;
-  for (int r = 0; r < 5; ++r) {
+extern "C" void run_ol_cpu_deep16(const uint32_t* a, const uint32_t* b, uint32_t* ox, uint32_t* oy, size_t n, double* ms1_out, double* ms8_out) {{
+  constexpr size_t WARM = 16;
+  constexpr unsigned THR = {pcores}u;
+  std::vector<double> ts1;
+  for (int r = 0; r < 6; ++r) {{
     DeepPipe16Sim s;
     auto t0 = std::chrono::steady_clock::now();
     s.step_batch_soa(a, b, ox, oy, n);
     double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (r > 0) ts.push_back(dt);
-  }
-  std::sort(ts.begin(), ts.end());
-  *ms_out = ts[1];
-  DeepPipe16Sim s;
-  s.step_batch_soa(a, b, ox, oy, n);
-}
-"#;
+    if (r > 0) ts1.push_back(dt);
+  }}
+  std::sort(ts1.begin(), ts1.end());
+  *ms1_out = ts1[2];
+
+  std::vector<uint32_t> ox8(n), oy8(n);
+  std::vector<double> ts8;
+  for (int r = 0; r < 6; ++r) {{
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> ws;
+    ws.reserve(THR);
+    for (unsigned w = 0; w < THR; ++w) {{
+      ws.emplace_back([&, w]() {{
+        size_t beg = (n * w) / THR;
+        size_t end = (n * (w + 1)) / THR;
+        DeepPipe16Sim s;
+        if (beg > 0) {{
+          size_t w0 = beg > WARM ? beg - WARM : 0;
+          uint32_t sx[WARM], sy[WARM];
+          s.step_batch_soa(a + w0, b + w0, sx, sy, beg - w0);
+        }}
+        s.step_batch_soa(a + beg, b + beg, ox8.data() + beg, oy8.data() + beg, end - beg);
+      }});
+    }}
+    for (auto& th : ws) th.join();
+    double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (r == 0) {{
+      for (size_t i = 0; i < n; ++i) {{
+        if (ox8[i] != ox[i] || oy8[i] != oy[i]) {{
+          std::fprintf(stderr, "CPU DeepPipe16 8c mismatch at %zu!\n", i);
+          std::abort();
+        }}
+      }}
+    }}
+    if (r > 0) ts8.push_back(dt);
+  }}
+  std::sort(ts8.begin(), ts8.end());
+  *ms8_out = ts8[2];
+}}
+"#,
+            pcores = P_CORES
+        );
         let g_p = dir.path().join("g.cpp");
         let c_p = dir.path().join("c.cpp");
         fs::write(&g_p, gpu_bench).unwrap();
         fs::write(&c_p, cpu_bench).unwrap();
         let exe = clang_host_compile(dir.path(), &[&g_p, &c_p], "bench_deep16");
-        run_bin_live(dir.path(), &exe, &[]);
+        let n_out = run_bin_capture(dir.path(), &exe, &[]);
+        for (vl, nl) in v_out.lines().zip(n_out.lines()) {
+            let parse = |s: &str, k: &str| -> String {
+                s.split_whitespace()
+                    .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                    .unwrap()
+                    .to_string()
+            };
+            let n_val = parse(nl, "N");
+            assert_eq!(n_val, parse(vl, "N"));
+            assert_eq!(
+                parse(vl, "HASH"),
+                parse(nl, "HASH"),
+                "DeepPipe16 Verilator vs neo-sim hash mismatch at N={n_val}"
+            );
+            let v1: f64 = parse(vl, "V1").parse().unwrap();
+            let v8: f64 = parse(vl, "V8").parse().unwrap();
+            let c1: f64 = parse(nl, "CPU1").parse().unwrap();
+            let c8: f64 = parse(nl, "CPU8").parse().unwrap();
+            let dev: f64 = parse(nl, "DEV").parse().unwrap();
+            let bw: f64 = parse(nl, "BW").parse().unwrap();
+            let e2e: f64 = parse(nl, "E2E").parse().unwrap();
+            println!(
+                "  DeepPipe16 (N={n_val}): Verilator 1c={v1:.2} | 8c={v8:.2} | CPU 1c={c1:.2} | 8c={c8:.2} | GPU-dev={dev:.2} Mcyc/s ({bw:.1} GB/s, {:.1}x vs V8c, {:.1}x vs CPU8c) | GPU-e2e={e2e:.2} Mcyc/s ({:.1}x vs V8c)",
+                dev / v8,
+                dev / c8,
+                e2e / v8
+            );
+        }
     }
 
     // 1B: WidePipe16 (256-bit)
     {
         let design = elaborate_source(wide256_src);
         let dir = TempDir::new("ol_wide16");
+        let sv = emit_sv(&design, &SvOptions::default());
         let (cpu_cpp, _) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
         let (gpu_hpp, _) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
+        let sv_path = dir.path().join("WidePipe16.sv");
+        fs::write(&sv_path, &sv).unwrap();
         fs::write(dir.path().join("WidePipe16.sim.hpp"), &cpu_cpp).unwrap();
         fs::write(dir.path().join("WidePipe16.gpu.hpp"), &gpu_hpp).unwrap();
         let ptx_unit = dir.path().join("ptx.cpp");
         fs::write(&ptx_unit, "#include \"WidePipe16.gpu.hpp\"\n").unwrap();
         let ptx = dir.path().join("WidePipe16.ptx");
         clang_ptx_compile(dir.path(), &ptx_unit, &ptx);
+
+        let ver_bench = format!(
+            r#"
+#include "VWidePipe16.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
+
+static uint64_t fnv_mix(uint64_t h, uint64_t v) {{
+  return (h ^ v) * 0x100000001b3ULL;
+}}
+
+int main() {{
+  constexpr size_t WARM = 16;
+  constexpr unsigned THR = {pcores}u;
+  for (size_t n : {{size_t(1) << 20, size_t(1) << 22}}) {{
+    std::vector<VlWide<8>> va(n), vb(n), vy1(n), vy8(n);
+    uint64_t rng = 0x987654321abcdef0ULL;
+    for (size_t i = 0; i < n; ++i) {{
+      for (size_t w = 0; w < 4; ++w) {{
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        uint64_t av = rng, bv = rng ^ 0xA5A5A5A5A5A5A5A5ULL;
+        va[i][2 * w] = uint32_t(av); va[i][2 * w + 1] = uint32_t(av >> 32);
+        vb[i][2 * w] = uint32_t(bv); vb[i][2 * w + 1] = uint32_t(bv >> 32);
+      }}
+    }}
+
+    auto run_1c = [&]() {{
+      VerilatedContext ctx;
+      ctx.threads(1);
+      VWidePipe16 v(&ctx);
+      for (size_t i = 0; i < n; ++i) {{
+        v.a = va[i]; v.b = vb[i];
+        v.t_clk = 0; v.eval();
+        v.t_clk = 1; v.eval();
+        vy1[i] = v.y;
+      }}
+    }};
+    std::vector<double> t1;
+    for (int r = 0; r < 6; ++r) {{
+      auto t0 = std::chrono::steady_clock::now();
+      run_1c();
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (r > 0) t1.push_back(dt);
+    }}
+    std::sort(t1.begin(), t1.end());
+
+    std::vector<std::unique_ptr<VerilatedContext>> ctxs(THR);
+    for (unsigned w = 0; w < THR; ++w) {{
+      ctxs[w] = std::make_unique<VerilatedContext>();
+      ctxs[w]->threads(1);
+    }}
+    auto run_mt = [&]() {{
+      std::vector<std::thread> ws;
+      ws.reserve(THR);
+      for (unsigned w = 0; w < THR; ++w) {{
+        ws.emplace_back([&, w]() {{
+          size_t beg = (n * w) / THR;
+          size_t end = (n * (w + 1)) / THR;
+          VWidePipe16 v(ctxs[w].get());
+          if (beg > 0) {{
+            size_t w0 = beg > WARM ? beg - WARM : 0;
+            for (size_t i = w0; i < beg; ++i) {{
+              v.a = va[i]; v.b = vb[i];
+              v.t_clk = 0; v.eval();
+              v.t_clk = 1; v.eval();
+            }}
+          }}
+          for (size_t i = beg; i < end; ++i) {{
+            v.a = va[i]; v.b = vb[i];
+            v.t_clk = 0; v.eval();
+            v.t_clk = 1; v.eval();
+            vy8[i] = v.y;
+          }}
+        }});
+      }}
+      for (auto& th : ws) th.join();
+    }};
+    std::vector<double> t8;
+    for (int r = 0; r < 6; ++r) {{
+      std::fill(vy8.begin(), vy8.end(), VlWide<8>{{}});
+      auto t0 = std::chrono::steady_clock::now();
+      run_mt();
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (r == 0) {{
+        for (size_t i = 0; i < n; ++i) {{
+          if (vy8[i] != vy1[i]) {{
+            std::fprintf(stderr, "Verilator WidePipe16 8c mismatch at %zu!\n", i);
+            return 1;
+          }}
+        }}
+      }}
+      if (r > 0) t8.push_back(dt);
+    }}
+    std::sort(t8.begin(), t8.end());
+
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; ++i) {{
+      for (size_t w = 0; w < 4; ++w) {{
+        uint64_t val = (uint64_t(vy1[i][2 * w + 1]) << 32) | vy1[i][2 * w];
+        h = fnv_mix(h, val);
+      }}
+    }}
+    std::printf("VER_WIDE16 N=%zu V1=%.2f V8=%.2f HASH=%016llx\n",
+                n, n / t1[2] / 1e6, n / t8[2] / 1e6, (unsigned long long)h);
+  }}
+  return 0;
+}}
+"#,
+            pcores = P_CORES
+        );
+        let vp_p = dir.path().join("ver_wide16.cpp");
+        fs::write(&vp_p, ver_bench).unwrap();
+        let v_exe = build_verilator_clang(
+            dir.path(),
+            &sv_path,
+            &vp_p,
+            "WidePipe16",
+            "vobj_wide16",
+            "ver_wide16",
+            false,
+        );
+        let v_out = run_bin_capture(dir.path(), &v_exe, &[]);
 
         let gpu_bench = format!(
             r#"
@@ -497,7 +1403,11 @@ extern "C" void run_ol_cpu_deep16(const uint32_t* a, const uint32_t* b, uint32_t
 #include <fstream>
 #include <vector>
 
-extern "C" void run_ol_cpu_wide16(const uint64_t*, const uint64_t*, uint64_t*, size_t, double*);
+extern "C" void run_ol_cpu_wide16(const uint64_t*, const uint64_t*, uint64_t*, size_t, double*, double*);
+
+static uint64_t fnv_mix(uint64_t h, uint64_t v) {{
+  return (h ^ v) * 0x100000001b3ULL;
+}}
 
 int main() {{
   neo_gpu::CudaDriver drv; drv.init();
@@ -517,8 +1427,8 @@ int main() {{
       rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
       flat_a[i] = rng; flat_b[i] = rng ^ 0xA5A5A5A5A5A5A5A5ULL;
     }}
-    double cpu_ms = 0.0;
-    run_ol_cpu_wide16(flat_a.data(), flat_b.data(), ref_y.data(), n, &cpu_ms);
+    double cpu1_ms = 0.0, cpu8_ms = 0.0;
+    run_ol_cpu_wide16(flat_a.data(), flat_b.data(), ref_y.data(), n, &cpu1_ms, &cpu8_ms);
 
     using BV = neo_sim::BitVec<256>;
     std::vector<BV> h_a(n), h_b(n), h_y(n);
@@ -542,11 +1452,13 @@ int main() {{
     }};
     launch3();
     d_y.download(h_y.data(), n * sizeof(BV));
+    uint64_t h = 0xcbf29ce484222325ULL;
     for (size_t i = 0; i < n; ++i) {{
       for (size_t w = 0; w < 4; ++w) {{
         if (h_y[i].word64(w) != ref_y[4*i + w]) {{
           std::fprintf(stderr, "WidePipe16 mismatch at %zu word %zu\n", i, w); return 1;
         }}
+        h = fnv_mix(h, ref_y[4*i + w]);
       }}
     }}
     std::vector<double> dev_s, e2e_s;
@@ -563,49 +1475,119 @@ int main() {{
     std::sort(dev_s.begin(), dev_s.end()); std::sort(e2e_s.begin(), e2e_s.end());
     double dev_mcyc = n / dev_s[3] / 1e6;
     double e2e_mcyc = n / e2e_s[3] / 1e6;
-    double cpu_mcyc = n / (cpu_ms * 1e-3) / 1e6;
+    double cpu1_mcyc = n / (cpu1_ms * 1e-3) / 1e6;
+    double cpu8_mcyc = n / (cpu8_ms * 1e-3) / 1e6;
     double bytes_per_cyc = 96.0; // 2x32B in + 32B out
-    std::printf("  WidePipe16 (256b, N=%zu): CPU=%.2f Mcyc/s | GPU-dev=%.2f Mcyc/s (%.1f GB/s, %.1fx) | GPU-e2e=%.2f Mcyc/s (%.1fx)\n",
-                n, cpu_mcyc, dev_mcyc, dev_mcyc * bytes_per_cyc / 1e3, dev_mcyc / cpu_mcyc, e2e_mcyc, e2e_mcyc / cpu_mcyc);
+    std::printf("NEO_WIDE16 N=%zu CPU1=%.2f CPU8=%.2f DEV=%.2f BW=%.1f E2E=%.2f HASH=%016llx\n",
+                n, cpu1_mcyc, cpu8_mcyc, dev_mcyc, dev_mcyc * bytes_per_cyc / 1e3, e2e_mcyc, (unsigned long long)h);
   }}
   return 0;
 }}
 "#,
             ptx.display()
         );
-        let cpu_bench = r#"
+        let cpu_bench = format!(
+            r#"
 #include "WidePipe16.sim.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
 #include <vector>
-extern "C" void run_ol_cpu_wide16(const uint64_t* fa, const uint64_t* fb, uint64_t* fy, size_t n, double* ms_out) {
+extern "C" void run_ol_cpu_wide16(const uint64_t* fa, const uint64_t* fb, uint64_t* fy, size_t n, double* ms1_out, double* ms8_out) {{
+  constexpr size_t WARM = 16;
+  constexpr unsigned THR = {pcores}u;
   using BV = neo_sim::BitVec<256>;
-  std::vector<BV> a(n), b(n), y(n);
-  for (size_t i = 0; i < n; ++i) {
-    a[i] = BV::from_words({fa[4*i], fa[4*i+1], fa[4*i+2], fa[4*i+3]});
-    b[i] = BV::from_words({fb[4*i], fb[4*i+1], fb[4*i+2], fb[4*i+3]});
-  }
-  std::vector<double> ts;
-  for (int r = 0; r < 5; ++r) {
+  std::vector<BV> a(n), b(n), y(n), y8(n);
+  for (size_t i = 0; i < n; ++i) {{
+    a[i] = BV::from_words({{fa[4*i], fa[4*i+1], fa[4*i+2], fa[4*i+3]}});
+    b[i] = BV::from_words({{fb[4*i], fb[4*i+1], fb[4*i+2], fb[4*i+3]}});
+  }}
+  std::vector<double> ts1;
+  for (int r = 0; r < 6; ++r) {{
     WidePipe16Sim s;
     auto t0 = std::chrono::steady_clock::now();
     s.step_batch_soa(a.data(), b.data(), y.data(), n);
     double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (r > 0) ts.push_back(dt);
-  }
-  std::sort(ts.begin(), ts.end());
-  *ms_out = ts[1];
-  WidePipe16Sim s;
-  s.step_batch_soa(a.data(), b.data(), y.data(), n);
+    if (r > 0) ts1.push_back(dt);
+  }}
+  std::sort(ts1.begin(), ts1.end());
+  *ms1_out = ts1[2];
+
+  std::vector<double> ts8;
+  for (int r = 0; r < 6; ++r) {{
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> ws;
+    ws.reserve(THR);
+    for (unsigned w = 0; w < THR; ++w) {{
+      ws.emplace_back([&, w]() {{
+        size_t beg = (n * w) / THR;
+        size_t end = (n * (w + 1)) / THR;
+        WidePipe16Sim s;
+        if (beg > 0) {{
+          size_t w0 = beg > WARM ? beg - WARM : 0;
+          BV sy[WARM];
+          s.step_batch_soa(a.data() + w0, b.data() + w0, sy, beg - w0);
+        }}
+        s.step_batch_soa(a.data() + beg, b.data() + beg, y8.data() + beg, end - beg);
+      }});
+    }}
+    for (auto& th : ws) th.join();
+    double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (r == 0) {{
+      for (size_t i = 0; i < n; ++i) {{
+        for (size_t w = 0; w < 4; ++w) {{
+          if (y8[i].w[w] != y[i].w[w]) {{
+            std::fprintf(stderr, "CPU WidePipe16 8c mismatch at %zu word %zu!\n", i, w);
+            std::abort();
+          }}
+        }}
+      }}
+    }}
+    if (r > 0) ts8.push_back(dt);
+  }}
+  std::sort(ts8.begin(), ts8.end());
+  *ms8_out = ts8[2];
   for (size_t i = 0; i < n; ++i) for (size_t w = 0; w < 4; ++w) fy[4*i+w] = y[i].w[w];
-}
-"#;
+}}
+"#,
+            pcores = P_CORES
+        );
         let g_p = dir.path().join("g.cpp");
         let c_p = dir.path().join("c.cpp");
         fs::write(&g_p, gpu_bench).unwrap();
         fs::write(&c_p, cpu_bench).unwrap();
         let exe = clang_host_compile(dir.path(), &[&g_p, &c_p], "bench_wide16");
-        run_bin_live(dir.path(), &exe, &[]);
+        let n_out = run_bin_capture(dir.path(), &exe, &[]);
+        for (vl, nl) in v_out.lines().zip(n_out.lines()) {
+            let parse = |s: &str, k: &str| -> String {
+                s.split_whitespace()
+                    .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                    .unwrap()
+                    .to_string()
+            };
+            let n_val = parse(nl, "N");
+            assert_eq!(n_val, parse(vl, "N"));
+            assert_eq!(
+                parse(vl, "HASH"),
+                parse(nl, "HASH"),
+                "WidePipe16 Verilator vs neo-sim hash mismatch at N={n_val}"
+            );
+            let v1: f64 = parse(vl, "V1").parse().unwrap();
+            let v8: f64 = parse(vl, "V8").parse().unwrap();
+            let c1: f64 = parse(nl, "CPU1").parse().unwrap();
+            let c8: f64 = parse(nl, "CPU8").parse().unwrap();
+            let dev: f64 = parse(nl, "DEV").parse().unwrap();
+            let bw: f64 = parse(nl, "BW").parse().unwrap();
+            let e2e: f64 = parse(nl, "E2E").parse().unwrap();
+            println!(
+                "  WidePipe16 (256b, N={n_val}): Verilator 1c={v1:.2} | 8c={v8:.2} | CPU 1c={c1:.2} | 8c={c8:.2} | GPU-dev={dev:.2} Mcyc/s ({bw:.1} GB/s, {:.1}x vs V8c, {:.1}x vs CPU8c) | GPU-e2e={e2e:.2} Mcyc/s ({:.1}x vs V8c)",
+                dev / v8,
+                dev / c8,
+                e2e / v8
+            );
+        }
     }
 }
 
@@ -618,10 +1600,14 @@ fn bench_processor() {
     let root = repo_root().join("examples/advanced/processor/src");
     let design = elaborate_file(&path, Some(&root));
     let dir = TempDir::new("bench_proc");
+    let sv = emit_sv(&design, &SvOptions::default());
     let (cpu_cpp, _) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
     let (gpu_hpp, rep) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
+    let sv_path = dir.path().join("Top.sv");
+    fs::write(&sv_path, &sv).unwrap();
     fs::write(dir.path().join("Top.sim.hpp"), &cpu_cpp).unwrap();
     fs::write(dir.path().join("Top.gpu.hpp"), &gpu_hpp).unwrap();
+    let ref_hash_path = dir.path().join("proc_ref_hashes.bin");
 
     // Custom GPU LFSR kernel keeps instances running on device across 2000 cycles with divergent ALU streams.
     let kern_cpp = r#"
@@ -688,17 +1674,21 @@ int main() {{
 
   const uint32_t cycles = 2000;
   std::vector<uint64_t> c_h(1024), g_h(65536);
-  for (uint32_t thr : {{1u, 16u, 24u}}) {{
+  for (uint32_t thr : {{1u, {pcores}u}}) {{
     uint32_t cn = (thr == 1u) ? 64u : 512u;
     double csec = 0;
     bench_proc_cpu(cn, cycles, thr, c_h.data(), &csec);
     std::printf("  CPU (%2u threads, N=%3u): %.2f Mcyc/s\n", thr, cn, (double(cn)*cycles)/csec/1e6);
   }}
 
-  // Check correctness at N=1024 vs CPU!
+  // Check correctness at N=1024 vs CPU and save 512 hashes for Verilator verification!
   std::vector<uint64_t> ref_h(1024);
   double dummy = 0;
-  bench_proc_cpu(1024, cycles, 16, ref_h.data(), &dummy);
+  bench_proc_cpu(1024, cycles, {pcores}u, ref_h.data(), &dummy);
+  {{
+    std::ofstream hf("{}", std::ios::binary);
+    hf.write(reinterpret_cast<const char*>(ref_h.data()), 512 * sizeof(uint64_t));
+  }}
 
   for (uint32_t n_inst : {{32u, 256u, 1024u, 4096u, 16384u, 65536u}}) {{
     neo_gpu::TopGpuSimRunner runner(drv, mod, n_inst);
@@ -708,7 +1698,7 @@ int main() {{
     uint32_t n = n_inst, c = cycles;
     void* args[] = {{&pt, &ph, &n, &c}};
     std::vector<double> ts;
-    for (int r = 0; r < 5; ++r) {{
+    for (int r = 0; r < 6; ++r) {{
       runner.init();
       drv.sync();
       auto t0 = std::chrono::steady_clock::now();
@@ -724,13 +1714,15 @@ int main() {{
       if (r > 0) ts.push_back(dt);
     }}
     std::sort(ts.begin(), ts.end());
-    double mcyc = (double(n_inst) * cycles) / ts[1] / 1e6;
-    std::printf("  GPU (N=%5u, 2000 cyc): %.2f Mcyc/s (%.3f ms)\n", n_inst, mcyc, ts[1]*1e3);
+    double mcyc = (double(n_inst) * cycles) / ts[2] / 1e6;
+    std::printf("  GPU (N=%5u, 2000 cyc): %.2f Mcyc/s (%.3f ms)\n", n_inst, mcyc, ts[2]*1e3);
   }}
   return 0;
 }}
 "#,
-        ptx_path.display()
+        ptx_path.display(),
+        ref_hash_path.display(),
+        pcores = P_CORES
     );
     let cpu_host = r#"
 #include "Top.sim.hpp"
@@ -773,13 +1765,13 @@ extern "C" void bench_proc_cpu(uint32_t n_inst, uint32_t cycles, uint32_t thread
   };
   run_all();
   std::vector<double> ts;
-  for (int r = 0; r < 3; ++r) {
+  for (int r = 0; r < 5; ++r) {
     auto t0 = std::chrono::steady_clock::now();
     run_all();
     ts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }
   std::sort(ts.begin(), ts.end());
-  *sec_out = ts[1];
+  *sec_out = ts[2];
 }
 "#;
     let _ = rep;
@@ -789,6 +1781,112 @@ extern "C" void bench_proc_cpu(uint32_t n_inst, uint32_t cycles, uint32_t thread
     fs::write(&c_p, cpu_host).unwrap();
     let exe = clang_host_compile(dir.path(), &[&g_p, &c_p], "bench_proc");
     run_bin_live(dir.path(), &exe, &[]);
+
+    let ver_proc_cpp = format!(
+        r#"
+#include "VTop.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <memory>
+#include <thread>
+#include <vector>
+
+static void run_ver_proc(uint32_t n_inst, uint32_t cycles, uint32_t threads, uint64_t* hashes, double* sec_out) {{
+  std::vector<std::unique_ptr<VerilatedContext>> ctxs(threads);
+  for (uint32_t w = 0; w < threads; ++w) {{
+    ctxs[w] = std::make_unique<VerilatedContext>();
+    ctxs[w]->threads(1);
+  }}
+  auto run_all = [&]() {{
+    auto worker = [&](uint32_t w, uint32_t beg, uint32_t end) {{
+      for (uint32_t tid = beg; tid < end; ++tid) {{
+        VTop v(ctxs[w].get());
+        v.fetch_valid = 0;
+        v.insn = 0;
+        v.clk_rst = 1;
+        for (int r = 0; r < 3; ++r) {{ v.clk = 0; v.eval(); v.clk = 1; v.eval(); }}
+        v.clk_rst = 0;
+        uint32_t state = 0x9e3779b9u ^ (tid * 0x85ebca6bu + 1u);
+        uint64_t hash = 0xcbf29ce484222325ULL;
+        for (uint32_t c = 0; c < cycles; ++c) {{
+          if (v.commit) {{
+            hash = (hash ^ (uint64_t(v.commit_pc) ^ (uint64_t(v.commit_data) << 32) ^ v.commit_rd)) * 0x100000001b3ULL;
+          }}
+          state = state * 1664525u + 1013904223u;
+          uint32_t op = state & 7u;
+          uint32_t rd = ((state >> 3) & 31u);
+          uint32_t imm = (state >> 8) & 0x3FFFu;
+          v.fetch_valid = 1;
+          v.insn = (op << 29) | (rd << 24) | imm;
+          v.clk = 0; v.eval();
+          v.clk = 1; v.eval();
+        }}
+        hashes[tid] = hash;
+      }}
+    }};
+    if (threads <= 1) {{ worker(0, 0, n_inst); return; }}
+    std::vector<std::thread> ws;
+    ws.reserve(threads);
+    for (uint32_t w = 0; w < threads; ++w) {{
+      uint32_t b = (n_inst * w) / threads;
+      uint32_t e = (n_inst * (w + 1)) / threads;
+      if (b < e) ws.emplace_back(worker, w, b, e);
+    }}
+    for (auto& t : ws) t.join();
+  }};
+  run_all();
+  std::vector<double> ts;
+  for (int r = 0; r < 5; ++r) {{
+    auto t0 = std::chrono::steady_clock::now();
+    run_all();
+    ts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }}
+  std::sort(ts.begin(), ts.end());
+  *sec_out = ts[2];
+}}
+
+int main() {{
+  std::vector<uint64_t> ref_h(512), v_h(512);
+  {{
+    std::ifstream hf("{}", std::ios::binary);
+    hf.read(reinterpret_cast<char*>(ref_h.data()), 512 * sizeof(uint64_t));
+    if (!hf) {{ std::fprintf(stderr, "missing proc_ref_hashes.bin\n"); return 2; }}
+  }}
+  const uint32_t cycles = 2000;
+  for (uint32_t thr : {{1u, {pcores}u}}) {{
+    uint32_t cn = (thr == 1u) ? 64u : 512u;
+    double vsec = 0;
+    run_ver_proc(cn, cycles, thr, v_h.data(), &vsec);
+    for (uint32_t t = 0; t < cn; ++t) {{
+      if (v_h[t] != ref_h[t]) {{
+        std::fprintf(stderr, "Verilator proc mismatch at thr=%u tid=%u (%016llx vs %016llx)\n",
+                     thr, t, (unsigned long long)v_h[t], (unsigned long long)ref_h[t]);
+        return 1;
+      }}
+    }}
+    std::printf("  Verilator (%2u threads, N=%3u): %.2f Mcyc/s\n", thr, cn, (double(cn)*cycles)/vsec/1e6);
+  }}
+  return 0;
+}}
+"#,
+        ref_hash_path.display(),
+        pcores = P_CORES
+    );
+    let vp_p = dir.path().join("ver_proc.cpp");
+    fs::write(&vp_p, ver_proc_cpp).unwrap();
+    let v_exe = build_verilator_clang(
+        dir.path(),
+        &sv_path,
+        &vp_p,
+        "Top",
+        "vobj",
+        "ver_proc",
+        true,
+    );
+    run_bin_live(dir.path(), &v_exe, &[]);
 }
 
 fn bench_boom_cached(boom_root: &Path, ablate: bool) {
@@ -809,7 +1907,7 @@ fn bench_boom_cached(boom_root: &Path, ablate: bool) {
     let (cpu_cpp, _) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
     fs::write(dir.path().join("BoomCached.sim.hpp"), &cpu_cpp).unwrap();
 
-    // 1. CPU (1, 16, 24, 32 threads) + Verilator 1c
+    // 1. CPU (1 and 8 P-cores) + Verilator (1 and 8 P-cores)
     let sv_path = dir.path().join("BoomCached.sv");
     let sv = emit_sv(&design, &SvOptions::default());
     fs::write(&sv_path, &sv).unwrap();
@@ -821,6 +1919,7 @@ fn bench_boom_cached(boom_root: &Path, ablate: bool) {
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -901,88 +2000,252 @@ int main() {{
   std::sort(t1.begin(), t1.end());
   std::printf("  CPU  1c neo-sim: %.2f Mcyc/s (%.1f ms)\n", 98734.0 / t1[1] / 1e6, t1[1]*1e3);
 
-  for (unsigned nthr : {{16u, 24u, 32u}}) {{
-    auto run_mt = [&]() {{
-      std::vector<std::thread> ts;
-      for (unsigned w = 0; w < nthr; ++w) ts.emplace_back([&]() {{
+  constexpr unsigned nthr = {pcores}u;
+  constexpr unsigned ninst = nthr * 2u;
+  auto run_mt = [&]() {{
+    std::vector<std::thread> ts;
+    ts.reserve(nthr);
+    for (unsigned w = 0; w < nthr; ++w) ts.emplace_back([&]() {{
+      for (unsigned k = 0; k < 2; ++k) {{
         Res r = run_cpu_one(prog, 16);
-        if (r.res != 1 || r.cyc != 98734) std::abort();
-      }});
-      for (auto& t : ts) t.join();
-    }};
+        if (r.res != 1 || r.cyc != 98734 || r.ret != 52216) std::abort();
+      }}
+    }});
+    for (auto& t : ts) t.join();
+  }};
+  run_mt();
+  std::vector<double> tm;
+  for (int r = 0; r < 3; ++r) {{
+    auto s0 = std::chrono::steady_clock::now();
     run_mt();
-    std::vector<double> tm;
-    for (int r = 0; r < 3; ++r) {{
-      auto s0 = std::chrono::steady_clock::now();
-      run_mt();
-      tm.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count());
-    }}
-    std::sort(tm.begin(), tm.end());
-    std::printf("  CPU %2uc neo-sim (%2ux instances): %.2f Mcyc/s\n", nthr, nthr, (98734.0 * nthr) / tm[1] / 1e6);
+    tm.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count());
   }}
+  std::sort(tm.begin(), tm.end());
+  std::printf("  CPU %2uc neo-sim (%2u inst): %.2f Mcyc/s\n", nthr, ninst, (98734.0 * ninst) / tm[1] / 1e6);
   return 0;
 }}
 "#,
-        bin_path.display()
+        bin_path.display(),
+        pcores = P_CORES
     );
     let cpu_p = dir.path().join("cpu_bc.cpp");
     fs::write(&cpu_p, cpu_driver).unwrap();
     let cpu_exe = clang_host_compile(dir.path(), &[&cpu_p], "cpu_bc");
     run_bin_live(dir.path(), &cpu_exe, &[]);
 
-    // Optional Verilator 1c comparison
-    let v_obj = dir.path().join("ver_obj");
-    let v_exe = dir.path().join("ver_bc");
-    let mut v_hpp_dir = dir.path().to_path_buf();
-    let _ = &mut v_hpp_dir;
-    let ver_res = Command::new("verilator")
-        .current_dir(dir.path())
-        .args([
-            "--cc",
-            "--exe",
-            "--build",
-            "-j",
-            "8",
-            "-O3",
-            "--x-initial",
-            "0",
-            "--x-assign",
-            "0",
-            "-Wno-DECLFILENAME",
-            "--top-module",
-            "BoomCached",
-            "--Mdir",
-            v_obj.to_str().unwrap(),
-            "-CFLAGS",
-            "-O3 -std=c++20 -march=native -DNDEBUG -DBOOM_VERILATOR",
-            "-MAKEFLAGS",
-            "CXX=g++ LINK=g++ OPT_FAST=-O3 OPT_SLOW=-O3 OPT_GLOBAL=-O3",
-            sv_path.to_str().unwrap(),
-            boom_root.join("bench/bench_cached.cpp").to_str().unwrap(),
-            "-o",
-            v_exe.to_str().unwrap(),
-        ])
-        .output();
-    if let Ok(vo) = ver_res
-        && vo.status.success()
-    {
-        let mut best = f64::MAX;
-        for _ in 0..3 {
-            let s = run_bin_capture(dir.path(), &v_exe, &[bin_path.to_str().unwrap()]);
-            if let Some(sec_str) = s.split("seconds=").nth(1)
-                && let Ok(sec) = sec_str.trim().parse::<f64>()
-            {
-                best = best.min(sec);
-            }
-        }
-        if best < f64::MAX {
-            println!(
-                "  Verilator 5.020 (1c): {:.2} Mcyc/s ({:.1} ms)",
-                98734.0 / best / 1e6,
-                best * 1e3
-            );
-        }
-    }
+    // Verilator 1c & 8 P-cores with clang++-22
+    let ver_driver = format!(
+        r#"
+#include "VBoomCached.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <thread>
+#include <vector>
+
+struct Core : VBoomCached {{
+  explicit Core(VerilatedContext* ctx) : VBoomCached(ctx) {{}}
+  void evaluate() {{ eval(); }}
+  void edge() {{
+    clk = 1;
+    eval();
+    clk = 0;
+    eval();
+  }}
+  void reset() {{
+    clk = 0;
+    clk_rst = 1;
+    evaluate();
+    edge();
+    clk_rst = 0;
+    evaluate();
+  }}
+}};
+
+template <class Packed>
+inline uint64_t word(const Packed& packed, unsigned index) {{
+  return (uint64_t(packed[2 * index + 1]) << 32) | packed[2 * index];
+}}
+
+template <class Packed>
+inline void put(Packed& packed, unsigned index, uint64_t value) {{
+  packed[2 * index] = uint32_t(value);
+  packed[2 * index + 1] = uint32_t(value >> 32);
+}}
+
+struct Flight {{
+  bool valid = false;
+  bool write = false;
+  uint64_t addr = 0;
+  uint64_t due = 0;
+  std::array<uint64_t, 8> data{{}};
+}};
+struct Res {{ uint64_t res, cyc, ret; }};
+
+static Res run_ver_one(VerilatedContext* ctx, const std::vector<uint8_t>& prog, uint32_t latency) {{
+  std::vector<uint8_t> ram(0x20000, 0);
+  std::memcpy(ram.data(), prog.data(), prog.size());
+  Core core(ctx);
+  core.trap_halt = 1;
+  core.irq_software = 0;
+  core.irq_timer = 0;
+  core.irq_external = 0;
+  core.instruction_ready = 3;
+  core.instruction_refill_valid = 0;
+  core.instruction_refill_fault = 0;
+  core.data_ready = 3;
+  core.data_refill_valid = 0;
+  core.data_refill_fault = 0;
+  for (unsigned i = 0; i < 16; ++i) {{
+    put(core.instruction_refill_data, i, 0);
+    put(core.data_refill_data, i, 0);
+  }}
+  core.reset();
+
+  std::array<std::array<Flight, 2>, 2> inflight{{}};
+  uint64_t retired = 0, last_a1 = 0, final_cycle = 0;
+  for (uint64_t cycle = 1; cycle <= 2000000; ++cycle) {{
+    for (unsigned bus = 0; bus < 2; ++bus) {{
+      auto& ready = bus ? core.data_ready : core.instruction_ready;
+      auto& rvalid = bus ? core.data_refill_valid : core.instruction_refill_valid;
+      auto& rdata = bus ? core.data_refill_data : core.instruction_refill_data;
+      ready = 0;
+      rvalid = 0;
+      for (unsigned id = 0; id < 2; ++id) {{
+        Flight& f = inflight[bus][id];
+        if (!f.valid) {{
+          ready |= 1u << id;
+          continue;
+        }}
+        if (cycle >= f.due) {{
+          rvalid |= 1u << id;
+          if (!f.write) {{
+            const uint8_t* line = &ram[f.addr];
+            for (unsigned w = 0; w < 8; ++w) {{
+              uint64_t v = 0;
+              std::memcpy(&v, line + w * 8, 8);
+              put(rdata, id * 8 + w, v);
+            }}
+          }}
+        }}
+      }}
+    }}
+    core.evaluate();
+    if (core.trap) std::abort();
+    for (unsigned bus = 0; bus < 2; ++bus) {{
+      const unsigned ready = bus ? core.data_ready : core.instruction_ready;
+      const unsigned rvalid = bus ? core.data_refill_valid : core.instruction_refill_valid;
+      const unsigned rready = bus ? core.data_refill_ready : core.instruction_refill_ready;
+      const unsigned valid = bus ? core.data_valid : core.instruction_valid;
+      const unsigned writing = bus ? core.data_write : core.instruction_write;
+      const auto& addrs = bus ? core.data_addr : core.instruction_addr;
+      const auto& data = bus ? core.data_data : core.instruction_data;
+      for (unsigned id = 0; id < 2; ++id) {{
+        const unsigned mask = 1u << id;
+        Flight& f = inflight[bus][id];
+        if (rvalid & rready & mask) {{
+          if (f.write) {{
+            uint8_t* line = &ram[f.addr];
+            for (unsigned w = 0; w < 8; ++w) std::memcpy(line + w * 8, &f.data[w], 8);
+          }}
+          f.valid = false;
+        }}
+        if (valid & ready & mask) {{
+          uint64_t addr = word(addrs, id);
+          if (addr >= 0x80000000ULL) addr -= 0x80000000ULL;
+          if ((addr & 63u) || addr > ram.size() - 64) std::abort();
+          f.addr = addr;
+          f.write = bool(writing & mask);
+          f.valid = true;
+          f.due = cycle + latency;
+          if (f.write) {{
+            for (unsigned w = 0; w < 8; ++w) f.data[w] = word(data, id * 8 + w);
+          }}
+        }}
+      }}
+    }}
+    if (core.commit) {{
+      ++retired;
+      if (core.commit_rd == 11) last_a1 = core.commit_data;
+      if (core.commit_insn == 0x00b53023u) {{
+        final_cycle = cycle;
+        break;
+      }}
+    }}
+    core.edge();
+  }}
+  return {{last_a1, final_cycle, retired}};
+}}
+
+int main() {{
+  std::ifstream bf("{}", std::ios::binary);
+  std::vector<uint8_t> prog((std::istreambuf_iterator<char>(bf)), {{}});
+
+  std::vector<double> t1;
+  for (int r = 0; r < 4; ++r) {{
+    VerilatedContext ctx;
+    ctx.threads(1);
+    auto s0 = std::chrono::steady_clock::now();
+    Res res = run_ver_one(&ctx, prog, 16);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count();
+    if (res.res != 1 || res.cyc != 98734 || res.ret != 52216) return 2;
+    if (r > 0) t1.push_back(dt);
+  }}
+  std::sort(t1.begin(), t1.end());
+  std::printf("  Verilator 1c: %.2f Mcyc/s (%.1f ms)\n", 98734.0 / t1[1] / 1e6, t1[1] * 1e3);
+
+  constexpr unsigned nthr = {pcores}u;
+  constexpr unsigned ninst = nthr * 2u;
+  std::vector<std::unique_ptr<VerilatedContext>> ctxs(nthr);
+  for (unsigned w = 0; w < nthr; ++w) {{
+    ctxs[w] = std::make_unique<VerilatedContext>();
+    ctxs[w]->threads(1);
+  }}
+  auto run_mt = [&]() {{
+    std::vector<std::thread> ts;
+    ts.reserve(nthr);
+    for (unsigned w = 0; w < nthr; ++w) {{
+      ts.emplace_back([&, w]() {{
+        for (unsigned k = 0; k < 2; ++k) {{
+          Res r = run_ver_one(ctxs[w].get(), prog, 16);
+          if (r.res != 1 || r.cyc != 98734 || r.ret != 52216) std::abort();
+        }}
+      }});
+    }}
+    for (auto& t : ts) t.join();
+  }};
+  run_mt();
+  std::vector<double> tm;
+  for (int r = 0; r < 3; ++r) {{
+    auto s0 = std::chrono::steady_clock::now();
+    run_mt();
+    tm.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count());
+  }}
+  std::sort(tm.begin(), tm.end());
+  std::printf("  Verilator %2uc (%2u inst): %.2f Mcyc/s\n", nthr, ninst, (98734.0 * ninst) / tm[1] / 1e6);
+  return 0;
+}}
+"#,
+        bin_path.display(),
+        pcores = P_CORES
+    );
+    let ver_p = dir.path().join("ver_bc.cpp");
+    fs::write(&ver_p, ver_driver).unwrap();
+    let v_exe = build_verilator_clang(
+        dir.path(),
+        &sv_path,
+        &ver_p,
+        "BoomCached",
+        "ver_obj",
+        "ver_bc",
+        false,
+    );
+    run_bin_live(dir.path(), &v_exe, &[]);
 
     // Helper to compile & run a BoomCached GPU config variant (`limbs_32bit`, `use_run_clk`, `warp_dram`).
     let run_gpu_cfg = |label: &str,
@@ -1387,6 +2650,9 @@ fn bench_boom_soc(boom_root: &Path) {
     );
 
     let design = elaborate_file(&boom_root.join("src/soc.neo"), Some(&boom_root.join("src")));
+    let sv_path = dir.path().join("BoomSoc.sv");
+    let sv = emit_sv(&design, &SvOptions::default());
+    fs::write(&sv_path, &sv).unwrap();
     let (cpu_cpp, _) = emit_sim_with_report(&design, &SimOptions::default()).unwrap();
     let (gpu_hpp, _) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
     fs::write(dir.path().join("BoomSoc.sim.hpp"), &cpu_cpp).unwrap();
@@ -1399,6 +2665,7 @@ fn bench_boom_soc(boom_root: &Path) {
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -1463,39 +2730,211 @@ int main() {{
     std::ifstream bf(bpath, std::ios::binary);
     std::vector<uint8_t> prog((std::istreambuf_iterator<char>(bf)), {{}});
     std::vector<double> t1;
-    for (int r = 0; r < 3; ++r) {{
+    for (int r = 0; r < 4; ++r) {{
       auto t0 = std::chrono::steady_clock::now();
       Res res = run_cpu_soc(prog);
       double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (res.res != 1 || res.cyc != exp_cyc) return 2;
       if (r > 0) t1.push_back(dt);
     }}
-    double best1 = std::min(t1[0], t1[1]);
-    std::printf("  [%s] CPU  1c neo-sim: %.2f Mcyc/s (%.1f ms)\n", wname, double(exp_cyc)/best1/1e6, best1*1e3);
-    for (unsigned nthr : {{16u, 24u}}) {{
-      auto run_mt = [&]() {{
-        std::vector<std::thread> ts;
-        for (unsigned w = 0; w < nthr; ++w) ts.emplace_back([&]() {{
+    std::sort(t1.begin(), t1.end());
+    std::printf("  [%s] CPU  1c neo-sim: %.2f Mcyc/s (%.1f ms)\n", wname, double(exp_cyc)/t1[1]/1e6, t1[1]*1e3);
+    constexpr unsigned nthr = {pcores}u;
+    constexpr unsigned ninst = nthr * 2u;
+    auto run_mt = [&]() {{
+      std::vector<std::thread> ts;
+      ts.reserve(nthr);
+      for (unsigned w = 0; w < nthr; ++w) ts.emplace_back([&]() {{
+        for (unsigned k = 0; k < 2; ++k) {{
           Res r = run_cpu_soc(prog); if (r.res != 1 || r.cyc != exp_cyc) std::abort();
-        }});
-        for (auto& t : ts) t.join();
-      }};
-      run_mt();
+        }}
+      }});
+      for (auto& t : ts) t.join();
+    }};
+    run_mt();
+    std::vector<double> tm;
+    for (int r = 0; r < 3; ++r) {{
       auto t0 = std::chrono::steady_clock::now(); run_mt();
-      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      std::printf("  [%s] CPU %2uc neo-sim: %.2f Mcyc/s\n", wname, nthr, (double(exp_cyc)*nthr)/dt/1e6);
+      tm.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }}
+    std::sort(tm.begin(), tm.end());
+    std::printf("  [%s] CPU %2uc neo-sim (%2u inst): %.2f Mcyc/s\n", wname, nthr, ninst, (double(exp_cyc)*ninst)/tm[1]/1e6);
   }}
   return 0;
 }}
 "#,
         cb_bin.display(),
-        sio_bin.display()
+        sio_bin.display(),
+        pcores = P_CORES
     );
     let cpu_p = dir.path().join("cpu_soc.cpp");
     fs::write(&cpu_p, cpu_cpp_src).unwrap();
     let cpu_exe = clang_host_compile(dir.path(), &[&cpu_p], "cpu_soc");
     run_bin_live(dir.path(), &cpu_exe, &[]);
+
+    // Verilator 1c & 8 P-cores with clang++-22
+    let ver_soc_cpp = format!(
+        r#"
+#include "VBoomSoc.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+struct Soc : VBoomSoc {{
+  explicit Soc(VerilatedContext* ctx) : VBoomSoc(ctx) {{}}
+  void evaluate() {{ eval(); }}
+  void edge() {{
+    clk = 1;
+    eval();
+    clk = 0;
+    eval();
+  }}
+  void reset() {{
+    clk = 0;
+    clk_rst = 1;
+    evaluate();
+    edge();
+    clk_rst = 0;
+    evaluate();
+  }}
+}};
+
+struct AxiReadTx {{ bool active=false; uint64_t addr=0; uint8_t id=0, len=0, beat=0; uint64_t ready_at=0; }};
+struct AxiWriteTx {{ bool aw_seen=false; uint64_t addr=0; uint8_t id=0, len=0, beat=0; bool b_pending=false; uint64_t b_ready_at=0; }};
+struct Res {{ uint64_t res, cyc, ret; }};
+
+static Res run_ver_soc(VerilatedContext* ctx, const std::vector<uint8_t>& prog) {{
+  constexpr uint64_t DRAM_BASE = 0x80000000ULL;
+  std::vector<uint8_t> dram(0x20000, 0);
+  std::memcpy(dram.data(), prog.data(), prog.size());
+  Soc soc(ctx);
+  soc.trap_halt = 0; soc.ext_irq = 0; soc.uart_rxd = 1;
+  soc.mem_ar_ready = 0; soc.mem_r_valid = 0; soc.mem_r_data = 0; soc.mem_r_id = 0; soc.mem_r_resp = 0; soc.mem_r_last = 0;
+  soc.mem_aw_ready = 0; soc.mem_w_ready = 0; soc.mem_b_valid = 0; soc.mem_b_id = 0; soc.mem_b_resp = 0;
+  soc.serial_in_valid = 0; soc.serial_in_phit = 0; soc.serial_out_ready = 1;
+  soc.dmi_req_valid = 0; soc.dmi_req_op = 0; soc.dmi_req_addr = 0; soc.dmi_req_data = 0; soc.dmi_resp_ready = 1;
+  soc.reset();
+
+  AxiReadTx ar_tx{{}}; AxiWriteTx aw_tx{{}};
+  uint64_t retired = 0, a1 = 0, fin = 0;
+  for (uint64_t cyc = 1; cyc <= 2000000; ++cyc) {{
+    soc.trap_halt = 0; soc.ext_irq = 0; soc.uart_rxd = 1;
+    soc.serial_in_valid = 0; soc.serial_in_phit = 0; soc.serial_out_ready = 1;
+    soc.dmi_req_valid = 0; soc.dmi_req_op = 0; soc.dmi_req_addr = 0; soc.dmi_req_data = 0; soc.dmi_resp_ready = 1;
+    soc.mem_ar_ready = !ar_tx.active;
+    soc.mem_aw_ready = (!aw_tx.aw_seen) && (!aw_tx.b_pending);
+    soc.mem_w_ready = aw_tx.aw_seen && (!aw_tx.b_pending);
+    soc.mem_r_valid = 0; soc.mem_r_data = 0; soc.mem_r_id = 0; soc.mem_r_resp = 0; soc.mem_r_last = 0;
+    if (ar_tx.active && cyc >= ar_tx.ready_at) {{
+      uint64_t off = (ar_tx.addr - DRAM_BASE) + uint64_t(ar_tx.beat) * 8ULL;
+      if (off + 8 > dram.size()) std::abort();
+      uint64_t word = 0; std::memcpy(&word, &dram[off], 8);
+      soc.mem_r_valid = 1; soc.mem_r_data = word; soc.mem_r_id = ar_tx.id; soc.mem_r_last = (ar_tx.beat == ar_tx.len);
+    }}
+    soc.mem_b_valid = 0; soc.mem_b_id = 0; soc.mem_b_resp = 0;
+    if (aw_tx.b_pending && cyc >= aw_tx.b_ready_at) {{ soc.mem_b_valid = 1; soc.mem_b_id = aw_tx.id; }}
+    soc.evaluate();
+    if (soc.trap && !soc.trap_interrupt) std::abort();
+    if (soc.mem_ar_valid && soc.mem_ar_ready) {{
+      if (soc.mem_ar_addr < DRAM_BASE || soc.mem_ar_addr >= DRAM_BASE + dram.size()) std::abort();
+      ar_tx = {{true, soc.mem_ar_addr, uint8_t(soc.mem_ar_id), uint8_t(soc.mem_ar_len), 0, cyc + 16}};
+    }}
+    if (soc.mem_r_valid && soc.mem_r_ready) {{ if (soc.mem_r_last) ar_tx.active = false; else ++ar_tx.beat; }}
+    if (soc.mem_aw_valid && soc.mem_aw_ready) {{
+      if (soc.mem_aw_addr < DRAM_BASE || soc.mem_aw_addr >= DRAM_BASE + dram.size()) std::abort();
+      aw_tx.aw_seen = true; aw_tx.addr = soc.mem_aw_addr; aw_tx.id = uint8_t(soc.mem_aw_id); aw_tx.len = uint8_t(soc.mem_aw_len); aw_tx.beat = 0;
+    }}
+    if (soc.mem_w_valid && soc.mem_w_ready) {{
+      uint64_t off = (aw_tx.addr - DRAM_BASE) + uint64_t(aw_tx.beat) * 8ULL;
+      if (off + 8 > dram.size()) std::abort();
+      for (unsigned b = 0; b < 8; ++b) if ((soc.mem_w_strb >> b) & 1u) dram[off + b] = uint8_t(soc.mem_w_data >> (8 * b));
+      if (soc.mem_w_last) {{ aw_tx.aw_seen = false; aw_tx.b_pending = true; aw_tx.b_ready_at = cyc + 16; }}
+      else ++aw_tx.beat;
+    }}
+    if (soc.mem_b_valid && soc.mem_b_ready) aw_tx.b_pending = false;
+    if (soc.commit) {{
+      ++retired;
+      if (soc.commit_rd == 11) a1 = soc.commit_data;
+      if (soc.commit_insn == 0x00b53023u) {{ fin = cyc; break; }}
+    }}
+    soc.edge();
+  }}
+  return {{a1, fin, retired}};
+}}
+
+int main() {{
+  constexpr unsigned nthr = {pcores}u;
+  constexpr unsigned ninst = nthr * 2u;
+  std::vector<std::unique_ptr<VerilatedContext>> ctxs(nthr);
+  for (unsigned w = 0; w < nthr; ++w) {{
+    ctxs[w] = std::make_unique<VerilatedContext>();
+    ctxs[w]->threads(1);
+  }}
+  for (auto [wname, bpath, exp_cyc, exp_ret] : {{
+      std::tuple<const char*, const char*, uint64_t, uint64_t>{{"cache_branch_short", "{}", 167736ULL, 52221ULL}},
+      std::tuple<const char*, const char*, uint64_t, uint64_t>{{"soc_io_short", "{}", 120089ULL, 14482ULL}}
+  }}) {{
+    std::ifstream bf(bpath, std::ios::binary);
+    std::vector<uint8_t> prog((std::istreambuf_iterator<char>(bf)), {{}});
+    std::vector<double> t1;
+    for (int r = 0; r < 4; ++r) {{
+      VerilatedContext ctx;
+      ctx.threads(1);
+      auto t0 = std::chrono::steady_clock::now();
+      Res res = run_ver_soc(&ctx, prog);
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (res.res != 1 || res.cyc != exp_cyc || res.ret != exp_ret) return 2;
+      if (r > 0) t1.push_back(dt);
+    }}
+    std::sort(t1.begin(), t1.end());
+    std::printf("  [%s] Verilator 1c: %.2f Mcyc/s (%.1f ms)\n", wname, double(exp_cyc)/t1[1]/1e6, t1[1]*1e3);
+
+    auto run_mt = [&]() {{
+      std::vector<std::thread> ts;
+      ts.reserve(nthr);
+      for (unsigned w = 0; w < nthr; ++w) ts.emplace_back([&, w]() {{
+        for (unsigned k = 0; k < 2; ++k) {{
+          Res r = run_ver_soc(ctxs[w].get(), prog);
+          if (r.res != 1 || r.cyc != exp_cyc || r.ret != exp_ret) std::abort();
+        }}
+      }});
+      for (auto& t : ts) t.join();
+    }};
+    run_mt();
+    std::vector<double> tm;
+    for (int r = 0; r < 3; ++r) {{
+      auto t0 = std::chrono::steady_clock::now(); run_mt();
+      tm.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }}
+    std::sort(tm.begin(), tm.end());
+    std::printf("  [%s] Verilator %2uc (%2u inst): %.2f Mcyc/s\n", wname, nthr, ninst, (double(exp_cyc)*ninst)/tm[1]/1e6);
+  }}
+  return 0;
+}}
+"#,
+        cb_bin.display(),
+        sio_bin.display(),
+        pcores = P_CORES
+    );
+    let ver_p = dir.path().join("ver_soc.cpp");
+    fs::write(&ver_p, ver_soc_cpp).unwrap();
+    let v_exe = build_verilator_clang(
+        dir.path(),
+        &sv_path,
+        &ver_p,
+        "BoomSoc",
+        "ver_obj",
+        "ver_soc",
+        false,
+    );
+    run_bin_live(dir.path(), &v_exe, &[]);
 
     // GPU BoomSoc with shared RO .text + warp-tiled writable DRAM (5120 u64 words = 40 KiB/inst -> fits N=8192 inside ~8.0 GiB VRAM!)
     let gpu_kern = r#"
@@ -1701,14 +3140,37 @@ int main() {{
 fn main() {
     let ablate = std::env::args().any(|a| a == "--ablate")
         || std::env::var("NEO_GPU_ABLATE").ok().as_deref() == Some("1");
+    let mut only: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--only" {
+            only = args.next();
+        } else if let Some(val) = a.strip_prefix("--only=") {
+            only = Some(val.to_string());
+        }
+    }
+    let want = |name: &str| only.as_deref().is_none_or(|o| o == name);
 
-    bench_open_loop();
-    bench_processor();
+    if want("cordic") || want("open_loop") {
+        bench_cordic();
+    }
+    if want("open_loop") {
+        bench_open_loop();
+    }
+    if want("processor") {
+        bench_processor();
+    }
 
-    let Some(boom_root) = boom_neo_root() else {
-        eprintln!("\nSkipping BoomCached/BoomSoc benchmarks (../boom-neo not found).");
-        return;
-    };
-    bench_boom_cached(&boom_root, ablate);
-    bench_boom_soc(&boom_root);
+    if want("boom_cached") || want("boom_soc") {
+        let Some(boom_root) = boom_neo_root() else {
+            eprintln!("\nSkipping BoomCached/BoomSoc benchmarks (../boom-neo not found).");
+            return;
+        };
+        if want("boom_cached") {
+            bench_boom_cached(&boom_root, ablate);
+        }
+        if want("boom_soc") {
+            bench_boom_soc(&boom_root);
+        }
+    }
 }

@@ -136,7 +136,7 @@ Steady-state medians at `n = 1,048,576` (`1M`) cycles (`n = 16,384` shown in par
 
 ### Out-of-Order Processor Benchmark
 
-End-to-end stateful CPU benchmark via `python3 scripts/bench-processor.py` (`examples/advanced/processor`, Intel Core i9-13900 on Linux WSL2 pinned with `taskset -c 2`, Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating trials × 64 replays, every post-edge output verified against Icarus). State-only combinational caching (`eval_state_comb`), O(1) strided/priority/one-hot lowering, sparse `ctz` bit-scan loops, demand-driven pre-seq guards, WAR-reducing shadow minimization, and native `std::array` register unpacking keep `neo-sim` throughput and compile time nearly flat as ROB depth scales from 4 to 32.
+End-to-end stateful CPU benchmark via `python3 scripts/bench-processor.py` (`examples/advanced/processor`, 1 P-core of an Intel Core i9-13900 on Linux WSL2 pinned with `taskset -c 2`, Verilator 5.020, `-O3 -std=c++20 -march=native -DNDEBUG`, median of 9 rotating trials × 64 replays, every post-edge output verified against Icarus). State-only combinational caching (`eval_state_comb`), O(1) strided/priority/one-hot lowering, sparse `ctz` bit-scan loops, demand-driven pre-seq guards, WAR-reducing shadow minimization, and native `std::array` register unpacking keep `neo-sim` throughput and compile time nearly flat as ROB depth scales from 4 to 32.
 
 | ROB Depth | Compiler | Verilator 5.020 | `neo-sim` Unfused | `neo-sim` Fused Scalar | `neo-sim` Batch | Build Time (Fused vs V) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
