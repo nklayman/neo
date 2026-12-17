@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use neo_ir::{
-    BitConst, CaseItem, ClockEdge, Expr, HwType, Implementation, IrAssign, IrCombBlock, IrDesign,
-    IrLoc, IrModule, IrReset, IrResetKind, IrTiming, LValue, ModuleId, PortDir, PropertyKind,
-    SignalId, SignalKind, Stmt, module_port_names, sanitize_ident,
+    BinaryOp, BitConst, CaseItem, ClockEdge, Expr, HwType, Implementation, IrAssign, IrCombBlock,
+    IrDesign, IrLoc, IrModule, IrReset, IrResetKind, IrTiming, LValue, ModuleId, PortDir,
+    PropertyKind, SignalId, SignalKind, Stmt, UnaryOp, module_port_names, sanitize_ident,
 };
 
 use crate::SimError;
@@ -191,6 +191,7 @@ impl FlatMemory {
 pub struct FlatAssertion {
     pub clock: ClockId,
     pub predicate: FlatSigId,
+    pub reset_signal: Option<FlatSigId>,
     pub disabled_on_reset: bool,
     pub message: String,
 }
@@ -455,16 +456,123 @@ impl<'a> Flattener<'a> {
             true,
         )?;
 
-        // Bind active-high reset signals discovered in flat seq_blocks back onto FlatClock.
+        // Resolve active-high wires for active-low `@top` resets even when the clock has no
+        // seq blocks of its own (e.g. used only via `other.withResetFrom(this_clk)`).
+        for fc in &mut self.clocks {
+            if fc.reset_active_high_signal.is_none()
+                && fc.reset_active_low
+                && let Some(port_sig) = fc.reset_port_signal
+            {
+                fc.reset_active_high_signal = self.assigns.iter().find_map(|a| {
+                    let LValue::Whole { signal: wire } = a.lhs else {
+                        return None;
+                    };
+                    let Expr::Unary {
+                        op: UnaryOp::BitNot,
+                        operand,
+                        width: 1,
+                    } = &a.rhs
+                    else {
+                        return None;
+                    };
+                    let Expr::Signal { id, .. } = operand.as_ref() else {
+                        return None;
+                    };
+                    let wsig = FlatSigId(wire.0);
+                    (id.0 == port_sig.0
+                        && self
+                            .signals
+                            .get(wsig.0 as usize)
+                            .is_some_and(|s| s.kind == SignalKind::Wire))
+                    .then_some(wsig)
+                });
+            }
+        }
+
+        // Bind active-high reset signals discovered in flat seq_blocks back onto FlatClock,
+        // ignoring foreign/derived resets (such as `withResetFrom`).
+        let mut owned_resets: HashSet<FlatSigId> = self
+            .clocks
+            .iter()
+            .filter_map(|c| c.reset_active_high_signal)
+            .collect();
         for sb in &self.seq_blocks {
             if let Some(ref rst) = sb.reset {
                 let fc = &mut self.clocks[sb.clock.0 as usize];
-                if fc.reset_active_high_signal.is_none() {
+                if fc.reset_active_high_signal.is_some() {
+                    continue;
+                }
+                let sig_kind = self.signals[rst.signal.0 as usize].kind;
+                let matches_primary = if let Some(port_sig) = fc.reset_port_signal {
+                    sig_kind != SignalKind::Reg
+                        && (rst.signal == port_sig
+                            || (fc.reset_active_low
+                                && self.assigns.iter().any(|a| {
+                                    matches!(a.lhs, LValue::Whole { signal } if signal.0 == rst.signal.0)
+                                        && matches!(
+                                            &a.rhs,
+                                            Expr::Unary {
+                                                op: UnaryOp::BitNot,
+                                                operand,
+                                                width: 1
+                                            } if matches!(operand.as_ref(), Expr::Signal { id, .. } if id.0 == port_sig.0)
+                                        )
+                                })))
+                } else {
+                    top_timing.is_none()
+                        && sig_kind == SignalKind::PortInput
+                        && !owned_resets.contains(&rst.signal)
+                };
+                if matches_primary {
                     fc.reset_active_high_signal = Some(rst.signal);
+                    owned_resets.insert(rst.signal);
+                    if fc.reset_kind.is_none() {
+                        fc.reset_kind = Some(rst.kind);
+                    }
                 }
-                if fc.reset_kind.is_none() {
-                    fc.reset_kind = Some(rst.kind);
-                }
+            }
+        }
+
+        // Normalize assertions whose reset is not the enclosing clock's primary reset (e.g.
+        // `seq clk_b.withResetFrom(clk_a)`) by gating `predicate = rst_sig | predicate` so
+        // `step_<clk>()` skips them whenever that derived reset is asserted.
+        for i in 0..self.assertions.len() {
+            let Some(rst_sig) = self.assertions[i].reset_signal else {
+                continue;
+            };
+            let clock_id = self.assertions[i].clock;
+            let raw_pred = self.assertions[i].predicate;
+            let is_primary = {
+                let fc = &self.clocks[clock_id.0 as usize];
+                fc.reset_port_signal.is_some() && fc.reset_active_high_signal == Some(rst_sig)
+            };
+            if !is_primary {
+                let name = self.alloc_name(&format!("_assert_rst_gate_{}", self.signals.len()));
+                let gated = self.alloc_signal(
+                    name,
+                    Vec::new(),
+                    SignalKind::Wire,
+                    HwType::Bits { width: 1 },
+                );
+                self.assigns.push(IrAssign {
+                    lhs: LValue::Whole {
+                        signal: SignalId(gated.0),
+                    },
+                    rhs: Expr::Binary {
+                        op: BinaryOp::BitOr,
+                        lhs: Box::new(Expr::Signal {
+                            id: SignalId(rst_sig.0),
+                            width: 1,
+                        }),
+                        rhs: Box::new(Expr::Signal {
+                            id: SignalId(raw_pred.0),
+                            width: 1,
+                        }),
+                        width: 1,
+                    },
+                });
+                self.assertions[i].predicate = gated;
+                self.assertions[i].disabled_on_reset = false;
             }
         }
 
@@ -703,6 +811,7 @@ impl<'a> Flattener<'a> {
                 self.assertions.push(FlatAssertion {
                     clock: clock(p.clock)?,
                     predicate: signal(p.predicate)?,
+                    reset_signal: p.reset.map(signal).transpose()?,
                     disabled_on_reset: p.reset.is_some(),
                     message: format!(
                         "{}:{}:{}: assertion failed: {}",

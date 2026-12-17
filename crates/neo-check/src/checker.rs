@@ -305,6 +305,7 @@ impl<'a> Checker<'a> {
             param,
             has_reset,
             root: None,
+            reset_source: None,
         }
     }
 
@@ -321,25 +322,91 @@ impl<'a> Checker<'a> {
             name: source_name,
             param,
             has_reset,
+            reset_source,
             ..
         } = source
         else {
             return ClockDomain::Any;
         };
-        let key = (*source_id, enable.0.clone(), enable.1);
+        let key = (*source_id, *reset_source, enable.0.clone(), enable.1);
         if let Some((_, clock)) = self.mod_ctx.gated_clocks.iter().find(|(k, _)| *k == key) {
             return clock.clone();
         }
+        // Share the physical clock id when the same source clock and enable are gated both with
+        // and without `withResetFrom`, since they tick on identical edges.
+        let id = self
+            .mod_ctx
+            .gated_clocks
+            .iter()
+            .find(|((sid, _, ename, espan), _)| {
+                *sid == *source_id && *ename == enable.0 && *espan == enable.1
+            })
+            .and_then(|(_, c)| match c {
+                ClockDomain::Clock { id, .. } => Some(*id),
+                ClockDomain::Any => None,
+            })
+            .unwrap_or_else(|| self.ids.fresh_clock_id());
         let name = format!("{source_name}.gate({})", enable.0);
         let clock = ClockDomain::Clock {
-            id: self.ids.fresh_clock_id(),
+            id,
             expr: self.ctx.fresh_int(&name),
             name,
             param: param.clone(),
             has_reset: has_reset.clone(),
             root: Some(Box::new(source.family_root().clone())),
+            reset_source: *reset_source,
         };
         self.mod_ctx.gated_clocks.push((key, clock.clone()));
+        clock
+    }
+
+    /// Returns `target.withResetFrom(source)` (§5.3 of the clocks spec), creating it on first
+    /// use in the current module. Preserves `target`'s physical `id`, `param`, and `root` so
+    /// signals interoperate freely while distinguishing resets via `reset_source`.
+    pub(crate) fn reset_synced_clock(
+        &mut self,
+        target: &ClockDomain,
+        source: &ClockDomain,
+    ) -> ClockDomain {
+        let (
+            ClockDomain::Clock {
+                id: tid,
+                name: tname,
+                param: tparam,
+                root: troot,
+                ..
+            },
+            ClockDomain::Clock {
+                id: sid,
+                name: sname,
+                reset_source: srs,
+                ..
+            },
+        ) = (target, source)
+        else {
+            return ClockDomain::Any;
+        };
+        let key = (*tid, *sid, *srs);
+        if let Some((_, clock)) = self
+            .mod_ctx
+            .reset_synced_clocks
+            .iter()
+            .find(|(k, _)| *k == key)
+        {
+            return clock.clone();
+        }
+        let sync_id = self.ids.fresh_clock_id();
+        let name = format!("{tname}.withResetFrom({sname})");
+        let clock = ClockDomain::Clock {
+            id: *tid,
+            expr: self.ctx.fresh_int(&name),
+            name,
+            param: tparam.clone(),
+            has_reset: self.ctx.bool_val(true),
+            root: troot.clone(),
+            reset_source: Some(sync_id),
+        };
+        self.mod_ctx.reset_synced_clocks.push((key, clock.clone()));
         clock
     }
 

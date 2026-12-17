@@ -11,11 +11,13 @@ use neo_ir::{BitConst, Expr, LValue, SignalId, Stmt};
 use neo_syntax::{Expr as AstExpr, RegReset, TopLevelItem};
 
 use crate::builder::ModuleBuilder;
-use crate::value::{ElabType, Scope};
+use crate::value::{ElabClock, ElabType, Scope};
 use crate::Elaborator;
 
 /// Longest register chain one `Reg(x, cycles: n)` can create.
 const MAX_REG_CYCLES: u32 = 4096;
+/// Longest flop chain one `Synchronize(x, clk, stages: n)` can create.
+const MAX_SYNC_STAGES: u32 = 4096;
 
 impl Elaborator<'_> {
     /// Reset statements for register `sig` of type `ty`, or none if its clock has no reset.
@@ -24,13 +26,13 @@ impl Elaborator<'_> {
         &mut self,
         sig: SignalId,
         ty: &ElabType,
-        clock_port: &str,
+        clock: &ElabClock,
         reset: &RegReset,
         span: Span,
         scope: &Scope,
         builder: &mut ModuleBuilder,
     ) -> Vec<Stmt> {
-        if !builder.clock_has_reset(clock_port) || ty.width() == 0 {
+        if clock.reset.is_none() || ty.width() == 0 {
             return Vec::new();
         }
         let slices = match reset {
@@ -131,6 +133,35 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Number of flop stages in a `Synchronize(x, clk, stages: n)` chain (default 2).
+    #[inline(never)]
+    pub(crate) fn sync_stages(
+        &mut self,
+        extra_args: &[AstExpr],
+        span: Span,
+        scope: &Scope,
+        builder: &mut ModuleBuilder,
+    ) -> Option<u32> {
+        let Some(expr) = extra_args.iter().find_map(|a| match a {
+            AstExpr::NamedArg { name, value, .. } if name.name == "stages" => Some(value),
+            _ => None,
+        }) else {
+            return Some(2);
+        };
+        let n = self.eval_uint(expr, scope, Some(builder))?;
+        match u32::try_from(n) {
+            Ok(n) if (2..=MAX_SYNC_STAGES).contains(&n) => Some(n),
+            _ => {
+                self.emit_error(
+                    "elab_invalid_sync_stages",
+                    span,
+                    format!("`Synchronize` stages must be between 2 and {MAX_SYNC_STAGES}, got `{n}`."),
+                );
+                None
+            }
+        }
+    }
+
     /// Records the reset of an anonymous `Reg(x, reset: v)` / `Reg(x, noreset)` / `Reg(x)`
     /// register given its arguments after `x`.
     #[inline(never)]
@@ -139,7 +170,7 @@ impl Elaborator<'_> {
         &mut self,
         sig: SignalId,
         ty: &ElabType,
-        clock_port: &str,
+        clock: &ElabClock,
         extra_args: &[AstExpr],
         span: Span,
         scope: &Scope,
@@ -157,8 +188,8 @@ impl Elaborator<'_> {
                 _ => {}
             }
         }
-        let stmts = self.reg_reset_stmts(sig, ty, clock_port, &reset, span, scope, builder);
-        builder.set_reg_reset(sig, clock_port, stmts);
+        let stmts = self.reg_reset_stmts(sig, ty, clock, &reset, span, scope, builder);
+        builder.set_reg_reset(sig, clock, stmts);
     }
 
     /// Name of the `@reset` variant of union type `ty`: `Invalid` for `Option`.

@@ -864,6 +864,7 @@ impl BuiltinTypeDoc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuiltinFnDoc {
     Reg,
+    Synchronize,
     Clog2,
     Connect,
     Memory,
@@ -876,6 +877,7 @@ enum BuiltinFnDoc {
 impl BuiltinFnDoc {
     const ALL: &'static [Self] = &[
         Self::Reg,
+        Self::Synchronize,
         Self::Clog2,
         Self::Connect,
         Self::Memory,
@@ -900,6 +902,22 @@ impl BuiltinFnDoc {
                     link_ref!(
                         "Cycle Advancement",
                         "/language-reference/timing#cycle-advancement-seq-and-reg",
+                    ),
+                ],
+            },
+            Self::Synchronize => HoverDoc {
+                key: "Synchronize",
+                category: "Clock-Domain Crossing",
+                signature: "Synchronize(x: Bits(1), clk: Clock[, stages: n]) -> Bits(1)",
+                excerpt: "Synchronizes a 1-bit signal from any clock into `Dynamic(clk)` through an unreset flop chain (`stages >= 2`, default `2`), exempt from register reset rules.",
+                links: &[
+                    link_guide!(
+                        "Clock-Domain Crossing",
+                        "/guide/timing-and-clocks#clock-domain-crossing-synchronize",
+                    ),
+                    link_ref!(
+                        "Synchronizers",
+                        "/language-reference/timing#synchronizers",
                     ),
                 ],
             },
@@ -1059,6 +1077,7 @@ enum DotBuiltinDoc {
     Width,
     HasReset,
     Gate,
+    WithResetFrom,
     CastTo,
     AsInt,
     ZExtend,
@@ -1081,6 +1100,7 @@ impl DotBuiltinDoc {
         Self::Width,
         Self::HasReset,
         Self::Gate,
+        Self::WithResetFrom,
         Self::CastTo,
         Self::AsInt,
         Self::ZExtend,
@@ -1146,6 +1166,22 @@ impl DotBuiltinDoc {
                 links: &[
                     link_guide!("Gated Clocks", "/guide/timing-and-clocks#gated-clocks"),
                     link_ref!("Gated Clocks Reference", "/language-reference/timing#gated-clocks"),
+                ],
+            },
+            Self::WithResetFrom => HoverDoc {
+                key: ".withResetFrom",
+                category: "Clock Method",
+                signature: "clk.withResetFrom(other: Clock) -> Clock",
+                excerpt: "Attaches `other`'s reset to `clk` through a 2-stage asynchronous-assert, synchronous-release reset synchronizer.",
+                links: &[
+                    link_guide!(
+                        "Reset Synchronizers",
+                        "/guide/timing-and-clocks#reset-synchronizers-withresetfrom",
+                    ),
+                    link_ref!(
+                        "Resets of Derived Clocks",
+                        "/language-reference/registers-and-resets#resets-belong-to-clocks",
+                    ),
                 ],
             },
             Self::CastTo => HoverDoc {
@@ -1521,6 +1557,7 @@ fn is_dot_method(name: &str) -> bool {
     matches!(
         name,
         "gate"
+            | "withResetFrom"
             | "castTo"
             | "asInt"
             | "zextend"
@@ -1551,6 +1588,7 @@ fn is_bare_builtin_ident(name: &str) -> bool {
     matches!(
         name,
         "Reg"
+            | "Synchronize"
             | "Bits"
             | "Int"
             | "Array"
@@ -1804,6 +1842,10 @@ mod tests {
         assert_eq!(scan_keys("let sync = 0;"), vec!["let"]);
         assert_eq!(scan_keys("for i in 0..n {"), vec!["for", ".."]);
         assert_eq!(scan_keys("@top module M() {}"), vec!["@top", "module"]);
+        assert_eq!(
+            scan_keys("let s = Synchronize(x, clk_b); let c = clk_b.withResetFrom(clk_a);"),
+            vec!["let", "Synchronize", "let", ".withResetFrom"]
+        );
     }
 
     #[test]

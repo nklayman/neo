@@ -1558,6 +1558,7 @@ fn clock_domain_and_timing_display() {
             param: Some("clk_a".to_string()),
             has_reset: ctx.bool_val(false),
             root: None,
+            reset_source: None,
         };
         let clk_b = ClockDomain::Clock {
             id: 2,
@@ -1566,6 +1567,7 @@ fn clock_domain_and_timing_display() {
             param: Some("clk_b".to_string()),
             has_reset: ctx.bool_val(false),
             root: None,
+            reset_source: None,
         };
         assert_eq!(clk_a.to_string(), "clk_a");
         assert_eq!(clk_a.describe_domain(), "clock domain `clk_a`");
@@ -6881,4 +6883,547 @@ module TopFeed(t: Timing) {
         "expected combinational_loop for submodule feedthrough loop, got: {:?}",
         feedthrough.diagnostics
     );
+}
+
+// =============================================================================
+// 16. Phase 3 Crossings: `Synchronize` and `withResetFrom`
+// =============================================================================
+
+#[test]
+fn synchronize_valid_variants_and_control_reset_rules() {
+    let ok = check_single(
+        r#"
+module ParamSync(n: UInt, w: UInt, clk_a: Clock, clk_b: Clock)
+where n >= 2, w == 1 {
+  input a(Dynamic(clk_a)): Bits(w);
+  input en(Dynamic(clk_b)): Bits(1);
+  input flag_int(Dynamic(clk_a)): Int(1);
+  output reg y_default(Dynamic(clk_b)): Bits(1) noreset;
+  output reg y_stages3(Dynamic(clk_b)): Bits(1) noreset;
+  output y_sym(Dynamic(clk_b)): Bits(1);
+  output y_int(Dynamic(clk_b)): Int(1);
+  output y_same(Dynamic(clk_a)): Bits(1);
+  output y_gated(Dynamic(clk_b)): Bits(1);
+} {
+  let g = clk_b.gate(en);
+  assign y_sym = Synchronize(a, clk_b, stages: n);
+  assign y_int = Synchronize(flag_int, clk_b);
+  assign y_same = Synchronize(a, clk_a);
+  assign y_gated = Synchronize(a, g);
+
+  logic in_comb(Dynamic(clk_b)): Bits(1);
+  comb {
+    in_comb = Synchronize(a, clk_b, stages: 3);
+  }
+  seq clk_b {
+    y_default = Synchronize(a, clk_b);
+    y_stages3 = in_comb;
+  }
+}
+"#,
+    );
+    assert!(
+        ok.diagnostics.is_empty(),
+        "expected zero errors and warnings, got: {:?}",
+        ok.diagnostics
+    );
+
+    // Synchronizer flops themselves are exempt from §6.4 when driving an `if`,
+    // while an unreset source-domain control register flowing through `Synchronize`
+    // must still trigger `unreset_control_register`.
+    let src_input_ctrl = check_single(
+        r#"
+module SyncCtrlFromInput(clk_a: Clock, clk_b: Clock) {
+  input req_a(Dynamic(clk_a)): Bits(1);
+  output reg q_b(Dynamic(clk_b)): Int(8) noreset;
+} {
+  logic req_b(Dynamic(clk_b)): Bits(1) = Synchronize(req_a, clk_b);
+  seq clk_b {
+    if req_b {
+      q_b = q_b + 1#8;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&src_input_ctrl).is_empty(),
+        "synchronizer flops reading a primary input must be exempt from §6.4: {:?}",
+        src_input_ctrl.diagnostics
+    );
+
+    let unreset_src_reg = check_single(
+        r#"
+@top
+module SyncUnresetSrcCtrl(clk_a: Clock(reset: sync), clk_b: Clock) {
+  input trigger(Dynamic(clk_a)): Bits(1);
+  output reg q_b(Dynamic(clk_b)): Int(8) noreset;
+} {
+  reg src_flag(Dynamic(clk_a)): Bits(1);
+  seq clk_a {
+    src_flag = trigger;
+  }
+  logic sync_flag(Dynamic(clk_b)): Bits(1) = Synchronize(src_flag, clk_b);
+  seq clk_b {
+    if sync_flag {
+      q_b = q_b + 1#8;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&unreset_src_reg).contains(&"unreset_control_register"),
+        "expected unreset_control_register across Synchronize, got: {:?}",
+        unreset_src_reg.diagnostics
+    );
+
+    let resolved_src_ctrl = check_single(
+        r#"
+@top
+module SyncResolvedSrcCtrl(clk_a: Clock(reset: sync), clk_b: Clock) {
+  input trigger(Dynamic(clk_a)): Bits(1);
+  output reg q_rst(Dynamic(clk_b)): Int(8) noreset;
+  output reg q_noreset(Dynamic(clk_b)): Int(8) noreset;
+} {
+  reg src_rst(Dynamic(clk_a)): Bits(1) = 0#1;
+  reg src_noreset(Dynamic(clk_a)): Bits(1) noreset;
+  seq clk_a {
+    src_rst = trigger;
+    src_noreset = trigger;
+  }
+  seq clk_b {
+    if Synchronize(src_rst, clk_b) {
+      q_rst = q_rst + 1#8;
+    }
+    if Synchronize(src_noreset, clk_b) {
+      q_noreset = q_noreset + 1#8;
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&resolved_src_ctrl).is_empty(),
+        "reset or noreset on source register should satisfy §6.4: {:?}",
+        resolved_src_ctrl.diagnostics
+    );
+}
+
+#[test]
+fn synchronize_rejects_invalid_stages_widths_constants_and_crossings() {
+    let stages_one = check_single(
+        r#"
+module StagesOne(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Bits(1);
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(a, clk_b, stages: 1);
+}
+"#,
+    );
+    assert!(
+        error_codes(&stages_one).contains(&"argument_invariant_error"),
+        "{:?}",
+        stages_one.diagnostics
+    );
+
+    let stages_zero = check_single(
+        r#"
+module StagesZero(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Bits(1);
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(a, clk_b, stages: 0);
+}
+"#,
+    );
+    assert!(
+        error_codes(&stages_zero).contains(&"argument_invariant_error"),
+        "{:?}",
+        stages_zero.diagnostics
+    );
+
+    let stages_unconstrained = check_single(
+        r#"
+module StagesUnconstrained(n: UInt, clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Bits(1);
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(a, clk_b, stages: n);
+}
+"#,
+    );
+    assert!(
+        error_codes(&stages_unconstrained).contains(&"argument_invariant_error"),
+        "{:?}",
+        stages_unconstrained.diagnostics
+    );
+
+    let multi_bit = check_single(
+        r#"
+module MultiBit(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Bits(8);
+  output y(Dynamic(clk_b)): Bits(8);
+} {
+  assign y = Synchronize(a, clk_b);
+}
+"#,
+    );
+    assert!(
+        error_codes(&multi_bit).contains(&"type_mismatch"),
+        "{:?}",
+        multi_bit.diagnostics
+    );
+
+    let sym_width = check_single(
+        r#"
+module SymWidth(w: UInt, clk_a: Clock, clk_b: Clock) where w >= 1 {
+  input a(Dynamic(clk_a)): Bits(w);
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(a, clk_b);
+}
+"#,
+    );
+    assert!(
+        error_codes(&sym_width).contains(&"type_mismatch"),
+        "{:?}",
+        sym_width.diagnostics
+    );
+
+    let struct_arg = check_single(
+        r#"
+struct Pair { a: Bits(1); }
+module NonScalar(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Pair;
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(a, clk_b);
+}
+"#,
+    );
+    assert!(
+        error_codes(&struct_arg).contains(&"type_mismatch"),
+        "{:?}",
+        struct_arg.diagnostics
+    );
+
+    let const_input = check_single(
+        r#"
+module ConstSync(clk_b: Clock) {
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(1#1, clk_b);
+}
+"#,
+    );
+    assert!(
+        error_codes(&const_input).contains(&"synchronize_of_constant"),
+        "{:?}",
+        const_input.diagnostics
+    );
+
+    let bad_extra_args = check_single(
+        r#"
+module BadArgs(clk_a: Clock, clk_b: Clock) {
+  input a(Dynamic(clk_a)): Bits(1);
+  output y(Dynamic(clk_b)): Bits(1);
+} {
+  assign y = Synchronize(a, clk_b, stages: 2, stages: 3, foo: 1);
+}
+"#,
+    );
+    assert!(
+        error_codes(&bad_extra_args).contains(&"invalid_synchronize_argument"),
+        "{:?}",
+        bad_extra_args.diagnostics
+    );
+
+    let missing_arg = check_single(
+        r#"
+module MissingArg(clk_a: Clock) {
+  input a(Dynamic(clk_a)): Bits(1);
+  output y(Dynamic(clk_a)): Bits(1);
+} {
+  assign y = Synchronize(a);
+}
+"#,
+    );
+    assert!(
+        error_codes(&missing_arg).contains(&"argument_count_mismatch"),
+        "{:?}",
+        missing_arg.diagnostics
+    );
+
+    let wrong_dst_clock = check_single(
+        r#"
+module WrongDstClock(clk_a: Clock, clk_b: Clock, clk_c: Clock) {
+  input a(Dynamic(clk_a)): Bits(1);
+  output reg y(Dynamic(clk_c)): Bits(1) noreset;
+} {
+  seq clk_c {
+    y = Synchronize(a, clk_b);
+  }
+}
+"#,
+    );
+    assert!(
+        error_codes(&wrong_dst_clock).contains(&"clock_domain_mismatch"),
+        "{:?}",
+        wrong_dst_clock.diagnostics
+    );
+}
+
+#[test]
+fn with_reset_from_valid_patterns_and_clock_interop() {
+    // 1. Async and sync `@top` reset sources, child reset satisfaction, free interop between
+    //    `clk_b` and `clk_b.withResetFrom(clk_a)` (for both SingleCycle and Dynamic),
+    //    deduplicated repeated `withResetFrom`, ModuleIo::Let, and chaining into `clk_c`.
+    let top_ok = check_single(
+        r#"
+module ChildWithReset(clk: Clock) where clk.hasReset {
+  input inc(Dynamic(clk)): Bits(1);
+  output reg cnt(Dynamic(clk)): Int(8) = 0#8;
+} {
+  seq clk {
+    if inc {
+      cnt = cnt + 1#8;
+    }
+  }
+}
+
+module PipeOnTiming(t: Timing) {
+  input x(t): Int(8);
+  output y(t + 1): Int(8);
+} {
+  assign y = Reg(x, reset: 0#8);
+}
+
+@top
+module TopAsyncSrc(clk_a: Clock(reset: async), clk_b: Clock, clk_c: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  let t_b = Timing(clk_b);
+  let t_br = Timing(clk_b_r);
+  input inc_b(Dynamic(clk_b)): Bits(1);
+  input x_b(t_b): Int(8);
+  input x_br(t_br): Int(8);
+  output reg q_io(Dynamic(clk_b_r)): Int(8) = 0#8;
+  output q_child(Dynamic(clk_b)): Int(8);
+  output q_single_cycle(t_b + 1): Int(8);
+  output q_pipe(Dynamic(clk_b)): Int(8);
+  output q_chain(Dynamic(clk_c)): Int(8);
+} {
+  mod child = ChildWithReset(clk_b.withResetFrom(clk_a));
+  mod pipe = PipeOnTiming(t_br);
+  reg state_b(Dynamic(clk_b_r)): Int(8) = 5#8;
+  reg r_plain(t_b + 1): Int(8) noreset;
+  let clk_c_r = clk_c.withResetFrom(clk_b_r);
+  reg state_c(Dynamic(clk_c_r)): Int(8) = 9#8;
+
+  assign pipe.x = x_br;
+  assign q_pipe = pipe.y;
+
+  assign child.inc = inc_b;
+  assign q_child = child.cnt;
+
+  seq clk_b_r {
+    r_plain = x_b + 1#8;
+    q_io = state_b + x_b;
+    state_b = state_b + 1#8;
+  }
+  assign q_single_cycle = r_plain;
+
+  seq clk_c_r {
+    state_c = state_c + 1#8;
+  }
+  assign q_chain = state_c;
+}
+
+@top
+module TopSyncSrc(clk_a: Clock(reset: sync), clk_b: Clock) {
+  input d(Dynamic(clk_b)): Int(8);
+  output q(Dynamic(clk_b)): Int(8);
+} {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  logic d_r(Dynamic(clk_b_r)): Int(8) = d;
+  assign q = Reg(d_r, reset: 1#8);
+}
+
+module SymbolicWithResetFrom(src: Clock, dst: Clock) where src.hasReset {
+  let dst_r = dst.withResetFrom(src);
+  input en(Dynamic(dst_r)): Bits(1);
+  let g1 = dst.gate(en).withResetFrom(src);
+  let g2 = dst.withResetFrom(src).gate(en);
+  output reg q_gated_order1(Dynamic(g1)): Int(8) = 0#8;
+  output q_gated_order2(Dynamic(dst)): Int(8);
+} {
+  reg r_g2(Dynamic(g2)): Int(8) = 0#8;
+  mod c1 = ChildWithReset(g1);
+  mod c2 = ChildWithReset(g2);
+  assign c1.inc = en;
+  assign c2.inc = en;
+  seq g1 {
+    q_gated_order1 = c1.cnt;
+  }
+  seq g2 {
+    r_g2 = c2.cnt;
+  }
+  assign q_gated_order2 = r_g2;
+}
+"#,
+    );
+    assert!(
+        top_ok.diagnostics.is_empty(),
+        "expected zero errors and warnings (including no ineffective_reset), got: {:?}",
+        top_ok.diagnostics
+    );
+
+    // Control: without `withResetFrom`, resetting a reg on a resetless `@top` clock warns.
+    let warn_without = check_single(
+        r#"
+@top
+module PlainResetWarn(clk_b: Clock) {
+  input d(Dynamic(clk_b)): Int(8);
+  output reg q(Dynamic(clk_b)): Int(8) = 0#8;
+} {
+  seq clk_b { q = d; }
+}
+"#,
+    );
+    assert!(
+        warning_codes(&warn_without).contains(&"ineffective_reset"),
+        "{:?}",
+        warn_without.diagnostics
+    );
+}
+
+#[test]
+fn with_reset_from_rejects_invalid_sources_targets_args_and_clock_eq() {
+    // 1. `@top` resetless source -> `clock_has_no_reset`
+    let top_no_src_rst = check_single(
+        r#"
+@top
+module TopNoSrcRst(clk_a: Clock, clk_b: Clock) {
+  output reg q(Dynamic(clk_b)): Bits(1) = 0#1;
+} {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  seq clk_b_r { q = 1#1; }
+}
+"#,
+    );
+    assert!(
+        error_codes(&top_no_src_rst).contains(&"clock_has_no_reset"),
+        "{:?}",
+        top_no_src_rst.diagnostics
+    );
+
+    // 2. Non-`@top` symbolic source missing `where src.hasReset` -> `clock_has_no_reset`
+    let sym_no_src_rst = check_single(
+        r#"
+module SymNoSrcRst(src: Clock, dst: Clock) {
+  let dst_r = dst.withResetFrom(src);
+  output reg q(Dynamic(dst_r)): Bits(1) = 0#1;
+} {
+  seq dst_r { q = 1#1; }
+}
+"#,
+    );
+    assert!(
+        error_codes(&sym_no_src_rst).contains(&"clock_has_no_reset"),
+        "{:?}",
+        sym_no_src_rst.diagnostics
+    );
+
+    // 3. Target already has reset -> `clock_already_has_reset` (including self & double wrap)
+    let self_reset = check_single(
+        r#"
+@top
+module SelfReset(clk_a: Clock(reset: async)) {
+  output reg q(Dynamic(clk_a)): Bits(1) = 0#1;
+} {
+  let bad = clk_a.withResetFrom(clk_a);
+  seq bad { q = 1#1; }
+}
+"#,
+    );
+    assert!(
+        error_codes(&self_reset).contains(&"clock_already_has_reset"),
+        "{:?}",
+        self_reset.diagnostics
+    );
+
+    let double_wrap = check_single(
+        r#"
+@top
+module DoubleWrap(clk_a: Clock(reset: async), clk_b: Clock, clk_c: Clock(reset: sync)) {
+  output reg q(Dynamic(clk_b)): Bits(1) = 0#1;
+} {
+  let b1 = clk_b.withResetFrom(clk_a);
+  let b2 = b1.withResetFrom(clk_c);
+  seq b2 { q = 1#1; }
+}
+"#,
+    );
+    assert!(
+        error_codes(&double_wrap).contains(&"clock_already_has_reset"),
+        "{:?}",
+        double_wrap.diagnostics
+    );
+
+    // 4. Non-clock argument -> `invalid_clock`
+    let non_clock_arg = check_single(
+        r#"
+module NonClockArg(clk_b: Clock) {
+  output q(Dynamic(clk_b)): Bits(1);
+} {
+  let bad = clk_b.withResetFrom(1);
+  assign q = 0#1;
+}
+"#,
+    );
+    assert!(
+        error_codes(&non_clock_arg).contains(&"invalid_clock"),
+        "{:?}",
+        non_clock_arg.diagnostics
+    );
+
+    // 5. `where c1 == c2` rejects `(clk_b, clk_b_r)` while accepting `(clk_b_r, clk_b_r)`
+    let clock_eq_mismatch = check_single(
+        r#"
+module RequireEq(c1: Clock, c2: Clock) where c1 == c2 {
+  input x(Dynamic(c1)): Bits(1);
+  output y(Dynamic(c2)): Bits(1);
+} {
+  assign y = x;
+}
+
+@top
+module TestEq(clk_a: Clock(reset: async), clk_b: Clock) {
+  input x(Dynamic(clk_b)): Bits(1);
+  output y_bad(Dynamic(clk_b)): Bits(1);
+  output y_ok(Dynamic(clk_b)): Bits(1);
+} {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  mod bad = RequireEq(clk_b, clk_b_r);
+  mod ok = RequireEq(clk_b_r, clk_b_r);
+  assign bad.x = x;
+  assign ok.x = x;
+  assign y_bad = bad.y;
+  assign y_ok = ok.y;
+}
+"#,
+    );
+    let eq_errs: Vec<_> = clock_eq_mismatch
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(
+        eq_errs.len(),
+        1,
+        "expected exactly 1 argument_invariant_error on `(clk_b, clk_b_r)`, got: {:?}",
+        clock_eq_mismatch.diagnostics
+    );
+    assert_eq!(eq_errs[0].code, "argument_invariant_error");
 }

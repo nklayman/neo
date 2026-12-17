@@ -55,6 +55,31 @@ A clock domain is a clock plus an optional reset. Modules never take separate re
 - The kind and polarity only affect code generation and port names. Module bodies never see them, so a module works with any kind of reset.
 - Whoever drives the chip's reset pins is responsible for releasing an `@top` async reset in step with its clock.
 
+### Attaching a reset with `withResetFrom`
+
+A clock without a reset can obtain one from another clock using `clk.withResetFrom(other)`:
+
+```neo
+@top
+module DualResetTop(clk_a: Clock(reset: async), clk_b: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input inc(Dynamic(clk_b)): Bits(1);
+  output reg count(Dynamic(clk_b_r)): Int(8) = 0#8;
+} {
+  seq clk_b_r {
+    if inc {
+      count = count + 1#8;
+    }
+  }
+}
+```
+
+- **Source requirement**: `other` must have a reset proven by Z3 (`other.hasReset`); otherwise Neo emits `clock_has_no_reset`. In a non-`@top` module, constrain the source parameter with `where other.hasReset`.
+- **Target requirement**: `clk` must not already have a reset (`clock_already_has_reset`). Calling `clk.withResetFrom(other)` more than once on different target expressions with the same source reset deduplicates to the same reset synchronizer.
+- **Resulting clock**: `clk.withResetFrom(other)` has `hasReset == true`, satisfies `where c.hasReset`, and suppresses `ineffective_reset`. You can bind it in the module's I/O block (`let clk_b_r = clk_b.withResetFrom(clk_a);`) so ports and registers in the signature can reference `clk_b_r`.
+- **Same physical clock**: `clk` and `clk.withResetFrom(other)` run on the same physical clock, so `SingleCycle` and `Dynamic` signals interoperate freely between them. In `where` clauses, however, `c1 == c2` compares both clock and reset attachment, so `clk` and `clk.withResetFrom(other)` are not equal.
+- **Composability**: `withResetFrom` composes with `.gate(en)` in either order (`clk.gate(en).withResetFrom(other)` and `clk.withResetFrom(other).gate(en)`) and can be chained across domains (`clk_c.withResetFrom(clk_b.withResetFrom(clk_a))`).
+
 ## Reset Values
 
 - `= v` means "while this clock's reset is active, this register becomes `v`". A reset value on a clock known to have no reset has no effect and produces a warning.
@@ -86,7 +111,7 @@ reg req(t + 1): MemReq(16);   // resets to .Idle (tag bits only)
 After default reset variants are applied, a register that has neither a reset value nor `noreset` is an error when either of these holds:
 
 1. **Its type holds state** (`unreset_state_register`): an enum, or a union with no `@reset` variant, that isn't inside another union's payload.
-2. **Its value reaches a control decision** (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, the scrutinee of a `match`, or a dynamic address or select mask. The checker follows wires, registers, logic function arguments, module ports and interface connections. If a [fold](/language-reference/logic-types/collections#indexed-mapping-reduction-and-folding) branches on its accumulator, the check follows the initial value on the first iteration and the preceding result on later iterations. An empty fold makes no calls.
+2. **Its value reaches a control decision** (`unreset_control_register`): the condition of an `if` or `?:`, a `case` scrutinee or pattern, the scrutinee of a `match`, or a dynamic address or select mask. The checker follows wires, registers, logic function arguments, module ports, interface connections, and [`Synchronize`](/language-reference/timing#crossing-clock-domains-synchronize) calls. The synchronizer flip-flops inside `Synchronize` are themselves unreset and exempt from this check, while an unreset source-domain register reaching a destination control decision through `Synchronize` still triggers `unreset_control_register`. If a [fold](/language-reference/logic-types/collections#indexed-mapping-reduction-and-folding) branches on its accumulator, the check follows the initial value on the first iteration and the preceding result on later iterations. An empty fold makes no calls.
 
 The address check applies to `select`, `write`, `selectBit` and `selectSlice`. It also covers the index decoded by `oneHot`, the mask passed to `selectOneHot`, and the address and byte-enable inputs of a [memory](/language-reference/hardware-modules#memory). A compile-time `arr[i]` has no address register to trace.
 
@@ -133,7 +158,8 @@ Every other register (datapath values) needs no annotation and is not reset.
 - A module is specialized for the reset kind of each of its clocks, since the generated registers differ (for example `Counter_sync` and `Counter_async`).
 - Synchronous reset: `always_ff @(posedge clk) if (clk_rst) ... else ...`.
 - Asynchronous reset: `always_ff @(posedge clk or posedge clk_rst)`. FIRRTL output uses `regreset` with an `AsyncReset`.
-- Registers without a reset are emitted in a separate `always_ff` from reset registers on the same clock, so data registers don't pick up the reset in their sensitivity list or logic.
+- Reset synchronizers (`clk.withResetFrom(other)`): Neo generates a deduplicated 2-stage reset synchronizer (`_<clk>_rst_sync_0` and `_<clk>_rst_sync_1`) clocked by `clk` that asserts asynchronously on `other`'s reset and releases synchronously over two rising edges of `clk`. Registers on `clk.withResetFrom(other)` reset asynchronously from `_<clk>_rst_sync_1` (even when `other`'s own reset is synchronous), and child modules are specialized accordingly.
+- Registers without a reset (and registers with distinct reset sources on the same clock) are emitted in separate `always_ff` blocks on that clock, so unreset data registers and synchronizer chains don't pick up resets in their sensitivity list or logic.
 - Tag-only resets reset just the tag bits of a union register (for example `pipe_q[0] <= 1'b0`).
 
 ## Guarantees and Known Gaps

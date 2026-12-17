@@ -179,10 +179,16 @@ pub(crate) struct ModuleCheckCtx {
     /// distinct hardware instances/wires.
     pub(crate) root_loop_vars: HashMap<AssignRoot, Vec<neo_z3::IntExpr>>,
     pub(crate) ctrl: CtrlState,
-    /// Gated clocks created in this module, keyed by source clock id and enable signal (name and
-    /// declaration), so `c.gate(en)` written twice is the same clock.
+    /// Gated clocks created in this module, keyed by source clock id, reset source, and enable
+    /// signal (name and declaration), so `c.gate(en)` written twice is the same clock while
+    /// `c.gate(en)` and `c.withResetFrom(other).gate(en)` do not collide.
     #[allow(clippy::type_complexity)]
-    pub(crate) gated_clocks: Vec<((u32, String, Option<Span>), ClockDomain)>,
+    pub(crate) gated_clocks: Vec<((u32, Option<u32>, String, Option<Span>), ClockDomain)>,
+    /// Reset-synchronized clocks created in this module, keyed by
+    /// `(target_id, source_id, source_reset_source)`, so `c.withResetFrom(other)` written twice is
+    /// the same clock.
+    #[allow(clippy::type_complexity)]
+    pub(crate) reset_synced_clocks: Vec<((u32, u32, Option<u32>), ClockDomain)>,
 }
 
 /// What a control decision reads (§6.4): the tag of a matched union, or a whole value.

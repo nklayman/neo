@@ -26,6 +26,7 @@ pub fn emit_sv(design: &IrDesign, opts: &SvOptions) -> String {
     let mod_names = neo_ir::design_module_names(design);
     let child_port_names = build_child_port_name_map(design);
     let child_signal_names = build_child_signal_name_map(design);
+    let mut reset_kind_cache = HashMap::new();
 
     let mut out = String::new();
     for (idx, module) in design.modules.iter().enumerate() {
@@ -35,6 +36,9 @@ pub fn emit_sv(design: &IrDesign, opts: &SvOptions) -> String {
         let loc = design.module_locs.get(&module.id);
         let debug = design.module_debug.get(&module.id);
         let timing = design.module_timing.get(&module.id);
+        let (sync_rsts, async_rsts) =
+            collect_module_reset_kinds(design, module.id, &mut reset_kind_cache);
+        let mixed_resets: HashSet<SignalId> = sync_rsts.intersection(&async_rsts).copied().collect();
         let mut emitter = ModuleEmitter::new(
             module,
             loc,
@@ -44,6 +48,7 @@ pub fn emit_sv(design: &IrDesign, opts: &SvOptions) -> String {
             &mod_names,
             &child_port_names,
             &child_signal_names,
+            mixed_resets,
         );
         emitter.emit(&mut out);
     }
@@ -55,6 +60,7 @@ pub fn emit_sv_split(design: &IrDesign, opts: &SvOptions) -> Vec<(String, String
     let mod_names = neo_ir::design_module_names(design);
     let child_port_names = build_child_port_name_map(design);
     let child_signal_names = build_child_signal_name_map(design);
+    let mut reset_kind_cache = HashMap::new();
 
     design
         .modules
@@ -68,6 +74,10 @@ pub fn emit_sv_split(design: &IrDesign, opts: &SvOptions) -> Vec<(String, String
             let loc = design.module_locs.get(&module.id);
             let debug = design.module_debug.get(&module.id);
             let timing = design.module_timing.get(&module.id);
+            let (sync_rsts, async_rsts) =
+                collect_module_reset_kinds(design, module.id, &mut reset_kind_cache);
+            let mixed_resets: HashSet<SignalId> =
+                sync_rsts.intersection(&async_rsts).copied().collect();
             let mut out = String::new();
             let mut emitter = ModuleEmitter::new(
                 module,
@@ -78,11 +88,57 @@ pub fn emit_sv_split(design: &IrDesign, opts: &SvOptions) -> Vec<(String, String
                 &mod_names,
                 &child_port_names,
                 &child_signal_names,
+                mixed_resets,
             );
             emitter.emit(&mut out);
             (name, out)
         })
         .collect()
+}
+
+fn collect_module_reset_kinds(
+    design: &IrDesign,
+    mod_id: ModuleId,
+    cache: &mut HashMap<ModuleId, (HashSet<SignalId>, HashSet<SignalId>)>,
+) -> (HashSet<SignalId>, HashSet<SignalId>) {
+    if let Some(cached) = cache.get(&mod_id) {
+        return cached.clone();
+    }
+    // Insert an empty entry first so cyclic unverified IR cannot infinitely recurse.
+    cache.insert(mod_id, (HashSet::new(), HashSet::new()));
+    let mut sync_resets = HashSet::new();
+    let mut async_resets = HashSet::new();
+    if let Some(module) = design.module(mod_id) {
+        for sb in &module.seq_blocks {
+            if let Some(rst) = &sb.reset {
+                match rst.kind {
+                    IrResetKind::Sync => {
+                        sync_resets.insert(rst.signal);
+                    }
+                    IrResetKind::Async => {
+                        async_resets.insert(rst.signal);
+                    }
+                }
+            }
+        }
+        for inst in &module.instances {
+            let (child_sync, child_async) = collect_module_reset_kinds(design, inst.module, cache);
+            if let Some(child_mod) = design.module(inst.module) {
+                for (port_name, parent_sig) in &inst.connections {
+                    if let Some(cp) = child_mod.port_by_name(port_name) {
+                        if child_sync.contains(&cp.signal) {
+                            sync_resets.insert(*parent_sig);
+                        }
+                        if child_async.contains(&cp.signal) {
+                            async_resets.insert(*parent_sig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cache.insert(mod_id, (sync_resets.clone(), async_resets.clone()));
+    (sync_resets, async_resets)
 }
 
 fn build_child_port_name_map(design: &IrDesign) -> HashMap<ModuleId, HashMap<String, String>> {
@@ -193,10 +249,12 @@ struct ModuleEmitter<'a> {
     localparam_lookup: HashMap<(String, u32, u64), String>,
     has_reset_seq: bool,
     has_unreset_seq: bool,
+    mixed_resets: HashSet<SignalId>,
     expr_depth: usize,
 }
 
 impl<'a> ModuleEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         module: &'a IrModule,
         loc: Option<&'a IrLoc>,
@@ -206,6 +264,7 @@ impl<'a> ModuleEmitter<'a> {
         mod_names: &'a HashMap<ModuleId, String>,
         child_port_names: &'a HashMap<ModuleId, HashMap<String, String>>,
         child_signal_names: &'a HashMap<ModuleId, HashSet<String>>,
+        mixed_resets: HashSet<SignalId>,
     ) -> Self {
         let sig_map = module.signals.iter().map(|s| (s.id, s)).collect();
         let sig_names = signal_names(module);
@@ -244,6 +303,7 @@ impl<'a> ModuleEmitter<'a> {
             localparam_lookup: HashMap::new(),
             has_reset_seq,
             has_unreset_seq,
+            mixed_resets,
             expr_depth: 0,
         }
     }
@@ -355,7 +415,14 @@ impl<'a> ModuleEmitter<'a> {
                     .and_then(|sig| self.signal_inline_comment(sig))
                     .map(|c| format!("  // {c}"))
                     .unwrap_or_default();
+                let is_mixed_rst = self.mixed_resets.contains(&port.signal);
+                if is_mixed_rst {
+                    let _ = writeln!(out, "  /* verilator lint_off SYNCASYNCNET */");
+                }
                 let _ = writeln!(out, "  {dir} {}{pname}{comma}{comment}", sv_logic_prefix(*w));
+                if is_mixed_rst {
+                    let _ = writeln!(out, "  /* verilator lint_on SYNCASYNCNET */");
+                }
             }
             let _ = writeln!(out, ");");
         }
@@ -397,7 +464,14 @@ impl<'a> ModuleEmitter<'a> {
                     .signal_inline_comment(sig)
                     .map(|c| format!("  // {c}"))
                     .unwrap_or_default();
+                let is_mixed_rst = self.mixed_resets.contains(&sig.id);
+                if is_mixed_rst {
+                    let _ = writeln!(out, "  /* verilator lint_off SYNCASYNCNET */");
+                }
                 let _ = writeln!(out, "  {}{sname}{hint};{comment}", sv_logic_prefix(sig.width));
+                if is_mixed_rst {
+                    let _ = writeln!(out, "  /* verilator lint_on SYNCASYNCNET */");
+                }
             }
         }
 

@@ -303,6 +303,7 @@ impl<'a> Elaborator<'a> {
                     }
                     builder.set_signal_timing(sig_id, sig_timing.to_ir());
                     builder.set_signal_gate(sig_id, sig_timing.clock());
+                    builder.set_signal_reset(sig_id, sig_timing.clock());
                     let sig_expr = Expr::Signal {
                         id: sig_id,
                         width: lty.width(),
@@ -354,6 +355,7 @@ impl<'a> Elaborator<'a> {
                         }
                         builder.set_signal_timing(sig_id, f.timing.to_ir());
                         builder.set_signal_gate(sig_id, f.timing.clock());
+                        builder.set_signal_reset(sig_id, f.timing.clock());
                         inst_fields.push(InterfaceFieldVal {
                             name: f.name.clone(),
                             is_output: f.is_output,
@@ -523,7 +525,7 @@ impl<'a> Elaborator<'a> {
                 let _ = span;
                 let clk_port = seq_clock.port.clone();
                 let enable = builder.clock_enable(&seq_clock);
-                builder.property_clock = clk_port.clone();
+                builder.property_clock = Some(seq_clock.clone());
                 let first_property = builder.properties.len();
                 let mut seq_stmts = Vec::new();
                 let mut comb_stmts = Vec::new();
@@ -781,6 +783,7 @@ impl<'a> Elaborator<'a> {
                             reset: canon_reset,
                             gated,
                             gate: None,
+                            reset_signal: None,
                         }
                     }
                     None => ElabClock {
@@ -789,6 +792,7 @@ impl<'a> Elaborator<'a> {
                         reset: *reset,
                         gated,
                         gate: None,
+                        reset_signal: None,
                     },
                 }
             };
@@ -832,14 +836,17 @@ impl<'a> Elaborator<'a> {
         builder: &mut ModuleBuilder,
     ) -> Option<(SignalId, ElabType, AssignTarget)> {
         let lty = self.eval_logic_type_opt(ty, scope, Some(builder))?;
+        // Evaluate timing before allocating `sig_id` so inline `c.withResetFrom(...)` emits
+        // its reset synchronizer registers before `sig_id` (required by FIRRTL).
+        let sig_timing = self.eval_timing(timing, scope, Some(builder));
         let sig_base = builder.loop_suffixed_name(&name.name);
         let sig_id = builder.add_signal(&sig_base, SignalKind::Wire, lty.to_hw_type());
         if let Some(loc) = self.span_to_loc(name.span) {
             builder.set_signal_loc(sig_id, loc);
         }
-        let sig_timing = self.eval_timing(timing, scope, Some(builder));
         builder.set_signal_timing(sig_id, sig_timing.to_ir());
         builder.set_signal_gate(sig_id, sig_timing.clock());
+        builder.set_signal_reset(sig_id, sig_timing.clock());
         let target = AssignTarget::whole(sig_id);
         let sig_hw = HwExpr::assignable(
             Expr::Signal {
@@ -936,8 +943,8 @@ impl<'a> Elaborator<'a> {
         let Some(clock) = self.eval_timing_clock(timing, scope, Some(builder)) else {
             return;
         };
-        let stmts = self.reg_reset_stmts(sig, ty, &clock.port, reset, span, scope, builder);
-        builder.set_reg_reset(sig, &clock.port, stmts);
+        let stmts = self.reg_reset_stmts(sig, ty, &clock, reset, span, scope, builder);
+        builder.set_reg_reset(sig, &clock, stmts);
     }
 
     fn instantiate_child_module(
@@ -1003,7 +1010,7 @@ impl<'a> Elaborator<'a> {
         }
         let child_reset_ports = self.module_meta[&child_id].reset_ports.clone();
         for (port, param) in &child_reset_ports {
-            match child_clocks.get(param).and_then(|clk| builder.ensure_reset(&clk.port)) {
+            match child_clocks.get(param).and_then(|clk| builder.clock_reset(clk)) {
                 Some((sig, _)) => connections.push((port.clone(), sig)),
                 None => self.emit_error(
                     "elab_invalid_clock",
@@ -1022,6 +1029,7 @@ impl<'a> Elaborator<'a> {
             {
                 builder.set_signal_clock(wire_id, &clk.port);
                 builder.set_signal_gate(wire_id, Some(clk));
+                builder.set_signal_reset(wire_id, Some(clk));
             }
             connections.push((pname.clone(), wire_id));
             ports.insert(
@@ -1044,6 +1052,7 @@ impl<'a> Elaborator<'a> {
                 {
                     builder.set_signal_clock(wire_id, &clk.port);
                     builder.set_signal_gate(wire_id, Some(clk));
+                    builder.set_signal_reset(wire_id, Some(clk));
                 }
                 connections.push((flat_port_name.clone(), wire_id));
                 fields.push(InterfaceFieldVal {
@@ -1308,9 +1317,11 @@ impl<'a> Elaborator<'a> {
             };
             builder.set_signal_loc(predicate, loc.clone());
             builder.set_signal_note(predicate, format!("{kind_prefix}: {value}"));
-            let port = builder.property_clock.clone();
-            let clock = builder.ensure_clock_port(&port);
-            let reset = builder.ensure_reset(&port).map(|(id, _)| id);
+            let Some(prop_clk) = builder.property_clock.clone() else {
+                return;
+            };
+            let clock = builder.ensure_clock_port(&prop_clk.port);
+            let reset = builder.clock_reset(&prop_clk).map(|(id, _)| id);
             builder.properties.push(neo_ir::IrProperty {
                 kind,
                 predicate,
@@ -2113,6 +2124,7 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
                         | "Decoupled"
                         | "Timing"
                         | "Dynamic"
+                        | "Synchronize"
                         | "clog2"
                         | "connect"
                 ),

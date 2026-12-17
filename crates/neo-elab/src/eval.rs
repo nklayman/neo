@@ -1032,11 +1032,14 @@ impl<'a> Elaborator<'a> {
                 FieldName::Named(ident) if ident.name == "gate" => {
                     Val::builtin(Builtin::ClockGate { clock: c })
                 }
+                FieldName::Named(ident) if ident.name == "withResetFrom" => {
+                    Val::builtin(Builtin::ClockWithResetFrom { clock: c })
+                }
                 _ => {
                     self.emit_error(
                         "elab_type_error",
                         field.span(),
-                        "Only `.hasReset` and `.gate(en)` can be used on a `Clock`.",
+                        "Only `.hasReset`, `.gate(en)`, and `.withResetFrom(other)` can be used on a `Clock`.",
                     );
                     Val::Invalid
                 }
@@ -2118,11 +2121,103 @@ impl<'a> Elaborator<'a> {
                     }
                     b.set_signal_timing(reg_id, base_timing.add_cycles(step as i64));
                     b.set_signal_gate(reg_id, Some(&reg_clock));
+                    b.set_signal_reset(reg_id, Some(&reg_clock));
                     self.plan_anon_reg_reset(
-                        reg_id, &v.ty, &clock_port, &args[1..], span, scope, b,
+                        reg_id, &v.ty, &reg_clock, &args[1..], span, scope, b,
                     );
                     b.push_seq_block(
                         &clock_port,
+                        ClockEdge::Posedge,
+                        enable,
+                        vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: reg_id },
+                            rhs: out,
+                        }],
+                    );
+                    out = Expr::Signal {
+                        id: reg_id,
+                        width: w,
+                    };
+                }
+                Val::HwExpr(HwExpr::rvalue(out, v.ty))
+            }
+            Builtin::Synchronize => {
+                if args.len() < 2 {
+                    return Val::Invalid;
+                }
+                let Some(v) = self.eval_hw(
+                    &args[0],
+                    scope,
+                    Some(&ElabType::Bits(1)),
+                    builder.as_deref_mut(),
+                ) else {
+                    return Val::Invalid;
+                };
+                let Val::Clock(dst_clk) =
+                    self.eval_expr(&args[1], scope, None, builder.as_deref_mut())
+                else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        args[1].span(),
+                        "`Synchronize` destination must be a `Clock`.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_synchronize",
+                        span,
+                        "`Synchronize(...)` cannot be used outside a module body.",
+                    );
+                    return Val::Invalid;
+                };
+                let w = v.ty.width();
+                if w == 0 {
+                    return Val::HwExpr(HwExpr::rvalue(Expr::Const(BitConst::zero(0)), v.ty));
+                }
+                let Some(stages) = self.sync_stages(&args[2..], span, scope, b) else {
+                    return Val::Invalid;
+                };
+                b.ensure_clock_port(&dst_clk.port);
+                let enable = b.clock_enable(&dst_clk);
+                let sync_base: Option<String> = match &v.expr {
+                    Expr::Signal { id, .. } => {
+                        if !b.debug.synthetic_signals.contains(id) {
+                            b.signal_name(*id).map(|s| s.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let mut out = v.expr;
+                let reg_loc = self.span_to_loc(span);
+                for step in 1..=stages {
+                    let reg_id = if let Some(base) = &sync_base {
+                        let raw = format!("{base}_sync_{step}");
+                        let name = b.loop_suffixed_name(&raw);
+                        b.add_synthetic_signal(&name, SignalKind::Reg, v.ty.to_hw_type())
+                    } else {
+                        b.add_temp_reg("_sync_", v.ty.to_hw_type())
+                    };
+                    if let Some(ref loc) = reg_loc {
+                        b.set_signal_loc(reg_id, loc.clone());
+                        b.set_seq_loc(&dst_clk.port, ClockEdge::Posedge, loc.clone());
+                    }
+                    b.set_signal_timing(
+                        reg_id,
+                        neo_ir::IrTiming::Dynamic {
+                            clock: dst_clk.port.clone(),
+                        },
+                    );
+                    b.set_signal_gate(reg_id, Some(&dst_clk));
+                    b.set_signal_reset(reg_id, Some(&dst_clk));
+                    b.set_signal_note(
+                        reg_id,
+                        format!("synchronizer stage {step}/{stages} into {}", dst_clk.port),
+                    );
+                    b.push_seq_block(
+                        &dst_clk.port,
                         ClockEdge::Posedge,
                         enable,
                         vec![Stmt::Assign {
@@ -2157,6 +2252,45 @@ impl<'a> Elaborator<'a> {
                 Val::Clock(ElabClock {
                     gated: true,
                     gate: Some(gate),
+                    ..clock
+                })
+            }
+            Builtin::ClockWithResetFrom { clock } => {
+                let Some(other_arg) = args.first() else {
+                    return Val::Invalid;
+                };
+                let other = match self.eval_expr(other_arg, scope, None, builder.as_deref_mut()) {
+                    Val::Clock(c) => c,
+                    Val::Invalid => return Val::Invalid,
+                    _ => {
+                        self.emit_error(
+                            "elab_invalid_clock",
+                            other_arg.span(),
+                            "Expected a `Clock` argument to `withResetFrom`.",
+                        );
+                        return Val::Invalid;
+                    }
+                };
+                let Some(b) = builder else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        span,
+                        "`c.withResetFrom(other)` can only be used inside a module.",
+                    );
+                    return Val::Invalid;
+                };
+                let Some((src_rst_sig, _)) = b.clock_reset(&other) else {
+                    self.emit_error(
+                        "elab_invalid_clock",
+                        other_arg.span(),
+                        format!("Clock `{}` has no reset for `withResetFrom`.", other.port),
+                    );
+                    return Val::Invalid;
+                };
+                let sync_rst = b.ensure_reset_synchronizer(&clock.port, src_rst_sig);
+                Val::Clock(ElabClock {
+                    reset: Some((neo_ir::IrResetKind::Async, false)),
+                    reset_signal: Some(sync_rst),
                     ..clock
                 })
             }
@@ -2769,12 +2903,20 @@ impl<'a> Elaborator<'a> {
                 }
             }
 
-            (Val::Clock(a), Val::Clock(b)) if op == Operator::Eq => {
-                Val::Bool(a.port == b.port && a.gate == b.gate && a.gated == b.gated)
-            }
-            (Val::Clock(a), Val::Clock(b)) if op == Operator::Ne => {
-                Val::Bool(a.port != b.port || a.gate != b.gate || a.gated != b.gated)
-            }
+            (Val::Clock(a), Val::Clock(b)) if op == Operator::Eq => Val::Bool(
+                a.port == b.port
+                    && a.gate == b.gate
+                    && a.gated == b.gated
+                    && a.reset_signal == b.reset_signal
+                    && a.reset == b.reset,
+            ),
+            (Val::Clock(a), Val::Clock(b)) if op == Operator::Ne => Val::Bool(
+                a.port != b.port
+                    || a.gate != b.gate
+                    || a.gated != b.gated
+                    || a.reset_signal != b.reset_signal
+                    || a.reset != b.reset,
+            ),
 
             (Val::HwExpr(a), Val::HwExpr(b)) => self.eval_hw_binary(op, a, b, span),
 

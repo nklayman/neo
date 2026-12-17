@@ -2705,3 +2705,269 @@ module BadResetWidth(clk: Clock(reset: sync)) {
         res.diagnostics
     );
 }
+
+#[test]
+fn synchronize_elaborates_unreset_flop_chain_stages_and_gate_enable() {
+    let design = elaborate_ok(
+        r#"
+@top
+module SyncChainTop(clk_a: Clock(reset: async), clk_b: Clock) {
+  input flag_a(Dynamic(clk_a)): Bits(1);
+  input en_b(Dynamic(clk_b)): Bits(1);
+  output y2(Dynamic(clk_b)): Bits(1);
+  output y3(Dynamic(clk_b)): Bits(1);
+  output y_gated(Dynamic(clk_b)): Bits(1);
+  output y_reset_clk_unreset(Dynamic(clk_b)): Bits(1);
+} {
+  let g = clk_b.gate(en_b);
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  assign y2 = Synchronize(flag_a, clk_b);
+  assign y3 = Synchronize(flag_a, clk_b, stages: 3);
+  assign y_gated = Synchronize(flag_a, g);
+  assign y_reset_clk_unreset = Synchronize(flag_a, clk_b_r);
+}
+"#,
+    );
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+
+    let top = &design.modules[0];
+    let sync_regs: Vec<_> = top
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::Reg && s.name.starts_with("flag_a_sync_"))
+        .collect();
+    // y2 (2) + y3 (3) + y_gated (2) + y_reset_clk_unreset (2) = 9 synchronizer flops
+    assert_eq!(sync_regs.len(), 9, "expected 9 sync flops, got: {sync_regs:?}");
+
+    // Synchronizer flops must remain unreset even when `dst_clk` is `withResetFrom`.
+    let sync_reg_ids: std::collections::HashSet<_> = sync_regs.iter().map(|s| s.id).collect();
+    for sb in &top.seq_blocks {
+        if let Some(rst) = &sb.reset {
+            for stmt in &rst.stmts {
+                if let Stmt::Assign { lhs, .. } = stmt {
+                    assert!(
+                        !sync_reg_ids.contains(&lhs.signal()),
+                        "synchronizer flop {:?} must not be reset: {:?}",
+                        lhs.signal(),
+                        rst
+                    );
+                }
+            }
+        }
+    }
+
+    // Gated synchronizer flops must be wrapped under `if en_b`.
+    let en_b = signal_named(top, "en_b");
+    let gated_ifs = seq_stmts(top)
+        .into_iter()
+        .filter_map(if_signal)
+        .filter(|&s| s == en_b)
+        .count();
+    assert_eq!(gated_ifs, 2, "expected 2 gated sync stages under en_b");
+
+    assert!(sv.contains("flag_a_sync_1"), "{sv}");
+    assert!(firrtl.contains("flag_a_sync_1"), "{firrtl}");
+}
+
+#[test]
+fn with_reset_from_elaborates_deduped_sync_chain_partitions_resets_and_wires_children() {
+    // 1. Active-low `@top` async reset source, deduplicated synchronizer, partitioned
+    //    seq_blocks, inline `withResetFrom`, ModuleIo::Let, `Reg(x, reset: v)`,
+    //    clocked `assert(...)`, child `_async` specialization, and chaining into `clk_c`.
+    let design = elaborate_ok(
+        r#"
+module ChildCounter(clk: Clock) where clk.hasReset {
+  input inc(Dynamic(clk)): Bits(1);
+  output reg cnt(Dynamic(clk)): Int(8) = 0#8;
+} {
+  seq clk {
+    if inc {
+      cnt = cnt + 1#8;
+    }
+  }
+}
+
+@top
+module TopResetSyncAsync(
+  clk_a: Clock(reset: async, active: low),
+  clk_b: Clock,
+  clk_c: Clock,
+) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input inc_b(Dynamic(clk_b)): Bits(1);
+  input din_b(Dynamic(clk_b)): Int(8);
+  output reg out_io(Dynamic(clk_b_r)): Int(8) = 1#8;
+  output out_inline(Dynamic(clk_b)): Int(8);
+  output out_reg(Dynamic(clk_b)): Int(8);
+  output out_child(Dynamic(clk_b)): Int(8);
+  output out_chain(Dynamic(clk_c)): Int(8);
+} {
+  reg r_inline(Dynamic(clk_b.withResetFrom(clk_a))): Int(8) = 2#8;
+  logic din_r(Dynamic(clk_b_r)): Int(8) = din_b;
+  let clk_c_r = clk_c.withResetFrom(clk_b_r);
+  reg r_chain(Dynamic(clk_c_r)): Int(8) = 3#8;
+  mod child = ChildCounter(clk_b.withResetFrom(clk_a));
+  assign child.inc = inc_b;
+
+  seq clk_b_r {
+    if inc_b {
+      out_io = out_io + 1#8;
+      r_inline = r_inline + 1#8;
+    }
+  }
+  seq clk_c_r {
+    r_chain = r_chain + 1#8;
+  }
+
+  assign out_inline = r_inline;
+  assign out_reg = Reg(din_r, reset: 7#8);
+  assign out_child = child.cnt;
+  assign out_chain = r_chain;
+}
+"#,
+    );
+    let (sv, firrtl, _) = assert_full_pipeline(&design);
+
+    let top = design
+        .modules
+        .iter()
+        .find(|m| m.name == "TopResetSyncAsync")
+        .expect("TopResetSyncAsync module");
+    // Deduplicated `_clk_b_rst_sync_0` & `_clk_b_rst_sync_1`, plus chained `_clk_c_rst_sync_0` & `_clk_c_rst_sync_1`.
+    let sync0_count = top
+        .signals
+        .iter()
+        .filter(|s| s.name == "_clk_b_rst_sync_0")
+        .count();
+    let sync1 = signal_named(top, "_clk_b_rst_sync_1");
+    let sync_c1 = signal_named(top, "_clk_c_rst_sync_1");
+    assert_eq!(sync0_count, 1, "expected deduplicated _clk_b_rst_sync_0");
+
+    // Synchronizer flops themselves have Async reset from `clk_a`'s active-high reset wire.
+    let clk_b = signal_named(top, "clk_b");
+    let clk_c = signal_named(top, "clk_c");
+    assert!(
+        top.seq_blocks.iter().any(|sb| {
+            sb.clock == clk_b
+                && sb
+                    .reset
+                    .as_ref()
+                    .is_some_and(|r| r.kind == neo_ir::IrResetKind::Async && r.signal != sync1)
+        }),
+        "expected async-reset seq block on clk_b for _clk_b_rst_sync_*"
+    );
+    assert!(
+        top.seq_blocks.iter().any(|sb| {
+            sb.clock == clk_b
+                && sb
+                    .reset
+                    .as_ref()
+                    .is_some_and(|r| r.kind == neo_ir::IrResetKind::Async && r.signal == sync1)
+        }),
+        "expected seq block on clk_b reset by _clk_b_rst_sync_1"
+    );
+    assert!(
+        top.seq_blocks.iter().any(|sb| {
+            sb.clock == clk_c
+                && sb
+                    .reset
+                    .as_ref()
+                    .is_some_and(|r| r.kind == neo_ir::IrResetKind::Async && r.signal == sync_c1)
+        }),
+        "expected chained seq block on clk_c reset by _clk_c_rst_sync_1"
+    );
+
+    // Child module specialized with `_async` and its reset port wired to `_clk_b_rst_sync_1`.
+    let child_inst = &top.instances[0];
+    let child_mod = design.module(child_inst.module).expect("child module");
+    assert!(
+        child_mod.name.contains("async"),
+        "expected async specialization of ChildCounter, got {}",
+        child_mod.name
+    );
+    assert!(
+        child_inst
+            .connections
+            .iter()
+            .any(|(port, sig)| port.contains("rst") && *sig == sync1),
+        "expected child reset port wired to _clk_b_rst_sync_1: {:?}",
+        child_inst.connections
+    );
+
+    // Signal order invariant for FIRRTL: `_clk_b_rst_sync_1` must be declared before `r_inline`.
+    let pos_sync1 = firrtl
+        .find("regreset _clk_b_rst_sync_1")
+        .expect("firrtl _clk_b_rst_sync_1");
+    let pos_r_inline = firrtl.find("regreset r_inline").expect("firrtl r_inline");
+    assert!(
+        pos_sync1 < pos_r_inline,
+        "FIRRTL declaration-before-use violated:\n{firrtl}"
+    );
+    assert!(sv.contains("always_ff @(posedge clk_b or posedge _clk_b_rst_sync_1)"));
+
+    // 2. Clocked property on `withResetFrom` carries `_clk_b_rst_sync_1` in SV & IR.
+    let prop_design = elaborate_ok(
+        r#"
+@top
+module PropResetSync(clk_a: Clock(reset: async), clk_b: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input d(Dynamic(clk_b)): Int(8);
+  output reg q(Dynamic(clk_b_r)): Int(8) = 0#8;
+} {
+  seq clk_b_r {
+    q = d;
+    assert(q != 255#8, "q ok");
+  }
+}
+"#,
+    );
+    let prop_top = &prop_design.modules[0];
+    let prop_sync1 = signal_named(prop_top, "_clk_b_rst_sync_1");
+    assert_eq!(prop_top.properties.len(), 1);
+    assert_eq!(prop_top.properties[0].reset, Some(prop_sync1));
+    let prop_sv = emit_sv(&prop_design, &SvOptions::default());
+    assert!(
+        prop_sv.contains("if (!_clk_b_rst_sync_1)"),
+        "expected assertion gated by _clk_b_rst_sync_1:\n{prop_sv}"
+    );
+
+    // 3. Active-high `@top` sync reset source also works with `withResetFrom`
+    //    and suppresses Verilator's mixed sync/async reset lint warning.
+    let sync_src_design = elaborate_ok(
+        r#"
+@top
+module TopResetSyncFromSync(clk_a: Clock(reset: sync), clk_b: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input din_a(Dynamic(clk_a)): Int(8);
+  input din_b(Dynamic(clk_b)): Int(8);
+  output reg qa(Dynamic(clk_a)): Int(8) = 1#8;
+  output reg q(Dynamic(clk_b_r)): Int(8) = 4#8;
+} {
+  seq clk_a {
+    qa = din_a;
+  }
+  seq clk_b_r {
+    q = din_b;
+  }
+}
+"#,
+    );
+    let (sync_sv, _, _) = assert_full_pipeline(&sync_src_design);
+    let sync_top = &sync_src_design.modules[0];
+    let sync_rst1 = signal_named(sync_top, "_clk_b_rst_sync_1");
+    let clk_b_sig = signal_named(sync_top, "clk_b");
+    assert!(
+        sync_top.seq_blocks.iter().any(|sb| {
+            sb.clock == clk_b_sig
+                && sb
+                    .reset
+                    .as_ref()
+                    .is_some_and(|r| r.kind == neo_ir::IrResetKind::Async && r.signal == sync_rst1)
+        }),
+        "expected q to reset via _clk_b_rst_sync_1"
+    );
+    assert!(
+        sync_sv.contains("/* verilator lint_off SYNCASYNCNET */"),
+        "expected SYNCASYNCNET lint suppression in SV:\n{sync_sv}"
+    );
+}

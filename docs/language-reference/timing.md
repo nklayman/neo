@@ -212,11 +212,38 @@ Each clock a module actually uses becomes an input port of the generated hardwar
 
 At each instantiation, Neo connects each clock port to the caller's clock. `@top` modules may take `Timing` and `Clock` parameters; their clocks become top-level ports the same way.
 
+## Crossing Clock Domains (`Synchronize`)
+
+`Synchronize(x, clk)` or `Synchronize(x, clk, stages: n)` synchronizes a 1-bit signal `x` from any clock domain into `Dynamic(clk)` through an unreset flip-flop chain on `clk`:
+
+```neo
+@top
+module SyncPulse(clk_a: Clock(reset: async), clk_b: Clock) {
+  input req_a(Dynamic(clk_a)): Bits(1);
+  output reg req_b(Dynamic(clk_b)): Bits(1) noreset;
+  output req_b3(Dynamic(clk_b)): Bits(1);
+} {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  assign req_b3 = Synchronize(req_a, clk_b, stages: 3);
+  seq clk_b {
+    req_b = Synchronize(req_a, clk_b);
+  }
+}
+```
+
+- **1-bit scalar only**: `x` must be a 1-bit `Bits(1)` or `Int(1)` signal (for a symbolic width `w`, Z3 must prove `w == 1`). Multi-bit signals and non-scalar types are rejected with `type_mismatch`.
+- **Stage count**: `stages` is optional and defaults to `2`. When provided, it must be a compile-time `UInt` proven `stages >= 2` by Z3 (`argument_invariant_error`), and at most `4096` stages during elaboration.
+- **No constants**: passing a `Constant` value is rejected (`synchronize_of_constant`), since constants already cross clock domains without a synchronizer.
+- **Usable in combinational or sequential contexts**: `Synchronize(x, clk)` breaks combinational paths across domains, so it may appear in `assign`, `comb`, or even inside `seq clk { ... }` while reading `x` from another clock.
+- **Gated destination clocks**: `Synchronize(x, clk.gate(en))` updates its flop chain only on enabled edges of `clk` and returns `Dynamic(clk.gate(en))`.
+- **Reset rule interaction**: the synchronizer flops themselves are unreset and exempt from the [reset rules](/language-reference/registers-and-resets#when-a-reset-decision-is-required), while unreset control registers in the source domain that flow through `Synchronize` into destination control decisions still trigger `unreset_control_register`.
+- **Reset crossings**: to bring a reset from another clock domain into a resetless clock, use [`clk.withResetFrom(other)`](/language-reference/registers-and-resets#attaching-a-reset-with-withresetfrom).
+
 ## Catching Clock-Domain Crossings
 
-Neo reports an error for:
+Neo reports an error for unguarded crossings between unrelated clocks:
 
-1. **Cross-domain reads**: Reading a `clk_a` signal inside `seq clk_b { ... }` or in `Reg(...)` on another clock, or combining signals from different clocks in one expression.
+1. **Cross-domain reads**: Reading a `clk_a` signal inside `seq clk_b { ... }` (outside `Synchronize(..., clk_b)`) or in `Reg(...)` on another clock, or combining signals from different clocks in one expression.
 2. **Cross-domain writes**: Assigning a `clk_a` register inside `seq clk_b { ... }`.
 3. **Cross-domain connections**: Driving a submodule port, or `connect`ing an interface, with a value on another clock.
 
@@ -240,4 +267,4 @@ module DualClock(clk_a: Clock, clk_b: Clock) {
 }
 ```
 
-Every crossing between unrelated clocks is currently rejected; a clock and its [gated clocks](#crossing-between-a-clock-and-its-gated-clocks) follow their own rules. Synchronizers for legitimate crossings are planned (see `design/clocks-and-resets.md`).
+Single-bit crossings use `Synchronize`, and a clock and its [gated clocks](#crossing-between-a-clock-and-its-gated-clocks) follow their own rules. Aligned crossings between divided clocks (`divide`, `.on`) remain planned (see `design/clocks-and-resets.md`).

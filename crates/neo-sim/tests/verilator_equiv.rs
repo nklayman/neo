@@ -1746,3 +1746,325 @@ int main() {
         );
     }
 }
+
+#[test]
+fn equiv_synchronize_and_with_reset_from_against_verilator() {
+    // 1. Async active-low `@top` reset source driving `clk_b.withResetFrom(clk_a)`,
+    //    child async reset counter, Synchronize (default 2-stage, 3-stage, gated),
+    //    and a clocked `assert(...)` suppressed throughout synchronized reset + 2-cycle release.
+    let async_src = r#"
+module ResettableCounter(clk: Clock) where clk.hasReset {
+  input inc(Dynamic(clk)): Bits(1);
+  output reg cnt(Dynamic(clk)): Int(8) = 0#8;
+} {
+  seq clk {
+    if inc {
+      cnt = cnt + 1#8;
+    }
+  }
+}
+
+@top
+module AsyncCrossEquiv(
+  clk_a: Clock(reset: async, active: low),
+  clk_b: Clock,
+) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input flag_in(Dynamic(clk_a)): Bits(1);
+  input en_b(Dynamic(clk_b)): Bits(1);
+  input inc_b(Dynamic(clk_b)): Bits(1);
+  input assert_ok(Dynamic(clk_b)): Bits(1);
+  output reg sync2_q(Dynamic(clk_b)): Bits(1) noreset;
+  output reg sync3_q(Dynamic(clk_b)): Bits(1) noreset;
+  output reg syncg_q(Dynamic(clk_b)): Bits(1) noreset;
+  output reg local_r(Dynamic(clk_b_r)): Int(8) = 5#8;
+  output child_cnt(Dynamic(clk_b)): Int(8);
+} {
+  reg src_reg(Dynamic(clk_a)): Bits(1) = 0#1;
+  mod counter = ResettableCounter(clk_b_r);
+  assign counter.inc = inc_b;
+  assign child_cnt = counter.cnt;
+
+  let g_b = clk_b.gate(en_b);
+  seq clk_a {
+    src_reg = flag_in;
+  }
+  seq clk_b {
+    sync2_q = Synchronize(src_reg, clk_b);
+    sync3_q = Synchronize(src_reg, clk_b, stages: 3);
+    syncg_q = Synchronize(src_reg, g_b);
+  }
+  seq clk_b_r {
+    assert(assert_ok == 1#1, "assert must be gated during synchronized reset");
+    if inc_b {
+      local_r = local_r + 1#8;
+    }
+  }
+}
+"#;
+    let (_design, sv, fused_hpp, ref_hpp, _report) = compile_source(async_src);
+    let async_harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VAsyncCrossEquiv.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+static bool outputs_match(const VAsyncCrossEquiv& v, const FusedSim& f, const RefSim& r) {
+  return f.sync2_q == v.sync2_q && r.sync2_q == v.sync2_q
+      && f.sync3_q == v.sync3_q && r.sync3_q == v.sync3_q
+      && f.syncg_q == v.syncg_q && r.syncg_q == v.syncg_q
+      && f.local_r == v.local_r && r.local_r == v.local_r
+      && f.child_cnt == v.child_cnt && r.child_cnt == v.child_cnt;
+}
+
+int main() {
+  VAsyncCrossEquiv v;
+  FusedSim f;
+  RefSim r;
+  f.neo_capture_assertions = true;
+  r.neo_capture_assertions = true;
+
+  auto drive = [&](uint8_t rst_n, uint8_t flag_in, uint8_t en_b, uint8_t inc_b, uint8_t assert_ok) {
+    v.clk_a_rst_n = rst_n; v.flag_in = flag_in; v.en_b = en_b; v.inc_b = inc_b; v.assert_ok = assert_ok;
+    f.clk_a_rst_n = rst_n; f.flag_in = flag_in; f.en_b = en_b; f.inc_b = inc_b; f.assert_ok = assert_ok;
+    r.clk_a_rst_n = rst_n; r.flag_in = flag_in; r.en_b = en_b; r.inc_b = inc_b; r.assert_ok = assert_ok;
+  };
+  auto assert_async_reset = [&]() {
+    v.clk_a_rst_n = 0; v.eval();
+    f.clk_a_rst_n = 0; f.apply_async_reset_clk_a();
+    r.clk_a_rst_n = 0; r.apply_async_reset_clk_a();
+  };
+  auto step_a = [&]() {
+    v.clk_a = 0; v.eval(); v.clk_a = 1; v.eval(); v.clk_a = 0; v.eval();
+    f.step_clk_a_checked();
+    r.step_clk_a_checked();
+  };
+  auto step_b = [&]() {
+    v.clk_b = 0; v.eval(); v.clk_b = 1; v.eval(); v.clk_b = 0; v.eval();
+    f.step_clk_b();
+    r.step_clk_b();
+  };
+
+  v.clk_a = 0; v.clk_b = 0;
+  drive(1, 0, 1, 0, 0);
+  v.eval();
+
+  // Phase 1: Assert async reset and release across 2 clk_b release edges.
+  // Keep assert_ok=0 throughout held reset and both release edges to verify assertion gating.
+  drive(0, 0, 1, 1, 0);
+  assert_async_reset();
+  if (!outputs_match(v, f, r) || f.local_r != 5 || f.child_cnt != 0) {
+    std::fprintf(stderr, "async assert mismatch\n");
+    return 1;
+  }
+  step_b();
+  step_b();
+  if (!outputs_match(v, f, r) || f.local_r != 5 || f.child_cnt != 0) {
+    std::fprintf(stderr, "reset held mismatch\n");
+    return 1;
+  }
+  // Release rst_n: 2 clk_b rising edges keep clk_b_r reset active, then 3rd releases it.
+  drive(1, 0, 1, 1, 0);
+  step_b();
+  if (!outputs_match(v, f, r) || f.local_r != 5 || f.child_cnt != 0) {
+    std::fprintf(stderr, "release edge 1 mismatch: local_r=%u cnt=%u\n", f.local_r, f.child_cnt);
+    return 1;
+  }
+  step_b();
+  if (!outputs_match(v, f, r) || f.local_r != 5 || f.child_cnt != 0) {
+    std::fprintf(stderr, "release edge 2 mismatch: local_r=%u cnt=%u\n", f.local_r, f.child_cnt);
+    return 1;
+  }
+  // Before 3rd edge, reset has now released cleanly, so assert_ok must be 1 for edge 3+.
+  drive(1, 0, 1, 1, 1);
+  step_b();
+  if (!outputs_match(v, f, r) || f.local_r != 6 || f.child_cnt != 1) {
+    std::fprintf(stderr, "release edge 3 mismatch: local_r=%u cnt=%u\n", f.local_r, f.child_cnt);
+    return 1;
+  }
+  if (f.neo_assertion_failure || r.neo_assertion_failure) {
+    std::fprintf(stderr, "unexpected assertion failure during release\n");
+    return 1;
+  }
+
+  // Phase 2: Randomized interleaved clk_a / clk_b / mid-run async reset pulses.
+  // Track how many clk_b edges remain in synchronous release so assert_ok is 0 while in reset.
+  uint64_t rng = 0x51a7c0debeef1234ULL;
+  int release_remaining = 0;
+  for (size_t i = 0; i < 2048; ++i) {
+    uint64_t x = xorshift(rng);
+    bool do_rst = (i % 97) == 50 || (i % 97) == 51;
+    uint8_t flag_in = (x >> 1) & 1;
+    uint8_t en_b = (x >> 2) & 1;
+    uint8_t inc_b = (x >> 3) & 1;
+    uint8_t which = (x >> 4) & 3;
+    if (do_rst) {
+      release_remaining = 2;
+      drive(0, flag_in, en_b, inc_b, 0);
+      assert_async_reset();
+    } else {
+      drive(1, flag_in, en_b, inc_b, release_remaining == 0 ? 1 : 0);
+    }
+    if (which == 0 || which == 2 || which == 3) step_a();
+    if (which == 1 || which == 2 || which == 3) {
+      step_b();
+      if (!do_rst && release_remaining > 0) --release_remaining;
+    }
+    v.eval(); f.eval_comb(); r.eval_comb();
+    if (!outputs_match(v, f, r)) {
+      std::fprintf(stderr, "async cross mismatch at iter %zu\n", i);
+      return 1;
+    }
+    if (f.neo_assertion_failure || r.neo_assertion_failure) {
+      std::fprintf(stderr, "unexpected assertion failure at iter %zu: %s\n",
+                   i, f.neo_assertion_failure ? f.neo_assertion_failure : r.neo_assertion_failure);
+      return 1;
+    }
+  }
+  std::printf("OK AsyncCrossEquiv\n");
+  return 0;
+}
+"#;
+    let out_async = run_verilator_compare(
+        "async_cross",
+        "AsyncCrossEquiv",
+        &sv,
+        &fused_hpp,
+        &ref_hpp,
+        async_harness,
+    );
+    assert!(out_async.contains("OK AsyncCrossEquiv"), "{out_async}");
+
+    // 2. Sync active-high `@top` reset source driving `clk_b.withResetFrom(clk_a)`:
+    //    asserting `clk_a_rst = 1` + `apply_async_reset_clk_a()` immediately resets `clk_b_r`
+    //    while `q_a` waits for `clk_a` posedge.
+    let sync_src = r#"
+@top
+module SyncCrossEquiv(clk_a: Clock(reset: sync), clk_b: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input flag_in(Dynamic(clk_a)): Bits(1);
+  input d_a(Dynamic(clk_a)): Int(8);
+  output reg q_a(Dynamic(clk_a)): Int(8) = 1#8;
+  output reg q_b(Dynamic(clk_b_r)): Int(8) = 9#8;
+  output reg sync_b(Dynamic(clk_b)): Bits(1) noreset;
+} {
+  reg flag_r(Dynamic(clk_a)): Bits(1) = 0#1;
+  seq clk_a {
+    q_a = d_a;
+    flag_r = flag_in;
+  }
+  seq clk_b_r {
+    q_b = q_b + 1#8;
+  }
+  seq clk_b {
+    sync_b = Synchronize(flag_r, clk_b);
+  }
+}
+"#;
+    let (_sdesign, ssv, sfused, sref, _sreport) = compile_source(sync_src);
+    let sync_harness = r#"
+#include <cstdint>
+#include <cstdio>
+#include "VSyncCrossEquiv.h"
+#include "fused.sim.hpp"
+#include "ref.sim.hpp"
+
+static uint64_t xorshift(uint64_t& s) {
+  s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
+}
+
+static bool outputs_match(const VSyncCrossEquiv& v, const FusedSim& f, const RefSim& r) {
+  return f.q_a == v.q_a && r.q_a == v.q_a
+      && f.q_b == v.q_b && r.q_b == v.q_b
+      && f.sync_b == v.sync_b && r.sync_b == v.sync_b;
+}
+
+int main() {
+  VSyncCrossEquiv v;
+  FusedSim f;
+  RefSim r;
+  v.clk_a = 0; v.clk_b = 0;
+  v.clk_a_rst = 0; v.flag_in = 0; v.d_a = 10; v.eval();
+
+  auto drive = [&](uint8_t rst, uint8_t flag_in, uint8_t d_a) {
+    v.clk_a_rst = rst; v.flag_in = flag_in; v.d_a = d_a;
+    f.clk_a_rst = rst; f.flag_in = flag_in; f.d_a = d_a;
+    r.clk_a_rst = rst; r.flag_in = flag_in; r.d_a = d_a;
+  };
+  auto assert_rst = [&]() {
+    v.clk_a_rst = 1; v.eval();
+    f.clk_a_rst = 1; f.apply_async_reset_clk_a();
+    r.clk_a_rst = 1; r.apply_async_reset_clk_a();
+  };
+  auto step_a = [&]() {
+    v.clk_a = 0; v.eval(); v.clk_a = 1; v.eval(); v.clk_a = 0; v.eval();
+    f.step_clk_a_checked();
+    r.step_clk_a_checked();
+  };
+  auto step_b = [&]() {
+    v.clk_b = 0; v.eval(); v.clk_b = 1; v.eval(); v.clk_b = 0; v.eval();
+    f.step_clk_b();
+    r.step_clk_b();
+  };
+
+  // Drive q_a to 42 first so we can verify q_b resets immediately while q_a waits for clk_a.
+  drive(0, 1, 42);
+  step_a();
+  if (!outputs_match(v, f, r) || f.q_a != 42) {
+    std::fprintf(stderr, "initial step_a mismatch\n");
+    return 1;
+  }
+  drive(1, 1, 55);
+  assert_rst();
+  // q_b must be 9 immediately via async assert, while q_a remains 42 until clk_a posedge.
+  if (!outputs_match(v, f, r) || f.q_b != 9 || f.q_a != 42) {
+    std::fprintf(stderr, "sync-src immediate reset mismatch: q_a=%u q_b=%u\n", f.q_a, f.q_b);
+    return 1;
+  }
+  step_a();
+  if (!outputs_match(v, f, r) || f.q_a != 1) {
+    std::fprintf(stderr, "q_a sync reset mismatch: q_a=%u\n", f.q_a);
+    return 1;
+  }
+
+  uint64_t rng = 0xfeedfacecafe9876ULL;
+  for (size_t i = 0; i < 2048; ++i) {
+    uint64_t x = xorshift(rng);
+    uint8_t rst = ((i % 73) == 10 || (i % 73) == 11) ? 1 : 0;
+    uint8_t flag_in = (x >> 1) & 1;
+    uint8_t d_a = static_cast<uint8_t>((x >> 8) & 0xff);
+    uint8_t which = (x >> 2) & 3;
+    drive(rst, flag_in, d_a);
+    if (rst) {
+      assert_rst();
+    }
+    if (which == 0 || which == 2 || which == 3) step_a();
+    if (which == 1 || which == 2 || which == 3) step_b();
+    v.eval(); f.eval_comb(); r.eval_comb();
+    if (!outputs_match(v, f, r)) {
+      std::fprintf(stderr, "sync cross mismatch at iter %zu: v=(%u,%u,%u) f=(%u,%u,%u) r=(%u,%u,%u)\n",
+                   i, (unsigned)v.q_a, (unsigned)v.q_b, (unsigned)v.sync_b,
+                   (unsigned)f.q_a, (unsigned)f.q_b, (unsigned)f.sync_b,
+                   (unsigned)r.q_a, (unsigned)r.q_b, (unsigned)r.sync_b);
+      return 1;
+    }
+  }
+  std::printf("OK SyncCrossEquiv\n");
+  return 0;
+}
+"#;
+    let out_sync = run_verilator_compare(
+        "sync_cross",
+        "SyncCrossEquiv",
+        &ssv,
+        &sfused,
+        &sref,
+        sync_harness,
+    );
+    assert!(out_sync.contains("OK SyncCrossEquiv"), "{out_sync}");
+}

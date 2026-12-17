@@ -316,6 +316,9 @@ pub struct ElabClock {
     /// `None` with `gated` set means the caller passes a gated clock for `port`, whose enable
     /// is the module's generated `<port>_en` input.
     pub gate: Option<neo_ir::SignalId>,
+    /// For a reset-synchronized clock created in this module (`c.withResetFrom(other)`), its
+    /// local 1-bit active-high reset signal. `None` uses the clock port's own reset.
+    pub reset_signal: Option<neo_ir::SignalId>,
 }
 
 /// Concrete cycle timing tracked during elaboration.
@@ -571,9 +574,14 @@ pub enum Builtin {
     Timing,
     Dynamic,
     Reg,
+    Synchronize,
     Connect,
     /// `c.gate`: derives a gated clock from `c`.
     ClockGate {
+        clock: ElabClock,
+    },
+    /// `c.withResetFrom`: attaches another clock's reset through a reset synchronizer.
+    ClockWithResetFrom {
         clock: ElabClock,
     },
     UnionVariantCtor {

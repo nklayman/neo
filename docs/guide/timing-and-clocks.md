@@ -134,4 +134,29 @@ module Stallable(clk: Clock(reset: sync)) {
 
 Neo generates gated clocks in **enable mode** (updating registers under `if (en)` on the root clock, with an extra `<clock>_en` port on specialized submodules—no gated clock trees or latches), and keeps resets ungated so resetting `Stallable` still clears or initializes `p` even when `stall` is high.
 
-For exact subtyping rules (`Constant <= SingleCycle <= Dynamic`), generated clock port naming, and gated-clock crossing rules, see the [Timing & Clock Domains Reference](/language-reference/timing).
+## Crossing Clock Domains (`Synchronize`)
+
+To move a 1-bit control or handshake signal safely from `clk_a` to `clk_b`, wrap it in `Synchronize`:
+
+```neo
+@top
+module Bridge(clk_a: Clock(reset: async), clk_b: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input pulse_a(Dynamic(clk_a)): Bits(1);
+  output reg seen_b(Dynamic(clk_b_r)): Bits(1) = 0#1;
+  output seen_b3(Dynamic(clk_b)): Bits(1);
+} {
+  assign seen_b3 = Synchronize(pulse_a, clk_b, stages: 3);
+  seq clk_b_r {
+    seen_b = Synchronize(pulse_a, clk_b); // default 2 stages
+  }
+}
+```
+
+`Synchronize(x, clk)` creates a chain of unreset flip-flops on `clk` (2 stages by default, or `stages: n` where Z3 can prove `n >= 2`) and produces a `Dynamic(clk)` signal. Only 1-bit scalar values (`Bits(1)` or `Int(1)`) are accepted, and constants do not need synchronization.
+
+## Attaching Resets Across Domains (`withResetFrom`)
+
+When a secondary clock enters a `@top` module without its own reset pin, `clk_b.withResetFrom(clk_a)` generates a 2-stage asynchronous-assert, synchronous-release reset synchronizer on `clk_b` driven by `clk_a`'s reset (like `clk_b_r` above). Registers and child modules on `clk_b_r` interoperate freely with signals on `clk_b`, while gaining a valid synchronized reset.
+
+For exact subtyping rules (`Constant <= SingleCycle <= Dynamic`), `Synchronize`, generated clock port naming, and gated-clock crossing rules, see the [Timing & Clock Domains Reference](/language-reference/timing) and [Registers & Resets Reference](/language-reference/registers-and-resets).

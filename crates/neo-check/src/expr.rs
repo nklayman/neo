@@ -66,7 +66,14 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         }
         self.expr_depth += 1;
-        let val = self.eval_expr_inner(expr, scope, expected_ty);
+        // Bypass `eval_expr_inner`'s large match frame on calls so deep recursion hits
+        // `MAX_EXPR_DEPTH` cleanly in debug builds.
+        let val = match expr {
+            Expr::Call { callee, args, span } => {
+                self.eval_call_expr(callee, args, *span, scope, expected_ty)
+            }
+            _ => self.eval_expr_inner(expr, scope, expected_ty),
+        };
         self.expr_depth -= 1;
         if !self.logic_ctx.in_assign_lhs
             && !self.logic_ctx.in_projection_base
@@ -78,6 +85,7 @@ impl Checker<'_> {
         val
     }
 
+    #[inline(never)]
     fn eval_expr_inner(
         &mut self,
         expr: &Expr,
@@ -91,7 +99,7 @@ impl Checker<'_> {
                 self.emit_error(
                     "unexpected_named_argument",
                     *span,
-                    "Named arguments are only allowed in `Reg(x, cycles: n, reset: v)` and `@top` clock parameters.",
+                    "Named arguments are only allowed in `Reg(x, cycles: n, reset: v)`, `Synchronize(x, clk, stages: n)`, and `@top` clock parameters.",
                 );
                 MetaVal::Invalid
             }
@@ -880,11 +888,18 @@ impl Checker<'_> {
                         }
                         m
                     }
+                    (_, "withResetFrom") => {
+                        let m = MetaVal::BuiltinFn(BuiltinKind::ClockWithResetFrom { clock });
+                        if let FieldName::Named(ident) = field {
+                            self.record_meta_val_hover(ident.span, &ident.name, &m);
+                        }
+                        m
+                    }
                     _ => {
                         self.emit_error(
                             "unknown_field",
                             field.span(),
-                            format!("`Clock` has no property or method named `{name}`. Did you mean `hasReset` or `gate`?"),
+                            format!("`Clock` has no property or method named `{name}`. Did you mean `hasReset`, `gate`, or `withResetFrom`?"),
                         );
                         MetaVal::Invalid
                     }
@@ -1842,7 +1857,7 @@ impl Checker<'_> {
             (MetaVal::Clock(a), MetaVal::Clock(b)) if matches!(op, Operator::Eq | Operator::Ne) => {
                 let eq = match (&a, &b) {
                     (ClockDomain::Clock { expr: ea, .. }, ClockDomain::Clock { expr: eb, .. }) => {
-                        if ClockDomain::compatible(&a, &b) {
+                        if ClockDomain::same_clock_and_reset(&a, &b) {
                             self.ctx.bool_val(true)
                         } else {
                             ea.eq(eb)

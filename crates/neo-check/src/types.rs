@@ -562,9 +562,14 @@ pub enum BuiltinKind {
     Timing,
     Dynamic,
     Reg,
+    Synchronize,
     Connect,
     /// `c.gate`: derives a gated clock from `c` (§4.2 of the clocks spec).
     ClockGate {
+        clock: ClockDomain,
+    },
+    /// `c.withResetFrom`: attaches another clock's reset through a reset synchronizer (§5.3).
+    ClockWithResetFrom {
         clock: ClockDomain,
     },
     LogicValMethod {

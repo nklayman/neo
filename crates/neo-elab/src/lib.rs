@@ -171,6 +171,7 @@ impl<'a> Elaborator<'a> {
         scope.insert("Timing", Val::builtin(Builtin::Timing));
         scope.insert("Dynamic", Val::builtin(Builtin::Dynamic));
         scope.insert("Reg", Val::builtin(Builtin::Reg));
+        scope.insert("Synchronize", Val::builtin(Builtin::Synchronize));
         scope.insert("true", Val::Bool(true));
         scope.insert("false", Val::Bool(false));
         scope
@@ -347,6 +348,7 @@ impl<'a> Elaborator<'a> {
                             reset: parse_top_param_reset(p),
                             gated: false,
                             gate: None,
+                            reset_signal: None,
                         };
                         if p.ty.name == "Clock" {
                             CallArg::Clock(clk)

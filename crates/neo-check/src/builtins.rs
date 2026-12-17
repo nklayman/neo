@@ -29,6 +29,7 @@ impl Checker<'_> {
         scope.insert("Timing", MetaVal::BuiltinFn(BuiltinKind::Timing), None);
         scope.insert("Dynamic", MetaVal::BuiltinFn(BuiltinKind::Dynamic), None);
         scope.insert("Reg", MetaVal::BuiltinFn(BuiltinKind::Reg), None);
+        scope.insert("Synchronize", MetaVal::BuiltinFn(BuiltinKind::Synchronize), None);
         scope.insert("true", MetaVal::Bool(self.ctx.bool_val(true)), None);
         scope.insert("false", MetaVal::Bool(self.ctx.bool_val(false)), None);
         scope
@@ -52,9 +53,13 @@ impl Checker<'_> {
             BuiltinKind::Timing => self.builtin_timing(args, call_span, scope),
             BuiltinKind::Dynamic => self.builtin_dynamic(args, call_span, scope),
             BuiltinKind::Reg => self.builtin_reg(args, call_span, scope),
+            BuiltinKind::Synchronize => self.builtin_synchronize(args, call_span, scope),
             BuiltinKind::Connect => self.builtin_connect(args, call_span, scope),
             BuiltinKind::ClockGate { clock } => {
                 self.builtin_clock_gate(&clock, args, call_span, scope)
+            }
+            BuiltinKind::ClockWithResetFrom { clock } => {
+                self.builtin_clock_with_reset_from(&clock, args, call_span, scope)
             }
             BuiltinKind::UnionVariantCtor {
                 union_ty,
@@ -438,6 +443,191 @@ impl Checker<'_> {
         }
         let def_span = scope.lookup(&ident.name).and_then(|b| b.def_span);
         MetaVal::Clock(self.gated_clock(clock, (ident.name.clone(), def_span)))
+    }
+
+    /// `c.withResetFrom(other)`: attaches `other`'s reset to `c` via a 2-stage reset
+    /// synchronizer (§5.3 of the clocks spec).
+    fn builtin_clock_with_reset_from(
+        &mut self,
+        clock: &ClockDomain,
+        args: &[Expr],
+        call_span: Span,
+        scope: &Scope,
+    ) -> MetaVal {
+        if !self.check_arg_count(1, args.len(), call_span) {
+            return MetaVal::Invalid;
+        }
+        let Some(src_clk) = self.expect_clock_arg(&args[0], scope) else {
+            return MetaVal::Invalid;
+        };
+        let (
+            ClockDomain::Clock {
+                has_reset: target_has_reset,
+                ..
+            },
+            ClockDomain::Clock {
+                has_reset: src_has_reset,
+                ..
+            },
+        ) = (clock, &src_clk)
+        else {
+            return MetaVal::Clock(ClockDomain::Any);
+        };
+        match self.solver.check_validity(src_has_reset) {
+            Validity::Valid => {}
+            Validity::Invalid => {
+                if self.solver.check_validity(&src_has_reset.not()) == Validity::Valid {
+                    self.emit_error(
+                        "clock_has_no_reset",
+                        args[0].span(),
+                        format!(
+                            "{} has no reset, so `withResetFrom` cannot attach one.",
+                            src_clk.describe_clock()
+                        ),
+                    );
+                } else {
+                    self.emit_error(
+                        "clock_has_no_reset",
+                        args[0].span(),
+                        format!(
+                            "Cannot prove {} has a reset. Add `where {}.hasReset`.",
+                            src_clk.describe_clock(),
+                            src_clk.name()
+                        ),
+                    );
+                }
+                return MetaVal::Invalid;
+            }
+            Validity::Unknown => {
+                self.emit_error(
+                    "solver_unknown",
+                    args[0].span(),
+                    format!(
+                        "Z3 solver could not verify whether {} has a reset.",
+                        src_clk.describe_clock()
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        }
+        if self.solver.check_validity(target_has_reset) == Validity::Valid {
+            self.emit_error(
+                "clock_already_has_reset",
+                call_span,
+                format!(
+                    "{} already has a reset; `withResetFrom` attaches a reset to a clock that has none.",
+                    clock.describe_clock()
+                ),
+            );
+            return MetaVal::Invalid;
+        }
+        MetaVal::Clock(self.reset_synced_clock(clock, &src_clk))
+    }
+
+    /// `Synchronize(x, clk[, stages: n])`: synchronizes a 1-bit signal from any clock into
+    /// `Dynamic(clk)` through an unreset flop chain (2 stages by default, `n >= 2`).
+    fn builtin_synchronize(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {
+        if args.len() < 2 {
+            self.emit_error(
+                "argument_count_mismatch",
+                call_span,
+                "`Synchronize` expects a 1-bit value and a destination clock: `Synchronize(x, clk)` or `Synchronize(x, clk, stages: n)`.",
+            );
+            return MetaVal::Invalid;
+        }
+        let mut stages_expr: Option<&Expr> = None;
+        for a in &args[2..] {
+            match a {
+                Expr::NamedArg { name, value, .. }
+                    if name.name == "stages" && stages_expr.is_none() =>
+                {
+                    stages_expr = Some(value);
+                }
+                other => {
+                    self.emit_error(
+                        "invalid_synchronize_argument",
+                        other.span(),
+                        "`Synchronize` takes `(x, clk)` and optionally `stages: n`.",
+                    );
+                }
+            }
+        }
+        let two = self.ctx.int_val(2);
+        if let Some(e) = stages_expr
+            && let Some(n) = self.expect_uint_arg(e, scope)
+        {
+            self.require_valid(&n.ge(&two), e.span(), "argument_invariant_error", || {
+                format!("`Synchronize` requires `stages` to be at least 2, got `{n}`.")
+            });
+        }
+        let Some(dst_clk) = self.expect_clock_arg(&args[1], scope) else {
+            return MetaVal::Invalid;
+        };
+        let one_bit = LogicTy::Bits(self.ctx.int_val(1));
+        // `Synchronize` crosses clock domains via a flop chain, breaking combinational paths
+        // and permitting source reads from any clock domain even inside `seq dst_clk`.
+        let prev_comb_sink = self.logic_ctx.comb_read_sink.take();
+        let prev_seq_clk = self.logic_ctx.active_seq_clock.take();
+        let (val_opt, x_reads) = self
+            .collect_ctrl_reads(|this| this.expect_logic_val_arg(&args[0], scope, Some(&one_bit)));
+        self.logic_ctx.comb_read_sink = prev_comb_sink;
+        self.logic_ctx.active_seq_clock = prev_seq_clk;
+        let Some(val) = val_opt else {
+            return MetaVal::Invalid;
+        };
+        let one = self.ctx.int_val(1);
+        match &val.ty {
+            LogicTy::Bits(w) | LogicTy::Int(w) => {
+                if !self.require_valid(&w.eq(&one), args[0].span(), "type_mismatch", || {
+                    format!(
+                        "`Synchronize` only supports 1-bit values, got width `{w}`. Multi-bit signals cannot be synchronized bit-by-bit."
+                    )
+                }) {
+                    return MetaVal::Invalid;
+                }
+            }
+            LogicTy::Invalid => return MetaVal::Invalid,
+            other => {
+                let tname = self.format_ty(other);
+                self.emit_error(
+                    "type_mismatch",
+                    args[0].span(),
+                    format!(
+                        "`Synchronize` only supports 1-bit `Bits(1)` or `Int(1)` values, got `{tname}`."
+                    ),
+                );
+                return MetaVal::Invalid;
+            }
+        }
+        if val.timing.clock_domain().is_none() && !matches!(val.timing, TimingVal::Invalid) {
+            self.emit_error(
+                "synchronize_of_constant",
+                call_span,
+                "`Synchronize` requires a clocked signal; constants already cross clock domains without a synchronizer.",
+            );
+            return MetaVal::Invalid;
+        }
+        // Synchronizer flops themselves are unreset (§3.1 / §6.4), while control-decision
+        // dependencies still trace back to the source domain across the synchronizer.
+        let sid = self.fresh_signal_id();
+        let sync_path = AssignPath::signal(sid, "Synchronize(...)");
+        self.record_ctrl_edge(&sync_path, &x_reads);
+        self.declare_register(
+            sid,
+            "Synchronize(...)",
+            call_span,
+            val.ty.clone(),
+            crate::types::RegResetDecision::NoReset,
+        );
+        self.record_ctrl_read(crate::types::CtrlRead {
+            fields: Vec::new(),
+            root: sync_path.root,
+            guarded: false,
+            is_union: false,
+        });
+        let mut result = LogicValInfo::rvalue(val.ty, TimingVal::Dynamic { clock: dst_clk });
+        self.check_seq_read_clock(&mut result, call_span);
+        MetaVal::LogicVal(result)
     }
 
     fn builtin_reg(&mut self, args: &[Expr], call_span: Span, scope: &Scope) -> MetaVal {

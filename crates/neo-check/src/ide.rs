@@ -454,6 +454,11 @@ impl Checker<'_> {
                     kind: CompletionKind::Function,
                     detail: Some("gate(en) -> Clock".to_string()),
                 },
+                CompletionItemInfo {
+                    label: "withResetFrom".to_string(),
+                    kind: CompletionKind::Function,
+                    detail: Some("withResetFrom(other) -> Clock".to_string()),
+                },
             ],
 
             MetaVal::ModuleInst(inst) => {
@@ -814,6 +819,7 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String, Option<&'static 
         BuiltinKind::Timing => doc_entry_parts("Timing"),
         BuiltinKind::Dynamic => doc_entry_parts("Dynamic"),
         BuiltinKind::Reg => doc_entry_parts("Reg"),
+        BuiltinKind::Synchronize => doc_entry_parts("Synchronize"),
         BuiltinKind::Connect => doc_entry_parts("connect"),
         BuiltinKind::ClockGate { clock } => {
             let doc = neo_syntax::docs::lookup_hover_doc(".gate")
@@ -821,6 +827,15 @@ fn format_builtin_hover(kind: &BuiltinKind) -> (String, String, Option<&'static 
             (
                 doc.signature.to_string(),
                 format!("`{clock}` gated: {}", doc.excerpt),
+                Some(doc.key),
+            )
+        }
+        BuiltinKind::ClockWithResetFrom { clock } => {
+            let doc = neo_syntax::docs::lookup_hover_doc(".withResetFrom")
+                .expect("missing canonical hover doc for `.withResetFrom`");
+            (
+                doc.signature.to_string(),
+                format!("`{clock}` reset-synchronized: {}", doc.excerpt),
                 Some(doc.key),
             )
         }

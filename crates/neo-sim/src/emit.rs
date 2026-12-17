@@ -875,6 +875,7 @@ impl<'a> CppEmitter<'a> {
         // 8. Convenience un-suffixed aliases when there is a single clock domain.
         if self.flat.clocks.len() == 1 {
             let clk = &self.flat.clocks[0];
+            let dom = &self.analyzed.domains[0];
             let cname = cpp_ident(&clk.name);
             if self.is_gpu() {
                 self.line(&format!(
@@ -887,7 +888,7 @@ impl<'a> CppEmitter<'a> {
                     self.line(&format!(
                         "NEO_GPU_HD NEO_GPU_INLINE void step_checked(const Inputs& _in, Outputs& _out) noexcept {{ step_{cname}_checked(_in, _out); }}"
                     ));
-                    if clk.reset_kind == Some(IrResetKind::Async) {
+                    if self.has_async_reset(clk, dom) {
                         self.line(&format!(
                             "NEO_GPU_HD NEO_GPU_INLINE void apply_async_reset(Outputs& _out) noexcept {{ apply_async_reset_{cname}(_out); }}"
                         ));
@@ -914,7 +915,7 @@ impl<'a> CppEmitter<'a> {
                     self.line(&format!(
                         "inline void step_checked() noexcept {{ step_{cname}_checked(); }}"
                     ));
-                    if clk.reset_kind == Some(IrResetKind::Async) {
+                    if self.has_async_reset(clk, dom) {
                         self.line(&format!(
                             "inline void apply_async_reset() noexcept {{ apply_async_reset_{cname}(); }}"
                         ));
@@ -2210,7 +2211,7 @@ impl<'a> CppEmitter<'a> {
         // --- 2. Reset step `step_<clk>_reset()` + `step_<clk>_checked()` ---
         if let Some(rst_port_name) = &clk.reset_port_name {
             let rident = cpp_ident(rst_port_name);
-            if clk.reset_kind == Some(IrResetKind::Async) {
+            if self.has_async_reset(clk, dom) {
                 if self.is_gpu() {
                     self.line(&format!(
                         "NEO_GPU_HD void apply_async_reset_{cname}(Outputs& _out) noexcept {{"
@@ -2221,12 +2222,18 @@ impl<'a> CppEmitter<'a> {
                 self.indent += 1;
                 let empty = HashMap::new();
                 let scope = ReadScope::PureLocal { locals: &empty };
-                let reg_dsts = self.stateful_reg_member_map(dom);
-                self.emit_stmts(&dom.stateful_reset_stmts, &scope, &reg_dsts)?;
-                for isl in &dom.fused_islands {
-                    if isl.reset_policy == IslandResetPolicy::AllConstReset {
-                        self.line(&format!("init_pipe_{}(true);", isl.id));
+                if clk.reset_kind == Some(IrResetKind::Async) {
+                    let reg_dsts = self.stateful_reg_member_map(dom);
+                    self.emit_stmts(&dom.stateful_reset_stmts, &scope, &reg_dsts)?;
+                    for isl in &dom.fused_islands {
+                        if isl.reset_policy == IslandResetPolicy::AllConstReset {
+                            self.line(&format!("init_pipe_{}(true);", isl.id));
+                        }
                     }
+                }
+                if !dom.cascaded_async_reset_stmts.is_empty() {
+                    let all_reg_dsts = self.all_reg_member_map();
+                    self.emit_stmts(&dom.cascaded_async_reset_stmts, &scope, &all_reg_dsts)?;
                 }
                 if self.is_gpu()
                     && (!self.use_state_cache || !self.analyzed.input_output_comb_nodes.is_empty())
@@ -5390,6 +5397,16 @@ impl<'a> CppEmitter<'a> {
             let empty = HashMap::new();
             let const_scope = ReadScope::PureLocal { locals: &empty };
             self.emit_seq_stmts(dom, &dom.stateful_reset_stmts, &const_scope, &reg_dsts, false)?;
+            if !dom.cascaded_async_reset_stmts.is_empty() {
+                let all_reg_dsts = self.all_reg_member_map();
+                self.emit_seq_stmts(
+                    dom,
+                    &dom.cascaded_async_reset_stmts,
+                    &const_scope,
+                    &all_reg_dsts,
+                    false,
+                )?;
+            }
             self.emit_stmts_with_seq_opt(
                 &opt_unreset_seq,
                 &wire_defs,
@@ -6308,6 +6325,19 @@ impl<'a> CppEmitter<'a> {
         }
         parts.push("n".to_string());
         parts.join(", ")
+    }
+
+    fn has_async_reset(&self, clk: &FlatClock, dom: &ClockDomainAnalysis) -> bool {
+        clk.reset_kind == Some(IrResetKind::Async) || !dom.cascaded_async_reset_stmts.is_empty()
+    }
+
+    fn all_reg_member_map(&self) -> HashMap<FlatSigId, String> {
+        self.analyzed
+            .domains
+            .iter()
+            .flat_map(|d| d.stateful_regs.iter().copied())
+            .map(|r| (r, self.reg_lvalue_expr(r)))
+            .collect()
     }
 
     fn stateful_reg_member_map(&self, dom: &ClockDomainAnalysis) -> HashMap<FlatSigId, String> {

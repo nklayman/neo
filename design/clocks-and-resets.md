@@ -1,6 +1,6 @@
 # Clocks, Resets, and Registers
 
-**Status:** Phases 1 (clocks) and 2 (registers and resets) implemented. From phase 4, `c.gate(en)` is implemented in enable mode (§4.6); the rest of phases 3–5 is not started.
+**Status:** Phases 1 (clocks), 2 (registers and resets), and 3 (crossings: `Synchronize` and `withResetFrom`) implemented. From phase 4, `c.gate(en)` is implemented in enable mode (§4.6); the rest of phases 4–5 is not started.
 **Date:** 2026-11-30
 
 This spec replaces Neo's implicit default clock with explicit compile-time clocks. It adds derived clocks whose relationships Neo checks with Z3, resets bundled with clocks, and explicit register declarations.
@@ -451,6 +451,6 @@ All examples, playground examples, docs pages, and the landing page need updatin
 
 1. **Clocks** (done). Compile-time `Clock`, `t.clock`, independent timing-parameter clocks, `where` on clocks, removing the default clock, `seq c`, `Dynamic(c)`, `Decoupled(T, c)`, `@top` clock parameters, and clock-port generation. Migrate examples and docs.
 2. **Registers and resets** (done). `reg`, reset values, `noreset`, `hasReset`, `@top` reset declarations, `@reset` union variants (with `Option` defined using it), the §6.4 rule, tag-only reset, and reset code generation.
-3. **Crossings.** `Synchronize` and `withResetFrom`.
+3. **Crossings** (done). `Synchronize` and `withResetFrom`.
 4. **Clock families.** `divide` and `gate`, `.on(c)`, aligned crossing checks in Z3, divider and gating code generation, and trusted PLL relationships. `gate` is done, with enable-mode code generation; clock-mode gating and the rest remain.
 5. **Later:** validity windows and the other §9 items.

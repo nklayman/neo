@@ -72,9 +72,14 @@ pub(crate) struct ModuleBuilder {
     gate_ands: HashMap<(SignalId, SignalId), SignalId>,
     /// Wires holding gate enables that are expressions rather than signals.
     gate_wires: Vec<(Expr, SignalId)>,
+    /// Local synchronized reset `(reset_signal, kind)` for signals on `c.withResetFrom(other)`.
+    signal_resets: HashMap<SignalId, (SignalId, IrResetKind)>,
+    /// Reset synchronizer chains created in this module, keyed by
+    /// `(dst_clock_port, src_reset_sig)`, returning the stage-2 active-high reset register.
+    reset_syncs: HashMap<(String, SignalId), SignalId>,
     /// Reset statements of each register that is reset, keyed by register signal, with the
-    /// clock port it runs on.
-    reg_resets: HashMap<SignalId, (String, Vec<Stmt>)>,
+    /// clock port it runs on and an optional explicit `(reset_signal, kind)` override.
+    reg_resets: HashMap<SignalId, (String, Option<(SignalId, IrResetKind)>, Vec<Stmt>)>,
     ports: Vec<IrPort>,
     interfaces: Vec<InterfacePortMeta>,
     signals: Vec<IrSignal>,
@@ -87,7 +92,7 @@ pub(crate) struct ModuleBuilder {
     seq_blocks: Vec<IrSeqBlock>,
     pub(crate) implementation: neo_ir::Implementation,
     pub(crate) properties: Vec<neo_ir::IrProperty>,
-    pub(crate) property_clock: String,
+    pub(crate) property_clock: Option<ElabClock>,
     pending_seq: Vec<(String, ClockEdge, Vec<Stmt>)>,
     pending_seq_locs: HashMap<(String, ClockEdge), IrLoc>,
     used_names: HashSet<String>,
@@ -121,6 +126,8 @@ impl ModuleBuilder {
             signal_gates: HashMap::new(),
             gate_ands: HashMap::new(),
             gate_wires: Vec::new(),
+            signal_resets: HashMap::new(),
+            reset_syncs: HashMap::new(),
             reg_resets: HashMap::new(),
             ports: Vec::new(),
             interfaces: Vec::new(),
@@ -132,7 +139,7 @@ impl ModuleBuilder {
             seq_blocks: Vec::new(),
             implementation: Default::default(),
             properties: Vec::new(),
-            property_clock: String::new(),
+            property_clock: None,
             pending_seq: Vec::new(),
             pending_seq_locs: HashMap::new(),
             used_names: HashSet::new(),
@@ -452,11 +459,6 @@ impl ModuleBuilder {
         Some((active_high, kind))
     }
 
-    /// Whether clock `port` has a reset.
-    pub(crate) fn clock_has_reset(&self, port: &str) -> bool {
-        self.clock_resets.contains_key(port)
-    }
-
     /// Records that the caller passes a gated clock for clock port `port`.
     pub(crate) fn mark_gated_port(&mut self, port: &str) {
         self.gated_ports.insert(port.to_string());
@@ -548,6 +550,105 @@ impl ModuleBuilder {
         }
     }
 
+    /// Returns the active-high reset signal and kind of `clock`, creating the reset port on
+    /// first use when `clock` uses its own port reset, or returning its synchronized reset.
+    pub(crate) fn clock_reset(&mut self, clock: &ElabClock) -> Option<(SignalId, IrResetKind)> {
+        if let Some(sig) = clock.reset_signal {
+            let kind = clock.reset.map(|(k, _)| k).unwrap_or(IrResetKind::Async);
+            return Some((sig, kind));
+        }
+        if clock.reset.is_some() {
+            return self.ensure_reset(&clock.port);
+        }
+        None
+    }
+
+    /// Records the local synchronized reset of `sig` if it runs on a `withResetFrom` clock.
+    pub(crate) fn set_signal_reset(&mut self, sig: SignalId, clock: Option<&ElabClock>) {
+        if let Some(clk) = clock
+            && let Some(rst_sig) = clk.reset_signal
+        {
+            let kind = clk.reset.map(|(k, _)| k).unwrap_or(IrResetKind::Async);
+            self.signal_resets.insert(sig, (rst_sig, kind));
+        }
+    }
+
+    /// Creates or returns the cached 2-stage reset synchronizer (asynchronous assert,
+    /// synchronous release) clocked on `dst_clock_port` and asserted by `src_reset_sig`.
+    pub(crate) fn ensure_reset_synchronizer(
+        &mut self,
+        dst_clock_port: &str,
+        src_reset_sig: SignalId,
+    ) -> SignalId {
+        let key = (dst_clock_port.to_string(), src_reset_sig);
+        if let Some(&sig) = self.reset_syncs.get(&key) {
+            return sig;
+        }
+        self.ensure_clock_port(dst_clock_port);
+        let s0 = self.add_synthetic_signal(
+            &format!("_{dst_clock_port}_rst_sync_0"),
+            SignalKind::Reg,
+            HwType::Bits { width: 1 },
+        );
+        let s1 = self.add_synthetic_signal(
+            &format!("_{dst_clock_port}_rst_sync_1"),
+            SignalKind::Reg,
+            HwType::Bits { width: 1 },
+        );
+        let timing = IrTiming::Dynamic {
+            clock: dst_clock_port.to_string(),
+        };
+        self.set_signal_timing(s0, timing.clone());
+        self.set_signal_timing(s1, timing);
+        self.set_signal_note(
+            s0,
+            "reset synchronizer stage 1/2 (async assert, sync release)".to_string(),
+        );
+        self.set_signal_note(
+            s1,
+            "reset synchronizer stage 2/2 (async assert, sync release)".to_string(),
+        );
+        let one = Expr::Const(BitConst::from_u64(1, 1));
+        let zero = Expr::Const(BitConst::zero(1));
+        self.set_reg_reset_explicit(
+            s0,
+            dst_clock_port,
+            src_reset_sig,
+            IrResetKind::Async,
+            vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: s0 },
+                rhs: one.clone(),
+            }],
+        );
+        self.set_reg_reset_explicit(
+            s1,
+            dst_clock_port,
+            src_reset_sig,
+            IrResetKind::Async,
+            vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: s1 },
+                rhs: one,
+            }],
+        );
+        self.push_seq_block(
+            dst_clock_port,
+            ClockEdge::Posedge,
+            None,
+            vec![
+                Stmt::Assign {
+                    lhs: LValue::Whole { signal: s0 },
+                    rhs: zero,
+                },
+                Stmt::Assign {
+                    lhs: LValue::Whole { signal: s1 },
+                    rhs: Expr::Signal { id: s0, width: 1 },
+                },
+            ],
+        );
+        self.reset_syncs.insert(key, s1);
+        s1
+    }
+
     /// The clock `Reg(expr)` registers on, given the clock port of `expr`: the local gated
     /// clock its signals share, or else the port's own clock. Mixing values of a gated clock
     /// and its source gives a value on the source (as the checker's timing join does).
@@ -558,25 +659,56 @@ impl ModuleBuilder {
             .iter()
             .filter(|s| self.signal_clocks.get(s).is_some_and(|p| p == port))
             .map(|s| self.signal_gates.get(s).copied());
-        let first = gates.next().flatten();
-        let gate = if gates.all(|g| g == first) {
-            first
+        let first_gate = gates.next().flatten();
+        let gate = if gates.all(|g| g == first_gate) {
+            first_gate
         } else {
             None
+        };
+        let mut resets = sigs
+            .iter()
+            .filter(|s| self.signal_clocks.get(s).is_some_and(|p| p == port))
+            .map(|s| self.signal_resets.get(s).copied());
+        let first_rst = resets.next().flatten();
+        let (reset, reset_signal) = if let Some((rst_sig, kind)) = first_rst
+            && resets.all(|r| r == first_rst)
+        {
+            (Some((kind, false)), Some(rst_sig))
+        } else {
+            (self.clock_resets.get(port).copied(), None)
         };
         ElabClock {
             port: port.to_string(),
             param: param.to_string(),
-            reset: self.clock_resets.get(port).copied(),
+            reset,
             gated: self.is_gated_port(port) || gate.is_some(),
             gate,
+            reset_signal,
         }
     }
 
-    /// Records the reset statements of register `sig`, which runs on clock `port`.
-    pub(crate) fn set_reg_reset(&mut self, sig: SignalId, port: &str, stmts: Vec<Stmt>) {
+    /// Records the reset statements of register `sig`, which runs on `clock`.
+    pub(crate) fn set_reg_reset(&mut self, sig: SignalId, clock: &ElabClock, stmts: Vec<Stmt>) {
         if !stmts.is_empty() {
-            self.reg_resets.insert(sig, (port.to_string(), stmts));
+            let ovr = clock
+                .reset_signal
+                .map(|rst_sig| (rst_sig, clock.reset.map(|(k, _)| k).unwrap_or(IrResetKind::Async)));
+            self.reg_resets.insert(sig, (clock.port.clone(), ovr, stmts));
+        }
+    }
+
+    /// Records explicit reset statements for register `sig` using `(rst_sig, kind)` on `port`.
+    pub(crate) fn set_reg_reset_explicit(
+        &mut self,
+        sig: SignalId,
+        port: &str,
+        rst_sig: SignalId,
+        kind: IrResetKind,
+        stmts: Vec<Stmt>,
+    ) {
+        if !stmts.is_empty() {
+            self.reg_resets
+                .insert(sig, (port.to_string(), Some((rst_sig, kind)), stmts));
         }
     }
 
@@ -938,14 +1070,15 @@ impl ModuleBuilder {
         //   register promotion.
         // - Identify partially-reset registers (e.g. tag-only unions) so they split into
         //   separate reset and unreset backing `Reg` signals.
-        let mut reg_resets_sorted: Vec<(SignalId, String, Vec<Stmt>)> = std::mem::take(&mut self.reg_resets)
-            .into_iter()
-            .map(|(sig, (clk, stmts))| (sig, clk, stmts))
-            .collect();
-        reg_resets_sorted.sort_by_key(|(sig, _, _)| sig.0);
+        let mut reg_resets_sorted: Vec<(SignalId, String, Option<(SignalId, IrResetKind)>, Vec<Stmt>)> =
+            std::mem::take(&mut self.reg_resets)
+                .into_iter()
+                .map(|(sig, (clk, ovr, stmts))| (sig, clk, ovr, stmts))
+                .collect();
+        reg_resets_sorted.sort_by_key(|(sig, _, _, _)| sig.0);
 
         let mut partial_reset_sigs: HashSet<SignalId> = HashSet::new();
-        for (sig, clock_port, rst_stmts) in &reg_resets_sorted {
+        for (sig, clock_port, _, rst_stmts) in &reg_resets_sorted {
             let sig_w = self.signals.get(sig.0 as usize).map_or(0, |s| s.width);
             if sig_w == 0 || rst_stmts.is_empty() {
                 continue;
@@ -1100,8 +1233,12 @@ impl ModuleBuilder {
 
         // 4. Rewrite reset statements and grouped sequential statements onto the promoted Regs.
         let widths: Vec<u32> = self.signals.iter().map(|s| s.width).collect();
-        let mut promoted_resets: BTreeMap<SignalId, (String, Vec<Stmt>)> = BTreeMap::new();
-        for (_, clock_port, mut rst_stmts) in reg_resets_sorted {
+        #[allow(clippy::type_complexity)]
+        let mut promoted_resets: BTreeMap<
+            SignalId,
+            (String, Option<(SignalId, IrResetKind)>, Vec<Stmt>),
+        > = BTreeMap::new();
+        for (_, clock_port, rst_ovr, mut rst_stmts) in reg_resets_sorted {
             if !full_remap.is_empty() || !slice_regs.is_empty() {
                 rewrite_seq_stmts(&mut rst_stmts, &widths, &full_remap, &slice_regs);
                 fold_const_slices(&mut rst_stmts);
@@ -1111,8 +1248,8 @@ impl ModuleBuilder {
                     let sig = lhs.signal();
                     promoted_resets
                         .entry(sig)
-                        .or_insert_with(|| (clock_port.clone(), Vec::new()))
-                        .1
+                        .or_insert_with(|| (clock_port.clone(), rst_ovr, Vec::new()))
+                        .2
                         .push(stmt);
                 }
             }
@@ -1127,30 +1264,45 @@ impl ModuleBuilder {
             let clock = self.ensure_clock_port(&clock_port);
             let mut written = BTreeMap::new();
             collect_stmt_writes(&stmts, &self.signals, &mut written);
-            let mut reset_regs: BTreeSet<SignalId> = written
+            let mut candidate_regs: BTreeSet<SignalId> = written
                 .keys()
                 .copied()
                 .filter(|sig| {
                     promoted_resets
                         .get(sig)
-                        .is_some_and(|(p, _)| p == &clock_port)
+                        .is_some_and(|(p, _, _)| p == &clock_port)
                 })
                 .collect();
             // Include dead-branch reset registers on this clock when emitting Posedge.
             if edge == ClockEdge::Posedge {
-                for (&sig, (p, _)) in &promoted_resets {
+                for (&sig, (p, _, _)) in &promoted_resets {
                     if p == &clock_port && !emitted_reset_regs.contains(&sig) {
-                        reset_regs.insert(sig);
+                        candidate_regs.insert(sig);
                     }
                 }
             }
-            let reset = if reset_regs.is_empty() {
-                None
-            } else {
-                self.ensure_reset(&clock_port)
-            };
+            let mut reset_groups: BTreeMap<(u32, u8), (SignalId, IrResetKind, BTreeSet<SignalId>)> =
+                BTreeMap::new();
+            for sig in candidate_regs {
+                let (_, rst_ovr, _) = &promoted_resets[&sig];
+                let resolved = match rst_ovr {
+                    Some(pair) => Some(*pair),
+                    None => self.ensure_reset(&clock_port),
+                };
+                if let Some((rst_sig, rst_kind)) = resolved {
+                    let rank = match rst_kind {
+                        IrResetKind::Sync => 0,
+                        IrResetKind::Async => 1,
+                    };
+                    reset_groups
+                        .entry((rst_sig.0, rank))
+                        .or_insert_with(|| (rst_sig, rst_kind, BTreeSet::new()))
+                        .2
+                        .insert(sig);
+                }
+            }
             let seq_loc = self.pending_seq_locs.get(&(clock_port.clone(), edge)).cloned();
-            let Some((reset_sig, kind)) = reset else {
+            if reset_groups.is_empty() {
                 if !stmts.is_empty() {
                     if let Some(loc) = seq_loc {
                         self.debug.seq_locs.insert(self.seq_blocks.len(), loc);
@@ -1164,35 +1316,46 @@ impl ModuleBuilder {
                     });
                 }
                 continue;
-            };
-            let reset_stmts: Vec<Stmt> = reset_regs
-                .iter()
-                .flat_map(|sig| promoted_resets[sig].1.clone())
-                .collect();
-            emitted_reset_regs.extend(reset_regs.iter().copied());
-            let (with_reset, without_reset) = if written.keys().all(|sig| reset_regs.contains(sig)) {
-                (stmts, Vec::new())
-            } else if written.keys().all(|sig| !reset_regs.contains(sig)) {
-                (Vec::new(), stmts)
-            } else {
-                let with_reset = filter_stmts(&stmts, &|sig| reset_regs.contains(&sig));
-                let without_reset = filter_stmts(&stmts, &|sig| !reset_regs.contains(&sig));
-                (with_reset, without_reset)
-            };
-            if let Some(loc) = &seq_loc {
-                self.debug.seq_locs.insert(self.seq_blocks.len(), loc.clone());
             }
-            self.seq_blocks.push(IrSeqBlock {
-                name: None,
-                clock,
-                edge,
-                reset: Some(IrReset {
-                    signal: reset_sig,
-                    kind,
-                    stmts: reset_stmts,
-                }),
-                stmts: with_reset,
-            });
+            let mut all_reset_regs: BTreeSet<SignalId> = BTreeSet::new();
+            for (_, _, group_regs) in reset_groups.values() {
+                all_reset_regs.extend(group_regs.iter().copied());
+            }
+            emitted_reset_regs.extend(all_reset_regs.iter().copied());
+            for (_, (rst_sig, rst_kind, group_regs)) in reset_groups {
+                let reset_stmts: Vec<Stmt> = group_regs
+                    .iter()
+                    .flat_map(|sig| promoted_resets[sig].2.clone())
+                    .collect();
+                let with_reset = if written.keys().all(|sig| group_regs.contains(sig)) {
+                    stmts.clone()
+                } else if written.keys().all(|sig| !group_regs.contains(sig)) {
+                    Vec::new()
+                } else {
+                    filter_stmts(&stmts, &|sig| group_regs.contains(&sig))
+                };
+                if let Some(loc) = &seq_loc {
+                    self.debug.seq_locs.insert(self.seq_blocks.len(), loc.clone());
+                }
+                self.seq_blocks.push(IrSeqBlock {
+                    name: None,
+                    clock,
+                    edge,
+                    reset: Some(IrReset {
+                        signal: rst_sig,
+                        kind: rst_kind,
+                        stmts: reset_stmts,
+                    }),
+                    stmts: with_reset,
+                });
+            }
+            let without_reset = if written.keys().all(|sig| !all_reset_regs.contains(sig)) {
+                stmts
+            } else if written.keys().all(|sig| all_reset_regs.contains(sig)) {
+                Vec::new()
+            } else {
+                filter_stmts(&stmts, &|sig| !all_reset_regs.contains(&sig))
+            };
             if !without_reset.is_empty() {
                 if let Some(loc) = seq_loc {
                     self.debug.seq_locs.insert(self.seq_blocks.len(), loc);

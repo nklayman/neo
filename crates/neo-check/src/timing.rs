@@ -28,6 +28,9 @@ pub enum ClockDomain {
         has_reset: BoolExpr,
         /// For a derived clock (`c.gate(en)`), the root of its family. `None` for a root clock.
         root: Option<Box<ClockDomain>>,
+        /// `None` for a clock's own reset; `Some(sync_id)` when a reset was attached via
+        /// `c.withResetFrom(other)`.
+        reset_source: Option<u32>,
     },
     /// Error-recovery wildcard used after a clock-domain error has been reported, so the same
     /// crossing isn't reported again downstream. Never produced by user code.
@@ -64,6 +67,27 @@ impl ClockDomain {
         }
     }
 
+    /// Returns `true` if two clocks share both their physical clock domain and their reset
+    /// identity (`Any` matches any domain). Used for `Clock == Clock` / `Clock != Clock`
+    /// compile-time equality checks so `c.withResetFrom(other) == c` is not proven true.
+    pub fn same_clock_and_reset(a: &Self, b: &Self) -> bool {
+        match (a, b) {
+            (Self::Any, _) | (_, Self::Any) => true,
+            (
+                Self::Clock {
+                    id: id1,
+                    reset_source: rs1,
+                    ..
+                },
+                Self::Clock {
+                    id: id2,
+                    reset_source: rs2,
+                    ..
+                },
+            ) => id1 == id2 && rs1 == rs2,
+        }
+    }
+
     /// The root clock of this clock's family (itself for a root clock).
     pub fn family_root(&self) -> &Self {
         match self {
@@ -94,11 +118,43 @@ impl ClockDomain {
     }
 
     /// Merges two compatible clock domains, preferring a concrete domain over `Any`.
-    /// Returns `None` if the domains are incompatible.
+    /// When both clocks share a physical domain `id` but carry different `reset_source`s,
+    /// the attached reset is dropped conservatively. Returns `None` if incompatible.
     pub fn merge(a: &Self, b: &Self) -> Option<Self> {
         match (a, b) {
             (Self::Any, other) | (other, Self::Any) => Some(other.clone()),
-            _ if Self::compatible(a, b) => Some(a.clone()),
+            (
+                Self::Clock {
+                    id: id1,
+                    name,
+                    expr,
+                    param,
+                    has_reset: ha,
+                    root,
+                    reset_source: rs1,
+                },
+                Self::Clock {
+                    id: id2,
+                    reset_source: rs2,
+                    ..
+                },
+            ) if id1 == id2 => {
+                if rs1 == rs2 || rs1.is_none() {
+                    Some(a.clone())
+                } else if rs2.is_none() {
+                    Some(b.clone())
+                } else {
+                    Some(Self::Clock {
+                        id: *id1,
+                        name: name.clone(),
+                        expr: expr.clone(),
+                        param: param.clone(),
+                        has_reset: ha.and(&ha.not()).simplify(),
+                        root: root.clone(),
+                        reset_source: None,
+                    })
+                }
+            }
             _ => None,
         }
     }
@@ -344,9 +400,9 @@ impl TimingVal {
                 if ClockDomain::same_family(ca, cb) {
                     // Values on different clocks of one family change only on edges of the
                     // family's root, so combining them gives a `Dynamic` root-clock value.
-                    return TimingJoin::Joined(Self::Dynamic {
-                        clock: ca.family_root().clone(),
-                    });
+                    let root = ClockDomain::merge(ca.family_root(), cb.family_root())
+                        .unwrap_or_else(|| ca.family_root().clone());
+                    return TimingJoin::Joined(Self::Dynamic { clock: root });
                 }
                 let Some(merged_clock) = ClockDomain::merge(ca, cb) else {
                     return TimingJoin::ClockMismatch {

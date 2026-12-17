@@ -2427,3 +2427,194 @@ end
 endmodule"#,
     );
 }
+
+#[test]
+fn sim_synchronize_and_with_reset_from() {
+    // End-to-end 2-way differential test (neo-sv vs firtool+firrtl) + verilator lint:
+    // Exercises Synchronize (default 2-stage, 3-stage, gated) and withResetFrom
+    // (async active-low @top reset source, child async reset, 2-cycle sync release).
+    let src = r#"
+module ResettableCounter(clk: Clock) where clk.hasReset {
+  input inc(Dynamic(clk)): Bits(1);
+  output reg cnt(Dynamic(clk)): Int(8) = 0#8;
+} {
+  seq clk {
+    if inc {
+      cnt = cnt + 1#8;
+    }
+  }
+}
+
+@top
+module CrossingsTop(
+  clk_a: Clock(reset: async, active: low),
+  clk_b: Clock,
+) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input flag_in(Dynamic(clk_a)): Bits(1);
+  input en_b(Dynamic(clk_b)): Bits(1);
+  input inc_b(Dynamic(clk_b)): Bits(1);
+  output reg sync2_q(Dynamic(clk_b)): Bits(1) noreset;
+  output reg sync3_q(Dynamic(clk_b)): Bits(1) noreset;
+  output reg syncg_q(Dynamic(clk_b)): Bits(1) noreset;
+  output reg local_r(Dynamic(clk_b_r)): Int(8) = 5#8;
+  output inline_r(Dynamic(clk_b)): Int(8);
+  output child_cnt(Dynamic(clk_b)): Int(8);
+} {
+  reg src_reg(Dynamic(clk_a)): Bits(1) = 0#1;
+  reg r_inline(Dynamic(clk_b.withResetFrom(clk_a))): Int(8) = 2#8;
+  mod counter = ResettableCounter(clk_b_r);
+  assign counter.inc = inc_b;
+  assign inline_r = r_inline;
+  assign child_cnt = counter.cnt;
+
+  let g_b = clk_b.gate(en_b);
+  seq clk_a {
+    src_reg = flag_in;
+  }
+  seq clk_b {
+    sync2_q = Synchronize(src_reg, clk_b);
+    sync3_q = Synchronize(src_reg, clk_b, stages: 3);
+    syncg_q = Synchronize(src_reg, g_b);
+  }
+  seq clk_b_r {
+    if inc_b {
+      local_r = local_r + 1#8;
+      r_inline = r_inline + 1#8;
+    }
+  }
+}
+"#;
+
+    let tb = r#"
+module tb;
+  logic clk_a, clk_a_rst_n, clk_b, flag_in, en_b, inc_b;
+  wire sync2_q, sync3_q, syncg_q;
+  wire [7:0] local_r, inline_r, child_cnt;
+
+  CrossingsTop dut (
+    .clk_a(clk_a),
+    .clk_a_rst_n(clk_a_rst_n),
+    .clk_b(clk_b),
+    .flag_in(flag_in),
+    .en_b(en_b),
+    .inc_b(inc_b),
+    .sync2_q(sync2_q),
+    .sync3_q(sync3_q),
+    .syncg_q(syncg_q),
+    .local_r(local_r),
+    .inline_r(inline_r),
+    .child_cnt(child_cnt)
+  );
+
+  task tick_a;
+    begin #5; clk_a = 1'b1; #5; clk_a = 1'b0; #1; end
+  endtask
+
+  task tick_b;
+    begin #5; clk_b = 1'b1; #5; clk_b = 1'b0; #1; end
+  endtask
+
+  initial begin
+    clk_a = 0; clk_b = 0;
+    clk_a_rst_n = 1; flag_in = 0; en_b = 1; inc_b = 0;
+    #1;
+
+    // Assert async reset: propagates immediately through _clk_b_rst_sync_1
+    // to `local_r` (= 5), `r_inline` (= 2), and `counter.cnt` (= 0).
+    clk_a_rst_n = 0;
+    #1;
+    if (local_r !== 8'd5 || inline_r !== 8'd2 || child_cnt !== 8'd0)
+      $display("FAIL async assert: local_r=%0d inline_r=%0d child_cnt=%0d", local_r, inline_r, child_cnt);
+
+    // Tick clk_b while reset is held: reset stays asserted.
+    inc_b = 1;
+    tick_b();
+    if (local_r !== 8'd5 || inline_r !== 8'd2 || child_cnt !== 8'd0)
+      $display("FAIL reset held: local_r=%0d inline_r=%0d child_cnt=%0d", local_r, inline_r, child_cnt);
+
+    // Release clk_a_rst_n: takes 2 clk_b edges to synchronously release reset.
+    clk_a_rst_n = 1;
+    #1;
+    tick_b(); // sync_0 <= 0, sync_1 <= 1 -> still in reset after edge
+    if (local_r !== 8'd5 || inline_r !== 8'd2 || child_cnt !== 8'd0)
+      $display("FAIL release cycle 1: local_r=%0d inline_r=%0d child_cnt=%0d", local_r, inline_r, child_cnt);
+    tick_b(); // sync_1 <= 0, but local_r/cnt saw sync_1==1 before edge -> still reset
+    if (local_r !== 8'd5 || inline_r !== 8'd2 || child_cnt !== 8'd0)
+      $display("FAIL release cycle 2: local_r=%0d inline_r=%0d child_cnt=%0d", local_r, inline_r, child_cnt);
+    tick_b(); // now reset is released -> counters advance!
+    if (local_r !== 8'd6 || inline_r !== 8'd3 || child_cnt !== 8'd1)
+      $display("FAIL post-release advance: local_r=%0d inline_r=%0d child_cnt=%0d", local_r, inline_r, child_cnt);
+
+    // Flush zeros cleanly through all Synchronize chains, then launch 1 on clk_a.
+    tick_b(); tick_b(); tick_b(); tick_b();
+    if (sync2_q !== 1'b0 || sync3_q !== 1'b0 || syncg_q !== 1'b0)
+      $display("FAIL flush zeros: %b %b %b", sync2_q, sync3_q, syncg_q);
+    flag_in = 1;
+    tick_a(); // src_reg <= 1
+    en_b = 0;
+    tick_b(); // sync2 stage1 <= 1 (syncg frozen)
+    tick_b(); // sync2 stage2 <= 1, sync2_q still captures pre-edge stage2=0!
+    if (sync2_q !== 1'b0) $display("FAIL sync2 premature=%b", sync2_q);
+    tick_b(); // sync2_q captures stage2=1! sync3 stage3 <= 1, sync3_q captures 0
+    if (sync2_q !== 1'b1 || sync3_q !== 1'b0 || syncg_q !== 1'b0)
+      $display("FAIL sync step 3: %b %b %b", sync2_q, sync3_q, syncg_q);
+    tick_b(); // sync3_q captures stage3=1! syncg still frozen
+    if (sync3_q !== 1'b1 || syncg_q !== 1'b0)
+      $display("FAIL sync step 4: %b %b", sync3_q, syncg_q);
+
+    en_b = 1;
+    tick_b(); tick_b(); tick_b();
+    if (syncg_q !== 1'b1) $display("FAIL gated sync never arrived");
+
+    $display("PASS crossings %0d %0d %0d %b %b %b", local_r, inline_r, child_cnt, sync2_q, sync3_q, syncg_q);
+    $finish;
+  end
+endmodule
+"#;
+
+    diff_sim(src, "CrossingsTop", tb);
+
+    // Also test a sync `@top` reset source driving `withResetFrom`:
+    // asserting `clk_a_rst` resets the synchronized registers on `clk_b` immediately (async assert).
+    let sync_src = r#"
+@top
+module SyncSrcCrossTop(clk_a: Clock(reset: sync), clk_b: Clock) {
+  let clk_b_r = clk_b.withResetFrom(clk_a);
+  input d_a(Dynamic(clk_a)): Int(8);
+  output reg q_a(Dynamic(clk_a)): Int(8) = 1#8;
+  output reg q_b(Dynamic(clk_b_r)): Int(8) = 9#8;
+} {
+  seq clk_a { q_a = d_a; }
+  seq clk_b_r { q_b = q_b + 1#8; }
+}
+"#;
+    let sync_tb = r#"
+module tb;
+  logic clk_a, clk_a_rst, clk_b;
+  logic [7:0] d_a;
+  wire [7:0] q_a, q_b;
+
+  SyncSrcCrossTop dut (
+    .clk_a(clk_a), .clk_a_rst(clk_a_rst), .clk_b(clk_b), .d_a(d_a), .q_a(q_a), .q_b(q_b)
+  );
+
+  initial begin
+    clk_a = 0; clk_b = 0; d_a = 8'd42; clk_a_rst = 1'b1;
+    #1;
+    if (q_b !== 8'd9) $display("FAIL sync-src immediate async assert q_b=%0d", q_b);
+    #5; clk_a = 1'b1; #5; clk_a = 1'b0; #1;
+    if (q_a !== 8'd1) $display("FAIL q_a reset=%0d", q_a);
+    clk_a_rst = 1'b0;
+    #5; clk_a = 1'b1; clk_b = 1'b1; #5; clk_a = 1'b0; clk_b = 1'b0; #1;
+    #5; clk_b = 1'b1; #5; clk_b = 1'b0; #1;
+    if (q_b !== 8'd9) $display("FAIL sync-src 2-cycle release q_b=%0d", q_b);
+    #5; clk_b = 1'b1; #5; clk_b = 1'b0; #1;
+    if (q_a !== 8'd42 || q_b !== 8'd10) $display("FAIL post-release q_a=%0d q_b=%0d", q_a, q_b);
+    $display("PASS sync_src %0d %0d", q_a, q_b);
+    $finish;
+  end
+endmodule
+"#;
+    diff_sim(sync_src, "SyncSrcCrossTop", sync_tb);
+}

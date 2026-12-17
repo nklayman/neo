@@ -657,7 +657,12 @@ pub(crate) fn emit_gpu_kernels(
             let rident = cpp_ident(rst_name);
             let active_val = if clk.reset_active_low { 0 } else { 1 };
             let inactive_val = if clk.reset_active_low { 1 } else { 0 };
-            if clk.reset_kind == Some(IrResetKind::Async) {
+            let dom_has_cascaded_async = analyzed
+                .domains
+                .iter()
+                .find(|d| d.clock == clk.id)
+                .is_some_and(|d| !d.cascaded_async_reset_stmts.is_empty());
+            if clk.reset_kind == Some(IrResetKind::Async) || dom_has_cascaded_async {
                 let _ = writeln!(
                     out,
                     "extern \"C\" NEO_GPU_KERNEL void neo_gpu_async_reset_{cname}({class_name}WarpTile* tiles, {class_name}::Outputs* out_or_null, uint32_t n_inst) {{"

@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use neo_ir::{
-    BitConst, ClockEdge, Expr, HwType, LValue, PortDir, SignalKind, Stmt, fold_const_expr,
+    BitConst, ClockEdge, Expr, HwType, IrResetKind, LValue, PortDir, SignalId, SignalKind, Stmt,
+    fold_const_expr,
 };
 
 use crate::SimError;
-use crate::flatten::{ClockId, FlatDesign, FlatSigId, FlatTiming};
+use crate::flatten::{ClockId, FlatClock, FlatDesign, FlatSeqBlock, FlatSigId, FlatTiming};
 
 /// A combinational evaluation unit in the flattened design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -141,6 +142,9 @@ pub struct ClockDomainAnalysis {
     pub stateful_regs: Vec<FlatSigId>,
     /// Resettable subset of `stateful_regs` with their reset statements.
     pub stateful_reset_stmts: Vec<Stmt>,
+    /// Asynchronous reset statements in other clock domains triggered transitively when this
+    /// clock's primary reset is asserted (e.g. via `withResetFrom`).
+    pub cascaded_async_reset_stmts: Vec<Stmt>,
     /// Unreset subset of `stateful_regs` (still advance during synchronous reset!).
     pub stateful_unreset_regs: HashSet<FlatSigId>,
     /// Sequential statements updating `stateful_regs` (in original block order, split by reset).
@@ -157,6 +161,13 @@ pub struct ClockDomainAnalysis {
     pub domain_output_comb_nodes: Vec<CombNode>,
     /// Recommended batch execution strategy for this clock domain.
     pub batch_strategy: BatchStrategy,
+}
+
+/// Whether `sb`'s reset uses `clk`'s primary clock reset signal.
+fn is_primary_clock_reset(clk: &FlatClock, sb: &FlatSeqBlock) -> bool {
+    sb.reset
+        .as_ref()
+        .is_some_and(|rst| clk.reset_active_high_signal == Some(rst.signal))
 }
 
 /// Complete analyzed representation driving C++20 code generation.
@@ -461,6 +472,9 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             }
             let sb = &flat.seq_blocks[sbis[0]];
             if sb.edge != ClockEdge::Posedge {
+                continue;
+            }
+            if sb.reset.is_some() && !is_primary_clock_reset(clk, sb) {
                 continue;
             }
             // Must be unconditionally overwritten on every path covering all bits [0..width),
@@ -806,14 +820,28 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             let filtered_seq = filter_stmts_for_regs(&sb.stmts, &stateful_set);
             if let Some(ref rst) = sb.reset {
                 let filtered_rst = filter_stmts_for_regs(&rst.stmts, &stateful_set);
-                if !filtered_rst.is_empty() {
-                    let mut rws = HashSet::new();
-                    let mut dummy = HashSet::new();
-                    collect_stmt_sig_io(&filtered_rst, &mut rws, &mut dummy);
-                    stateful_reset_regs.extend(rws);
-                    stateful_reset_stmts.extend(filtered_rst);
+                if is_primary_clock_reset(clk, sb) {
+                    if !filtered_rst.is_empty() {
+                        let mut rws = HashSet::new();
+                        let mut dummy = HashSet::new();
+                        collect_stmt_sig_io(&filtered_rst, &mut rws, &mut dummy);
+                        stateful_reset_regs.extend(rws);
+                        stateful_reset_stmts.extend(filtered_rst);
+                    }
+                    stateful_reset_seq_stmts.extend(filtered_seq);
+                } else if !filtered_rst.is_empty() || !filtered_seq.is_empty() {
+                    // Derived or foreign resets (such as `withResetFrom`) execute synchronously
+                    // on this clock by branching on `rst.signal`; async assertion is handled via
+                    // `cascaded_async_reset_stmts` on the originating reset clock.
+                    stateful_unreset_seq_stmts.push(Stmt::If {
+                        cond: Expr::Signal {
+                            id: SignalId(rst.signal.0),
+                            width: 1,
+                        },
+                        then_stmts: filtered_rst,
+                        else_stmts: filtered_seq,
+                    });
                 }
-                stateful_reset_seq_stmts.extend(filtered_seq);
             } else {
                 stateful_unreset_seq_stmts.extend(filtered_seq);
             }
@@ -1011,6 +1039,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             fused_islands,
             stateful_regs,
             stateful_reset_stmts,
+            cascaded_async_reset_stmts: Vec::new(),
             stateful_unreset_regs,
             stateful_reset_seq_stmts,
             stateful_unreset_seq_stmts,
@@ -1020,6 +1049,63 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             domain_output_comb_nodes,
             batch_strategy,
         });
+    }
+
+    // 2b. Propagate asynchronous resets transitively across clock domains (`withResetFrom`).
+    let valid_reg_set: HashSet<FlatSigId> = flat
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::Reg && s.width > 0)
+        .map(|s| s.id)
+        .collect();
+    for dom in &mut domains {
+        let clk = &flat.clocks[dom.clock.0 as usize];
+        let Some(root_rst) = clk.reset_active_high_signal else {
+            continue;
+        };
+        let mut active_async_sigs: HashSet<FlatSigId> = HashSet::from([root_rst]);
+        let mut visited_sbs: HashSet<usize> = HashSet::new();
+        let mut cascaded: Vec<Stmt> = Vec::new();
+        loop {
+            let mut progressed = false;
+            for (sbi, sb) in flat.seq_blocks.iter().enumerate() {
+                if visited_sbs.contains(&sbi) {
+                    continue;
+                }
+                let Some(ref rst) = sb.reset else {
+                    continue;
+                };
+                if rst.kind != IrResetKind::Async {
+                    continue;
+                }
+                if sb.clock == clk.id && is_primary_clock_reset(clk, sb) {
+                    continue;
+                }
+                if active_async_sigs.contains(&rst.signal) {
+                    visited_sbs.insert(sbi);
+                    progressed = true;
+                    let filtered = filter_stmts_for_regs(&rst.stmts, &valid_reg_set);
+                    for stmt in &filtered {
+                        if let Stmt::Assign {
+                            lhs: LValue::Whole { signal },
+                            rhs: Expr::Const(c),
+                        } = stmt
+                            && c.as_u128() == Some(1)
+                        {
+                            let sig = FlatSigId(signal.0);
+                            if flat.signal(sig).width == 1 {
+                                active_async_sigs.insert(sig);
+                            }
+                        }
+                    }
+                    cascaded.extend(filtered);
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        dom.cascaded_async_reset_stmts = cascaded;
     }
 
     // 3. Compute combinational nodes needed to materialize all top-level outputs.
