@@ -1,0 +1,1236 @@
+//! Differential equivalence and compiler diagnostics tests for split multi-TU C++20 codegen.
+//!
+//! Verifies bit-exact parity against monolithic `emit_sim` across:
+//! 1. Open-loop pipelines (`step`, `step_batch`, `step_batch_soa`, plus Clang `-Rpass=loop-vectorize`).
+//! 2. Closed-loop RAM, wide `BitVec` (>128-bit), and unpacked array registers.
+//! 3. `examples/advanced/processor` CPU design.
+//! 4. Clocked assertion capture (`neo_capture_assertions`) in `step()` and `run()`.
+//! 5. Waveform tracing (`enable_trace = true`) and `emit_interactive_split`.
+//! 6. Multicore modes: independent multi-clock MT, RepCut partitioned MT, and `<Class>Swarm`.
+//! 7. Byte-for-byte determinism (`codegen_threads = 1` vs `4`).
+//! 8. Large synthetic design (>3,000 lines) exercising Frame outlining, chunking, zero-init elision,
+//!    and clean `g++ -Werror=attributes` compilation.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use neo_check::check_program;
+use neo_diag::DiagnosticFormatter;
+use neo_elab::elaborate;
+use neo_ir::{IrDesign, verify_design};
+use neo_sim::{
+    SimOptions, SplitSimOptions, SplitSimOutput, emit_interactive_split, emit_sim, emit_sim_split,
+    should_split_interactive,
+};
+use neo_workspace::{MemorySourceProvider, PhysicalSourceProvider, Workspace};
+
+static TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "neo_sim_split_test_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn find_cpp_compiler() -> &'static str {
+    for cand in ["clang++-22", "clang++", "g++", "c++"] {
+        if let Ok(out) = Command::new(cand).arg("--version").output()
+            && out.status.success()
+        {
+            return cand;
+        }
+    }
+    panic!("No C++20 compiler found");
+}
+
+fn find_clang() -> Option<&'static str> {
+    for cand in ["clang++-22", "clang++"] {
+        if let Ok(out) = Command::new(cand).arg("--version").output()
+            && out.status.success()
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn has_gxx() -> bool {
+    Command::new("g++")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn compile_neo_source(source: &str) -> IrDesign {
+    let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", source);
+    let mut ws = Workspace::new();
+    let prog = ws
+        .load_program(
+            Path::new("/proj/src/main.neo"),
+            Path::new("/proj/src"),
+            &provider,
+        )
+        .expect("load_program");
+    let checked = check_program(&prog);
+    if checked.has_errors() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "check errors:\n{}",
+            fmt.format_all(&checked.diagnostics, ws.source_db())
+        );
+    }
+    let res = elaborate(&prog, &checked);
+    if !res.diagnostics.is_empty() || res.design.is_none() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "elab errors:\n{}",
+            fmt.format_all(&res.diagnostics, ws.source_db())
+        );
+    }
+    let design = res.design.unwrap();
+    verify_design(&design).expect("verify_design");
+    design
+}
+
+fn compile_neo_project(entry: &Path) -> IrDesign {
+    let provider = PhysicalSourceProvider;
+    let mut ws = Workspace::new();
+    let (_cfg, prog) = ws
+        .load_project(entry, &provider, None)
+        .expect("load_project");
+    let checked = check_program(&prog);
+    if checked.has_errors() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "check errors:\n{}",
+            fmt.format_all(&checked.diagnostics, ws.source_db())
+        );
+    }
+    let res = elaborate(&prog, &checked);
+    if !res.diagnostics.is_empty() || res.design.is_none() {
+        let fmt = DiagnosticFormatter::new(false);
+        panic!(
+            "elab errors:\n{}",
+            fmt.format_all(&res.diagnostics, ws.source_db())
+        );
+    }
+    let design = res.design.unwrap();
+    verify_design(&design).expect("verify_design");
+    design
+}
+
+fn parallel_compile_split_and_run(
+    tag: &str,
+    cxx: &str,
+    ref_hpp: Option<&str>,
+    split_out: &SplitSimOutput,
+    header_name: &str,
+    harness_cpp: &str,
+    extra_cxx_flags: &[&str],
+) -> String {
+    let dir = TempDir::new(tag);
+    if let Some(rh) = ref_hpp {
+        fs::write(dir.path().join("ref.sim.hpp"), rh).expect("write ref.sim.hpp");
+    }
+    fs::write(dir.path().join(header_name), &split_out.header).expect("write split header");
+    let mut cpp_paths = Vec::with_capacity(split_out.units.len() + 1);
+    for unit in &split_out.units {
+        let p = dir.path().join(&unit.filename);
+        fs::write(&p, &unit.source).expect("write split unit");
+        cpp_paths.push(p);
+    }
+    let main_cpp = dir.path().join("main.cpp");
+    fs::write(&main_cpp, harness_cpp).expect("write main.cpp");
+    cpp_paths.push(main_cpp);
+
+    let obj_paths: Vec<PathBuf> = (0..cpp_paths.len())
+        .map(|i| dir.path().join(format!("obj_{i}.o")))
+        .collect();
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let err_msg = std::sync::Mutex::new(String::new());
+    let n_workers = 4.min(cpp_paths.len().max(1));
+
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= cpp_paths.len() {
+                        break;
+                    }
+                    let mut cmd = Command::new(cxx);
+                    cmd.args(["-O2", "-std=c++20"])
+                        .args(extra_cxx_flags)
+                        .arg("-I")
+                        .arg(dir.path())
+                        .arg("-c")
+                        .arg(&cpp_paths[i])
+                        .arg("-o")
+                        .arg(&obj_paths[i]);
+                    let out = cmd.output().expect("invoke c++ compiler");
+                    if !out.status.success() {
+                        failed.store(true, Ordering::Relaxed);
+                        let mut g = err_msg.lock().unwrap();
+                        if g.is_empty() {
+                            *g = format!(
+                                "compile {} failed:\n{}",
+                                cpp_paths[i].display(),
+                                String::from_utf8_lossy(&out.stderr)
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        !failed.load(Ordering::Relaxed),
+        "{}",
+        err_msg.into_inner().unwrap()
+    );
+
+    let bin = dir.path().join("test_bin");
+    let mut link = Command::new(cxx);
+    for obj in &obj_paths {
+        link.arg(obj);
+    }
+    link.args(extra_cxx_flags).arg("-o").arg(&bin);
+    let lout = link.output().expect("link split binary");
+    assert!(
+        lout.status.success(),
+        "link failed:\n{}",
+        String::from_utf8_lossy(&lout.stderr)
+    );
+
+    let rout = Command::new(&bin).output().expect("run binary");
+    assert!(
+        rout.status.success(),
+        "test binary `{tag}` failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        rout.status,
+        String::from_utf8_lossy(&rout.stdout),
+        String::from_utf8_lossy(&rout.stderr)
+    );
+    String::from_utf8_lossy(&rout.stdout).into_owned()
+}
+
+#[test]
+fn split_open_loop_pipeline_and_vectorization() {
+    let cordic_path = repo_root().join("examples/advanced/cordic/cordic.neo");
+    let design = compile_neo_project(&cordic_path);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref emit_sim");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "cordic".to_string(),
+        },
+    )
+    .expect("split emit_sim_split");
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstdint>
+#include <vector>
+
+int main() {
+    const size_t N = 320;
+    std::vector<RefSim::Inputs> ref_in(N);
+    std::vector<SplitSim::Inputs> spl_in(N);
+    std::vector<int32_t> angles(N);
+    for (size_t i = 0; i < N; ++i) {
+        int32_t a = static_cast<int32_t>(i * 0x01010101u - 0x40000000u);
+        angles[i] = a;
+        ref_in[i].angle = static_cast<uint32_t>(a);
+        spl_in[i].angle = static_cast<uint32_t>(a);
+    }
+
+    RefSim ref;
+    SplitSim spl;
+    for (size_t i = 0; i < N; ++i) {
+        ref.angle = ref_in[i].angle;
+        spl.angle = spl_in[i].angle;
+        ref.step();
+        spl.step();
+        assert(ref.cos_out == spl.cos_out);
+        assert(ref.sin_out == spl.sin_out);
+    }
+
+    RefSim ref_b;
+    SplitSim spl_b;
+    std::vector<RefSim::Outputs> ref_out(N);
+    std::vector<SplitSim::Outputs> spl_out(N);
+    ref_b.step_batch(ref_in.data(), ref_out.data(), N);
+    spl_b.step_batch(spl_in.data(), spl_out.data(), N);
+    for (size_t i = 0; i < N; ++i) {
+        assert(ref_out[i].cos_out == spl_out[i].cos_out);
+        assert(ref_out[i].sin_out == spl_out[i].sin_out);
+    }
+
+    SplitSim spl_s;
+    std::vector<uint32_t> in_soa(N), cos_soa(N), sin_soa(N);
+    for (size_t i = 0; i < N; ++i) in_soa[i] = spl_in[i].angle;
+    spl_s.step_batch_soa(in_soa.data(), cos_soa.data(), sin_soa.data(), N);
+    for (size_t i = 0; i < N; ++i) {
+        assert(cos_soa[i] == spl_out[i].cos_out);
+        assert(sin_soa[i] == spl_out[i].sin_out);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "cordic",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+
+    if let Some(clang) = find_clang() {
+        let dir = TempDir::new("cordic_vec_diag");
+        fs::write(dir.path().join("split.sim.hpp"), &split.header).unwrap();
+        let batch_unit = split
+            .units
+            .iter()
+            .find(|u| u.source.contains("step_batch_") && u.source.contains("_soa("))
+            .expect("batch soa unit");
+        let unit_path = dir.path().join(&batch_unit.filename);
+        fs::write(&unit_path, &batch_unit.source).unwrap();
+        let obj_path = dir.path().join("batch.o");
+        let out = Command::new(clang)
+            .args([
+                "-O3",
+                "-std=c++20",
+                "-march=native",
+                "-DNDEBUG",
+                "-Rpass=loop-vectorize",
+                "-I",
+            ])
+            .arg(dir.path())
+            .arg("-c")
+            .arg(&unit_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .expect("clang vectorize check");
+        assert!(out.status.success());
+        let diag = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            diag.contains("vectorized loop"),
+            "expected Clang loop-vectorize remark on split SoA TU, got:\n{diag}"
+        );
+    }
+}
+
+#[test]
+fn split_closed_loop_ram_wide_and_unpacked_array() {
+    let src = r#"
+module Ram192(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(clk)): Array(Bits(192), 1);
+  input waddr(Dynamic(clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(clk)): Array(Bits(192), 1);
+  input wmask(Dynamic(clk)): Array(Bits(24), 1);
+} {
+  memory(clk, 16, true, 0);
+}
+
+@top
+module ClosedTop(clk: Clock(reset: sync)) {
+  input we(Dynamic(clk)): Bits(1);
+  input addr(Dynamic(clk)): Bits(4);
+  input din(Dynamic(clk)): Int(192);
+  output dout(Dynamic(clk)): Int(192);
+  output arr_sum(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  mod sram = Ram192(clk);
+  reg arr(t): Array(Int(32), 4) = 0;
+  reg acc(t): Int(192) = 0#192;
+
+  assign {
+    sram.raddr[0] = addr;
+    sram.waddr[0] = addr;
+    sram.wdata[0] = din{191:0};
+    sram.wmask[0] = if we { 0xFFFFFF#24 } else { 0#24 };
+  }
+
+  seq clk {
+    arr.write(addr{1:0}, (din{31:0} ^ acc{31:0}).asInt());
+    acc = (acc + 1#192) ^ din;
+  }
+  assign dout = sram.rdata[0].asInt() ^ acc;
+  assign arr_sum = arr[0] + arr[1] + arr[2] + arr[3];
+}
+"#;
+    let design = compile_neo_source(src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "closed".to_string(),
+        },
+    )
+    .expect("split");
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstring>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    auto next_u64 = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+
+    for (int cyc = 0; cyc < 300; ++cyc) {
+        uint8_t we = static_cast<uint8_t>(next_u64() & 1);
+        uint8_t addr = static_cast<uint8_t>(next_u64() & 0xF);
+        uint64_t w0 = next_u64(), w1 = next_u64(), w2 = next_u64();
+        auto din = neo_sim::BitVec<192>::from_words({w0, w1, w2});
+        ref.we = we; ref.addr = addr; ref.din = din;
+        spl.we = we; spl.addr = addr; spl.din = din;
+        if (cyc % 47 == 0) {
+            ref.step_reset();
+            spl.step_reset();
+        } else {
+            ref.step();
+            spl.step();
+        }
+        assert(ref.dout == spl.dout);
+        assert(ref.arr_sum == spl.arr_sum);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "closed_ram_wide",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+}
+
+#[test]
+fn split_processor_example() {
+    let entry = repo_root().join("examples/advanced/processor/neo.toml");
+    let design = compile_neo_project(&entry);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref processor");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "proc".to_string(),
+        },
+    )
+    .expect("split processor");
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstdint>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    for (int i = 0; i < 4; ++i) {
+        ref.step_reset();
+        spl.step_reset();
+    }
+    uint64_t rng = 0x123456789abcdef0ULL;
+    for (int cyc = 0; cyc < 500; ++cyc) {
+        rng = rng * 6364136223846793005ULL + 1ULL;
+        uint8_t fv = (cyc % 5 != 0) ? 1 : 0;
+        uint32_t insn = static_cast<uint32_t>(rng >> 32);
+        ref.fetch_valid = fv;
+        spl.fetch_valid = fv;
+        ref.insn = insn;
+        spl.insn = insn;
+        ref.step();
+        spl.step();
+        assert(ref.pc == spl.pc);
+        assert(ref.fetch_ready == spl.fetch_ready);
+        assert(ref.commit == spl.commit);
+        assert(ref.commit_pc == spl.commit_pc);
+        assert(ref.commit_rd == spl.commit_rd);
+        assert(ref.commit_data == spl.commit_data);
+        assert(ref.redirect == spl.redirect);
+        assert(ref.dual_issue == spl.dual_issue);
+        assert(ref.out_of_order == spl.out_of_order);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "processor",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+}
+
+#[test]
+fn split_assertions_capture_in_step_and_run() {
+    let src = r#"
+@top
+module AssertTop(clk: Clock(reset: sync)) {
+  input arm(Dynamic(clk)): Bits(1);
+  input val(Dynamic(clk)): Int(16);
+  output count(Dynamic(clk)): Int(16);
+} {
+  let t = Dynamic(clk);
+  reg r_cnt(t): Int(16) = 0#16;
+  seq clk {
+    r_cnt = r_cnt + val;
+    assert(arm == 0#1 || r_cnt != 10#16, "boom_on_10");
+  }
+  assign count = r_cnt;
+}
+"#;
+    let design = compile_neo_source(src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref assert");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "assert_dut".to_string(),
+        },
+    )
+    .expect("split assert");
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstring>
+
+int main() {
+    // 1. Test `step()` assertion capture and state preservation.
+    {
+        RefSim ref;
+        SplitSim spl;
+        ref.neo_capture_assertions = true;
+        spl.neo_capture_assertions = true;
+        ref.step_reset();
+        spl.step_reset();
+        for (int i = 0; i < 6; ++i) {
+            ref.arm = (i >= 4) ? 1 : 0;
+            spl.arm = (i >= 4) ? 1 : 0;
+            ref.val = 2;
+            spl.val = 2;
+            ref.step();
+            spl.step();
+            assert(ref.count == spl.count);
+            assert((ref.neo_assertion_failure != nullptr) == (spl.neo_assertion_failure != nullptr));
+            if (ref.neo_assertion_failure) {
+                assert(std::strcmp(ref.neo_assertion_failure, spl.neo_assertion_failure) == 0);
+                assert(std::strstr(spl.neo_assertion_failure, "boom_on_10") != nullptr);
+                assert(i == 5);
+                assert(spl.count == 10);
+                break;
+            }
+        }
+    }
+
+    // 2. Test `run()` assertion capture and exact `_it` cycle count.
+    {
+        RefSim ref;
+        SplitSim spl;
+        ref.neo_capture_assertions = true;
+        spl.neo_capture_assertions = true;
+        ref.step_reset();
+        spl.step_reset();
+
+        uint64_t r_cyc = 0;
+        uint64_t r_done = ref.run([&](const RefSim::Outputs&, RefSim::Inputs& in) -> bool {
+            in.arm = (r_cyc >= 4) ? 1 : 0;
+            in.val = 2;
+            ++r_cyc;
+            return true;
+        }, 20);
+
+        uint64_t s_cyc = 0;
+        uint64_t s_done = spl.run([&](const SplitSim::Outputs&, SplitSim::Inputs& in) -> bool {
+            in.arm = (s_cyc >= 4) ? 1 : 0;
+            in.val = 2;
+            ++s_cyc;
+            return true;
+        }, 20);
+
+        assert(r_done == s_done);
+        assert(r_done == 5);
+        assert(ref.count == spl.count);
+        assert(ref.neo_assertion_failure && spl.neo_assertion_failure);
+        assert(std::strcmp(ref.neo_assertion_failure, spl.neo_assertion_failure) == 0);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "assert_capture",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+}
+
+#[test]
+fn split_traced_and_interactive_split() {
+    let src = r#"
+@top
+module TracedTop(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Int(16);
+  output y(Dynamic(clk)): Int(16);
+} {
+  let t = Dynamic(clk);
+  reg q0(t): Int(16) = 1#16;
+  reg q1(t): Int(16) = 2#16;
+  logic sum(t): Int(16) = q0 + x;
+  seq clk {
+    q0 = q1 ^ sum;
+    q1 = q0 + 3#16;
+  }
+  assign y = q0 + q1;
+}
+"#;
+    let design = compile_neo_source(src);
+    assert!(!should_split_interactive(&design));
+
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            fuse_pipelines: false,
+            enable_trace: true,
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref traced");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                fuse_pipelines: false,
+                enable_trace: true,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "traced".to_string(),
+        },
+    )
+    .expect("split traced");
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstring>
+#include <string>
+#include <vector>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    assert(std::strcmp(RefSim::neowave_header_json(), SplitSim::neowave_header_json()) == 0);
+    ref.step_reset();
+    spl.step_reset();
+
+    auto r_snap = ref.snapshot_state();
+    auto s_snap = spl.snapshot_state();
+    for (int i = 0; i < 20; ++i) {
+        ref.x = i * 7 + 3;
+        spl.x = i * 7 + 3;
+        ref.step();
+        spl.step();
+        assert(ref.y == spl.y);
+        std::vector<std::string> rh, sh;
+        ref.read_traced_hex(rh);
+        spl.read_traced_hex(sh);
+        assert(rh == sh);
+    }
+    ref.restore_state(r_snap);
+    spl.restore_state(s_snap);
+    assert(ref.y == spl.y);
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "traced",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+
+    // Also test emit_interactive_split end-to-end executable (`--cycles 5`).
+    let inter_split = emit_interactive_split(&design, 4, 2).expect("emit_interactive_split");
+    let dir = TempDir::new("inter_split_exe");
+    fs::write(dir.path().join("TracedTop.sim.hpp"), &inter_split.header).unwrap();
+    let mut obj_paths = Vec::new();
+    for (idx, u) in inter_split.units.iter().enumerate() {
+        let cp = dir.path().join(&u.filename);
+        let op = dir.path().join(format!("u_{idx}.o"));
+        fs::write(&cp, &u.source).unwrap();
+        let st = Command::new(cxx)
+            .args(["-O2", "-std=c++20", "-I"])
+            .arg(dir.path())
+            .arg("-c")
+            .arg(&cp)
+            .arg("-o")
+            .arg(&op)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        obj_paths.push(op);
+    }
+    let bin = dir.path().join("inter_sim");
+    let mut lcmd = Command::new(cxx);
+    for op in &obj_paths {
+        lcmd.arg(op);
+    }
+    let lst = lcmd.arg("-o").arg(&bin).output().unwrap();
+    assert!(lst.status.success());
+
+    let nw_path = dir.path().join("out.neowave");
+    let vcd_path = dir.path().join("out.vcd");
+    let run_out = Command::new(&bin)
+        .args(["--cycles", "5", "--reset-cycles", "2", "--wave"])
+        .arg(&nw_path)
+        .arg("--vcd")
+        .arg(&vcd_path)
+        .output()
+        .unwrap();
+    assert!(run_out.status.success());
+    assert!(fs::read_to_string(&nw_path).unwrap().contains("TracedTop"));
+    assert!(fs::read_to_string(&vcd_path).unwrap().contains("$end"));
+}
+
+#[test]
+fn split_multicore_domains_repcut_and_swarm() {
+    // 1. Multi-clock independent domains MT (`step_domains_parallel`)
+    let mc_src = r#"
+@top
+module DualClk(clk_a: Clock(reset: sync), clk_b: Clock(reset: sync)) {
+  input ia(Dynamic(clk_a)): Int(32);
+  input ib(Dynamic(clk_b)): Int(32);
+  output oa(Dynamic(clk_a)): Int(32);
+  output ob(Dynamic(clk_b)): Int(32);
+} {
+  reg ra(Dynamic(clk_a)): Int(32) = 1#32;
+  reg rb(Dynamic(clk_b)): Int(32) = 2#32;
+  seq clk_a { ra = ra + ia; }
+  seq clk_b { rb = rb ^ ib; }
+  assign oa = ra;
+  assign ob = rb;
+}
+"#;
+    let mc_design = compile_neo_source(mc_src);
+    let mc_ref = emit_sim(
+        &mc_design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            threads: 4,
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref mc");
+    let mc_split = emit_sim_split(
+        &mc_design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                threads: 4,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "mc".to_string(),
+        },
+    )
+    .expect("split mc");
+    assert!(mc_split.report.independent_clock_domains);
+
+    let cxx = find_cpp_compiler();
+    let mc_harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.ia = 5; spl.ia = 5;
+    ref.ib = 9; spl.ib = 9;
+    ref.step_domains_parallel(10, 7);
+    spl.step_domains_parallel(10, 7);
+    assert(ref.oa == spl.oa);
+    assert(ref.ob == spl.ob);
+
+    SplitSimSwarm swarm(4, 2);
+    swarm.for_each_parallel([](size_t, SplitSim& s) noexcept { s.ia = 3; });
+    swarm.step_all_domains_parallel(4, 2);
+    return 0;
+}
+"#;
+    // Wait: Swarm only has `for_each_parallel` / `instance(i)` for multi-clock. Test `for_each_parallel` + `instance`:
+    let mc_harness = mc_harness.replace(
+        "swarm.step_all_domains_parallel(4, 2);",
+        "swarm.for_each_parallel([](size_t, SplitSim& s) noexcept { s.step_clk_a_reset(); s.step_clk_b_reset(); s.step_domains_parallel(4, 2); }); assert(swarm.instance(0).oa == 13);",
+    );
+    parallel_compile_split_and_run(
+        "mc_indep",
+        cxx,
+        Some(&mc_ref),
+        &mc_split,
+        "split.sim.hpp",
+        &mc_harness,
+        &[],
+    );
+
+    // 2. RepCut partitioned single-clock MT (`threads = 2, force_partition: true`) + Swarm
+    let rc_src = r#"
+@top
+module RepCutTop(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  reg a0(t): Int(32) = 1#32;
+  reg a1(t): Int(32) = 2#32;
+  reg b0(t): Int(32) = 3#32;
+  reg b1(t): Int(32) = 4#32;
+  reg c0(t): Int(32) = 5#32;
+  reg c1(t): Int(32) = 6#32;
+  reg d0(t): Int(32) = 7#32;
+  reg d1(t): Int(32) = 8#32;
+  seq clk {
+    a0 = a0 + x + d1;
+    a1 = a0 ^ a1;
+    b0 = b0 + a1;
+    b1 = b0 ^ b1;
+    c0 = c0 + b1;
+    c1 = c0 ^ c1;
+    d0 = d0 + c1;
+    d1 = d0 ^ d1;
+  }
+  assign y = a1 ^ b1 ^ c1 ^ d1;
+}
+"#;
+    let rc_design = compile_neo_source(rc_src);
+    let rc_ref = emit_sim(
+        &rc_design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            threads: 2,
+            force_partition: true,
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref repcut");
+    let rc_split = emit_sim_split(
+        &rc_design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                threads: 2,
+                force_partition: true,
+                codegen_threads: 2,
+                ..SimOptions::default()
+            },
+            max_units: 4,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "repcut".to_string(),
+        },
+    )
+    .expect("split repcut");
+
+    let rc_harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+    for (int i = 0; i < 64; ++i) {
+        ref.x = i * 17 + 1;
+        spl.x = i * 17 + 1;
+        ref.step();
+        spl.step();
+        assert(ref.y == spl.y);
+    }
+
+    SplitSimSwarm swarm(3, 2);
+    swarm.reset_all(1);
+    swarm.for_each_parallel([](size_t idx, SplitSim& s) noexcept { s.x = static_cast<uint32_t>(idx + 1); });
+    swarm.step_all(10);
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "repcut_swarm",
+        cxx,
+        Some(&rc_ref),
+        &rc_split,
+        "split.sim.hpp",
+        rc_harness,
+        &[],
+    );
+}
+
+fn build_large_synthetic_source() -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    s.push_str(
+        "@top
+module LargeSynth(clk: Clock(reset: sync)) {
+  input en0(Dynamic(clk)): Bits(1);
+  input en1(Dynamic(clk)): Bits(1);
+  input din(Dynamic(clk)): Int(64);
+  output out_main(Dynamic(clk)): Int(64);
+  output out_alt(Dynamic(clk)): Int(64);
+} {
+  let t = Dynamic(clk);
+",
+    );
+    for i in 0..80 {
+        let _ = writeln!(s, "  reg r_{i}(t): Int(64) = {i}#64;");
+        let _ = writeln!(s, "  reg ra_{i}(t): Int(64) = {}#64;", i + 100);
+    }
+    // Unguarded comb chain (> 1600 lines across writes + guards -> triggers Frame & _comb_ chunking + zero-init skip)
+    for i in 0..1700 {
+        let a = i % 80;
+        let b = (i + 7) % 80;
+        if i == 0 {
+            let _ = writeln!(s, "  logic uc_{i}(t): Int(64) = r_{a} ^ din;");
+        } else {
+            let _ = writeln!(
+                s,
+                "  logic uc_{i}(t): Int(64) = (uc_{} + r_{b}) ^ {}#64;",
+                i - 1,
+                (i as u64) * 3 + 1
+            );
+        }
+    }
+    // Guarded comb chains (> 100 nodes under en0 and en1 -> triggers _gblk_ outlining)
+    for g in 0..2 {
+        for i in 0..140 {
+            let reg_i = (i + g * 13) % 80;
+            if i == 0 {
+                let _ = writeln!(
+                    s,
+                    "  logic gc{g}_{i}(t): Int(64) = if en{g} {{ r_{reg_i} + din }} else {{ 0#64 }};"
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "  logic gc{g}_{i}(t): Int(64) = if en{g} {{ gc{g}_{} ^ ra_{reg_i} }} else {{ 0#64 }};",
+                    i - 1
+                );
+            }
+        }
+    }
+    // Large state-only comb chain (> 1600 nodes -> triggers _EvalStateCombFrame + _esc_comb_* chunking)
+    for i in 0..1650 {
+        let a = i % 80;
+        let b = (i * 5 + 3) % 80;
+        if i == 0 {
+            let _ = writeln!(s, "  logic sc_{i}(t): Int(64) = r_{a} + ra_{b};");
+        } else {
+            let _ = writeln!(
+                s,
+                "  logic sc_{i}(t): Int(64) = sc_{} ^ (r_{a} + {i}#64);",
+                i - 1
+            );
+        }
+    }
+
+    s.push_str("  seq clk {\n");
+    s.push_str("    if en0 {\n");
+    for i in 0..80 {
+        let j = (i + 1) % 80;
+        let _ = writeln!(s, "      r_{i} = r_{j} ^ gc0_139 ^ uc_1699;");
+    }
+    s.push_str("    };\n");
+    s.push_str("    if en1 {\n");
+    for i in 0..80 {
+        let j = (i + 3) % 80;
+        let _ = writeln!(s, "      ra_{i} = ra_{j} + gc1_139 + uc_{};", 1600 + i);
+    }
+    s.push_str("    } else {\n");
+    for i in 0..80 {
+        let _ = writeln!(s, "      ra_{i} = ra_{i} ^ uc_{};", 1500 + i);
+    }
+    s.push_str("    };\n");
+    s.push_str("  }\n");
+    s.push_str("  assign out_main = sc_1649;\n");
+    s.push_str("  assign out_alt = r_0 ^ ra_79;\n");
+    s.push_str("}\n");
+    s
+}
+
+#[test]
+fn split_codegen_threads_determinism() {
+    let entry = repo_root().join("examples/advanced/processor/neo.toml");
+    let design = compile_neo_project(&entry);
+    let make_opts = |threads| SplitSimOptions {
+        sim: SimOptions {
+            class_name: Some("ProcSim".to_string()),
+            codegen_threads: threads,
+            ..SimOptions::default()
+        },
+        max_units: 4,
+        header_name: "Proc.sim.hpp".to_string(),
+        unit_stem: "proc".to_string(),
+    };
+    let s1 = emit_sim_split(&design, &make_opts(1)).expect("split 1");
+    let s4 = emit_sim_split(&design, &make_opts(4)).expect("split 4");
+    assert_eq!(s1.header, s4.header);
+    assert_eq!(s1.units.len(), s4.units.len());
+    for (u1, u4) in s1.units.iter().zip(s4.units.iter()) {
+        assert_eq!(u1.filename, u4.filename);
+        assert_eq!(u1.source, u4.source);
+    }
+
+    let large = compile_neo_source(&build_large_synthetic_source());
+    let l1 = emit_sim_split(&large, &make_opts(1)).expect("large 1");
+    let l4 = emit_sim_split(&large, &make_opts(4)).expect("large 4");
+    assert_eq!(l1.header, l4.header);
+    assert_eq!(l1.units.len(), l4.units.len());
+    for (u1, u4) in l1.units.iter().zip(l4.units.iter()) {
+        assert_eq!(u1.filename, u4.filename);
+        assert_eq!(u1.source, u4.source);
+    }
+}
+
+#[test]
+fn split_large_synthetic_outlining_chunking_and_gcc_check() {
+    let src = build_large_synthetic_source();
+    let design = compile_neo_source(&src);
+    assert!(should_split_interactive(&design));
+
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref large");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 8,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "large".to_string(),
+        },
+    )
+    .expect("split large");
+
+    assert!(split.units.len() >= 4, "expected multiple split units");
+    assert!(
+        split.header.contains("_comb_"),
+        "expected Frame comb chunking in header:\n{}",
+        &split.header[..split.header.len().min(4096)]
+    );
+    assert!(
+        split.header.contains("_sblk_") || split.header.contains("_gblk_"),
+        "expected outlined guarded block helpers in header"
+    );
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+    for (int cyc = 0; cyc < 100; ++cyc) {
+        uint8_t e0 = (cyc % 3 == 0) ? 1 : 0;
+        uint8_t e1 = (cyc % 5 == 0) ? 1 : 0;
+        uint64_t d = static_cast<uint64_t>(cyc) * 0x9e3779b97f4a7c15ULL + 17ULL;
+        ref.en0 = e0; ref.en1 = e1; ref.din = d;
+        spl.en0 = e0; spl.en1 = e1; spl.din = d;
+        ref.step();
+        spl.step();
+        assert(ref.out_main == spl.out_main);
+        assert(ref.out_alt == spl.out_alt);
+    }
+    // Also exercise thin `run()`.
+    uint64_t r_it = 0, s_it = 0;
+    ref.run([&](const RefSim::Outputs& o, RefSim::Inputs& i) -> bool {
+        if (r_it >= 50) return false;
+        i.en0 = (r_it % 2);
+        i.en1 = ((r_it + 1) % 2);
+        i.din = r_it + o.out_main;
+        ++r_it;
+        return true;
+    }, 60);
+    spl.run([&](const SplitSim::Outputs& o, SplitSim::Inputs& i) -> bool {
+        if (s_it >= 50) return false;
+        i.en0 = (s_it % 2);
+        i.en1 = ((s_it + 1) % 2);
+        i.din = s_it + o.out_main;
+        ++s_it;
+        return true;
+    }, 60);
+    assert(ref.out_main == spl.out_main);
+    assert(ref.out_alt == spl.out_alt);
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "large_synth",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+
+    if has_gxx() {
+        parallel_compile_split_and_run(
+            "large_synth_gcc",
+            "g++",
+            None,
+            &split,
+            "split.sim.hpp",
+            r#"#include "split.sim.hpp"
+int main() { SplitSim s; s.step(); return 0; }"#,
+            &["-Werror=attributes"],
+        );
+    }
+}

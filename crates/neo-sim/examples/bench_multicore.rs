@@ -145,6 +145,7 @@ fn emit_cpp(
             enable_trace: false,
             threads,
             force_partition,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim_with_report")

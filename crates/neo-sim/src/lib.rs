@@ -18,6 +18,7 @@ pub mod partition;
 pub(crate) mod patterns;
 pub mod rust_bindgen;
 pub(crate) mod seq_opt;
+pub mod split;
 pub mod trace;
 
 use std::fmt;
@@ -30,9 +31,12 @@ pub use analysis::{
 pub use emit::SimOptions;
 pub use flatten::{ClockId, FlatDesign, FlatScope, FlatScopeSignal, FlatSigId, FlatTiming};
 pub use gpu::{GpuSimOptions, GpuSimReport, emit_gpu_sim, emit_gpu_sim_with_report};
-pub use interactive::emit_interactive_cpp;
+pub use interactive::{emit_interactive_cpp, emit_interactive_split, should_split_interactive};
 pub use partition::PartitionReport;
 pub use rust_bindgen::{RustBindgenOptions, RustBindings, emit_rust_bindings};
+pub use split::{
+    SplitSimOptions, SplitSimOutput, SplitUnit, emit_sim_split, emit_sim_split_with_report,
+};
 pub use trace::{
     NeoWaveClock, NeoWaveFrame, NeoWaveHeader, NeoWaveScope, NeoWaveScopeSignal, NeoWaveSignal,
     NeoWaveTiming, format_neowave_table, format_typed_value, format_vcd_definitions,
@@ -82,11 +86,18 @@ pub fn emit_sim(design: &IrDesign, options: &SimOptions) -> Result<String, SimEr
     emit_sim_with_report(design, options).map(|(code, _)| code)
 }
 
-/// Compiles `design` into a self-contained C++20 simulator header and returns a [`SimReport`].
-pub fn emit_sim_with_report(
+pub(crate) struct PreparedSimInputs {
+    pub(crate) flat: FlatDesign,
+    pub(crate) analyzed: AnalyzedDesign,
+    pub(crate) clock_indep: mt::ClockIndependenceInfo,
+    pub(crate) partition_plans: Vec<Option<partition::DomainPartitionPlan>>,
+    pub(crate) intra_cycle_partitions: Vec<(String, PartitionReport)>,
+}
+
+pub(crate) fn prepare_sim_inputs(
     design: &IrDesign,
     options: &SimOptions,
-) -> Result<(String, SimReport), SimError> {
+) -> Result<PreparedSimInputs, SimError> {
     let mut flat = flatten::flatten_design(design)?;
     if options.fuse_pipelines && !options.enable_trace {
         delay::split_dynamic_delays(&mut flat);
@@ -96,18 +107,27 @@ pub fn emit_sim_with_report(
     let unpacked_arrays = array_opt::find_unpacked_array_regs(&flat, &analyzed);
     let partition_results =
         partition::plan_domain_partitions(&flat, &analyzed, &unpacked_arrays, options);
-    let partition_plans: Vec<Option<partition::DomainPartitionPlan>> = partition_results
+    let partition_plans = partition_results
         .iter()
         .map(|(plan, _)| plan.clone())
         .collect();
-    let code = emit::emit_cpp_with_mt(
-        &flat,
-        &analyzed,
-        options,
-        &clock_indep,
-        &partition_plans,
-    )?;
+    let intra_cycle_partitions =
+        partition::build_partition_reports(&flat, &analyzed, &partition_results);
+    Ok(PreparedSimInputs {
+        flat,
+        analyzed,
+        clock_indep,
+        partition_plans,
+        intra_cycle_partitions,
+    })
+}
 
+pub(crate) fn build_sim_report(
+    flat: &FlatDesign,
+    analyzed: &AnalyzedDesign,
+    options: &SimOptions,
+    intra_cycle_partitions: Vec<(String, PartitionReport)>,
+) -> SimReport {
     let mut fused_islands = 0usize;
     let mut invalid_guarded_islands = 0usize;
     let mut max_fused_depth = 0usize;
@@ -126,11 +146,8 @@ pub fn emit_sim_with_report(
         batch_strategies.push((cname, dom.batch_strategy));
     }
 
-    let intra_cycle_partitions =
-        partition::build_partition_reports(&flat, &analyzed, &partition_results);
-
-    let report = SimReport {
-        top_name: flat.top_name,
+    SimReport {
+        top_name: flat.top_name.clone(),
         num_clocks: flat.clocks.len(),
         fused_islands,
         invalid_guarded_islands,
@@ -139,8 +156,31 @@ pub fn emit_sim_with_report(
         stateful_regs,
         batch_strategies,
         threads: options.threads.max(1),
-        independent_clock_domains: clock_indep.all_independent,
+        independent_clock_domains: false,
         intra_cycle_partitions,
-    };
+    }
+}
+
+/// Compiles `design` into a self-contained C++20 simulator header and returns a [`SimReport`].
+pub fn emit_sim_with_report(
+    design: &IrDesign,
+    options: &SimOptions,
+) -> Result<(String, SimReport), SimError> {
+    let prep = prepare_sim_inputs(design, options)?;
+    let code = emit::emit_cpp_with_mt(
+        &prep.flat,
+        &prep.analyzed,
+        options,
+        &prep.clock_indep,
+        &prep.partition_plans,
+    )?;
+
+    let mut report = build_sim_report(
+        &prep.flat,
+        &prep.analyzed,
+        options,
+        prep.intra_cycle_partitions,
+    );
+    report.independent_clock_domains = prep.clock_indep.all_independent;
     Ok((code, report))
 }

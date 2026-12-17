@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::io::{BufReader, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -11,8 +11,9 @@ use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
 use neo_sim::{
-    GpuSimOptions, RustBindgenOptions, SimOptions, emit_gpu_sim, emit_interactive_cpp,
-    emit_rust_bindings, emit_sim, format_neowave_table, neowave_to_vcd,
+    GpuSimOptions, RustBindgenOptions, SimOptions, SplitSimOptions, emit_gpu_sim,
+    emit_interactive_cpp, emit_interactive_split, emit_rust_bindings, emit_sim, emit_sim_split,
+    format_neowave_table, neowave_to_vcd, should_split_interactive,
 };
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
 use neo_workspace::{
@@ -188,6 +189,10 @@ pub struct CheckArgs {
     /// Optional Z3 solver resource limit per query.
     #[arg(long, value_name = "N")]
     pub z3_rlimit: Option<u32>,
+
+    /// Parallel jobs for C++20 codegen and compilation (`0` = auto CPU count).
+    #[arg(short = 'j', long = "jobs", value_name = "N", default_value_t = 0)]
+    pub jobs: usize,
 }
 
 #[derive(Debug, Args)]
@@ -216,9 +221,17 @@ pub struct BuildArgs {
     #[arg(long, value_enum, default_value_t = ClockModeArg::Enable)]
     pub clock_mode: ClockModeArg,
 
-    /// Emit one `.sv` file per module into `--out <DIR>` (requires `--format sv` and `--out`).
+    /// Emit one `.sv` file per module, or split C++20 translation units (for `--format sim`), into `--out <DIR>`.
     #[arg(long)]
     pub split_files: bool,
+
+    /// Parallel thread count for C++20 simulator codegen (`0` = auto CPU count).
+    #[arg(short = 'j', long = "jobs", value_name = "N", default_value_t = 0)]
+    pub jobs: usize,
+
+    /// Target maximum `.cpp` translation units when using `--format sim --split-files`.
+    #[arg(long, value_name = "N")]
+    pub sim_split_units: Option<usize>,
 
     /// Disable pipeline stage fusion when emitting `--format sim` or `--format sim-gpu` (reference mode).
     #[arg(long)]
@@ -318,6 +331,10 @@ pub struct SimArgs {
     /// Optional Z3 solver resource limit per query.
     #[arg(long, value_name = "N")]
     pub z3_rlimit: Option<u32>,
+
+    /// Parallel jobs for C++20 codegen and compilation (`0` = auto CPU count).
+    #[arg(short = 'j', long = "jobs", value_name = "N", default_value_t = 0)]
+    pub jobs: usize,
 }
 
 #[derive(Debug, Args)]
@@ -377,6 +394,8 @@ where
                 top,
                 clock_mode,
                 split_files: false,
+                jobs: 0,
+                sim_split_units: None,
                 sim_no_fuse: false,
                 sim_trace: false,
                 sim_threads: 1,
@@ -645,6 +664,30 @@ impl Drop for TempFileGuard {
     }
 }
 
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_cli_jobs(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        requested.max(1)
+    }
+}
+
 fn sim_table_max_rows(cycles: u64, reset_cycles: u64) -> usize {
     usize::try_from(cycles.saturating_add(reset_cycles).saturating_add(1)).unwrap_or(usize::MAX)
 }
@@ -746,15 +789,28 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
     }
 
     if args.split_files {
-        if args.format != BuildFormat::Sv {
+        if !matches!(args.format, BuildFormat::Sv | BuildFormat::Sim) {
             let _ = writeln!(
                 stderr,
-                "error: `--split-files` is only supported with `--format sv`"
+                "error: `--split-files` is only supported with `--format sv` or `--format sim`"
             );
             return 1;
         }
         if args.out.is_none() {
             let _ = writeln!(stderr, "error: `--split-files` requires `--out <DIR>`");
+            return 1;
+        }
+    }
+    if let Some(n) = args.sim_split_units {
+        if n == 0 {
+            let _ = writeln!(stderr, "error: `--sim-split-units` must be at least 1");
+            return 1;
+        }
+        if args.format != BuildFormat::Sim || !args.split_files {
+            let _ = writeln!(
+                stderr,
+                "error: `--sim-split-units` requires `--format sim --split-files`"
+            );
             return 1;
         }
     }
@@ -820,23 +876,68 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
             );
             return 1;
         }
-        let units = emit_sv_split(&design, &SvOptions::default());
-        for (mod_name, sv_code) in units {
-            let dest = out_dir.join(format!("{mod_name}.sv"));
-            if would_overwrite_input_source(&dest, &program) {
+        let write_split_file = |dest: &Path, content: &[u8], stderr: &mut W2| -> bool {
+            if would_overwrite_input_source(dest, &program) {
                 let _ = writeln!(
                     stderr,
                     "error: refusing to overwrite input source file `{}`",
                     dest.display()
                 );
-                return 1;
+                return false;
             }
-            if let Err(err) = std::fs::write(&dest, sv_code.as_bytes()) {
+            if let Err(err) = std::fs::write(dest, content) {
                 let _ = writeln!(
                     stderr,
                     "error: failed to write output file `{}`: {err}",
                     dest.display()
                 );
+                return false;
+            }
+            true
+        };
+        if args.format == BuildFormat::Sim {
+            let top_name = primary_top_name(&design);
+            let max_units = args
+                .sim_split_units
+                .unwrap_or_else(|| resolve_cli_jobs(args.jobs).clamp(1, 16));
+            let header_name = format!("{top_name}.sim.hpp");
+            let split_opts = SplitSimOptions {
+                sim: SimOptions {
+                    fuse_pipelines: !args.sim_no_fuse,
+                    class_name: None,
+                    enable_trace: args.sim_trace,
+                    threads: args.sim_threads,
+                    force_partition: false,
+                    codegen_threads: args.jobs,
+                    ..SimOptions::default()
+                },
+                max_units,
+                header_name: header_name.clone(),
+                unit_stem: top_name,
+            };
+            let split_out = match emit_sim_split(&design, &split_opts) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    return 1;
+                }
+            };
+            let hdr_dest = out_dir.join(&header_name);
+            if !write_split_file(&hdr_dest, split_out.header.as_bytes(), stderr) {
+                return 1;
+            }
+            for unit in split_out.units {
+                let dest = out_dir.join(&unit.filename);
+                if !write_split_file(&dest, unit.source.as_bytes(), stderr) {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        let units = emit_sv_split(&design, &SvOptions::default());
+        for (mod_name, sv_code) in units {
+            let dest = out_dir.join(format!("{mod_name}.sv"));
+            if !write_split_file(&dest, sv_code.as_bytes(), stderr) {
                 return 1;
             }
         }
@@ -870,6 +971,8 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 enable_trace: args.sim_trace,
                 threads: args.sim_threads,
                 force_partition: false,
+                codegen_threads: args.jobs,
+                ..SimOptions::default()
             },
         ) {
             Ok(cpp) => cpp,
@@ -1008,13 +1111,16 @@ fn would_overwrite_input_source(dest: &Path, program: &neo_workspace::LoadedProg
     })
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+fn fnv1a_64_feed(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_feed(0xcbf29ce484222325, bytes)
 }
 
 fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
@@ -1036,81 +1142,258 @@ fn run_sim<W1: Write, W2: Write>(args: &SimArgs, stdout: &mut W1, stderr: &mut W
         return 1;
     };
 
-    let cpp_source = match emit_interactive_cpp(&design) {
-        Ok(src) => src,
-        Err(err) => {
-            let _ = writeln!(stderr, "error: failed to emit simulator: {err}");
-            return 1;
-        }
-    };
-
-    let hash = fnv1a_64(cpp_source.as_bytes());
     let cache_dir = std::env::temp_dir().join("neo-sim-cache");
     if let Err(err) = std::fs::create_dir_all(&cache_dir) {
         let _ = writeln!(stderr, "error: failed to create cache dir: {err}");
         return 1;
     }
-    let bin_path = cache_dir.join(format!("sim_{hash:016x}{}", std::env::consts::EXE_SUFFIX));
 
-    if !bin_path.is_file() {
-        let pid = std::process::id();
-        let seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let cpp_guard = TempFileGuard(cache_dir.join(format!("sim_{hash:016x}_{pid}_{seq}.cpp")));
-        if let Err(err) = std::fs::write(cpp_guard.path(), cpp_source.as_bytes()) {
-            let _ = writeln!(stderr, "error: failed to write simulator source: {err}");
-            return 1;
-        }
-        let candidates: Vec<&str> = match &args.cxx {
-            Some(c) => vec![c.as_str()],
-            None => vec!["clang++", "g++", "c++"],
+    let effective_jobs = resolve_cli_jobs(args.jobs);
+    let bin_path = if effective_jobs > 1 && should_split_interactive(&design) {
+        let max_units = effective_jobs.min(16);
+        let split_out = match emit_interactive_split(&design, max_units, effective_jobs) {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to emit simulator: {err}");
+                return 1;
+            }
         };
-        let mut compiled = false;
-        let mut last_err = String::new();
-        for cxx in candidates {
+        let top_name = primary_top_name(&design);
+        let header_name = format!("{top_name}.sim.hpp");
+        let mut h = fnv1a_64(b"split\0");
+        h = fnv1a_64_feed(h, args.cxx.as_deref().unwrap_or("").as_bytes());
+        h = fnv1a_64_feed(h, b"\0");
+        h = fnv1a_64_feed(h, split_out.header.as_bytes());
+        for unit in &split_out.units {
+            h = fnv1a_64_feed(h, b"\0");
+            h = fnv1a_64_feed(h, unit.filename.as_bytes());
+            h = fnv1a_64_feed(h, b"\0");
+            h = fnv1a_64_feed(h, unit.source.as_bytes());
+        }
+        let bin_path = cache_dir.join(format!("sim_{h:016x}{}", std::env::consts::EXE_SUFFIX));
+        if !bin_path.is_file() {
+            let pid = std::process::id();
+            let seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = TempDirGuard(cache_dir.join(format!("sim_build_{h:016x}_{pid}_{seq}")));
+            if let Err(err) = std::fs::create_dir_all(tmp_dir.path()) {
+                let _ = writeln!(stderr, "error: failed to create build dir: {err}");
+                return 1;
+            }
+            if let Err(err) =
+                std::fs::write(tmp_dir.path().join(&header_name), split_out.header.as_bytes())
+            {
+                let _ = writeln!(stderr, "error: failed to write simulator header: {err}");
+                return 1;
+            }
+            let mut unit_paths = Vec::with_capacity(split_out.units.len());
+            for (idx, unit) in split_out.units.iter().enumerate() {
+                let cpp_path = tmp_dir.path().join(&unit.filename);
+                let obj_path = tmp_dir.path().join(format!("u_{idx}.o"));
+                if let Err(err) = std::fs::write(&cpp_path, unit.source.as_bytes()) {
+                    let _ = writeln!(stderr, "error: failed to write simulator source: {err}");
+                    return 1;
+                }
+                unit_paths.push((cpp_path, obj_path));
+            }
+            let candidates: Vec<&str> = match &args.cxx {
+                Some(c) => vec![c.as_str()],
+                None => vec!["clang++", "g++", "c++"],
+            };
+            let mut selected_cxx: Option<&str> = None;
+            let mut last_err = String::new();
+            for &cxx in &candidates {
+                match std::process::Command::new(cxx)
+                    .arg("--version")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    Ok(st) if st.success() => {
+                        selected_cxx = Some(cxx);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        last_err = format!("compiler `{cxx}` not found");
+                    }
+                    Ok(_) | Err(_) => {
+                        selected_cxx = Some(cxx);
+                        break;
+                    }
+                }
+            }
+            let Some(cxx) = selected_cxx else {
+                let _ = writeln!(stderr, "error: failed to compile simulator: {last_err}");
+                return 1;
+            };
+
+            let next_unit = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let err_msg = std::sync::Mutex::new(String::new());
+            let worker_count = effective_jobs.min(unit_paths.len().max(1));
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| {
+                        while !failed.load(Ordering::Relaxed) {
+                            let idx = next_unit.fetch_add(1, Ordering::Relaxed);
+                            if idx >= unit_paths.len() {
+                                break;
+                            }
+                            let (ref cpp_path, ref obj_path) = unit_paths[idx];
+                            let out = std::process::Command::new(cxx)
+                                .args(["-O2", "-std=c++20", "-I"])
+                                .arg(tmp_dir.path())
+                                .arg("-c")
+                                .arg(cpp_path)
+                                .arg("-o")
+                                .arg(obj_path)
+                                .output();
+                            match out {
+                                Ok(o) if o.status.success() => {}
+                                Ok(o) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut guard = err_msg.lock().unwrap();
+                                    if guard.is_empty() {
+                                        *guard = format!(
+                                            "{cxx} failed:\n{}",
+                                            String::from_utf8_lossy(&o.stderr)
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut guard = err_msg.lock().unwrap();
+                                    if guard.is_empty() {
+                                        *guard = format!("failed to invoke `{cxx}`: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            if failed.load(Ordering::Relaxed) {
+                let msg = err_msg.into_inner().unwrap_or_default();
+                let _ = writeln!(stderr, "error: failed to compile simulator: {msg}");
+                return 1;
+            }
+
             let tmp_seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_bin = TempFileGuard(cache_dir.join(format!(
-                "sim_{hash:016x}_{pid}_{tmp_seq}.tmp{}",
+                "sim_{h:016x}_{pid}_{tmp_seq}.tmp{}",
                 std::env::consts::EXE_SUFFIX
             )));
-            let res = std::process::Command::new(cxx)
-                .args(["-O2", "-std=c++20"])
-                .arg(cpp_guard.path())
-                .arg("-o")
-                .arg(tmp_bin.path())
-                .output();
-            match res {
+            let mut link_cmd = std::process::Command::new(cxx);
+            for (_, obj_path) in &unit_paths {
+                link_cmd.arg(obj_path);
+            }
+            link_cmd.arg("-o").arg(tmp_bin.path());
+            match link_cmd.output() {
                 Ok(out) if out.status.success() => {
                     if let Err(err) = std::fs::rename(tmp_bin.path(), &bin_path)
                         && !bin_path.is_file()
                     {
-                        last_err = format!(
-                            "failed to install compiled simulator `{}`: {err}",
+                        let _ = writeln!(
+                            stderr,
+                            "error: failed to install compiled simulator `{}`: {err}",
                             bin_path.display()
                         );
-                        break;
+                        return 1;
                     }
-                    compiled = true;
-                    break;
                 }
                 Ok(out) => {
-                    last_err = format!("{cxx} failed:\n{}", String::from_utf8_lossy(&out.stderr));
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    last_err = format!("compiler `{cxx}` not found");
-                    continue;
+                    let _ = writeln!(
+                        stderr,
+                        "error: failed to compile simulator: {cxx} link failed:\n{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    return 1;
                 }
                 Err(e) => {
-                    last_err = format!("failed to invoke `{cxx}`: {e}");
-                    break;
+                    let _ = writeln!(
+                        stderr,
+                        "error: failed to compile simulator: failed to invoke `{cxx}`: {e}"
+                    );
+                    return 1;
                 }
             }
         }
-        if !compiled {
-            let _ = writeln!(stderr, "error: failed to compile simulator: {last_err}");
-            return 1;
+        bin_path
+    } else {
+        let cpp_source = match emit_interactive_cpp(&design) {
+            Ok(src) => src,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to emit simulator: {err}");
+                return 1;
+            }
+        };
+
+        let hash = fnv1a_64(cpp_source.as_bytes());
+        let bin_path = cache_dir.join(format!("sim_{hash:016x}{}", std::env::consts::EXE_SUFFIX));
+
+        if !bin_path.is_file() {
+            let pid = std::process::id();
+            let seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cpp_guard =
+                TempFileGuard(cache_dir.join(format!("sim_{hash:016x}_{pid}_{seq}.cpp")));
+            if let Err(err) = std::fs::write(cpp_guard.path(), cpp_source.as_bytes()) {
+                let _ = writeln!(stderr, "error: failed to write simulator source: {err}");
+                return 1;
+            }
+            let candidates: Vec<&str> = match &args.cxx {
+                Some(c) => vec![c.as_str()],
+                None => vec!["clang++", "g++", "c++"],
+            };
+            let mut compiled = false;
+            let mut last_err = String::new();
+            for cxx in candidates {
+                let tmp_seq = SIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_bin = TempFileGuard(cache_dir.join(format!(
+                    "sim_{hash:016x}_{pid}_{tmp_seq}.tmp{}",
+                    std::env::consts::EXE_SUFFIX
+                )));
+                let res = std::process::Command::new(cxx)
+                    .args(["-O2", "-std=c++20"])
+                    .arg(cpp_guard.path())
+                    .arg("-o")
+                    .arg(tmp_bin.path())
+                    .output();
+                match res {
+                    Ok(out) if out.status.success() => {
+                        if let Err(err) = std::fs::rename(tmp_bin.path(), &bin_path)
+                            && !bin_path.is_file()
+                        {
+                            last_err = format!(
+                                "failed to install compiled simulator `{}`: {err}",
+                                bin_path.display()
+                            );
+                            break;
+                        }
+                        compiled = true;
+                        break;
+                    }
+                    Ok(out) => {
+                        last_err =
+                            format!("{cxx} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        last_err = format!("compiler `{cxx}` not found");
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = format!("failed to invoke `{cxx}`: {e}");
+                        break;
+                    }
+                }
+            }
+            if !compiled {
+                let _ = writeln!(stderr, "error: failed to compile simulator: {last_err}");
+                return 1;
+            }
         }
-    }
+        bin_path
+    };
 
     if args.interactive {
         let status = std::process::Command::new(&bin_path)

@@ -60,31 +60,46 @@ pub fn emit_rust_bindings(
     options: &RustBindgenOptions,
 ) -> Result<RustBindings, SimError> {
     let mut flat = flatten::flatten_design(design)?;
-    let analyzed_trace = analysis::analyze_design(&flat, false)?;
+    let trace_flat = flat.clone();
+    let per_sim_threads = (emit::resolve_codegen_threads(0) / 2).max(1);
 
-    let trace_hpp = emit::emit_cpp(
-        &flat,
-        &analyzed_trace,
-        &SimOptions {
-            fuse_pipelines: false,
-            class_name: Some("TraceSim".to_string()),
-            enable_trace: true,
-            ..SimOptions::default()
-        },
-    )?;
-
-    crate::delay::split_dynamic_delays(&mut flat);
-    let analyzed_fast = analysis::analyze_design(&flat, true)?;
-    let fast_hpp = emit::emit_cpp(
-        &flat,
-        &analyzed_fast,
-        &SimOptions {
-            fuse_pipelines: true,
-            class_name: Some("FastSim".to_string()),
-            enable_trace: false,
-            ..SimOptions::default()
-        },
-    )?;
+    let (trace_res, fast_res) = std::thread::scope(|s| {
+        let trace_h = s.spawn(|| -> Result<String, SimError> {
+            let analyzed_trace = analysis::analyze_design(&trace_flat, false)?;
+            emit::emit_cpp(
+                &trace_flat,
+                &analyzed_trace,
+                &SimOptions {
+                    fuse_pipelines: false,
+                    class_name: Some("TraceSim".to_string()),
+                    enable_trace: true,
+                    codegen_threads: per_sim_threads,
+                    ..SimOptions::default()
+                },
+            )
+        });
+        let fast_h = s.spawn(|| -> Result<String, SimError> {
+            crate::delay::split_dynamic_delays(&mut flat);
+            let analyzed_fast = analysis::analyze_design(&flat, true)?;
+            emit::emit_cpp(
+                &flat,
+                &analyzed_fast,
+                &SimOptions {
+                    fuse_pipelines: true,
+                    class_name: Some("FastSim".to_string()),
+                    enable_trace: false,
+                    codegen_threads: per_sim_threads,
+                    ..SimOptions::default()
+                },
+            )
+        });
+        (
+            trace_h.join().expect("trace codegen thread panicked"),
+            fast_h.join().expect("fast codegen thread panicked"),
+        )
+    });
+    let trace_hpp = trace_res?;
+    let fast_hpp = fast_res?;
 
     let (inputs, outputs) = collect_abi_ports(&flat);
     let cpp_source = emit_c_abi_cpp(&flat, &fast_hpp, &trace_hpp, &inputs, &outputs);

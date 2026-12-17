@@ -1,0 +1,4639 @@
+//! Parallel multi-translation-unit C++20 simulator emission for `neo-sim`.
+//!
+//! Splits large designs across a shared class header (`.sim.hpp`) and up to `max_units`
+//! implementation translation units (`.cpp`) using stack-allocated Frame outlining and
+//! straight-line chunking, preserving single-core runtime throughput and AVX2 vectorization.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use neo_ir::{IrDesign, IrResetKind, LValue, SignalKind, Stmt};
+
+use crate::analysis::{
+    AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
+    PipelineIsland, collect_expr_sigs, collect_stmt_sig_io,
+};
+use crate::comb_opt::{
+    CaseSinkPlan, SchedItem, SparseCombLoop, collect_comb_idx_expr_sigs,
+    collect_comb_node_read_sigs, collect_comb_node_written, collect_positive_guard_sigs,
+    find_case_sinks, find_sparse_comb_loops, plan_pre_seq_guards, schedule_comb_nodes_by_guard,
+    schedule_items_by_guard,
+};
+use crate::emit::{
+    CppEmitter, DomainSteadyPlan, EmitShared, GatedGroupPlan,
+    PartitionEmitMode, PartitionSubset, ReadScope, SimOptions, build_case_children,
+    collect_case_subtree_positions, collect_comb_node_written_sigs, compute_span_lcp,
+    cpp_ident, cpp_type, find_open_pos, island_has_comb_work, resolve_codegen_threads,
+    run_parallel,
+};
+use crate::flatten::{FlatClock, FlatDesign, FlatSigId};
+use crate::mt::{self, ClockIndependenceInfo};
+use crate::partition::DomainPartitionPlan;
+use crate::patterns::match_decoded_slice_writes;
+use crate::seq_opt::{
+    WireDefs, collect_safe_wire_defs, collect_seq_emitted_reads, match_indexed_seq_run,
+};
+use crate::{SimError, SimReport};
+
+const EVAL_PIPE_INLINE_MAX_LINES: usize = 600;
+const FRAME_METHOD_THRESHOLD_LINES: usize = 1500;
+const OUTLINE_COMB_GUARD_LINES: usize = 100;
+const OUTLINE_SEQ_IF_LINES: usize = 80;
+const CHUNK_TARGET_LINES: usize = 1600;
+const SINGLE_CHUNK_INLINE_MAX_LINES: usize = 2000;
+
+/// Options controlling split multi-TU C++20 code generation.
+#[derive(Debug, Clone)]
+pub struct SplitSimOptions {
+    pub sim: SimOptions,
+    /// Target maximum number of `.cpp` translation units to generate.
+    pub max_units: usize,
+    /// Header filename included at the top of each `.cpp` TU (e.g. `"BoomSoc.sim.hpp"`).
+    pub header_name: String,
+    /// Filename stem for generated `.cpp` units (`"{unit_stem}_0.cpp"`, ...).
+    pub unit_stem: String,
+}
+
+/// One generated C++20 implementation translation unit.
+#[derive(Debug, Clone)]
+pub struct SplitUnit {
+    /// Output filename (e.g. `"BoomSoc_0.cpp"`).
+    pub filename: String,
+    /// Full C++20 source contents of this translation unit.
+    pub source: String,
+}
+
+/// Complete split simulator output: shared header plus parallel `.cpp` translation units.
+#[derive(Debug, Clone)]
+pub struct SplitSimOutput {
+    pub header: String,
+    pub units: Vec<SplitUnit>,
+    pub report: SimReport,
+}
+
+/// Compiles `design` into a shared `.sim.hpp` header and parallel `.cpp` translation units.
+pub fn emit_sim_split(
+    design: &IrDesign,
+    options: &SplitSimOptions,
+) -> Result<SplitSimOutput, SimError> {
+    emit_sim_split_with_report(design, options)
+}
+
+/// Compiles `design` into a shared `.sim.hpp` header, parallel `.cpp` TUs, and a [`SimReport`].
+pub fn emit_sim_split_with_report(
+    design: &IrDesign,
+    options: &SplitSimOptions,
+) -> Result<SplitSimOutput, SimError> {
+    let prep = crate::prepare_sim_inputs(design, &options.sim)?;
+    let mut output = emit_sim_split_with_mt(
+        &prep.flat,
+        &prep.analyzed,
+        &prep.clock_indep,
+        &prep.partition_plans,
+        options,
+    )?;
+    output.report.intra_cycle_partitions = prep.intra_cycle_partitions;
+    Ok(output)
+}
+
+/// Emits a split multi-TU C++20 simulator from pre-analyzed design structures.
+pub(crate) fn emit_sim_split_with_mt(
+    flat: &FlatDesign,
+    analyzed: &AnalyzedDesign,
+    clock_indep: &ClockIndependenceInfo,
+    partition_plans: &[Option<DomainPartitionPlan>],
+    options: &SplitSimOptions,
+) -> Result<SplitSimOutput, SimError> {
+    let shared = EmitShared::new_with_mt(
+        flat,
+        analyzed,
+        &options.sim,
+        None,
+        clock_indep,
+        partition_plans,
+    );
+    let mut report = crate::build_sim_report(flat, analyzed, &options.sim, Vec::new());
+    report.independent_clock_domains = clock_indep.all_independent;
+
+    let emitter = SplitEmitter { shared: &shared };
+    let (header, units) = emitter.emit_all(options)?;
+    Ok(SplitSimOutput {
+        header,
+        units,
+        report,
+    })
+}
+
+// ============================================================================
+// AST Line Estimators
+// ============================================================================
+
+fn est_stmt_lines(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Assign { .. } => 1,
+        Stmt::If {
+            then_stmts,
+            else_stmts,
+            ..
+        } => {
+            let then_l: usize = then_stmts.iter().map(est_stmt_lines).sum();
+            let else_l: usize = else_stmts.iter().map(est_stmt_lines).sum();
+            2 + then_l + if else_stmts.is_empty() { 0 } else { 1 + else_l }
+        }
+        Stmt::Case { items, default, .. } => {
+            let arms_l: usize = items
+                .iter()
+                .map(|it| 1 + it.stmts.iter().map(est_stmt_lines).sum::<usize>())
+                .sum();
+            let def_l: usize = if default.is_empty() {
+                0
+            } else {
+                1 + default.iter().map(est_stmt_lines).sum::<usize>()
+            };
+            2 + arms_l + def_l
+        }
+    }
+}
+
+fn est_comb_node_lines(node: CombNode, flat: &FlatDesign) -> usize {
+    match node {
+        CombNode::MemoryRead { .. } | CombNode::Assign(_) => 1,
+        CombNode::CombBlock(bi) => flat.comb_blocks[bi]
+            .stmts
+            .iter()
+            .map(est_stmt_lines)
+            .sum::<usize>()
+            .max(1),
+    }
+}
+
+fn est_comb_subtree_lines(
+    node: CombNode,
+    case_children: &HashMap<CombNode, Vec<CombNode>>,
+    flat: &FlatDesign,
+) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![node];
+    let mut seen = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        total += est_comb_node_lines(cur, flat);
+        if let Some(children) = case_children.get(&cur) {
+            stack.extend(children.iter().copied());
+        }
+    }
+    total
+}
+
+fn est_eval_pipe_lines(isl: &PipelineIsland, flat: &FlatDesign) -> usize {
+    let mut total = 4usize + isl.output_regs.len();
+    for stage in &isl.stages {
+        for &cnode in &stage.comb_nodes {
+            total += est_comb_node_lines(cnode, flat);
+        }
+        for stmt in &stage.seq_stmts {
+            total += est_stmt_lines(stmt);
+        }
+        total += stage.regs.len() + 2;
+    }
+    total
+}
+
+// ============================================================================
+// Split Job / Method Representation & LPT Bin Packing
+// ============================================================================
+
+struct SplitMethod {
+    stable_id: usize,
+    code: String,
+    lines: usize,
+    affinity: Option<String>,
+}
+
+struct AffinityCluster {
+    min_id: usize,
+    total_lines: usize,
+    methods: Vec<SplitMethod>,
+}
+
+fn pack_methods_lpt(
+    methods: Vec<SplitMethod>,
+    max_units: usize,
+    header_name: &str,
+    unit_stem: &str,
+) -> Vec<SplitUnit> {
+    let mut grouped: BTreeMap<String, Vec<SplitMethod>> = BTreeMap::new();
+    let mut clusters: Vec<AffinityCluster> = Vec::new();
+    for m in methods {
+        if let Some(ref key) = m.affinity {
+            grouped.entry(key.clone()).or_default().push(m);
+        } else {
+            clusters.push(AffinityCluster {
+                min_id: m.stable_id,
+                total_lines: m.lines,
+                methods: vec![m],
+            });
+        }
+    }
+    for (_, mut ms) in grouped {
+        ms.sort_by_key(|m| m.stable_id);
+        let min_id = ms.iter().map(|m| m.stable_id).min().unwrap_or(0);
+        let total_lines = ms.iter().map(|m| m.lines).sum();
+        clusters.push(AffinityCluster {
+            min_id,
+            total_lines,
+            methods: ms,
+        });
+    }
+
+    let u = max_units.max(1).min(clusters.len().max(1));
+    clusters.sort_by_key(|c| (Reverse(c.total_lines), c.min_id));
+
+    let mut bins: Vec<(usize, Vec<AffinityCluster>)> = (0..u).map(|_| (0, Vec::new())).collect();
+    for cluster in clusters {
+        let best_idx = bins
+            .iter()
+            .enumerate()
+            .min_by_key(|(idx, (load, _))| (*load, *idx))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        bins[best_idx].0 += cluster.total_lines;
+        bins[best_idx].1.push(cluster);
+    }
+
+    let mut units = Vec::with_capacity(u);
+    for (idx, (_, mut assigned)) in bins.into_iter().enumerate() {
+        assigned.sort_by_key(|c| c.min_id);
+        let mut src = format!("#include \"{header_name}\"\n\n");
+        for cluster in assigned {
+            for m in cluster.methods {
+                src.push_str(&m.code);
+                if !src.ends_with("\n\n") {
+                    if !src.ends_with('\n') {
+                        src.push('\n');
+                    }
+                    src.push('\n');
+                }
+            }
+        }
+        units.push(SplitUnit {
+            filename: format!("{unit_stem}_{idx}.cpp"),
+            source: src,
+        });
+    }
+    units
+}
+
+// ============================================================================
+// Frame Planning for Large Comb & Seq Sections
+// ============================================================================
+
+#[derive(Copy, Clone)]
+enum FrameCombItem {
+    Node(CombNode),
+    SparseLoop(usize),
+}
+
+enum CombSpanUnit {
+    Single {
+        pos: usize,
+        est_lines: usize,
+    },
+    GuardSpan {
+        root_guard: FlatSigId,
+        start: usize,
+        end: usize,
+        est_lines: usize,
+        outlined_idx: Option<usize>,
+    },
+}
+
+#[derive(Clone)]
+struct FrameFieldInit {
+    cpp_decl: String,
+}
+
+struct CombFramePlan {
+    visible_items: Vec<FrameCombItem>,
+    guards_per_pos: Vec<Vec<FlatSigId>>,
+    case_sinks: CaseSinkPlan,
+    sparse_loops: Vec<SparseCombLoop>,
+    dst_map: HashMap<FlatSigId, String>,
+    read_overrides: HashMap<FlatSigId, String>,
+    frame_wires: HashSet<FlatSigId>,
+    frame_fields: Vec<FrameFieldInit>,
+    zero_inits: Vec<String>,
+    anchored_decls: BTreeMap<(usize, usize), Vec<FlatSigId>>,
+    units: Vec<CombSpanUnit>,
+    chunks: Vec<Vec<usize>>,
+    total_lines: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SeqAtomicUnit {
+    Range { start: usize, end: usize },
+    OutlinedIf { stmt_idx: usize, outlined_idx: usize },
+}
+
+#[derive(Clone)]
+enum SeqChunkOp {
+    Range { start: usize, end: usize },
+    CallOutlined { stmt_idx: usize, outlined_idx: usize },
+}
+
+struct SeqChunkPlan {
+    ops: Vec<SeqChunkOp>,
+    chunks: Vec<Vec<SeqChunkOp>>,
+    inline_in_driver: Vec<SeqChunkOp>,
+}
+
+fn can_skip_frame_zero_init(
+    sig: FlatSigId,
+    sig_positions: &HashMap<FlatSigId, Vec<usize>>,
+    guards_per_pos: &[Vec<FlatSigId>],
+    visible_items: &[FrameCombItem],
+    case_children: &HashMap<CombNode, Vec<CombNode>>,
+    unpacked_arrays: &HashMap<FlatSigId, crate::array_opt::UnpackedArrayInfo>,
+    flat: &FlatDesign,
+) -> bool {
+    if unpacked_arrays.contains_key(&sig) {
+        return false;
+    }
+    let Some(positions) = sig_positions.get(&sig) else {
+        return false;
+    };
+    let Some(&first_pos) = positions.iter().min() else {
+        return false;
+    };
+    if !guards_per_pos[first_pos].is_empty() {
+        return false;
+    }
+    let FrameCombItem::Node(CombNode::Assign(ai)) = visible_items[first_pos] else {
+        return false;
+    };
+    if case_children.contains_key(&CombNode::Assign(ai)) {
+        return false;
+    }
+    let assign = &flat.assigns[ai];
+    let LValue::Whole { signal } = assign.lhs else {
+        return false;
+    };
+    if FlatSigId(signal.0) != sig {
+        return false;
+    }
+    let mut rhs_reads = HashSet::new();
+    collect_expr_sigs(&assign.rhs, &mut rhs_reads);
+    !rhs_reads.contains(&sig)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_comb_frame(
+    shared: &EmitShared<'_>,
+    scheduled_items: Vec<FrameCombItem>,
+    guards_map: &HashMap<CombNode, Vec<FlatSigId>>,
+    sparse_loops: Vec<SparseCombLoop>,
+    external_uses: &HashSet<FlatSigId>,
+    base_overrides: &HashMap<FlatSigId, String>,
+    preset_dsts: &HashMap<FlatSigId, String>,
+    preset_zero_inits: &[String],
+    preserve_unconditional_c_wires: bool,
+    extra_shadows: &[FlatSigId],
+) -> CombFramePlan {
+    let flat = shared.flat;
+    let empty_skip = HashSet::new();
+    let scheduled_nodes: Vec<CombNode> = scheduled_items
+        .iter()
+        .filter_map(|it| match *it {
+            FrameCombItem::Node(n) => Some(n),
+            FrameCombItem::SparseLoop(_) => None,
+        })
+        .collect();
+    let case_sinks = find_case_sinks(&scheduled_nodes, external_uses, &empty_skip, flat);
+    let visible_items: Vec<FrameCombItem> = scheduled_items
+        .into_iter()
+        .filter(|it| match *it {
+            FrameCombItem::Node(n) => !case_sinks.sunk_nodes.contains(&n),
+            FrameCombItem::SparseLoop(_) => true,
+        })
+        .collect();
+
+    let guards_per_pos: Vec<Vec<FlatSigId>> = visible_items
+        .iter()
+        .map(|it| match *it {
+            FrameCombItem::Node(n) => guards_map.get(&n).cloned().unwrap_or_default(),
+            FrameCombItem::SparseLoop(_) => Vec::new(),
+        })
+        .collect();
+    let guard_slices: Vec<&[FlatSigId]> = guards_per_pos.iter().map(Vec::as_slice).collect();
+
+    let case_children = build_case_children(&case_sinks);
+    let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+    let mut all_written_wires: Vec<FlatSigId> = Vec::new();
+    for (pos, &it) in visible_items.iter().enumerate() {
+        match it {
+            FrameCombItem::Node(cnode) => {
+                collect_case_subtree_positions(
+                    cnode,
+                    pos,
+                    &case_children,
+                    flat,
+                    preset_dsts,
+                    base_overrides,
+                    &mut sig_positions,
+                    &mut all_written_wires,
+                );
+            }
+            FrameCombItem::SparseLoop(li) => {
+                let lp = &sparse_loops[li];
+                for &r in &lp.reads {
+                    if !preset_dsts.contains_key(&r) && !base_overrides.contains_key(&r) {
+                        sig_positions.entry(r).or_default().push(pos);
+                    }
+                }
+                for t in &lp.targets {
+                    sig_positions.entry(t.dst_sig).or_default().push(pos);
+                    all_written_wires.push(t.dst_sig);
+                }
+            }
+        }
+    }
+    all_written_wires.sort();
+    all_written_wires.dedup();
+    all_written_wires.retain(|s| flat.signal(*s).width > 0 && !preset_dsts.contains_key(s));
+
+    let mut force_frame_set: HashSet<FlatSigId> = all_written_wires
+        .iter()
+        .copied()
+        .filter(|&sig| {
+            external_uses.contains(&sig)
+                || (preserve_unconditional_c_wires && shared.cached_state_wire_set.contains(&sig))
+                || flat.signal(sig).kind == SignalKind::PortOutput
+        })
+        .collect();
+    for g in guards_per_pos.iter().filter_map(|gs| gs.first()) {
+        if all_written_wires.contains(g) {
+            force_frame_set.insert(*g);
+        }
+    }
+
+    let mut frame_wires: HashSet<FlatSigId> = HashSet::new();
+    let mut frame_fields: Vec<FrameFieldInit> = Vec::new();
+    let mut zero_inits: Vec<String> = preset_zero_inits.to_vec();
+    let mut anchored_decls: BTreeMap<(usize, usize), Vec<FlatSigId>> = BTreeMap::new();
+    let mut dst_map = preset_dsts.clone();
+    let mut read_overrides = base_overrides.clone();
+
+    for &sig in &all_written_wires {
+        let sname = &shared.sig_names[sig.0 as usize];
+        let w = flat.signal(sig).width;
+        let is_anchored = !force_frame_set.contains(&sig)
+            && compute_span_lcp(sig_positions.get(&sig), &guard_slices).is_some();
+        if is_anchored {
+            let span_lcp = compute_span_lcp(sig_positions.get(&sig), &guard_slices).unwrap();
+            let depth = span_lcp.len();
+            let first_pos = *sig_positions[&sig].iter().min().unwrap();
+            let open_pos = find_open_pos(first_pos, span_lcp, &guard_slices);
+            anchored_decls
+                .entry((open_pos, depth))
+                .or_default()
+                .push(sig);
+            let vname = format!("w_{sname}");
+            dst_map.insert(sig, vname.clone());
+            read_overrides.insert(sig, vname);
+        } else {
+            let field_name = format!("w_{sname}");
+            let full_name = format!("_f.{field_name}");
+            let skip_zero = can_skip_frame_zero_init(
+                sig,
+                &sig_positions,
+                &guards_per_pos,
+                &visible_items,
+                &case_children,
+                &shared.unpacked_arrays,
+                flat,
+            );
+            frame_wires.insert(sig);
+            frame_fields.push(FrameFieldInit {
+                cpp_decl: format!("{} {field_name};", cpp_type(w)),
+            });
+            if !skip_zero {
+                zero_inits.push(format!("{full_name} = {{}};"));
+            }
+            dst_map.insert(sig, full_name.clone());
+            read_overrides.insert(sig, full_name);
+        }
+    }
+
+    for &r in extra_shadows {
+        let rname = &shared.sig_names[r.0 as usize];
+        let field_name = format!("_old_{rname}");
+        let cpp_decl = if let Some(&ua) = shared.unpacked_arrays.get(&r) {
+            format!("std::array<{}, {}> {field_name};", cpp_type(ua.elem_w), ua.count)
+        } else {
+            format!("{} {field_name};", cpp_type(flat.signal(r).width))
+        };
+        frame_fields.push(FrameFieldInit { cpp_decl });
+    }
+
+    let mut units: Vec<CombSpanUnit> = Vec::new();
+    let mut outlined_counter = 0usize;
+    let mut pos = 0usize;
+    let mut total_lines = 0usize;
+    while pos < visible_items.len() {
+        let est_pos = |idx: usize| match visible_items[idx] {
+            FrameCombItem::Node(n) => est_comb_subtree_lines(n, &case_children, flat),
+            FrameCombItem::SparseLoop(li) => sparse_loops[li].targets.len() * 8 + 10,
+        };
+        if guards_per_pos[pos].is_empty() {
+            let l = est_pos(pos);
+            total_lines += l;
+            units.push(CombSpanUnit::Single { pos, est_lines: l });
+            pos += 1;
+        } else {
+            let root_g = guards_per_pos[pos][0];
+            let start = pos;
+            let mut span_lines = 0usize;
+            while pos < visible_items.len() && guards_per_pos[pos].first().copied() == Some(root_g)
+            {
+                span_lines += est_pos(pos);
+                pos += 1;
+            }
+            let outlined_idx = if span_lines >= OUTLINE_COMB_GUARD_LINES {
+                let idx = outlined_counter;
+                outlined_counter += 1;
+                Some(idx)
+            } else {
+                None
+            };
+            total_lines += span_lines;
+            units.push(CombSpanUnit::GuardSpan {
+                root_guard: root_g,
+                start,
+                end: pos,
+                est_lines: span_lines,
+                outlined_idx,
+            });
+        }
+    }
+
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut cur_chunk: Vec<usize> = Vec::new();
+    let mut cur_lines = 0usize;
+    for (uid, u) in units.iter().enumerate() {
+        let u_weight = match u {
+            CombSpanUnit::Single { est_lines, .. } => *est_lines,
+            CombSpanUnit::GuardSpan {
+                est_lines,
+                outlined_idx,
+                ..
+            } => {
+                if outlined_idx.is_some() {
+                    1
+                } else {
+                    *est_lines
+                }
+            }
+        };
+        if !cur_chunk.is_empty() && cur_lines + u_weight > CHUNK_TARGET_LINES {
+            chunks.push(std::mem::take(&mut cur_chunk));
+            cur_lines = 0;
+        }
+        cur_chunk.push(uid);
+        cur_lines += u_weight;
+    }
+    if !cur_chunk.is_empty() {
+        chunks.push(cur_chunk);
+    }
+
+    CombFramePlan {
+        visible_items,
+        guards_per_pos,
+        case_sinks,
+        sparse_loops,
+        dst_map,
+        read_overrides,
+        frame_wires,
+        frame_fields,
+        zero_inits,
+        anchored_decls,
+        units,
+        chunks,
+        total_lines,
+    }
+}
+
+fn emit_comb_unit_range(
+    em: &mut CppEmitter<'_>,
+    plan: &CombFramePlan,
+    range: std::ops::Range<usize>,
+    strip_leading_guard: bool,
+) -> Result<(), SimError> {
+    let empty_ring = HashMap::new();
+    let scope = ReadScope::Member {
+        overrides: &plan.read_overrides,
+        ring_elem_overrides: &empty_ring,
+    };
+    let strip = usize::from(strip_leading_guard);
+    if strip_leading_guard {
+        let start = range.start;
+        for ((open_pos, depth), sigs) in &plan.anchored_decls {
+            if *open_pos == start && *depth == 1 {
+                for &sig in sigs {
+                    let w = em.shared.flat.signal(sig).width;
+                    let vname = &plan.read_overrides[&sig];
+                    em.line(&format!("{} {vname} = {{}};", cpp_type(w)));
+                }
+            }
+        }
+    }
+    let mut active_guards: Vec<FlatSigId> = Vec::new();
+    for pos in range {
+        let desired = if plan.guards_per_pos[pos].len() > strip {
+            &plan.guards_per_pos[pos][strip..]
+        } else {
+            &[]
+        };
+        em.transition_guard_stack(
+            &mut active_guards,
+            desired,
+            &scope,
+            |_| {},
+            |this, inner_depth| {
+                let full_depth = inner_depth + strip;
+                if let Some(decls) = plan.anchored_decls.get(&(pos, full_depth)) {
+                    for &sig in decls {
+                        let w = this.shared.flat.signal(sig).width;
+                        let vname = &plan.read_overrides[&sig];
+                        this.line(&format!("{} {vname} = {{}};", cpp_type(w)));
+                    }
+                }
+            },
+        );
+        match plan.visible_items[pos] {
+            FrameCombItem::Node(cnode) => {
+                em.emit_comb_node_with_sinks(cnode, &scope, &plan.dst_map, &plan.case_sinks)?;
+            }
+            FrameCombItem::SparseLoop(li) => {
+                em.emit_sparse_comb_loop(&plan.sparse_loops[li], &scope, &plan.dst_map)?;
+            }
+        }
+    }
+    em.close_guard_stack(&mut active_guards);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_comb_chunk_units(
+    em: &mut CppEmitter<'_>,
+    plan: &CombFramePlan,
+    unit_indices: &[usize],
+    gblk_prefix: &str,
+    has_cur_nxt: bool,
+) -> Result<(), SimError> {
+    let empty_ring = HashMap::new();
+    let scope = ReadScope::Member {
+        overrides: &plan.read_overrides,
+        ring_elem_overrides: &empty_ring,
+    };
+    let mut idx = 0usize;
+    while idx < unit_indices.len() {
+        let uid = unit_indices[idx];
+        match &plan.units[uid] {
+            CombSpanUnit::Single { pos, .. } => {
+                let first_pos = *pos;
+                let mut end_pos = first_pos + 1;
+                idx += 1;
+                while idx < unit_indices.len() {
+                    let next_uid = unit_indices[idx];
+                    match &plan.units[next_uid] {
+                        CombSpanUnit::Single { pos, .. } if *pos == end_pos => {
+                            end_pos = pos + 1;
+                            idx += 1;
+                        }
+                        CombSpanUnit::GuardSpan {
+                            start,
+                            end,
+                            outlined_idx: None,
+                            ..
+                        } if *start == end_pos => {
+                            end_pos = *end;
+                            idx += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                emit_comb_unit_range(em, plan, first_pos..end_pos, false)?;
+            }
+            CombSpanUnit::GuardSpan {
+                root_guard,
+                start,
+                end,
+                outlined_idx,
+                ..
+            } => {
+                if let Some(g_idx) = outlined_idx {
+                    let gs = em.read_sig(*root_guard, &scope);
+                    if has_cur_nxt {
+                        em.line(&format!(
+                            "if (({gs}) != 0) {gblk_prefix}_{g_idx}(_f, _cur, _nxt);"
+                        ));
+                    } else {
+                        em.line(&format!("if (({gs}) != 0) {gblk_prefix}_{g_idx}(_f);"));
+                    }
+                    idx += 1;
+                } else {
+                    let first_pos = *start;
+                    let mut end_pos = *end;
+                    idx += 1;
+                    while idx < unit_indices.len() {
+                        let next_uid = unit_indices[idx];
+                        match &plan.units[next_uid] {
+                            CombSpanUnit::Single { pos, .. } if *pos == end_pos => {
+                                end_pos = pos + 1;
+                                idx += 1;
+                            }
+                            CombSpanUnit::GuardSpan {
+                                start,
+                                end,
+                                outlined_idx: None,
+                                ..
+                            } if *start == end_pos => {
+                                end_pos = *end;
+                                idx += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    emit_comb_unit_range(em, plan, first_pos..end_pos, false)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_seq_chunks(
+    em: &CppEmitter<'_>,
+    stmts: &[Stmt],
+    wire_defs: &WireDefs<'_>,
+    in_scope_wires: &HashSet<FlatSigId>,
+    dst_map: &HashMap<FlatSigId, String>,
+) -> SeqChunkPlan {
+    let mut raw_units: Vec<(SeqAtomicUnit, usize)> = Vec::new();
+    let mut outlined_counter = 0usize;
+    let mut idx = 0usize;
+    while idx < stmts.len() {
+        if let Some((consumed, ..)) = match_decoded_slice_writes(&stmts[idx..]) {
+            let l: usize = stmts[idx..idx + consumed]
+                .iter()
+                .map(est_stmt_lines)
+                .sum();
+            raw_units.push((
+                SeqAtomicUnit::Range {
+                    start: idx,
+                    end: idx + consumed,
+                },
+                l,
+            ));
+            idx += consumed;
+            continue;
+        }
+        if let Some((consumed, action)) = match_indexed_seq_run(
+            &stmts[idx..],
+            wire_defs,
+            &em.shared.guaranteed_onehot,
+            em.shared.flat,
+            in_scope_wires,
+        ) && em.can_emit_indexed_action(&action, dst_map)
+        {
+            raw_units.push((
+                SeqAtomicUnit::Range {
+                    start: idx,
+                    end: idx + consumed,
+                },
+                16,
+            ));
+            idx += consumed;
+            continue;
+        }
+        let stmt = &stmts[idx];
+        let l = est_stmt_lines(stmt);
+        if let Stmt::If { else_stmts, .. } = stmt
+            && else_stmts.is_empty()
+            && l >= OUTLINE_SEQ_IF_LINES
+        {
+            let oi = outlined_counter;
+            outlined_counter += 1;
+            raw_units.push((
+                SeqAtomicUnit::OutlinedIf {
+                    stmt_idx: idx,
+                    outlined_idx: oi,
+                },
+                l,
+            ));
+        } else {
+            raw_units.push((
+                SeqAtomicUnit::Range {
+                    start: idx,
+                    end: idx + 1,
+                },
+                l,
+            ));
+        }
+        idx += 1;
+    }
+
+    let mut has_outlined = false;
+    let mut ops_weighted: Vec<(SeqChunkOp, usize)> = Vec::new();
+    for (u, l) in raw_units {
+        match u {
+            SeqAtomicUnit::OutlinedIf {
+                stmt_idx,
+                outlined_idx,
+            } => {
+                has_outlined = true;
+                ops_weighted.push((
+                    SeqChunkOp::CallOutlined {
+                        stmt_idx,
+                        outlined_idx,
+                    },
+                    1,
+                ));
+            }
+            SeqAtomicUnit::Range { start, end } => {
+                if let Some((SeqChunkOp::Range { end: prev_end, .. }, prev_l)) =
+                    ops_weighted.last_mut()
+                    && *prev_end == start
+                {
+                    *prev_end = end;
+                    *prev_l += l;
+                } else {
+                    ops_weighted.push((SeqChunkOp::Range { start, end }, l));
+                }
+            }
+        }
+    }
+
+    let total_chunk_weight: usize = ops_weighted.iter().map(|(_, w)| *w).sum();
+    if !has_outlined && total_chunk_weight <= SINGLE_CHUNK_INLINE_MAX_LINES {
+        let inline_ops: Vec<SeqChunkOp> = ops_weighted.into_iter().map(|(op, _)| op).collect();
+        return SeqChunkPlan {
+            ops: inline_ops.clone(),
+            chunks: Vec::new(),
+            inline_in_driver: inline_ops,
+        };
+    }
+
+    let mut chunks: Vec<Vec<SeqChunkOp>> = Vec::new();
+    let mut cur: Vec<SeqChunkOp> = Vec::new();
+    let mut cur_w = 0usize;
+    for &(ref op, w) in &ops_weighted {
+        if !cur.is_empty() && cur_w + w > CHUNK_TARGET_LINES {
+            chunks.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(op.clone());
+        cur_w += w;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+
+    let ops: Vec<SeqChunkOp> = ops_weighted.into_iter().map(|(op, _)| op).collect();
+    if chunks.len() <= 1 && total_chunk_weight <= SINGLE_CHUNK_INLINE_MAX_LINES {
+        SeqChunkPlan {
+            ops: ops.clone(),
+            chunks: Vec::new(),
+            inline_in_driver: ops,
+        }
+    } else {
+        SeqChunkPlan {
+            ops,
+            chunks,
+            inline_in_driver: Vec::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_seq_ops(
+    em: &mut CppEmitter<'_>,
+    stmts: &[Stmt],
+    ops: &[SeqChunkOp],
+    wire_defs: &WireDefs<'_>,
+    read_scope: &ReadScope<'_>,
+    dst_map: &HashMap<FlatSigId, String>,
+    in_scope_wires: &HashSet<FlatSigId>,
+    sblk_prefix: &str,
+    has_cur_nxt: bool,
+) -> Result<(), SimError> {
+    for op in ops {
+        match op {
+            SeqChunkOp::Range { start, end } => {
+                em.emit_stmts_with_seq_opt(
+                    &stmts[*start..*end],
+                    wire_defs,
+                    read_scope,
+                    dst_map,
+                    in_scope_wires,
+                )?;
+            }
+            SeqChunkOp::CallOutlined {
+                stmt_idx,
+                outlined_idx,
+            } => {
+                let Stmt::If { cond, .. } = &stmts[*stmt_idx] else {
+                    unreachable!();
+                };
+                let c_bool = em.emit_cond_bool(cond, read_scope)?;
+                if has_cur_nxt {
+                    em.line(&format!(
+                        "if ({c_bool}) {sblk_prefix}_{outlined_idx}(_f, _cur, _nxt);"
+                    ));
+                } else {
+                    em.line(&format!("if ({c_bool}) {sblk_prefix}_{outlined_idx}(_f);"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_seq_external_reads_complete(
+    shared: &EmitShared<'_>,
+    stmts: &[Stmt],
+    wire_defs: &WireDefs<'_>,
+    available_wires: &HashSet<FlatSigId>,
+    out: &mut HashSet<FlatSigId>,
+) {
+    let mut seq_reads = HashSet::new();
+    collect_seq_emitted_reads(
+        stmts,
+        wire_defs,
+        &shared.guaranteed_onehot,
+        shared.flat,
+        available_wires,
+        &mut seq_reads,
+    );
+    let mut raw_ws = HashSet::new();
+    let mut raw_rs = HashSet::new();
+    collect_stmt_sig_io(stmts, &mut raw_ws, &mut raw_rs);
+    seq_reads.extend(raw_rs);
+
+    let sub = CppEmitter::sub(shared, 0);
+    let closure = sub.collect_wire_def_closure(&seq_reads, wire_defs);
+    for s in seq_reads.into_iter().chain(closure) {
+        if available_wires.contains(&s) {
+            out.insert(s);
+        }
+    }
+}
+
+fn collect_gated_external_reads_complete(
+    shared: &EmitShared<'_>,
+    dom: &ClockDomainAnalysis,
+    steady_plan: &DomainSteadyPlan,
+    grp: &GatedGroupPlan,
+    part_id: Option<usize>,
+    available_outputs: &HashSet<FlatSigId>,
+    base_overrides: &HashMap<FlatSigId, String>,
+) -> HashSet<FlatSigId> {
+    let mut c_k_written = HashSet::new();
+    for &cnode in &grp.comb_nodes {
+        let mut ws = Vec::new();
+        collect_comb_node_written_sigs(cnode, shared.flat, &mut ws);
+        c_k_written.extend(ws);
+    }
+
+    let mut external_uses: HashSet<FlatSigId> = HashSet::new();
+    for &cnode in &grp.comb_nodes {
+        if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
+            for &g in gs {
+                if g != grp.root_en {
+                    external_uses.insert(g);
+                }
+            }
+        }
+    }
+    for &mi in &grp.memories {
+        let ram = &shared.flat.memories[mi];
+        if let Some(en) = ram.enable
+            && en != grp.root_en
+        {
+            external_uses.insert(en);
+        }
+        if ram.synchronous {
+            external_uses.insert(ram.raddr);
+        }
+        external_uses.extend([ram.waddr, ram.wdata, ram.wmask]);
+    }
+    for &ii in &grp.island_indices {
+        let isl = &dom.fused_islands[ii];
+        external_uses.extend(isl.input_signals.iter().copied());
+        if let Some(gate) = &isl.gate {
+            collect_expr_sigs(gate, &mut external_uses);
+        }
+    }
+    external_uses.extend(grp.wire_defs_sigs.iter().copied());
+
+    let mut avail_w = if part_id.is_some() {
+        HashSet::new()
+    } else {
+        shared.cached_state_wire_set.clone()
+    };
+    avail_w.extend(c_k_written.iter().copied());
+    for &sig in base_overrides.keys() {
+        if shared.flat.signal(sig).kind == SignalKind::Wire {
+            avail_w.insert(sig);
+        }
+    }
+    let mut wire_def_avail = avail_w.clone();
+    let mut wire_def_avail_outputs = available_outputs.clone();
+    if part_id.is_none() {
+        wire_def_avail.extend(shared.cached_state_wire_set.iter().copied());
+        wire_def_avail_outputs.extend(shared.cached_state_output_set.iter().copied());
+    }
+    for &cnode in &steady_plan.base_pre_nodes {
+        let mut ws = Vec::new();
+        collect_comb_node_written_sigs(cnode, shared.flat, &mut ws);
+        for sig in ws {
+            match shared.flat.signal(sig).kind {
+                SignalKind::Wire => {
+                    wire_def_avail.insert(sig);
+                }
+                SignalKind::PortOutput => {
+                    wire_def_avail_outputs.insert(sig);
+                }
+                SignalKind::PortInput | SignalKind::Reg => {}
+            }
+        }
+    }
+    for &sig in &c_k_written {
+        if shared.flat.signal(sig).kind == SignalKind::PortOutput {
+            wire_def_avail_outputs.insert(sig);
+        }
+    }
+    wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
+    let mut wire_defs = collect_safe_wire_defs(
+        shared.flat,
+        &grp.unshadowed_regs,
+        &wire_def_avail,
+        &wire_def_avail_outputs,
+    );
+    wire_defs.retain(|_, rhs| {
+        let mut rs = HashSet::new();
+        collect_expr_sigs(rhs, &mut rs);
+        rs.into_iter().all(|r| {
+            shared.flat.signal(r).kind != SignalKind::PortInput || base_overrides.contains_key(&r)
+        })
+    });
+    collect_seq_external_reads_complete(
+        shared,
+        &grp.seq_stmts,
+        &wire_defs,
+        &avail_w,
+        &mut external_uses,
+    );
+    external_uses
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_helper_comb_jobs<'a>(
+    shared: &'a EmitShared<'a>,
+    cls: &str,
+    header_decls: &mut CppEmitter<'a>,
+    jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+    next_id: &mut usize,
+    comb_plan: &Arc<CombFramePlan>,
+    frame_name: String,
+    tag: String,
+    part_mode: PartitionEmitMode,
+    affinity: Option<String>,
+) {
+    let has_cur_nxt = matches!(part_mode, PartitionEmitMode::ParallelStep { .. });
+    let part_params = if has_cur_nxt {
+        ", uint32_t _cur, uint32_t _nxt"
+    } else {
+        ""
+    };
+    for u in &comb_plan.units {
+        if let CombSpanUnit::GuardSpan {
+            start,
+            end,
+            outlined_idx: Some(g_idx),
+            ..
+        } = u
+        {
+            let fn_name = format!("{tag}_gblk_{g_idx}");
+            header_decls.line(&format!(
+                "[[gnu::noinline]] void {fn_name}({frame_name}& _f{part_params}) noexcept;"
+            ));
+            let sid = *next_id;
+            *next_id += 1;
+            let fn_n = fn_name.clone();
+            let frm = frame_name.clone();
+            let aff = affinity.clone();
+            let range = *start..*end;
+            let cls_s = cls.to_string();
+            let cp = Arc::clone(comb_plan);
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.part_ctx = part_mode;
+                sub.line(&format!(
+                    "void {cls_s}::{fn_n}({frm}& _f{part_params}) noexcept {{"
+                ));
+                sub.indent += 1;
+                if has_cur_nxt {
+                    sub.line("(void)_cur; (void)_nxt;");
+                }
+                emit_comb_unit_range(&mut sub, &cp, range, true)?;
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: aff,
+                })
+            }));
+        }
+    }
+
+    let need_chunks = comb_plan.chunks.len() > 1
+        || (comb_plan.chunks.len() == 1 && comb_plan.total_lines > SINGLE_CHUNK_INLINE_MAX_LINES);
+    if need_chunks {
+        for (c_idx, chunk_unit_ids) in comb_plan.chunks.iter().enumerate() {
+            let fn_name = format!("{tag}_comb_{c_idx}");
+            header_decls.line(&format!(
+                "void {fn_name}({frame_name}& _f{part_params}) noexcept;"
+            ));
+            let sid = *next_id;
+            *next_id += 1;
+            let fn_n = fn_name.clone();
+            let frm = frame_name.clone();
+            let gblk_pfx = format!("{tag}_gblk");
+            let uids = chunk_unit_ids.clone();
+            let aff = affinity.clone();
+            let cls_s = cls.to_string();
+            let cp = Arc::clone(comb_plan);
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.part_ctx = part_mode;
+                sub.line(&format!(
+                    "void {cls_s}::{fn_n}({frm}& _f{part_params}) noexcept {{"
+                ));
+                sub.indent += 1;
+                if has_cur_nxt {
+                    sub.line("(void)_cur; (void)_nxt;");
+                }
+                emit_comb_chunk_units(&mut sub, &cp, &uids, &gblk_pfx, has_cur_nxt)?;
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: aff,
+                })
+            }));
+        }
+    }
+}
+
+fn emit_comb_driver_calls(
+    sub: &mut CppEmitter<'_>,
+    comb_plan: &CombFramePlan,
+    tag: &str,
+    has_cur_nxt: bool,
+) -> Result<(), SimError> {
+    let need_chunks = comb_plan.chunks.len() > 1
+        || (comb_plan.chunks.len() == 1 && comb_plan.total_lines > SINGLE_CHUNK_INLINE_MAX_LINES);
+    if need_chunks {
+        for c_idx in 0..comb_plan.chunks.len() {
+            if has_cur_nxt {
+                sub.line(&format!("{tag}_comb_{c_idx}(_f, _cur, _nxt);"));
+            } else {
+                sub.line(&format!("{tag}_comb_{c_idx}(_f);"));
+            }
+        }
+    } else {
+        let all_uids: Vec<usize> = (0..comb_plan.units.len()).collect();
+        let gblk_pfx = format!("{tag}_gblk");
+        emit_comb_chunk_units(sub, comb_plan, &all_uids, &gblk_pfx, has_cur_nxt)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// SplitEmitter Orchestration
+// ============================================================================
+
+struct SplitEmitter<'a> {
+    shared: &'a EmitShared<'a>,
+}
+
+impl<'a> SplitEmitter<'a> {
+    fn emit_all(&self, options: &SplitSimOptions) -> Result<(String, Vec<SplitUnit>), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let analyzed = shared.analyzed;
+        let cls = &shared.class_name;
+        let cg_threads = resolve_codegen_threads(shared.options.codegen_threads);
+
+        let base_em = CppEmitter::new(shared);
+        let all_islands = base_em.sorted_islands();
+        let domains = analyzed.domains.clone();
+        let steady_plans: Vec<DomainSteadyPlan> =
+            run_parallel(domains.iter().collect(), cg_threads, |dom| {
+                let sub = CppEmitter::sub(shared, 0);
+                Ok(sub.plan_domain_steady_state(dom))
+            })?;
+        let shared_c_guards = base_em.compute_eval_state_cached_guards(&domains, &steady_plans);
+
+        let mut header = CppEmitter::sub(shared, 0);
+        header.emit_cpu_preamble();
+        header.blank();
+        header.emit_class_header_open();
+
+        // Constructor + destructor / MT API
+        header.line(&format!("{cls}() noexcept;"));
+        header.emit_cpu_dtor_and_mt_api();
+        header.blank();
+
+        let mut jobs: Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + '_>> =
+            Vec::new();
+        let mut next_id = 0usize;
+
+        let mut priv_frames = CppEmitter::sub(shared, 1);
+        let mut priv_decls = CppEmitter::sub(shared, 1);
+
+        // 1. Pipeline islands (`eval_pipe_*`, `init_pipe_*`)
+        for &isl in &all_islands {
+            let dom_idx = domains
+                .iter()
+                .position(|d| d.clock == isl.clock)
+                .unwrap_or(0);
+            let is_open_loop_vec = matches!(
+                domains[dom_idx].batch_strategy,
+                BatchStrategy::OpenLoopVectorized { island_id, .. } if island_id == isl.id
+            );
+            let pipe_lines = est_eval_pipe_lines(isl, flat);
+            let param_str = header.eval_pipe_param_list(isl);
+            if pipe_lines <= EVAL_PIPE_INLINE_MAX_LINES {
+                header.emit_eval_pipe(isl)?;
+                header.blank();
+            } else {
+                let raw_name = if isl.invalid_guard.is_some() {
+                    format!("eval_pipe_{}_raw", isl.id)
+                } else {
+                    format!("eval_pipe_{}", isl.id)
+                };
+                header.line(&format!(
+                    "PipeOut_{} {raw_name}({param_str}) const noexcept;",
+                    isl.id
+                ));
+                if let Some(ref guard) = isl.invalid_guard {
+                    header.blank();
+                    header.emit_eval_pipe_invalid_guard_header(isl, guard, &param_str);
+                }
+                header.blank();
+
+                let sid = next_id;
+                next_id += 1;
+                let cls_s = cls.clone();
+                let aff = if is_open_loop_vec {
+                    Some(format!("pipe_batch_{dom_idx}"))
+                } else {
+                    None
+                };
+                jobs.push(Box::new(move || {
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    let raw_n = if isl.invalid_guard.is_some() {
+                        format!("eval_pipe_{}_raw", isl.id)
+                    } else {
+                        format!("eval_pipe_{}", isl.id)
+                    };
+                    let ps = sub.eval_pipe_param_list(isl);
+                    sub.line(&format!(
+                        "{cls_s}::PipeOut_{} {cls_s}::{raw_n}({ps}) const noexcept {{",
+                        isl.id
+                    ));
+                    sub.indent += 1;
+                    sub.emit_eval_pipe_body(isl)?;
+                    sub.indent -= 1;
+                    sub.line("}");
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid,
+                        code: sub.out,
+                        lines,
+                        affinity: aff,
+                    })
+                }));
+            }
+
+            header.line(&format!("void init_pipe_{}(bool from_reset) noexcept;", isl.id));
+            let sid = next_id;
+            next_id += 1;
+            let cls_s = cls.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!(
+                    "void {cls_s}::init_pipe_{}(bool from_reset) noexcept {{",
+                    isl.id
+                ));
+                sub.indent += 1;
+                sub.emit_init_pipe_body(isl)?;
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        // Open-loop materialize_out helper kept inline in header for SIMD vectorization.
+        for dom in &domains {
+            if let BatchStrategy::OpenLoopVectorized { island_id, .. } = dom.batch_strategy {
+                let isl = shared.islands[&island_id];
+                header.emit_pipe_out_to_outputs_helper(isl, dom)?;
+                header.blank();
+            }
+        }
+
+        // 2. Constructor
+        {
+            let sid = next_id;
+            next_id += 1;
+            let cls_s = cls.clone();
+            let islands_clone = all_islands.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!("{cls_s}::{cls_s}() noexcept {{"));
+                sub.indent += 1;
+                sub.emit_cpu_ctor_body(&islands_clone);
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        // 3. `eval_state_comb()` and `eval_comb()`
+        if shared.use_state_cache {
+            header.line("void eval_state_comb() noexcept;");
+            self.schedule_eval_state_comb(
+                shared_c_guards,
+                &mut priv_frames,
+                &mut priv_decls,
+                &mut jobs,
+                &mut next_id,
+            )?;
+        }
+
+        if shared.use_state_cache && analyzed.input_output_comb_nodes.is_empty() {
+            header.line("inline void eval_comb() noexcept {}");
+        } else {
+            header.line("void eval_comb() noexcept;");
+            self.schedule_eval_comb(&mut priv_frames, &mut priv_decls, &mut jobs, &mut next_id)?;
+        }
+        header.blank();
+
+        // 4. Per-clock stepping, reset, batch, and RepCut methods
+        let steady_plans_shared: Vec<Arc<DomainSteadyPlan>> =
+            steady_plans.into_iter().map(Arc::new).collect();
+        for (dom_idx, (dom, steady_plan)) in
+            domains.iter().zip(steady_plans_shared.iter()).enumerate()
+        {
+            let dom_arc = Arc::new(dom.clone());
+            let clk = &flat.clocks[dom.clock.0 as usize];
+            if shared
+                .active_partition_plan
+                .is_some_and(|pp| pp.clock == dom.clock)
+            {
+                self.schedule_partitioned_clock(
+                    dom_idx,
+                    clk,
+                    &dom_arc,
+                    &mut header,
+                    &mut priv_frames,
+                    &mut priv_decls,
+                    &mut jobs,
+                    &mut next_id,
+                )?;
+            } else {
+                self.schedule_standard_clock(
+                    dom_idx,
+                    clk,
+                    &dom_arc,
+                    steady_plan,
+                    &mut header,
+                    &mut priv_frames,
+                    &mut priv_decls,
+                    &mut jobs,
+                    &mut next_id,
+                )?;
+            }
+        }
+
+        // 5. Multi-clock independent parallel methods
+        if base_em.is_mt() && shared.clock_indep.all_independent {
+            let step_params: Vec<String> = flat
+                .clocks
+                .iter()
+                .map(|c| format!("uint64_t n_{}", cpp_ident(&c.name)))
+                .collect();
+            header.line(&format!(
+                "void step_domains_parallel({}) noexcept;",
+                step_params.join(", ")
+            ));
+
+            let n_clk = domains.len();
+            let all_soa_ready = shared.clock_indep.all_inputs_exclusive
+                && shared.clock_indep.all_outputs_exclusive
+                && (0..n_clk).all(|di| mt::domain_has_soa_batch(di, analyzed, shared.clock_indep));
+            if all_soa_ready {
+                let mut all_params = Vec::new();
+                for (di, dom) in domains.iter().enumerate() {
+                    let cname = cpp_ident(&flat.clocks[dom.clock.0 as usize].name);
+                    match dom.batch_strategy {
+                        BatchStrategy::OpenLoopVectorized { island_id, .. } => {
+                            let isl = shared.islands[&island_id];
+                            for &s in &isl.input_signals {
+                                let fs = flat.signal(s);
+                                all_params.push(format!(
+                                    "const {}* __restrict__ in_{}",
+                                    cpp_type(fs.width),
+                                    cpp_ident(&fs.name)
+                                ));
+                            }
+                            for &s in &dom.domain_output_ports {
+                                let fs = flat.signal(s);
+                                all_params.push(format!(
+                                    "{}* __restrict__ out_{}",
+                                    cpp_type(fs.width),
+                                    cpp_ident(&fs.name)
+                                ));
+                            }
+                            all_params.push(format!("size_t n_{cname}"));
+                        }
+                        BatchStrategy::ClosedLoopSuperStep { .. } | BatchStrategy::StandardLoop => {
+                            for &s in &shared.clock_indep.domain_input_ports[di] {
+                                let fs = flat.signal(s);
+                                all_params.push(format!(
+                                    "const {}* __restrict__ in_{}",
+                                    cpp_type(fs.width),
+                                    cpp_ident(&fs.name)
+                                ));
+                            }
+                            for &s in &shared.clock_indep.domain_output_ports[di] {
+                                let fs = flat.signal(s);
+                                all_params.push(format!(
+                                    "{}* __restrict__ out_{}",
+                                    cpp_type(fs.width),
+                                    cpp_ident(&fs.name)
+                                ));
+                            }
+                            all_params.push(format!("size_t n_{cname}"));
+                        }
+                    }
+                }
+                header.line(&format!(
+                    "void step_batch_domains_soa({}) noexcept;",
+                    all_params.join(", ")
+                ));
+            }
+            header.blank();
+
+            let sid = next_id;
+            next_id += 1;
+            let cls_s = cls.clone();
+            let domains_c = domains.clone();
+            jobs.push(Box::new(move || {
+                let mut raw = CppEmitter::sub(shared, 0);
+                raw.emit_multi_clock_parallel_methods(&domains_c)?;
+                let qualified = qualify_member_definitions(&raw.out, &cls_s);
+                let lines = qualified.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: qualified,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        // 6. Single-clock inline convenience aliases
+        header.emit_single_clock_convenience_aliases();
+
+        // 7. Waveform tracing & state snapshot API
+        if shared.options.enable_trace {
+            header.emit_trace_header_decls(&domains)?;
+            header.blank();
+            let trace_defs = base_em.emit_trace_out_of_line_defs(&domains)?;
+            for (_name, code) in trace_defs {
+                let sid = next_id;
+                next_id += 1;
+                let lines = code.lines().count();
+                jobs.push(Box::new(move || {
+                    Ok(SplitMethod {
+                        stable_id: sid,
+                        code,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+            }
+        }
+
+        // 8. Private section: Frame structs first, then helper declarations, then state fields.
+        header.indent -= 1;
+        header.line("private:");
+        header.indent += 1;
+        header.out.push_str(&priv_frames.out);
+        header.out.push_str(&priv_decls.out);
+        if !priv_frames.out.is_empty() || !priv_decls.out.is_empty() {
+            header.blank();
+        }
+        header.emit_private_state_fields(&domains);
+
+        header.indent -= 1;
+        header.line("};");
+
+        if base_em.is_mt() && !shared.options.enable_trace {
+            header.blank();
+            let fused_run = base_em.fused_run_eligible();
+            mt::emit_cpu_swarm_class(&mut header.out, cls, flat, analyzed, fused_run);
+        }
+
+        let methods = run_parallel(jobs, cg_threads, |job| job())?;
+        let units = pack_methods_lpt(
+            methods,
+            options.max_units,
+            &options.header_name,
+            &options.unit_stem,
+        );
+
+        Ok((header.out, units))
+    }
+
+    fn schedule_eval_state_comb(
+        &self,
+        cached_wire_guards: Option<HashMap<FlatSigId, HashSet<FlatSigId>>>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let cls = &shared.class_name;
+        let nodes = &shared.analyzed.state_output_comb_nodes;
+        let est_lines: usize = nodes
+            .iter()
+            .map(|&n| est_comb_node_lines(n, flat))
+            .sum::<usize>()
+            + 8;
+
+        if est_lines <= FRAME_METHOD_THRESHOLD_LINES {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!("void {cls_s}::eval_state_comb() noexcept {{"));
+                sub.indent += 1;
+                sub.emit_eval_state_comb_body(false, cached_wire_guards.as_ref())?;
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+            return Ok(());
+        }
+
+        let nodes_vec = nodes.clone();
+        let mut external_live: HashSet<FlatSigId> = shared.cached_state_wire_set.clone();
+        for p in &shared.data_outputs {
+            external_live.insert(p.signal);
+        }
+        let sparse_loops = find_sparse_comb_loops(&nodes_vec, &external_live, flat);
+        let mut all_absorbed: HashSet<CombNode> = HashSet::new();
+        for lp in &sparse_loops {
+            all_absorbed.extend(lp.absorbed_nodes.iter().copied());
+        }
+        let remaining_nodes: Vec<CombNode> = nodes_vec
+            .iter()
+            .copied()
+            .filter(|n| !all_absorbed.contains(n))
+            .collect();
+
+        let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
+        let mut extra_guarded_reads: Vec<(FlatSigId, HashSet<FlatSigId>)> = Vec::new();
+        for p in &shared.data_outputs {
+            unconditional_reads.insert(p.signal);
+        }
+        let mut sparse_target_sigs: HashSet<FlatSigId> = HashSet::new();
+        for lp in &sparse_loops {
+            for t in &lp.targets {
+                sparse_target_sigs.insert(t.dst_sig);
+            }
+            unconditional_reads.insert(lp.mask_sig);
+            for &(ms, _, _) in &lp.extra_pos_masks {
+                unconditional_reads.insert(ms);
+            }
+            for &(ms, _, _) in &lp.neg_masks {
+                unconditional_reads.insert(ms);
+            }
+            let mut lp_pos = HashSet::new();
+            lp_pos.insert(lp.mask_sig);
+            for &(ms, _, _) in &lp.extra_pos_masks {
+                lp_pos.insert(ms);
+            }
+            for ig in &lp.inv_guards {
+                collect_expr_sigs(ig, &mut unconditional_reads);
+                collect_positive_guard_sigs(ig, &mut lp_pos);
+            }
+            let mut body_reads = HashSet::new();
+            for csg in &lp.common_slot_guards {
+                collect_comb_idx_expr_sigs(csg, &mut body_reads);
+            }
+            for t in &lp.targets {
+                for ec in &t.extra_conds {
+                    collect_comb_idx_expr_sigs(ec, &mut body_reads);
+                }
+            }
+            for r in body_reads {
+                extra_guarded_reads.push((r, lp_pos.clone()));
+            }
+        }
+        for &sig in &shared.cached_state_wire_set {
+            if let Some(gs) = cached_wire_guards.as_ref().and_then(|m| m.get(&sig))
+                && !gs.is_empty()
+            {
+                extra_guarded_reads.push((sig, gs.clone()));
+            } else {
+                unconditional_reads.insert(sig);
+            }
+        }
+
+        let empty_wire_defs: WireDefs<'_> = HashMap::new();
+        let empty_set: HashSet<FlatSigId> = HashSet::new();
+        let non_scalar_regs: HashSet<FlatSigId> = shared.unpacked_arrays.keys().copied().collect();
+        let guard_plan = plan_pre_seq_guards(
+            &remaining_nodes,
+            &[],
+            &empty_wire_defs,
+            &shared.guaranteed_onehot,
+            &unconditional_reads,
+            &extra_guarded_reads,
+            &empty_set,
+            &empty_set,
+            &non_scalar_regs,
+            flat,
+        );
+
+        let live_set: HashSet<CombNode> = remaining_nodes
+            .into_iter()
+            .filter(|cnode| {
+                let mut ws = Vec::new();
+                collect_comb_node_written_sigs(*cnode, flat, &mut ws);
+                ws.is_empty()
+                    || ws.iter().any(|s| {
+                        !guard_plan.dead_sigs.contains(s)
+                            || external_live.contains(s)
+                            || unconditional_reads.contains(s)
+                    })
+            })
+            .collect();
+
+        let mut loops_at: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (li, lp) in sparse_loops.iter().enumerate() {
+            loops_at.entry(lp.emit_at_index).or_default().push(li);
+        }
+        let mut items: Vec<FrameCombItem> = Vec::with_capacity(live_set.len() + sparse_loops.len());
+        let mut sched_storage: Vec<(HashSet<FlatSigId>, Vec<FlatSigId>, &[FlatSigId])> =
+            Vec::with_capacity(live_set.len() + sparse_loops.len());
+        for (pos, &cnode) in nodes_vec.iter().enumerate() {
+            if live_set.contains(&cnode) {
+                let mut reads = HashSet::new();
+                collect_comb_node_read_sigs(cnode, flat, &mut reads);
+                let mut writes = Vec::new();
+                collect_comb_node_written(cnode, flat, &mut writes);
+                let guards = guard_plan
+                    .node_guards
+                    .get(&cnode)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                items.push(FrameCombItem::Node(cnode));
+                sched_storage.push((reads, writes, guards));
+            }
+            if let Some(lis) = loops_at.get(&pos) {
+                for &li in lis {
+                    let lp = &sparse_loops[li];
+                    let writes: Vec<FlatSigId> = lp.targets.iter().map(|t| t.dst_sig).collect();
+                    items.push(FrameCombItem::SparseLoop(li));
+                    sched_storage.push((lp.reads.clone(), writes, &[]));
+                }
+            }
+        }
+        let sched_refs: Vec<SchedItem<'_>> = sched_storage
+            .iter()
+            .map(|(reads, writes, guards)| SchedItem {
+                reads: reads.clone(),
+                writes: writes.clone(),
+                guards,
+            })
+            .collect();
+        let scheduled_order = schedule_items_by_guard(&sched_refs);
+        let scheduled_items: Vec<FrameCombItem> =
+            scheduled_order.iter().map(|&i| items[i]).collect();
+
+        let mut ext_uses = external_live;
+        ext_uses.extend(unconditional_reads.iter().copied());
+        ext_uses.extend(sparse_target_sigs.iter().copied());
+        for lp in &sparse_loops {
+            ext_uses.extend(lp.reads.iter().copied());
+        }
+        for gs in guard_plan.node_guards.values() {
+            ext_uses.extend(gs.iter().copied());
+        }
+
+        let sub_em = CppEmitter::sub(shared, 0);
+        let mut all_written_sigs: Vec<FlatSigId> = Vec::new();
+        for &it in &scheduled_items {
+            match it {
+                FrameCombItem::Node(n) => {
+                    collect_comb_node_written_sigs(n, flat, &mut all_written_sigs);
+                }
+                FrameCombItem::SparseLoop(li) => {
+                    for t in &sparse_loops[li].targets {
+                        all_written_sigs.push(t.dst_sig);
+                    }
+                }
+            }
+        }
+        all_written_sigs.sort();
+        all_written_sigs.dedup();
+        let mut preset_dsts: HashMap<FlatSigId, String> = HashMap::new();
+        let mut base_overrides: HashMap<FlatSigId, String> = HashMap::new();
+        let mut preset_z: Vec<String> = Vec::new();
+        for &sig in &all_written_sigs {
+            let fs = flat.signal(sig);
+            if fs.width == 0 {
+                continue;
+            }
+            if fs.kind == SignalKind::PortOutput {
+                let ident = sub_em.port_output_expr(sig);
+                preset_dsts.insert(sig, ident.clone());
+                preset_z.push(format!("{ident} = {{}};"));
+            } else if shared.cached_state_wire_set.contains(&sig) {
+                let cname = format!("c_{}", shared.sig_names[sig.0 as usize]);
+                preset_dsts.insert(sig, cname.clone());
+                base_overrides.insert(sig, cname.clone());
+                preset_z.push(format!("{cname} = {{}};"));
+            }
+        }
+
+        let comb_plan = Arc::new(plan_comb_frame(
+            shared,
+            scheduled_items,
+            &guard_plan.node_guards,
+            sparse_loops,
+            &ext_uses,
+            &base_overrides,
+            &preset_dsts,
+            &preset_z,
+            true,
+            &[],
+        ));
+
+        let frame_name = "_EvalStateCombFrame".to_string();
+        emit_frame_struct(priv_frames, &frame_name, &comb_plan.frame_fields);
+        emit_helper_comb_jobs(
+            shared,
+            cls,
+            priv_decls,
+            jobs,
+            next_id,
+            &comb_plan,
+            frame_name.clone(),
+            "_esc".to_string(),
+            PartitionEmitMode::None,
+            None,
+        );
+
+        let sid = *next_id;
+        *next_id += 1;
+        let cls_s = cls.clone();
+        jobs.push(Box::new(move || {
+            let mut sub = CppEmitter::sub(shared, 0);
+            sub.line(&format!("void {cls_s}::eval_state_comb() noexcept {{"));
+            sub.indent += 1;
+            sub.line(&format!("{frame_name} _f;"));
+            if comb_plan.frame_fields.is_empty() {
+                sub.line("(void)_f;");
+            }
+            for z in &comb_plan.zero_inits {
+                sub.line(z);
+            }
+            emit_comb_driver_calls(&mut sub, &comb_plan, "_esc", false)?;
+            sub.indent -= 1;
+            sub.line("}");
+            let lines = sub.out.lines().count();
+            Ok(SplitMethod {
+                stable_id: sid,
+                code: sub.out,
+                lines,
+                affinity: None,
+            })
+        }));
+
+        Ok(())
+    }
+
+    fn schedule_eval_comb(
+        &self,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let analyzed = shared.analyzed;
+        let cls = &shared.class_name;
+
+        let nodes: Vec<CombNode> = if shared.options.enable_trace {
+            let mut owned = HashSet::new();
+            for dom in &analyzed.domains {
+                for isl in &dom.fused_islands {
+                    owned.extend(isl.owned_comb_nodes.iter().copied());
+                }
+            }
+            analyzed
+                .comb_topo
+                .iter()
+                .copied()
+                .filter(|n| !owned.contains(n))
+                .collect()
+        } else if shared.use_state_cache {
+            analyzed.input_output_comb_nodes.clone()
+        } else {
+            analyzed.output_comb_nodes.clone()
+        };
+
+        let est_lines: usize = nodes
+            .iter()
+            .map(|&n| est_comb_node_lines(n, flat))
+            .sum::<usize>()
+            + 8;
+
+        if est_lines <= FRAME_METHOD_THRESHOLD_LINES {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let is_part = shared.active_partition_plan.is_some();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                if is_part {
+                    sub.part_ctx = PartitionEmitMode::Serial;
+                }
+                sub.line(&format!("void {cls_s}::eval_comb() noexcept {{"));
+                sub.indent += 1;
+                sub.emit_comb_nodes_into_outputs(&nodes, shared.options.enable_trace)?;
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+            return Ok(());
+        }
+
+        let sub_em = CppEmitter::sub(shared, 0);
+        let mut all_written: Vec<FlatSigId> = Vec::new();
+        for &cnode in &nodes {
+            collect_comb_node_written_sigs(cnode, flat, &mut all_written);
+        }
+        all_written.sort();
+        all_written.dedup();
+        let mut preset_dsts: HashMap<FlatSigId, String> = HashMap::new();
+        let mut preset_z: Vec<String> = Vec::new();
+        let mut traced_wire_sigs: Vec<FlatSigId> = Vec::new();
+        let mut ext_uses: HashSet<FlatSigId> = HashSet::new();
+        for &sig in &all_written {
+            let fs = flat.signal(sig);
+            if fs.kind == SignalKind::PortOutput {
+                let dst = sub_em.port_output_expr(sig);
+                preset_dsts.insert(sig, dst.clone());
+                preset_z.push(format!("{dst} = {{}};"));
+            } else {
+                ext_uses.insert(sig);
+                if shared.options.enable_trace && shared.traced_wires.contains(&sig) {
+                    traced_wire_sigs.push(sig);
+                }
+            }
+        }
+
+        let scheduled_items: Vec<FrameCombItem> =
+            nodes.iter().copied().map(FrameCombItem::Node).collect();
+        let comb_plan = Arc::new(plan_comb_frame(
+            shared,
+            scheduled_items,
+            &HashMap::new(),
+            Vec::new(),
+            &ext_uses,
+            &HashMap::new(),
+            &preset_dsts,
+            &preset_z,
+            false,
+            &[],
+        ));
+        let frame_name = "_EvalCombFrame".to_string();
+        emit_frame_struct(priv_frames, &frame_name, &comb_plan.frame_fields);
+        let eval_comb_part_mode = if shared.active_partition_plan.is_some() {
+            PartitionEmitMode::Serial
+        } else {
+            PartitionEmitMode::None
+        };
+        emit_helper_comb_jobs(
+            shared,
+            cls,
+            priv_decls,
+            jobs,
+            next_id,
+            &comb_plan,
+            frame_name.clone(),
+            "_ec".to_string(),
+            eval_comb_part_mode,
+            None,
+        );
+
+        let sid = *next_id;
+        *next_id += 1;
+        let cls_s = cls.clone();
+        let is_part = shared.active_partition_plan.is_some();
+        jobs.push(Box::new(move || {
+            let mut sub = CppEmitter::sub(shared, 0);
+            if is_part {
+                sub.part_ctx = PartitionEmitMode::Serial;
+            }
+            sub.line(&format!("void {cls_s}::eval_comb() noexcept {{"));
+            sub.indent += 1;
+            sub.line(&format!("{frame_name} _f;"));
+            if comb_plan.frame_fields.is_empty() {
+                sub.line("(void)_f;");
+            }
+            for z in &comb_plan.zero_inits {
+                sub.line(z);
+            }
+            emit_comb_driver_calls(&mut sub, &comb_plan, "_ec", false)?;
+            for sig in traced_wire_sigs {
+                if comb_plan.frame_wires.contains(&sig) {
+                    let sname = &shared.sig_names[sig.0 as usize];
+                    sub.line(&format!("tw_{sname} = _f.w_{sname};"));
+                }
+            }
+            sub.indent -= 1;
+            sub.line("}");
+            sub.part_ctx = PartitionEmitMode::None;
+            let lines = sub.out.lines().count();
+            Ok(SplitMethod {
+                stable_id: sid,
+                code: sub.out,
+                lines,
+                affinity: None,
+            })
+        }));
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_standard_clock(
+        &self,
+        dom_idx: usize,
+        clk: &FlatClock,
+        dom: &Arc<ClockDomainAnalysis>,
+        steady_plan: &Arc<DomainSteadyPlan>,
+        header: &mut CppEmitter<'a>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let cls = &shared.class_name;
+        let cname = cpp_ident(&clk.name);
+        let is_mt_indep = header.is_mt() && shared.clock_indep.all_independent;
+
+        for (g_idx, _) in steady_plan.groups.iter().enumerate() {
+            if steady_plan.groups[g_idx].should_outline() {
+                self.schedule_outlined_gated_group(
+                    &cname,
+                    g_idx,
+                    dom,
+                    steady_plan,
+                    None,
+                    priv_frames,
+                    priv_decls,
+                    jobs,
+                    next_id,
+                )?;
+            }
+        }
+
+        header.line(&format!("void step_{cname}() noexcept;"));
+        if is_mt_indep {
+            header.line(&format!("void eval_domain_comb_{cname}() noexcept;"));
+            header.line(&format!("void step_domain_{cname}() noexcept;"));
+            priv_decls.line(&format!("void step_steady_{cname}() noexcept;"));
+
+            self.schedule_steady_plan_method(
+                &cname,
+                format!("step_steady_{cname}"),
+                format!("_St_{cname}Frame"),
+                format!("_st_{cname}"),
+                dom,
+                steady_plan,
+                None,
+                false,
+                None,
+                priv_frames,
+                priv_decls,
+                jobs,
+                next_id,
+            )?;
+
+            let sid1 = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let cn = cname.clone();
+            let trace_en = shared.options.enable_trace;
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!("void {cls_s}::step_{cn}() noexcept {{"));
+                sub.indent += 1;
+                sub.line(&format!("step_steady_{cn}();"));
+                sub.emit_call_post_state_comb();
+                if trace_en {
+                    sub.line(&format!(
+                        "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cn}\", false);"
+                    ));
+                }
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid1,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+
+            let sid2 = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let cn = cname.clone();
+            jobs.push(Box::new(move || {
+                let dom_nodes = shared.clock_indep.domain_output_comb_nodes[dom_idx].clone();
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!("void {cls_s}::eval_domain_comb_{cn}() noexcept {{"));
+                sub.indent += 1;
+                sub.emit_comb_nodes_into_outputs(&dom_nodes, false)?;
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid2,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+
+            let sid3 = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let cn = cname.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!("void {cls_s}::step_domain_{cn}() noexcept {{"));
+                sub.indent += 1;
+                sub.line(&format!("step_steady_{cn}();"));
+                sub.line(&format!("eval_domain_comb_{cn}();"));
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid3,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        } else {
+            self.schedule_steady_plan_method(
+                &cname,
+                format!("step_{cname}"),
+                format!("_Step_{cname}Frame"),
+                format!("_sc_{cname}"),
+                dom,
+                steady_plan,
+                None,
+                true,
+                shared.options.enable_trace.then_some(cname.as_str()),
+                priv_frames,
+                priv_decls,
+                jobs,
+                next_id,
+            )?;
+        }
+
+        if header.fused_run_eligible() {
+            self.emit_thin_run_template(header, &cname);
+        }
+
+        self.schedule_reset_and_batch(
+            dom_idx,
+            clk,
+            dom,
+            header,
+            priv_frames,
+            priv_decls,
+            jobs,
+            next_id,
+        )?;
+        Ok(())
+    }
+
+    fn emit_thin_run_template(&self, header: &mut CppEmitter<'a>, cname: &str) {
+        let outs: Vec<String> = self
+            .shared
+            .data_outputs
+            .iter()
+            .map(|p| cpp_ident(&p.name))
+            .collect();
+        let ins: Vec<String> = self
+            .shared
+            .data_inputs
+            .iter()
+            .map(|p| cpp_ident(&p.name))
+            .collect();
+        let has_asserts = !self.shared.flat.assertions.is_empty();
+        header.line("template <class IO>");
+        header.line(&format!(
+            "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
+        ));
+        header.indent += 1;
+        header.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+        header.line("uint64_t _it = 0;");
+        header.line("for (; _it < n; ++_it) {");
+        header.indent += 1;
+        header.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
+        header.line("if (!io(_o, _in)) break;");
+        for name in &ins {
+            header.line(&format!("{name} = _in.{name};"));
+        }
+        if has_asserts {
+            header.line("neo_assertion_failure = nullptr;");
+        }
+        header.line(&format!("step_{cname}();"));
+        if has_asserts {
+            header.line("if (__builtin_expect(neo_assertion_failure != nullptr, 0)) break;");
+        }
+        header.indent -= 1;
+        header.line("}");
+        for name in &ins {
+            header.line(&format!("{name} = _in.{name};"));
+        }
+        header.line("eval_state_comb();");
+        header.line("return _it;");
+        header.indent -= 1;
+        header.line("}");
+        header.blank();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_partitioned_clock(
+        &self,
+        dom_idx: usize,
+        clk: &FlatClock,
+        dom: &Arc<ClockDomainAnalysis>,
+        header: &mut CppEmitter<'a>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let cls = &shared.class_name;
+        let cname = cpp_ident(&clk.name);
+        let pp = shared
+            .active_partition_plan
+            .expect("schedule_partitioned_clock without active_partition_plan");
+        let k_total = pp.partitions.len();
+
+        for part in &pp.partitions {
+            let k = part.id;
+            let subset = PartitionSubset {
+                part,
+                assert_set: part.assertions.iter().copied().collect(),
+                mem_set: part.memories.iter().copied().collect(),
+                island_set: part.islands.iter().copied().collect(),
+            };
+            let part_plan = Arc::new(CppEmitter::sub(shared, 0).plan_steady_for_subset(dom, Some(&subset)));
+
+            for (g_idx, grp) in part_plan.groups.iter().enumerate() {
+                if grp.should_outline() {
+                    self.schedule_outlined_gated_group(
+                        &cname,
+                        g_idx,
+                        dom,
+                        &part_plan,
+                        Some(k),
+                        priv_frames,
+                        priv_decls,
+                        jobs,
+                        next_id,
+                    )?;
+                }
+            }
+
+            header.line(&format!(
+                "[[gnu::noinline]] void step_part_{k}(uint32_t _cur, uint32_t _nxt) noexcept;"
+            ));
+            self.schedule_steady_plan_method(
+                &cname,
+                format!("step_part_{k}"),
+                format!("_Part_{k}Frame"),
+                format!("_p{k}"),
+                dom,
+                &part_plan,
+                Some(k),
+                false,
+                None,
+                priv_frames,
+                priv_decls,
+                jobs,
+                next_id,
+            )?;
+        }
+
+        header.line("void eval_post_barrier_outputs() noexcept;");
+        {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.part_ctx = PartitionEmitMode::Serial;
+                sub.line(&format!("void {cls_s}::eval_post_barrier_outputs() noexcept {{"));
+                sub.indent += 1;
+                for part in &pp.partitions {
+                    let k = part.id;
+                    for &osig in &part.owned_outputs {
+                        let pname = cpp_ident(&flat.signal(osig).name);
+                        sub.line(&format!("{pname} = part_out_{k}_.{pname};"));
+                    }
+                }
+                if !pp.post_barrier_output_comb_nodes.is_empty() {
+                    sub.emit_comb_nodes_into_outputs(&pp.post_barrier_output_comb_nodes, false)?;
+                }
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        header.line(&format!(
+            "void step_{cname}_parallel_dispatch_pool(neo_sim::WorkerPool* _pool, uint32_t _active) noexcept;"
+        ));
+        header.line(&format!(
+            "void step_{cname}_parallel_dispatch() noexcept;"
+        ));
+        {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let cn = cname.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!(
+                    "void {cls_s}::step_{cn}_parallel_dispatch_pool(neo_sim::WorkerPool* _pool, uint32_t _active) noexcept {{"
+                ));
+                sub.indent += 1;
+                sub.line("const uint32_t _cur = parity_;");
+                sub.line("const uint32_t _nxt = _cur ^ 1u;");
+                sub.line("if (_active <= 1u) {");
+                sub.indent += 1;
+                for part in &pp.partitions {
+                    sub.line(&format!("step_part_{}(_cur, _nxt);", part.id));
+                }
+                sub.indent -= 1;
+                sub.line("} else {");
+                sub.indent += 1;
+                sub.line(
+                    "_pool->run_slots(_active, [this, _cur, _nxt, _active](uint32_t _tid) noexcept {",
+                );
+                sub.indent += 1;
+                sub.line(&format!(
+                    "for (uint32_t _p = _tid; _p < {k_total}u; _p += _active) {{"
+                ));
+                sub.indent += 1;
+                sub.line("switch (_p) {");
+                for part in &pp.partitions {
+                    let k = part.id;
+                    sub.line(&format!("  case {k}u: step_part_{k}(_cur, _nxt); break;"));
+                }
+                sub.line("  default: break;");
+                sub.line("}");
+                sub.indent -= 1;
+                sub.line("}");
+                sub.indent -= 1;
+                sub.line("});");
+                sub.indent -= 1;
+                sub.line("}");
+                if !flat.assertions.is_empty() {
+                    let assert_parts: Vec<usize> = pp
+                        .partitions
+                        .iter()
+                        .filter(|p| !p.assertions.is_empty())
+                        .map(|p| p.id)
+                        .collect();
+                    if !assert_parts.is_empty() {
+                        sub.line("const char* _best_msg = nullptr;");
+                        sub.line("uint32_t _best_idx = ~0u;");
+                        for k in assert_parts {
+                            sub.line(&format!(
+                                "if (part_{k}_.assert_fail != nullptr && part_{k}_.assert_idx < _best_idx) {{"
+                            ));
+                            sub.line(&format!(
+                                "  _best_idx = part_{k}_.assert_idx; _best_msg = part_{k}_.assert_fail;"
+                            ));
+                            sub.line("}");
+                        }
+                        sub.line("if (__builtin_expect(_best_msg != nullptr, 0)) {");
+                        sub.line("  neo_assertion_failure = _best_msg;");
+                        sub.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
+                        sub.line("  std::exit(EXIT_FAILURE);");
+                        sub.line("}");
+                    }
+                }
+                sub.line("parity_ = _nxt;");
+                sub.indent -= 1;
+                sub.line("}");
+                sub.blank();
+                sub.line(&format!(
+                    "void {cls_s}::step_{cn}_parallel_dispatch() noexcept {{"
+                ));
+                sub.indent += 1;
+                sub.line(&format!(
+                    "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
+                ));
+                sub.line(&format!(
+                    "step_{cn}_parallel_dispatch_pool((_active > 1u) ? ensure_pool() : nullptr, _active);"
+                ));
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        if !flat.assertions.is_empty() {
+            header.line(&format!("void step_{cname}_serial() noexcept;"));
+            self.schedule_domain_step_method(
+                &cname,
+                format!("step_{cname}_serial"),
+                format!("_Serial_{cname}Frame"),
+                format!("_ser_{cname}"),
+                dom,
+                false,
+                true,
+                None,
+                priv_frames,
+                priv_decls,
+                jobs,
+                next_id,
+            )?;
+        }
+
+        header.line(&format!("void step_{cname}() noexcept;"));
+        {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let cn = cname.clone();
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.line(&format!("void {cls_s}::step_{cn}() noexcept {{"));
+                sub.indent += 1;
+                if !flat.assertions.is_empty() {
+                    sub.line(&format!(
+                        "if (__builtin_expect(neo_capture_assertions, 0)) {{ step_{cn}_serial(); return; }}"
+                    ));
+                }
+                sub.line(&format!("step_{cn}_parallel_dispatch();"));
+                sub.line("eval_post_barrier_outputs();");
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        if header.fused_run_eligible() {
+            let outs: Vec<String> = shared
+                .data_outputs
+                .iter()
+                .map(|p| cpp_ident(&p.name))
+                .collect();
+            let ins: Vec<String> = shared
+                .data_inputs
+                .iter()
+                .map(|p| cpp_ident(&p.name))
+                .collect();
+            header.line("template <class IO>");
+            header.line(&format!(
+                "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
+            ));
+            header.indent += 1;
+            header.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+            header.line(&format!(
+                "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
+            ));
+            header.line(
+                "neo_sim::WorkerPool* const _pool = (_active > 1u) ? ensure_pool() : nullptr;",
+            );
+            header.line("uint64_t _it = 0;");
+            header.line("for (; _it < n; ++_it) {");
+            header.indent += 1;
+            header.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
+            header.line("if (!io(_o, _in)) break;");
+            for name in &ins {
+                header.line(&format!("{name} = _in.{name};"));
+            }
+            if !flat.assertions.is_empty() {
+                header.line("if (__builtin_expect(neo_capture_assertions, 0)) {");
+                header.line(&format!("  step_{cname}_serial();"));
+                header.line("  if (neo_assertion_failure != nullptr) break;");
+                header.line("} else {");
+                header.line(&format!(
+                    "  step_{cname}_parallel_dispatch_pool(_pool, _active);"
+                ));
+                header.line("  eval_post_barrier_outputs();");
+                header.line("}");
+            } else {
+                header.line(&format!(
+                    "step_{cname}_parallel_dispatch_pool(_pool, _active);"
+                ));
+                header.line("eval_post_barrier_outputs();");
+            }
+            header.indent -= 1;
+            header.line("}");
+            for name in &ins {
+                header.line(&format!("{name} = _in.{name};"));
+            }
+            header.line("return _it;");
+            header.indent -= 1;
+            header.line("}");
+            header.blank();
+        }
+
+        self.schedule_reset_and_batch(
+            dom_idx,
+            clk,
+            dom,
+            header,
+            priv_frames,
+            priv_decls,
+            jobs,
+            next_id,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_reset_and_batch(
+        &self,
+        dom_idx: usize,
+        clk: &FlatClock,
+        dom: &Arc<ClockDomainAnalysis>,
+        header: &mut CppEmitter<'a>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let cls = &shared.class_name;
+        let cname = cpp_ident(&clk.name);
+        let is_part = shared.active_partition_plan.is_some();
+
+        if let Some(rst_port_name) = &clk.reset_port_name {
+            let rident = cpp_ident(rst_port_name);
+            if header.has_async_reset(clk, dom) {
+                header.line(&format!("void apply_async_reset_{cname}() noexcept;"));
+                let sid = *next_id;
+                *next_id += 1;
+                let cls_s = cls.clone();
+                let cn = cname.clone();
+                let trace_en = shared.options.enable_trace;
+                let rst_k = clk.reset_kind;
+                let dom_c = Arc::clone(dom);
+                jobs.push(Box::new(move || {
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    if is_part {
+                        sub.part_ctx = PartitionEmitMode::Serial;
+                    }
+                    sub.line(&format!("void {cls_s}::apply_async_reset_{cn}() noexcept {{"));
+                    sub.indent += 1;
+                    let empty = HashMap::new();
+                    let scope = ReadScope::PureLocal { locals: &empty };
+                    if rst_k == Some(IrResetKind::Async) {
+                        let reg_dsts = sub.stateful_reg_member_map(&dom_c);
+                        sub.emit_stmts(&dom_c.stateful_reset_stmts, &scope, &reg_dsts)?;
+                        for isl in &dom_c.fused_islands {
+                            if isl.reset_policy == IslandResetPolicy::AllConstReset {
+                                sub.line(&format!("init_pipe_{}(true);", isl.id));
+                            }
+                        }
+                    }
+                    if !dom_c.cascaded_async_reset_stmts.is_empty() {
+                        let all_reg_dsts = sub.all_reg_member_map();
+                        sub.emit_stmts(&dom_c.cascaded_async_reset_stmts, &scope, &all_reg_dsts)?;
+                    }
+                    sub.emit_call_post_state_comb();
+                    if trace_en {
+                        sub.line(&format!(
+                            "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cn}\", true);"
+                        ));
+                    }
+                    sub.indent -= 1;
+                    sub.line("}");
+                    sub.part_ctx = PartitionEmitMode::None;
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid,
+                        code: sub.out,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+            }
+
+            header.line(&format!("void step_{cname}_reset() noexcept;"));
+            self.schedule_domain_step_method(
+                &cname,
+                format!("step_{cname}_reset"),
+                format!("_Reset_{cname}Frame"),
+                format!("_rst_{cname}"),
+                dom,
+                true,
+                is_part,
+                shared.options.enable_trace.then_some(cname.as_str()),
+                priv_frames,
+                priv_decls,
+                jobs,
+                next_id,
+            )?;
+
+            let active_cond = if clk.reset_active_low {
+                format!("({rident} == 0)")
+            } else {
+                format!("({rident} != 0)")
+            };
+            header.line(&format!("inline void step_{cname}_checked() noexcept {{"));
+            header.indent += 1;
+            header.line(&format!(
+                "if (__builtin_expect({active_cond}, 0)) {{ step_{cname}_reset(); }} else {{ step_{cname}(); }}"
+            ));
+            header.indent -= 1;
+            header.line("}");
+            header.blank();
+        }
+
+        let soa_params = header.soa_param_list();
+        let trivial_delay_in_large_domain = is_part
+            || (dom.stateful_regs.len() >= 8
+                && !dom.fused_islands.iter().any(island_has_comb_work));
+
+        let emit_std_domain_soa_decl_and_job =
+            |hdr: &mut CppEmitter<'a>,
+             jbs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+             nid: &mut usize| {
+                if hdr.is_mt()
+                    && shared.clock_indep.all_independent
+                    && mt::domain_has_soa_batch(dom_idx, shared.analyzed, shared.clock_indep)
+                {
+                    let std_params = hdr.std_domain_soa_param_list(dom_idx);
+                    hdr.line(&format!(
+                        "void step_batch_{cname}_domain_soa({std_params}) noexcept;"
+                    ));
+                    let sid = *nid;
+                    *nid += 1;
+                    let cls_s = cls.clone();
+                    let cn = cname.clone();
+                    jbs.push(Box::new(move || {
+                        let mut sub = CppEmitter::sub(shared, 0);
+                        let ps = sub.std_domain_soa_param_list(dom_idx);
+                        sub.line(&format!(
+                            "void {cls_s}::step_batch_{cn}_domain_soa({ps}) noexcept {{"
+                        ));
+                        sub.indent += 1;
+                        sub.line("for (size_t i = 0; i < n; ++i) {");
+                        sub.indent += 1;
+                        for &s in &shared.clock_indep.domain_input_ports[dom_idx] {
+                            let pname = cpp_ident(&flat.signal(s).name);
+                            sub.line(&format!("{pname} = in_{pname}[i];"));
+                        }
+                        sub.line(&format!("step_domain_{cn}();"));
+                        for &s in &shared.clock_indep.domain_output_ports[dom_idx] {
+                            let pname = cpp_ident(&flat.signal(s).name);
+                            sub.line(&format!("out_{pname}[i] = {pname};"));
+                        }
+                        sub.indent -= 1;
+                        sub.line("}");
+                        sub.indent -= 1;
+                        sub.line("}");
+                        let lines = sub.out.lines().count();
+                        Ok(SplitMethod {
+                            stable_id: sid,
+                            code: sub.out,
+                            lines,
+                            affinity: None,
+                        })
+                    }));
+                }
+            };
+
+        match dom.batch_strategy {
+            BatchStrategy::OpenLoopVectorized { island_id, depth } => {
+                let isl = shared.islands[&island_id];
+                let batch_aff = Some(format!("pipe_batch_{dom_idx}"));
+                if flat.clocks.len() == 1 {
+                    header.line(&format!(
+                        "void step_batch_{cname}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept;"
+                    ));
+                    header.line(&format!(
+                        "void step_batch_{cname}_soa({soa_params}) noexcept;"
+                    ));
+
+                    let sid1 = *next_id;
+                    *next_id += 1;
+                    let cls_s = cls.clone();
+                    let cn = cname.clone();
+                    let aff = batch_aff.clone();
+                    let dom_c = Arc::clone(dom);
+                    jobs.push(Box::new(move || {
+                        let mut sub = CppEmitter::sub(shared, 0);
+                        sub.line(&format!(
+                            "void {cls_s}::step_batch_{cn}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{"
+                        ));
+                        sub.indent += 1;
+                        sub.emit_open_loop_batch_body(
+                            isl, &dom_c, depth, &cn, false, false, None,
+                        )?;
+                        sub.indent -= 1;
+                        sub.line("}");
+                        let lines = sub.out.lines().count();
+                        Ok(SplitMethod {
+                            stable_id: sid1,
+                            code: sub.out,
+                            lines,
+                            affinity: aff,
+                        })
+                    }));
+
+                    let sid2 = *next_id;
+                    *next_id += 1;
+                    let cls_s = cls.clone();
+                    let cn = cname.clone();
+                    let aff = batch_aff;
+                    let dom_c = Arc::clone(dom);
+                    jobs.push(Box::new(move || {
+                        let mut sub = CppEmitter::sub(shared, 0);
+                        let sp = sub.soa_param_list();
+                        sub.line(&format!("void {cls_s}::step_batch_{cn}_soa({sp}) noexcept {{"));
+                        sub.indent += 1;
+                        sub.emit_open_loop_batch_body(isl, &dom_c, depth, &cn, true, false, None)?;
+                        sub.indent -= 1;
+                        sub.line("}");
+                        let lines = sub.out.lines().count();
+                        Ok(SplitMethod {
+                            stable_id: sid2,
+                            code: sub.out,
+                            lines,
+                            affinity: aff,
+                        })
+                    }));
+                } else {
+                    let dom_soa_params = header.domain_soa_param_list(isl, dom);
+                    if header.is_mt() {
+                        let dom_soa_args = header.domain_soa_arg_list(isl, dom);
+                        header.line(&format!(
+                            "void step_batch_{cname}_domain_soa_impl({dom_soa_params}, bool _allow_mt) noexcept;"
+                        ));
+                        header.line(&format!(
+                            "inline void step_batch_{cname}_domain_soa({dom_soa_params}) noexcept {{ step_batch_{cname}_domain_soa_impl({dom_soa_args}, true); }}"
+                        ));
+                        let sid = *next_id;
+                        *next_id += 1;
+                        let cls_s = cls.clone();
+                        let cn = cname.clone();
+                        let dom_c = Arc::clone(dom);
+                        jobs.push(Box::new(move || {
+                            let mut sub = CppEmitter::sub(shared, 0);
+                            let ps = sub.domain_soa_param_list(isl, &dom_c);
+                            sub.line(&format!(
+                                "void {cls_s}::step_batch_{cn}_domain_soa_impl({ps}, bool _allow_mt) noexcept {{"
+                            ));
+                            sub.indent += 1;
+                            sub.emit_open_loop_batch_body(
+                                isl,
+                                &dom_c,
+                                depth,
+                                &cn,
+                                true,
+                                true,
+                                Some("_allow_mt"),
+                            )?;
+                            sub.indent -= 1;
+                            sub.line("}");
+                            let lines = sub.out.lines().count();
+                            Ok(SplitMethod {
+                                stable_id: sid,
+                                code: sub.out,
+                                lines,
+                                affinity: batch_aff,
+                            })
+                        }));
+                    } else {
+                        header.line(&format!(
+                            "void step_batch_{cname}_domain_soa({dom_soa_params}) noexcept;"
+                        ));
+                        let sid = *next_id;
+                        *next_id += 1;
+                        let cls_s = cls.clone();
+                        let cn = cname.clone();
+                        let dom_c = Arc::clone(dom);
+                        jobs.push(Box::new(move || {
+                            let mut sub = CppEmitter::sub(shared, 0);
+                            let ps = sub.domain_soa_param_list(isl, &dom_c);
+                            sub.line(&format!(
+                                "void {cls_s}::step_batch_{cn}_domain_soa({ps}) noexcept {{"
+                            ));
+                            sub.indent += 1;
+                            sub.emit_open_loop_batch_body(
+                                isl, &dom_c, depth, &cn, true, true, None,
+                            )?;
+                            sub.indent -= 1;
+                            sub.line("}");
+                            let lines = sub.out.lines().count();
+                            Ok(SplitMethod {
+                                stable_id: sid,
+                                code: sub.out,
+                                lines,
+                                affinity: batch_aff,
+                            })
+                        }));
+                    }
+                }
+            }
+            BatchStrategy::ClosedLoopSuperStep { k_min } => {
+                header.line(&format!(
+                    "void step_batch_{cname}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept;"
+                ));
+                header.line(&format!(
+                    "void step_batch_{cname}_soa({soa_params}) noexcept;"
+                ));
+
+                let sid1 = *next_id;
+                *next_id += 1;
+                let cls_s = cls.clone();
+                let cn = cname.clone();
+                let dom_c = Arc::clone(dom);
+                jobs.push(Box::new(move || {
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    if is_part {
+                        sub.part_ctx = PartitionEmitMode::Serial;
+                    }
+                    sub.line(&format!(
+                        "void {cls_s}::step_batch_{cn}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{"
+                    ));
+                    sub.indent += 1;
+                    if trivial_delay_in_large_domain {
+                        sub.emit_scalar_batch_loop(&cn, false);
+                    } else {
+                        sub.emit_closed_loop_superstep_body(&dom_c, k_min, &cn, false)?;
+                    }
+                    sub.indent -= 1;
+                    sub.line("}");
+                    sub.part_ctx = PartitionEmitMode::None;
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid1,
+                        code: sub.out,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+
+                let sid2 = *next_id;
+                *next_id += 1;
+                let cls_s = cls.clone();
+                let cn = cname.clone();
+                let dom_c = Arc::clone(dom);
+                jobs.push(Box::new(move || {
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    if is_part {
+                        sub.part_ctx = PartitionEmitMode::Serial;
+                    }
+                    let sp = sub.soa_param_list();
+                    sub.line(&format!("void {cls_s}::step_batch_{cn}_soa({sp}) noexcept {{"));
+                    sub.indent += 1;
+                    if trivial_delay_in_large_domain {
+                        sub.emit_scalar_batch_loop(&cn, true);
+                    } else {
+                        sub.emit_closed_loop_superstep_body(&dom_c, k_min, &cn, true)?;
+                    }
+                    sub.indent -= 1;
+                    sub.line("}");
+                    sub.part_ctx = PartitionEmitMode::None;
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid2,
+                        code: sub.out,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+                emit_std_domain_soa_decl_and_job(header, jobs, next_id);
+            }
+            BatchStrategy::StandardLoop => {
+                header.line(&format!(
+                    "void step_batch_{cname}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept;"
+                ));
+                header.line(&format!(
+                    "void step_batch_{cname}_soa({soa_params}) noexcept;"
+                ));
+
+                let sid1 = *next_id;
+                *next_id += 1;
+                let cls_s = cls.clone();
+                let cn = cname.clone();
+                jobs.push(Box::new(move || {
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    if is_part {
+                        sub.part_ctx = PartitionEmitMode::Serial;
+                    }
+                    sub.line(&format!(
+                        "void {cls_s}::step_batch_{cn}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{"
+                    ));
+                    sub.indent += 1;
+                    sub.emit_scalar_batch_loop(&cn, false);
+                    sub.indent -= 1;
+                    sub.line("}");
+                    sub.part_ctx = PartitionEmitMode::None;
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid1,
+                        code: sub.out,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+
+                let sid2 = *next_id;
+                *next_id += 1;
+                let cls_s = cls.clone();
+                let cn = cname.clone();
+                jobs.push(Box::new(move || {
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    if is_part {
+                        sub.part_ctx = PartitionEmitMode::Serial;
+                    }
+                    let sp = sub.soa_param_list();
+                    sub.line(&format!("void {cls_s}::step_batch_{cn}_soa({sp}) noexcept {{"));
+                    sub.indent += 1;
+                    sub.emit_scalar_batch_loop(&cn, true);
+                    sub.indent -= 1;
+                    sub.line("}");
+                    sub.part_ctx = PartitionEmitMode::None;
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid2,
+                        code: sub.out,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+                emit_std_domain_soa_decl_and_job(header, jobs, next_id);
+            }
+        }
+        header.blank();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_outlined_gated_group(
+        &self,
+        cname: &str,
+        g_idx: usize,
+        dom: &Arc<ClockDomainAnalysis>,
+        steady_plan: &Arc<DomainSteadyPlan>,
+        part_id: Option<usize>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let cls = &shared.class_name;
+        let grp = &steady_plan.groups[g_idx];
+        let fn_name = match part_id {
+            Some(k) => format!("step_part_{k}_gated_{g_idx}"),
+            None => format!("step_gated_{cname}_{g_idx}"),
+        };
+
+        let mut params =
+            Vec::with_capacity(grp.ext_params.len() + usize::from(part_id.is_some()) * 2);
+        if part_id.is_some() {
+            params.push("uint32_t _cur".to_string());
+            params.push("uint32_t _nxt".to_string());
+        }
+        for &sig in &grp.ext_params {
+            let pname = format!("_p_{}", sig.0);
+            let pty = if let Some(&ua) = shared.unpacked_arrays.get(&sig) {
+                format!("const std::array<{}, {}>&", cpp_type(ua.elem_w), ua.count)
+            } else {
+                format!("neo_sim::param_t<{}>", flat.signal(sig).width)
+            };
+            params.push(format!("{pty} {pname}"));
+        }
+        let sig_str = params.join(", ");
+        priv_decls.line(&format!("[[gnu::noinline]] void {fn_name}({sig_str}) noexcept;"));
+
+        let est_lines: usize = grp
+            .comb_nodes
+            .iter()
+            .map(|&n| est_comb_node_lines(n, flat))
+            .sum::<usize>()
+            + grp.seq_stmts.iter().map(est_stmt_lines).sum::<usize>()
+            + 8;
+
+        if est_lines <= FRAME_METHOD_THRESHOLD_LINES {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let cn = cname.to_string();
+            let dom_c = Arc::clone(dom);
+            let sp_c = Arc::clone(steady_plan);
+            jobs.push(Box::new(move || {
+                let mut raw = CppEmitter::sub(shared, 0);
+                if let Some(k) = part_id {
+                    raw.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+                }
+                raw.emit_outlined_gated_group(
+                    &cn,
+                    g_idx,
+                    &dom_c,
+                    &sp_c,
+                    &sp_c.groups[g_idx],
+                    part_id,
+                )?;
+                raw.part_ctx = PartitionEmitMode::None;
+                let code = strip_leading_noinline_and_qualify(&raw.out, &cls_s);
+                let lines = code.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code,
+                    lines,
+                    affinity: None,
+                })
+            }));
+            return Ok(());
+        }
+
+        let mut avail_outs = HashSet::new();
+        for &sig in &grp.ext_params {
+            if flat.signal(sig).kind == SignalKind::PortOutput {
+                avail_outs.insert(sig);
+            }
+        }
+        let root_sig = flat.signal(grp.root_en);
+        let mut frame_base_overrides: HashMap<FlatSigId, String> = HashMap::new();
+        let mut extra_param_fields: Vec<(String, String)> = Vec::new();
+        for &sig in &grp.ext_params {
+            let pname = format!("_p_{}", sig.0);
+            if let Some(&ua) = shared.unpacked_arrays.get(&sig) {
+                let ty = format!("const std::array<{}, {}>*", cpp_type(ua.elem_w), ua.count);
+                extra_param_fields.push((format!("{ty} {pname};"), format!("_f.{pname} = &{pname};")));
+                frame_base_overrides.insert(sig, format!("(*_f.{pname})"));
+            } else {
+                let ty = cpp_type(flat.signal(sig).width);
+                extra_param_fields.push((format!("{ty} {pname};"), format!("_f.{pname} = {pname};")));
+                frame_base_overrides.insert(sig, format!("_f.{pname}"));
+            }
+        }
+        if root_sig.kind == SignalKind::Wire && root_sig.width == 1 {
+            frame_base_overrides
+                .entry(grp.root_en)
+                .or_insert_with(|| "static_cast<uint8_t>(1ULL)".to_string());
+        }
+
+        let mut stripped_guards: HashMap<CombNode, Vec<FlatSigId>> = HashMap::new();
+        for &cnode in &grp.comb_nodes {
+            if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
+                let sgs: Vec<FlatSigId> =
+                    gs.iter().copied().filter(|&g| g != grp.root_en).collect();
+                if !sgs.is_empty() {
+                    stripped_guards.insert(cnode, sgs);
+                }
+            }
+        }
+
+        let scheduled =
+            schedule_comb_nodes_by_guard(&grp.comb_nodes, &stripped_guards, &HashSet::new(), flat);
+        let sched_items: Vec<FrameCombItem> = scheduled.into_iter().map(FrameCombItem::Node).collect();
+        let ext_uses = collect_gated_external_reads_complete(
+            shared,
+            dom,
+            steady_plan,
+            grp,
+            part_id,
+            &avail_outs,
+            &frame_base_overrides,
+        );
+        let comb_plan = Arc::new(plan_comb_frame(
+            shared,
+            sched_items,
+            &stripped_guards,
+            Vec::new(),
+            &ext_uses,
+            &frame_base_overrides,
+            &HashMap::new(),
+            &[],
+            false,
+            &grp.internal_shadows,
+        ));
+
+        let frame_name = match part_id {
+            Some(k) => format!("_Part{k}_G{g_idx}Frame"),
+            None => format!("_G_{cname}_{g_idx}Frame"),
+        };
+        let mut all_fields: Vec<FrameFieldInit> = extra_param_fields
+            .iter()
+            .map(|(decl, _)| FrameFieldInit {
+                cpp_decl: decl.clone(),
+            })
+            .collect();
+        all_fields.extend(comb_plan.frame_fields.iter().cloned());
+        let no_fields = all_fields.is_empty();
+        emit_frame_struct(priv_frames, &frame_name, &all_fields);
+
+        let tag = match part_id {
+            Some(k) => format!("_p{k}_g{g_idx}"),
+            None => format!("_g_{cname}_{g_idx}"),
+        };
+        let part_mode =
+            part_id.map_or(PartitionEmitMode::None, |id| PartitionEmitMode::ParallelStep { part_id: id });
+        emit_helper_comb_jobs(
+            shared,
+            cls,
+            priv_decls,
+            jobs,
+            next_id,
+            &comb_plan,
+            frame_name.clone(),
+            tag.clone(),
+            part_mode,
+            None,
+        );
+
+        let sub_em = CppEmitter::sub(shared, 0);
+        let mut sub_part = CppEmitter::sub(shared, 0);
+        if let Some(k) = part_id {
+            sub_part.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+        }
+        let mut c_k_written = HashSet::new();
+        for &cnode in &grp.comb_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, flat, &mut ws);
+            c_k_written.extend(ws);
+        }
+        let reg_dsts = Arc::new(
+            if let Some(k) = part_id
+                && let Some(pp) = shared.active_partition_plan
+            {
+                let part = &pp.partitions[k];
+                part.private_regs
+                    .iter()
+                    .chain(part.boundary_regs.iter())
+                    .map(|&r| (r, sub_part.reg_lvalue_expr(r)))
+                    .collect()
+            } else {
+                sub_em.stateful_reg_member_map(dom)
+            },
+        );
+        let mut avail_w = if part_id.is_some() {
+            HashSet::new()
+        } else {
+            shared.cached_state_wire_set.clone()
+        };
+        avail_w.extend(c_k_written.iter().copied());
+        for &sig in frame_base_overrides.keys() {
+            if flat.signal(sig).kind == SignalKind::Wire {
+                avail_w.insert(sig);
+            }
+        }
+        let mut wire_def_avail = avail_w.clone();
+        let mut wire_def_avail_outputs = avail_outs;
+        if part_id.is_none() {
+            wire_def_avail.extend(shared.cached_state_wire_set.iter().copied());
+            wire_def_avail_outputs.extend(shared.cached_state_output_set.iter().copied());
+        }
+        for &cnode in &steady_plan.base_pre_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, flat, &mut ws);
+            for sig in ws {
+                match flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        wire_def_avail.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        wire_def_avail_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+        for &sig in &c_k_written {
+            if flat.signal(sig).kind == SignalKind::PortOutput {
+                wire_def_avail_outputs.insert(sig);
+            }
+        }
+        wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
+        let mut wire_defs_map = collect_safe_wire_defs(
+            flat,
+            &grp.unshadowed_regs,
+            &wire_def_avail,
+            &wire_def_avail_outputs,
+        );
+        wire_defs_map.retain(|_, rhs| {
+            let mut rs = HashSet::new();
+            collect_expr_sigs(rhs, &mut rs);
+            rs.into_iter().all(|r| {
+                flat.signal(r).kind != SignalKind::PortInput
+                    || frame_base_overrides.contains_key(&r)
+            })
+        });
+        let wire_defs = Arc::new(wire_defs_map);
+        let avail_w_arc = Arc::new(avail_w);
+        let seq_overrides = Arc::new({
+            let mut m = comb_plan.read_overrides.clone();
+            for &r in &grp.internal_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                m.insert(r, format!("_f._old_{rname}"));
+            }
+            m
+        });
+        let seq_plan = Arc::new(plan_seq_chunks(
+            &sub_part,
+            &grp.seq_stmts,
+            &wire_defs,
+            &avail_w_arc,
+            &reg_dsts,
+        ));
+        let stmts_arc = Arc::new(grp.seq_stmts.clone());
+
+        self.emit_seq_helper_jobs(
+            priv_decls,
+            jobs,
+            next_id,
+            &stmts_arc,
+            &seq_plan,
+            &wire_defs,
+            &seq_overrides,
+            &reg_dsts,
+            &avail_w_arc,
+            &frame_name,
+            &tag,
+            part_mode,
+        );
+
+        let sid = *next_id;
+        *next_id += 1;
+        let cls_s = cls.clone();
+        let fn_n = fn_name;
+        let frm = frame_name;
+        let param_assigns: Vec<String> = extra_param_fields.into_iter().map(|(_, init)| init).collect();
+        let dom_c = Arc::clone(dom);
+        let sp_c = Arc::clone(steady_plan);
+        jobs.push(Box::new(move || {
+            let grp_r = &sp_c.groups[g_idx];
+            let mut sub = CppEmitter::sub(shared, 0);
+            if let Some(k) = part_id {
+                sub.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+            }
+            sub.line(&format!("void {cls_s}::{fn_n}({sig_str}) noexcept {{"));
+            sub.indent += 1;
+            if part_id.is_some() {
+                sub.line("(void)_cur; (void)_nxt;");
+            }
+            sub.line(&format!("{frm} _f;"));
+            if no_fields {
+                sub.line("(void)_f;");
+            }
+            for init in &param_assigns {
+                sub.line(init);
+            }
+            for z in &comb_plan.zero_inits {
+                sub.line(z);
+            }
+            emit_comb_driver_calls(&mut sub, &comb_plan, &tag, part_id.is_some())?;
+
+            let empty_ring = HashMap::new();
+            let edge_scope = ReadScope::Member {
+                overrides: &comb_plan.read_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            for &mi in &grp_r.memories {
+                let ram = &flat.memories[mi];
+                if ram.enable == Some(grp_r.root_en) {
+                    sub.emit_memory_edge_updates(mi, ram, &edge_scope);
+                } else {
+                    sub.emit_memory_edge(mi, ram, &edge_scope);
+                }
+            }
+            for &ii in &grp_r.island_indices {
+                sub.emit_island_eval(&dom_c.fused_islands[ii], Some(grp_r.root_en), &edge_scope)?;
+            }
+            for &r in &grp_r.internal_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                let src = sub.reg_read_expr(r);
+                sub.line(&format!("_f._old_{rname} = {src};"));
+            }
+            let seq_scope = ReadScope::Member {
+                overrides: &seq_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            let sblk_pfx = format!("{tag}_sblk");
+            if seq_plan.chunks.is_empty() {
+                emit_seq_ops(
+                    &mut sub,
+                    &stmts_arc,
+                    &seq_plan.inline_in_driver,
+                    &wire_defs,
+                    &seq_scope,
+                    &reg_dsts,
+                    &avail_w_arc,
+                    &sblk_pfx,
+                    part_id.is_some(),
+                )?;
+            } else {
+                for c_idx in 0..seq_plan.chunks.len() {
+                    if part_id.is_some() {
+                        sub.line(&format!("{tag}_seq_{c_idx}(_f, _cur, _nxt);"));
+                    } else {
+                        sub.line(&format!("{tag}_seq_{c_idx}(_f);"));
+                    }
+                }
+            }
+            for &ii in &grp_r.island_indices {
+                sub.emit_island_commit(&dom_c.fused_islands[ii], Some(grp_r.root_en));
+            }
+            sub.indent -= 1;
+            sub.line("}");
+            sub.part_ctx = PartitionEmitMode::None;
+            let lines = sub.out.lines().count();
+            Ok(SplitMethod {
+                stable_id: sid,
+                code: sub.out,
+                lines,
+                affinity: None,
+            })
+        }));
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_steady_plan_method(
+        &self,
+        cname: &str,
+        method_name: String,
+        frame_name: String,
+        tag: String,
+        dom: &Arc<ClockDomainAnalysis>,
+        steady_plan: &Arc<DomainSteadyPlan>,
+        part_id: Option<usize>,
+        has_post_comb: bool,
+        trace_clock_name: Option<&str>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let cls = &shared.class_name;
+
+        let est_lines: usize = steady_plan
+            .base_pre_nodes
+            .iter()
+            .map(|&n| est_comb_node_lines(n, flat))
+            .sum::<usize>()
+            + steady_plan
+                .groups
+                .iter()
+                .filter(|g| !g.should_outline())
+                .map(|g| {
+                    g.comb_nodes
+                        .iter()
+                        .map(|&n| est_comb_node_lines(n, flat))
+                        .sum::<usize>()
+                        + g.seq_stmts.iter().map(est_stmt_lines).sum::<usize>()
+                })
+                .sum::<usize>()
+            + steady_plan
+                .base_seq_stmts
+                .iter()
+                .map(est_stmt_lines)
+                .sum::<usize>()
+            + 16;
+
+        let part_sig = if part_id.is_some() {
+            "uint32_t _cur, uint32_t _nxt"
+        } else {
+            ""
+        };
+        if est_lines <= FRAME_METHOD_THRESHOLD_LINES {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let mn = method_name;
+            let trace_cn = trace_clock_name.map(ToString::to_string);
+            let dom_c = Arc::clone(dom);
+            let sp_c = Arc::clone(steady_plan);
+            jobs.push(Box::new(move || {
+                let pp_opt = part_id.and_then(|k| {
+                    shared.active_partition_plan.map(|pp| {
+                        let part = &pp.partitions[k];
+                        PartitionSubset {
+                            part,
+                            assert_set: part.assertions.iter().copied().collect(),
+                            mem_set: part.memories.iter().copied().collect(),
+                            island_set: part.islands.iter().copied().collect(),
+                        }
+                    })
+                });
+                let mut sub = CppEmitter::sub(shared, 0);
+                if let Some(k) = part_id {
+                    sub.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+                }
+                sub.line(&format!("void {cls_s}::{mn}({part_sig}) noexcept {{"));
+                sub.indent += 1;
+                if let Some(ref sub_s) = pp_opt
+                    && let Some(pp) = shared.active_partition_plan
+                    && !pp.partitions.is_empty()
+                {
+                    let k = sub_s.part.id;
+                    sub.line("(void)_cur; (void)_nxt;");
+                    if !sub_s.part.assertions.is_empty() {
+                        sub.line(&format!("part_{k}_.assert_fail = nullptr;"));
+                        sub.line(&format!("part_{k}_.assert_idx = ~0u;"));
+                    }
+                }
+                sub.emit_steady_plan_body(&dom_c, &sp_c, pp_opt.as_ref())?;
+                if let Some(ref sub_s) = pp_opt
+                    && !sub_s.part.owned_outputs.is_empty()
+                {
+                    let k = sub_s.part.id;
+                    sub.part_ctx = PartitionEmitMode::ParallelPostOut { part_id: k };
+                    sub.line("{");
+                    sub.indent += 1;
+                    sub.emit_comb_nodes_into_outputs(&sub_s.part.owned_output_comb_nodes, false)?;
+                    sub.indent -= 1;
+                    sub.line("}");
+                }
+                sub.part_ctx = PartitionEmitMode::None;
+                if has_post_comb {
+                    sub.emit_call_post_state_comb();
+                }
+                if let Some(ref cn) = trace_cn {
+                    sub.line(&format!(
+                        "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cn}\", false);"
+                    ));
+                }
+                sub.indent -= 1;
+                sub.line("}");
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+            return Ok(());
+        }
+
+        let sub_em = CppEmitter::sub(shared, 0);
+        let mut sub_part = CppEmitter::sub(shared, 0);
+        if let Some(k) = part_id {
+            sub_part.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+        }
+        let assert_set: Option<HashSet<usize>> = part_id.and_then(|k| {
+            shared
+                .active_partition_plan
+                .map(|pp| pp.partitions[k].assertions.iter().copied().collect())
+        });
+        let cross_shadow_set: HashSet<FlatSigId> =
+            steady_plan.cross_shadows.iter().copied().collect();
+        let base_shadow_set: HashSet<FlatSigId> =
+            steady_plan.base_shadows.iter().copied().collect();
+
+        let mut base_avail_wires = if part_id.is_some() {
+            HashSet::new()
+        } else {
+            shared.cached_state_wire_set.clone()
+        };
+        let mut base_avail_outputs = if part_id.is_some() {
+            HashSet::new()
+        } else {
+            shared.cached_state_output_set.clone()
+        };
+        for &cnode in &steady_plan.base_pre_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, flat, &mut ws);
+            for sig in ws {
+                match flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        base_avail_wires.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        base_avail_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+        let shadow_stateful_regs: &[FlatSigId] = match (part_id, shared.active_partition_plan) {
+            (Some(k), Some(pp)) => &pp.partitions[k].private_regs,
+            _ => &dom.stateful_regs,
+        };
+        let unshadowed_base: HashSet<FlatSigId> = shadow_stateful_regs
+            .iter()
+            .copied()
+            .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
+            .collect();
+        let mut base_wire_def_avail = base_avail_wires.clone();
+        base_wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
+        let base_wire_defs = Arc::new(collect_safe_wire_defs(
+            flat,
+            &unshadowed_base,
+            &base_wire_def_avail,
+            &base_avail_outputs,
+        ));
+        let base_avail_w_arc = Arc::new(base_avail_wires);
+        let base_avail_out_arc = Arc::new(base_avail_outputs);
+
+        let mut base_external_uses: HashSet<FlatSigId> = HashSet::new();
+        sub_em.collect_assertion_reads_for_subset(
+            dom,
+            false,
+            assert_set.as_ref(),
+            &steady_plan.assertion_plan,
+            &mut base_external_uses,
+        );
+        for grp in &steady_plan.groups {
+            base_external_uses.insert(grp.root_en);
+            base_external_uses.extend(grp.ext_params.iter().copied());
+            if !grp.should_outline() {
+                for &cn in &grp.comb_nodes {
+                    let mut rs = HashSet::new();
+                    collect_comb_node_read_sigs(cn, flat, &mut rs);
+                    base_external_uses.extend(rs);
+                }
+                let mut sw = HashSet::new();
+                let mut sr = HashSet::new();
+                collect_stmt_sig_io(&grp.seq_stmts, &mut sw, &mut sr);
+                base_external_uses.extend(sr);
+                for &mi in &grp.memories {
+                    let ram = &flat.memories[mi];
+                    base_external_uses.extend([ram.raddr, ram.waddr, ram.wdata, ram.wmask]);
+                    if let Some(en) = ram.enable {
+                        base_external_uses.insert(en);
+                    }
+                    if let Some(en) = ram.read_enable {
+                        base_external_uses.insert(en);
+                    }
+                }
+                for &ii in &grp.island_indices {
+                    let isl = &dom.fused_islands[ii];
+                    base_external_uses.extend(isl.input_signals.iter().copied());
+                    if let Some(ref gate) = isl.gate {
+                        collect_expr_sigs(gate, &mut base_external_uses);
+                    }
+                }
+                base_external_uses.extend(grp.wire_defs_sigs.iter().copied());
+            }
+        }
+        for &mi in &steady_plan.base_memories {
+            let ram = &flat.memories[mi];
+            if ram.clock == dom.clock {
+                if let Some(en) = ram.enable {
+                    base_external_uses.insert(en);
+                }
+                base_external_uses.extend([ram.waddr, ram.wdata, ram.wmask]);
+            }
+            if ram.synchronous && ram.read_clock == dom.clock {
+                if let Some(en) = ram.read_enable {
+                    base_external_uses.insert(en);
+                }
+                base_external_uses.insert(ram.raddr);
+            }
+        }
+        for &ii in &steady_plan.base_island_indices {
+            let isl = &dom.fused_islands[ii];
+            base_external_uses.extend(isl.input_signals.iter().copied());
+            if let Some(ref gate) = isl.gate {
+                collect_expr_sigs(gate, &mut base_external_uses);
+            }
+        }
+        collect_seq_external_reads_complete(
+            shared,
+            &steady_plan.base_seq_stmts,
+            &base_wire_defs,
+            &base_avail_w_arc,
+            &mut base_external_uses,
+        );
+        for &cnode in &steady_plan.base_pre_nodes {
+            if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
+                base_external_uses.extend(gs.iter().copied());
+            }
+        }
+
+        let scheduled = schedule_comb_nodes_by_guard(
+            &steady_plan.base_pre_nodes,
+            &steady_plan.guard_plan.node_guards,
+            &HashSet::new(),
+            flat,
+        );
+        let sched_items: Vec<FrameCombItem> = scheduled.into_iter().map(FrameCombItem::Node).collect();
+        let mut all_shadows = steady_plan.cross_shadows.clone();
+        for &s in &steady_plan.base_shadows {
+            if !all_shadows.contains(&s) {
+                all_shadows.push(s);
+            }
+        }
+        let comb_plan = Arc::new(plan_comb_frame(
+            shared,
+            sched_items,
+            &steady_plan.guard_plan.node_guards,
+            Vec::new(),
+            &base_external_uses,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            false,
+            &all_shadows,
+        ));
+
+        emit_frame_struct(priv_frames, &frame_name, &comb_plan.frame_fields);
+        let part_mode =
+            part_id.map_or(PartitionEmitMode::None, |id| PartitionEmitMode::ParallelStep { part_id: id });
+        emit_helper_comb_jobs(
+            shared,
+            cls,
+            priv_decls,
+            jobs,
+            next_id,
+            &comb_plan,
+            frame_name.clone(),
+            tag.clone(),
+            part_mode,
+            None,
+        );
+
+        let has_domain_asserts = flat.assertions.iter().enumerate().any(|(ai, check)| {
+            check.clock == dom.clock && assert_set.as_ref().is_none_or(|s| s.contains(&ai))
+        });
+        if has_domain_asserts {
+            let assert_fn = format!("{tag}_asserts");
+            if part_id.is_some() {
+                priv_decls.line(&format!(
+                    "void {assert_fn}(const {frame_name}& _f, uint32_t _cur, uint32_t _nxt) noexcept;"
+                ));
+            } else {
+                priv_decls.line(&format!("bool {assert_fn}(const {frame_name}& _f) noexcept;"));
+            }
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let frm = frame_name.clone();
+            let afn = assert_fn;
+            let dom_c = Arc::clone(dom);
+            let sp_c = Arc::clone(steady_plan);
+            let cp_c = Arc::clone(&comb_plan);
+            let assert_set_c = assert_set;
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                if let Some(k) = part_id {
+                    sub.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+                    sub.line(&format!(
+                        "void {cls_s}::{afn}(const {frm}& _f, uint32_t _cur, uint32_t _nxt) noexcept {{"
+                    ));
+                    sub.indent += 1;
+                    sub.line("(void)_f; (void)_cur; (void)_nxt;");
+                } else {
+                    sub.assert_return_bool = true;
+                    sub.line(&format!(
+                        "bool {cls_s}::{afn}(const {frm}& _f) noexcept {{"
+                    ));
+                    sub.indent += 1;
+                    sub.line("(void)_f;");
+                }
+                let empty_ring = HashMap::new();
+                let ascope = ReadScope::Member {
+                    overrides: &cp_c.read_overrides,
+                    ring_elem_overrides: &empty_ring,
+                };
+                sub.emit_assertions_only_subset(
+                    &dom_c,
+                    false,
+                    assert_set_c.as_ref(),
+                    &sp_c.assertion_plan,
+                    &ascope,
+                );
+                if part_id.is_none() {
+                    sub.line("return false;");
+                }
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        let reg_dsts = Arc::new(
+            if let Some(k) = part_id
+                && let Some(pp) = shared.active_partition_plan
+            {
+                let part = &pp.partitions[k];
+                part.private_regs
+                    .iter()
+                    .chain(part.boundary_regs.iter())
+                    .map(|&r| (r, sub_part.reg_lvalue_expr(r)))
+                    .collect()
+            } else {
+                sub_em.stateful_reg_member_map(dom)
+            },
+        );
+        let seq_overrides = Arc::new({
+            let mut m = comb_plan.read_overrides.clone();
+            for &r in &all_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                m.insert(r, format!("_f._old_{rname}"));
+            }
+            m
+        });
+        let seq_plan = Arc::new(plan_seq_chunks(
+            &sub_part,
+            &steady_plan.base_seq_stmts,
+            &base_wire_defs,
+            &base_avail_w_arc,
+            &reg_dsts,
+        ));
+        let stmts_arc = Arc::new(steady_plan.base_seq_stmts.clone());
+
+        self.emit_seq_helper_jobs(
+            priv_decls,
+            jobs,
+            next_id,
+            &stmts_arc,
+            &seq_plan,
+            &base_wire_defs,
+            &seq_overrides,
+            &reg_dsts,
+            &base_avail_w_arc,
+            &frame_name,
+            &tag,
+            part_mode,
+        );
+
+        let sid = *next_id;
+        *next_id += 1;
+        let cls_s = cls.clone();
+        let mn = method_name;
+        let frm = frame_name;
+        let cn = cname.to_string();
+        let trace_cn = trace_clock_name.map(ToString::to_string);
+        let dom_c = Arc::clone(dom);
+        let sp_c = Arc::clone(steady_plan);
+        jobs.push(Box::new(move || {
+            let mut sub = CppEmitter::sub(shared, 0);
+            if let Some(k) = part_id {
+                sub.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+                sub.line(&format!("void {cls_s}::{mn}({part_sig}) noexcept {{"));
+                sub.indent += 1;
+                if let Some(pp) = shared.active_partition_plan
+                    && !pp.partitions.is_empty()
+                {
+                    sub.line("(void)_cur; (void)_nxt;");
+                    if !pp.partitions[k].assertions.is_empty() {
+                        sub.line(&format!("part_{k}_.assert_fail = nullptr;"));
+                        sub.line(&format!("part_{k}_.assert_idx = ~0u;"));
+                    }
+                }
+            } else {
+                sub.line(&format!("void {cls_s}::{mn}({part_sig}) noexcept {{"));
+                sub.indent += 1;
+            }
+            sub.line(&format!("{frm} _f;"));
+            if comb_plan.frame_fields.is_empty() {
+                sub.line("(void)_f;");
+            }
+            for z in &comb_plan.zero_inits {
+                sub.line(z);
+            }
+            emit_comb_driver_calls(&mut sub, &comb_plan, &tag, part_id.is_some())?;
+
+            if has_domain_asserts {
+                if part_id.is_some() {
+                    sub.line(&format!("{tag}_asserts(_f, _cur, _nxt);"));
+                } else {
+                    sub.line(&format!(
+                        "if (__builtin_expect({tag}_asserts(_f), 0)) return;"
+                    ));
+                }
+            }
+
+            let mut cross_overrides = comb_plan.read_overrides.clone();
+            for &r in &sp_c.cross_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                let src = sub.reg_read_expr(r);
+                sub.line(&format!("_f._old_{rname} = {src};"));
+                cross_overrides.insert(r, format!("_f._old_{rname}"));
+            }
+
+            if let Some(k) = part_id
+                && let Some(pp) = shared.active_partition_plan
+            {
+                let part = &pp.partitions[k];
+                for &r in &part.boundary_regs {
+                    if !pp.boundary_reg_uncond.get(&r).copied().unwrap_or(false) {
+                        let rname = &shared.sig_names[r.0 as usize];
+                        sub.line(&format!(
+                            "boundary_[_nxt].p{k}.r_{rname} = boundary_[_cur].p{k}.r_{rname};"
+                        ));
+                    }
+                }
+                for &mi in &part.memories {
+                    let ram = &flat.memories[mi];
+                    if pp.boundary_sync_rams.contains(&mi)
+                        && (ram.enable.is_some() || ram.read_enable.is_some())
+                    {
+                        sub.line(&format!(
+                            "boundary_[_nxt].p{k}.ram_q_{mi} = boundary_[_cur].p{k}.ram_q_{mi};"
+                        ));
+                    }
+                }
+            }
+
+            let empty_ring = HashMap::new();
+            let caller_scope = ReadScope::Member {
+                overrides: &cross_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            for (g_idx, grp) in sp_c.groups.iter().enumerate() {
+                let en_s = sub.read_sig(grp.root_en, &caller_scope);
+                if grp.should_outline() {
+                    let mut args = Vec::with_capacity(
+                        grp.ext_params.len() + usize::from(part_id.is_some()) * 2,
+                    );
+                    if part_id.is_some() {
+                        args.push("_cur".to_string());
+                        args.push("_nxt".to_string());
+                    }
+                    for &s in &grp.ext_params {
+                        args.push(sub.read_sig(s, &caller_scope));
+                    }
+                    let g_fn = match part_id {
+                        Some(k) => format!("step_part_{k}_gated_{g_idx}"),
+                        None => format!("step_gated_{cn}_{g_idx}"),
+                    };
+                    sub.line(&format!("if (({en_s}) != 0) {g_fn}({});", args.join(", ")));
+                } else {
+                    sub.line(&format!("if (({en_s}) != 0) {{"));
+                    sub.indent += 1;
+                    sub.emit_gated_group_body(
+                        &dom_c,
+                        &sp_c,
+                        grp,
+                        &cross_overrides,
+                        false,
+                        &base_avail_out_arc,
+                    )?;
+                    sub.indent -= 1;
+                    sub.line("}");
+                }
+            }
+
+            if let Some(k) = part_id
+                && let Some(pp) = shared.active_partition_plan
+            {
+                let part = &pp.partitions[k];
+                let base_isl_set: HashSet<usize> =
+                    sp_c.base_island_indices.iter().copied().collect();
+                for &ii in &part.islands {
+                    if !base_isl_set.contains(&ii) {
+                        let id = dom_c.fused_islands[ii].id;
+                        if pp.boundary_islands.contains(&id) {
+                            let ring_expr = sub.pipe_ring_expr(id);
+                            let head_expr = sub.pipe_head_expr(id);
+                            sub.line(&format!(
+                                "boundary_[_nxt].p{k}.pipe_out_{id} = {ring_expr}[{head_expr}];"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let base_edge_scope = ReadScope::Member {
+                overrides: &cross_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            for &mi in &sp_c.base_memories {
+                sub.emit_memory_edge_for_clock(mi, &flat.memories[mi], dom_c.clock, &base_edge_scope);
+            }
+            for &ii in &sp_c.base_island_indices {
+                sub.emit_island_eval(&dom_c.fused_islands[ii], None, &base_edge_scope)?;
+            }
+
+            for &r in &sp_c.base_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                let src = sub.reg_read_expr(r);
+                sub.line(&format!("_f._old_{rname} = {src};"));
+            }
+
+            let base_seq_scope = ReadScope::Member {
+                overrides: &seq_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            let sblk_pfx = format!("{tag}_sblk");
+            if seq_plan.chunks.is_empty() {
+                emit_seq_ops(
+                    &mut sub,
+                    &stmts_arc,
+                    &seq_plan.inline_in_driver,
+                    &base_wire_defs,
+                    &base_seq_scope,
+                    &reg_dsts,
+                    &base_avail_w_arc,
+                    &sblk_pfx,
+                    part_id.is_some(),
+                )?;
+            } else {
+                for c_idx in 0..seq_plan.chunks.len() {
+                    if part_id.is_some() {
+                        sub.line(&format!("{tag}_seq_{c_idx}(_f, _cur, _nxt);"));
+                    } else {
+                        sub.line(&format!("{tag}_seq_{c_idx}(_f);"));
+                    }
+                }
+            }
+
+            for &ii in &sp_c.base_island_indices {
+                sub.emit_island_commit(&dom_c.fused_islands[ii], None);
+            }
+
+            if let Some(k) = part_id
+                && let Some(pp) = shared.active_partition_plan
+                && !pp.partitions[k].owned_outputs.is_empty()
+            {
+                sub.part_ctx = PartitionEmitMode::ParallelPostOut { part_id: k };
+                sub.line("{");
+                sub.indent += 1;
+                sub.emit_comb_nodes_into_outputs(&pp.partitions[k].owned_output_comb_nodes, false)?;
+                sub.indent -= 1;
+                sub.line("}");
+            }
+            sub.part_ctx = PartitionEmitMode::None;
+            if has_post_comb {
+                sub.emit_call_post_state_comb();
+            }
+            if let Some(ref cn) = trace_cn {
+                sub.line(&format!(
+                    "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cn}\", false);"
+                ));
+            }
+            sub.indent -= 1;
+            sub.line("}");
+            let lines = sub.out.lines().count();
+            Ok(SplitMethod {
+                stable_id: sid,
+                code: sub.out,
+                lines,
+                affinity: None,
+            })
+        }));
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_domain_step_method(
+        &self,
+        cname: &str,
+        method_name: String,
+        frame_name: String,
+        tag: String,
+        dom: &Arc<ClockDomainAnalysis>,
+        reset_active: bool,
+        serial_part_ctx: bool,
+        trace_clock_name: Option<&str>,
+        priv_frames: &mut CppEmitter<'a>,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+    ) -> Result<(), SimError> {
+        let shared = self.shared;
+        let flat = shared.flat;
+        let cls = &shared.class_name;
+        let prep_em = CppEmitter::sub(shared, 0);
+        let (
+            pre_nodes,
+            available_wires,
+            _available_outputs,
+            opt_reset_seq,
+            opt_unreset_seq,
+            unconditional_reads,
+            extra_guarded_reads,
+            guard_plan_val,
+            wire_defs_val,
+            effective_shadows,
+            assertion_plan_val,
+        ) = prep_em.prepare_domain_step_plan(dom, reset_active);
+
+        let est_lines: usize = pre_nodes
+            .iter()
+            .map(|&n| est_comb_node_lines(n, flat))
+            .sum::<usize>()
+            + opt_reset_seq.iter().map(est_stmt_lines).sum::<usize>()
+            + opt_unreset_seq.iter().map(est_stmt_lines).sum::<usize>()
+            + dom.stateful_reset_stmts.iter().map(est_stmt_lines).sum::<usize>()
+            + 16;
+
+        if est_lines <= FRAME_METHOD_THRESHOLD_LINES {
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let mn = method_name;
+            let trace_cn = trace_clock_name.map(ToString::to_string);
+            let dom_c = Arc::clone(dom);
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                if serial_part_ctx {
+                    sub.part_ctx = PartitionEmitMode::Serial;
+                }
+                sub.line(&format!("void {cls_s}::{mn}() noexcept {{"));
+                sub.indent += 1;
+                sub.emit_domain_step_body(&dom_c, reset_active)?;
+                if serial_part_ctx && !reset_active {
+                    sub.line("eval_comb();");
+                } else {
+                    sub.emit_call_post_state_comb();
+                }
+                if let Some(ref cn) = trace_cn {
+                    let rst_b = if reset_active { "true" } else { "false" };
+                    sub.line(&format!(
+                        "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cn}\", {rst_b});"
+                    ));
+                }
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+            return Ok(());
+        }
+
+        let guard_plan = Arc::new(guard_plan_val);
+        let wire_defs = Arc::new(wire_defs_val);
+        let avail_w_arc = Arc::new(available_wires);
+        let assertion_plan = Arc::new(assertion_plan_val);
+        let opt_reset_arc = Arc::new(opt_reset_seq);
+        let opt_unreset_arc = Arc::new(opt_unreset_seq);
+
+        let live_nodes: Vec<CombNode> = pre_nodes
+            .iter()
+            .copied()
+            .filter(|cnode| {
+                let mut ws = Vec::new();
+                collect_comb_node_written_sigs(*cnode, flat, &mut ws);
+                ws.is_empty() || !ws.iter().all(|s| guard_plan.dead_sigs.contains(s))
+            })
+            .collect();
+
+        let mut seq_external_uses = unconditional_reads;
+        for (s, _) in &extra_guarded_reads {
+            seq_external_uses.insert(*s);
+        }
+        prep_em.collect_assertion_reads_for_dom(dom, reset_active, &assertion_plan, &mut seq_external_uses);
+        collect_seq_external_reads_complete(
+            shared,
+            &opt_reset_arc,
+            &wire_defs,
+            &avail_w_arc,
+            &mut seq_external_uses,
+        );
+        collect_seq_external_reads_complete(
+            shared,
+            &opt_unreset_arc,
+            &wire_defs,
+            &avail_w_arc,
+            &mut seq_external_uses,
+        );
+        for gs in guard_plan.node_guards.values() {
+            seq_external_uses.extend(gs.iter().copied());
+        }
+
+        let scheduled =
+            schedule_comb_nodes_by_guard(&live_nodes, &guard_plan.node_guards, &HashSet::new(), flat);
+        let sched_items: Vec<FrameCombItem> = scheduled.into_iter().map(FrameCombItem::Node).collect();
+        let comb_plan = Arc::new(plan_comb_frame(
+            shared,
+            sched_items,
+            &guard_plan.node_guards,
+            Vec::new(),
+            &seq_external_uses,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            false,
+            &effective_shadows,
+        ));
+
+        let dom_step_part_mode = if serial_part_ctx {
+            PartitionEmitMode::Serial
+        } else {
+            PartitionEmitMode::None
+        };
+        emit_frame_struct(priv_frames, &frame_name, &comb_plan.frame_fields);
+        emit_helper_comb_jobs(
+            shared,
+            cls,
+            priv_decls,
+            jobs,
+            next_id,
+            &comb_plan,
+            frame_name.clone(),
+            tag.clone(),
+            dom_step_part_mode,
+            None,
+        );
+
+        let has_dom_asserts = flat
+            .assertions
+            .iter()
+            .any(|a| a.clock == dom.clock && !(reset_active && a.disabled_on_reset));
+        if has_dom_asserts {
+            let assert_fn = format!("{tag}_asserts");
+            priv_decls.line(&format!("bool {assert_fn}(const {frame_name}& _f) noexcept;"));
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let frm = frame_name.clone();
+            let afn = assert_fn;
+            let dom_c = Arc::clone(dom);
+            let ap_c = Arc::clone(&assertion_plan);
+            let cp_c = Arc::clone(&comb_plan);
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                if serial_part_ctx {
+                    sub.part_ctx = PartitionEmitMode::Serial;
+                }
+                sub.assert_return_bool = true;
+                sub.line(&format!("bool {cls_s}::{afn}(const {frm}& _f) noexcept {{"));
+                sub.indent += 1;
+                sub.line("(void)_f;");
+                let empty_ring = HashMap::new();
+                let ascope = ReadScope::Member {
+                    overrides: &cp_c.read_overrides,
+                    ring_elem_overrides: &empty_ring,
+                };
+                sub.emit_assertions_only(&dom_c, reset_active, &ap_c, &ascope);
+                sub.line("return false;");
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+
+        let mut ser_em = CppEmitter::sub(shared, 0);
+        if serial_part_ctx {
+            ser_em.part_ctx = PartitionEmitMode::Serial;
+        }
+        let reg_dsts = Arc::new(ser_em.stateful_reg_member_map(dom));
+        let seq_overrides = Arc::new({
+            let mut m = comb_plan.read_overrides.clone();
+            for &r in &effective_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                m.insert(r, format!("_f._old_{rname}"));
+            }
+            m
+        });
+        let empty_wdefs = Arc::new(HashMap::new());
+        let empty_wset = Arc::new(HashSet::new());
+        let all_reg_dsts = Arc::new(ser_em.all_reg_member_map());
+        let reset_const_stmts_arc = Arc::new(dom.stateful_reset_stmts.clone());
+
+        let rst_const_plan = reset_active.then(|| {
+            Arc::new(plan_seq_chunks(
+                &ser_em,
+                &reset_const_stmts_arc,
+                &empty_wdefs,
+                &empty_wset,
+                &reg_dsts,
+            ))
+        });
+        if let Some(ref p) = rst_const_plan {
+            self.emit_seq_helper_jobs(
+                priv_decls,
+                jobs,
+                next_id,
+                &reset_const_stmts_arc,
+                p,
+                &empty_wdefs,
+                &seq_overrides,
+                &reg_dsts,
+                &empty_wset,
+                &frame_name,
+                &format!("{tag}_rc"),
+                dom_step_part_mode,
+            );
+        }
+
+        let opt_rst_plan = (!reset_active).then(|| {
+            Arc::new(plan_seq_chunks(
+                &ser_em,
+                &opt_reset_arc,
+                &wire_defs,
+                &avail_w_arc,
+                &reg_dsts,
+            ))
+        });
+        if let Some(ref p) = opt_rst_plan {
+            self.emit_seq_helper_jobs(
+                priv_decls,
+                jobs,
+                next_id,
+                &opt_reset_arc,
+                p,
+                &wire_defs,
+                &seq_overrides,
+                &reg_dsts,
+                &avail_w_arc,
+                &frame_name,
+                &format!("{tag}_rs"),
+                dom_step_part_mode,
+            );
+        }
+
+        let opt_unrst_plan = Arc::new(plan_seq_chunks(
+            &ser_em,
+            &opt_unreset_arc,
+            &wire_defs,
+            &avail_w_arc,
+            &reg_dsts,
+        ));
+        self.emit_seq_helper_jobs(
+            priv_decls,
+            jobs,
+            next_id,
+            &opt_unreset_arc,
+            &opt_unrst_plan,
+            &wire_defs,
+            &seq_overrides,
+            &reg_dsts,
+            &avail_w_arc,
+            &frame_name,
+            &format!("{tag}_ur"),
+            dom_step_part_mode,
+        );
+
+        let sid = *next_id;
+        *next_id += 1;
+        let cls_s = cls.clone();
+        let mn = method_name;
+        let frm = frame_name;
+        let trace_cn = trace_clock_name.map(ToString::to_string);
+        let dom_c = Arc::clone(dom);
+        let _ = cname;
+        jobs.push(Box::new(move || {
+            let mut sub = CppEmitter::sub(shared, 0);
+            if serial_part_ctx {
+                sub.part_ctx = PartitionEmitMode::Serial;
+            }
+            sub.line(&format!("void {cls_s}::{mn}() noexcept {{"));
+            sub.indent += 1;
+            sub.line(&format!("{frm} _f;"));
+            if comb_plan.frame_fields.is_empty() {
+                sub.line("(void)_f;");
+            }
+            for z in &comb_plan.zero_inits {
+                sub.line(z);
+            }
+            emit_comb_driver_calls(&mut sub, &comb_plan, &tag, false)?;
+
+            if has_dom_asserts {
+                sub.line(&format!(
+                    "if (__builtin_expect({tag}_asserts(_f), 0)) return;"
+                ));
+            }
+            let empty_ring = HashMap::new();
+            let edge_scope = ReadScope::Member {
+                overrides: &comb_plan.read_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            for (i, ram) in flat.memories.iter().enumerate() {
+                if ram.active_on_clock(dom_c.clock) {
+                    sub.emit_memory_edge_for_clock(i, ram, dom_c.clock, &edge_scope);
+                }
+            }
+            let mut evaluated_islands = Vec::new();
+            for isl in &dom_c.fused_islands {
+                if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {
+                    continue;
+                }
+                sub.emit_island_eval(isl, None, &edge_scope)?;
+                evaluated_islands.push(isl);
+            }
+            for &r in &effective_shadows {
+                let rname = &shared.sig_names[r.0 as usize];
+                let src = sub.reg_read_expr(r);
+                sub.line(&format!("_f._old_{rname} = {src};"));
+            }
+
+            let seq_scope = ReadScope::Member {
+                overrides: &seq_overrides,
+                ring_elem_overrides: &empty_ring,
+            };
+            if reset_active {
+                if let Some(ref p) = rst_const_plan {
+                    let empty = HashMap::new();
+                    let const_scope = ReadScope::PureLocal { locals: &empty };
+                    if p.chunks.is_empty() {
+                        emit_seq_ops(
+                            &mut sub,
+                            &reset_const_stmts_arc,
+                            &p.inline_in_driver,
+                            &empty_wdefs,
+                            &const_scope,
+                            &reg_dsts,
+                            &empty_wset,
+                            &format!("{tag}_rc_sblk"),
+                            false,
+                        )?;
+                    } else {
+                        for ci in 0..p.chunks.len() {
+                            sub.line(&format!("{tag}_rc_seq_{ci}(_f);"));
+                        }
+                    }
+                }
+                if !dom_c.cascaded_async_reset_stmts.is_empty() {
+                    let empty = HashMap::new();
+                    let const_scope = ReadScope::PureLocal { locals: &empty };
+                    sub.emit_seq_stmts(
+                        &dom_c,
+                        &dom_c.cascaded_async_reset_stmts,
+                        &const_scope,
+                        &all_reg_dsts,
+                        false,
+                    )?;
+                }
+            } else if let Some(ref p) = opt_rst_plan {
+                if p.chunks.is_empty() {
+                    emit_seq_ops(
+                        &mut sub,
+                        &opt_reset_arc,
+                        &p.inline_in_driver,
+                        &wire_defs,
+                        &seq_scope,
+                        &reg_dsts,
+                        &avail_w_arc,
+                        &format!("{tag}_rs_sblk"),
+                        false,
+                    )?;
+                } else {
+                    for ci in 0..p.chunks.len() {
+                        sub.line(&format!("{tag}_rs_seq_{ci}(_f);"));
+                    }
+                }
+            }
+
+            if opt_unrst_plan.chunks.is_empty() {
+                emit_seq_ops(
+                    &mut sub,
+                    &opt_unreset_arc,
+                    &opt_unrst_plan.inline_in_driver,
+                    &wire_defs,
+                    &seq_scope,
+                    &reg_dsts,
+                    &avail_w_arc,
+                    &format!("{tag}_ur_sblk"),
+                    false,
+                )?;
+            } else {
+                for ci in 0..opt_unrst_plan.chunks.len() {
+                    sub.line(&format!("{tag}_ur_seq_{ci}(_f);"));
+                }
+            }
+
+            for isl in &dom_c.fused_islands {
+                if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {
+                    sub.line(&format!("init_pipe_{}(true);", isl.id));
+                } else if evaluated_islands.iter().any(|e| e.id == isl.id) {
+                    sub.emit_island_commit(isl, None);
+                }
+            }
+            if serial_part_ctx && !reset_active {
+                sub.line("eval_comb();");
+            } else {
+                sub.emit_call_post_state_comb();
+            }
+            if let Some(ref cn) = trace_cn {
+                let rst_b = if reset_active { "true" } else { "false" };
+                sub.line(&format!(
+                    "if (trace_enabled && (nw_fp_ || vcd_fp_)) trace_record(\"{cn}\", {rst_b});"
+                ));
+            }
+            sub.indent -= 1;
+            sub.line("}");
+            sub.part_ctx = PartitionEmitMode::None;
+            let lines = sub.out.lines().count();
+            Ok(SplitMethod {
+                stable_id: sid,
+                code: sub.out,
+                lines,
+                affinity: None,
+            })
+        }));
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_seq_helper_jobs(
+        &self,
+        priv_decls: &mut CppEmitter<'a>,
+        jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
+        next_id: &mut usize,
+        stmts: &Arc<Vec<Stmt>>,
+        seq_plan: &Arc<SeqChunkPlan>,
+        wire_defs: &Arc<WireDefs<'a>>,
+        seq_overrides: &Arc<HashMap<FlatSigId, String>>,
+        reg_dsts: &Arc<HashMap<FlatSigId, String>>,
+        in_scope_wires: &Arc<HashSet<FlatSigId>>,
+        frame_name: &str,
+        tag: &str,
+        part_mode: PartitionEmitMode,
+    ) {
+        let shared = self.shared;
+        let cls = &shared.class_name;
+        let has_cur_nxt = matches!(part_mode, PartitionEmitMode::ParallelStep { .. });
+        let part_params = if has_cur_nxt {
+            ", uint32_t _cur, uint32_t _nxt"
+        } else {
+            ""
+        };
+        let sblk_pfx = format!("{tag}_sblk");
+
+        for op in &seq_plan.ops {
+            if let SeqChunkOp::CallOutlined {
+                stmt_idx,
+                outlined_idx,
+            } = op
+            {
+                let fn_name = format!("{sblk_pfx}_{outlined_idx}");
+                priv_decls.line(&format!(
+                    "[[gnu::noinline]] void {fn_name}(const {frame_name}& _f{part_params}) noexcept;"
+                ));
+                let sid = *next_id;
+                *next_id += 1;
+                let cls_s = cls.clone();
+                let frm = frame_name.to_string();
+                let st_idx = *stmt_idx;
+                let stmts_c = Arc::clone(stmts);
+                let wd_c = Arc::clone(wire_defs);
+                let ov_c = Arc::clone(seq_overrides);
+                let rd_c = Arc::clone(reg_dsts);
+                let isw_c = Arc::clone(in_scope_wires);
+                jobs.push(Box::new(move || {
+                    let Stmt::If { then_stmts, .. } = &stmts_c[st_idx] else {
+                        unreachable!();
+                    };
+                    let mut sub = CppEmitter::sub(shared, 0);
+                    sub.part_ctx = part_mode;
+                    sub.line(&format!(
+                        "void {cls_s}::{fn_name}(const {frm}& _f{part_params}) noexcept {{"
+                    ));
+                    sub.indent += 1;
+                    sub.line("(void)_f;");
+                    if has_cur_nxt {
+                        sub.line("(void)_cur; (void)_nxt;");
+                    }
+                    let empty_ring = HashMap::new();
+                    let seq_scope = ReadScope::Member {
+                        overrides: &ov_c,
+                        ring_elem_overrides: &empty_ring,
+                    };
+                    sub.emit_stmts_with_seq_opt(then_stmts, &wd_c, &seq_scope, &rd_c, &isw_c)?;
+                    sub.indent -= 1;
+                    sub.line("}");
+                    sub.part_ctx = PartitionEmitMode::None;
+                    let lines = sub.out.lines().count();
+                    Ok(SplitMethod {
+                        stable_id: sid,
+                        code: sub.out,
+                        lines,
+                        affinity: None,
+                    })
+                }));
+            }
+        }
+
+        for (c_idx, chunk_ops) in seq_plan.chunks.iter().enumerate() {
+            let fn_name = format!("{tag}_seq_{c_idx}");
+            priv_decls.line(&format!(
+                "void {fn_name}(const {frame_name}& _f{part_params}) noexcept;"
+            ));
+            let sid = *next_id;
+            *next_id += 1;
+            let cls_s = cls.clone();
+            let frm = frame_name.to_string();
+            let ops = chunk_ops.clone();
+            let pfx = sblk_pfx.clone();
+            let stmts_c = Arc::clone(stmts);
+            let wd_c = Arc::clone(wire_defs);
+            let ov_c = Arc::clone(seq_overrides);
+            let rd_c = Arc::clone(reg_dsts);
+            let isw_c = Arc::clone(in_scope_wires);
+            jobs.push(Box::new(move || {
+                let mut sub = CppEmitter::sub(shared, 0);
+                sub.part_ctx = part_mode;
+                sub.line(&format!(
+                    "void {cls_s}::{fn_name}(const {frm}& _f{part_params}) noexcept {{"
+                ));
+                sub.indent += 1;
+                sub.line("(void)_f;");
+                if has_cur_nxt {
+                    sub.line("(void)_cur; (void)_nxt;");
+                }
+                let empty_ring = HashMap::new();
+                let seq_scope = ReadScope::Member {
+                    overrides: &ov_c,
+                    ring_elem_overrides: &empty_ring,
+                };
+                emit_seq_ops(
+                    &mut sub,
+                    &stmts_c,
+                    &ops,
+                    &wd_c,
+                    &seq_scope,
+                    &rd_c,
+                    &isw_c,
+                    &pfx,
+                    has_cur_nxt,
+                )?;
+                sub.indent -= 1;
+                sub.line("}");
+                sub.part_ctx = PartitionEmitMode::None;
+                let lines = sub.out.lines().count();
+                Ok(SplitMethod {
+                    stable_id: sid,
+                    code: sub.out,
+                    lines,
+                    affinity: None,
+                })
+            }));
+        }
+    }
+}
+
+fn emit_frame_struct(em: &mut CppEmitter<'_>, name: &str, fields: &[FrameFieldInit]) {
+    em.line(&format!("struct {name} {{"));
+    em.indent += 1;
+    if fields.is_empty() {
+        em.line("uint8_t _dummy;");
+    } else {
+        for f in fields {
+            em.line(&f.cpp_decl);
+        }
+    }
+    em.indent -= 1;
+    em.line("};");
+}
+
+fn strip_leading_noinline_and_qualify(code: &str, cls: &str) -> String {
+    let mut out = String::with_capacity(code.len() + 32);
+    for line in code.lines() {
+        let trimmed = line.trim_start();
+        let line_no_attr = trimmed.strip_prefix("[[gnu::noinline]] ").unwrap_or(trimmed);
+        if let Some(rest) = line_no_attr.strip_prefix("void ")
+            && !line.starts_with("  ")
+        {
+            let _ = writeln!(out, "void {cls}::{rest}");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn qualify_member_definitions(code: &str, cls: &str) -> String {
+    let mut out = String::with_capacity(code.len() + 64);
+    for line in code.lines() {
+        if !line.starts_with(' ')
+            && let Some(rest) = line.strip_prefix("void ")
+        {
+            let _ = writeln!(out, "void {cls}::{rest}");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}

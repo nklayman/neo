@@ -48,6 +48,26 @@ fn examples_imports_main() -> PathBuf {
         .expect("locate examples/simple/imports/src/main.neo")
 }
 
+fn examples_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .canonicalize()
+        .expect("locate examples directory")
+}
+
+fn find_cpp_compiler() -> Option<&'static str> {
+    for cand in ["clang++", "g++", "c++"] {
+        if std::process::Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn examples_seq_neo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/simple/seq/seq.neo")
@@ -1377,4 +1397,189 @@ module MtPipe(t: Timing) {
         tr_err.contains("`--sim-threads` is not supported with `--sim-trace`"),
         "stderr: {tr_err}"
     );
+}
+
+#[test]
+fn cli_build_sim_split_files_and_validation() {
+    let tmp = TempDir::new("sim_split_cli");
+    let cordic = examples_root().join("advanced/cordic/cordic.neo");
+    let out_dir = tmp.path().join("split_out");
+
+    let (code, _, err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim",
+        "--split-files",
+        "--sim-split-units",
+        "4",
+        "-j",
+        "4",
+        "--out",
+        out_dir.to_str().unwrap(),
+        cordic.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr:\n{err}");
+    assert!(out_dir.join("Cordic16.sim.hpp").is_file());
+    let mut cpp_units: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("cpp"))
+        .collect();
+    cpp_units.sort();
+    assert!(!cpp_units.is_empty() && cpp_units.len() <= 4);
+
+    // Compile all emitted units + a tiny driver into an executable and verify execution.
+    if let Some(cxx) = find_cpp_compiler() {
+        let driver = tmp.write_file(
+            "driver.cpp",
+            r#"
+#include "Cordic16.sim.hpp"
+#include <iostream>
+int main() {
+    Cordic16Sim sim;
+    sim.angle = 0x20000000;
+    for (int i = 0; i < 20; ++i) sim.step();
+    if (sim.cos_out == 0 && sim.sin_out == 0) return 1;
+    std::cout << sim.cos_out << " " << sim.sin_out << "\n";
+    return 0;
+}
+"#,
+        );
+        let exe = tmp.path().join("cordic_split_bin");
+        let mut cmd = std::process::Command::new(cxx);
+        cmd.args(["-O2", "-std=c++20", "-I"])
+            .arg(&out_dir)
+            .arg(&driver);
+        for u in &cpp_units {
+            cmd.arg(u);
+        }
+        let out = cmd.arg("-o").arg(&exe).output().expect("compile split sim");
+        assert!(
+            out.status.success(),
+            "C++ compile failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success());
+    }
+
+    // Negative: --sim-split-units without --split-files
+    let (bad1, _, err1) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim",
+        "--sim-split-units",
+        "4",
+        cordic.to_str().unwrap(),
+    ]);
+    assert_eq!(bad1, 1);
+    assert!(
+        err1.contains("`--sim-split-units` requires `--format sim --split-files`"),
+        "stderr: {err1}"
+    );
+
+    // Negative: --format sv --split-files --sim-split-units 4
+    let sv_dir = tmp.path().join("sv_out");
+    let (bad2, _, err2) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sv",
+        "--split-files",
+        "--sim-split-units",
+        "4",
+        "--out",
+        sv_dir.to_str().unwrap(),
+        cordic.to_str().unwrap(),
+    ]);
+    assert_eq!(bad2, 1);
+    assert!(
+        err2.contains("`--sim-split-units` requires `--format sim --split-files`"),
+        "stderr: {err2}"
+    );
+
+    // Negative: --sim-split-units 0
+    let (bad3, _, err3) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim",
+        "--split-files",
+        "--sim-split-units",
+        "0",
+        "--out",
+        out_dir.to_str().unwrap(),
+        cordic.to_str().unwrap(),
+    ]);
+    assert_eq!(bad3, 1);
+    assert!(
+        err3.contains("`--sim-split-units` must be at least 1"),
+        "stderr: {err3}"
+    );
+}
+
+#[test]
+fn cli_sim_parallel_split_large_design_and_clean_cache() {
+    if find_cpp_compiler().is_none() {
+        return;
+    }
+    let tmp = TempDir::new("sim_parallel_large");
+    let mut src = String::from(
+        r#"
+@top
+module SplitInteractiveTop(clk: Clock(reset: sync)) {
+  input x(Dynamic(clk)): Int(32);
+  output y(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  reg r0(t): Int(32) = 1#32;
+  reg r1(t): Int(32) = 2#32;
+"#,
+    );
+    for i in 0..450 {
+        if i == 0 {
+            src.push_str("  logic w_0(t): Int(32) = r0 + x;\n");
+        } else {
+            src.push_str(&format!(
+                "  logic w_{i}(t): Int(32) = w_{} ^ ({i}#32 + r1);\n",
+                i - 1
+            ));
+        }
+    }
+    src.push_str(
+        r#"  seq clk {
+    r0 = r1 + w_449;
+    r1 = r0 ^ 3#32;
+  }
+  assign y = w_449;
+}
+"#,
+    );
+    let neo_file = tmp.write_file("large_inter.neo", &src);
+    let (code, out, err) = run_cli_capture(&[
+        "neo",
+        "sim",
+        "-j",
+        "4",
+        "--cycles",
+        "3",
+        neo_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr:\n{err}");
+    assert!(out.contains("r0"), "stdout:\n{out}");
+
+    // Ensure no temporary split build directories linger inside neo-sim-cache.
+    let cache_dir = std::env::temp_dir().join("neo-sim-cache");
+    if cache_dir.is_dir() {
+        for entry in std::fs::read_dir(&cache_dir).unwrap().flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            assert!(
+                !s.starts_with("sim_build_"),
+                "found leftover split build dir in cache: {s}"
+            );
+        }
+    }
 }

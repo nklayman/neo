@@ -56,6 +56,9 @@ pub struct SimOptions {
     /// Bypass minimum work-cost profitability threshold for intra-cycle RepCut partitioning
     /// (used for differential testing on small designs).
     pub force_partition: bool,
+    /// Number of Rust worker threads used during C++20 code generation (`0` = auto up to 16,
+    /// `1` = single-threaded). Does not affect generated simulator runtime behavior.
+    pub codegen_threads: usize,
 }
 
 impl Default for SimOptions {
@@ -66,8 +69,64 @@ impl Default for SimOptions {
             enable_trace: false,
             threads: 1,
             force_partition: false,
+            codegen_threads: 1,
         }
     }
+}
+
+pub(crate) fn resolve_codegen_threads(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16)
+    } else {
+        requested.max(1)
+    }
+}
+
+pub(crate) fn run_parallel<T, R, F>(
+    items: Vec<T>,
+    threads: usize,
+    f: F,
+) -> Result<Vec<R>, SimError>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> Result<R, SimError> + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let n_threads = threads.max(1).min(len);
+    if n_threads <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let slots: Vec<std::sync::Mutex<Option<T>>> = items
+        .into_iter()
+        .map(|it| std::sync::Mutex::new(Some(it)))
+        .collect();
+    let results: Vec<std::sync::Mutex<Option<Result<R, SimError>>>> =
+        (0..len).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= len {
+                    break;
+                }
+                let item = slots[idx].lock().unwrap().take().unwrap();
+                let res = f(item);
+                *results[idx].lock().unwrap() = Some(res);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().unwrap())
+        .collect()
 }
 
 /// Emits a self-contained C++20 simulator header for `flat` + `analyzed`.
@@ -97,7 +156,7 @@ pub(crate) fn emit_cpp_with_mt(
     clock_indep: &ClockIndependenceInfo,
     partition_plans: &[Option<DomainPartitionPlan>],
 ) -> Result<String, SimError> {
-    let mut em = CppEmitter::new_with_mt(
+    let shared = EmitShared::new_with_mt(
         flat,
         analyzed,
         options,
@@ -105,6 +164,7 @@ pub(crate) fn emit_cpp_with_mt(
         clock_indep,
         partition_plans,
     );
+    let mut em = CppEmitter::new(&shared);
     em.emit_all()?;
     Ok(em.out)
 }
@@ -128,7 +188,7 @@ pub(crate) fn emit_gpu_cpp(
     };
     let empty_indep = ClockIndependenceInfo::empty(flat.clocks.len());
     let no_parts = vec![None; analyzed.domains.len()];
-    let mut em = CppEmitter::new_with_mt(
+    let shared = EmitShared::new_with_mt(
         flat,
         analyzed,
         &sim_options,
@@ -139,11 +199,12 @@ pub(crate) fn emit_gpu_cpp(
         &empty_indep,
         &no_parts,
     );
+    let mut em = CppEmitter::new(&shared);
     em.emit_all()?;
     Ok(em.out)
 }
 
-struct GpuContext<'a> {
+pub(crate) struct GpuContext<'a> {
     options: &'a GpuSimOptions,
     layout: &'a WarpTileLayout,
 }
@@ -163,7 +224,7 @@ struct IndexedActionCtx<'a, 'b> {
     skips: &'a [IndexedSkip],
 }
 
-enum FoldedAssertionGroup {
+pub(crate) enum FoldedAssertionGroup {
     MultiPortPopcountLte1 {
         message: String,
         disabled_on_reset: bool,
@@ -186,7 +247,7 @@ enum FoldedAssertionGroup {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PartitionEmitMode {
+pub(crate) enum PartitionEmitMode {
     None,
     Serial,
     ParallelStep { part_id: usize },
@@ -194,12 +255,12 @@ enum PartitionEmitMode {
 }
 
 #[derive(Default)]
-struct FoldedAssertionPlan {
-    folded_predicates: HashSet<FlatSigId>,
-    groups: Vec<FoldedAssertionGroup>,
+pub(crate) struct FoldedAssertionPlan {
+    pub(crate) folded_predicates: HashSet<FlatSigId>,
+    pub(crate) groups: Vec<FoldedAssertionGroup>,
 }
 
-enum ReadScope<'a> {
+pub(crate) enum ReadScope<'a> {
     /// Top-level / `eval_comb` / `step`: reads ports from `this->`, stateful regs from `r_`,
     /// ring outputs from `pipe_ring_k[pipe_head_k].o_slot`, comb wires from locals `w_`.
     Member {
@@ -214,20 +275,20 @@ enum ReadScope<'a> {
     },
 }
 
-struct GatedGroupPlan {
-    root_en: FlatSigId,
-    comb_nodes: Vec<CombNode>,
-    memories: Vec<usize>,
-    island_indices: Vec<usize>,
-    seq_stmts: Vec<Stmt>,
-    internal_shadows: Vec<FlatSigId>,
-    ext_params: Vec<FlatSigId>,
-    wire_defs_sigs: HashSet<FlatSigId>,
-    unshadowed_regs: HashSet<FlatSigId>,
+pub(crate) struct GatedGroupPlan {
+    pub(crate) root_en: FlatSigId,
+    pub(crate) comb_nodes: Vec<CombNode>,
+    pub(crate) memories: Vec<usize>,
+    pub(crate) island_indices: Vec<usize>,
+    pub(crate) seq_stmts: Vec<Stmt>,
+    pub(crate) internal_shadows: Vec<FlatSigId>,
+    pub(crate) ext_params: Vec<FlatSigId>,
+    pub(crate) wire_defs_sigs: HashSet<FlatSigId>,
+    pub(crate) unshadowed_regs: HashSet<FlatSigId>,
 }
 
 impl GatedGroupPlan {
-    fn should_outline(&self) -> bool {
+    pub(crate) fn should_outline(&self) -> bool {
         self.ext_params.len() <= 112
             && (!self.memories.is_empty()
                 || !self.island_indices.is_empty()
@@ -235,88 +296,103 @@ impl GatedGroupPlan {
     }
 }
 
-struct DomainSteadyPlan {
-    guard_plan: PreSeqGuardPlan,
-    assertion_plan: FoldedAssertionPlan,
-    groups: Vec<GatedGroupPlan>,
-    base_pre_nodes: Vec<CombNode>,
-    base_memories: Vec<usize>,
-    base_island_indices: Vec<usize>,
-    base_seq_stmts: Vec<Stmt>,
-    cross_shadows: Vec<FlatSigId>,
-    base_shadows: Vec<FlatSigId>,
+pub(crate) struct DomainSteadyPlan {
+    pub(crate) guard_plan: PreSeqGuardPlan,
+    pub(crate) assertion_plan: FoldedAssertionPlan,
+    pub(crate) groups: Vec<GatedGroupPlan>,
+    pub(crate) base_pre_nodes: Vec<CombNode>,
+    pub(crate) base_memories: Vec<usize>,
+    pub(crate) base_island_indices: Vec<usize>,
+    pub(crate) base_seq_stmts: Vec<Stmt>,
+    pub(crate) cross_shadows: Vec<FlatSigId>,
+    pub(crate) base_shadows: Vec<FlatSigId>,
     /// Intersection of `step_<clk>()` runtime guards per cached `c_*` state wire, filtered to
     /// scalars/wires valid inside `eval_state_comb()`.
-    cached_wire_guards: HashMap<FlatSigId, HashSet<FlatSigId>>,
+    pub(crate) cached_wire_guards: HashMap<FlatSigId, HashSet<FlatSigId>>,
 }
 
-struct PartitionSubset<'a> {
-    part: &'a crate::partition::PartitionSpec,
-    assert_set: HashSet<usize>,
-    mem_set: HashSet<usize>,
-    island_set: HashSet<usize>,
+pub(crate) struct PartitionSubset<'a> {
+    pub(crate) part: &'a crate::partition::PartitionSpec,
+    pub(crate) assert_set: HashSet<usize>,
+    pub(crate) mem_set: HashSet<usize>,
+    pub(crate) island_set: HashSet<usize>,
 }
 
-struct CppEmitter<'a> {
-    flat: &'a FlatDesign,
-    analyzed: &'a AnalyzedDesign,
-    options: &'a SimOptions,
-    clock_indep: &'a ClockIndependenceInfo,
-    active_partition_plan: Option<&'a DomainPartitionPlan>,
-    class_name: String,
-    out: String,
-    indent: usize,
+pub(crate) struct EmitShared<'a> {
+    pub(crate) flat: &'a FlatDesign,
+    pub(crate) analyzed: &'a AnalyzedDesign,
+    pub(crate) options: &'a SimOptions,
+    pub(crate) clock_indep: &'a ClockIndependenceInfo,
+    pub(crate) active_partition_plan: Option<&'a DomainPartitionPlan>,
+    pub(crate) class_name: String,
     /// All non-clock, non-reset input ports (width > 0).
-    data_inputs: Vec<&'a FlatPort>,
+    pub(crate) data_inputs: Vec<&'a FlatPort>,
     /// All output ports (width > 0).
-    data_outputs: Vec<&'a FlatPort>,
+    pub(crate) data_outputs: Vec<&'a FlatPort>,
     /// Map island_id -> &PipelineIsland.
-    islands: HashMap<usize, &'a PipelineIsland>,
+    pub(crate) islands: HashMap<usize, &'a PipelineIsland>,
     /// Map signal -> sanitized member/local base name.
-    sig_names: Vec<String>,
+    pub(crate) sig_names: Vec<String>,
     /// Ordered list of signals traced when `options.enable_trace` is true.
-    traced_signals: Vec<FlatSigId>,
+    pub(crate) traced_signals: Vec<FlatSigId>,
     /// Set of combinational wire signals mirrored onto `tw_<name>` members for tracing.
-    traced_wires: HashSet<FlatSigId>,
+    pub(crate) traced_wires: HashSet<FlatSigId>,
     /// Signals statically guaranteed to be at-most-one-hot (`firstOne` / `oneHot`).
-    guaranteed_onehot: HashSet<FlatSigId>,
+    pub(crate) guaranteed_onehot: HashSet<FlatSigId>,
     /// Whether state-only combinational splitting (`eval_state_comb` + `c_*` cache) is enabled.
-    use_state_cache: bool,
+    pub(crate) use_state_cache: bool,
     /// Nodes already computed by `eval_state_comb()` (skipped in `pre_seq_comb_nodes`).
-    state_output_comb_set: HashSet<CombNode>,
+    pub(crate) state_output_comb_set: HashSet<CombNode>,
     /// Internal wire signals cached in `c_<name>` members by `eval_state_comb()`.
-    cached_state_wire_set: HashSet<FlatSigId>,
+    pub(crate) cached_state_wire_set: HashSet<FlatSigId>,
     /// Output port signals computed by `eval_state_comb()` (already up to date before `step_clk()`).
-    cached_state_output_set: HashSet<FlatSigId>,
+    pub(crate) cached_state_output_set: HashSet<FlatSigId>,
     /// Stateful `HwType::Array` registers unpacked to `std::array<storage_t<ElemW>, Count>`.
-    unpacked_arrays: HashMap<FlatSigId, UnpackedArrayInfo>,
-    /// Counter for unique local temporary names inside compressed seq blocks.
-    tmp_id: usize,
-    /// When set, a captured assertion failure leaves the step body with `goto <label>;`
-    /// instead of `return;` (used inside the fused `run_<clk>()` driver loop).
-    assert_exit_label: Option<String>,
-    /// Set once an assertion exit `goto` has been emitted for `assert_exit_label`.
-    assert_exit_used: bool,
+    pub(crate) unpacked_arrays: HashMap<FlatSigId, UnpackedArrayInfo>,
     /// Optional GPU emission context (`None` = standard CPU simulator).
     gpu: Option<GpuContext<'a>>,
-    /// When true on GPU, non-reset `PortInput` reads use `_in.<name>` and `PortOutput`
-    /// reads/writes use `_out.<name>`. False inside `run_<clk>()` where locals shadow them.
-    gpu_port_prefix: bool,
-    /// When true on GPU (inside `run_<clk>()`), cached state wires live in local `c_*` vars
-    /// rather than `_tile->c_*`.
-    c_wires_are_locals: bool,
     /// Input port signals that act as clock domain reset pins (remain fields on `<Class>`).
-    reset_port_sigs: HashSet<FlatSigId>,
-    /// Sequential assertion ID counter used by GPU assertion capture.
-    next_assert_id: u32,
-    /// Current RepCut emission context (`None` when not emitting partitioned single-clock state).
-    part_ctx: PartitionEmitMode,
-    /// Global assertion index currently being lowered (for deterministic worker capture).
-    cur_assert_idx: usize,
+    pub(crate) reset_port_sigs: HashSet<FlatSigId>,
 }
 
-impl<'a> CppEmitter<'a> {
-    fn new_with_mt(
+pub(crate) struct CppEmitter<'a> {
+    pub(crate) shared: &'a EmitShared<'a>,
+    pub(crate) out: String,
+    pub(crate) indent: usize,
+    /// Counter for unique local temporary names inside compressed seq blocks.
+    pub(crate) tmp_id: usize,
+    /// When set, a captured assertion failure leaves the step body with `goto <label>;`
+    /// instead of `return;` (used inside the fused `run_<clk>()` driver loop).
+    pub(crate) assert_exit_label: Option<String>,
+    /// Set once an assertion exit `goto` has been emitted for `assert_exit_label`.
+    pub(crate) assert_exit_used: bool,
+    /// When true, a captured assertion failure emits `if (neo_capture_assertions) return true;`.
+    pub(crate) assert_return_bool: bool,
+    /// When true on GPU, non-reset `PortInput` reads use `_in.<name>` and `PortOutput`
+    /// reads/writes use `_out.<name>`. False inside `run_<clk>()` where locals shadow them.
+    pub(crate) gpu_port_prefix: bool,
+    /// When true on GPU (inside `run_<clk>()`), cached state wires live in local `c_*` vars
+    /// rather than `_tile->c_*`.
+    pub(crate) c_wires_are_locals: bool,
+    /// Sequential assertion ID counter used by GPU assertion capture.
+    pub(crate) next_assert_id: u32,
+    /// Current RepCut emission context (`None` when not emitting partitioned single-clock state).
+    pub(crate) part_ctx: PartitionEmitMode,
+    /// Global assertion index currently being lowered (for deterministic worker capture).
+    pub(crate) cur_assert_idx: usize,
+}
+
+impl<'a> std::ops::Deref for CppEmitter<'a> {
+    type Target = EmitShared<'a>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.shared
+    }
+}
+
+impl<'a> EmitShared<'a> {
+    pub(crate) fn new_with_mt(
         flat: &'a FlatDesign,
         analyzed: &'a AnalyzedDesign,
         options: &'a SimOptions,
@@ -482,8 +558,6 @@ impl<'a> CppEmitter<'a> {
             clock_indep,
             active_partition_plan,
             class_name,
-            out: String::with_capacity(16 * 1024),
-            indent: 0,
             data_inputs,
             data_outputs,
             islands,
@@ -496,13 +570,28 @@ impl<'a> CppEmitter<'a> {
             cached_state_wire_set,
             cached_state_output_set,
             unpacked_arrays,
+            gpu,
+            reset_port_sigs,
+        }
+    }
+}
+
+impl<'a> CppEmitter<'a> {
+    pub(crate) fn new(shared: &'a EmitShared<'a>) -> Self {
+        Self::sub(shared, 0)
+    }
+
+    pub(crate) fn sub(shared: &'a EmitShared<'a>, indent: usize) -> Self {
+        Self {
+            shared,
+            out: String::new(),
+            indent,
             tmp_id: 0,
             assert_exit_label: None,
             assert_exit_used: false,
-            gpu,
+            assert_return_bool: false,
             gpu_port_prefix: false,
             c_wires_are_locals: false,
-            reset_port_sigs,
             next_assert_id: 0,
             part_ctx: PartitionEmitMode::None,
             cur_assert_idx: 0,
@@ -515,7 +604,7 @@ impl<'a> CppEmitter<'a> {
     }
 
     #[inline]
-    fn is_mt(&self) -> bool {
+    pub(crate) fn is_mt(&self) -> bool {
         !self.is_gpu() && self.options.threads > 1
     }
 
@@ -534,7 +623,7 @@ impl<'a> CppEmitter<'a> {
     }
 
     #[inline]
-    fn noinline_prefix(&self) -> &'static str {
+    pub(crate) fn noinline_prefix(&self) -> &'static str {
         if self.is_gpu() {
             "NEO_GPU_HD NEO_GPU_NOINLINE "
         } else {
@@ -542,7 +631,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn reg_lvalue_expr(&self, sig: FlatSigId) -> String {
+    pub(crate) fn reg_lvalue_expr(&self, sig: FlatSigId) -> String {
         let name = &self.sig_names[sig.0 as usize];
         if self.is_gpu() {
             if self.unpacked_arrays.contains_key(&sig) {
@@ -573,7 +662,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn reg_read_expr(&self, sig: FlatSigId) -> String {
+    pub(crate) fn reg_read_expr(&self, sig: FlatSigId) -> String {
         let name = &self.sig_names[sig.0 as usize];
         if self.is_gpu() {
             if self.unpacked_arrays.contains_key(&sig) {
@@ -605,7 +694,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn cached_wire_lvalue_expr(&self, sig: FlatSigId) -> String {
+    pub(crate) fn cached_wire_lvalue_expr(&self, sig: FlatSigId) -> String {
         let name = &self.sig_names[sig.0 as usize];
         if self.is_gpu() && !self.c_wires_are_locals {
             if self.flat.signal(sig).width <= 64 {
@@ -618,7 +707,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn cached_wire_read_expr(&self, sig: FlatSigId) -> String {
+    pub(crate) fn cached_wire_read_expr(&self, sig: FlatSigId) -> String {
         let name = &self.sig_names[sig.0 as usize];
         if self.is_gpu() && !self.c_wires_are_locals {
             if self.flat.signal(sig).width <= 64 {
@@ -631,7 +720,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn port_input_expr(&self, sig: FlatSigId) -> String {
+    pub(crate) fn port_input_expr(&self, sig: FlatSigId) -> String {
         let ident = cpp_ident(&self.flat.signal(sig).name);
         if self.is_gpu() && self.gpu_port_prefix && !self.reset_port_sigs.contains(&sig) {
             format!("_in.{ident}")
@@ -640,7 +729,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn port_output_expr(&self, sig: FlatSigId) -> String {
+    pub(crate) fn port_output_expr(&self, sig: FlatSigId) -> String {
         let ident = cpp_ident(&self.flat.signal(sig).name);
         if self.is_gpu() && self.gpu_port_prefix {
             format!("_out.{ident}")
@@ -653,7 +742,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn ram_words_expr(&self, i: usize) -> String {
+    pub(crate) fn ram_words_expr(&self, i: usize) -> String {
         if !self.is_gpu()
             && let Some(pp) = self.active_partition_plan
             && let Some(&k) = pp.mem_owner.get(&i)
@@ -663,7 +752,7 @@ impl<'a> CppEmitter<'a> {
         format!("ram_{i}.words")
     }
 
-    fn ram_q_read_expr(&self, i: usize, port: u32) -> String {
+    pub(crate) fn ram_q_read_expr(&self, i: usize, port: u32) -> String {
         if !self.is_gpu()
             && self.part_ctx != PartitionEmitMode::None
             && let Some(pp) = self.active_partition_plan
@@ -683,7 +772,7 @@ impl<'a> CppEmitter<'a> {
         format!("ram_{i}.q[{port}]")
     }
 
-    fn ram_q_write_expr(&self, i: usize, port: u32) -> String {
+    pub(crate) fn ram_q_write_expr(&self, i: usize, port: u32) -> String {
         if !self.is_gpu()
             && self.part_ctx != PartitionEmitMode::None
             && let Some(pp) = self.active_partition_plan
@@ -704,7 +793,7 @@ impl<'a> CppEmitter<'a> {
         format!("ram_{i}.q[{port}]")
     }
 
-    fn pipe_ring_expr(&self, id: usize) -> String {
+    pub(crate) fn pipe_ring_expr(&self, id: usize) -> String {
         if !self.is_gpu()
             && let Some(pp) = self.active_partition_plan
             && let Some(&k) = pp.island_owner.get(&id)
@@ -714,7 +803,7 @@ impl<'a> CppEmitter<'a> {
         format!("pipe_ring_{id}")
     }
 
-    fn pipe_head_expr(&self, id: usize) -> String {
+    pub(crate) fn pipe_head_expr(&self, id: usize) -> String {
         if !self.is_gpu()
             && let Some(pp) = self.active_partition_plan
             && let Some(&k) = pp.island_owner.get(&id)
@@ -724,7 +813,7 @@ impl<'a> CppEmitter<'a> {
         format!("pipe_head_{id}")
     }
 
-    fn line(&mut self, s: &str) {
+    pub(crate) fn line(&mut self, s: &str) {
         for _ in 0..self.indent {
             self.out.push_str("  ");
         }
@@ -732,11 +821,11 @@ impl<'a> CppEmitter<'a> {
         self.out.push('\n');
     }
 
-    fn blank(&mut self) {
+    pub(crate) fn blank(&mut self) {
         self.out.push('\n');
     }
 
-    fn unique_reset_ports(&self) -> Vec<(String, bool)> {
+    pub(crate) fn unique_reset_ports(&self) -> Vec<(String, bool)> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for clk in &self.flat.clocks {
@@ -751,7 +840,9 @@ impl<'a> CppEmitter<'a> {
     }
 
     fn emit_all(&mut self) -> Result<(), SimError> {
-        if let Some(gpu) = self.gpu.as_ref() {
+        self.out.reserve(16 * 1024);
+        let shared = self.shared;
+        if let Some(gpu) = shared.gpu.as_ref() {
             let warp_size = gpu.options.warp_size;
             let limbs_32bit = gpu.options.limbs_32bit;
             let emit_host_driver = gpu.options.emit_host_driver;
@@ -760,29 +851,47 @@ impl<'a> CppEmitter<'a> {
             gpu::emit_gpu_prelude(&mut self.out, warp_size, limbs_32bit);
             gpu::emit_gpu_runtime_helpers(&mut self.out);
             gpu::emit_gpu_warptile_helpers(&mut self.out);
-            gpu::emit_warp_tile_struct(&mut self.out, &self.class_name, layout);
+            gpu::emit_warp_tile_struct(&mut self.out, &shared.class_name, layout);
             self.emit_sim_class()?;
             self.blank();
             let fused_run_eligible = self.fused_run_eligible();
             let unique_resets = self.unique_reset_ports();
             gpu::emit_gpu_kernels(
                 &mut self.out,
-                &self.class_name,
-                self.flat,
-                self.analyzed,
+                &shared.class_name,
+                shared.flat,
+                shared.analyzed,
                 layout,
-                self.use_state_cache,
-                !self.analyzed.input_output_comb_nodes.is_empty(),
+                shared.use_state_cache,
+                !shared.analyzed.input_output_comb_nodes.is_empty(),
                 fused_run_eligible,
                 &unique_resets,
             );
             if emit_host_driver {
                 self.blank();
-                gpu::emit_gpu_host_driver(&mut self.out, &self.class_name, self.flat);
+                gpu::emit_gpu_host_driver(&mut self.out, &shared.class_name, shared.flat);
             }
             return Ok(());
         }
 
+        self.emit_cpu_preamble();
+        self.blank();
+        self.emit_sim_class()?;
+        if self.is_mt() && !shared.options.enable_trace {
+            self.blank();
+            let fused_run = self.fused_run_eligible();
+            mt::emit_cpu_swarm_class(
+                &mut self.out,
+                &shared.class_name,
+                shared.flat,
+                shared.analyzed,
+                fused_run,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_cpu_preamble(&mut self) {
         self.line("// Generated by neo-sim (Neo-native compiled C++20 hardware simulator)");
         self.line("// Uses compile-time clock domains and structurally verified pipeline fusion.");
         self.line("#pragma once");
@@ -826,20 +935,6 @@ impl<'a> CppEmitter<'a> {
             self.blank();
             mt::emit_mt_runtime(&mut self.out);
         }
-        self.blank();
-        self.emit_sim_class()?;
-        if self.is_mt() && !self.options.enable_trace {
-            self.blank();
-            let fused_run = self.fused_run_eligible();
-            mt::emit_cpu_swarm_class(
-                &mut self.out,
-                &self.class_name,
-                self.flat,
-                self.analyzed,
-                fused_run,
-            );
-        }
-        Ok(())
     }
 
     fn emit_runtime_helpers(&mut self) {
@@ -849,8 +944,13 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_sim_class(&mut self) -> Result<(), SimError> {
-        // Summary comments for inspection.
+    pub(crate) fn sorted_islands(&self) -> Vec<&'a PipelineIsland> {
+        let mut all_islands: Vec<&PipelineIsland> = self.islands.values().copied().collect();
+        all_islands.sort_by_key(|isl| isl.id);
+        all_islands
+    }
+
+    pub(crate) fn emit_class_header_open(&mut self) {
         let total_fused: usize = self
             .analyzed
             .domains
@@ -992,9 +1092,7 @@ impl<'a> CppEmitter<'a> {
         self.blank();
 
         // 3. Fused pipeline output structs & ring buffers (private state below, structs here).
-        let mut all_islands: Vec<&PipelineIsland> = self.islands.values().copied().collect();
-        all_islands.sort_by_key(|isl| isl.id);
-
+        let all_islands = self.sorted_islands();
         for isl in &all_islands {
             let timing = match self.flat.signal(isl.output_regs[0]).timing {
                 Some(crate::FlatTiming::Dynamic { .. }) => "Dynamic",
@@ -1038,156 +1136,62 @@ impl<'a> CppEmitter<'a> {
                 self.line("};");
             }
         }
+    }
 
-        // 4. Constructor: zero-init + prefill all fused rings + eval_comb (or thin handle ctors on GPU).
-        if self.is_gpu() {
+    pub(crate) fn emit_cpu_ctor_body(&mut self, all_islands: &[&PipelineIsland]) {
+        if self.active_partition_plan.is_some() {
+            self.part_ctx = PartitionEmitMode::Serial;
+        }
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            let init = ram
+                .initial
+                .as_ref()
+                .map(emit_const)
+                .unwrap_or_else(|| format!("{}{{}}", cpp_type(ram.width)));
+            let words = self.ram_words_expr(i);
+            if ram_is_inline(ram) {
+                self.line(&format!("{words}.fill({init});"));
+            } else {
+                self.line(&format!("{words}.assign({}, {init});", ram.depth));
+            }
+        }
+        for isl in all_islands {
+            self.line(&format!("init_pipe_{}(false);", isl.id));
+        }
+        self.emit_call_post_state_comb();
+        self.part_ctx = PartitionEmitMode::None;
+    }
+
+    pub(crate) fn emit_cpu_dtor_and_mt_api(&mut self) {
+        if self.options.enable_trace {
             self.line(&format!(
-                "NEO_GPU_HD {}() noexcept = default;",
+                "~{}() {{ close_neowave(); close_vcd(); }}",
                 self.class_name
             ));
             self.line(&format!(
-                "NEO_GPU_HD {}(WarpTile* tile, uint32_t lane) noexcept : _tile(tile), _lane(lane) {{}}",
-                self.class_name
+                "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
+                self.class_name, self.class_name, self.class_name, self.class_name
             ));
-            self.blank();
-            self.line("NEO_GPU_HD void init_all_pipes() noexcept {");
-            self.indent += 1;
-            for isl in &all_islands {
-                self.line(&format!("init_pipe_{}(false);", isl.id));
-            }
-            self.indent -= 1;
+        } else if self.is_mt() {
+            self.line(&format!(
+                "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
+                self.class_name, self.class_name, self.class_name, self.class_name
+            ));
+            self.line(&format!(
+                "{}({}&&) noexcept = default; {}& operator=({}&&) noexcept = default;",
+                self.class_name, self.class_name, self.class_name, self.class_name
+            ));
+        }
+        if self.is_mt() {
+            self.line("void set_threads(uint32_t t) noexcept {");
+            self.line("  const uint32_t nt = (t < 1u) ? 1u : t;");
+            self.line("  if (nt != mt_threads_) { mt_threads_ = nt; mt_pool_.reset(); }");
             self.line("}");
-        } else {
-            self.line(&format!("{}() noexcept {{", self.class_name));
-            self.indent += 1;
-            if self.active_partition_plan.is_some() {
-                self.part_ctx = PartitionEmitMode::Serial;
-            }
-            for (i, ram) in self.flat.memories.iter().enumerate() {
-                let init = ram
-                    .initial
-                    .as_ref()
-                    .map(emit_const)
-                    .unwrap_or_else(|| format!("{}{{}}", cpp_type(ram.width)));
-                let words = self.ram_words_expr(i);
-                if ram_is_inline(ram) {
-                    self.line(&format!("{words}.fill({init});"));
-                } else {
-                    self.line(&format!("{words}.assign({}, {init});", ram.depth));
-                }
-            }
-            for isl in &all_islands {
-                self.line(&format!("init_pipe_{}(false);", isl.id));
-            }
-            self.emit_call_post_state_comb();
-            self.part_ctx = PartitionEmitMode::None;
-            self.indent -= 1;
-            self.line("}");
-            if self.options.enable_trace {
-                self.line(&format!(
-                    "~{}() {{ close_neowave(); close_vcd(); }}",
-                    self.class_name
-                ));
-                self.line(&format!(
-                    "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
-                    self.class_name, self.class_name, self.class_name, self.class_name
-                ));
-            } else if self.is_mt() {
-                self.line(&format!(
-                    "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
-                    self.class_name, self.class_name, self.class_name, self.class_name
-                ));
-                self.line(&format!(
-                    "{}({}&&) noexcept = default; {}& operator=({}&&) noexcept = default;",
-                    self.class_name, self.class_name, self.class_name, self.class_name
-                ));
-            }
-            if self.is_mt() {
-                self.line("void set_threads(uint32_t t) noexcept {");
-                self.line("  const uint32_t nt = (t < 1u) ? 1u : t;");
-                self.line("  if (nt != mt_threads_) { mt_threads_ = nt; mt_pool_.reset(); }");
-                self.line("}");
-                self.line("uint32_t threads() const noexcept { return mt_threads_; }");
-            }
+            self.line("uint32_t threads() const noexcept { return mt_threads_; }");
         }
-        self.blank();
+    }
 
-        // 5. Pure stateless fused pipeline evaluators `eval_pipe_k(...)`.
-        for isl in &all_islands {
-            if self.is_gpu() {
-                let id = isl.id;
-                self.line(&format!(
-                    "NEO_GPU_HD NEO_GPU_INLINE PipeOut_{id} load_pipe_ring_{id}(uint32_t idx) const noexcept {{"
-                ));
-                self.indent += 1;
-                self.line(&format!("PipeOut_{id} _po{{}};"));
-                for (slot, _) in isl.output_regs.iter().enumerate() {
-                    self.line(&format!(
-                        "_po.o{slot} = _tile->pipe_ring_{id}.get_o{slot}(idx, _lane);"
-                    ));
-                }
-                self.line("return _po;");
-                self.indent -= 1;
-                self.line("}");
-                self.blank();
-
-                self.line(&format!(
-                    "NEO_GPU_HD NEO_GPU_INLINE void store_pipe_ring_{id}(uint32_t idx, const PipeOut_{id}& _po) noexcept {{"
-                ));
-                self.indent += 1;
-                for (slot, _) in isl.output_regs.iter().enumerate() {
-                    self.line(&format!(
-                        "_tile->pipe_ring_{id}.set_o{slot}(idx, _lane, _po.o{slot});"
-                    ));
-                }
-                self.indent -= 1;
-                self.line("}");
-                self.blank();
-            }
-            self.emit_eval_pipe(isl)?;
-            self.blank();
-            self.emit_init_pipe(isl)?;
-            self.blank();
-        }
-
-        let domains = self.analyzed.domains.clone();
-        if self.is_gpu()
-            && let Some((isl_id, _)) = gpu::is_open_loop_gpu_eligible(self.flat, self.analyzed)
-            && let Some(isl) = domains[0].fused_islands.iter().find(|i| i.id == isl_id)
-        {
-            self.emit_pipe_out_to_outputs_helper(isl, &domains[0])?;
-            self.blank();
-        }
-        let steady_plans: Vec<DomainSteadyPlan> = domains
-            .iter()
-            .map(|dom| self.plan_domain_steady_state(dom))
-            .collect();
-
-        // 6. `eval_state_comb()` (if caching enabled) and `eval_comb()`.
-        if self.is_gpu() {
-            self.gpu_port_prefix = true;
-        }
-        if self.use_state_cache {
-            let shared_c_guards = self.compute_eval_state_cached_guards(&domains, &steady_plans);
-            self.emit_eval_state_comb(shared_c_guards.as_ref())?;
-            self.blank();
-        }
-        self.emit_eval_comb()?;
-        self.blank();
-
-        // 7. Per-clock stepping methods: `step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`,
-        //    `apply_async_reset_<clk>()`, `step_batch_<clk>()`, `step_batch_<clk>_soa()`.
-        for (dom_idx, (dom, steady_plan)) in domains.iter().zip(steady_plans.iter()).enumerate() {
-            let clk = &self.flat.clocks[dom.clock.0 as usize];
-            self.emit_clock_methods(dom_idx, clk, dom, steady_plan)?;
-            self.blank();
-        }
-        if self.is_mt() && self.clock_indep.all_independent {
-            self.emit_multi_clock_parallel_methods(&domains)?;
-            self.blank();
-        }
-
-        // 8. Convenience un-suffixed aliases when there is a single clock domain.
+    pub(crate) fn emit_single_clock_convenience_aliases(&mut self) {
         if self.flat.clocks.len() == 1 {
             let clk = &self.flat.clocks[0];
             let dom = &self.analyzed.domains[0];
@@ -1248,7 +1252,6 @@ impl<'a> CppEmitter<'a> {
                         "template <class IO> [[gnu::always_inline]] inline uint64_t run(IO&& io, uint64_t n) noexcept {{ return run_{cname}(io, n); }}"
                     ));
                 }
-                // SoA alias
                 let soa_params = self.soa_param_list();
                 let soa_args = self.soa_arg_list();
                 self.line(&format!(
@@ -1257,25 +1260,9 @@ impl<'a> CppEmitter<'a> {
                 self.blank();
             }
         }
-        self.gpu_port_prefix = false;
+    }
 
-        // 8b. Waveform tracing & state snapshot API (only when `enable_trace` is set).
-        if self.options.enable_trace {
-            self.emit_trace_methods(&domains)?;
-            self.blank();
-        }
-
-        // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers (CPU only; GPU state lives in WarpTile).
-        if self.is_gpu() {
-            self.indent -= 1;
-            self.line("};");
-            return Ok(());
-        }
-
-        // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers.
-        self.indent -= 1;
-        self.line("private:");
-        self.indent += 1;
+    pub(crate) fn emit_private_state_fields(&mut self, domains: &[ClockDomainAnalysis]) {
         if let Some(pp) = self.active_partition_plan {
             let dom = &domains[0];
             self.line("// --- RepCut partitioned intra-cycle state ---");
@@ -1402,7 +1389,7 @@ impl<'a> CppEmitter<'a> {
                     self.line(&format!("Memory_{i} ram_{i};"));
                 }
             }
-            for dom in &domains {
+            for dom in domains {
                 let clk = &self.flat.clocks[dom.clock.0 as usize];
                 self.line(&format!("// --- Clock domain `{}` state ---", clk.name));
                 let mut need_dom_align = align_domains;
@@ -1487,35 +1474,195 @@ impl<'a> CppEmitter<'a> {
             self.line("uint32_t mt_threads_ = kDefaultThreads;");
             self.line("mutable std::unique_ptr<neo_sim::WorkerPool> mt_pool_;");
         }
+    }
+
+    fn emit_sim_class(&mut self) -> Result<(), SimError> {
+        self.emit_class_header_open();
+        let all_islands = self.sorted_islands();
+
+        // 4. Constructor: zero-init + prefill all fused rings + eval_comb (or thin handle ctors on GPU).
+        if self.is_gpu() {
+            self.line(&format!(
+                "NEO_GPU_HD {}() noexcept = default;",
+                self.class_name
+            ));
+            self.line(&format!(
+                "NEO_GPU_HD {}(WarpTile* tile, uint32_t lane) noexcept : _tile(tile), _lane(lane) {{}}",
+                self.class_name
+            ));
+            self.blank();
+            self.line("NEO_GPU_HD void init_all_pipes() noexcept {");
+            self.indent += 1;
+            for isl in &all_islands {
+                self.line(&format!("init_pipe_{}(false);", isl.id));
+            }
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            self.line(&format!("{}() noexcept {{", self.class_name));
+            self.indent += 1;
+            self.emit_cpu_ctor_body(&all_islands);
+            self.indent -= 1;
+            self.line("}");
+            self.emit_cpu_dtor_and_mt_api();
+        }
+        self.blank();
+
+        // 5. Pure stateless fused pipeline evaluators `eval_pipe_k(...)`.
+        let cg_threads = resolve_codegen_threads(self.options.codegen_threads);
+        let island_outputs = run_parallel(all_islands, cg_threads, |isl| {
+            let mut sub = CppEmitter::sub(self.shared, self.indent);
+            if sub.is_gpu() {
+                let id = isl.id;
+                sub.line(&format!(
+                    "NEO_GPU_HD NEO_GPU_INLINE PipeOut_{id} load_pipe_ring_{id}(uint32_t idx) const noexcept {{"
+                ));
+                sub.indent += 1;
+                sub.line(&format!("PipeOut_{id} _po{{}};"));
+                for (slot, _) in isl.output_regs.iter().enumerate() {
+                    sub.line(&format!(
+                        "_po.o{slot} = _tile->pipe_ring_{id}.get_o{slot}(idx, _lane);"
+                    ));
+                }
+                sub.line("return _po;");
+                sub.indent -= 1;
+                sub.line("}");
+                sub.blank();
+
+                sub.line(&format!(
+                    "NEO_GPU_HD NEO_GPU_INLINE void store_pipe_ring_{id}(uint32_t idx, const PipeOut_{id}& _po) noexcept {{"
+                ));
+                sub.indent += 1;
+                for (slot, _) in isl.output_regs.iter().enumerate() {
+                    sub.line(&format!(
+                        "_tile->pipe_ring_{id}.set_o{slot}(idx, _lane, _po.o{slot});"
+                    ));
+                }
+                sub.indent -= 1;
+                sub.line("}");
+                sub.blank();
+            }
+            sub.emit_eval_pipe(isl)?;
+            sub.blank();
+            sub.emit_init_pipe(isl)?;
+            sub.blank();
+            Ok(sub.out)
+        })?;
+        for out in island_outputs {
+            self.out.push_str(&out);
+        }
+
+        let domains = self.analyzed.domains.clone();
+        if self.is_gpu()
+            && let Some((isl_id, _)) = gpu::is_open_loop_gpu_eligible(self.flat, self.analyzed)
+            && let Some(isl) = domains[0].fused_islands.iter().find(|i| i.id == isl_id)
+        {
+            self.emit_pipe_out_to_outputs_helper(isl, &domains[0])?;
+            self.blank();
+        }
+        let steady_plans: Vec<DomainSteadyPlan> =
+            run_parallel(domains.iter().collect(), cg_threads, |dom| {
+                let sub = CppEmitter::sub(self.shared, 0);
+                Ok(sub.plan_domain_steady_state(dom))
+            })?;
+
+        // 6. `eval_state_comb()` (if caching enabled) and `eval_comb()`.
+        if self.is_gpu() {
+            self.gpu_port_prefix = true;
+        }
+        if self.use_state_cache {
+            let shared_c_guards = self.compute_eval_state_cached_guards(&domains, &steady_plans);
+            self.emit_eval_state_comb(shared_c_guards.as_ref())?;
+            self.blank();
+        }
+        self.emit_eval_comb()?;
+        self.blank();
+
+        // 7. Per-clock stepping methods: `step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`,
+        //    `apply_async_reset_<clk>()`, `step_batch_<clk>()`, `step_batch_<clk>_soa()`.
+        if !self.is_gpu() && domains.len() >= 2 && cg_threads > 1 {
+            let dom_count = domains.len();
+            let inner_threads = (cg_threads / dom_count).max(1);
+            let dom_items: Vec<(usize, &ClockDomainAnalysis, &DomainSteadyPlan)> = domains
+                .iter()
+                .zip(steady_plans.iter())
+                .enumerate()
+                .map(|(di, (d, sp))| (di, d, sp))
+                .collect();
+            let dom_outputs = run_parallel(dom_items, cg_threads, |(dom_idx, dom, steady_plan)| {
+                let clk = &self.flat.clocks[dom.clock.0 as usize];
+                let mut sub = CppEmitter::sub(self.shared, self.indent);
+                sub.emit_clock_methods_with_threads(
+                    dom_idx,
+                    clk,
+                    dom,
+                    steady_plan,
+                    inner_threads,
+                )?;
+                sub.blank();
+                Ok(sub.out)
+            })?;
+            for out in dom_outputs {
+                self.out.push_str(&out);
+            }
+        } else {
+            for (dom_idx, (dom, steady_plan)) in domains.iter().zip(steady_plans.iter()).enumerate() {
+                let clk = &self.flat.clocks[dom.clock.0 as usize];
+                self.emit_clock_methods_with_threads(dom_idx, clk, dom, steady_plan, cg_threads)?;
+                self.blank();
+            }
+        }
+        if self.is_mt() && self.clock_indep.all_independent {
+            self.emit_multi_clock_parallel_methods(&domains)?;
+            self.blank();
+        }
+
+        // 8. Convenience un-suffixed aliases when there is a single clock domain.
+        self.emit_single_clock_convenience_aliases();
+        self.gpu_port_prefix = false;
+
+        // 8b. Waveform tracing & state snapshot API (only when `enable_trace` is set).
+        if self.options.enable_trace {
+            self.emit_trace_methods(&domains)?;
+            self.blank();
+        }
+
+        // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers (CPU only; GPU state lives in WarpTile).
+        if self.is_gpu() {
+            self.indent -= 1;
+            self.line("};");
+            return Ok(());
+        }
+
+        // 9. Private state: per-clock-domain registers and fused pipeline output ring buffers.
+        self.indent -= 1;
+        self.line("private:");
+        self.indent += 1;
+        self.emit_private_state_fields(&domains);
 
         self.indent -= 1;
         self.line("};");
         Ok(())
     }
 
-    fn emit_eval_pipe(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
+    pub(crate) fn eval_pipe_param_list(&self, isl: &PipelineIsland) -> String {
         let params: Vec<String> = isl
             .input_signals
             .iter()
             .enumerate()
             .map(|(i, &sig)| {
                 let w = self.flat.signal(sig).width;
-                format!("{} in_{i}", cpp_type(w))
+                if self.is_gpu() {
+                    format!("{} in_{i}", cpp_type(w))
+                } else {
+                    format!("neo_sim::param_t<{w}> in_{i}")
+                }
             })
             .collect();
-        let param_str = params.join(", ");
-        let raw_name = if isl.invalid_guard.is_some() {
-            format!("eval_pipe_{}_raw", isl.id)
-        } else {
-            format!("eval_pipe_{}", isl.id)
-        };
-        let inline_pfx = self.inline_prefix();
-        self.line(&format!(
-            "{inline_pfx}PipeOut_{} {raw_name}({param_str}) const noexcept {{",
-            isl.id,
-        ));
-        self.indent += 1;
+        params.join(", ")
+    }
 
+    pub(crate) fn emit_eval_pipe_body(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
         let mut locals: HashMap<FlatSigId, String> = HashMap::new();
         for (i, &sig) in isl.input_signals.iter().enumerate() {
             locals.insert(sig, format!("in_{i}"));
@@ -1570,7 +1717,77 @@ impl<'a> CppEmitter<'a> {
             self.line(&format!("_ret.o{slot} = {vname};"));
         }
         self.line("return _ret;");
+        Ok(())
+    }
 
+    pub(crate) fn emit_eval_pipe_invalid_guard_header(
+        &mut self,
+        isl: &PipelineIsland,
+        guard: &crate::analysis::InvalidGuard,
+        param_str: &str,
+    ) {
+        self.line(&format!(
+            "// Statically proved valid-guard: in_{}[{}:0] == {} => constant output (skips all {} stages!)",
+            guard.input_idx,
+            guard.tag_width - 1,
+            guard.invalid_tag,
+            isl.depth
+        ));
+        let hd_pfx = self.hd_prefix();
+        self.line(&format!(
+            "{hd_pfx}static constexpr PipeOut_{} invalid_pipe_out_{}() noexcept {{",
+            isl.id, isl.id
+        ));
+        self.indent += 1;
+        self.line(&format!("PipeOut_{} _inv{{}};", isl.id));
+        for (slot, c) in guard.output_consts.iter().enumerate() {
+            self.line(&format!("_inv.o{slot} = {};", emit_const(c)));
+        }
+        self.line("return _inv;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        let in_w = self.flat.signal(guard.input_sig).width;
+        let call_args: Vec<String> = (0..isl.input_signals.len())
+            .map(|i| format!("in_{i}"))
+            .collect();
+        let inline_pfx = self.inline_prefix();
+        self.line(&format!(
+            "{inline_pfx}PipeOut_{} eval_pipe_{}({param_str}) const noexcept {{",
+            isl.id, isl.id
+        ));
+        self.indent += 1;
+        self.line(&format!(
+            "if (neo_sim::slice<{in_w}, {}, 0>(in_{}) == {}ULL) return invalid_pipe_out_{}();",
+            guard.tag_width - 1,
+            guard.input_idx,
+            guard.invalid_tag,
+            isl.id
+        ));
+        self.line(&format!(
+            "return eval_pipe_{}_raw({});",
+            isl.id,
+            call_args.join(", ")
+        ));
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    pub(crate) fn emit_eval_pipe(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
+        let param_str = self.eval_pipe_param_list(isl);
+        let raw_name = if isl.invalid_guard.is_some() {
+            format!("eval_pipe_{}_raw", isl.id)
+        } else {
+            format!("eval_pipe_{}", isl.id)
+        };
+        let inline_pfx = self.inline_prefix();
+        self.line(&format!(
+            "{inline_pfx}PipeOut_{} {raw_name}({param_str}) const noexcept {{",
+            isl.id,
+        ));
+        self.indent += 1;
+        self.emit_eval_pipe_body(isl)?;
         self.indent -= 1;
         self.line("}");
 
@@ -1578,63 +1795,12 @@ impl<'a> CppEmitter<'a> {
         // invalid output helper + short-circuiting wrapper `eval_pipe_k(...)`!
         if let Some(ref guard) = isl.invalid_guard {
             self.blank();
-            self.line(&format!(
-                "// Statically proved valid-guard: in_{}[{}:0] == {} => constant output (skips all {} stages!)",
-                guard.input_idx,
-                guard.tag_width - 1,
-                guard.invalid_tag,
-                isl.depth
-            ));
-            let hd_pfx = self.hd_prefix();
-            self.line(&format!(
-                "{hd_pfx}static constexpr PipeOut_{} invalid_pipe_out_{}() noexcept {{",
-                isl.id, isl.id
-            ));
-            self.indent += 1;
-            self.line(&format!("PipeOut_{} _inv{{}};", isl.id));
-            for (slot, c) in guard.output_consts.iter().enumerate() {
-                self.line(&format!("_inv.o{slot} = {};", emit_const(c)));
-            }
-            self.line("return _inv;");
-            self.indent -= 1;
-            self.line("}");
-            self.blank();
-
-            let in_w = self.flat.signal(guard.input_sig).width;
-            let call_args: Vec<String> = (0..isl.input_signals.len())
-                .map(|i| format!("in_{i}"))
-                .collect();
-            let inline_pfx = self.inline_prefix();
-            self.line(&format!(
-                "{inline_pfx}PipeOut_{} eval_pipe_{}({param_str}) const noexcept {{",
-                isl.id, isl.id
-            ));
-            self.indent += 1;
-            self.line(&format!(
-                "if (neo_sim::slice<{in_w}, {}, 0>(in_{}) == {}ULL) return invalid_pipe_out_{}();",
-                guard.tag_width - 1,
-                guard.input_idx,
-                guard.invalid_tag,
-                isl.id
-            ));
-            self.line(&format!(
-                "return eval_pipe_{}_raw({});",
-                isl.id,
-                call_args.join(", ")
-            ));
-            self.indent -= 1;
-            self.line("}");
+            self.emit_eval_pipe_invalid_guard_header(isl, guard, &param_str);
         }
         Ok(())
     }
 
-    fn emit_init_pipe(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
-        let hd_pfx = self.hd_prefix();
-        self.line(&format!(
-            "{hd_pfx}void init_pipe_{}(bool from_reset) noexcept {{",
-            isl.id
-        ));
-        self.indent += 1;
+    pub(crate) fn emit_init_pipe_body(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
         self.line("(void)from_reset;");
 
         // Declare local stage register state `s_k` initialized to 0 (or reset constants).
@@ -1673,49 +1839,22 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        // For age = 1 .. depth - 1: advance stages depth-1 down to 1 in reverse order!
-        for age in 1..isl.depth {
-            self.line(&format!("// Warmup cycle {age}"));
+        // For age = 1 .. depth - 1: advance stages depth-1 down to 1 in reverse order.
+        // Depth 2 emits one unrolled warmup block; depth >= 3 loops to avoid O(L^2) code bloat.
+        if isl.depth == 2 {
+            self.line("// Warmup cycle 1");
             self.line("{");
             self.indent += 1;
-            for s_idx in (1..isl.depth).rev() {
-                let stage = &isl.stages[s_idx];
-                // Compute comb_nodes for stage `s_idx` into fresh locals.
-                let mut locals = reg_vars.clone();
-                let mut stage_wires = Vec::new();
-                for &cnode in &stage.comb_nodes {
-                    collect_comb_node_written_sigs(cnode, self.flat, &mut stage_wires);
-                }
-                stage_wires.sort();
-                stage_wires.dedup();
-                for wsig in stage_wires {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = locals.entry(wsig) {
-                        let w = self.flat.signal(wsig).width;
-                        let vname = format!("w_{s_idx}_{}", self.sig_names[wsig.0 as usize]);
-                        self.line(&format!("{} {vname} = {{}};", cpp_type(w)));
-                        slot.insert(vname);
-                    }
-                }
-                for &cnode in &stage.comb_nodes {
-                    let scope = ReadScope::PureLocal { locals: &locals };
-                    self.emit_comb_node(cnode, &scope, &locals)?;
-                }
-                let read_scope = ReadScope::PureLocal { locals: &locals };
-                self.emit_stmts(&stage.seq_stmts, &read_scope, &reg_vars)?;
-            }
-            for (slot, &oreg) in isl.output_regs.iter().enumerate() {
-                if self.is_gpu() {
-                    self.line(&format!(
-                        "_tile->pipe_ring_{}.set_o{slot}({age}u, _lane, {});",
-                        isl.id, reg_vars[&oreg]
-                    ));
-                } else {
-                    self.line(&format!(
-                        "{ring_expr}[{age}].o{slot} = {};",
-                        reg_vars[&oreg]
-                    ));
-                }
-            }
+            self.emit_init_pipe_warmup_step(isl, &reg_vars, "1u", "1", &ring_expr)?;
+            self.indent -= 1;
+            self.line("}");
+        } else if isl.depth >= 3 {
+            self.line(&format!(
+                "for (uint32_t _age = 1u; _age < {}u; ++_age) {{",
+                isl.depth
+            ));
+            self.indent += 1;
+            self.emit_init_pipe_warmup_step(isl, &reg_vars, "_age", "_age", &ring_expr)?;
             self.indent -= 1;
             self.line("}");
         }
@@ -1734,12 +1873,72 @@ impl<'a> CppEmitter<'a> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn emit_init_pipe(&mut self, isl: &PipelineIsland) -> Result<(), SimError> {
+        let hd_pfx = self.hd_prefix();
+        self.line(&format!(
+            "{hd_pfx}void init_pipe_{}(bool from_reset) noexcept {{",
+            isl.id
+        ));
+        self.indent += 1;
+        self.emit_init_pipe_body(isl)?;
         self.indent -= 1;
         self.line("}");
         Ok(())
     }
 
-    fn emit_call_post_state_comb(&mut self) {
+    fn emit_init_pipe_warmup_step(
+        &mut self,
+        isl: &PipelineIsland,
+        reg_vars: &HashMap<FlatSigId, String>,
+        gpu_age_expr: &str,
+        cpu_age_expr: &str,
+        ring_expr: &str,
+    ) -> Result<(), SimError> {
+        for s_idx in (1..isl.depth).rev() {
+            let stage = &isl.stages[s_idx];
+            // Compute comb_nodes for stage `s_idx` into fresh locals.
+            let mut locals = reg_vars.clone();
+            let mut stage_wires = Vec::new();
+            for &cnode in &stage.comb_nodes {
+                collect_comb_node_written_sigs(cnode, self.flat, &mut stage_wires);
+            }
+            stage_wires.sort();
+            stage_wires.dedup();
+            for wsig in stage_wires {
+                if let std::collections::hash_map::Entry::Vacant(slot) = locals.entry(wsig) {
+                    let w = self.flat.signal(wsig).width;
+                    let vname = format!("w_{s_idx}_{}", self.sig_names[wsig.0 as usize]);
+                    self.line(&format!("{} {vname} = {{}};", cpp_type(w)));
+                    slot.insert(vname);
+                }
+            }
+            for &cnode in &stage.comb_nodes {
+                let scope = ReadScope::PureLocal { locals: &locals };
+                self.emit_comb_node(cnode, &scope, &locals)?;
+            }
+            let read_scope = ReadScope::PureLocal { locals: &locals };
+            self.emit_stmts(&stage.seq_stmts, &read_scope, reg_vars)?;
+        }
+        for (slot, &oreg) in isl.output_regs.iter().enumerate() {
+            if self.is_gpu() {
+                self.line(&format!(
+                    "_tile->pipe_ring_{}.set_o{slot}({gpu_age_expr}, _lane, {});",
+                    isl.id, reg_vars[&oreg]
+                ));
+            } else {
+                self.line(&format!(
+                    "{ring_expr}[{cpu_age_expr}].o{slot} = {};",
+                    reg_vars[&oreg]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_call_post_state_comb(&mut self) {
         if self.is_gpu() {
             if self.use_state_cache {
                 self.line("eval_state_comb(_out);");
@@ -1775,7 +1974,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn compute_eval_state_cached_guards(
+    pub(crate) fn compute_eval_state_cached_guards(
         &self,
         domains: &[ClockDomainAnalysis],
         steady_plans: &[DomainSteadyPlan],
@@ -1835,7 +2034,7 @@ impl<'a> CppEmitter<'a> {
     /// Emits the statements of `eval_state_comb()`. With `as_locals`, output ports and cached
     /// `c_*` wires are declared as block-local variables that shadow the members of the same
     /// name, so the fused `run_<clk>()` loop keeps them in registers and drops unread outputs.
-    fn emit_eval_state_comb_body(
+    pub(crate) fn emit_eval_state_comb_body(
         &mut self,
         as_locals: bool,
         cached_wire_guards: Option<&HashMap<FlatSigId, HashSet<FlatSigId>>>,
@@ -2299,7 +2498,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn transition_guard_stack(
+    pub(crate) fn transition_guard_stack(
         &mut self,
         active_guards: &mut Vec<FlatSigId>,
         desired_guards: &[FlatSigId],
@@ -2329,14 +2528,14 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn close_guard_stack(&mut self, active_guards: &mut Vec<FlatSigId>) {
+    pub(crate) fn close_guard_stack(&mut self, active_guards: &mut Vec<FlatSigId>) {
         while active_guards.pop().is_some() {
             self.indent -= 1;
             self.line("}");
         }
     }
 
-    fn emit_comb_idx_expr(
+    pub(crate) fn emit_comb_idx_expr(
         &self,
         e: &CombIdxExpr,
         idx_var: &str,
@@ -2429,7 +2628,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_sparse_comb_loop(
+    pub(crate) fn emit_sparse_comb_loop(
         &mut self,
         lp: &SparseCombLoop,
         scope: &ReadScope<'_>,
@@ -2563,7 +2762,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_comb_nodes_into_outputs(
+    pub(crate) fn emit_comb_nodes_into_outputs(
         &mut self,
         nodes: &[CombNode],
         emit_trace_wires: bool,
@@ -2609,7 +2808,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_eval_comb(&mut self) -> Result<(), SimError> {
+    pub(crate) fn emit_eval_comb(&mut self) -> Result<(), SimError> {
         if self.use_state_cache && self.analyzed.input_output_comb_nodes.is_empty() {
             if self.is_gpu() {
                 self.line("NEO_GPU_HD NEO_GPU_INLINE void eval_comb(const Inputs&, Outputs&) noexcept {}");
@@ -2658,12 +2857,13 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_clock_methods(
+    fn emit_clock_methods_with_threads(
         &mut self,
         dom_idx: usize,
         clk: &FlatClock,
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
+        cg_threads: usize,
     ) -> Result<(), SimError> {
         let cname = cpp_ident(&clk.name);
 
@@ -2672,13 +2872,28 @@ impl<'a> CppEmitter<'a> {
             .active_partition_plan
             .is_some_and(|pp| pp.clock == dom.clock)
         {
-            return self.emit_partitioned_clock_methods(dom_idx, clk, dom);
+            return self.emit_partitioned_clock_methods_with_threads(
+                dom_idx,
+                clk,
+                dom,
+                cg_threads,
+            );
         }
-        for (g_idx, grp) in steady_plan.groups.iter().enumerate() {
-            if grp.should_outline() {
-                self.emit_outlined_gated_group(&cname, g_idx, dom, steady_plan, grp, None)?;
-                self.blank();
-            }
+        let outlined_indices: Vec<usize> = steady_plan
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(g_idx, grp)| grp.should_outline().then_some(g_idx))
+            .collect();
+        let gated_outputs = run_parallel(outlined_indices, cg_threads, |g_idx| {
+            let grp = &steady_plan.groups[g_idx];
+            let mut sub = CppEmitter::sub(self.shared, self.indent);
+            sub.emit_outlined_gated_group(&cname, g_idx, dom, steady_plan, grp, None)?;
+            sub.blank();
+            Ok(sub.out)
+        })?;
+        for out in gated_outputs {
+            self.out.push_str(&out);
         }
 
         // --- 1. Steady-state `step_<clk>()` (zero reset branches!) ---
@@ -2830,11 +3045,12 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_partitioned_clock_methods(
+    fn emit_partitioned_clock_methods_with_threads(
         &mut self,
         dom_idx: usize,
         clk: &FlatClock,
         dom: &ClockDomainAnalysis,
+        cg_threads: usize,
     ) -> Result<(), SimError> {
         let pp = self
             .active_partition_plan
@@ -2843,7 +3059,9 @@ impl<'a> CppEmitter<'a> {
         let k_total = pp.partitions.len();
 
         // 1. Per-partition outlined gated helpers and `step_part_k(_cur, _nxt)` methods.
-        for part in &pp.partitions {
+        let part_indices: Vec<usize> = (0..pp.partitions.len()).collect();
+        let part_outputs = run_parallel(part_indices, cg_threads, |idx| {
+            let part = &pp.partitions[idx];
             let k = part.id;
             let subset = PartitionSubset {
                 part,
@@ -2851,43 +3069,48 @@ impl<'a> CppEmitter<'a> {
                 mem_set: part.memories.iter().copied().collect(),
                 island_set: part.islands.iter().copied().collect(),
             };
-            let part_plan = self.plan_steady_for_subset(dom, Some(&subset));
+            let mut sub = CppEmitter::sub(self.shared, self.indent);
+            let part_plan = sub.plan_steady_for_subset(dom, Some(&subset));
 
-            self.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+            sub.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
             for (g_idx, grp) in part_plan.groups.iter().enumerate() {
                 if grp.should_outline() {
-                    self.emit_outlined_gated_group(&cname, g_idx, dom, &part_plan, grp, Some(k))?;
-                    self.blank();
+                    sub.emit_outlined_gated_group(&cname, g_idx, dom, &part_plan, grp, Some(k))?;
+                    sub.blank();
                 }
             }
 
-            self.line(&format!(
+            sub.line(&format!(
                 "[[gnu::noinline]] void step_part_{k}(uint32_t _cur, uint32_t _nxt) noexcept {{"
             ));
-            self.indent += 1;
+            sub.indent += 1;
             if k_total > 0 {
-                self.line("(void)_cur; (void)_nxt;");
+                sub.line("(void)_cur; (void)_nxt;");
             }
             if !part.assertions.is_empty() {
-                self.line(&format!("part_{k}_.assert_fail = nullptr;"));
-                self.line(&format!("part_{k}_.assert_idx = ~0u;"));
+                sub.line(&format!("part_{k}_.assert_fail = nullptr;"));
+                sub.line(&format!("part_{k}_.assert_idx = ~0u;"));
             }
 
-            self.emit_steady_plan_body(dom, &part_plan, Some(&subset))?;
+            sub.emit_steady_plan_body(dom, &part_plan, Some(&subset))?;
 
             if !part.owned_outputs.is_empty() {
-                self.part_ctx = PartitionEmitMode::ParallelPostOut { part_id: k };
-                self.line("{");
-                self.indent += 1;
-                self.emit_comb_nodes_into_outputs(&part.owned_output_comb_nodes, false)?;
-                self.indent -= 1;
-                self.line("}");
+                sub.part_ctx = PartitionEmitMode::ParallelPostOut { part_id: k };
+                sub.line("{");
+                sub.indent += 1;
+                sub.emit_comb_nodes_into_outputs(&part.owned_output_comb_nodes, false)?;
+                sub.indent -= 1;
+                sub.line("}");
             }
 
-            self.part_ctx = PartitionEmitMode::None;
-            self.indent -= 1;
-            self.line("}");
-            self.blank();
+            sub.part_ctx = PartitionEmitMode::None;
+            sub.indent -= 1;
+            sub.line("}");
+            sub.blank();
+            Ok(sub.out)
+        })?;
+        for out in part_outputs {
+            self.out.push_str(&out);
         }
 
         // 2. Post-barrier output materialization (`eval_post_barrier_outputs()`).
@@ -3083,7 +3306,7 @@ impl<'a> CppEmitter<'a> {
 
     /// The fused driver needs every output to be a function of state alone, so that `io` can
     /// read this cycle's outputs before it supplies the inputs for the edge.
-    fn fused_run_eligible(&self) -> bool {
+    pub(crate) fn fused_run_eligible(&self) -> bool {
         (self.use_state_cache
             || (self.active_partition_plan.is_some()
                 && !self.analyzed.state_output_comb_nodes.is_empty()))
@@ -3210,7 +3433,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn collect_folded_assertion_group_reads(
+    pub(crate) fn collect_folded_assertion_group_reads(
         grp: &FoldedAssertionGroup,
         out: &mut HashSet<FlatSigId>,
     ) {
@@ -3266,7 +3489,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn collect_assertion_reads_for_dom(
+    pub(crate) fn collect_assertion_reads_for_dom(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -3276,7 +3499,7 @@ impl<'a> CppEmitter<'a> {
         self.collect_assertion_reads_for_subset(dom, reset_active, None, assertion_plan, out);
     }
 
-    fn collect_assertion_reads_for_subset(
+    pub(crate) fn collect_assertion_reads_for_subset(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -3384,7 +3607,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn plan_folded_assertions(
+    pub(crate) fn plan_folded_assertions(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -3400,7 +3623,7 @@ impl<'a> CppEmitter<'a> {
         )
     }
 
-    fn plan_folded_assertions_subset(
+    pub(crate) fn plan_folded_assertions_subset(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -3791,7 +4014,7 @@ impl<'a> CppEmitter<'a> {
         plan
     }
 
-    fn emit_assertion_failure(&mut self, dom: &ClockDomainAnalysis, message: &str) {
+    pub(crate) fn emit_assertion_failure(&mut self, dom: &ClockDomainAnalysis, message: &str) {
         if self.is_gpu() {
             let aid = self.next_assert_id;
             self.next_assert_id += 1;
@@ -3826,6 +4049,8 @@ impl<'a> CppEmitter<'a> {
         if let Some(label) = self.assert_exit_label.clone() {
             self.line(&format!("if (neo_capture_assertions) goto {label};"));
             self.assert_exit_used = true;
+        } else if self.assert_return_bool {
+            self.line("if (neo_capture_assertions) return true;");
         } else {
             self.line("if (neo_capture_assertions) return;");
         }
@@ -3833,7 +4058,7 @@ impl<'a> CppEmitter<'a> {
         self.line("std::exit(EXIT_FAILURE);");
     }
 
-    fn emit_assertions_only(
+    pub(crate) fn emit_assertions_only(
         &mut self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -3843,7 +4068,7 @@ impl<'a> CppEmitter<'a> {
         self.emit_assertions_only_subset(dom, reset_active, None, assertion_plan, scope);
     }
 
-    fn emit_assertions_only_subset(
+    pub(crate) fn emit_assertions_only_subset(
         &mut self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -4042,7 +4267,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_edge_effects(
+    pub(crate) fn emit_edge_effects(
         &mut self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -4057,7 +4282,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn seed_domain_guard_uses(
+    pub(crate) fn seed_domain_guard_uses(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -4066,7 +4291,7 @@ impl<'a> CppEmitter<'a> {
         self.seed_domain_guard_uses_subset(dom, reset_active, assertion_plan, None, None, None)
     }
 
-    fn seed_domain_guard_uses_subset(
+    pub(crate) fn seed_domain_guard_uses_subset(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -4263,7 +4488,7 @@ impl<'a> CppEmitter<'a> {
         (unconditional_reads, extra_guarded_reads)
     }
 
-    fn emit_shadow_snapshots(
+    pub(crate) fn emit_shadow_snapshots(
         &mut self,
         regs: &[FlatSigId],
         read_overrides: &mut HashMap<FlatSigId, String>,
@@ -4286,7 +4511,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_island_eval(
+    pub(crate) fn emit_island_eval(
         &mut self,
         isl: &PipelineIsland,
         strip_en: Option<FlatSigId>,
@@ -4321,7 +4546,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_island_commit(&mut self, isl: &PipelineIsland, strip_en: Option<FlatSigId>) {
+    pub(crate) fn emit_island_commit(&mut self, isl: &PipelineIsland, strip_en: Option<FlatSigId>) {
         let id = isl.id;
         let stripped = matches!(
             (&isl.gate, strip_en),
@@ -4374,7 +4599,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn collect_wire_def_closure(
+    pub(crate) fn collect_wire_def_closure(
         &self,
         seeds: &HashSet<FlatSigId>,
         wire_defs: &WireDefs<'_>,
@@ -4398,7 +4623,7 @@ impl<'a> CppEmitter<'a> {
         out
     }
 
-    fn emit_clustered_comb_nodes(
+    pub(crate) fn emit_clustered_comb_nodes(
         &mut self,
         nodes: &[CombNode],
         node_guards: &HashMap<CombNode, Vec<FlatSigId>>,
@@ -4621,11 +4846,11 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn plan_domain_steady_state(&self, dom: &ClockDomainAnalysis) -> DomainSteadyPlan {
+    pub(crate) fn plan_domain_steady_state(&self, dom: &ClockDomainAnalysis) -> DomainSteadyPlan {
         self.plan_steady_for_subset(dom, None)
     }
 
-    fn plan_steady_for_subset(
+    pub(crate) fn plan_steady_for_subset(
         &self,
         dom: &ClockDomainAnalysis,
         subset: Option<&PartitionSubset<'_>>,
@@ -5793,7 +6018,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn compute_cached_wire_guards(
+    pub(crate) fn compute_cached_wire_guards(
         &self,
         guard_plan: &PreSeqGuardPlan,
         groups: &[GatedGroupPlan],
@@ -5836,7 +6061,7 @@ impl<'a> CppEmitter<'a> {
         cached_wire_guards
     }
 
-    fn emit_gated_group_body(
+    pub(crate) fn emit_gated_group_body(
         &mut self,
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
@@ -6000,7 +6225,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_outlined_gated_group(
+    pub(crate) fn emit_outlined_gated_group(
         &mut self,
         cname: &str,
         g_idx: usize,
@@ -6071,7 +6296,7 @@ impl<'a> CppEmitter<'a> {
         self.emit_steady_plan_body(dom, steady_plan, None)
     }
 
-    fn emit_steady_plan_body(
+    pub(crate) fn emit_steady_plan_body(
         &mut self,
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
@@ -6335,7 +6560,7 @@ impl<'a> CppEmitter<'a> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn prepare_domain_step_plan(
+    pub(crate) fn prepare_domain_step_plan(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -6463,7 +6688,7 @@ impl<'a> CppEmitter<'a> {
         )
     }
 
-    fn emit_domain_step_body(
+    pub(crate) fn emit_domain_step_body(
         &mut self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
@@ -6776,7 +7001,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_multi_clock_parallel_methods(
+    pub(crate) fn emit_multi_clock_parallel_methods(
         &mut self,
         domains: &[ClockDomainAnalysis],
     ) -> Result<(), SimError> {
@@ -6936,7 +7161,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn std_domain_soa_param_list(&self, dom_idx: usize) -> String {
+    pub(crate) fn std_domain_soa_param_list(&self, dom_idx: usize) -> String {
         let mut parts = Vec::new();
         for &s in &self.clock_indep.domain_input_ports[dom_idx] {
             let fs = self.flat.signal(s);
@@ -6955,7 +7180,7 @@ impl<'a> CppEmitter<'a> {
         parts.join(", ")
     }
 
-    fn domain_soa_arg_list(&self, isl: &PipelineIsland, dom: &ClockDomainAnalysis) -> String {
+    pub(crate) fn domain_soa_arg_list(&self, isl: &PipelineIsland, dom: &ClockDomainAnalysis) -> String {
         let mut parts = Vec::new();
         for &s in &isl.input_signals {
             parts.push(format!("in_{}", cpp_ident(&self.flat.signal(s).name)));
@@ -6967,7 +7192,7 @@ impl<'a> CppEmitter<'a> {
         parts.join(", ")
     }
 
-    fn domain_soa_param_list(&self, isl: &PipelineIsland, dom: &ClockDomainAnalysis) -> String {
+    pub(crate) fn domain_soa_param_list(&self, isl: &PipelineIsland, dom: &ClockDomainAnalysis) -> String {
         let mut parts = Vec::new();
         for &s in &isl.input_signals {
             let fs = self.flat.signal(s);
@@ -6986,7 +7211,7 @@ impl<'a> CppEmitter<'a> {
         parts.join(", ")
     }
 
-    fn emit_pipe_out_to_outputs_helper(
+    pub(crate) fn emit_pipe_out_to_outputs_helper(
         &mut self,
         isl: &PipelineIsland,
         dom: &ClockDomainAnalysis,
@@ -7052,7 +7277,7 @@ impl<'a> CppEmitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_open_loop_batch_body(
+    pub(crate) fn emit_open_loop_batch_body(
         &mut self,
         isl: &PipelineIsland,
         dom: &ClockDomainAnalysis,
@@ -7173,11 +7398,12 @@ impl<'a> CppEmitter<'a> {
                     format!("in[{idx_expr}].{guard_in_name}")
                 }
             };
+            let shared_flat = self.shared.flat;
             let eval_args_at = |idx_expr: &str| -> String {
                 isl.input_signals
                     .iter()
                     .map(|&s| {
-                        let sname = cpp_ident(&self.flat.signal(s).name);
+                        let sname = cpp_ident(&shared_flat.signal(s).name);
                         if soa {
                             format!("in_{sname}[{idx_expr}]")
                         } else {
@@ -7395,7 +7621,7 @@ impl<'a> CppEmitter<'a> {
     /// Only enabled edges feed the pipeline, so each chunk packs their inputs, runs the
     /// kernel over the packed lanes as a pure map, and gives edge `i` the result selected by
     /// the number of enabled edges so far. Lanes before the chunk come from the ring.
-    fn emit_gated_open_loop_batch_body(
+    pub(crate) fn emit_gated_open_loop_batch_body(
         &mut self,
         isl: &PipelineIsland,
         gate: &Expr,
@@ -7652,7 +7878,7 @@ impl<'a> CppEmitter<'a> {
         self.emit_cond_bool(gate, &ReadScope::PureLocal { locals: &locals })
     }
 
-    fn emit_scalar_batch_loop(&mut self, cname: &str, soa: bool) {
+    pub(crate) fn emit_scalar_batch_loop(&mut self, cname: &str, soa: bool) {
         self.line("for (size_t i = 0; i < n; ++i) {");
         self.indent += 1;
         for p in self.data_inputs.clone() {
@@ -7681,7 +7907,7 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
     }
 
-    fn emit_closed_loop_superstep_body(
+    pub(crate) fn emit_closed_loop_superstep_body(
         &mut self,
         dom: &ClockDomainAnalysis,
         k_min: usize,
@@ -7901,7 +8127,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn soa_param_list(&self) -> String {
+    pub(crate) fn soa_param_list(&self) -> String {
         let mut parts = Vec::new();
         for p in self.data_inputs.clone() {
             let pname = cpp_ident(&p.name);
@@ -7918,7 +8144,7 @@ impl<'a> CppEmitter<'a> {
         parts.join(", ")
     }
 
-    fn soa_arg_list(&self) -> String {
+    pub(crate) fn soa_arg_list(&self) -> String {
         let mut parts = Vec::new();
         for p in self.data_inputs.clone() {
             parts.push(format!("in_{}", cpp_ident(&p.name)));
@@ -7930,11 +8156,11 @@ impl<'a> CppEmitter<'a> {
         parts.join(", ")
     }
 
-    fn has_async_reset(&self, clk: &FlatClock, dom: &ClockDomainAnalysis) -> bool {
+    pub(crate) fn has_async_reset(&self, clk: &FlatClock, dom: &ClockDomainAnalysis) -> bool {
         clk.reset_kind == Some(IrResetKind::Async) || !dom.cascaded_async_reset_stmts.is_empty()
     }
 
-    fn all_reg_member_map(&self) -> HashMap<FlatSigId, String> {
+    pub(crate) fn all_reg_member_map(&self) -> HashMap<FlatSigId, String> {
         self.analyzed
             .domains
             .iter()
@@ -7943,7 +8169,7 @@ impl<'a> CppEmitter<'a> {
             .collect()
     }
 
-    fn stateful_reg_member_map(&self, dom: &ClockDomainAnalysis) -> HashMap<FlatSigId, String> {
+    pub(crate) fn stateful_reg_member_map(&self, dom: &ClockDomainAnalysis) -> HashMap<FlatSigId, String> {
         dom.stateful_regs
             .iter()
             .map(|&r| (r, self.reg_lvalue_expr(r)))
@@ -7985,7 +8211,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_guarded_mem_phase(
+    pub(crate) fn emit_guarded_mem_phase(
         &mut self,
         enable: Option<FlatSigId>,
         scope: &ReadScope<'_>,
@@ -8003,7 +8229,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_memory_edge_for_clock(
+    pub(crate) fn emit_memory_edge_for_clock(
         &mut self,
         i: usize,
         ram: &FlatMemory,
@@ -8026,7 +8252,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_memory_edge(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
+    pub(crate) fn emit_memory_edge(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
         // On a gated clock, the RAM updates (and its synchronous reads sample) only on
         // enabled edges.
         self.emit_guarded_mem_phase(ram.enable, scope, |this| {
@@ -8034,7 +8260,7 @@ impl<'a> CppEmitter<'a> {
         });
     }
 
-    fn emit_memory_edge_updates(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
+    pub(crate) fn emit_memory_edge_updates(&mut self, i: usize, ram: &FlatMemory, scope: &ReadScope<'_>) {
         self.emit_memory_read_updates(i, ram, scope);
         self.emit_memory_write_updates(i, ram, scope);
     }
@@ -8219,7 +8445,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_comb_node(
+    pub(crate) fn emit_comb_node(
         &mut self,
         node: CombNode,
         read_scope: &ReadScope<'_>,
@@ -8257,7 +8483,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_comb_node_with_sinks(
+    pub(crate) fn emit_comb_node_with_sinks(
         &mut self,
         node: CombNode,
         read_scope: &ReadScope<'_>,
@@ -8317,13 +8543,13 @@ impl<'a> CppEmitter<'a> {
         self.emit_comb_node(node, read_scope, dst_map)
     }
 
-    fn fresh_tmp(&mut self, prefix: &str) -> String {
+    pub(crate) fn fresh_tmp(&mut self, prefix: &str) -> String {
         let id = self.tmp_id;
         self.tmp_id += 1;
         format!("_{prefix}{id}")
     }
 
-    fn emit_seq_stmts(
+    pub(crate) fn emit_seq_stmts(
         &mut self,
         dom: &ClockDomainAnalysis,
         stmts: &[Stmt],
@@ -8371,7 +8597,7 @@ impl<'a> CppEmitter<'a> {
         self.emit_stmts_with_seq_opt(&optimized, &wire_defs, read_scope, dst_map, &in_scope_wires)
     }
 
-    fn try_emit_decoded_slice_writes(
+    pub(crate) fn try_emit_decoded_slice_writes(
         &mut self,
         stmts: &[Stmt],
         read_scope: &ReadScope<'_>,
@@ -8406,7 +8632,7 @@ impl<'a> CppEmitter<'a> {
         Ok(None)
     }
 
-    fn emit_stmts_with_seq_opt(
+    pub(crate) fn emit_stmts_with_seq_opt(
         &mut self,
         stmts: &[Stmt],
         wire_defs: &WireDefs<'_>,
@@ -8477,7 +8703,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn can_emit_indexed_action(
+    pub(crate) fn can_emit_indexed_action(
         &self,
         action: &IndexedAction,
         dst_map: &HashMap<FlatSigId, String>,
@@ -9510,7 +9736,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_cond_bool(&self, expr: &Expr, scope: &ReadScope<'_>) -> Result<String, SimError> {
+    pub(crate) fn emit_cond_bool(&self, expr: &Expr, scope: &ReadScope<'_>) -> Result<String, SimError> {
         if let Expr::Binary {
             op: BinaryOp::BitAnd,
             lhs,
@@ -9526,7 +9752,7 @@ impl<'a> CppEmitter<'a> {
         Ok(to_bool_expr(&c, expr.width()))
     }
 
-    fn emit_stmts(
+    pub(crate) fn emit_stmts(
         &mut self,
         stmts: &[Stmt],
         read_scope: &ReadScope<'_>,
@@ -9824,7 +10050,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn read_sig(&self, sig: FlatSigId, scope: &ReadScope<'_>) -> String {
+    pub(crate) fn read_sig(&self, sig: FlatSigId, scope: &ReadScope<'_>) -> String {
         match scope {
             ReadScope::PureLocal { locals } => {
                 if let Some(name) = locals.get(&sig) {
@@ -9891,7 +10117,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    fn emit_expr(&self, expr: &Expr, scope: &ReadScope<'_>) -> Result<String, SimError> {
+    pub(crate) fn emit_expr(&self, expr: &Expr, scope: &ReadScope<'_>) -> Result<String, SimError> {
         let w = expr.width();
         if w == 0 {
             return Ok("uint8_t(0)".to_string());
@@ -10177,7 +10403,19 @@ impl<'a> CppEmitter<'a> {
         })
     }
 
-    fn emit_trace_methods(&mut self, domains: &[ClockDomainAnalysis]) -> Result<(), SimError> {
+    pub(crate) fn emit_trace_methods(&mut self, domains: &[ClockDomainAnalysis]) -> Result<(), SimError> {
+        self.emit_trace_section(domains, true)
+    }
+
+    pub(crate) fn emit_trace_header_decls(&mut self, domains: &[ClockDomainAnalysis]) -> Result<(), SimError> {
+        self.emit_trace_section(domains, false)
+    }
+
+    fn emit_trace_section(
+        &mut self,
+        domains: &[ClockDomainAnalysis],
+        inline_bodies: bool,
+    ) -> Result<(), SimError> {
         let traced_u32: Vec<u32> = self.traced_signals.iter().map(|s| s.0).collect();
         let header = trace::build_header(self.flat, &traced_u32, self.options.fuse_pipelines);
         let header_json = serde_json::to_string(&header)
@@ -10192,13 +10430,18 @@ impl<'a> CppEmitter<'a> {
         ));
         self.blank();
 
-        // Embedded .neowave header JSON (line 1 of every .neowave file).
-        self.line("static const char* neowave_header_json() noexcept {");
-        self.indent += 1;
-        self.line(&format!("return R\"NEOWAVE({header_json})NEOWAVE\";"));
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+        if inline_bodies {
+            // Embedded .neowave header JSON (line 1 of every .neowave file).
+            self.line("static const char* neowave_header_json() noexcept {");
+            self.indent += 1;
+            self.line(&format!("return R\"NEOWAVE({header_json})NEOWAVE\";"));
+            self.indent -= 1;
+            self.line("}");
+            self.blank();
+        } else {
+            self.line("static const char* neowave_header_json() noexcept;");
+            self.blank();
+        }
 
         // Snapshots include RAM contents and synchronous read outputs.
         self.line("struct StateSnapshot {");
@@ -10232,8 +10475,218 @@ impl<'a> CppEmitter<'a> {
         self.line("};");
         self.blank();
 
+        if !inline_bodies {
+            self.line("StateSnapshot snapshot_state() const noexcept;");
+            self.line("void restore_state(const StateSnapshot& s) noexcept;");
+            self.line("void read_traced_hex(std::vector<std::string>& out) const;");
+            self.line("void read_traced_bin(std::vector<std::string>& out) const;");
+            self.line("bool open_neowave(const char* path);");
+            self.line("void close_neowave();");
+            self.line("bool open_vcd(const char* path);");
+            self.line("void close_vcd();");
+            self.line("void trace_record(const char* clk_name, bool rst_active);");
+            self.line("void emit_vcd_entry_(size_t idx, const std::string& bin);");
+            return Ok(());
+        }
+
         self.line("StateSnapshot snapshot_state() const noexcept {");
         self.indent += 1;
+        self.emit_trace_snapshot_state_body(domains);
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line("void restore_state(const StateSnapshot& s) noexcept {");
+        self.indent += 1;
+        self.emit_trace_restore_state_body(domains);
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        let traced_exprs = self.collect_traced_exprs();
+
+        // `read_traced_hex(out)`
+        self.line("void read_traced_hex(std::vector<std::string>& out) const {");
+        self.indent += 1;
+        self.emit_trace_read_traced_body(&traced_exprs, "to_hex_into");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // `read_traced_bin(out)`
+        self.line("void read_traced_bin(std::vector<std::string>& out) const {");
+        self.indent += 1;
+        self.emit_trace_read_traced_body(&traced_exprs, "to_bin_into");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // `open_neowave` / `close_neowave`
+        self.line("bool open_neowave(const char* path) {");
+        self.indent += 1;
+        self.emit_trace_open_neowave_body();
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line("void close_neowave() {");
+        self.indent += 1;
+        self.emit_trace_close_neowave_body();
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        let vcd_codes: Vec<String> = (0..self.traced_signals.len()).map(trace::vcd_id).collect();
+        let vcd_widths: Vec<u32> = self
+            .traced_signals
+            .iter()
+            .map(|&s| self.flat.signal(s).width)
+            .collect();
+        let vcd_defs = trace::format_vcd_definitions(&header);
+
+        // `open_vcd` / `close_vcd`
+        self.line("bool open_vcd(const char* path) {");
+        self.indent += 1;
+        self.emit_trace_open_vcd_body(&vcd_defs);
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line("void close_vcd() {");
+        self.indent += 1;
+        self.emit_trace_close_vcd_body();
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // `trace_record(clk_name, rst_active)`
+        self.line("void trace_record(const char* clk_name, bool rst_active) {");
+        self.indent += 1;
+        self.emit_trace_record_body();
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // Private-ish helper for VCD entry formatting.
+        self.line("void emit_vcd_entry_(size_t idx, const std::string& bin) {");
+        self.indent += 1;
+        self.emit_trace_emit_vcd_entry_body(&vcd_codes, &vcd_widths);
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
+    pub(crate) fn emit_trace_out_of_line_defs(
+        &self,
+        domains: &[ClockDomainAnalysis],
+    ) -> Result<Vec<(String, String)>, SimError> {
+        let traced_u32: Vec<u32> = self.traced_signals.iter().map(|s| s.0).collect();
+        let header = trace::build_header(self.flat, &traced_u32, self.options.fuse_pipelines);
+        let header_json = serde_json::to_string(&header)
+            .map_err(|e| SimError::new(format!("failed to serialize .neowave header: {e}")))?;
+        let cls = &self.class_name;
+        let traced_exprs = self.collect_traced_exprs();
+        let vcd_codes: Vec<String> = (0..self.traced_signals.len()).map(trace::vcd_id).collect();
+        let vcd_widths: Vec<u32> = self
+            .traced_signals
+            .iter()
+            .map(|&s| self.flat.signal(s).width)
+            .collect();
+        let vcd_defs = trace::format_vcd_definitions(&header);
+
+        let mut defs: Vec<(String, String)> = Vec::new();
+        let mut push_fn = |name: &str, sig: &str, build: &mut dyn FnMut(&mut Self)| {
+            let mut sub = CppEmitter::sub(self.shared, 0);
+            sub.line(&format!("{sig} {{"));
+            sub.indent += 1;
+            build(&mut sub);
+            sub.indent -= 1;
+            sub.line("}");
+            defs.push((name.to_string(), sub.out));
+        };
+
+        push_fn(
+            "neowave_header_json",
+            &format!("const char* {cls}::neowave_header_json() noexcept"),
+            &mut |sub| {
+                sub.line(&format!("return R\"NEOWAVE({header_json})NEOWAVE\";"));
+            },
+        );
+        push_fn(
+            "snapshot_state",
+            &format!("{cls}::StateSnapshot {cls}::snapshot_state() const noexcept"),
+            &mut |sub| sub.emit_trace_snapshot_state_body(domains),
+        );
+        push_fn(
+            "restore_state",
+            &format!("void {cls}::restore_state(const StateSnapshot& s) noexcept"),
+            &mut |sub| sub.emit_trace_restore_state_body(domains),
+        );
+        push_fn(
+            "read_traced_hex",
+            &format!("void {cls}::read_traced_hex(std::vector<std::string>& out) const"),
+            &mut |sub| sub.emit_trace_read_traced_body(&traced_exprs, "to_hex_into"),
+        );
+        push_fn(
+            "read_traced_bin",
+            &format!("void {cls}::read_traced_bin(std::vector<std::string>& out) const"),
+            &mut |sub| sub.emit_trace_read_traced_body(&traced_exprs, "to_bin_into"),
+        );
+        push_fn(
+            "open_neowave",
+            &format!("bool {cls}::open_neowave(const char* path)"),
+            &mut |sub| sub.emit_trace_open_neowave_body(),
+        );
+        push_fn(
+            "close_neowave",
+            &format!("void {cls}::close_neowave()"),
+            &mut |sub| sub.emit_trace_close_neowave_body(),
+        );
+        push_fn(
+            "open_vcd",
+            &format!("bool {cls}::open_vcd(const char* path)"),
+            &mut |sub| sub.emit_trace_open_vcd_body(&vcd_defs),
+        );
+        push_fn(
+            "close_vcd",
+            &format!("void {cls}::close_vcd()"),
+            &mut |sub| sub.emit_trace_close_vcd_body(),
+        );
+        push_fn(
+            "trace_record",
+            &format!("void {cls}::trace_record(const char* clk_name, bool rst_active)"),
+            &mut |sub| sub.emit_trace_record_body(),
+        );
+        push_fn(
+            "emit_vcd_entry_",
+            &format!("void {cls}::emit_vcd_entry_(size_t idx, const std::string& bin)"),
+            &mut |sub| sub.emit_trace_emit_vcd_entry_body(&vcd_codes, &vcd_widths),
+        );
+
+        Ok(defs)
+    }
+
+    fn collect_traced_exprs(&self) -> Vec<(u32, String)> {
+        self.traced_signals
+            .iter()
+            .map(|&sig| {
+                let fs = self.flat.signal(sig);
+                let expr =
+                    if let Some(&(island_id, slot)) = self.analyzed.ring_output_regs.get(&sig) {
+                        format!("pipe_ring_{island_id}[pipe_head_{island_id}].o{slot}")
+                    } else {
+                        match fs.kind {
+                            SignalKind::PortInput | SignalKind::PortOutput => cpp_ident(&fs.name),
+                            SignalKind::Reg => format!("r_{}", self.sig_names[sig.0 as usize]),
+                            SignalKind::Wire => format!("tw_{}", self.sig_names[sig.0 as usize]),
+                        }
+                    };
+                (fs.width, expr)
+            })
+            .collect()
+    }
+
+    fn emit_trace_snapshot_state_body(&mut self, domains: &[ClockDomainAnalysis]) {
         self.line("StateSnapshot s{};");
         for i in 0..self.flat.memories.len() {
             self.line(&format!("s.ram_{i} = ram_{i};"));
@@ -10260,12 +10713,9 @@ impl<'a> CppEmitter<'a> {
         }
         self.line("s.trace_cycle = trace_cycle;");
         self.line("return s;");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        self.line("void restore_state(const StateSnapshot& s) noexcept {");
-        self.indent += 1;
+    fn emit_trace_restore_state_body(&mut self, domains: &[ClockDomainAnalysis]) {
         for i in 0..self.flat.memories.len() {
             self.line(&format!("ram_{i} = s.ram_{i};"));
         }
@@ -10291,55 +10741,16 @@ impl<'a> CppEmitter<'a> {
         }
         self.line("trace_cycle = s.trace_cycle;");
         self.line("eval_comb();");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        // Precompute (width, member_expr) for each traced signal to avoid overlapping borrows.
-        let traced_exprs: Vec<(u32, String)> = self
-            .traced_signals
-            .iter()
-            .map(|&sig| {
-                let fs = self.flat.signal(sig);
-                let expr =
-                    if let Some(&(island_id, slot)) = self.analyzed.ring_output_regs.get(&sig) {
-                        format!("pipe_ring_{island_id}[pipe_head_{island_id}].o{slot}")
-                    } else {
-                        match fs.kind {
-                            SignalKind::PortInput | SignalKind::PortOutput => cpp_ident(&fs.name),
-                            SignalKind::Reg => format!("r_{}", self.sig_names[sig.0 as usize]),
-                            SignalKind::Wire => format!("tw_{}", self.sig_names[sig.0 as usize]),
-                        }
-                    };
-                (fs.width, expr)
-            })
-            .collect();
-
-        // `read_traced_hex(out)`
-        self.line("void read_traced_hex(std::vector<std::string>& out) const {");
-        self.indent += 1;
+    fn emit_trace_read_traced_body(&mut self, traced_exprs: &[(u32, String)], helper: &str) {
         self.line("out.resize(NUM_TRACED);");
         for (idx, (w, expr)) in traced_exprs.iter().enumerate() {
-            self.line(&format!("neo_sim::to_hex_into<{w}>({expr}, out[{idx}]);"));
+            self.line(&format!("neo_sim::{helper}<{w}>({expr}, out[{idx}]);"));
         }
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        // `read_traced_bin(out)`
-        self.line("void read_traced_bin(std::vector<std::string>& out) const {");
-        self.indent += 1;
-        self.line("out.resize(NUM_TRACED);");
-        for (idx, (w, expr)) in traced_exprs.iter().enumerate() {
-            self.line(&format!("neo_sim::to_bin_into<{w}>({expr}, out[{idx}]);"));
-        }
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
-
-        // `open_neowave` / `close_neowave`
-        self.line("bool open_neowave(const char* path) {");
-        self.indent += 1;
+    fn emit_trace_open_neowave_body(&mut self) {
         self.line("close_neowave();");
         self.line("nw_fp_ = std::fopen(path, \"w\");");
         self.line("if (!nw_fp_) return false;");
@@ -10356,31 +10767,15 @@ impl<'a> CppEmitter<'a> {
         self.line("std::fputs(\"]}\\n\", nw_fp_);");
         self.line("std::fflush(nw_fp_);");
         self.line("return true;");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        self.line("void close_neowave() {");
-        self.indent += 1;
+    fn emit_trace_close_neowave_body(&mut self) {
         self.line("if (nw_fp_) { std::fclose(nw_fp_); nw_fp_ = nullptr; }");
         self.line("last_nw_hex_.clear();");
         self.line("cur_nw_hex_.clear();");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        // Static tables of VCD metadata (width + id code) for fast VCD writing.
-        let vcd_codes: Vec<String> = (0..self.traced_signals.len()).map(trace::vcd_id).collect();
-        let vcd_widths: Vec<u32> = self
-            .traced_signals
-            .iter()
-            .map(|&s| self.flat.signal(s).width)
-            .collect();
-
-        // `open_vcd` / `close_vcd`
-        let vcd_defs = trace::format_vcd_definitions(&header);
-        self.line("bool open_vcd(const char* path) {");
-        self.indent += 1;
+    fn emit_trace_open_vcd_body(&mut self, vcd_defs: &str) {
         self.line("close_vcd();");
         self.line("vcd_fp_ = std::fopen(path, \"w\");");
         self.line("if (!vcd_fp_) return false;");
@@ -10395,22 +10790,15 @@ impl<'a> CppEmitter<'a> {
         self.line("std::fputs(\"$end\\n\", vcd_fp_);");
         self.line("std::fflush(vcd_fp_);");
         self.line("return true;");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        self.line("void close_vcd() {");
-        self.indent += 1;
+    fn emit_trace_close_vcd_body(&mut self) {
         self.line("if (vcd_fp_) { std::fclose(vcd_fp_); vcd_fp_ = nullptr; }");
         self.line("last_vcd_bin_.clear();");
         self.line("cur_vcd_bin_.clear();");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        // `trace_record(clk_name, rst_active)`
-        self.line("void trace_record(const char* clk_name, bool rst_active) {");
-        self.indent += 1;
+    fn emit_trace_record_body(&mut self) {
         self.line("++trace_cycle;");
         self.line("if (nw_fp_) {");
         self.indent += 1;
@@ -10452,13 +10840,9 @@ impl<'a> CppEmitter<'a> {
         self.line("last_vcd_bin_.swap(cur_vcd_bin_);");
         self.indent -= 1;
         self.line("}");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
+    }
 
-        // Private-ish helper for VCD entry formatting.
-        self.line("void emit_vcd_entry_(size_t idx, const std::string& bin) {");
-        self.indent += 1;
+    fn emit_trace_emit_vcd_entry_body(&mut self, vcd_codes: &[String], vcd_widths: &[u32]) {
         if self.traced_signals.is_empty() {
             self.line("(void)idx; (void)bin;");
         } else {
@@ -10486,13 +10870,10 @@ impl<'a> CppEmitter<'a> {
             self.indent -= 1;
             self.line("}");
         }
-        self.indent -= 1;
-        self.line("}");
-        Ok(())
     }
 }
 
-fn island_has_comb_work(isl: &PipelineIsland) -> bool {
+pub(crate) fn island_has_comb_work(isl: &PipelineIsland) -> bool {
     for stage in &isl.stages {
         if !stage.comb_nodes.is_empty() {
             return true;
@@ -10510,16 +10891,16 @@ fn island_has_comb_work(isl: &PipelineIsland) -> bool {
     false
 }
 
-fn ram_is_inline(ram: &FlatMemory) -> bool {
+pub(crate) fn ram_is_inline(ram: &FlatMemory) -> bool {
     u64::from(ram.depth) * u64::from(ram.width.div_ceil(8)) <= 4096
 }
 
-fn ram_addr_in_bounds(ram: &FlatMemory) -> bool {
+pub(crate) fn ram_addr_in_bounds(ram: &FlatMemory) -> bool {
     let aw = ram.address_width();
     aw == 0 && ram.depth >= 1 || (aw > 0 && aw < 63 && (1u64 << aw) == u64::from(ram.depth))
 }
 
-fn escape_c_str(s: &str) -> String {
+pub(crate) fn escape_c_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for ch in s.chars() {
         match ch {
@@ -10532,7 +10913,7 @@ fn escape_c_str(s: &str) -> String {
     out
 }
 
-fn build_case_children(case_sinks: &CaseSinkPlan) -> HashMap<CombNode, Vec<CombNode>> {
+pub(crate) fn build_case_children(case_sinks: &CaseSinkPlan) -> HashMap<CombNode, Vec<CombNode>> {
     let mut case_children: HashMap<CombNode, Vec<CombNode>> = HashMap::new();
     for (&(tn, _), pnodes) in &case_sinks.arm_prefix_nodes {
         case_children
@@ -10544,7 +10925,7 @@ fn build_case_children(case_sinks: &CaseSinkPlan) -> HashMap<CombNode, Vec<CombN
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_case_subtree_positions(
+pub(crate) fn collect_case_subtree_positions(
     cnode: CombNode,
     pos: usize,
     case_children: &HashMap<CombNode, Vec<CombNode>>,
@@ -10579,7 +10960,7 @@ fn collect_case_subtree_positions(
     all_written_wires.extend(ws);
 }
 
-fn compute_span_lcp<'a>(
+pub(crate) fn compute_span_lcp<'a>(
     positions: Option<&Vec<usize>>,
     guards_per_pos: &'a [&'a [FlatSigId]],
 ) -> Option<&'a [FlatSigId]> {
@@ -10849,7 +11230,7 @@ fn build_first_access_map(
     first_access
 }
 
-fn find_open_pos(
+pub(crate) fn find_open_pos(
     first_pos: usize,
     span_lcp: &[FlatSigId],
     guards_per_pos: &[&[FlatSigId]],
@@ -10869,7 +11250,7 @@ fn ring_wrap_expr(isl: &PipelineIsland, offset: &str) -> String {
     }
 }
 
-fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut Vec<FlatSigId>) {
+pub(crate) fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut Vec<FlatSigId>) {
     match node {
         CombNode::MemoryRead { memory, .. } => out.push(flat.memories[memory].rdata),
         CombNode::Assign(ai) => {
@@ -10891,7 +11272,7 @@ fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut V
     }
 }
 
-fn cpp_type(width: u32) -> String {
+pub(crate) fn cpp_type(width: u32) -> String {
     match width {
         0..=8 => "uint8_t".to_string(),
         9..=16 => "uint16_t".to_string(),
@@ -10953,7 +11334,7 @@ fn mask_expr(expr: &str, src_w: u32, dst_w: u32) -> String {
     }
 }
 
-fn to_bool_expr(expr: &str, width: u32) -> String {
+pub(crate) fn to_bool_expr(expr: &str, width: u32) -> String {
     if width <= 128 {
         format!("(({expr}) != 0)")
     } else {
@@ -12098,7 +12479,8 @@ mod tests {
         let analyzed = analyze_design(&flat, true).expect("analyze");
         let opts = SimOptions::default();
         let indep = ClockIndependenceInfo::empty(0);
-        let em = CppEmitter::new_with_mt(&flat, &analyzed, &opts, None, &indep, &[]);
+        let shared = EmitShared::new_with_mt(&flat, &analyzed, &opts, None, &indep, &[]);
+        let em = CppEmitter::new(&shared);
         let empty = HashMap::new();
         let empty_ring = HashMap::new();
         let scope = ReadScope::Member {

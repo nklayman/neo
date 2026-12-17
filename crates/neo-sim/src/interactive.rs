@@ -13,7 +13,9 @@ use serde::Serialize;
 use crate::SimError;
 use crate::analysis;
 use crate::emit::{self, SimOptions, cpp_ident};
-use crate::flatten;
+use crate::flatten::{self, FlatDesign};
+use crate::mt::ClockIndependenceInfo;
+use crate::split::{self, SplitSimOptions, SplitSimOutput, SplitUnit};
 
 #[derive(Serialize)]
 struct InputPortMeta<'a> {
@@ -22,6 +24,22 @@ struct InputPortMeta<'a> {
     is_reset: bool,
     active_low: bool,
     hw_type: &'a neo_ir::HwType,
+}
+
+/// Returns `true` when `design` is large enough to benefit from split multi-TU compilation
+/// in `neo sim` without regressing single-file caching/compile speed on small designs.
+pub fn should_split_interactive(design: &IrDesign) -> bool {
+    let weight: usize = design
+        .modules
+        .iter()
+        .map(|m| {
+            m.assigns.len()
+                + m.comb_blocks.len() * 4
+                + m.seq_blocks.len() * 4
+                + m.signals.len() / 2
+        })
+        .sum();
+    weight >= 400
 }
 
 /// Emits a self-contained C++20 source file (`.cpp`) that compiles into an executable
@@ -39,7 +57,59 @@ pub fn emit_interactive_cpp(design: &IrDesign) -> Result<String, SimError> {
         ..SimOptions::default()
     };
     let header_cpp = emit::emit_cpp(&flat, &analyzed, &opts)?;
+    let driver = emit_interactive_driver(&flat, &class_name, None)?;
+    let mut out = String::with_capacity(header_cpp.len() + driver.len());
+    out.push_str(&header_cpp);
+    out.push_str(&driver);
+    Ok(out)
+}
 
+/// Emits a split multi-TU traced interactive/batch C++20 simulator plus `{Top}_driver.cpp`.
+pub fn emit_interactive_split(
+    design: &IrDesign,
+    max_units: usize,
+    codegen_threads: usize,
+) -> Result<SplitSimOutput, SimError> {
+    let flat = flatten::flatten_design(design)?;
+    let analyzed = analysis::analyze_design(&flat, false)?;
+    let top_name = flat.top_name.clone();
+    let class_name = format!("{top_name}Sim");
+    let header_name = format!("{top_name}.sim.hpp");
+    let opts = SimOptions {
+        fuse_pipelines: false,
+        class_name: Some(class_name.clone()),
+        enable_trace: true,
+        codegen_threads,
+        ..SimOptions::default()
+    };
+    let split_opts = SplitSimOptions {
+        sim: opts,
+        max_units,
+        header_name: header_name.clone(),
+        unit_stem: top_name.clone(),
+    };
+    let clock_indep = ClockIndependenceInfo::empty(flat.clocks.len());
+    let partition_plans = vec![None; analyzed.domains.len()];
+    let mut output = split::emit_sim_split_with_mt(
+        &flat,
+        &analyzed,
+        &clock_indep,
+        &partition_plans,
+        &split_opts,
+    )?;
+    let driver = emit_interactive_driver(&flat, &class_name, Some(&header_name))?;
+    output.units.push(SplitUnit {
+        filename: format!("{top_name}_driver.cpp"),
+        source: driver,
+    });
+    Ok(output)
+}
+
+fn emit_interactive_driver(
+    flat: &FlatDesign,
+    class_name: &str,
+    include_header: Option<&str>,
+) -> Result<String, SimError> {
     // Collect settable input ports (data inputs + clock reset ports).
     let mut settable_ports: Vec<(String, u32, bool, bool, &neo_ir::HwType)> = Vec::new();
     for p in &flat.ports {
@@ -82,8 +152,10 @@ pub fn emit_interactive_cpp(design: &IrDesign) -> Result<String, SimError> {
     let inputs_json = serde_json::to_string(&inputs_meta)
         .map_err(|e| SimError::new(format!("failed to serialize inputs metadata: {e}")))?;
 
-    let mut out = String::with_capacity(header_cpp.len() + 16 * 1024);
-    out.push_str(&header_cpp);
+    let mut out = String::with_capacity(16 * 1024);
+    if let Some(hdr) = include_header {
+        let _ = writeln!(out, "#include \"{hdr}\"");
+    }
     out.push_str("\n// === neo-sim interactive & batch driver ===\n");
     out.push_str("#include <cstdlib>\n");
     out.push_str("#include <iostream>\n");
