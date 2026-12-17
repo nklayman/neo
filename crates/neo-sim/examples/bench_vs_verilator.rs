@@ -72,6 +72,7 @@ fn compile_loaded(
             fuse_pipelines: true,
             class_name: Some("FusedSim".to_string()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim fused");
@@ -81,6 +82,7 @@ fn compile_loaded(
             fuse_pipelines: false,
             class_name: Some("RefSim".to_string()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim ref");

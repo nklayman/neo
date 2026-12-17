@@ -69,6 +69,7 @@ pub fn emit_rust_bindings(
             fuse_pipelines: false,
             class_name: Some("TraceSim".to_string()),
             enable_trace: true,
+            ..SimOptions::default()
         },
     )?;
 
@@ -81,6 +82,7 @@ pub fn emit_rust_bindings(
             fuse_pipelines: true,
             class_name: Some("FastSim".to_string()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     )?;
 

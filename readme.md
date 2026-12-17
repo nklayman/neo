@@ -119,7 +119,7 @@ neo sim --cycles 16                    # simulate natively and print a typed wav
 | `sv` (default) | Readable, synthesizable SystemVerilog (`--split-files` for one file per module) |
 | `firrtl` | FIRRTL 3.3.0 for CIRCT / `firtool` |
 | `dyno` | Textual [Dyno](https://github.com/dyno-ir/dyno) IR (prebuilt binaries, or source builds with `--features dyno`) |
-| `sim` | Self-contained C++20 simulator header (`--sim-trace` adds waveform hooks) |
+| `sim` | Self-contained C++20 simulator header (`--sim-trace` adds waveform hooks, `--sim-threads <N>` enables CPU multicore) |
 | `sim-gpu` | Self-contained GPU simulator header (`.gpu.hpp`, NVIDIA PTX via Clang and `libcuda.so.1`) |
 | `rust-test` | Typed Rust bindings for `neo-test` |
 | `ir` | Concrete hardware IR as JSON |

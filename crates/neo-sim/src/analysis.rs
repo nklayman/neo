@@ -1390,7 +1390,7 @@ fn split_gate(stmts: &[Stmt], reg: FlatSigId, width: u32) -> Option<(Expr, Vec<S
 }
 
 /// Checks if `reg` has all bits `[0..width)` unconditionally overwritten on every path through `stmts`.
-fn is_unconditionally_assigned(stmts: &[Stmt], reg: FlatSigId, width: u32) -> bool {
+pub(crate) fn is_unconditionally_assigned(stmts: &[Stmt], reg: FlatSigId, width: u32) -> bool {
     if width == 0 {
         return true;
     }
@@ -1576,7 +1576,7 @@ pub fn filter_stmts_for_regs(stmts: &[Stmt], keep_regs: &HashSet<FlatSigId>) -> 
 /// Reorders top-level `seq` statements to move readers of stateful registers ahead of writers
 /// whenever no overlapping WAW (write-after-write) dependency is violated. This preserves exact
 /// sequential last-write-wins semantics while eliminating unnecessary NBA shadow copies.
-fn reorder_seq_stmts_to_reduce_shadows(
+pub(crate) fn reorder_seq_stmts_to_reduce_shadows(
     stmts: &mut Vec<Stmt>,
     flat: &FlatDesign,
     stateful_set: &HashSet<FlatSigId>,
@@ -1899,7 +1899,7 @@ fn merge_written_map(
     }
 }
 
-fn lvalue_interval(lv: &LValue, flat: &FlatDesign) -> Option<(FlatSigId, u32, u32)> {
+pub(crate) fn lvalue_interval(lv: &LValue, flat: &FlatDesign) -> Option<(FlatSigId, u32, u32)> {
     let sig = FlatSigId(lv.signal().0);
     let w = flat.signal(sig).width;
     if w == 0 {
@@ -1914,7 +1914,7 @@ fn lvalue_interval(lv: &LValue, flat: &FlatDesign) -> Option<(FlatSigId, u32, u3
     }
 }
 
-fn collect_stmt_comb_io(
+pub(crate) fn collect_stmt_comb_io(
     stmts: &[Stmt],
     flat: &FlatDesign,
     writes: &mut Vec<(FlatSigId, u32, u32)>,
@@ -1953,7 +1953,7 @@ fn collect_stmt_comb_io(
     }
 }
 
-fn collect_expr_intervals(expr: &Expr, flat: &FlatDesign, out: &mut Vec<(FlatSigId, u32, u32)>) {
+pub(crate) fn collect_expr_intervals(expr: &Expr, flat: &FlatDesign, out: &mut Vec<(FlatSigId, u32, u32)>) {
     let mut stack: Vec<(&Expr, Option<(u32, u32)>)> = vec![(expr, None)];
     while let Some((cur_expr, slice_opt)) = stack.pop() {
         if let Some((lo, hi)) = slice_opt {

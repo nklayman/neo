@@ -422,6 +422,7 @@ fn run_standard_equiv(
             fuse_pipelines: fuse,
             class_name: Some(sim_name.clone()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     )
     .expect("emit cpu sim");
@@ -1161,6 +1162,7 @@ where k < 64 {
                 fuse_pipelines: true,
                 class_name: Some(sim_name.clone()),
                 enable_trace: false,
+                ..SimOptions::default()
             },
         )
         .unwrap();
@@ -1536,6 +1538,7 @@ fn equiv_multi_clock() {
             fuse_pipelines: true,
             class_name: Some(sim_name.clone()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     )
     .unwrap();
@@ -1668,6 +1671,7 @@ fn equiv_per_lane_assertions() {
             fuse_pipelines: true,
             class_name: Some("LaneAssertSim".to_string()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     )
     .unwrap();

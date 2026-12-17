@@ -13,6 +13,8 @@ pub mod emit;
 pub mod flatten;
 pub mod gpu;
 pub mod interactive;
+pub mod mt;
+pub mod partition;
 pub(crate) mod patterns;
 pub mod rust_bindgen;
 pub(crate) mod seq_opt;
@@ -29,6 +31,7 @@ pub use emit::SimOptions;
 pub use flatten::{ClockId, FlatDesign, FlatScope, FlatScopeSignal, FlatSigId, FlatTiming};
 pub use gpu::{GpuSimOptions, GpuSimReport, emit_gpu_sim, emit_gpu_sim_with_report};
 pub use interactive::emit_interactive_cpp;
+pub use partition::PartitionReport;
 pub use rust_bindgen::{RustBindgenOptions, RustBindings, emit_rust_bindings};
 pub use trace::{
     NeoWaveClock, NeoWaveFrame, NeoWaveHeader, NeoWaveScope, NeoWaveScopeSignal, NeoWaveSignal,
@@ -69,6 +72,9 @@ pub struct SimReport {
     pub eliminated_regs: usize,
     pub stateful_regs: usize,
     pub batch_strategies: Vec<(String, BatchStrategy)>,
+    pub threads: usize,
+    pub independent_clock_domains: bool,
+    pub intra_cycle_partitions: Vec<(String, PartitionReport)>,
 }
 
 /// Compiles `design` into a self-contained C++20 simulator header (`.sim.hpp`).
@@ -86,7 +92,21 @@ pub fn emit_sim_with_report(
         delay::split_dynamic_delays(&mut flat);
     }
     let analyzed = analysis::analyze_design(&flat, options.fuse_pipelines)?;
-    let code = emit::emit_cpp(&flat, &analyzed, options)?;
+    let clock_indep = mt::analyze_clock_independence(&flat, &analyzed);
+    let unpacked_arrays = array_opt::find_unpacked_array_regs(&flat, &analyzed);
+    let partition_results =
+        partition::plan_domain_partitions(&flat, &analyzed, &unpacked_arrays, options);
+    let partition_plans: Vec<Option<partition::DomainPartitionPlan>> = partition_results
+        .iter()
+        .map(|(plan, _)| plan.clone())
+        .collect();
+    let code = emit::emit_cpp_with_mt(
+        &flat,
+        &analyzed,
+        options,
+        &clock_indep,
+        &partition_plans,
+    )?;
 
     let mut fused_islands = 0usize;
     let mut invalid_guarded_islands = 0usize;
@@ -106,6 +126,9 @@ pub fn emit_sim_with_report(
         batch_strategies.push((cname, dom.batch_strategy));
     }
 
+    let intra_cycle_partitions =
+        partition::build_partition_reports(&flat, &analyzed, &partition_results);
+
     let report = SimReport {
         top_name: flat.top_name,
         num_clocks: flat.clocks.len(),
@@ -115,6 +138,9 @@ pub fn emit_sim_with_report(
         eliminated_regs: analyzed.eliminated_regs.len(),
         stateful_regs,
         batch_strategies,
+        threads: options.threads.max(1),
+        independent_clock_domains: clock_indep.all_independent,
+        intra_cycle_partitions,
     };
     Ok((code, report))
 }

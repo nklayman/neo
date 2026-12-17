@@ -1270,6 +1270,7 @@ fn sparse_comb_loop_unary_widths_and_wide_bitvec_equiv() {
             fuse_pipelines: true,
             class_name: Some("FastSim".to_string()),
             enable_trace: false,
+            ..SimOptions::default()
         },
     );
     let ref_hpp = emit_from_neo(
@@ -1278,6 +1279,7 @@ fn sparse_comb_loop_unary_widths_and_wide_bitvec_equiv() {
             fuse_pipelines: false,
             class_name: Some("RefSim".to_string()),
             enable_trace: true,
+            ..SimOptions::default()
         },
     );
 

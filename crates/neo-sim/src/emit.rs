@@ -32,6 +32,8 @@ use crate::seq_opt::{
     optimize_seq_stmts, parse_indexed_expr, parse_indexed_guard, parse_or_mask_terms,
 };
 use crate::gpu::{self, GpuSimOptions, WarpTileLayout};
+use crate::mt::{self, ClockIndependenceInfo};
+use crate::partition::{self, DomainPartitionPlan};
 use crate::trace;
 
 /// Options controlling simulator C++20 code generation.
@@ -47,6 +49,13 @@ pub struct SimOptions {
     /// (`open_neowave`, `open_vcd`, `read_traced_hex`, and state snapshots).
     /// Disabled by default so untraced simulation has zero overhead.
     pub enable_trace: bool,
+    /// Target CPU thread count (`<= 1` emits single-threaded code with zero threading overhead;
+    /// `>= 2` enables `WorkerPool`, parallel open-loop batching, multi-clock parallel stepping,
+    /// `<Top>Swarm`, and RepCut intra-cycle partitioning when profitable).
+    pub threads: usize,
+    /// Bypass minimum work-cost profitability threshold for intra-cycle RepCut partitioning
+    /// (used for differential testing on small designs).
+    pub force_partition: bool,
 }
 
 impl Default for SimOptions {
@@ -55,6 +64,8 @@ impl Default for SimOptions {
             fuse_pipelines: true,
             class_name: None,
             enable_trace: false,
+            threads: 1,
+            force_partition: false,
         }
     }
 }
@@ -65,7 +76,35 @@ pub fn emit_cpp(
     analyzed: &AnalyzedDesign,
     options: &SimOptions,
 ) -> Result<String, SimError> {
-    let mut em = CppEmitter::new(flat, analyzed, options);
+    let clock_indep = mt::analyze_clock_independence(flat, analyzed);
+    let partition_plans = if !options.enable_trace && options.threads > 1 {
+        let unpacked = find_unpacked_array_regs(flat, analyzed);
+        partition::plan_domain_partitions(flat, analyzed, &unpacked, options)
+            .into_iter()
+            .map(|(plan, _)| plan)
+            .collect()
+    } else {
+        vec![None; analyzed.domains.len()]
+    };
+    emit_cpp_with_mt(flat, analyzed, options, &clock_indep, &partition_plans)
+}
+
+/// Emits a self-contained C++20 simulator header using precomputed multicore analysis.
+pub(crate) fn emit_cpp_with_mt(
+    flat: &FlatDesign,
+    analyzed: &AnalyzedDesign,
+    options: &SimOptions,
+    clock_indep: &ClockIndependenceInfo,
+    partition_plans: &[Option<DomainPartitionPlan>],
+) -> Result<String, SimError> {
+    let mut em = CppEmitter::new_with_mt(
+        flat,
+        analyzed,
+        options,
+        None,
+        clock_indep,
+        partition_plans,
+    );
     em.emit_all()?;
     Ok(em.out)
 }
@@ -85,8 +124,11 @@ pub(crate) fn emit_gpu_cpp(
         fuse_pipelines: gpu_options.fuse_pipelines,
         class_name: Some(class_name),
         enable_trace: false,
+        ..SimOptions::default()
     };
-    let mut em = CppEmitter::new_with_gpu(
+    let empty_indep = ClockIndependenceInfo::empty(flat.clocks.len());
+    let no_parts = vec![None; analyzed.domains.len()];
+    let mut em = CppEmitter::new_with_mt(
         flat,
         analyzed,
         &sim_options,
@@ -94,6 +136,8 @@ pub(crate) fn emit_gpu_cpp(
             options: gpu_options,
             layout,
         }),
+        &empty_indep,
+        &no_parts,
     );
     em.emit_all()?;
     Ok(em.out)
@@ -123,12 +167,14 @@ enum FoldedAssertionGroup {
     MultiPortPopcountLte1 {
         message: String,
         disabled_on_reset: bool,
+        first_global_idx: usize,
         matrix: MultiPortOneHotMatrix,
         count: u32,
     },
     SingleIndexCombBlockAssert {
         message: String,
         disabled_on_reset: bool,
+        first_global_idx: usize,
         count: u32,
         skip_invs: Vec<Expr>,
         skip_terms: Vec<OrMaskTerm>,
@@ -137,6 +183,14 @@ enum FoldedAssertionGroup {
         slot_guards: Vec<IndexedExpr>,
         body: IndexedExpr,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartitionEmitMode {
+    None,
+    Serial,
+    ParallelStep { part_id: usize },
+    ParallelPostOut { part_id: usize },
 }
 
 #[derive(Default)]
@@ -196,10 +250,19 @@ struct DomainSteadyPlan {
     cached_wire_guards: HashMap<FlatSigId, HashSet<FlatSigId>>,
 }
 
+struct PartitionSubset<'a> {
+    part: &'a crate::partition::PartitionSpec,
+    assert_set: HashSet<usize>,
+    mem_set: HashSet<usize>,
+    island_set: HashSet<usize>,
+}
+
 struct CppEmitter<'a> {
     flat: &'a FlatDesign,
     analyzed: &'a AnalyzedDesign,
     options: &'a SimOptions,
+    clock_indep: &'a ClockIndependenceInfo,
+    active_partition_plan: Option<&'a DomainPartitionPlan>,
     class_name: String,
     out: String,
     indent: usize,
@@ -246,18 +309,20 @@ struct CppEmitter<'a> {
     reset_port_sigs: HashSet<FlatSigId>,
     /// Sequential assertion ID counter used by GPU assertion capture.
     next_assert_id: u32,
+    /// Current RepCut emission context (`None` when not emitting partitioned single-clock state).
+    part_ctx: PartitionEmitMode,
+    /// Global assertion index currently being lowered (for deterministic worker capture).
+    cur_assert_idx: usize,
 }
 
 impl<'a> CppEmitter<'a> {
-    fn new(flat: &'a FlatDesign, analyzed: &'a AnalyzedDesign, options: &'a SimOptions) -> Self {
-        Self::new_with_gpu(flat, analyzed, options, None)
-    }
-
-    fn new_with_gpu(
+    fn new_with_mt(
         flat: &'a FlatDesign,
         analyzed: &'a AnalyzedDesign,
         options: &'a SimOptions,
         gpu: Option<GpuContext<'a>>,
+        clock_indep: &'a ClockIndependenceInfo,
+        partition_plans: &'a [Option<DomainPartitionPlan>],
     ) -> Self {
         let mut reset_port_sigs: HashSet<FlatSigId> = flat
             .ports
@@ -361,14 +426,28 @@ impl<'a> CppEmitter<'a> {
 
         let sig_names = flat.signals.iter().map(|s| cpp_ident(&s.name)).collect();
 
+        let active_partition_plan = if gpu.is_none()
+            && !options.enable_trace
+            && options.threads > 1
+            && flat.clocks.len() == 1
+        {
+            partition_plans.first().and_then(|p| p.as_ref())
+        } else {
+            None
+        };
         let guaranteed_onehot = find_guaranteed_onehot_signals(flat);
         let has_domain_soa = flat.clocks.len() > 1
             && analyzed
                 .domains
                 .iter()
                 .any(|d| matches!(d.batch_strategy, BatchStrategy::OpenLoopVectorized { .. }));
-        let use_state_cache =
-            !options.enable_trace && !analyzed.state_output_comb_nodes.is_empty() && !has_domain_soa;
+        let disable_cache_for_mt = gpu.is_none()
+            && ((options.threads > 1 && clock_indep.all_independent)
+                || active_partition_plan.is_some());
+        let use_state_cache = !options.enable_trace
+            && !analyzed.state_output_comb_nodes.is_empty()
+            && !has_domain_soa
+            && !disable_cache_for_mt;
         let state_output_comb_set: HashSet<CombNode> = if use_state_cache {
             analyzed.state_output_comb_nodes.iter().copied().collect()
         } else {
@@ -400,6 +479,8 @@ impl<'a> CppEmitter<'a> {
             flat,
             analyzed,
             options,
+            clock_indep,
+            active_partition_plan,
             class_name,
             out: String::with_capacity(16 * 1024),
             indent: 0,
@@ -423,12 +504,19 @@ impl<'a> CppEmitter<'a> {
             c_wires_are_locals: false,
             reset_port_sigs,
             next_assert_id: 0,
+            part_ctx: PartitionEmitMode::None,
+            cur_assert_idx: 0,
         }
     }
 
     #[inline]
     fn is_gpu(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    #[inline]
+    fn is_mt(&self) -> bool {
+        !self.is_gpu() && self.options.threads > 1
     }
 
     #[inline]
@@ -464,6 +552,22 @@ impl<'a> CppEmitter<'a> {
             } else {
                 format!("_tile->r_{name}.at(_lane)")
             }
+        } else if self.part_ctx != PartitionEmitMode::None
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.reg_owner.get(&sig)
+        {
+            if pp.boundary_regs.contains(&sig) {
+                return match self.part_ctx {
+                    PartitionEmitMode::Serial => format!("boundary_[parity_].p{k}.r_{name}"),
+                    PartitionEmitMode::ParallelStep { .. } => {
+                        format!("boundary_[_nxt].p{k}.r_{name}")
+                    }
+                    PartitionEmitMode::ParallelPostOut { .. } | PartitionEmitMode::None => {
+                        unreachable!()
+                    }
+                };
+            }
+            format!("part_{k}_.r_{name}")
         } else {
             format!("r_{name}")
         }
@@ -479,6 +583,23 @@ impl<'a> CppEmitter<'a> {
             } else {
                 format!("_tile->r_{name}.at(_lane).read()")
             }
+        } else if self.part_ctx != PartitionEmitMode::None
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.reg_owner.get(&sig)
+        {
+            if pp.boundary_regs.contains(&sig) {
+                return match self.part_ctx {
+                    PartitionEmitMode::Serial => format!("boundary_[parity_].p{k}.r_{name}"),
+                    PartitionEmitMode::ParallelStep { .. } => {
+                        format!("boundary_[_cur].p{k}.r_{name}")
+                    }
+                    PartitionEmitMode::ParallelPostOut { .. } => {
+                        format!("boundary_[_nxt].p{k}.r_{name}")
+                    }
+                    PartitionEmitMode::None => unreachable!(),
+                };
+            }
+            format!("part_{k}_.r_{name}")
         } else {
             format!("r_{name}")
         }
@@ -523,9 +644,84 @@ impl<'a> CppEmitter<'a> {
         let ident = cpp_ident(&self.flat.signal(sig).name);
         if self.is_gpu() && self.gpu_port_prefix {
             format!("_out.{ident}")
+        } else if !self.is_gpu()
+            && let PartitionEmitMode::ParallelPostOut { part_id } = self.part_ctx
+        {
+            format!("part_out_{part_id}_.{ident}")
         } else {
             ident
         }
+    }
+
+    fn ram_words_expr(&self, i: usize) -> String {
+        if !self.is_gpu()
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.mem_owner.get(&i)
+        {
+            return format!("part_{k}_.ram_{i}.words");
+        }
+        format!("ram_{i}.words")
+    }
+
+    fn ram_q_read_expr(&self, i: usize, port: u32) -> String {
+        if !self.is_gpu()
+            && self.part_ctx != PartitionEmitMode::None
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.mem_owner.get(&i)
+        {
+            if pp.boundary_sync_rams.contains(&i) {
+                let bank = match self.part_ctx {
+                    PartitionEmitMode::Serial => "parity_",
+                    PartitionEmitMode::ParallelStep { .. } => "_cur",
+                    PartitionEmitMode::ParallelPostOut { .. } => "_nxt",
+                    PartitionEmitMode::None => unreachable!(),
+                };
+                return format!("boundary_[{bank}].p{k}.ram_q_{i}[{port}]");
+            }
+            return format!("part_{k}_.ram_{i}.q[{port}]");
+        }
+        format!("ram_{i}.q[{port}]")
+    }
+
+    fn ram_q_write_expr(&self, i: usize, port: u32) -> String {
+        if !self.is_gpu()
+            && self.part_ctx != PartitionEmitMode::None
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.mem_owner.get(&i)
+        {
+            if pp.boundary_sync_rams.contains(&i) {
+                let bank = match self.part_ctx {
+                    PartitionEmitMode::Serial => "parity_",
+                    PartitionEmitMode::ParallelStep { .. } => "_nxt",
+                    PartitionEmitMode::ParallelPostOut { .. } | PartitionEmitMode::None => {
+                        unreachable!()
+                    }
+                };
+                return format!("boundary_[{bank}].p{k}.ram_q_{i}[{port}]");
+            }
+            return format!("part_{k}_.ram_{i}.q[{port}]");
+        }
+        format!("ram_{i}.q[{port}]")
+    }
+
+    fn pipe_ring_expr(&self, id: usize) -> String {
+        if !self.is_gpu()
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.island_owner.get(&id)
+        {
+            return format!("part_{k}_.pipe_ring_{id}");
+        }
+        format!("pipe_ring_{id}")
+    }
+
+    fn pipe_head_expr(&self, id: usize) -> String {
+        if !self.is_gpu()
+            && let Some(pp) = self.active_partition_plan
+            && let Some(&k) = pp.island_owner.get(&id)
+        {
+            return format!("part_{k}_.pipe_head_{id}");
+        }
+        format!("pipe_head_{id}")
     }
 
     fn line(&mut self, s: &str) {
@@ -600,20 +796,49 @@ impl<'a> CppEmitter<'a> {
         if !self.flat.assertions.is_empty() {
             self.line("#include <cstdlib>");
         }
-        if self.options.enable_trace || !self.flat.assertions.is_empty() {
+        if self.options.enable_trace || !self.flat.assertions.is_empty() || self.is_mt() {
             self.line("#include <cstdio>");
         }
-        if self.options.enable_trace || !self.flat.memories.is_empty() {
+        if self.options.enable_trace || !self.flat.memories.is_empty() || self.is_mt() {
             self.line("#include <vector>");
         }
         if self.options.enable_trace {
             self.line("#include <string>");
         }
+        if self.is_mt() {
+            self.line("#include <algorithm>");
+            self.line("#include <atomic>");
+            self.line("#include <memory>");
+            self.line("#include <thread>");
+            self.line("#include <utility>");
+            self.line("#ifdef __linux__");
+            self.line("#include <pthread.h>");
+            self.line("#include <sched.h>");
+            self.line("#endif");
+            self.line("#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))");
+            self.line("#include <immintrin.h>");
+            self.line("#endif");
+        }
         self.blank();
 
         self.emit_runtime_helpers();
+        if self.is_mt() {
+            self.blank();
+            mt::emit_mt_runtime(&mut self.out);
+        }
         self.blank();
         self.emit_sim_class()?;
+        if self.is_mt() && !self.options.enable_trace {
+            self.blank();
+            let fused_run = self.fused_run_eligible();
+            mt::emit_cpu_swarm_class(
+                &mut self.out,
+                &self.class_name,
+                self.flat,
+                self.analyzed,
+                fused_run,
+            );
+        }
         Ok(())
     }
 
@@ -643,6 +868,13 @@ impl<'a> CppEmitter<'a> {
         self.line(&format!("class {} {{", self.class_name));
         self.line("public:");
         self.indent += 1;
+        if self.is_mt() {
+            self.line(&format!(
+                "static constexpr uint32_t kDefaultThreads = {}u;",
+                self.options.threads.max(1)
+            ));
+            self.blank();
+        }
 
         // 1. Public I/O port fields (data inputs, reset pins, data outputs) or thin GPU handle.
         if self.is_gpu() {
@@ -654,6 +886,61 @@ impl<'a> CppEmitter<'a> {
             for (ident, active_low) in self.unique_reset_ports() {
                 let init = if active_low { "1" } else { "0" };
                 self.line(&format!("uint8_t {ident} = {init};"));
+            }
+        } else if self.is_mt() && self.clock_indep.all_independent {
+            let mut rst_counts: HashMap<String, usize> = HashMap::new();
+            for clk in &self.flat.clocks {
+                if let Some(ref rname) = clk.reset_port_name {
+                    *rst_counts.entry(cpp_ident(rname)).or_insert(0) += 1;
+                }
+            }
+            for p in self.data_inputs.clone() {
+                if !self.clock_indep.port_owner.contains_key(&p.signal) {
+                    let ty = cpp_type(p.width);
+                    self.line(&format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+                }
+            }
+            for (ident, active_low) in self.unique_reset_ports() {
+                if rst_counts.get(&ident).copied().unwrap_or(0) > 1 {
+                    let init = if active_low { "1" } else { "0" };
+                    self.line(&format!("uint8_t {ident} = {init};"));
+                }
+            }
+            for p in self.data_outputs.clone() {
+                if !self.clock_indep.port_owner.contains_key(&p.signal) {
+                    let ty = cpp_type(p.width);
+                    self.line(&format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+                }
+            }
+            for (di, clk) in self.flat.clocks.iter().enumerate() {
+                self.line(&format!("// --- Clock domain `{}` ports ---", clk.name));
+                let mut dom_lines: Vec<String> = Vec::new();
+                for p in &self.data_inputs {
+                    if self.clock_indep.port_owner.get(&p.signal) == Some(&di) {
+                        let ty = cpp_type(p.width);
+                        dom_lines.push(format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+                    }
+                }
+                if let Some(ref rname) = clk.reset_port_name {
+                    let ident = cpp_ident(rname);
+                    if rst_counts.get(&ident).copied().unwrap_or(0) == 1 {
+                        let init = if clk.reset_active_low { "1" } else { "0" };
+                        dom_lines.push(format!("uint8_t {ident} = {init};"));
+                    }
+                }
+                for p in &self.data_outputs {
+                    if self.clock_indep.port_owner.get(&p.signal) == Some(&di) {
+                        let ty = cpp_type(p.width);
+                        dom_lines.push(format!("{ty} {} = {{}};", cpp_ident(&p.name)));
+                    }
+                }
+                for (idx, line) in dom_lines.into_iter().enumerate() {
+                    if idx == 0 {
+                        self.line(&format!("alignas(64) {line}"));
+                    } else {
+                        self.line(&line);
+                    }
+                }
             }
         } else {
             for p in self.data_inputs.clone() {
@@ -736,13 +1023,16 @@ impl<'a> CppEmitter<'a> {
             self.line("const char* neo_assertion_failure = nullptr;");
             for (i, ram) in self.flat.memories.iter().enumerate() {
                 let ty = cpp_type(ram.width);
+                let in_boundary = self
+                    .active_partition_plan
+                    .is_some_and(|pp| pp.boundary_sync_rams.contains(&i));
                 self.line(&format!("struct Memory_{i} {{"));
                 if ram_is_inline(ram) {
                     self.line(&format!("  std::array<{ty}, {}> words{{}};", ram.depth));
                 } else {
                     self.line(&format!("  std::vector<{ty}> words;"));
                 }
-                if ram.synchronous {
+                if ram.synchronous && !in_boundary {
                     self.line(&format!("  std::array<{ty}, {}> q{{}};", ram.reads));
                 }
                 self.line("};");
@@ -770,22 +1060,27 @@ impl<'a> CppEmitter<'a> {
         } else {
             self.line(&format!("{}() noexcept {{", self.class_name));
             self.indent += 1;
+            if self.active_partition_plan.is_some() {
+                self.part_ctx = PartitionEmitMode::Serial;
+            }
             for (i, ram) in self.flat.memories.iter().enumerate() {
                 let init = ram
                     .initial
                     .as_ref()
                     .map(emit_const)
                     .unwrap_or_else(|| format!("{}{{}}", cpp_type(ram.width)));
+                let words = self.ram_words_expr(i);
                 if ram_is_inline(ram) {
-                    self.line(&format!("ram_{i}.words.fill({init});"));
+                    self.line(&format!("{words}.fill({init});"));
                 } else {
-                    self.line(&format!("ram_{i}.words.assign({}, {init});", ram.depth));
+                    self.line(&format!("{words}.assign({}, {init});", ram.depth));
                 }
             }
             for isl in &all_islands {
                 self.line(&format!("init_pipe_{}(false);", isl.id));
             }
             self.emit_call_post_state_comb();
+            self.part_ctx = PartitionEmitMode::None;
             self.indent -= 1;
             self.line("}");
             if self.options.enable_trace {
@@ -797,6 +1092,22 @@ impl<'a> CppEmitter<'a> {
                     "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
                     self.class_name, self.class_name, self.class_name, self.class_name
                 ));
+            } else if self.is_mt() {
+                self.line(&format!(
+                    "{}(const {}&) = delete; {}& operator=(const {}&) = delete;",
+                    self.class_name, self.class_name, self.class_name, self.class_name
+                ));
+                self.line(&format!(
+                    "{}({}&&) noexcept = default; {}& operator=({}&&) noexcept = default;",
+                    self.class_name, self.class_name, self.class_name, self.class_name
+                ));
+            }
+            if self.is_mt() {
+                self.line("void set_threads(uint32_t t) noexcept {");
+                self.line("  const uint32_t nt = (t < 1u) ? 1u : t;");
+                self.line("  if (nt != mt_threads_) { mt_threads_ = nt; mt_pool_.reset(); }");
+                self.line("}");
+                self.line("uint32_t threads() const noexcept { return mt_threads_; }");
             }
         }
         self.blank();
@@ -866,9 +1177,13 @@ impl<'a> CppEmitter<'a> {
 
         // 7. Per-clock stepping methods: `step_<clk>()`, `step_<clk>_reset()`, `step_<clk>_checked()`,
         //    `apply_async_reset_<clk>()`, `step_batch_<clk>()`, `step_batch_<clk>_soa()`.
-        for (dom, steady_plan) in domains.iter().zip(steady_plans.iter()) {
+        for (dom_idx, (dom, steady_plan)) in domains.iter().zip(steady_plans.iter()).enumerate() {
             let clk = &self.flat.clocks[dom.clock.0 as usize];
-            self.emit_clock_methods(clk, dom, steady_plan)?;
+            self.emit_clock_methods(dom_idx, clk, dom, steady_plan)?;
+            self.blank();
+        }
+        if self.is_mt() && self.clock_indep.all_independent {
+            self.emit_multi_clock_parallel_methods(&domains)?;
             self.blank();
         }
 
@@ -961,31 +1276,162 @@ impl<'a> CppEmitter<'a> {
         self.indent -= 1;
         self.line("private:");
         self.indent += 1;
-        for i in 0..self.flat.memories.len() {
-            self.line(&format!("Memory_{i} ram_{i};"));
-        }
-        for dom in &domains {
-            let clk = &self.flat.clocks[dom.clock.0 as usize];
-            self.line(&format!("// --- Clock domain `{}` state ---", clk.name));
-            for &r in &dom.stateful_regs {
-                let rname = &self.sig_names[r.0 as usize];
-                if let Some(&ua) = self.unpacked_arrays.get(&r) {
+        if let Some(pp) = self.active_partition_plan {
+            let dom = &domains[0];
+            self.line("// --- RepCut partitioned intra-cycle state ---");
+            for part in &pp.partitions {
+                let k = part.id;
+                self.line(&format!("struct alignas(64) PartState_{k} {{"));
+                self.indent += 1;
+                let mut has_fields = false;
+                for &mi in &part.memories {
+                    has_fields = true;
+                    self.line(&format!("Memory_{mi} ram_{mi};"));
+                }
+                for &r in &part.private_regs {
+                    has_fields = true;
+                    let rname = &self.sig_names[r.0 as usize];
+                    if let Some(&ua) = self.unpacked_arrays.get(&r) {
+                        self.line(&format!(
+                            "std::array<{}, {}> r_{rname} = {{}};",
+                            cpp_type(ua.elem_w),
+                            ua.count
+                        ));
+                    } else {
+                        let w = self.flat.signal(r).width;
+                        self.line(&format!("{} r_{rname} = {{}};", cpp_type(w)));
+                    }
+                }
+                for &ii in &part.islands {
+                    has_fields = true;
+                    let isl = &dom.fused_islands[ii];
                     self.line(&format!(
-                        "std::array<{}, {}> r_{rname} = {{}};",
-                        cpp_type(ua.elem_w),
-                        ua.count
+                        "PipeOut_{} pipe_ring_{}[{}] = {{}};",
+                        isl.id, isl.id, isl.depth
                     ));
-                } else {
-                    let w = self.flat.signal(r).width;
-                    self.line(&format!("{} r_{rname} = {{}};", cpp_type(w)));
+                    self.line(&format!("uint32_t pipe_head_{} = 0;", isl.id));
+                }
+                if !part.assertions.is_empty() {
+                    has_fields = true;
+                    self.line("const char* assert_fail = nullptr;");
+                    self.line("uint32_t assert_idx = ~0u;");
+                }
+                if !has_fields {
+                    self.line("uint8_t _dummy = 0;");
+                }
+                self.indent -= 1;
+                self.line(&format!("}} part_{k}_;"));
+                if !part.owned_outputs.is_empty() {
+                    self.line(&format!("struct alignas(64) PartOut_{k} {{"));
+                    self.indent += 1;
+                    for &osig in &part.owned_outputs {
+                        let fs = self.flat.signal(osig);
+                        self.line(&format!(
+                            "{} {} = {{}};",
+                            cpp_type(fs.width),
+                            cpp_ident(&fs.name)
+                        ));
+                    }
+                    self.indent -= 1;
+                    self.line(&format!("}} part_out_{k}_;"));
                 }
             }
-            for isl in &dom.fused_islands {
-                self.line(&format!(
-                    "alignas(64) PipeOut_{} pipe_ring_{}[{}] = {{}};",
-                    isl.id, isl.id, isl.depth
-                ));
-                self.line(&format!("uint32_t pipe_head_{} = 0;", isl.id));
+            self.line("struct BoundaryBank {");
+            self.indent += 1;
+            let mut any_owner = false;
+            for part in &pp.partitions {
+                let k = part.id;
+                let b_mems: Vec<usize> = part
+                    .memories
+                    .iter()
+                    .copied()
+                    .filter(|mi| pp.boundary_sync_rams.contains(mi))
+                    .collect();
+                let b_isls: Vec<&PipelineIsland> = part
+                    .islands
+                    .iter()
+                    .map(|&ii| &dom.fused_islands[ii])
+                    .filter(|isl| pp.boundary_islands.contains(&isl.id))
+                    .collect();
+                if part.boundary_regs.is_empty() && b_mems.is_empty() && b_isls.is_empty() {
+                    continue;
+                }
+                any_owner = true;
+                self.line(&format!("struct alignas(64) Owner{k} {{"));
+                self.indent += 1;
+                for &r in &part.boundary_regs {
+                    let rname = &self.sig_names[r.0 as usize];
+                    if let Some(&ua) = self.unpacked_arrays.get(&r) {
+                        self.line(&format!(
+                            "std::array<{}, {}> r_{rname} = {{}};",
+                            cpp_type(ua.elem_w),
+                            ua.count
+                        ));
+                    } else {
+                        let w = self.flat.signal(r).width;
+                        self.line(&format!("{} r_{rname} = {{}};", cpp_type(w)));
+                    }
+                }
+                for mi in b_mems {
+                    let ram = &self.flat.memories[mi];
+                    self.line(&format!(
+                        "std::array<{}, {}> ram_q_{mi}{{}};",
+                        cpp_type(ram.width),
+                        ram.reads
+                    ));
+                }
+                for isl in b_isls {
+                    self.line(&format!("PipeOut_{} pipe_out_{}{{}};", isl.id, isl.id));
+                }
+                self.indent -= 1;
+                self.line(&format!("}} p{k};"));
+            }
+            if !any_owner {
+                self.line("uint8_t _dummy = 0;");
+            }
+            self.indent -= 1;
+            self.line("};");
+            self.line("BoundaryBank boundary_[2];");
+            self.line("uint32_t parity_ = 0;");
+        } else {
+            let align_domains = self.is_mt() && self.clock_indep.all_independent;
+            for i in 0..self.flat.memories.len() {
+                if align_domains {
+                    self.line(&format!("alignas(64) Memory_{i} ram_{i};"));
+                } else {
+                    self.line(&format!("Memory_{i} ram_{i};"));
+                }
+            }
+            for dom in &domains {
+                let clk = &self.flat.clocks[dom.clock.0 as usize];
+                self.line(&format!("// --- Clock domain `{}` state ---", clk.name));
+                let mut need_dom_align = align_domains;
+                for &r in &dom.stateful_regs {
+                    let rname = &self.sig_names[r.0 as usize];
+                    let align_pfx = if need_dom_align {
+                        need_dom_align = false;
+                        "alignas(64) "
+                    } else {
+                        ""
+                    };
+                    if let Some(&ua) = self.unpacked_arrays.get(&r) {
+                        self.line(&format!(
+                            "{align_pfx}std::array<{}, {}> r_{rname} = {{}};",
+                            cpp_type(ua.elem_w),
+                            ua.count
+                        ));
+                    } else {
+                        let w = self.flat.signal(r).width;
+                        self.line(&format!("{align_pfx}{} r_{rname} = {{}};", cpp_type(w)));
+                    }
+                }
+                for isl in &dom.fused_islands {
+                    self.line(&format!(
+                        "alignas(64) PipeOut_{} pipe_ring_{}[{}] = {{}};",
+                        isl.id, isl.id, isl.depth
+                    ));
+                    self.line(&format!("uint32_t pipe_head_{} = 0;", isl.id));
+                }
             }
         }
         if self.use_state_cache && !self.analyzed.cached_state_wires.is_empty() {
@@ -1017,6 +1463,29 @@ impl<'a> CppEmitter<'a> {
             self.line("std::vector<std::string> cur_nw_hex_;");
             self.line("std::vector<std::string> last_vcd_bin_;");
             self.line("std::vector<std::string> cur_vcd_bin_;");
+        }
+        if self.is_mt() {
+            let has_open_loop = self
+                .analyzed
+                .domains
+                .iter()
+                .any(|d| matches!(d.batch_strategy, BatchStrategy::OpenLoopVectorized { .. }));
+            let pool_threads_expr = if !has_open_loop
+                && let Some(pp) = self.active_partition_plan
+            {
+                format!("std::min(mt_threads_, {}u)", pp.partitions.len())
+            } else {
+                "mt_threads_".to_string()
+            };
+            self.line("// --- Multicore WorkerPool runtime ---");
+            self.line("neo_sim::WorkerPool* ensure_pool() const noexcept {");
+            self.line(&format!(
+                "  if (!mt_pool_) mt_pool_ = std::make_unique<neo_sim::WorkerPool>({pool_threads_expr});"
+            ));
+            self.line("  return mt_pool_.get();");
+            self.line("}");
+            self.line("uint32_t mt_threads_ = kDefaultThreads;");
+            self.line("mutable std::unique_ptr<neo_sim::WorkerPool> mt_pool_;");
         }
 
         self.indent -= 1;
@@ -1191,6 +1660,8 @@ impl<'a> CppEmitter<'a> {
         }
 
         // Slot 0 = initial/reset value of final stage.
+        let ring_expr = self.pipe_ring_expr(isl.id);
+        let head_expr = self.pipe_head_expr(isl.id);
         for (slot, &oreg) in isl.output_regs.iter().enumerate() {
             if self.is_gpu() {
                 self.line(&format!(
@@ -1198,10 +1669,7 @@ impl<'a> CppEmitter<'a> {
                     isl.id, reg_vars[&oreg]
                 ));
             } else {
-                self.line(&format!(
-                    "pipe_ring_{}[0].o{slot} = {};",
-                    isl.id, reg_vars[&oreg]
-                ));
+                self.line(&format!("{ring_expr}[0].o{slot} = {};", reg_vars[&oreg]));
             }
         }
 
@@ -1243,8 +1711,8 @@ impl<'a> CppEmitter<'a> {
                     ));
                 } else {
                     self.line(&format!(
-                        "pipe_ring_{}[{age}].o{slot} = {};",
-                        isl.id, reg_vars[&oreg]
+                        "{ring_expr}[{age}].o{slot} = {};",
+                        reg_vars[&oreg]
                     ));
                 }
             }
@@ -1255,7 +1723,16 @@ impl<'a> CppEmitter<'a> {
         if self.is_gpu() {
             self.line(&format!("_tile->pipe_head_{}.v[_lane] = 0u;", isl.id));
         } else {
-            self.line(&format!("pipe_head_{} = 0;", isl.id));
+            self.line(&format!("{head_expr} = 0;"));
+            if let Some(pp) = self.active_partition_plan
+                && pp.boundary_islands.contains(&isl.id)
+                && let Some(&k) = pp.island_owner.get(&isl.id)
+            {
+                self.line(&format!(
+                    "boundary_[parity_].p{k}.pipe_out_{} = {ring_expr}[0];",
+                    isl.id
+                ));
+            }
         }
         self.indent -= 1;
         self.line("}");
@@ -2086,6 +2563,52 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
+    fn emit_comb_nodes_into_outputs(
+        &mut self,
+        nodes: &[CombNode],
+        emit_trace_wires: bool,
+    ) -> Result<(), SimError> {
+        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
+        let mut written = Vec::new();
+        for &cnode in nodes {
+            collect_comb_node_written_sigs(cnode, self.flat, &mut written);
+        }
+        written.sort();
+        written.dedup();
+        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
+        for &sig in &written {
+            let fs = self.flat.signal(sig);
+            if fs.kind == SignalKind::PortOutput {
+                let dst = self.port_output_expr(sig);
+                dst_map.insert(sig, dst.clone());
+                // Zero-init output if only partially slice-assigned (safe & cheap).
+                self.line(&format!("{dst} = {{}};"));
+            } else {
+                let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
+                self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+                local_wires.insert(sig, vname.clone());
+                dst_map.insert(sig, vname);
+            }
+        }
+        let empty_ring = HashMap::new();
+        for &cnode in nodes {
+            let scope = ReadScope::Member {
+                overrides: &local_wires,
+                ring_elem_overrides: &empty_ring,
+            };
+            self.emit_comb_node(cnode, &scope, &dst_map)?;
+        }
+        if emit_trace_wires {
+            for &sig in &written {
+                if self.traced_wires.contains(&sig) {
+                    let sname = &self.sig_names[sig.0 as usize];
+                    self.line(&format!("tw_{sname} = w_{sname};"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit_eval_comb(&mut self) -> Result<(), SimError> {
         if self.use_state_cache && self.analyzed.input_output_comb_nodes.is_empty() {
             if self.is_gpu() {
@@ -2123,44 +2646,12 @@ impl<'a> CppEmitter<'a> {
             self.analyzed.output_comb_nodes.clone()
         };
 
-        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
-        let mut written = Vec::new();
-        for &cnode in &nodes {
-            collect_comb_node_written_sigs(cnode, self.flat, &mut written);
+        let prev_part_ctx = self.part_ctx;
+        if !self.is_gpu() && self.active_partition_plan.is_some() {
+            self.part_ctx = PartitionEmitMode::Serial;
         }
-        written.sort();
-        written.dedup();
-        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
-        for &sig in &written {
-            let fs = self.flat.signal(sig);
-            if fs.kind == SignalKind::PortOutput {
-                let dst = self.port_output_expr(sig);
-                dst_map.insert(sig, dst.clone());
-                // Zero-init output if only partially slice-assigned (safe & cheap).
-                self.line(&format!("{dst} = {{}};"));
-            } else {
-                let vname = format!("w_{}", self.sig_names[sig.0 as usize]);
-                self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
-                local_wires.insert(sig, vname.clone());
-                dst_map.insert(sig, vname);
-            }
-        }
-        let empty_ring = HashMap::new();
-        for &cnode in &nodes {
-            let scope = ReadScope::Member {
-                overrides: &local_wires,
-                ring_elem_overrides: &empty_ring,
-            };
-            self.emit_comb_node(cnode, &scope, &dst_map)?;
-        }
-        if self.options.enable_trace {
-            for &sig in &written {
-                if self.traced_wires.contains(&sig) {
-                    let sname = &self.sig_names[sig.0 as usize];
-                    self.line(&format!("tw_{sname} = w_{sname};"));
-                }
-            }
-        }
+        self.emit_comb_nodes_into_outputs(&nodes, self.options.enable_trace)?;
+        self.part_ctx = prev_part_ctx;
 
         self.indent -= 1;
         self.line("}");
@@ -2169,6 +2660,7 @@ impl<'a> CppEmitter<'a> {
 
     fn emit_clock_methods(
         &mut self,
+        dom_idx: usize,
         clk: &FlatClock,
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
@@ -2176,9 +2668,15 @@ impl<'a> CppEmitter<'a> {
         let cname = cpp_ident(&clk.name);
 
         // Emit cold outlined gated-domain step helpers once, shared by `step_<clk>()` and `run_<clk>()`.
+        if self
+            .active_partition_plan
+            .is_some_and(|pp| pp.clock == dom.clock)
+        {
+            return self.emit_partitioned_clock_methods(dom_idx, clk, dom);
+        }
         for (g_idx, grp) in steady_plan.groups.iter().enumerate() {
             if grp.should_outline() {
-                self.emit_outlined_gated_group(&cname, g_idx, dom, steady_plan, grp)?;
+                self.emit_outlined_gated_group(&cname, g_idx, dom, steady_plan, grp, None)?;
                 self.blank();
             }
         }
@@ -2203,11 +2701,40 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
         self.blank();
 
+        if self.is_mt() && self.clock_indep.all_independent {
+            let dom_nodes = self.clock_indep.domain_output_comb_nodes[dom_idx].clone();
+            self.line(&format!("void eval_domain_comb_{cname}() noexcept {{"));
+            self.indent += 1;
+            self.emit_comb_nodes_into_outputs(&dom_nodes, false)?;
+            self.indent -= 1;
+            self.line("}");
+            self.blank();
+
+            self.line(&format!("void step_domain_{cname}() noexcept {{"));
+            self.indent += 1;
+            self.emit_domain_steady_body(dom, steady_plan)?;
+            self.line(&format!("eval_domain_comb_{cname}();"));
+            self.indent -= 1;
+            self.line("}");
+            self.blank();
+        }
+
         if self.fused_run_eligible() {
             self.emit_fused_run(&cname, dom, steady_plan)?;
             self.blank();
         }
 
+        self.emit_reset_and_batch_methods(dom_idx, clk, dom)?;
+        Ok(())
+    }
+
+    fn emit_reset_and_batch_methods(
+        &mut self,
+        dom_idx: usize,
+        clk: &FlatClock,
+        dom: &ClockDomainAnalysis,
+    ) -> Result<(), SimError> {
+        let cname = cpp_ident(&clk.name);
         // --- 2. Reset step `step_<clk>_reset()` + `step_<clk>_checked()` ---
         if let Some(rst_port_name) = &clk.reset_port_name {
             let rident = cpp_ident(rst_port_name);
@@ -2297,16 +2824,269 @@ impl<'a> CppEmitter<'a> {
 
         // --- 3. `step_batch_<clk>` and `step_batch_<clk>_soa` (CPU only) ---
         if !self.is_gpu() {
-            self.emit_batch_methods(clk, dom)?;
+            self.emit_batch_methods(dom_idx, clk, dom)?;
         }
 
         Ok(())
     }
 
+    fn emit_partitioned_clock_methods(
+        &mut self,
+        dom_idx: usize,
+        clk: &FlatClock,
+        dom: &ClockDomainAnalysis,
+    ) -> Result<(), SimError> {
+        let pp = self
+            .active_partition_plan
+            .expect("emit_partitioned_clock_methods called without active_partition_plan");
+        let cname = cpp_ident(&clk.name);
+        let k_total = pp.partitions.len();
+
+        // 1. Per-partition outlined gated helpers and `step_part_k(_cur, _nxt)` methods.
+        for part in &pp.partitions {
+            let k = part.id;
+            let subset = PartitionSubset {
+                part,
+                assert_set: part.assertions.iter().copied().collect(),
+                mem_set: part.memories.iter().copied().collect(),
+                island_set: part.islands.iter().copied().collect(),
+            };
+            let part_plan = self.plan_steady_for_subset(dom, Some(&subset));
+
+            self.part_ctx = PartitionEmitMode::ParallelStep { part_id: k };
+            for (g_idx, grp) in part_plan.groups.iter().enumerate() {
+                if grp.should_outline() {
+                    self.emit_outlined_gated_group(&cname, g_idx, dom, &part_plan, grp, Some(k))?;
+                    self.blank();
+                }
+            }
+
+            self.line(&format!(
+                "[[gnu::noinline]] void step_part_{k}(uint32_t _cur, uint32_t _nxt) noexcept {{"
+            ));
+            self.indent += 1;
+            if k_total > 0 {
+                self.line("(void)_cur; (void)_nxt;");
+            }
+            if !part.assertions.is_empty() {
+                self.line(&format!("part_{k}_.assert_fail = nullptr;"));
+                self.line(&format!("part_{k}_.assert_idx = ~0u;"));
+            }
+
+            self.emit_steady_plan_body(dom, &part_plan, Some(&subset))?;
+
+            if !part.owned_outputs.is_empty() {
+                self.part_ctx = PartitionEmitMode::ParallelPostOut { part_id: k };
+                self.line("{");
+                self.indent += 1;
+                self.emit_comb_nodes_into_outputs(&part.owned_output_comb_nodes, false)?;
+                self.indent -= 1;
+                self.line("}");
+            }
+
+            self.part_ctx = PartitionEmitMode::None;
+            self.indent -= 1;
+            self.line("}");
+            self.blank();
+        }
+
+        // 2. Post-barrier output materialization (`eval_post_barrier_outputs()`).
+        self.part_ctx = PartitionEmitMode::Serial;
+        self.line("void eval_post_barrier_outputs() noexcept {");
+        self.indent += 1;
+        for part in &pp.partitions {
+            let k = part.id;
+            for &osig in &part.owned_outputs {
+                let pname = cpp_ident(&self.flat.signal(osig).name);
+                self.line(&format!("{pname} = part_out_{k}_.{pname};"));
+            }
+        }
+        if !pp.post_barrier_output_comb_nodes.is_empty() {
+            self.emit_comb_nodes_into_outputs(&pp.post_barrier_output_comb_nodes, false)?;
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.part_ctx = PartitionEmitMode::None;
+        self.blank();
+
+        // 3. `step_<clk>_parallel_dispatch_pool(_pool, _active)` & `step_<clk>_parallel_dispatch()`.
+        self.line(&format!(
+            "void step_{cname}_parallel_dispatch_pool(neo_sim::WorkerPool* _pool, uint32_t _active) noexcept {{"
+        ));
+        self.indent += 1;
+        self.line("const uint32_t _cur = parity_;");
+        self.line("const uint32_t _nxt = _cur ^ 1u;");
+        self.line("if (_active <= 1u) {");
+        self.indent += 1;
+        for part in &pp.partitions {
+            self.line(&format!("step_part_{}(_cur, _nxt);", part.id));
+        }
+        self.indent -= 1;
+        self.line("} else {");
+        self.indent += 1;
+        self.line(
+            "_pool->run_slots(_active, [this, _cur, _nxt, _active](uint32_t _tid) noexcept {",
+        );
+        self.indent += 1;
+        self.line(&format!(
+            "for (uint32_t _p = _tid; _p < {k_total}u; _p += _active) {{"
+        ));
+        self.indent += 1;
+        self.line("switch (_p) {");
+        for part in &pp.partitions {
+            let k = part.id;
+            self.line(&format!("  case {k}u: step_part_{k}(_cur, _nxt); break;"));
+        }
+        self.line("  default: break;");
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("});");
+        self.indent -= 1;
+        self.line("}");
+        if !self.flat.assertions.is_empty() {
+            let assert_parts: Vec<usize> = pp
+                .partitions
+                .iter()
+                .filter(|p| !p.assertions.is_empty())
+                .map(|p| p.id)
+                .collect();
+            if !assert_parts.is_empty() {
+                self.line("const char* _best_msg = nullptr;");
+                self.line("uint32_t _best_idx = ~0u;");
+                for k in assert_parts {
+                    self.line(&format!(
+                        "if (part_{k}_.assert_fail != nullptr && part_{k}_.assert_idx < _best_idx) {{"
+                    ));
+                    self.line(&format!(
+                        "  _best_idx = part_{k}_.assert_idx; _best_msg = part_{k}_.assert_fail;"
+                    ));
+                    self.line("}");
+                }
+                self.line("if (__builtin_expect(_best_msg != nullptr, 0)) {");
+                self.line("  neo_assertion_failure = _best_msg;");
+                self.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
+                self.line("  std::exit(EXIT_FAILURE);");
+                self.line("}");
+            }
+        }
+        self.line("parity_ = _nxt;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line(&format!(
+            "void step_{cname}_parallel_dispatch() noexcept {{"
+        ));
+        self.indent += 1;
+        self.line(&format!(
+            "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
+        ));
+        self.line(&format!(
+            "step_{cname}_parallel_dispatch_pool((_active > 1u) ? ensure_pool() : nullptr, _active);"
+        ));
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // 4. `step_<clk>_serial()` fallback when capturing assertions.
+        if !self.flat.assertions.is_empty() {
+            self.part_ctx = PartitionEmitMode::Serial;
+            self.line(&format!("void step_{cname}_serial() noexcept {{"));
+            self.indent += 1;
+            self.emit_domain_step_body(dom, false)?;
+            self.line("eval_comb();");
+            self.indent -= 1;
+            self.line("}");
+            self.part_ctx = PartitionEmitMode::None;
+            self.blank();
+        }
+
+        // 5. Public `step_<clk>()`
+        self.line(&format!("void step_{cname}() noexcept {{"));
+        self.indent += 1;
+        if !self.flat.assertions.is_empty() {
+            self.line(&format!(
+                "if (__builtin_expect(neo_capture_assertions, 0)) {{ step_{cname}_serial(); return; }}"
+            ));
+        }
+        self.line(&format!("step_{cname}_parallel_dispatch();"));
+        self.line("eval_post_barrier_outputs();");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        // 6. Partitioned `run_<clk>(io, n)` when outputs depend on state alone.
+        if self.fused_run_eligible() {
+            let outs: Vec<String> = self
+                .data_outputs
+                .iter()
+                .map(|p| cpp_ident(&p.name))
+                .collect();
+            let ins: Vec<String> = self
+                .data_inputs
+                .iter()
+                .map(|p| cpp_ident(&p.name))
+                .collect();
+            self.line("template <class IO>");
+            self.line(&format!(
+                "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
+            ));
+            self.indent += 1;
+            self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+            self.line(&format!(
+                "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
+            ));
+            self.line("neo_sim::WorkerPool* const _pool = (_active > 1u) ? ensure_pool() : nullptr;");
+            self.line("uint64_t _it = 0;");
+            self.line("for (; _it < n; ++_it) {");
+            self.indent += 1;
+            self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
+            self.line("if (!io(_o, _in)) break;");
+            for name in &ins {
+                self.line(&format!("{name} = _in.{name};"));
+            }
+            if !self.flat.assertions.is_empty() {
+                self.line("if (__builtin_expect(neo_capture_assertions, 0)) {");
+                self.line(&format!("  step_{cname}_serial();"));
+                self.line("  if (neo_assertion_failure != nullptr) break;");
+                self.line("} else {");
+                self.line(&format!(
+                    "  step_{cname}_parallel_dispatch_pool(_pool, _active);"
+                ));
+                self.line("  eval_post_barrier_outputs();");
+                self.line("}");
+            } else {
+                self.line(&format!(
+                    "step_{cname}_parallel_dispatch_pool(_pool, _active);"
+                ));
+                self.line("eval_post_barrier_outputs();");
+            }
+            self.indent -= 1;
+            self.line("}");
+            for name in &ins {
+                self.line(&format!("{name} = _in.{name};"));
+            }
+            self.line("return _it;");
+            self.indent -= 1;
+            self.line("}");
+            self.blank();
+        }
+
+        // 7. Reset & batch methods emitted in `Serial` mode.
+        self.part_ctx = PartitionEmitMode::Serial;
+        let res = self.emit_reset_and_batch_methods(dom_idx, clk, dom);
+        self.part_ctx = PartitionEmitMode::None;
+        res
+    }
+
     /// The fused driver needs every output to be a function of state alone, so that `io` can
     /// read this cycle's outputs before it supplies the inputs for the edge.
     fn fused_run_eligible(&self) -> bool {
-        self.use_state_cache
+        (self.use_state_cache
+            || (self.active_partition_plan.is_some()
+                && !self.analyzed.state_output_comb_nodes.is_empty()))
             && self.analyzed.input_output_comb_nodes.is_empty()
             && !self.options.enable_trace
             && self.flat.clocks.len() == 1
@@ -2493,9 +3273,21 @@ impl<'a> CppEmitter<'a> {
         assertion_plan: &FoldedAssertionPlan,
         out: &mut HashSet<FlatSigId>,
     ) {
-        for check in &self.flat.assertions {
+        self.collect_assertion_reads_for_subset(dom, reset_active, None, assertion_plan, out);
+    }
+
+    fn collect_assertion_reads_for_subset(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        allowed_asserts: Option<&HashSet<usize>>,
+        assertion_plan: &FoldedAssertionPlan,
+        out: &mut HashSet<FlatSigId>,
+    ) {
+        for (ai, check) in self.flat.assertions.iter().enumerate() {
             if check.clock == dom.clock
                 && !(reset_active && check.disabled_on_reset)
+                && allowed_asserts.is_none_or(|s| s.contains(&ai))
                 && !assertion_plan.folded_predicates.contains(&check.predicate)
             {
                 out.insert(check.predicate);
@@ -2599,6 +3391,23 @@ impl<'a> CppEmitter<'a> {
         available_wires: &HashSet<FlatSigId>,
         available_outputs: &HashSet<FlatSigId>,
     ) -> FoldedAssertionPlan {
+        self.plan_folded_assertions_subset(
+            dom,
+            reset_active,
+            None,
+            available_wires,
+            available_outputs,
+        )
+    }
+
+    fn plan_folded_assertions_subset(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        allowed_asserts: Option<&HashSet<usize>>,
+        available_wires: &HashSet<FlatSigId>,
+        available_outputs: &HashSet<FlatSigId>,
+    ) -> FoldedAssertionPlan {
         if self.options.enable_trace || self.flat.assertions.is_empty() {
             return FoldedAssertionPlan::default();
         }
@@ -2642,15 +3451,22 @@ impl<'a> CppEmitter<'a> {
         }
 
         let mut pred_assert_counts: HashMap<FlatSigId, usize> = HashMap::new();
-        let active_checks: Vec<_> = self
+        for c in &self.flat.assertions {
+            if c.clock == dom.clock && !(reset_active && c.disabled_on_reset) {
+                *pred_assert_counts.entry(c.predicate).or_insert(0) += 1;
+            }
+        }
+        let active_checks: Vec<(usize, &crate::flatten::FlatAssertion)> = self
             .flat
             .assertions
             .iter()
-            .filter(|c| c.clock == dom.clock && !(reset_active && c.disabled_on_reset))
+            .enumerate()
+            .filter(|(ai, c)| {
+                c.clock == dom.clock
+                    && !(reset_active && c.disabled_on_reset)
+                    && allowed_asserts.is_none_or(|s| s.contains(ai))
+            })
             .collect();
-        for c in &active_checks {
-            *pred_assert_counts.entry(c.predicate).or_insert(0) += 1;
-        }
 
         // Build map of unique writers (`CombBlock` or `Assign`) for assertion predicates.
         enum PredDef<'b> {
@@ -2699,25 +3515,25 @@ impl<'a> CppEmitter<'a> {
         let mut plan = FoldedAssertionPlan::default();
         let mut idx = 0usize;
         while idx < active_checks.len() {
-            let c0 = active_checks[idx];
+            let (first_global_idx, c0) = active_checks[idx];
             let mut end = idx + 1;
             while end < active_checks.len()
-                && active_checks[end].disabled_on_reset == c0.disabled_on_reset
-                && active_checks[end].message == c0.message
+                && active_checks[end].1.disabled_on_reset == c0.disabled_on_reset
+                && active_checks[end].1.message == c0.message
             {
                 end += 1;
             }
             let run = &active_checks[idx..end];
             idx = end;
 
-            if run.len() < 2 || !run.iter().all(|c| is_eligible_pred(c.predicate)) {
+            if run.len() < 2 || !run.iter().all(|&(_, c)| is_eligible_pred(c.predicate)) {
                 continue;
             }
 
             // Try MultiPortPopcountLte1 across all elements in `run`.
             let mut hit_sigs = Vec::with_capacity(run.len());
             let mut all_popcount = true;
-            for c in run {
+            for &(_, c) in run {
                 let expr = match pred_defs.get(&c.predicate) {
                     Some(PredDef::Assign(e)) => Some(*e),
                     Some(PredDef::CombBlock(stmts)) => match stmts {
@@ -2749,13 +3565,14 @@ impl<'a> CppEmitter<'a> {
                 && let Some(matrix) =
                     match_multiport_onehot_matrix(&hit_sigs, self.flat, available_wires)
             {
-                for c in run {
+                for &(_, c) in run {
                     plan.folded_predicates.insert(c.predicate);
                 }
                 plan.groups
                     .push(FoldedAssertionGroup::MultiPortPopcountLte1 {
                         message: c0.message.clone(),
                         disabled_on_reset: c0.disabled_on_reset,
+                        first_global_idx,
                         matrix,
                         count: run.len() as u32,
                     });
@@ -2768,7 +3585,7 @@ impl<'a> CppEmitter<'a> {
                 let mut enq_conds: Vec<&Expr> = Vec::with_capacity(run.len());
                 let mut body_exprs: Vec<&Expr> = Vec::with_capacity(run.len());
                 let mut ok = true;
-                for c in run {
+                for &(_, c) in run {
                     let Some(PredDef::CombBlock(stmts)) = pred_defs.get(&c.predicate) else {
                         ok = false;
                         break;
@@ -2949,13 +3766,14 @@ impl<'a> CppEmitter<'a> {
                             SignalKind::PortInput | SignalKind::Reg => true,
                         });
                         if all_in_scope {
-                            for c in run {
+                            for &(_, c) in run {
                                 plan.folded_predicates.insert(c.predicate);
                             }
                             plan.groups
                                 .push(FoldedAssertionGroup::SingleIndexCombBlockAssert {
                                     message: c0.message.clone(),
                                     disabled_on_reset: c0.disabled_on_reset,
+                                    first_global_idx,
                                     count: run.len() as u32,
                                     skip_invs,
                                     skip_terms,
@@ -2988,6 +3806,16 @@ impl<'a> CppEmitter<'a> {
             return;
         }
         let msg = escape_c_str(message);
+        if let PartitionEmitMode::ParallelStep { part_id } = self.part_ctx {
+            let idx = self.cur_assert_idx;
+            self.line(&format!("if ({idx}u < part_{part_id}_.assert_idx) {{"));
+            self.indent += 1;
+            self.line(&format!("part_{part_id}_.assert_idx = {idx}u;"));
+            self.line(&format!("part_{part_id}_.assert_fail = \"{msg}\";"));
+            self.indent -= 1;
+            self.line("}");
+            return;
+        }
         self.line(&format!("neo_assertion_failure = \"{msg}\";"));
         if self.options.enable_trace {
             let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
@@ -3012,11 +3840,23 @@ impl<'a> CppEmitter<'a> {
         assertion_plan: &FoldedAssertionPlan,
         scope: &ReadScope<'_>,
     ) {
+        self.emit_assertions_only_subset(dom, reset_active, None, assertion_plan, scope);
+    }
+
+    fn emit_assertions_only_subset(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        allowed_asserts: Option<&HashSet<usize>>,
+        assertion_plan: &FoldedAssertionPlan,
+        scope: &ReadScope<'_>,
+    ) {
         for grp in &assertion_plan.groups {
             match grp {
                 FoldedAssertionGroup::MultiPortPopcountLte1 {
                     message,
                     disabled_on_reset,
+                    first_global_idx,
                     matrix,
                     count,
                 } => {
@@ -3077,6 +3917,7 @@ impl<'a> CppEmitter<'a> {
                             pair_parts.join(" || ")
                         ));
                         self.indent += 1;
+                        self.cur_assert_idx = *first_global_idx;
                         self.emit_assertion_failure(dom, message);
                         self.indent -= 1;
                         self.line("}");
@@ -3085,6 +3926,7 @@ impl<'a> CppEmitter<'a> {
                 FoldedAssertionGroup::SingleIndexCombBlockAssert {
                     message,
                     disabled_on_reset,
+                    first_global_idx,
                     count,
                     skip_invs,
                     skip_terms,
@@ -3141,6 +3983,7 @@ impl<'a> CppEmitter<'a> {
                         check_conds.join(" && ")
                     ));
                     self.indent += 1;
+                    self.cur_assert_idx = *first_global_idx;
                     self.emit_assertion_failure(dom, message);
                     self.indent -= 1;
                     self.line("}");
@@ -3152,28 +3995,31 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let rem_checks: Vec<_> = self
+        let rem_checks: Vec<(usize, &crate::flatten::FlatAssertion)> = self
             .flat
             .assertions
             .iter()
-            .filter(|c| {
+            .enumerate()
+            .filter(|(ai, c)| {
                 c.clock == dom.clock
                     && !(reset_active && c.disabled_on_reset)
+                    && allowed_asserts.is_none_or(|s| s.contains(ai))
                     && !assertion_plan.folded_predicates.contains(&c.predicate)
             })
             .collect();
         for chunk in rem_checks.chunks(16) {
             if chunk.len() == 1 {
-                let check = chunk[0];
+                let (ai, check) = chunk[0];
                 let pred = self.read_sig(check.predicate, scope);
                 self.line(&format!("if (__builtin_expect(!({pred}), 0)) {{"));
                 self.indent += 1;
+                self.cur_assert_idx = ai;
                 self.emit_assertion_failure(dom, &check.message);
                 self.indent -= 1;
                 self.line("}");
             } else {
                 let mut preds = Vec::with_capacity(chunk.len());
-                for check in chunk {
+                for &(_, check) in chunk {
                     preds.push(format!("({})", self.read_sig(check.predicate, scope)));
                 }
                 self.line(&format!(
@@ -3181,10 +4027,11 @@ impl<'a> CppEmitter<'a> {
                     preds.join(" & ")
                 ));
                 self.indent += 1;
-                for check in chunk {
+                for &(ai, check) in chunk {
                     let pred = self.read_sig(check.predicate, scope);
                     self.line(&format!("if (!({pred})) {{"));
                     self.indent += 1;
+                    self.cur_assert_idx = ai;
                     self.emit_assertion_failure(dom, &check.message);
                     self.indent -= 1;
                     self.line("}");
@@ -3216,11 +4063,24 @@ impl<'a> CppEmitter<'a> {
         reset_active: bool,
         assertion_plan: &FoldedAssertionPlan,
     ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
+        self.seed_domain_guard_uses_subset(dom, reset_active, assertion_plan, None, None, None)
+    }
+
+    fn seed_domain_guard_uses_subset(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        assertion_plan: &FoldedAssertionPlan,
+        allowed_asserts: Option<&HashSet<usize>>,
+        allowed_mems: Option<&HashSet<usize>>,
+        allowed_islands: Option<&HashSet<usize>>,
+    ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
         let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
         let mut extra_guarded_reads: Vec<(FlatSigId, HashSet<FlatSigId>)> = Vec::new();
-        for check in &self.flat.assertions {
+        for (ai, check) in self.flat.assertions.iter().enumerate() {
             if check.clock == dom.clock
                 && !(reset_active && check.disabled_on_reset)
+                && allowed_asserts.is_none_or(|s| s.contains(&ai))
                 && !assertion_plan.folded_predicates.contains(&check.predicate)
             {
                 unconditional_reads.insert(check.predicate);
@@ -3338,7 +4198,10 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
-        for ram in &self.flat.memories {
+        for (mi, ram) in self.flat.memories.iter().enumerate() {
+            if allowed_mems.is_some_and(|s| !s.contains(&mi)) {
+                continue;
+            }
             if ram.synchronous && ram.read_clock == dom.clock {
                 if let Some(en) = ram.read_enable {
                     unconditional_reads.insert(en);
@@ -3374,7 +4237,10 @@ impl<'a> CppEmitter<'a> {
                 push_guarded_or_uncond(ram.wdata, &w_guard);
             }
         }
-        for isl in &dom.fused_islands {
+        for (ii, isl) in dom.fused_islands.iter().enumerate() {
+            if allowed_islands.is_some_and(|s| !s.contains(&ii)) {
+                continue;
+            }
             if !(reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset) {
                 if let Some(gate) = &isl.gate {
                     let mut gate_sigs = HashSet::new();
@@ -3475,17 +4341,36 @@ impl<'a> CppEmitter<'a> {
                 isl.depth
             ));
         } else {
+            let ring_expr = self.pipe_ring_expr(id);
+            let head_expr = self.pipe_head_expr(id);
+            self.line(&format!("{ring_expr}[{head_expr}] = _pipe_next_{id};"));
             self.line(&format!(
-                "pipe_ring_{id}[pipe_head_{id}] = _pipe_next_{id};"
-            ));
-            self.line(&format!(
-                "if (++pipe_head_{id} == {}) pipe_head_{id} = 0;",
+                "if (++{head_expr} == {}) {head_expr} = 0;",
                 isl.depth
             ));
         }
         if needs_guard {
             self.indent -= 1;
             self.line("}");
+        }
+        if !self.is_gpu()
+            && self.part_ctx != PartitionEmitMode::None
+            && let Some(pp) = self.active_partition_plan
+            && pp.boundary_islands.contains(&id)
+            && let Some(&k) = pp.island_owner.get(&id)
+        {
+            let ring_expr = self.pipe_ring_expr(id);
+            let head_expr = self.pipe_head_expr(id);
+            let bank = match self.part_ctx {
+                PartitionEmitMode::Serial => "parity_",
+                PartitionEmitMode::ParallelStep { .. } => "_nxt",
+                PartitionEmitMode::ParallelPostOut { .. } | PartitionEmitMode::None => {
+                    unreachable!()
+                }
+            };
+            self.line(&format!(
+                "boundary_[{bank}].p{k}.pipe_out_{id} = {ring_expr}[{head_expr}];"
+            ));
         }
     }
 
@@ -3737,15 +4622,34 @@ impl<'a> CppEmitter<'a> {
     }
 
     fn plan_domain_steady_state(&self, dom: &ClockDomainAnalysis) -> DomainSteadyPlan {
-        let pre_nodes_all: Vec<CombNode> = dom
-            .pre_seq_comb_nodes
-            .iter()
-            .copied()
-            .filter(|n| !self.state_output_comb_set.contains(n))
-            .collect();
+        self.plan_steady_for_subset(dom, None)
+    }
 
-        let mut available_wires = self.cached_state_wire_set.clone();
-        let mut available_outputs = self.cached_state_output_set.clone();
+    fn plan_steady_for_subset(
+        &self,
+        dom: &ClockDomainAnalysis,
+        subset: Option<&PartitionSubset<'_>>,
+    ) -> DomainSteadyPlan {
+        let pre_nodes_all: Vec<CombNode> = if let Some(sub) = subset {
+            sub.part.comb_nodes.clone()
+        } else {
+            dom.pre_seq_comb_nodes
+                .iter()
+                .copied()
+                .filter(|n| !self.state_output_comb_set.contains(n))
+                .collect()
+        };
+
+        let mut available_wires = if subset.is_some() {
+            HashSet::new()
+        } else {
+            self.cached_state_wire_set.clone()
+        };
+        let mut available_outputs = if subset.is_some() {
+            HashSet::new()
+        } else {
+            self.cached_state_output_set.clone()
+        };
         for &cnode in &pre_nodes_all {
             let mut ws = Vec::new();
             collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
@@ -3768,31 +4672,52 @@ impl<'a> CppEmitter<'a> {
             &available_wires,
             &available_outputs,
         );
-        let mut combined_seq = optimize_seq_stmts(
-            &dom.stateful_reset_seq_stmts,
-            &candidate_wire_defs,
-            self.flat,
-        );
-        combined_seq.extend(optimize_seq_stmts(
-            &dom.stateful_unreset_seq_stmts,
-            &candidate_wire_defs,
-            self.flat,
-        ));
+        let combined_seq = if let Some(sub) = subset {
+            optimize_seq_stmts(&sub.part.seq_stmts, &candidate_wire_defs, self.flat)
+        } else {
+            let mut seq = optimize_seq_stmts(
+                &dom.stateful_reset_seq_stmts,
+                &candidate_wire_defs,
+                self.flat,
+            );
+            seq.extend(optimize_seq_stmts(
+                &dom.stateful_unreset_seq_stmts,
+                &candidate_wire_defs,
+                self.flat,
+            ));
+            seq
+        };
 
-        let stateful_set: HashSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
+        let shadow_stateful_regs: &[FlatSigId] =
+            subset.map_or(&dom.stateful_regs, |s| &s.part.private_regs);
+        let shadow_stateful_set: HashSet<FlatSigId> =
+            shadow_stateful_regs.iter().copied().collect();
+        let waw_stateful_set: HashSet<FlatSigId> = if let Some(sub) = subset {
+            sub.part
+                .private_regs
+                .iter()
+                .chain(sub.part.boundary_regs.iter())
+                .copied()
+                .collect()
+        } else {
+            shadow_stateful_set.clone()
+        };
+
         let extra_global_shadows = collect_indexed_action_extra_shadows(
             &combined_seq,
             &candidate_wire_defs,
             &self.guaranteed_onehot,
             self.flat,
             &available_wires,
-            &stateful_set,
+            &shadow_stateful_set,
         );
-        let mut global_shadow_set: HashSet<FlatSigId> =
-            dom.needs_shadow_regs.iter().copied().collect();
+        let mut global_shadow_set: HashSet<FlatSigId> = subset
+            .map_or(&dom.needs_shadow_regs, |s| &s.part.private_shadows)
+            .iter()
+            .copied()
+            .collect();
         global_shadow_set.extend(extra_global_shadows);
-        let unshadowed_global: HashSet<FlatSigId> = dom
-            .stateful_regs
+        let unshadowed_global: HashSet<FlatSigId> = shadow_stateful_regs
             .iter()
             .copied()
             .filter(|r| !global_shadow_set.contains(r))
@@ -3804,10 +4729,27 @@ impl<'a> CppEmitter<'a> {
             &available_outputs,
         );
 
-        let assertion_plan =
-            self.plan_folded_assertions(dom, false, &available_wires, &available_outputs);
-        let (unconditional_reads, extra_guarded_reads) =
-            self.seed_domain_guard_uses(dom, false, &assertion_plan);
+        let assert_set = subset.map(|s| &s.assert_set);
+        let mem_set = subset.map(|s| &s.mem_set);
+        let isl_set = subset.map(|s| &s.island_set);
+        let mem_allowed = |i: usize| subset.is_none_or(|s| s.mem_set.contains(&i));
+        let isl_allowed = |ii: usize| subset.is_none_or(|s| s.island_set.contains(&ii));
+
+        let assertion_plan = self.plan_folded_assertions_subset(
+            dom,
+            false,
+            assert_set,
+            &available_wires,
+            &available_outputs,
+        );
+        let (unconditional_reads, extra_guarded_reads) = self.seed_domain_guard_uses_subset(
+            dom,
+            false,
+            &assertion_plan,
+            assert_set,
+            mem_set,
+            isl_set,
+        );
         let non_scalar_regs: HashSet<FlatSigId> = self.unpacked_arrays.keys().copied().collect();
         let guard_plan = plan_pre_seq_guards(
             &pre_nodes_all,
@@ -3889,8 +4831,9 @@ impl<'a> CppEmitter<'a> {
                 gate_cands.insert(FlatSigId(id.0));
             }
         }
-        for ram in &self.flat.memories {
-            if !ram.is_dual_clock()
+        for (i, ram) in self.flat.memories.iter().enumerate() {
+            if mem_allowed(i)
+                && !ram.is_dual_clock()
                 && ram.clock == dom.clock
                 && let Some(en) = ram.enable
                 && self.flat.signal(en).width == 1
@@ -3898,8 +4841,10 @@ impl<'a> CppEmitter<'a> {
                 gate_cands.insert(en);
             }
         }
-        for isl in &dom.fused_islands {
-            if let Some(Expr::Signal { id, width: 1 }) = &isl.gate {
+        for (ii, isl) in dom.fused_islands.iter().enumerate() {
+            if isl_allowed(ii)
+                && let Some(Expr::Signal { id, width: 1 }) = &isl.gate
+            {
                 gate_cands.insert(FlatSigId(id.0));
             }
         }
@@ -3976,16 +4921,19 @@ impl<'a> CppEmitter<'a> {
                 &mut HashMap::new(),
                 &mut shadow_set,
                 self.flat,
-                &stateful_set,
+                &shadow_stateful_set,
             );
-            let mut base_shadows: Vec<FlatSigId> = dom
-                .stateful_regs
+            let mut base_shadows: Vec<FlatSigId> = shadow_stateful_regs
                 .iter()
                 .copied()
                 .filter(|r| shadow_set.contains(r))
                 .collect();
             base_shadows.sort();
-            let cached_wire_guards = self.compute_cached_wire_guards(&guard_plan, &[]);
+            let cached_wire_guards = if subset.is_some() {
+                HashMap::new()
+            } else {
+                self.compute_cached_wire_guards(&guard_plan, &[])
+            };
             return DomainSteadyPlan {
                 guard_plan,
                 assertion_plan,
@@ -3996,9 +4944,13 @@ impl<'a> CppEmitter<'a> {
                     .memories
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, m)| m.active_on_clock(dom.clock).then_some(i))
+                    .filter_map(|(i, m)| {
+                        (mem_allowed(i) && m.active_on_clock(dom.clock)).then_some(i)
+                    })
                     .collect(),
-                base_island_indices: (0..dom.fused_islands.len()).collect(),
+                base_island_indices: (0..dom.fused_islands.len())
+                    .filter(|&ii| isl_allowed(ii))
+                    .collect(),
                 base_seq_stmts: combined_seq,
                 cross_shadows: Vec::new(),
                 base_shadows,
@@ -4009,7 +4961,8 @@ impl<'a> CppEmitter<'a> {
         // 2. Tentatively assign memories (sync, single-clock), seq statements (WAW-safe), and islands.
         let mut cur_mem_owner: HashMap<usize, FlatSigId> = HashMap::new();
         for (i, ram) in self.flat.memories.iter().enumerate() {
-            if !ram.is_dual_clock()
+            if mem_allowed(i)
+                && !ram.is_dual_clock()
                 && ram.clock == dom.clock
                 && let Some(en) = ram.enable
                 && let Some(&root) = gate_to_root.get(&en)
@@ -4025,7 +4978,7 @@ impl<'a> CppEmitter<'a> {
             let mut ws = HashSet::new();
             let mut rs = HashSet::new();
             collect_stmt_sig_io(std::slice::from_ref(stmt), &mut ws, &mut rs);
-            ws.retain(|s| stateful_set.contains(s));
+            ws.retain(|s| waw_stateful_set.contains(s));
             stmt_written_regs.push(ws);
             if let Stmt::If {
                 cond: Expr::Signal { id, width: 1 },
@@ -4067,7 +5020,8 @@ impl<'a> CppEmitter<'a> {
 
         let mut isl_owner: Vec<Option<FlatSigId>> = vec![None; dom.fused_islands.len()];
         for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
-            if let Some(Expr::Signal { id, width: 1 }) = &isl.gate
+            if isl_allowed(i_idx)
+                && let Some(Expr::Signal { id, width: 1 }) = &isl.gate
                 && let Some(&root) = gate_to_root.get(&FlatSigId(id.0))
             {
                 isl_owner[i_idx] = Some(root);
@@ -4101,7 +5055,8 @@ impl<'a> CppEmitter<'a> {
 
         // Also allow async memories if no external MemoryRead exists outside the owner group.
         for (i, ram) in self.flat.memories.iter().enumerate() {
-            if !ram.is_dual_clock()
+            if mem_allowed(i)
+                && !ram.is_dual_clock()
                 && ram.clock == dom.clock
                 && !ram.synchronous
                 && let Some(en) = ram.enable
@@ -4154,7 +5109,13 @@ impl<'a> CppEmitter<'a> {
             })
             .collect();
         let mut base_unowned_reads: HashSet<FlatSigId> = HashSet::new();
-        self.collect_assertion_reads_for_dom(dom, false, &assertion_plan, &mut base_unowned_reads);
+        self.collect_assertion_reads_for_subset(
+            dom,
+            false,
+            assert_set,
+            &assertion_plan,
+            &mut base_unowned_reads,
+        );
         base_unowned_reads.extend(roots.iter().copied());
 
         // Fixed-point backward closure on `node_owner` so no write of C_k is read outside G_k.
@@ -4168,7 +5129,7 @@ impl<'a> CppEmitter<'a> {
                     record_owner(&mut fixed_reader_owners, s, None);
                 }
                 for (i, ram) in self.flat.memories.iter().enumerate() {
-                    if ram.active_on_clock(dom.clock) {
+                    if mem_allowed(i) && ram.active_on_clock(dom.clock) {
                         let owner = cur_mem_owner.get(&i).copied();
                         if ram.clock == dom.clock {
                             if let Some(en) = ram.enable {
@@ -4188,6 +5149,9 @@ impl<'a> CppEmitter<'a> {
                 }
                 let mut gate_reads = HashSet::new();
                 for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
+                    if !isl_allowed(i_idx) {
+                        continue;
+                    }
                     let owner = isl_owner[i_idx];
                     for &s in &isl.input_signals {
                         record_owner(&mut fixed_reader_owners, s, owner);
@@ -4313,7 +5277,7 @@ impl<'a> CppEmitter<'a> {
                     let mut ws = HashSet::new();
                     let mut rs = HashSet::new();
                     collect_stmt_sig_io(&combined_seq[s_idx..s_end], &mut ws, &mut rs);
-                    ws.retain(|s| stateful_set.contains(s));
+                    ws.retain(|s| shadow_stateful_set.contains(s));
                     g_writes[gi].extend(ws);
                     collect_seq_emitted_reads(
                         &combined_seq[s_idx..s_end],
@@ -4337,7 +5301,8 @@ impl<'a> CppEmitter<'a> {
                 }
             }
             for (i, ram) in self.flat.memories.iter().enumerate() {
-                if let Some(&r) = cur_mem_owner.get(&i)
+                if mem_allowed(i)
+                    && let Some(&r) = cur_mem_owner.get(&i)
                     && let Some(&gi) = root_to_idx.get(&r)
                 {
                     if let Some(en) = ram.enable {
@@ -4350,7 +5315,8 @@ impl<'a> CppEmitter<'a> {
                 }
             }
             for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
-                if let Some(r) = isl_owner[i_idx]
+                if isl_allowed(i_idx)
+                    && let Some(r) = isl_owner[i_idx]
                     && let Some(&gi) = root_to_idx.get(&r)
                 {
                     g_reads[gi].extend(isl.input_signals.iter().copied());
@@ -4392,7 +5358,8 @@ impl<'a> CppEmitter<'a> {
             let mut demoted_island = false;
             let mut base_post_reads: HashSet<FlatSigId> = HashSet::new();
             for (i, ram) in self.flat.memories.iter().enumerate() {
-                if ram.active_on_clock(dom.clock) && !cur_mem_owner.contains_key(&i) {
+                if mem_allowed(i) && ram.active_on_clock(dom.clock) && !cur_mem_owner.contains_key(&i)
+                {
                     if ram.clock == dom.clock {
                         if let Some(en) = ram.enable {
                             base_post_reads.insert(en);
@@ -4408,7 +5375,7 @@ impl<'a> CppEmitter<'a> {
                 }
             }
             for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
-                if isl_owner[i_idx].is_none() {
+                if isl_allowed(i_idx) && isl_owner[i_idx].is_none() {
                     base_post_reads.extend(isl.input_signals.iter().copied());
                     if let Some(gate) = &isl.gate {
                         collect_expr_sigs(gate, &mut base_post_reads);
@@ -4437,7 +5404,7 @@ impl<'a> CppEmitter<'a> {
             for (pos_k, &gk) in ordered_idxs.iter().enumerate() {
                 let rk = active_vec[gk];
                 for (i_idx, isl) in dom.fused_islands.iter().enumerate() {
-                    if isl_owner[i_idx] == Some(rk) {
+                    if isl_allowed(i_idx) && isl_owner[i_idx] == Some(rk) {
                         let read_later = isl.output_regs.iter().any(|r| {
                             base_post_reads.contains(r)
                                 || ordered_idxs[(pos_k + 1)..]
@@ -4532,11 +5499,14 @@ impl<'a> CppEmitter<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
-                    (m.active_on_clock(dom.clock) && !cur_mem_owner.contains_key(&i)).then_some(i)
+                    (mem_allowed(i)
+                        && m.active_on_clock(dom.clock)
+                        && !cur_mem_owner.contains_key(&i))
+                    .then_some(i)
                 })
                 .collect();
             let base_island_indices: Vec<usize> = (0..dom.fused_islands.len())
-                .filter(|&i| isl_owner[i].is_none())
+                .filter(|&i| isl_allowed(i) && isl_owner[i].is_none())
                 .collect();
 
             let mut base_seq_stmts = Vec::new();
@@ -4545,14 +5515,24 @@ impl<'a> CppEmitter<'a> {
                     base_seq_stmts.push(stmt.clone());
                 }
             }
-            let mut base_avail_wires = self.cached_state_wire_set.clone();
+            let mut base_avail_wires = if subset.is_some() {
+                HashSet::new()
+            } else {
+                self.cached_state_wire_set.clone()
+            };
             base_avail_wires.extend(base_written_wires.iter().copied());
-            let mut base_avail_outs = self.cached_state_output_set.clone();
+            let mut base_avail_outs = if subset.is_some() {
+                HashSet::new()
+            } else {
+                self.cached_state_output_set.clone()
+            };
             base_avail_outs.extend(base_written_outs.iter().copied());
+            let mut base_wire_def_avail = base_avail_wires.clone();
+            base_wire_def_avail.extend(guard_plan.dead_sigs.iter().copied());
             let base_cand_wire_defs = collect_safe_wire_defs(
                 self.flat,
                 &HashSet::new(),
-                &base_avail_wires,
+                &base_wire_def_avail,
                 &base_avail_outs,
             );
             let extra_base_shadows = collect_indexed_action_extra_shadows(
@@ -4561,7 +5541,7 @@ impl<'a> CppEmitter<'a> {
                 &self.guaranteed_onehot,
                 self.flat,
                 &base_avail_wires,
-                &stateful_set,
+                &shadow_stateful_set,
             );
             let mut base_shadow_set: HashSet<FlatSigId> = HashSet::new();
             collect_seq_shadow_needs(
@@ -4569,11 +5549,10 @@ impl<'a> CppEmitter<'a> {
                 &mut HashMap::new(),
                 &mut base_shadow_set,
                 self.flat,
-                &stateful_set,
+                &shadow_stateful_set,
             );
             base_shadow_set.extend(extra_base_shadows);
-            let unshadowed_base_cand: HashSet<FlatSigId> = dom
-                .stateful_regs
+            let unshadowed_base_cand: HashSet<FlatSigId> = shadow_stateful_regs
                 .iter()
                 .copied()
                 .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
@@ -4581,7 +5560,7 @@ impl<'a> CppEmitter<'a> {
             let base_eff_wire_defs = collect_safe_wire_defs(
                 self.flat,
                 &unshadowed_base_cand,
-                &base_avail_wires,
+                &base_wire_def_avail,
                 &base_avail_outs,
             );
             let mut base_emitted_reads = HashSet::new();
@@ -4598,16 +5577,14 @@ impl<'a> CppEmitter<'a> {
                     cross_shadow_set.insert(r);
                 }
             }
-            let mut cross_shadows: Vec<FlatSigId> = dom
-                .stateful_regs
+            let mut cross_shadows: Vec<FlatSigId> = shadow_stateful_regs
                 .iter()
                 .copied()
                 .filter(|r| cross_shadow_set.contains(r))
                 .collect();
             cross_shadows.sort();
             base_shadow_set.retain(|r| !cross_shadow_set.contains(r));
-            let mut base_shadows: Vec<FlatSigId> = dom
-                .stateful_regs
+            let mut base_shadows: Vec<FlatSigId> = shadow_stateful_regs
                 .iter()
                 .copied()
                 .filter(|r| base_shadow_set.contains(r))
@@ -4632,10 +5609,12 @@ impl<'a> CppEmitter<'a> {
                     .memories
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, _)| (cur_mem_owner.get(&i) == Some(&rk)).then_some(i))
+                    .filter_map(|(i, _)| {
+                        (mem_allowed(i) && cur_mem_owner.get(&i) == Some(&rk)).then_some(i)
+                    })
                     .collect();
                 let island_indices: Vec<usize> = (0..dom.fused_islands.len())
-                    .filter(|&i| isl_owner[i] == Some(rk))
+                    .filter(|&i| isl_allowed(i) && isl_owner[i] == Some(rk))
                     .collect();
                 let mut seq_stmts = Vec::new();
                 for (idx, stmt) in combined_seq.iter().enumerate() {
@@ -4654,13 +5633,19 @@ impl<'a> CppEmitter<'a> {
                         }
                     }
                 }
-                let mut avail_w_k = self.cached_state_wire_set.clone();
+                let mut avail_w_k = if subset.is_some() {
+                    HashSet::new()
+                } else {
+                    self.cached_state_wire_set.clone()
+                };
                 avail_w_k.extend(base_written_wires.iter().copied());
                 avail_w_k.extend(c_k_written.iter().copied());
+                let mut wire_def_avail_k = avail_w_k.clone();
+                wire_def_avail_k.extend(guard_plan.dead_sigs.iter().copied());
                 let cand_wire_defs_k = collect_safe_wire_defs(
                     self.flat,
                     &HashSet::new(),
-                    &avail_w_k,
+                    &wire_def_avail_k,
                     &available_outputs,
                 );
                 let seq_stmts = optimize_seq_stmts(&seq_stmts, &cand_wire_defs_k, self.flat);
@@ -4671,7 +5656,7 @@ impl<'a> CppEmitter<'a> {
                     &self.guaranteed_onehot,
                     self.flat,
                     &avail_w_k,
-                    &stateful_set,
+                    &shadow_stateful_set,
                 );
                 let mut internal_set: HashSet<FlatSigId> = HashSet::new();
                 collect_seq_shadow_needs(
@@ -4679,12 +5664,11 @@ impl<'a> CppEmitter<'a> {
                     &mut HashMap::new(),
                     &mut internal_set,
                     self.flat,
-                    &stateful_set,
+                    &shadow_stateful_set,
                 );
                 internal_set.extend(extra_int_shadows);
                 internal_set.retain(|r| !cross_shadow_set.contains(r));
-                let mut internal_shadows: Vec<FlatSigId> = dom
-                    .stateful_regs
+                let mut internal_shadows: Vec<FlatSigId> = shadow_stateful_regs
                     .iter()
                     .copied()
                     .filter(|r| internal_set.contains(r))
@@ -4694,7 +5678,7 @@ impl<'a> CppEmitter<'a> {
                 let mut group_written_regs = HashSet::new();
                 let mut raw_stmt_reads = HashSet::new();
                 collect_stmt_sig_io(&seq_stmts, &mut group_written_regs, &mut raw_stmt_reads);
-                group_written_regs.retain(|s| stateful_set.contains(s));
+                group_written_regs.retain(|s| shadow_stateful_set.contains(s));
                 let gk_written_plus_prev: HashSet<FlatSigId> = written_before_k
                     .iter()
                     .copied()
@@ -4706,7 +5690,7 @@ impl<'a> CppEmitter<'a> {
                 let wire_defs_k = collect_safe_wire_defs(
                     self.flat,
                     &gk_written_plus_prev,
-                    &avail_w_k,
+                    &wire_def_avail_k,
                     &available_outputs,
                 );
                 let mut seq_reads = HashSet::new();
@@ -4765,6 +5749,7 @@ impl<'a> CppEmitter<'a> {
                     .filter(|s| {
                         self.flat.signal(*s).width > 0
                             && !c_k_written.contains(s)
+                            && !guard_plan.dead_sigs.contains(s)
                             && (matches!(
                                 self.flat.signal(*s).kind,
                                 SignalKind::PortInput | SignalKind::PortOutput | SignalKind::Wire
@@ -4787,7 +5772,11 @@ impl<'a> CppEmitter<'a> {
                 });
             }
 
-            let cached_wire_guards = self.compute_cached_wire_guards(&guard_plan, &groups);
+            let cached_wire_guards = if subset.is_some() {
+                HashMap::new()
+            } else {
+                self.compute_cached_wire_guards(&guard_plan, &groups)
+            };
 
             return DomainSteadyPlan {
                 guard_plan,
@@ -4856,6 +5845,10 @@ impl<'a> CppEmitter<'a> {
         is_outlined: bool,
         available_outputs: &HashSet<FlatSigId>,
     ) -> Result<(), SimError> {
+        let part_id = match self.part_ctx {
+            PartitionEmitMode::ParallelStep { part_id } => Some(part_id),
+            _ => None,
+        };
         let mut c_k_written = HashSet::new();
         for &cnode in &grp.comb_nodes {
             let mut ws = Vec::new();
@@ -4929,23 +5922,61 @@ impl<'a> CppEmitter<'a> {
         let mut read_overrides = pre_edge_overrides;
         self.emit_shadow_snapshots(&grp.internal_shadows, &mut read_overrides);
 
-        let reg_dsts = self.stateful_reg_member_map(dom);
-        let mut avail_w = if is_outlined {
+        let reg_dsts = if let Some(k) = part_id
+            && let Some(pp) = self.active_partition_plan
+        {
+            let part = &pp.partitions[k];
+            part.private_regs
+                .iter()
+                .chain(part.boundary_regs.iter())
+                .map(|&r| (r, self.reg_lvalue_expr(r)))
+                .collect()
+        } else {
+            self.stateful_reg_member_map(dom)
+        };
+        let mut avail_w = if is_outlined || part_id.is_some() {
             HashSet::new()
         } else {
             self.cached_state_wire_set.clone()
         };
-        avail_w.extend(c_k_written);
+        avail_w.extend(c_k_written.iter().copied());
         for &sig in base_overrides.keys() {
             if self.flat.signal(sig).kind == SignalKind::Wire {
                 avail_w.insert(sig);
             }
         }
+        let mut wire_def_avail = avail_w.clone();
+        let mut wire_def_avail_outputs = available_outputs.clone();
+        if part_id.is_none() {
+            wire_def_avail.extend(self.cached_state_wire_set.iter().copied());
+            wire_def_avail_outputs.extend(self.cached_state_output_set.iter().copied());
+        }
+        for &cnode in &steady_plan.base_pre_nodes {
+            let mut ws = Vec::new();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            for sig in ws {
+                match self.flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        wire_def_avail.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        wire_def_avail_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+        for &sig in &c_k_written {
+            if self.flat.signal(sig).kind == SignalKind::PortOutput {
+                wire_def_avail_outputs.insert(sig);
+            }
+        }
+        wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
         let mut wire_defs = collect_safe_wire_defs(
             self.flat,
             &grp.unshadowed_regs,
-            &avail_w,
-            available_outputs,
+            &wire_def_avail,
+            &wire_def_avail_outputs,
         );
         if is_outlined {
             wire_defs.retain(|_, rhs| {
@@ -4976,8 +6007,13 @@ impl<'a> CppEmitter<'a> {
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
         grp: &GatedGroupPlan,
+        part_id: Option<usize>,
     ) -> Result<(), SimError> {
-        let mut params = Vec::with_capacity(grp.ext_params.len());
+        let mut params = Vec::with_capacity(grp.ext_params.len() + usize::from(part_id.is_some()) * 2);
+        if part_id.is_some() {
+            params.push("uint32_t _cur".to_string());
+            params.push("uint32_t _nxt".to_string());
+        }
         let mut base_overrides: HashMap<FlatSigId, String> = HashMap::new();
         for &sig in &grp.ext_params {
             let pname = format!("_p_{}", sig.0);
@@ -4989,12 +6025,25 @@ impl<'a> CppEmitter<'a> {
             params.push(format!("{pty} {pname}"));
             base_overrides.insert(sig, pname);
         }
+        let root_sig = self.flat.signal(grp.root_en);
+        if root_sig.kind == SignalKind::Wire && root_sig.width == 1 {
+            base_overrides
+                .entry(grp.root_en)
+                .or_insert_with(|| "static_cast<uint8_t>(1ULL)".to_string());
+        }
         let sig_str = params.join(", ");
         let noinline_pfx = self.noinline_prefix();
+        let fn_name = match part_id {
+            Some(k) => format!("step_part_{k}_gated_{g_idx}"),
+            None => format!("step_gated_{cname}_{g_idx}"),
+        };
         self.line(&format!(
-            "{noinline_pfx}void step_gated_{cname}_{g_idx}({sig_str}) noexcept {{"
+            "{noinline_pfx}void {fn_name}({sig_str}) noexcept {{"
         ));
         self.indent += 1;
+        if part_id.is_some() {
+            self.line("(void)_cur; (void)_nxt;");
+        }
         let mut avail_outs = HashSet::new();
         for &sig in &grp.ext_params {
             if self.flat.signal(sig).kind == SignalKind::PortOutput {
@@ -5019,14 +6068,33 @@ impl<'a> CppEmitter<'a> {
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
     ) -> Result<(), SimError> {
+        self.emit_steady_plan_body(dom, steady_plan, None)
+    }
+
+    fn emit_steady_plan_body(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        steady_plan: &DomainSteadyPlan,
+        subset: Option<&PartitionSubset<'_>>,
+    ) -> Result<(), SimError> {
         let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
+        let part_id = subset.map(|s| s.part.id);
+        let assert_set = subset.map(|s| &s.assert_set);
         let cross_shadow_set: HashSet<FlatSigId> =
             steady_plan.cross_shadows.iter().copied().collect();
         let base_shadow_set: HashSet<FlatSigId> =
             steady_plan.base_shadows.iter().copied().collect();
 
-        let mut base_avail_wires = self.cached_state_wire_set.clone();
-        let mut base_avail_outputs = self.cached_state_output_set.clone();
+        let mut base_avail_wires = if subset.is_some() {
+            HashSet::new()
+        } else {
+            self.cached_state_wire_set.clone()
+        };
+        let mut base_avail_outputs = if subset.is_some() {
+            HashSet::new()
+        } else {
+            self.cached_state_output_set.clone()
+        };
         for &cnode in &steady_plan.base_pre_nodes {
             let mut ws = Vec::new();
             collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
@@ -5042,16 +6110,19 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
-        let unshadowed_base: HashSet<FlatSigId> = dom
-            .stateful_regs
+        let shadow_stateful_regs: &[FlatSigId] =
+            subset.map_or(&dom.stateful_regs, |s| &s.part.private_regs);
+        let unshadowed_base: HashSet<FlatSigId> = shadow_stateful_regs
             .iter()
             .copied()
             .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
             .collect();
+        let mut base_wire_def_avail = base_avail_wires.clone();
+        base_wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
         let base_wire_defs = collect_safe_wire_defs(
             self.flat,
             &unshadowed_base,
-            &base_avail_wires,
+            &base_wire_def_avail,
             &base_avail_outputs,
         );
 
@@ -5066,9 +6137,10 @@ impl<'a> CppEmitter<'a> {
         );
 
         let mut base_external_uses: HashSet<FlatSigId> = HashSet::new();
-        self.collect_assertion_reads_for_dom(
+        self.collect_assertion_reads_for_subset(
             dom,
             false,
+            assert_set,
             &steady_plan.assertion_plan,
             &mut base_external_uses,
         );
@@ -5122,11 +6194,43 @@ impl<'a> CppEmitter<'a> {
             overrides: &local_wires,
             ring_elem_overrides: &empty_ring,
         };
-        self.emit_assertions_only(dom, false, &steady_plan.assertion_plan, &assert_scope);
+        self.emit_assertions_only_subset(
+            dom,
+            false,
+            assert_set,
+            &steady_plan.assertion_plan,
+            &assert_scope,
+        );
 
         // Snapshot cross-group shadows before any gated group runs.
         let mut cross_and_wires = local_wires;
         self.emit_shadow_snapshots(&steady_plan.cross_shadows, &mut cross_and_wires);
+
+        // Pre-copy conditional boundary regs and gated sync RAMs before gated groups run
+        // so skipped groups retain pre-edge `_cur` values in `_nxt`.
+        if let Some(sub) = subset
+            && let Some(pp) = self.active_partition_plan
+        {
+            let k = sub.part.id;
+            for &r in &sub.part.boundary_regs {
+                if !pp.boundary_reg_uncond.get(&r).copied().unwrap_or(false) {
+                    let rname = &self.sig_names[r.0 as usize];
+                    self.line(&format!(
+                        "boundary_[_nxt].p{k}.r_{rname} = boundary_[_cur].p{k}.r_{rname};"
+                    ));
+                }
+            }
+            for &mi in &sub.part.memories {
+                let ram = &self.flat.memories[mi];
+                if pp.boundary_sync_rams.contains(&mi)
+                    && (ram.enable.is_some() || ram.read_enable.is_some())
+                {
+                    self.line(&format!(
+                        "boundary_[_nxt].p{k}.ram_q_{mi} = boundary_[_cur].p{k}.ram_q_{mi};"
+                    ));
+                }
+            }
+        }
 
         // Execute gated groups G_0..G_{m-1}.
         let caller_scope = ReadScope::Member {
@@ -5136,15 +6240,21 @@ impl<'a> CppEmitter<'a> {
         for (g_idx, grp) in steady_plan.groups.iter().enumerate() {
             let en_s = self.read_sig(grp.root_en, &caller_scope);
             if grp.should_outline() {
-                let args: Vec<String> = grp
-                    .ext_params
-                    .iter()
-                    .map(|&s| self.read_sig(s, &caller_scope))
-                    .collect();
-                self.line(&format!(
-                    "if (({en_s}) != 0) step_gated_{cname}_{g_idx}({});",
-                    args.join(", ")
-                ));
+                let mut args = Vec::with_capacity(
+                    grp.ext_params.len() + usize::from(part_id.is_some()) * 2,
+                );
+                if part_id.is_some() {
+                    args.push("_cur".to_string());
+                    args.push("_nxt".to_string());
+                }
+                for &s in &grp.ext_params {
+                    args.push(self.read_sig(s, &caller_scope));
+                }
+                let fn_name = match part_id {
+                    Some(k) => format!("step_part_{k}_gated_{g_idx}"),
+                    None => format!("step_gated_{cname}_{g_idx}"),
+                };
+                self.line(&format!("if (({en_s}) != 0) {fn_name}({});", args.join(", ")));
             } else {
                 self.line(&format!("if (({en_s}) != 0) {{"));
                 self.indent += 1;
@@ -5161,6 +6271,28 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
+        // Snapshot gated boundary pipeline islands unconditionally after gated groups finish
+        // so `_nxt` stays valid even when a gated helper is skipped.
+        if let Some(sub) = subset
+            && let Some(pp) = self.active_partition_plan
+        {
+            let k = sub.part.id;
+            let base_isl_set: HashSet<usize> =
+                steady_plan.base_island_indices.iter().copied().collect();
+            for &ii in &sub.part.islands {
+                if !base_isl_set.contains(&ii) {
+                    let id = dom.fused_islands[ii].id;
+                    if pp.boundary_islands.contains(&id) {
+                        let ring_expr = self.pipe_ring_expr(id);
+                        let head_expr = self.pipe_head_expr(id);
+                        self.line(&format!(
+                            "boundary_[_nxt].p{k}.pipe_out_{id} = {ring_expr}[{head_expr}];"
+                        ));
+                    }
+                }
+            }
+        }
+
         let base_edge_scope = ReadScope::Member {
             overrides: &cross_and_wires,
             ring_elem_overrides: &empty_ring,
@@ -5174,7 +6306,16 @@ impl<'a> CppEmitter<'a> {
 
         let mut base_read_overrides = cross_and_wires;
         self.emit_shadow_snapshots(&steady_plan.base_shadows, &mut base_read_overrides);
-        let reg_dsts = self.stateful_reg_member_map(dom);
+        let reg_dsts = if let Some(sub) = subset {
+            sub.part
+                .private_regs
+                .iter()
+                .chain(sub.part.boundary_regs.iter())
+                .map(|&r| (r, self.reg_lvalue_expr(r)))
+                .collect()
+        } else {
+            self.stateful_reg_member_map(dom)
+        };
         let base_seq_scope = ReadScope::Member {
             overrides: &base_read_overrides,
             ring_elem_overrides: &empty_ring,
@@ -5472,11 +6613,47 @@ impl<'a> CppEmitter<'a> {
 
     fn emit_batch_methods(
         &mut self,
+        dom_idx: usize,
         clk: &FlatClock,
         dom: &ClockDomainAnalysis,
     ) -> Result<(), SimError> {
         let cname = cpp_ident(&clk.name);
         let soa_params = self.soa_param_list();
+
+        let trivial_delay_in_large_domain = self.active_partition_plan.is_some()
+            || (dom.stateful_regs.len() >= 8
+                && !dom.fused_islands.iter().any(island_has_comb_work));
+        let emit_std_domain_soa = |this: &mut Self| {
+            if this.is_mt()
+                && this.clock_indep.all_independent
+                && mt::domain_has_soa_batch(dom_idx, this.analyzed, this.clock_indep)
+            {
+                let std_params = this.std_domain_soa_param_list(dom_idx);
+                this.blank();
+                this.line(&format!(
+                    "// Thread-safe domain-isolated SoA batch step for clock `{cname}`."
+                ));
+                this.line(&format!(
+                    "void step_batch_{cname}_domain_soa({std_params}) noexcept {{"
+                ));
+                this.indent += 1;
+                this.line("for (size_t i = 0; i < n; ++i) {");
+                this.indent += 1;
+                for &s in &this.clock_indep.domain_input_ports[dom_idx] {
+                    let pname = cpp_ident(&this.flat.signal(s).name);
+                    this.line(&format!("{pname} = in_{pname}[i];"));
+                }
+                this.line(&format!("step_domain_{cname}();"));
+                for &s in &this.clock_indep.domain_output_ports[dom_idx] {
+                    let pname = cpp_ident(&this.flat.signal(s).name);
+                    this.line(&format!("out_{pname}[i] = {pname};"));
+                }
+                this.indent -= 1;
+                this.line("}");
+                this.indent -= 1;
+                this.line("}");
+            }
+        };
 
         match dom.batch_strategy {
             BatchStrategy::OpenLoopVectorized { island_id, depth } => {
@@ -5491,7 +6668,7 @@ impl<'a> CppEmitter<'a> {
                         "void step_batch_{cname}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{"
                     ));
                     self.indent += 1;
-                    self.emit_open_loop_batch_body(isl, dom, depth, &cname, false, false)?;
+                    self.emit_open_loop_batch_body(isl, dom, depth, &cname, false, false, None)?;
                     self.indent -= 1;
                     self.line("}");
                     self.blank();
@@ -5501,31 +6678,52 @@ impl<'a> CppEmitter<'a> {
                         "void step_batch_{cname}_soa({soa_params}) noexcept {{"
                     ));
                     self.indent += 1;
-                    self.emit_open_loop_batch_body(isl, dom, depth, &cname, true, false)?;
+                    self.emit_open_loop_batch_body(isl, dom, depth, &cname, true, false, None)?;
                     self.indent -= 1;
                     self.line("}");
                 } else {
                     // Multi-clock domain-isolated thread-safe SoA SIMD batch method!
                     // Touches ONLY this clock domain's ring buffer & ports -> zero locks, zero false sharing!
                     let dom_soa_params = self.domain_soa_param_list(isl, dom);
-                    self.line(&format!(
-                        "// Thread-safe domain-isolated vectorized batch step for clock `{cname}`."
-                    ));
-                    self.line(&format!(
-                        "void step_batch_{cname}_domain_soa({dom_soa_params}) noexcept {{"
-                    ));
-                    self.indent += 1;
-                    self.emit_open_loop_batch_body(isl, dom, depth, &cname, true, true)?;
-                    self.indent -= 1;
-                    self.line("}");
+                    if self.is_mt() {
+                        let dom_soa_args = self.domain_soa_arg_list(isl, dom);
+                        self.line(&format!(
+                            "void step_batch_{cname}_domain_soa_impl({dom_soa_params}, bool _allow_mt) noexcept {{"
+                        ));
+                        self.indent += 1;
+                        self.emit_open_loop_batch_body(
+                            isl,
+                            dom,
+                            depth,
+                            &cname,
+                            true,
+                            true,
+                            Some("_allow_mt"),
+                        )?;
+                        self.indent -= 1;
+                        self.line("}");
+                        self.blank();
+                        self.line(&format!(
+                            "// Thread-safe domain-isolated vectorized batch step for clock `{cname}`."
+                        ));
+                        self.line(&format!(
+                            "void step_batch_{cname}_domain_soa({dom_soa_params}) noexcept {{ step_batch_{cname}_domain_soa_impl({dom_soa_args}, true); }}"
+                        ));
+                    } else {
+                        self.line(&format!(
+                            "// Thread-safe domain-isolated vectorized batch step for clock `{cname}`."
+                        ));
+                        self.line(&format!(
+                            "void step_batch_{cname}_domain_soa({dom_soa_params}) noexcept {{"
+                        ));
+                        self.indent += 1;
+                        self.emit_open_loop_batch_body(isl, dom, depth, &cname, true, true, None)?;
+                        self.indent -= 1;
+                        self.line("}");
+                    }
                 }
             }
             BatchStrategy::ClosedLoopSuperStep { k_min } => {
-                // Skip super-stepping when all fused islands are zero-compute delay lines paired
-                // with a large stateful domain: duplicating the stateful body inflates compile time
-                // and I-cache footprint with no SIMD compute to amortize.
-                let trivial_delay_in_large_domain = dom.stateful_regs.len() >= 8
-                    && !dom.fused_islands.iter().any(island_has_comb_work);
                 // 1. AoS `step_batch_<clk>`
                 self.line(&format!(
                     "void step_batch_{cname}(const Inputs* __restrict__ in, Outputs* __restrict__ out, size_t n) noexcept {{"
@@ -5552,6 +6750,7 @@ impl<'a> CppEmitter<'a> {
                 }
                 self.indent -= 1;
                 self.line("}");
+                emit_std_domain_soa(self);
             }
             BatchStrategy::StandardLoop => {
                 // Tight batched loop (hoisted reset, zero convergence overhead).
@@ -5571,9 +6770,201 @@ impl<'a> CppEmitter<'a> {
                 self.emit_scalar_batch_loop(&cname, true);
                 self.indent -= 1;
                 self.line("}");
+                emit_std_domain_soa(self);
             }
         }
         Ok(())
+    }
+
+    fn emit_multi_clock_parallel_methods(
+        &mut self,
+        domains: &[ClockDomainAnalysis],
+    ) -> Result<(), SimError> {
+        let n_clk = domains.len();
+        let step_params: Vec<String> = self
+            .flat
+            .clocks
+            .iter()
+            .map(|c| format!("uint64_t n_{}", cpp_ident(&c.name)))
+            .collect();
+        let step_captures: Vec<String> = self
+            .flat
+            .clocks
+            .iter()
+            .map(|c| format!("n_{}", cpp_ident(&c.name)))
+            .collect();
+
+        self.line("// Steps all independent clock domains concurrently across CPU cores.");
+        self.line(&format!(
+            "void step_domains_parallel({}) noexcept {{",
+            step_params.join(", ")
+        ));
+        self.indent += 1;
+        self.line("if (mt_threads_ <= 1u) {");
+        self.indent += 1;
+        for c in &self.flat.clocks {
+            let cname = cpp_ident(&c.name);
+            self.line(&format!(
+                "for (uint64_t _i = 0; _i < n_{cname}; ++_i) step_domain_{cname}();"
+            ));
+        }
+        self.indent -= 1;
+        self.line("} else {");
+        self.indent += 1;
+        self.line(&format!(
+            "ensure_pool()->parallel_for_dynamic({n_clk}u, 1u, [this, {}](size_t _d) noexcept {{",
+            step_captures.join(", ")
+        ));
+        self.indent += 1;
+        self.line("switch (_d) {");
+        for (di, c) in self.flat.clocks.iter().enumerate() {
+            let cname = cpp_ident(&c.name);
+            self.line(&format!(
+                "  case {di}: for (uint64_t _i = 0; _i < n_{cname}; ++_i) step_domain_{cname}(); break;"
+            ));
+        }
+        self.line("  default: break;");
+        self.line("}");
+        self.indent -= 1;
+        self.line("});");
+        self.indent -= 1;
+        self.line("}");
+        if !self.clock_indep.all_outputs_exclusive {
+            self.line("eval_comb();");
+        }
+        self.indent -= 1;
+        self.line("}");
+
+        let all_soa_ready = self.clock_indep.all_inputs_exclusive
+            && self.clock_indep.all_outputs_exclusive
+            && (0..n_clk).all(|di| mt::domain_has_soa_batch(di, self.analyzed, self.clock_indep));
+        if all_soa_ready {
+            self.blank();
+            let mut all_params = Vec::new();
+            let mut dom_calls = Vec::new();
+            for (di, dom) in domains.iter().enumerate() {
+                let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
+                let mut call_args = Vec::new();
+                match dom.batch_strategy {
+                    BatchStrategy::OpenLoopVectorized { island_id, .. } => {
+                        let isl = self.islands[&island_id];
+                        for &s in &isl.input_signals {
+                            let fs = self.flat.signal(s);
+                            let pname = cpp_ident(&fs.name);
+                            all_params.push(format!(
+                                "const {}* __restrict__ in_{pname}",
+                                cpp_type(fs.width)
+                            ));
+                            call_args.push(format!("in_{pname}"));
+                        }
+                        for &s in &dom.domain_output_ports {
+                            let fs = self.flat.signal(s);
+                            let pname = cpp_ident(&fs.name);
+                            all_params.push(format!(
+                                "{}* __restrict__ out_{pname}",
+                                cpp_type(fs.width)
+                            ));
+                            call_args.push(format!("out_{pname}"));
+                        }
+                        all_params.push(format!("size_t n_{cname}"));
+                        call_args.push(format!("n_{cname}"));
+                        call_args.push("false".to_string());
+                        dom_calls.push(format!(
+                            "step_batch_{cname}_domain_soa_impl({});",
+                            call_args.join(", ")
+                        ));
+                    }
+                    BatchStrategy::ClosedLoopSuperStep { .. } | BatchStrategy::StandardLoop => {
+                        for &s in &self.clock_indep.domain_input_ports[di] {
+                            let fs = self.flat.signal(s);
+                            let pname = cpp_ident(&fs.name);
+                            all_params.push(format!(
+                                "const {}* __restrict__ in_{pname}",
+                                cpp_type(fs.width)
+                            ));
+                            call_args.push(format!("in_{pname}"));
+                        }
+                        for &s in &self.clock_indep.domain_output_ports[di] {
+                            let fs = self.flat.signal(s);
+                            let pname = cpp_ident(&fs.name);
+                            all_params.push(format!(
+                                "{}* __restrict__ out_{pname}",
+                                cpp_type(fs.width)
+                            ));
+                            call_args.push(format!("out_{pname}"));
+                        }
+                        all_params.push(format!("size_t n_{cname}"));
+                        call_args.push(format!("n_{cname}"));
+                        dom_calls.push(format!(
+                            "step_batch_{cname}_domain_soa({});",
+                            call_args.join(", ")
+                        ));
+                    }
+                }
+            }
+            self.line("// Steps all independent clock domains' SoA batches concurrently.");
+            self.line(&format!(
+                "void step_batch_domains_soa({}) noexcept {{",
+                all_params.join(", ")
+            ));
+            self.indent += 1;
+            self.line("if (mt_threads_ <= 1u) {");
+            self.indent += 1;
+            for call in &dom_calls {
+                self.line(call);
+            }
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            self.line(&format!(
+                "ensure_pool()->parallel_for_dynamic({n_clk}u, 1u, [=, this](size_t _d) noexcept {{"
+            ));
+            self.indent += 1;
+            self.line("switch (_d) {");
+            for (di, call) in dom_calls.iter().enumerate() {
+                self.line(&format!("  case {di}: {call} break;"));
+            }
+            self.line("  default: break;");
+            self.line("}");
+            self.indent -= 1;
+            self.line("});");
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+        }
+        Ok(())
+    }
+
+    fn std_domain_soa_param_list(&self, dom_idx: usize) -> String {
+        let mut parts = Vec::new();
+        for &s in &self.clock_indep.domain_input_ports[dom_idx] {
+            let fs = self.flat.signal(s);
+            let pname = cpp_ident(&fs.name);
+            parts.push(format!(
+                "const {}* __restrict__ in_{pname}",
+                cpp_type(fs.width)
+            ));
+        }
+        for &s in &self.clock_indep.domain_output_ports[dom_idx] {
+            let fs = self.flat.signal(s);
+            let pname = cpp_ident(&fs.name);
+            parts.push(format!("{}* __restrict__ out_{pname}", cpp_type(fs.width)));
+        }
+        parts.push("size_t n".to_string());
+        parts.join(", ")
+    }
+
+    fn domain_soa_arg_list(&self, isl: &PipelineIsland, dom: &ClockDomainAnalysis) -> String {
+        let mut parts = Vec::new();
+        for &s in &isl.input_signals {
+            parts.push(format!("in_{}", cpp_ident(&self.flat.signal(s).name)));
+        }
+        for &s in &dom.domain_output_ports {
+            parts.push(format!("out_{}", cpp_ident(&self.flat.signal(s).name)));
+        }
+        parts.push("n".to_string());
+        parts.join(", ")
     }
 
     fn domain_soa_param_list(&self, isl: &PipelineIsland, dom: &ClockDomainAnalysis) -> String {
@@ -5660,6 +7051,7 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_open_loop_batch_body(
         &mut self,
         isl: &PipelineIsland,
@@ -5668,6 +7060,7 @@ impl<'a> CppEmitter<'a> {
         cname: &str,
         soa: bool,
         domain_isolated: bool,
+        allow_mt_guard: Option<&str>,
     ) -> Result<(), SimError> {
         let id = isl.id;
         let dom_inputs: Vec<String> = if domain_isolated {
@@ -5765,6 +7158,11 @@ impl<'a> CppEmitter<'a> {
         // Step 2: Pure time-parallel vectorizable SIMD map loop!
         // `out[i + (L - 1)] = F(in[i])` for `i = 0 .. n - L` (inclusive).
         self.line(&format!("const size_t main_n = n - {} + 1;", depth));
+        let use_mt_phase2 = self.is_mt();
+        if use_mt_phase2 {
+            self.line("auto _run_range = [&](size_t _lo, size_t _hi) noexcept {");
+            self.indent += 1;
+        }
         if let Some(ref guard) = isl.invalid_guard {
             let guard_in_w = self.flat.signal(guard.input_sig).width;
             let guard_in_name = cpp_ident(&self.flat.signal(guard.input_sig).name);
@@ -5798,8 +7196,13 @@ impl<'a> CppEmitter<'a> {
             self.line(&format!(
                 "const Outputs _inv_out = materialize_out_{id}(invalid_pipe_out_{id}());"
             ));
-            self.line("size_t i = 0;");
-            self.line("for (; i + 8 <= main_n; i += 8) {");
+            if use_mt_phase2 {
+                self.line("size_t i = _lo;");
+                self.line("for (; i + 8 <= _hi; i += 8) {");
+            } else {
+                self.line("size_t i = 0;");
+                self.line("for (; i + 8 <= main_n; i += 8) {");
+            }
             self.indent += 1;
             self.line("uint32_t _vmask = 0;");
             self.line("for (size_t k = 0; k < 8; ++k) {");
@@ -5864,7 +7267,11 @@ impl<'a> CppEmitter<'a> {
             self.indent -= 1;
             self.line("}");
             // Trailing < 8 iterations
-            self.line("for (; i < main_n; ++i) {");
+            if use_mt_phase2 {
+                self.line("for (; i < _hi; ++i) {");
+            } else {
+                self.line("for (; i < main_n; ++i) {");
+            }
             self.indent += 1;
             self.line(&format!(
                 "const Outputs _o = materialize_out_{id}(eval_pipe_{id}({}));",
@@ -5882,7 +7289,11 @@ impl<'a> CppEmitter<'a> {
             self.line("#elif defined(__GNUC__)");
             self.line("#pragma GCC ivdep");
             self.line("#endif");
-            self.line("for (size_t i = 0; i < main_n; ++i) {");
+            if use_mt_phase2 {
+                self.line("for (size_t i = _lo; i < _hi; ++i) {");
+            } else {
+                self.line("for (size_t i = 0; i < main_n; ++i) {");
+            }
             self.indent += 1;
             let eval_args: Vec<String> = isl
                 .input_signals
@@ -5907,6 +7318,35 @@ impl<'a> CppEmitter<'a> {
                 &format!("i + {}", depth - 1),
                 Some("_o"),
             );
+            self.indent -= 1;
+            self.line("}");
+        }
+        if use_mt_phase2 {
+            self.indent -= 1;
+            self.line("};");
+            let guard_prefix = match allow_mt_guard {
+                Some(g) => format!("{g} && "),
+                None => String::new(),
+            };
+            self.line(&format!(
+                "if ({guard_prefix}mt_threads_ > 1u && main_n >= 4096u) {{"
+            ));
+            self.indent += 1;
+            self.line("const uint32_t _active = static_cast<uint32_t>(std::min<size_t>(mt_threads_, main_n / 1024u));");
+            self.line("const size_t _raw_chunk = (main_n + _active - 1u) / _active;");
+            self.line("const size_t _chunk = (_raw_chunk + 63u) & ~size_t(63u);");
+            self.line("ensure_pool()->run_slots(_active, [&](uint32_t _tid) noexcept {");
+            self.indent += 1;
+            self.line("const size_t _lo = static_cast<size_t>(_tid) * _chunk;");
+            self.line("if (_lo >= main_n) return;");
+            self.line("const size_t _hi = std::min(_lo + _chunk, main_n);");
+            self.line("_run_range(_lo, _hi);");
+            self.indent -= 1;
+            self.line("});");
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            self.line("_run_range(0, main_n);");
             self.indent -= 1;
             self.line("}");
         }
@@ -5979,6 +7419,141 @@ impl<'a> CppEmitter<'a> {
             .iter()
             .map(|p| (p.signal, at(&cpp_ident(&p.name), "_i")))
             .collect();
+
+        if self.is_mt() {
+            self.line("if (mt_threads_ > 1u && n >= 4096u) {");
+            self.indent += 1;
+            self.line("const uint32_t _active = static_cast<uint32_t>(std::min<size_t>(mt_threads_, n / 1024u));");
+            self.line("const size_t _raw_chunk = (n + _active - 1u) / _active;");
+            self.line("const size_t _chunk = (_raw_chunk + 63u) & ~size_t(63u);");
+            self.line(&format!(
+                "std::vector<std::vector<PipeOut_{id}>> _chunk_res(_active);"
+            ));
+            self.line("std::vector<size_t> _chunk_cnt(_active, 0);");
+
+            // Pass 1: pack enabled inputs per 256-entry L1 sub-tile and run eval_pipe in parallel.
+            self.line("ensure_pool()->run_slots(_active, [&](uint32_t _tid) noexcept {");
+            self.indent += 1;
+            self.line("const size_t _lo = static_cast<size_t>(_tid) * _chunk;");
+            self.line("if (_lo >= n) return;");
+            self.line("const size_t _hi = std::min(_lo + _chunk, n);");
+            self.line("auto& _cres = _chunk_res[_tid];");
+            self.line("_cres.reserve((_hi - _lo) / 2u + 256u);");
+            self.line("for (size_t _base = _lo; _base < _hi; _base += 256u) {");
+            self.indent += 1;
+            self.line("const size_t _m = std::min<size_t>(256u, _hi - _base);");
+            for (k, &s) in isl.input_signals.iter().enumerate() {
+                let w = self.flat.signal(s).width;
+                self.line(&format!("{} _cin_{k}[256];", cpp_type(w)));
+            }
+            self.line("size_t _cnt = 0;");
+            self.line("for (size_t j = 0; j < _m; ++j) {");
+            self.indent += 1;
+            self.line("const size_t _i = _base + j;");
+            let en = self.emit_gate_lane(isl, gate, &lane_reads)?;
+            self.line(&format!("const bool _e = {en};"));
+            for (k, &s) in isl.input_signals.iter().enumerate() {
+                self.line(&format!("_cin_{k}[_cnt] = {};", lane_reads[&s]));
+            }
+            self.line("_cnt += _e;");
+            self.indent -= 1;
+            self.line("}");
+            self.line("if (_cnt != 0) {");
+            self.indent += 1;
+            self.line("const size_t _old = _cres.size();");
+            self.line("_cres.resize(_old + _cnt);");
+            self.line(&format!(
+                "PipeOut_{id}* __restrict__ _dst = _cres.data() + _old;"
+            ));
+            self.line("#if defined(__clang__)");
+            self.line("#pragma clang loop vectorize(enable) interleave(enable)");
+            self.line("#elif defined(__GNUC__)");
+            self.line("#pragma GCC ivdep");
+            self.line("#endif");
+            let args: Vec<String> = (0..isl.input_signals.len())
+                .map(|k| format!("_cin_{k}[j]"))
+                .collect();
+            self.line(&format!(
+                "for (size_t j = 0; j < _cnt; ++j) _dst[j] = eval_pipe_{id}({});",
+                args.join(", ")
+            ));
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+            self.line("_chunk_cnt[_tid] = _cres.size();");
+            self.indent -= 1;
+            self.line("});");
+
+            // Serial O(active * depth) prefix linking ring & chunk boundaries.
+            self.line(&format!("std::array<PipeOut_{id}, {depth}> _init_ring;"));
+            self.line(&format!(
+                "for (size_t j = 0; j < {depth}; ++j) _init_ring[j] = pipe_ring_{id}[(pipe_head_{id} + j) % {depth}];"
+            ));
+            self.line("std::vector<size_t> _prefix(_active + 1, 0);");
+            self.line("for (uint32_t _t = 0; _t < _active; ++_t) _prefix[_t + 1] = _prefix[_t] + _chunk_cnt[_t];");
+            self.line("const size_t _total_cnt = _prefix[_active];");
+            self.line(&format!("auto _get_global = [&](size_t _g) noexcept -> PipeOut_{id} {{"));
+            self.indent += 1;
+            self.line(&format!("if (_g < {depth}u) return _init_ring[_g];"));
+            self.line(&format!("const size_t _k = _g - {depth}u;"));
+            self.line("for (uint32_t _s = 0; _s < _active; ++_s) {");
+            self.indent += 1;
+            self.line("if (_k < _prefix[_s + 1]) return _chunk_res[_s][_k - _prefix[_s]];");
+            self.indent -= 1;
+            self.line("}");
+            self.line(&format!("return PipeOut_{id}{{}};"));
+            self.indent -= 1;
+            self.line("};");
+            self.line(&format!(
+                "std::vector<std::array<PipeOut_{id}, {depth}>> _chunk_init(_active);"
+            ));
+            self.line("for (uint32_t _t = 0; _t < _active; ++_t) {");
+            self.indent += 1;
+            self.line(&format!("for (size_t _u = 0; _u < {depth}u; ++_u) {{"));
+            self.indent += 1;
+            self.line("_chunk_init[_t][_u] = _get_global(_prefix[_t] + _u);");
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+
+            // Pass 2: scatter outputs in parallel.
+            self.line("ensure_pool()->run_slots(_active, [&](uint32_t _tid) noexcept {");
+            self.indent += 1;
+            self.line("const size_t _lo = static_cast<size_t>(_tid) * _chunk;");
+            self.line("if (_lo >= n) return;");
+            self.line("const size_t _hi = std::min(_lo + _chunk, n);");
+            self.line("size_t _c = 0;");
+            self.line("for (size_t _i = _lo; _i < _hi; ++_i) {");
+            self.indent += 1;
+            let en = self.emit_gate_lane(isl, gate, &lane_reads)?;
+            self.line(&format!("_c += {en};"));
+            self.line(&format!(
+                "const PipeOut_{id}& _po = (_c < {depth}u) ? _chunk_init[_tid][_c] : _chunk_res[_tid][_c - {depth}u];"
+            ));
+            self.line(&format!(
+                "const Outputs _o = materialize_out_{id}(_po);"
+            ));
+            self.emit_batch_out_stores(dom_outputs, soa, "_i", Some("_o"));
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("});");
+
+            // Serial finalize: refill ring and last inputs.
+            self.line(&format!(
+                "for (size_t j = 0; j < {depth}u; ++j) pipe_ring_{id}[j] = _get_global(_total_cnt + j);"
+            ));
+            self.line(&format!("pipe_head_{id} = 0;"));
+            for pname in dom_inputs {
+                self.line(&format!("{pname} = {};", at(pname, "n - 1")));
+            }
+            self.emit_call_post_state_comb();
+            self.line("return;");
+            self.indent -= 1;
+            self.line("}");
+        }
 
         self.line(&format!("constexpr size_t _CH = {CHUNK};"));
         self.line("for (size_t _base = 0; _base < n; _base += _CH) {");
@@ -6399,14 +7974,14 @@ impl<'a> CppEmitter<'a> {
                     ram.depth
                 )
             }
-        } else if ram_addr_in_bounds(ram) {
-            format!("ram_{i}.words[{addr}]")
         } else {
-            let zero = cpp_type(ram.width);
-            format!(
-                "({addr} < {}ULL ? ram_{i}.words[{addr}] : {zero}{{}})",
-                ram.depth
-            )
+            let words = self.ram_words_expr(i);
+            if ram_addr_in_bounds(ram) {
+                format!("{words}[{addr}]")
+            } else {
+                let zero = cpp_type(ram.width);
+                format!("({addr} < {}ULL ? {words}[{addr}] : {zero}{{}})", ram.depth)
+            }
         }
     }
 
@@ -6471,7 +8046,8 @@ impl<'a> CppEmitter<'a> {
                 if self.is_gpu() {
                     self.line(&format!("_tile->ram_{i}.q_at({port}, _lane) = {word};"));
                 } else {
-                    self.line(&format!("ram_{i}.q[{port}] = {word};"));
+                    let qdst = self.ram_q_write_expr(i, port);
+                    self.line(&format!("{qdst} = {word};"));
                 }
             }
         }
@@ -6541,15 +8117,16 @@ impl<'a> CppEmitter<'a> {
                         }
                     }
                 } else {
+                    let words = self.ram_words_expr(i);
                     if in_bounds {
-                        self.line(&format!("auto& neo_word = ram_{i}.words[{addr}];"));
+                        self.line(&format!("auto& neo_word = {words}[{addr}];"));
                     } else {
                         self.line(&format!(
                             "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
                             ram.depth
                         ));
                         self.indent += 1;
-                        self.line(&format!("auto& neo_word = ram_{i}.words[neo_addr];"));
+                        self.line(&format!("auto& neo_word = {words}[neo_addr];"));
                     }
                     let full_data = self.packed_part(ram.wdata, port, ram.width, scope);
                     self.line(&format!(
@@ -6621,11 +8198,12 @@ impl<'a> CppEmitter<'a> {
                     self.line("}");
                 }
             } else {
+                let words = self.ram_words_expr(i);
                 self.line(&format!(
                     "if (auto neo_addr = {addr}; neo_addr < {}ULL) {{",
                     ram.depth
                 ));
-                self.line(&format!("  auto& neo_word = ram_{i}.words[neo_addr];"));
+                self.line(&format!("  auto& neo_word = {words}[neo_addr];"));
                 for lane in 0..bytes {
                     let index = port * bytes + lane;
                     let en = self.packed_part(ram.wmask, index, 1, scope);
@@ -6655,7 +8233,7 @@ impl<'a> CppEmitter<'a> {
                     if self.is_gpu() {
                         format!("_tile->ram_{memory}.q_read({port}, _lane)")
                     } else {
-                        format!("ram_{memory}.q[{port}]")
+                        self.ram_q_read_expr(memory, port)
                     }
                 } else {
                     self.memory_read(memory, ram, port, read_scope)
@@ -8277,7 +9855,24 @@ impl<'a> CppEmitter<'a> {
                             "_tile->pipe_ring_{island_id}.get_o{slot}(_tile->pipe_head_{island_id}.v[_lane], _lane)"
                         );
                     }
-                    return format!("pipe_ring_{island_id}[pipe_head_{island_id}].o{slot}");
+                    if self.part_ctx != PartitionEmitMode::None
+                        && let Some(pp) = self.active_partition_plan
+                        && pp.boundary_islands.contains(&island_id)
+                        && let Some(&k) = pp.island_owner.get(&island_id)
+                    {
+                        let bank = match self.part_ctx {
+                            PartitionEmitMode::Serial => "parity_",
+                            PartitionEmitMode::ParallelStep { .. } => "_cur",
+                            PartitionEmitMode::ParallelPostOut { .. } => "_nxt",
+                            PartitionEmitMode::None => unreachable!(),
+                        };
+                        return format!(
+                            "boundary_[{bank}].p{k}.pipe_out_{island_id}.o{slot}"
+                        );
+                    }
+                    let ring = self.pipe_ring_expr(island_id);
+                    let head = self.pipe_head_expr(island_id);
+                    return format!("{ring}[{head}].o{slot}");
                 }
                 let fs = self.flat.signal(sig);
                 match fs.kind {
@@ -10502,7 +12097,8 @@ mod tests {
         ];
         let analyzed = analyze_design(&flat, true).expect("analyze");
         let opts = SimOptions::default();
-        let em = CppEmitter::new(&flat, &analyzed, &opts);
+        let indep = ClockIndependenceInfo::empty(0);
+        let em = CppEmitter::new_with_mt(&flat, &analyzed, &opts, None, &indep, &[]);
         let empty = HashMap::new();
         let empty_ring = HashMap::new();
         let scope = ReadScope::Member {

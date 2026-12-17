@@ -122,6 +122,7 @@ fn neowave_and_vcd_trace_tagged_unions_and_convert_equivalently() {
             fuse_pipelines: false,
             class_name: Some("OptionAluPipeSim".to_string()),
             enable_trace: true,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim traced");
@@ -418,6 +419,7 @@ fn neowave_and_vcd_preserve_multi_level_module_hierarchy_and_port_aliasing() {
             fuse_pipelines: false,
             class_name: Some("TopSim".to_string()),
             enable_trace: true,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim hierarchical");
@@ -657,6 +659,7 @@ module Top(t: Timing) {
             fuse_pipelines: true,
             class_name: Some("FusedTopSim".to_string()),
             enable_trace: true,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim fused traced");
@@ -834,6 +837,7 @@ module Ram(sync: Bool, c: Clock) {
                     class_name: Some(name.into()),
                     fuse_pipelines: fuse,
                     enable_trace: false,
+                    ..SimOptions::default()
                 },
             )
             .unwrap();
@@ -1004,6 +1008,7 @@ fn neowave_and_vcd_trace_all_widths_and_reopen_after_close() {
             fuse_pipelines: false,
             class_name: Some("WideTraceSim".to_string()),
             enable_trace: true,
+            ..SimOptions::default()
         },
     )
     .expect("emit_sim traced");

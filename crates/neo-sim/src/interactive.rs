@@ -36,6 +36,7 @@ pub fn emit_interactive_cpp(design: &IrDesign) -> Result<String, SimError> {
         fuse_pipelines: false,
         class_name: Some(class_name.clone()),
         enable_trace: true,
+        ..SimOptions::default()
     };
     let header_cpp = emit::emit_cpp(&flat, &analyzed, &opts)?;
 

@@ -195,6 +195,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 - `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
 - `--sim-no-fuse`: With `--format sim` or `--format sim-gpu`, disable `SingleCycle` and `Dynamic` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
 - `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks (rejected with `--format sim-gpu`).
+- `--sim-threads <N>`: With `--format sim` (and without `--sim-trace`), target CPU thread count `N >= 1` for multicore C++20 simulation (default `1`, single-threaded with zero threading runtime).
 
 See [Code Generation](/language-reference/code-generation) for details on each format.
 
@@ -218,6 +219,9 @@ neo build src/main.neo --format ir --out build/design.neo.ir.json
 
 # Emit C++20 simulator header with waveform tracing hooks
 neo build src/main.neo --format sim --sim-trace --out build/design.sim.hpp
+
+# Emit multicore C++20 simulator header (4 worker threads; compile with -pthread)
+neo build src/main.neo --format sim --sim-threads 4 --out build/design.sim.hpp
 
 # Emit GPU simulator header (NVIDIA PTX + libcuda.so.1 host driver)
 neo build src/main.neo --format sim-gpu --out build/design.gpu.hpp

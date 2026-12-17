@@ -63,6 +63,7 @@ Emits a self-contained C++20 simulator header (`.sim.hpp`) with zero external de
 - [Fuses verified pipelines](/guide/simulation-and-testing#which-pipelines-can-fuse) of two or more stages using `SingleCycle` offsets or inferred `Dynamic` register dependencies. The generated kernels preserve latency with output ring buffers and support both batch APIs.
 - Models synchronous and asynchronous RAM and checks clocked assertions. Fused batches still process each memory access and assertion in edge order. External modules need a SystemVerilog model.
 - Supports `--sim-no-fuse` (cycle-accurate unfused reference mode) and `--sim-trace` (adds `.neowave` / `.vcd` waveform writers and state snapshots).
+- Supports `--sim-threads <N>` (default `1`, only supported with `--format sim` and incompatible with `--sim-trace`) to emit `neo_sim::WorkerPool` multicore parallelism (`<Class>Swarm`, time-parallel `OpenLoopVectorized` batching, independent multi-clock domain execution, and RepCut 1-barrier/cycle partitioning; compile generated C++20 headers with `-pthread`).
 
 ### GPU Simulator (`--format sim-gpu`)
 

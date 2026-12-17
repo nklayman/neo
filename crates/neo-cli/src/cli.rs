@@ -228,6 +228,10 @@ pub struct BuildArgs {
     #[arg(long)]
     pub sim_trace: bool,
 
+    /// Target CPU thread count for multicore `--format sim` parallelization (`1` disables multicore runtime).
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub sim_threads: usize,
+
     /// Control ANSI color output for diagnostics.
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
@@ -375,6 +379,7 @@ where
                 split_files: false,
                 sim_no_fuse: false,
                 sim_trace: false,
+                sim_threads: 1,
                 color: check.color,
                 message_format: check.message_format,
                 deny_warnings: check.deny_warnings,
@@ -753,6 +758,24 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
             return 1;
         }
     }
+    if args.sim_threads == 0 {
+        let _ = writeln!(stderr, "error: `--sim-threads` must be at least 1");
+        return 1;
+    }
+    if args.sim_threads > 1 && args.format != BuildFormat::Sim {
+        let _ = writeln!(
+            stderr,
+            "error: `--sim-threads` is only supported with `--format sim`"
+        );
+        return 1;
+    }
+    if args.sim_threads > 1 && args.sim_trace {
+        let _ = writeln!(
+            stderr,
+            "error: `--sim-threads` is not supported with `--sim-trace`"
+        );
+        return 1;
+    }
     if args.sim_trace && args.format == BuildFormat::SimGpu {
         let _ = writeln!(
             stderr,
@@ -845,6 +868,8 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 fuse_pipelines: !args.sim_no_fuse,
                 class_name: None,
                 enable_trace: args.sim_trace,
+                threads: args.sim_threads,
+                force_partition: false,
             },
         ) {
             Ok(cpp) => cpp,

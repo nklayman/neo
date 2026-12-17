@@ -132,6 +132,9 @@ pub fn emit_gpu_sim_with_report(
         eliminated_regs: analyzed.eliminated_regs.len(),
         stateful_regs,
         batch_strategies,
+        threads: 1,
+        independent_clock_domains: false,
+        intra_cycle_partitions: Vec::new(),
     };
 
     let report = GpuSimReport {

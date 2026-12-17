@@ -1269,3 +1269,112 @@ endmodule
     assert_eq!(st_test, 0, "{out_test}\n{err_test}");
     assert!(out_test.contains("PASS") && !out_test.contains("FAIL"), "{out_test}");
 }
+
+#[test]
+fn cli_build_sim_threads_flags() {
+    let tmp = TempDir::new("sim_threads_cli");
+    let src = tmp.write_file(
+        "mt_pipe.neo",
+        r#"
+module Stage(k: UInt, t: Timing)
+where k < 4 {
+  input d(t): Int(32);
+  output reg y(t + 1): Int(32);
+} {
+  seq t.clock {
+    y = (d + k.toInt(32)) ^ (d << 1#5);
+  }
+}
+
+@top
+module MtPipe(t: Timing) {
+  input d(t): Int(32);
+  output y(t + 2): Int(32);
+} {
+  mod s0 = Stage(1, t);
+  mod s1 = Stage(2, t + 1);
+  assign { s0.d = d; s1.d = s0.y; y = s1.y; }
+}
+"#,
+    );
+    let src_s = src.to_str().unwrap();
+
+    // Positive: --format sim --sim-threads 4 emits multicore WorkerPool + Swarm runtime.
+    let (ok_code, ok_out, ok_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim",
+        "--sim-threads",
+        "4",
+        src_s,
+    ]);
+    assert_eq!(ok_code, 0, "stderr: {ok_err}");
+    assert!(ok_out.contains("kDefaultThreads = 4u;"), "missing kDefaultThreads");
+    assert!(ok_out.contains("class MtPipeSimSwarm"), "missing MtPipeSimSwarm");
+
+    // Negative: --sim-threads 0
+    let (zero_code, _, zero_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim",
+        "--sim-threads",
+        "0",
+        src_s,
+    ]);
+    assert_eq!(zero_code, 1);
+    assert!(
+        zero_err.contains("`--sim-threads` must be at least 1"),
+        "stderr: {zero_err}"
+    );
+
+    // Negative: --format sim-gpu --sim-threads 4
+    let (gpu_code, _, gpu_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim-gpu",
+        "--sim-threads",
+        "4",
+        src_s,
+    ]);
+    assert_eq!(gpu_code, 1);
+    assert!(
+        gpu_err.contains("`--sim-threads` is only supported with `--format sim`"),
+        "stderr: {gpu_err}"
+    );
+
+    // Negative: --format sv --sim-threads 4
+    let (sv_code, _, sv_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sv",
+        "--sim-threads",
+        "4",
+        src_s,
+    ]);
+    assert_eq!(sv_code, 1);
+    assert!(
+        sv_err.contains("`--sim-threads` is only supported with `--format sim`"),
+        "stderr: {sv_err}"
+    );
+
+    // Negative: --sim-trace --sim-threads 4
+    let (tr_code, _, tr_err) = run_cli_capture(&[
+        "neo",
+        "build",
+        "--format",
+        "sim",
+        "--sim-trace",
+        "--sim-threads",
+        "4",
+        src_s,
+    ]);
+    assert_eq!(tr_code, 1);
+    assert!(
+        tr_err.contains("`--sim-threads` is not supported with `--sim-trace`"),
+        "stderr: {tr_err}"
+    );
+}
