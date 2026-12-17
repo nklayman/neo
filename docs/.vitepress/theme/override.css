@@ -69,17 +69,9 @@
   }
 }
 
-/* Hoverable Neo documentation tokens: clean at rest; subtle underline hints on docs pages, highlight-only on the homepage */
+/* Hoverable Neo documentation tokens: clean at rest, highlight-only on hover and active */
 .neo-doc-tok {
-  transition: background-color 0.12s ease, text-decoration-color 0.12s ease;
-}
-
-.Layout:not(.neo-home-page) :where(.language-neo:hover, .sim-showcase .code-scroll:hover) .neo-doc-tok {
-  text-decoration: underline dotted;
-  text-decoration-color: var(--vp-c-text-3);
-  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
-  text-underline-offset: 3px;
-  text-decoration-thickness: 1px;
+  transition: background-color 0.12s ease;
 }
 
 .neo-doc-tok:hover,
@@ -87,12 +79,4 @@
   cursor: pointer;
   background: var(--vp-c-brand-soft);
   border-radius: 3px;
-}
-
-.Layout:not(.neo-home-page) .neo-doc-tok:hover,
-.Layout:not(.neo-home-page) .neo-doc-tok.is-neo-doc-active {
-  text-decoration: underline;
-  text-decoration-color: var(--vp-c-brand-1);
-  text-underline-offset: 3px;
-  text-decoration-thickness: 1.5px;
 }
