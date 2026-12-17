@@ -565,12 +565,12 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
             "contentChanges": [{ "text": adder_v3_sig_change }]
         }
     })));
-    // Sync barrier so signature edit is evaluated distinctly from restore edit.
+    // Sync barrier targeting main.neo so its dependent type_mismatch is published before restoring adder.neo.
     input.extend(encode_lsp_message(&json!({
         "jsonrpc": "2.0",
         "id": 102,
         "method": "textDocument/documentSymbol",
-        "params": { "textDocument": { "uri": adder_uri } }
+        "params": { "textDocument": { "uri": main_uri } }
     })));
 
     // Restore adder.neo to valid v1 for dot-completion checks
@@ -581,6 +581,13 @@ fn lsp_hover_references_completion_and_interface_fingerprinted_caching() {
             "textDocument": { "uri": adder_uri, "version": 4 },
             "contentChanges": [{ "text": adder_v1 }]
         }
+    })));
+    // Sync barrier targeting main.neo so its clean diagnostics publish before editing main.neo.
+    input.extend(encode_lsp_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 103,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": main_uri } }
     })));
 
     // 8. Dot-member completion after `pair.` (mid-keystroke trailing `.`!)
