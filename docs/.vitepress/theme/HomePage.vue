@@ -191,13 +191,14 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
       <div class="nh-container">
         <div class="nh-head">
           <p class="nh-eyebrow">Native simulation</p>
-          <h2 class="nh-title">Faster than Verilator: up to 15× single-instance, 180× multi-instance CPUs</h2>
+          <h2 class="nh-title">Up to 48× faster than Verilator, 180× with GPU-powered multi-instance simulation</h2>
           <p class="nh-lead">
             Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at
             compile time, its built-in simulator (<code>neo-sim</code>) compiles designs directly to
-            standalone C++ and GPU simulators, avoiding Verilator’s multi-pass settle loops and
-            bit-flattening overhead for both single-instance runs and parallel multi-instance
-            workloads.
+            standalone C++, avoiding Verilator’s multi-pass settle loops and bit-flattening
+            overhead. The same RTL also compiles to NVIDIA GPU kernels
+            (<code>--format sim-gpu</code>, no CUDA Toolkit required) that run thousands of
+            instances in parallel.
             <a class="nh-inline-link" :href="withBase('/guide/simulation-and-testing')">
               Read the simulation and testing guide →
             </a>
