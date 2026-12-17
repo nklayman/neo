@@ -251,8 +251,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           <p class="nh-eyebrow">Waveforms &amp; Rust tests</p>
           <h2 class="nh-title">Inspect typed waveforms, not raw bitstrings</h2>
           <p class="nh-lead">
-            Click any cycle below to inspect decoded structs, enums, tagged unions, and inline
-            source values just as they appear in Neo’s VS Code extension.
+            Click any cycle below to inspect decoded structs, enums, tagged unions, and live inline
+            source values.
           </p>
         </div>
 

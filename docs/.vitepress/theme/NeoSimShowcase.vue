@@ -196,10 +196,7 @@ function downloadNeoWave() {
               </div>
             </div>
             <div class="pane-footer">
-              <span v-if="props.compact">
-                Hover any keyword, type, or signal for documentation and timing.
-              </span>
-              <span v-else>
+              <span>
                 The highlighted values are a real editor feature: Neo's VS Code extension shows them
                 in your source as you move through a waveform or live simulation.
                 Hover any keyword, type, or signal for documentation and timing.
