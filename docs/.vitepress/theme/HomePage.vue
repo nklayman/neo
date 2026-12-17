@@ -233,7 +233,6 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
                 height="505"
                 loading="lazy"
               />
-              <span class="nh-doom-play">Launch live demo ↗</span>
             </div>
             <span class="nh-doom-caption">
               Real browser capture: <code>neo-sim</code> running Freedoom (open-source Doom) at
@@ -765,25 +764,6 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
 
 .nh-doom-media:hover .nh-doom-img {
   transform: scale(1.015);
-}
-
-.nh-doom-play {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-  padding: 4px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  border-radius: 999px;
-  background: rgba(17, 19, 23, 0.85);
-  font-size: 12px;
-  font-weight: 600;
-  color: #ffffff;
-  backdrop-filter: blur(6px);
-}
-
-.nh-doom-media:hover .nh-doom-play {
-  border-color: var(--vp-c-brand-1);
-  color: #8ee6ee;
 }
 
 .nh-doom-caption {

@@ -114,7 +114,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   border-radius: 12px;
   overflow: hidden;
   background: var(--vp-c-bg-elv);
-  box-shadow: var(--vp-shadow-2);
+  box-shadow: var(--vp-shadow-1);
 }
 
 .out-pane {
@@ -222,7 +222,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   overflow: auto;
   padding: 16px 18px;
   background: var(--vp-code-block-bg);
-  max-height: 430px;
+  max-height: 490px;
 }
 
 .out-shiki :deep(pre) {
@@ -235,7 +235,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   width: max-content;
   min-width: 100%;
   font-family: var(--vp-font-family-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.62;
 }
 
@@ -297,7 +297,14 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
 
 @media (min-width: 960px) {
   .out-showcase {
-    grid-template-columns: minmax(0, 10fr) minmax(0, 13fr);
+    grid-template-columns: minmax(0, 5fr) minmax(0, 8fr);
+    grid-template-rows: auto 1fr auto;
+  }
+
+  .out-pane {
+    display: grid;
+    grid-template-rows: subgrid;
+    grid-row: span 3;
   }
 
   .out-pane-src {
