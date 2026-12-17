@@ -3,7 +3,6 @@ import { createHighlight } from './highlight.mts'
 export interface OutputTabItem {
   id: 'sv' | 'firrtl'
   label: string
-  filename: string
   playgroundFormat: 'sv' | 'firrtl'
   noteHtml: string
   rawCode: string
@@ -44,7 +43,6 @@ module SkidBuf(clk: Clock(reset: sync)) {
 const rawOutputs: Array<{
   id: OutputTabItem['id']
   label: string
-  filename: string
   lang: string
   playgroundFormat: OutputTabItem['playgroundFormat']
   note: string
@@ -53,7 +51,6 @@ const rawOutputs: Array<{
   {
     id: 'sv',
     label: 'SystemVerilog',
-    filename: 'SkidBuf.sv',
     lang: 'system-verilog',
     playgroundFormat: 'sv',
     note: 'Clean ports, readable `always_comb`, and separate `always_ff` blocks so `data` pays zero reset fanout.',
@@ -105,7 +102,6 @@ endmodule`,
   {
     id: 'firrtl',
     label: 'FIRRTL 3.3.0',
-    filename: 'SkidBuf.fir',
     lang: 'text',
     playgroundFormat: 'firrtl',
     note: 'Standard FIRRTL 3.3.0 ready for CIRCT (firtool) and downstream ASIC or FPGA synthesis flows.',

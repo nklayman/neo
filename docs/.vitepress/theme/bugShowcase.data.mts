@@ -3,7 +3,6 @@ import { createHighlight } from './highlight.mts'
 interface BugDefinition {
   id: string
   shortTitle: string
-  subtitle: string
   title: string
   description: string
   guideLink: string
@@ -15,7 +14,6 @@ interface BugDefinition {
 export interface BugShowcaseItem {
   id: string
   shortTitle: string
-  subtitle: string
   title: string
   descriptionHtml: string
   guideLink: string
@@ -29,7 +27,6 @@ const items: BugDefinition[] = [
   {
     id: 'multi-driver',
     shortTitle: 'Generate loops',
-    subtitle: 'error[multi_assignment]',
     title: 'A multi-driver bug in a generate loop',
     description:
       'This bank swizzle passes for every power of two, so typical tests miss it. When `n` is a multiple of 3, two loop iterations drive the same output; Neo checks every valid `n` and reports a colliding pair.',
@@ -52,9 +49,41 @@ where n >= 2 {
   = note: for example, when \`n = 3\`, \`i = 1\`, \`i' = 2\``,
   },
   {
+    id: 'symbolic-width',
+    shortTitle: 'Bit widths',
+    title: 'A symbolic bit-width mismatch',
+    description:
+      'Splitting a table into even and odd banks works for every power of two, and even odd sizes like 7, so typical tests miss it. At `n = 33`, `row` is 5 bits wide while the 16-entry odd bank expects 4; Neo checks every `n >= 4` and reports a counterexample.',
+    guideLink: '/language-reference/verification#what-neo-checks',
+    guideLinkText: 'Static validation & width checks',
+    code: `module BankedRead(T: LogicType, n: UInt, t: Timing)
+where n >= 4 {
+  input table(t): Array(T, n);
+  input addr(t): Bits(clog2(n));
+  output out(t): T;
+} {
+  logic even(t): Array(T, (n + 1) / 2);
+  logic odd(t): Array(T, n / 2);
+  for i in 0..(n + 1) / 2 { assign even[i] = table[2 * i]; }
+  for i in 0..n / 2 { assign odd[i] = table[2 * i + 1]; }
+  logic bank(t): Bits(1) = addr{0:0};
+  logic row(t): Bits(clog2(n) - 1) = addr{clog2(n) - 1 : 1};
+  assign out = if bank {
+    odd.select(row)
+  } else {
+    even.select(row)
+  };
+}`,
+    diag: `error[type_mismatch]: \`select\` index must have width \`clog2(n / 2)\`, got \`clog2(n) - 1\`.
+  --> main.neo:14:16
+   |
+14 |     odd.select(row)
+   |                ^^^
+   = note: for example, when \`n = 33\``,
+  },
+  {
     id: 'unreset-reg',
     shortTitle: 'Reset analysis',
-    subtitle: 'error[unreset_control_register]',
     title: 'An unreset control register',
     description:
       'If `full` powers up as `1`, this skid buffer sends garbage downstream. Neo requires a reset on `full` because it controls an `if`, while leaving `data` alone so you don\'t pay for reset fanout on a wide bus.',
@@ -89,7 +118,6 @@ where n >= 2 {
   {
     id: 'handshake',
     shortTitle: 'Handshakes',
-    subtitle: 'error[inconsistent_conditional_assignments]',
     title: 'A forgotten handshake signal',
     description:
       'This ready/valid (`Decoupled`) arbiter never drives `b.ready` when `a` has data, so `b` can\'t tell whether its request was accepted. Neo prevents inferred latches by requiring every `comb` branch to assign the same signals.',
@@ -128,7 +156,6 @@ note: \`b.ready\` is assigned in another arm here
   {
     id: 'cdc',
     shortTitle: 'Clock domains',
-    subtitle: 'error[clock_domain_mismatch]',
     title: 'An accidental clock-domain crossing',
     description:
       '`count` is updated on `fast` and read on `slow` without a synchronizer, risking metastability and torn reads. Neo tracks the clock domain of every signal and register and rejects the cross-domain read.',

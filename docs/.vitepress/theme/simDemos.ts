@@ -6,7 +6,6 @@ export interface FailureReplayInfo {
   cycle: number
   /** Failing top-level output */
   signal: string
-  assertion: string
   actual: string
   expected: string
   waveFile: string
@@ -78,7 +77,6 @@ fn union_pipe_add_and_sub() {
     failureReplay: {
       cycle: 4,
       signal: 'out',
-      assertion: 'assert_eq!(dut.out(), HwOption::Valid(15))',
       actual: 'HwOption::Valid(-15)',
       expected: 'HwOption::Valid(15)',
       waveFile: 'target/neo-waves/union_pipe_add_and_sub.neowave',
@@ -148,7 +146,6 @@ fn alu_pipeline_ops_and_flags() {
     failureReplay: {
       cycle: 4,
       signal: 'resp',
-      assertion: 'assert_eq!(dut.resp(), AluResp { result: 16368, zero: false, lt_signed: true })',
       actual: 'AluResp { result: -16, zero: false, lt_signed: true }',
       expected: 'AluResp { result: 16368, zero: false, lt_signed: true }',
       waveFile: 'target/neo-waves/alu_pipeline_ops_and_flags.neowave',

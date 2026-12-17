@@ -51,7 +51,6 @@ function onKey(e: KeyboardEvent): void {
         @click="select(i)"
       >
         <span class="bug-tab-title">{{ item.shortTitle }}</span>
-        <span class="bug-tab-code">{{ item.subtitle }}</span>
       </button>
     </div>
 
@@ -108,7 +107,6 @@ function onKey(e: KeyboardEvent): void {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
   padding: 10px 14px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
@@ -143,14 +141,6 @@ function onKey(e: KeyboardEvent): void {
 
 .bug-tab[aria-selected='true'] .bug-tab-title {
   color: var(--vp-c-brand-1);
-}
-
-.bug-tab-code {
-  display: none;
-  font-family: var(--vp-font-family-mono);
-  font-size: 11.5px;
-  line-height: 1.35;
-  color: var(--vp-c-text-2);
 }
 
 .bug-panel {
@@ -308,7 +298,7 @@ function onKey(e: KeyboardEvent): void {
 
 @media (min-width: 960px) {
   .bug-workbench {
-    grid-template-columns: 290px minmax(0, 1fr);
+    grid-template-columns: 210px minmax(0, 1fr);
     gap: 24px;
     align-items: start;
   }
@@ -322,7 +312,7 @@ function onKey(e: KeyboardEvent): void {
 
   .bug-tab {
     width: 100%;
-    padding: 14px 16px;
+    padding: 12px 16px;
     border-left: 3px solid transparent;
   }
 
@@ -331,14 +321,6 @@ function onKey(e: KeyboardEvent): void {
     border-left-color: var(--vp-c-brand-1);
     background: var(--vp-c-bg-elv);
     box-shadow: var(--vp-shadow-1);
-  }
-
-  .bug-tab-code {
-    display: block;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .bug-panel-head {

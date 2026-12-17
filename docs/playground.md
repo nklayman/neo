@@ -14,7 +14,7 @@ pageClass: neo-playground-page
 Pick an example to inspect the SystemVerilog, FIRRTL, Dyno-IR, or Hardware IR JSON it compiles to. Click **Start live compiler** to download the Neo WASM compiler and language server (~4.2 MB) and edit code in your browser with Z3 static checks, hover types, and autocomplete as you type.
 
 <div class="neo-wide">
-  <NeoPlayground standalone />
+  <NeoPlayground />
 </div>
 
 ## Next steps

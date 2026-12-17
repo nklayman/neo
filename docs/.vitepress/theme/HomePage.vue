@@ -9,7 +9,7 @@ import NeoSimShowcase from './NeoSimShowcase.vue'
 
 const cliSnippet = `curl -fsSL https://neo-hdl.dev/install.sh | sh
 neo init my-project && cd my-project
-neo check && neo build`
+neo build`
 
 const copiedCli = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
@@ -78,20 +78,12 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           <p class="nh-hero-lead">
             Neo checks pipeline timing, clock domains, resets, and parameterized modules across
             every valid configuration as you type, then compiles to readable SystemVerilog, FIRRTL,
-            or a native C++20 simulator.
+            or a fast native simulator.
           </p>
 
           <div class="nh-hero-actions">
             <a class="nh-btn nh-btn-brand" :href="withBase('/guide/')">Get started</a>
             <a class="nh-btn nh-btn-alt" :href="withBase('/playground')">Try Playground</a>
-          </div>
-
-          <div class="nh-hero-links">
-            <a :href="withBase('/language-reference/')">Language Reference</a>
-            <span class="nh-dot" aria-hidden="true">·</span>
-            <a :href="withBase('/guide/comparison')">Compare with other HDLs</a>
-            <span class="nh-dot" aria-hidden="true">·</span>
-            <a href="https://github.com/nklayman/neo" target="_blank" rel="noreferrer">GitHub</a>
           </div>
         </div>
 
@@ -109,7 +101,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           <h2 class="nh-title">One language from typed RTL to fast simulation</h2>
           <p class="nh-lead">
             Write parameterized hardware with real types, prove structural invariants across every
-            configuration, and compile straight to readable RTL or a native C++20 simulator.
+            configuration, and compile straight to readable RTL or a native simulator.
           </p>
         </div>
 
@@ -139,8 +131,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
             </div>
             <h3 class="nh-pillar-title">Expressive hardware types</h3>
             <p class="nh-pillar-desc">
-              Pass types as parameters, encode cycle timing (<code>t + n</code>) and clock domains
-              in signal types, and build generic structs, enums, and tagged unions.
+              Pass types as parameters, encode cycle timing and clock domains in signal types, and
+              build generic structs, enums, and tagged unions.
             </p>
             <span class="nh-pillar-link">Modules, timing &amp; types →</span>
           </a>
@@ -151,10 +143,10 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
               </svg>
             </div>
-            <h3 class="nh-pillar-title">Fast native C++20 simulation</h3>
+            <h3 class="nh-pillar-title">Fast native simulation</h3>
             <p class="nh-pillar-desc">
-              Emit standalone C++20 headers that outperform Verilator, write typed unit tests in
-              Rust, and inspect decoded waveforms in VS Code.
+              Compile designs to standalone simulators that outperform Verilator, write typed unit
+              tests in Rust, and inspect decoded waveforms in VS Code.
             </p>
             <span class="nh-pillar-link">Simulation &amp; testing →</span>
           </a>
@@ -169,7 +161,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           <p class="nh-eyebrow">Static validation</p>
           <h2 class="nh-title">Bugs Neo catches before you simulate</h2>
           <p class="nh-lead">
-            Inspect real compiler output across four classic RTL failure modes, or open any snippet
+            Inspect real compiler output across five classic RTL failure modes, or open any snippet
             directly in the browser playground.
           </p>
         </div>
@@ -199,39 +191,16 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
       <div class="nh-container">
         <div class="nh-head">
           <p class="nh-eyebrow">Native simulation</p>
-          <h2 class="nh-title">Fast native simulation</h2>
+          <h2 class="nh-title">10×–60× faster than Verilator</h2>
           <p class="nh-lead">
             Because Neo knows every clock domain, reset policy, array layout, and pipeline stage at
             compile time, its built-in simulator (<code>neo-sim</code>) compiles designs directly to
-            standalone C++20 headers, avoiding Verilator’s multi-pass settle loops and
+            standalone C++ headers, avoiding Verilator’s multi-pass settle loops and
             bit-flattening overhead.
             <a class="nh-inline-link" :href="withBase('/guide/simulation-and-testing')">
               Read the simulation and testing guide →
             </a>
           </p>
-        </div>
-
-        <div class="nh-kpis">
-          <div class="nh-kpi">
-            <div class="nh-kpi-metric">10×–49× faster</div>
-            <p class="nh-kpi-text">
-              than Verilator on Neo’s out-of-order CPU (4–32 reorder-buffer slots, Clang 22).
-            </p>
-          </div>
-          <div class="nh-kpi">
-            <div class="nh-kpi-metric">Up to 60× faster</div>
-            <p class="nh-kpi-text">
-              on pipelines by fusing stages, vectorizing batches with AVX2, and skipping idle cycles
-              when valid bits are low.
-            </p>
-          </div>
-          <div class="nh-kpi">
-            <div class="nh-kpi-metric">5×–58× shorter builds</div>
-            <p class="nh-kpi-text">
-              with compact standalone C++20 headers that build in under a second and match Verilator
-              bit-for-bit.
-            </p>
-          </div>
         </div>
 
         <SimBenchmarks />
@@ -285,19 +254,19 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           </p>
         </div>
 
-        <div class="neo-wide nh-wave">
+        <div class="neo-wide">
           <NeoSimShowcase compact />
         </div>
       </div>
     </section>
 
     <!-- Band 7: Quick-Start CTA -->
-    <section class="nh-band nh-band--compact">
+    <section class="nh-band">
       <div class="nh-container">
         <div class="nh-quickstart">
           <div class="nh-qs-copy">
             <p class="nh-eyebrow">Get started</p>
-            <h2 class="nh-title">Build hardware you can trust</h2>
+            <h2 class="nh-title">Build hardware the modern way</h2>
             <p class="nh-qs-lead">
               Try Neo directly in your browser with zero setup, or install the prebuilt CLI and
               language server with one command.
@@ -312,17 +281,46 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           </div>
 
           <div class="nh-terminal">
-            <div class="nh-term-head">
-              <div class="nh-term-dots" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </div>
-              <span class="nh-term-title">Quick start</span>
-              <button type="button" class="nh-term-copy" @click="copyCli">
-                {{ copiedCli ? 'Copied' : 'Copy' }}
-              </button>
-            </div>
+            <button
+              type="button"
+              class="nh-term-copy"
+              :class="{ 'is-copied': copiedCli }"
+              :aria-label="copiedCli ? 'Copied install commands' : 'Copy install commands'"
+              :title="copiedCli ? 'Copied' : 'Copy'"
+              @click="copyCli"
+            >
+              <svg
+                v-if="copiedCli"
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <svg
+                v-else
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+              </svg>
+            </button>
             <pre class="nh-term-pre"><code>{{ cliSnippet }}</code></pre>
           </div>
         </div>
@@ -428,10 +426,6 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   background: var(--neo-band-tinted);
 }
 
-.nh-band--compact {
-  padding-block: 56px;
-}
-
 .nh-head {
   margin-bottom: 28px;
 }
@@ -465,10 +459,8 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
 }
 
 .nh-lead code,
-.nh-kpi-text code,
 .nh-doom-body code,
-.nh-doom-caption code,
-.nh-pillar-desc code {
+.nh-doom-caption code {
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--vp-code-bg);
@@ -614,31 +606,6 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   color: var(--vp-c-brand-1);
 }
 
-.nh-hero-links {
-  display: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 10px;
-  margin-top: 16px;
-  font-size: 13.5px;
-  color: var(--vp-c-text-2);
-}
-
-.nh-hero-links a {
-  font-weight: 500;
-  color: var(--vp-c-text-2);
-  text-decoration: none;
-  transition: color 0.15s ease;
-}
-
-.nh-hero-links a:hover {
-  color: var(--vp-c-brand-1);
-}
-
-.nh-dot {
-  color: var(--vp-c-text-3);
-}
-
 /* Pillars */
 .nh-pillars {
   display: grid;
@@ -711,39 +678,6 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   font-size: 13.5px;
   font-weight: 500;
   color: var(--vp-c-brand-1);
-}
-
-/* Simulation KPIs */
-.nh-kpis {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
-  margin-bottom: 22px;
-}
-
-.nh-kpi {
-  min-width: 0;
-  padding: 18px 20px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
-  background: var(--vp-c-bg-soft);
-}
-
-.nh-kpi-metric {
-  font-family: var(--neo-font-display, var(--vp-font-family-base));
-  font-size: 24px;
-  font-weight: 700;
-  line-height: 1.2;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--vp-c-brand-1);
-}
-
-.nh-kpi-text {
-  margin: 6px 0 0;
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--vp-c-text-2);
 }
 
 /* Doom media spotlight */
@@ -898,6 +832,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
 }
 
 .nh-terminal {
+  position: relative;
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   overflow: hidden;
@@ -905,53 +840,33 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   box-shadow: var(--vp-shadow-1);
 }
 
-.nh-term-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-elv);
-}
-
-.nh-term-dots {
-  display: flex;
-  gap: 6px;
-}
-
-.nh-term-dots span {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--vp-c-divider);
-}
-
-.nh-term-title {
-  flex: 1;
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  color: var(--vp-c-text-2);
-}
-
 .nh-term-copy {
-  padding: 2px 10px;
-  border: 1px solid var(--vp-c-border);
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--vp-c-divider);
   border-radius: 6px;
   background: var(--vp-c-bg);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--vp-c-text-1);
+  color: var(--vp-c-text-2);
   cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 }
 
-.nh-term-copy:hover {
+.nh-term-copy:hover,
+.nh-term-copy.is-copied {
   border-color: var(--vp-c-brand-1);
   color: var(--vp-c-brand-1);
 }
 
 .nh-term-pre {
   margin: 0;
-  padding: 14px 16px;
+  padding: 16px 48px 16px 18px;
   overflow-x: auto;
   font-family: var(--vp-font-family-mono);
   font-size: 12.5px;
@@ -1073,21 +988,12 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
     margin-top: 22px;
   }
 
-  .nh-hero-links {
-    display: flex;
-  }
-
   .nh-head {
     margin-bottom: 34px;
   }
 
   .nh-lead {
     font-size: 16.5px;
-  }
-
-  .nh-kpis {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 18px;
   }
 
   .nh-footer-cols {

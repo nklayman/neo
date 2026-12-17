@@ -24,7 +24,6 @@ module Adder(t: Timing) {
 }`
 
 const example = {
-  file: 'multiply_add.neo',
   foldRange: [3, 7] as [number, number],
   foldLabel: '5 port lines',
   source: `// Mult: 2 cycles when fast, 5 otherwise; Adder: 1 cycle
@@ -54,7 +53,6 @@ module MultiplyAdd(fast: Bool, t: Timing) {
 }
 
 interface HeroExample {
-  file: string
   lines: string[]
   foldRange: [number, number]
   foldLabel: string
@@ -229,7 +227,7 @@ export default {
     const lines = rawHtml.replace(/^<pre[^>]*><code[^>]*>|<\/code><\/pre>$/g, '').split('\n')
     if (lines.length !== fixText.split('\n').length) {
       throw new Error(
-        `Hero example ${rest.file}: line count mismatch (${lines.length} vs ${fixText.split('\n').length})`,
+        `Hero example: line count mismatch (${lines.length} vs ${fixText.split('\n').length})`,
       )
     }
     return {

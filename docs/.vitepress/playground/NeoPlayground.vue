@@ -22,10 +22,6 @@ import {
   registerNeoLspProviders,
 } from './lspClient'
 
-const props = withDefaults(defineProps<{ standalone?: boolean }>(), {
-  standalone: false,
-})
-
 const ACTIVE_DOC_URI = 'file:///playground/main.neo'
 const COMPILE_DEBOUNCE_MS = 180
 
@@ -457,25 +453,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section
-    class="neo-playground-section"
-    :class="{ 'is-standalone': props.standalone }"
-    :aria-labelledby="props.standalone ? undefined : 'neo-playground-heading'"
-    :aria-label="props.standalone ? 'Neo interactive playground' : undefined"
-  >
-    <div class="neo-pg-container">
-    <div v-if="!props.standalone" class="neo-pg-intro">
-      <h2 id="neo-playground-heading" class="neo-pg-heading">
-        Try Neo in your browser
-      </h2>
-      <p class="neo-pg-subheading">
-        Pick an example to see the SystemVerilog it compiles to. Start the live
-        compiler to edit the code, with errors and autocomplete as you type. It
-        runs entirely in your browser.
-      </p>
-    </div>
-
-    <div class="neo-playground-card" :class="{ 'neo-wide': !props.standalone }">
+  <section class="neo-playground-section" aria-label="Neo interactive playground">
+    <div class="neo-playground-card">
       <!-- Gentle prompt if user edits before enabling live compilation -->
       <div
         v-if="isEdited && wasmStatus === 'idle'"
@@ -656,61 +635,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    </div>
   </section>
 </template>
 
 <style scoped>
 .neo-playground-section {
-  margin: 48px 0 64px;
-  padding: 0 24px;
-}
-
-.neo-playground-section.is-standalone {
   margin: 24px 0 32px;
-  padding: 0;
-}
-
-.neo-pg-container {
-  margin: 0 auto;
-  max-width: 1152px;
-}
-
-.neo-playground-section.is-standalone .neo-pg-container {
-  max-width: none;
-}
-
-.neo-pg-intro {
-  margin-bottom: 20px;
-}
-
-.neo-pg-heading {
-  margin: 0;
-  font-size: 24px;
-  font-weight: 700;
-  line-height: 1.3;
-  letter-spacing: -0.02em;
-  color: var(--vp-c-text-1);
-}
-
-.neo-pg-subheading {
-  margin: 8px 0 0;
-  font-size: 15px;
-  line-height: 1.55;
-  color: var(--vp-c-text-2);
-  max-width: 720px;
-}
-
-@media (min-width: 640px) {
-  .neo-playground-section {
-    padding: 0 48px;
-  }
-}
-
-@media (min-width: 960px) {
-  .neo-playground-section {
-    padding: 0 64px;
-  }
 }
 
 .neo-playground-card {
@@ -936,10 +866,6 @@ onBeforeUnmount(() => {
 
 @media (min-width: 900px) {
   .neo-pg-editor-wrap {
-    height: 480px;
-  }
-
-  .neo-playground-section.is-standalone .neo-pg-editor-wrap {
     height: clamp(480px, calc(100vh - 260px), 760px);
   }
 }

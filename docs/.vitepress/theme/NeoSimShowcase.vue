@@ -24,7 +24,6 @@ const { isDark } = useData()
 const activeDemoId = ref(SIM_SHOWCASE_DEMOS[0].id)
 const codePaneTab = ref<'neo' | 'rust'>('neo')
 const failureTriggered = ref(false)
-const showFullControls = ref(!props.compact)
 
 const viewer = ref<HTMLIFrameElement | null>(null)
 const viewerReady = ref(false)
@@ -71,7 +70,6 @@ function openDemo() {
   openTrace({
     cursor: 2,
     expanded: currentDemo.value.expanded,
-    compact: !showFullControls.value,
   })
 }
 
@@ -81,16 +79,6 @@ function runFailingTest() {
   openTrace({
     cursor: cycle,
     expanded: [...currentDemo.value.expanded, signal],
-    compact: !showFullControls.value,
-  })
-}
-
-function toggleCompactControls() {
-  showFullControls.value = !showFullControls.value
-  openTrace({
-    cursor: cycle.value,
-    expanded: currentDemo.value.expanded,
-    compact: !showFullControls.value,
   })
 }
 
@@ -143,7 +131,7 @@ function downloadNeoWave() {
 </script>
 
 <template>
-  <div class="sim-showcase" :class="{ 'is-compact': props.compact && !showFullControls }">
+  <div class="sim-showcase">
     <div class="showcase-card">
       <div class="top-bar">
         <div class="tabs" role="group" aria-label="Example design">
@@ -159,19 +147,9 @@ function downloadNeoWave() {
           </button>
         </div>
 
-        <div class="top-actions">
-          <button
-            v-if="props.compact"
-            type="button"
-            class="ctrl-btn"
-            @click="toggleCompactControls"
-          >
-            {{ showFullControls ? 'Compact toolbar' : 'All viewer controls' }}
-          </button>
-          <button type="button" class="ctrl-btn" @click="downloadNeoWave">
-            Download .neowave
-          </button>
-        </div>
+        <button v-if="!props.compact" type="button" class="ctrl-btn" @click="downloadNeoWave">
+          Download .neowave
+        </button>
       </div>
 
       <div class="split-body">
@@ -218,7 +196,10 @@ function downloadNeoWave() {
               </div>
             </div>
             <div class="pane-footer">
-              <span>
+              <span v-if="props.compact">
+                Hover any keyword, type, or signal for documentation and timing.
+              </span>
+              <span v-else>
                 The highlighted values are a real editor feature: Neo's VS Code extension shows them
                 in your source as you move through a waveform or live simulation.
                 Hover any keyword, type, or signal for documentation and timing.
@@ -304,7 +285,6 @@ function downloadNeoWave() {
   background: var(--vp-c-bg-soft);
 }
 
-/* Same tabs as the hero example */
 .tabs {
   display: flex;
   gap: 24px;
@@ -343,13 +323,6 @@ function downloadNeoWave() {
   color: var(--vp-c-text-1);
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
-}
-
-.top-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
 }
 
 .top-bar .ctrl-btn {
@@ -545,10 +518,6 @@ function downloadNeoWave() {
 
   .viewer {
     min-height: 380px;
-  }
-
-  .sim-showcase.is-compact .viewer {
-    min-height: 320px;
   }
 }
 </style>

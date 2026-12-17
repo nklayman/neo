@@ -28,41 +28,14 @@
   --neo-doom-tint: rgba(108, 201, 210, 0.10);
 }
 
-.Layout .neo-home-page,
-.Layout .neo-doom-page,
-.Layout .neo-playground-page {
+.Layout.neo-home-page,
+.Layout.neo-doom-page,
+.Layout.neo-playground-page {
   overflow-x: clip;
 }
 
 .Layout .VPNavBarTitle .logo {
   border-radius: 23.5%;
-}
-
-/* Prevent VitePress top navbar crowding overflow on narrow 768-899px tablets */
-@media (min-width: 768px) and (max-width: 899px) {
-  .Layout .VPNavBar .wrapper {
-    padding: 0 24px;
-  }
-
-  .Layout .VPNavBarSearch {
-    padding-left: 14px;
-  }
-
-  .Layout .VPNavBar .DocSearch-Button-Keys {
-    display: none;
-  }
-
-  .Layout .VPNavBar .DocSearch-Button-Placeholder {
-    padding-right: 4px;
-  }
-
-  .Layout .VPNavBar .VPNavBarMenuLink {
-    padding: 0 9px;
-  }
-
-  .Layout .VPNavBar .VPNavBarExtra {
-    margin-right: 0;
-  }
 }
 
 /* Wide interactive container: grows past the text column, and runs edge to edge on phones */
@@ -87,7 +60,6 @@
     --neo-wide: 100vw;
   }
 
-  .neo-playground-card.neo-wide,
   .neo-wide .neo-playground-card,
   .neo-wide .showcase-card,
   .neo-wide .doom-shell {
@@ -97,16 +69,12 @@
   }
 }
 
-/* Hoverable Neo documentation tokens: clean at rest, subtle hint on code hover */
+/* Hoverable Neo documentation tokens: clean at rest; subtle underline hints on docs pages, highlight-only on the homepage */
 .neo-doc-tok {
   transition: background-color 0.12s ease, text-decoration-color 0.12s ease;
 }
 
-.language-neo:hover .neo-doc-tok,
-.hero-code .source:hover .neo-doc-tok,
-.bug-source:hover .neo-doc-tok,
-.out-scroll:hover .neo-doc-tok,
-.sim-showcase .code-scroll:hover .neo-doc-tok {
+.Layout:not(.neo-home-page) :where(.language-neo:hover, .sim-showcase .code-scroll:hover) .neo-doc-tok {
   text-decoration: underline dotted;
   text-decoration-color: var(--vp-c-text-3);
   text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
@@ -119,14 +87,12 @@
   cursor: pointer;
   background: var(--vp-c-brand-soft);
   border-radius: 3px;
-  text-decoration: underline !important;
-  text-decoration-color: var(--vp-c-brand-1) !important;
-  text-underline-offset: 3px;
-  text-decoration-thickness: 1.5px;
 }
 
-.hero-code.is-bug .neo-doc-tok:has(.err),
-.hero-code.is-bug .neo-doc-tok:has(.err):hover,
-.hero-code.is-bug .neo-doc-tok:has(.err).is-neo-doc-active {
-  text-decoration: none !important;
+.Layout:not(.neo-home-page) .neo-doc-tok:hover,
+.Layout:not(.neo-home-page) .neo-doc-tok.is-neo-doc-active {
+  text-decoration: underline;
+  text-decoration-color: var(--vp-c-brand-1);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
 }

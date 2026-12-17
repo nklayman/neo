@@ -31,14 +31,6 @@ onBeforeUnmount(() => clearTimeout(timer))
 
 <template>
   <div class="hero-code" :class="[`is-${phase}`, { 'is-folded': !expanded }]" :style="{ '--char': `${CHAR_MS}ms` }">
-    <div class="hero-bar">
-      <span class="hero-file">{{ data.file }}</span>
-      <span class="hero-status">
-        <span class="hero-status-dot" aria-hidden="true" />
-        {{ phase === 'fixed' ? 'neo check · passed' : 'neo check · 1 error' }}
-      </span>
-    </div>
-
     <div class="panel">
       <div class="source" tabindex="0" role="region" aria-label="Neo source code">
         <div class="source-inner">
@@ -100,39 +92,6 @@ onBeforeUnmount(() => clearTimeout(timer))
 .is-fixed {
   --state: var(--vp-c-green-1);
   --state-soft: var(--vp-c-green-soft);
-}
-
-.hero-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 20px;
-  border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-soft);
-}
-
-.hero-file {
-  font-family: var(--vp-font-family-mono);
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--vp-c-text-1);
-}
-
-.hero-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  color: var(--vp-c-text-2);
-}
-
-.hero-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--state);
 }
 
 .source:focus-visible,
@@ -371,10 +330,6 @@ onBeforeUnmount(() => clearTimeout(timer))
 }
 
 @media (max-width: 520px) {
-  .hero-bar {
-    padding: 8px 14px;
-  }
-
   .diagnostic {
     align-items: center;
     gap: 10px;
