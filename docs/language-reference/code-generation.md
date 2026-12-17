@@ -49,7 +49,7 @@ Emits FIRRTL (`.fir`) ready for CIRCT (`firtool`):
 
 ### Dyno-IR (`--format dyno`)
 
-Emits textual [Dyno-IR](https://github.com/dyno-ir/dyno) (`.dyno`) targeting Dyno's `core`, `op`, and `hw` dialects:
+Emits textual [Dyno-IR](https://github.com/dyno-ir/dyno) (`.dyno`) targeting Dyno's `core`, `op`, and `hw` dialects. Dyno-IR is bundled in prebuilt `neo` releases and enabled in source builds with `--features dyno` (requiring the `third_party/dyno` submodule and Clang 22+ with `libc++`):
 
 - Emits modules in topological order (`MODULE_DEF`, `INPUT_REGISTER_DEF`, `OUTPUT_REGISTER_DEF`, `REGISTER_DEF`, `TRIGGER_DEF`, `INSTANCE`).
 - Lowers continuous assigns and `comb` blocks to `COMB_PROCESS_DEF` with `STORE`, `IF`, and `SWITCH`/`CASE`, and lowers `seq` blocks (with sync or async resets) to `SEQ_PROCESS_DEF` with `STORE_DEFER`.

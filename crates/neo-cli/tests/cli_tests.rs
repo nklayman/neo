@@ -155,16 +155,20 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     );
 
     // 3. Dyno-IR to stdout
-    let (code, dyno_out, stderr) = run_cli_capture(&["neo", "build", main_str, "--format", "dyno"]);
-    assert_eq!(code, 0, "dyno build failed:\n{stderr}");
-    assert!(
-        dyno_out.contains("MODULE_DEF %Top:module(\"Top\")"),
-        "missing Dyno MODULE_DEF for Top:\n{dyno_out}"
-    );
-    assert!(
-        !dyno_out.contains("TRIGGER_DEF"),
-        "comb-only imports example should not emit a trigger in Dyno-IR:\n{dyno_out}"
-    );
+    #[cfg(feature = "dyno")]
+    {
+        let (code, dyno_out, stderr) =
+            run_cli_capture(&["neo", "build", main_str, "--format", "dyno"]);
+        assert_eq!(code, 0, "dyno build failed:\n{stderr}");
+        assert!(
+            dyno_out.contains("MODULE_DEF %Top:module(\"Top\")"),
+            "missing Dyno MODULE_DEF for Top:\n{dyno_out}"
+        );
+        assert!(
+            !dyno_out.contains("TRIGGER_DEF"),
+            "comb-only imports example should not emit a trigger in Dyno-IR:\n{dyno_out}"
+        );
+    }
 
     // 4. IR JSON to stdout and roundtrip via IrDesign::from_json
     let (code, ir_out, stderr) = run_cli_capture(&["neo", "build", main_str, "--format", "ir"]);
@@ -207,6 +211,7 @@ fn cli_build_emits_all_formats_to_stdout_and_files_and_directory() {
     for (fmt, expected_name) in [
         ("sv", "Top.sv"),
         ("firrtl", "Top.fir"),
+        #[cfg(feature = "dyno")]
         ("dyno", "Top.dyno"),
         ("ir", "Top.neo.ir.json"),
         ("rohd-stub", "Top.rohd.dart"),
@@ -276,17 +281,20 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
         "comb-only FIRRTL must not contain a clock port:\n{comb_fir}"
     );
 
-    let (code, comb_dyno, stderr) =
-        run_cli_capture(&["neo", "build", comb_str, "--format", "dyno"]);
-    assert_eq!(code, 0, "comb dyno build failed:\n{stderr}");
-    assert!(
-        !comb_dyno.contains("TRIGGER_DEF"),
-        "comb-only Dyno-IR must not contain a trigger:\n{comb_dyno}"
-    );
-    assert!(
-        comb_dyno.contains("MODULE_DEF %CombAdd:module(\"CombAdd\")"),
-        "missing CombAdd module in Dyno-IR:\n{comb_dyno}"
-    );
+    #[cfg(feature = "dyno")]
+    {
+        let (code, comb_dyno, stderr) =
+            run_cli_capture(&["neo", "build", comb_str, "--format", "dyno"]);
+        assert_eq!(code, 0, "comb dyno build failed:\n{stderr}");
+        assert!(
+            !comb_dyno.contains("TRIGGER_DEF"),
+            "comb-only Dyno-IR must not contain a trigger:\n{comb_dyno}"
+        );
+        assert!(
+            comb_dyno.contains("MODULE_DEF %CombAdd:module(\"CombAdd\")"),
+            "missing CombAdd module in Dyno-IR:\n{comb_dyno}"
+        );
+    }
 
     let (code, comb_rohd, stderr) =
         run_cli_capture(&["neo", "build", comb_str, "--format", "rohd-stub"]);
@@ -314,11 +322,36 @@ fn cli_build_rejects_four_state_bitstring_and_emits_on_demand_clocks() {
         "seq.neo FIRRTL must contain t_clk input:\n{seq_fir}"
     );
 
-    let (code, seq_dyno, stderr) = run_cli_capture(&["neo", "build", seq_str, "--format", "dyno"]);
-    assert_eq!(code, 0, "seq dyno build failed:\n{stderr}");
+    #[cfg(feature = "dyno")]
+    {
+        let (code, seq_dyno, stderr) = run_cli_capture(&["neo", "build", seq_str, "--format", "dyno"]);
+        assert_eq!(code, 0, "seq dyno build failed:\n{stderr}");
+        assert!(
+            seq_dyno.contains("\"t_clk\"") && seq_dyno.contains("SEQ_PROCESS_DEF"),
+            "seq.neo Dyno-IR must contain t_clk port and SEQ_PROCESS_DEF:\n{seq_dyno}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dyno"))]
+#[test]
+fn cli_build_dyno_reports_disabled_feature_error() {
+    let main = examples_imports_main();
+    let main_str = main.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_cli_capture(&["neo", "build", main_str, "--format", "dyno"]);
+    assert_eq!(code, 1, "expected exit code 1 when dyno feature is disabled");
+    assert!(stdout.is_empty(), "expected empty stdout, got:\n{stdout}");
     assert!(
-        seq_dyno.contains("\"t_clk\"") && seq_dyno.contains("SEQ_PROCESS_DEF"),
-        "seq.neo Dyno-IR must contain t_clk port and SEQ_PROCESS_DEF:\n{seq_dyno}"
+        stderr.contains("--format dyno") && stderr.contains("--features dyno"),
+        "expected actionable feature error, got:\n{stderr}"
+    );
+
+    let (help_code, help_out, help_err) = run_cli_capture(&["neo", "build", "--help"]);
+    assert_eq!(help_code, 0, "neo build --help failed:\n{help_err}");
+    assert!(
+        !help_out.contains("dyno"),
+        "hidden dyno format should not appear in `neo build --help`:\n{help_out}"
     );
 }
 

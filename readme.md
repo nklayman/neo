@@ -118,7 +118,7 @@ neo sim --cycles 16                    # simulate natively and print a typed wav
 | --- | --- |
 | `sv` (default) | Readable, synthesizable SystemVerilog (`--split-files` for one file per module) |
 | `firrtl` | FIRRTL 3.3.0 for CIRCT / `firtool` |
-| `dyno` | Textual [Dyno](https://github.com/dyno-ir/dyno) IR |
+| `dyno` | Textual [Dyno](https://github.com/dyno-ir/dyno) IR (prebuilt binaries, or source builds with `--features dyno`) |
 | `sim` | Self-contained C++20 simulator header (`--sim-trace` adds waveform hooks) |
 | `sim-gpu` | Self-contained GPU simulator header (`.gpu.hpp`, NVIDIA PTX via Clang and `libcuda.so.1`) |
 | `rust-test` | Typed Rust bindings for `neo-test` |
@@ -180,14 +180,20 @@ Prerequisites:
 
 - Rust toolchain (`rustc` and `cargo`)
 - Z3 and libclang (`libz3-dev`, `libclang-dev`)
-- Clang 22+ with `libc++` (`clang-22`, `libc++-22-dev`, `libc++abi-22-dev`) to compile the embedded Dyno C++ library. Set `NEO_DYNO_CXX` to override the compiler.
 
 ```sh
 git clone https://github.com/nklayman/neo
 cd neo
-git submodule update --init third_party/dyno
 cargo build --release --bin neo      # binary at target/release/neo
 cargo test --workspace
+```
+
+Optional Dyno-IR support (`--format dyno`, bundled in prebuilt releases) is gated behind the `dyno` Cargo feature. It requires the `third_party/dyno` git submodule and Clang 22+ with `libc++` (`clang-22`, `libc++-22-dev`, `libc++abi-22-dev`; set `NEO_DYNO_CXX` to override the compiler):
+
+```sh
+git submodule update --init third_party/dyno
+cargo build --release -p neo-cli --features dyno --bin neo
+cargo test --workspace --all-features
 ```
 
 Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-test`, Clang with the NVPTX target and the NVIDIA driver (`libcuda.so.1`) for `--format sim-gpu`, Icarus Verilog (`iverilog`, `vvp`) for `neo test`, and Verilator, Yosys, or CIRCT (`firtool`) for working with generated output.
@@ -206,7 +212,7 @@ Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-tes
 | `neo-ir` | Versioned concrete hardware IR and verifier |
 | `neo-sv` | SystemVerilog emitter and ROHD stub generator |
 | `neo-firrtl` | FIRRTL 3.3.0 emitter |
-| `neo-dyno` | Dyno-IR backend built on Dyno's C++ builder |
+| `neo-dyno` | Optional Dyno-IR backend built on Dyno's C++ builder (`--features dyno`) |
 | `neo-sim` | CPU and GPU C++20 simulator emitters, `.neowave` / `.vcd` trace runtime, and Rust binding generator |
 | `neo-test` / `neo-test-macros` | Rust unit-testing runtime and the `neo_dut!` macro |
 | `neo-lsp` | Language server |

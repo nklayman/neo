@@ -46,13 +46,18 @@ jobs:
       - name: Run workspace tests (including Verilator/Icarus/firtool differential sim)
         run: cargo test --workspace
 
+      - name: Run Dyno-IR tests (`--features dyno`)
+        run: cargo test -p neo-dyno -p neo-cli -p neo-wasm --features dyno
+
       - name: Lint, simulate and synthesize the processor
         run: |
           cargo build --bin neo
           python3 scripts/check-processor.py 6 8
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   vscode-extension:
     name: VS Code Extension

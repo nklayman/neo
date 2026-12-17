@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use neo_check::CheckOptions;
 use neo_diag::{Diagnostic, DiagnosticFormatter, SourceDb};
+#[cfg(feature = "dyno")]
 use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::IrDesign;
@@ -124,6 +125,16 @@ impl Playground {
             return single_error_response(format, "invalid_format", msg);
         }
 
+        #[cfg(not(feature = "dyno"))]
+        if format == "dyno" {
+            return single_error_response(
+                format,
+                "unsupported_feature",
+                "Dyno-IR output is not enabled in this build (rebuild `neo-wasm` with `--features dyno`)"
+                    .to_string(),
+            );
+        }
+
         let path = neo_lsp::uri_to_path(uri)
             .map(|p| normalize_lexical_path(&p))
             .unwrap_or_else(|| PathBuf::from("/main.neo"));
@@ -200,7 +211,13 @@ fn emit_artifact(design: &IrDesign, format: &str) -> Result<String, String> {
     match format {
         "sv" => Ok(emit_sv(design, &SvOptions::default())),
         "firrtl" => emit_firrtl(design, &FirrtlOptions::default()).map_err(|e| e.to_string()),
+        #[cfg(feature = "dyno")]
         "dyno" => emit_dyno(design, &DynoOptions::default()).map_err(|e| e.to_string()),
+        #[cfg(not(feature = "dyno"))]
+        "dyno" => Err(
+            "Dyno-IR output is not enabled in this build (rebuild `neo-wasm` with `--features dyno`)"
+                .to_string(),
+        ),
         "rohd-stub" => Ok(emit_rohd_stubs(design)),
         "ir" => design.to_json_pretty().map_err(|e| e.to_string()),
         other => Err(format!("unsupported output format `{other}`")),
@@ -741,7 +758,15 @@ mod tests {
             ("file:///alu_pipeline.neo", ALU_PIPELINE_SRC),
             ("file:///parameter_invariants.neo", PARAM_INVARIANTS_SRC),
         ] {
-            for format in ["sv", "firrtl", "dyno", "rohd-stub", "ir"] {
+            let formats = [
+                "sv",
+                "firrtl",
+                #[cfg(feature = "dyno")]
+                "dyno",
+                "rohd-stub",
+                "ir",
+            ];
+            for format in formats {
                 let raw = pg.compile(uri, src, format);
                 let resp: Value = serde_json::from_str(&raw).unwrap();
                 assert_eq!(
@@ -755,6 +780,7 @@ mod tests {
                 match format {
                     "sv" => assert!(output.contains("module Top")),
                     "firrtl" => assert!(output.contains("circuit Top")),
+                    #[cfg(feature = "dyno")]
                     "dyno" => assert!(output.contains("MODULE_DEF %Top:module(\"Top\")")),
                     "rohd-stub" => assert!(output.contains("class Top")),
                     "ir" => {
@@ -763,6 +789,21 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
+            }
+
+            #[cfg(not(feature = "dyno"))]
+            {
+                let raw = pg.compile(uri, src, "dyno");
+                let resp: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(resp["ok"], false);
+                assert_eq!(resp["format"], "dyno");
+                assert_eq!(resp["diagnostics"][0]["code"], "unsupported_feature");
+                assert!(
+                    resp["formattedDiagnostics"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--features dyno")
+                );
             }
         }
     }

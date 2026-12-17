@@ -69,6 +69,7 @@ echo "Building neo-wasm for wasm32-unknown-emscripten..."
     --target wasm32-unknown-emscripten \
     --release \
     -p neo-wasm \
+    --features dyno \
     --bin neo_wasm
 )
 

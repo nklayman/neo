@@ -3,8 +3,13 @@ name = "neo-dyno"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+# Compile and link the C++ Dyno-IR bridge (`third_party/dyno` submodule + Clang 22+ with libc++).
+dyno = ["dep:cc"]
+
 [dependencies]
 neo-ir.workspace = true
 
 [build-dependencies]
-cc = "1"
+cc = { version = "1", optional = true }

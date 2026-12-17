@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "neo_wasm"
 path = "src/bin/neo_wasm.rs"
 
+[features]
+default = []
+dyno = ["dep:neo-dyno", "neo-dyno?/dyno"]
+
 [dependencies]
 neo-diag.workspace = true
 neo-workspace.workspace = true
@@ -19,7 +23,7 @@ neo-elab.workspace = true
 neo-ir.workspace = true
 neo-sv.workspace = true
 neo-firrtl.workspace = true
-neo-dyno.workspace = true
+neo-dyno = { workspace = true, optional = true }
 neo-lsp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,6 +1,5 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 
 use neo_ir::{
     BinaryOp, BitConst, CaseItem, ClockEdge, Expr, IrAssign, IrCombBlock, IrDesign, IrInstance,
@@ -11,30 +10,7 @@ use neo_ir::{
 use crate::ffi::{
     DynoBuilder, FfiBinaryOp, FfiSensMode, FfiUnaryOp, ModHandle, RegHandle, TrigHandle, ValHandle,
 };
-
-/// Configuration options for Dyno-IR code generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DynoOptions {}
-
-/// Errors produced during Dyno-IR emission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DynoError {
-    /// The design contains no modules to emit.
-    NoModules,
-    /// Structural or value error encountered during lowering.
-    InvalidIr(String),
-}
-
-impl fmt::Display for DynoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DynoError::NoModules => write!(f, "design contains no modules for Dyno-IR emission"),
-            DynoError::InvalidIr(msg) => write!(f, "invalid IR for Dyno-IR emission: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for DynoError {}
+use crate::{DynoError, DynoOptions};
 
 /// Lowers an [`IrDesign`] into [Dyno-IR](https://github.com/dyno-ir/dyno) using Dyno's C++
 /// `HWInstrBuilderStack`, verifies the constructed IR with `dyno::CheckPass`, and serializes it

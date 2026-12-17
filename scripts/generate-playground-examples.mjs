@@ -7,8 +7,10 @@
  *   node scripts/generate-playground-examples.mjs
  *
  * Environment variables:
- *   NEO_BIN - path to compiled `neo` binary (defaults to `target/release/neo` or `target/debug/neo`,
- *             falling back to `cargo run --quiet -p neo-cli --`).
+ *   NEO_BIN - path to compiled `neo` binary with Dyno support (defaults to `target/release/neo`
+ *             or `target/debug/neo`, falling back to
+ *             `cargo run --quiet -p neo-cli --features dyno --`). Note: if NEO_BIN or a
+ *             target/* binary is used, it must have been built with `--features dyno`.
  */
 
 import { execFileSync } from 'node:child_process'
@@ -107,7 +109,7 @@ function resolveNeoRunner() {
   if (existsSync(debugBin)) {
     return { cmd: debugBin, prefixArgs: [] }
   }
-  return { cmd: 'cargo', prefixArgs: ['run', '--quiet', '-p', 'neo-cli', '--'] }
+  return { cmd: 'cargo', prefixArgs: ['run', '--quiet', '-p', 'neo-cli', '--features', 'dyno', '--'] }
 }
 
 const runner = resolveNeoRunner()

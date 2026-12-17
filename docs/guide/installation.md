@@ -95,19 +95,17 @@ You only need these dependencies if you are compiling `neo` from source (prebuil
 
 - **Rust toolchain** (`rustc` and `cargo`)
 - **Z3** (`libz3-dev`) and **libclang** (`libclang-dev`)
-- **Clang 22+ with `libc++`** (`clang-22`, `libc++-22-dev`, `libc++abi-22-dev`) for compiling the embedded Dyno-IR C++ builder (`third_party/dyno` submodule)
 
 On Ubuntu / Debian:
 
 ```bash
 sudo apt-get update
-sudo apt-get install libz3-dev libclang-dev clang-22 libc++-22-dev libc++abi-22-dev
+sudo apt-get install libz3-dev libclang-dev
 ```
 
 ```bash
 git clone https://github.com/nklayman/neo
 cd neo
-git submodule update --init third_party/dyno
 cargo build --release --bin neo
 ```
 
@@ -115,6 +113,14 @@ The binary is built at `target/release/neo`. To install it into your Cargo `bin`
 
 ```bash
 cargo install --path crates/neo-cli
+```
+
+To enable optional Dyno-IR emission (`--format dyno`, bundled in prebuilt releases) when building from source, initialize the `third_party/dyno` submodule, install Clang 22+ with `libc++` (`clang-22`, `libc++-22-dev`, `libc++abi-22-dev`; set `NEO_DYNO_CXX` to override), and pass `--features dyno`:
+
+```bash
+git submodule update --init third_party/dyno
+cargo build --release -p neo-cli --features dyno --bin neo
+# or: cargo install --path crates/neo-cli --features dyno
 ```
 
 Verify the installation:
@@ -176,7 +182,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 | --- | --- | --- |
 | `sv` (default) | `.sv` | Readable, synthesizable SystemVerilog |
 | `firrtl` | `.fir` | FIRRTL circuit output (for CIRCT) |
-| `dyno` | `.dyno` | Textual Dyno-IR (for [Dyno](https://github.com/dyno-ir/dyno)) |
+| `dyno` | `.dyno` | Textual Dyno-IR (for [Dyno](https://github.com/dyno-ir/dyno); bundled in prebuilt binaries, opt-in via `--features dyno` when building from source) |
 | `sim` | `.sim.hpp` | Self-contained C++20 compiled hardware simulator |
 | `sim-gpu` | `.gpu.hpp` | Self-contained GPU simulator header (NVIDIA PTX and `libcuda.so.1` host driver) |
 | `rust-test` | `.sim.rs` | Type-safe Rust hardware types and `neo-test` DUT bindings |

@@ -182,7 +182,7 @@ jobs:
           CXXSTDLIB="" \
           PKG_CONFIG_LIBDIR="" \
           PKG_CONFIG_PATH="" \
-          cargo build --release --locked --target "${{ matrix.target }}" -p neo-cli --bin neo
+          cargo build --release --locked --target "${{ matrix.target }}" -p neo-cli --features dyno --bin neo
 
           BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           strip "$BIN_PATH"
@@ -241,7 +241,7 @@ jobs:
           CXXSTDLIB="" \
           PKG_CONFIG_LIBDIR="" \
           PKG_CONFIG_PATH="" \
-          cargo build --release --locked --target "${{ matrix.target }}" -p neo-cli --bin neo
+          cargo build --release --locked --target "${{ matrix.target }}" -p neo-cli --features dyno --bin neo
 
           BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           strip -x "$BIN_PATH"
@@ -285,7 +285,7 @@ jobs:
           $env:CXXSTDLIB = ""
           $env:PKG_CONFIG_LIBDIR = ""
           $env:PKG_CONFIG_PATH = ""
-          cargo build --release --locked --target "${{ matrix.target }}" -p neo-cli --bin neo
+          cargo build --release --locked --target "${{ matrix.target }}" -p neo-cli --features dyno --bin neo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test binary (Unix/macOS)

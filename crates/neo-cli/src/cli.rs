@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use neo_diag::{Diagnostic, DiagnosticFormatter, Severity, SourceDb};
+#[cfg(feature = "dyno")]
 use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
@@ -104,6 +105,7 @@ impl ClockModeArg {
 pub enum BuildFormat {
     Sv,
     Firrtl,
+    #[cfg_attr(not(feature = "dyno"), value(hide = true))]
     Dyno,
     Sim,
     #[value(name = "sim-gpu")]
@@ -729,6 +731,15 @@ fn run_check<W: Write>(args: &CheckArgs, stderr: &mut W) -> i32 {
 }
 
 fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &mut W2) -> i32 {
+    #[cfg(not(feature = "dyno"))]
+    if args.format == BuildFormat::Dyno {
+        let _ = writeln!(
+            stderr,
+            "error: `--format dyno` is not enabled in this build of `neo`; rebuild with `--features dyno` (requires the `third_party/dyno` submodule and Clang 22+ with libc++)"
+        );
+        return 1;
+    }
+
     if args.split_files {
         if args.format != BuildFormat::Sv {
             let _ = writeln!(
@@ -818,6 +829,7 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 return 1;
             }
         },
+        #[cfg(feature = "dyno")]
         BuildFormat::Dyno => match emit_dyno(&design, &DynoOptions::default()) {
             Ok(dyno) => dyno,
             Err(err) => {
@@ -825,6 +837,8 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 return 1;
             }
         },
+        #[cfg(not(feature = "dyno"))]
+        BuildFormat::Dyno => unreachable!("checked at start of run_build"),
         BuildFormat::Sim => match emit_sim(
             &design,
             &SimOptions {
