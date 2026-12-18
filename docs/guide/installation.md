@@ -186,6 +186,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 | `sim` | `.sim.hpp` | Self-contained C++20 compiled hardware simulator |
 | `sim-gpu` | `.gpu.hpp` | Self-contained GPU simulator header (NVIDIA PTX and `libcuda.so.1` host driver) |
 | `rust-test` | `.sim.rs` | Type-safe Rust hardware types and `neo-test` DUT bindings |
+| `cpp-test` | `.test.hpp` | Self-contained C++20 header with typed hardware wrappers and `<Top>Dut` |
 | `ir` | `.neo.ir.json` | Concrete hardware IR in JSON format |
 | `layout` | `.layout.json` | [Generated signal names and packed leaf paths, offsets and widths](/language-reference/code-generation#signal-layout-format-layout) |
 | `rohd-stub` | `.rohd.dart` | Dart wrapper stubs for integrating with ROHD |
@@ -194,8 +195,9 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 - `--top <module>`: Build this module from the entry file instead of the `@top` modules.
 - `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
 - `--sim-no-fuse`: With `--format sim` or `--format sim-gpu`, disable `SingleCycle` and `Dynamic` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
-- `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks (rejected with `--format sim-gpu`).
+- `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks (rejected with `--format sim-gpu` and `--format cpp-test`).
 - `--sim-threads <N>`: With `--format sim` (and without `--sim-trace`), target CPU thread count `N >= 1` for multicore C++20 simulation (default `1`, single-threaded with zero threading runtime). A single design instance is split across threads only when the predicted speedup outweighs the cost of synchronizing every cycle, so small and single-core designs keep running on one thread.
+- `--cpp-namespace <NAMESPACE>`: With `--format cpp-test`, wrap generated C++20 types and `<Top>Dut` in `<NAMESPACE>` (supports nested `a::b` namespaces).
 
 See [Code Generation](/language-reference/code-generation) for details on each format.
 
@@ -229,6 +231,9 @@ neo build src/main.neo --format sim-gpu --out build/design.gpu.hpp
 # Emit typed Rust unit-test bindings
 neo build src/main.neo --format rust-test --out build/design.sim.rs
 
+# Emit typed C++20 unit-test header (optionally inside a namespace)
+neo build src/main.neo --format cpp-test --cpp-namespace tb --out build/design.test.hpp
+
 # Emit ROHD wrapper stubs
 neo build src/main.neo --format rohd-stub --out build/design.rohd.dart
 ```
@@ -255,7 +260,7 @@ neo wave trace.neowave [--start <cycle>] [--count <n>]
 neo wave trace.neowave --to-vcd trace.vcd
 ```
 
-See [Simulation, Waveforms & Rust Testing](/guide/simulation-and-testing) for details on `.neowave`, VS Code live debugging, and `neo-test`.
+See [Simulation, Waveforms & Typed Testing](/guide/simulation-and-testing) for details on `.neowave`, VS Code live debugging, `neo-test`, and `--format cpp-test`.
 
 ### `neo test`
 

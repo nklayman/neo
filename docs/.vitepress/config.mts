@@ -117,7 +117,7 @@ export default defineConfig({
         {
           text: 'Simulation & Testing',
           items: [
-            { text: 'Simulation, Waveforms & Rust Testing', link: '/guide/simulation-and-testing' },
+            { text: 'Simulation, Waveforms & Typed Testing', link: '/guide/simulation-and-testing' },
           ]
         },
         {

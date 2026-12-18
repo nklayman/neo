@@ -51,15 +51,15 @@ In Neo, a [`union`](/guide/unions) keeps its tag and payload together in one typ
 
 [Resets belong to clocks](/guide/registers-and-resets#resets-belong-to-clocks) (`Clock(reset: sync)`, `Clock(reset: async, active: low)`), so a submodule can stay reset-agnostic or require one with `where clk.hasReset`. Neo then traces every register's output through expressions and submodule boundaries. Two kinds of register without a reset are rejected: state registers (enums, and unions without a `@reset` variant), and any register whose value reaches a control decision, such as an `if` condition, a `case` or `match` scrutinee, a dynamic index, or a gated-clock enable. Pure datapath registers can still skip reset, and an `Option(T)` register resets only its tag bit.
 
-### Native simulation and typed Rust tests
+### Native simulation and typed tests
 
-SystemVerilog, Chisel, SpinalHDL, and Filament hand the design to an external simulator, usually Verilator, and ROHD's built-in simulator runs as Dart. Neo compiles hardware [directly to standalone C++20 headers](/guide/simulation-and-testing) (`neo-sim`) that preserve clock domains, reset policies, gated clocks, array layouts, and `SingleCycle` pipeline structure. In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), `neo-sim` ran **10–49 times as many cycles per second** as Verilator on a single core. Its [GPU backend](/guide/simulation-and-testing#gpu-simulation-format-sim-gpu) (`--format sim-gpu`, no CUDA Toolkit required) runs 65,536 copies of the same CPU **180× faster** than Verilator spread across 8 cores. You can watch the two simulators run side by side in the [live RV32IM Doom demo](/doom).
+SystemVerilog, Chisel, SpinalHDL, and Filament hand the design to an external simulator, usually Verilator, and ROHD's built-in simulator runs as Dart. Neo compiles hardware [directly to standalone C++20 headers](/guide/simulation-and-testing) (`neo-sim`) that preserve clock domains, reset policies, gated clocks, array layouts, and `SingleCycle` pipeline structure. In [Neo's out-of-order processor benchmarks](/guide/processor#benchmark-simulation-speed), `neo-sim` ran **6–30 times as many cycles per second** as Verilator on a single core. Its [GPU backend](/guide/simulation-and-testing#gpu-simulation-format-sim-gpu) (`--format sim-gpu`, no CUDA Toolkit required) runs 65,536 copies of the 32-slot version **377× faster** than Verilator spread across 8 cores. You can watch the two simulators run side by side in the [live RV32IM Doom demo](/doom).
 
 The tooling around it stays typed as well:
 
 - `.neowave` waveforms keep the module hierarchy, structs, enums, and unions, and they can line pipeline stages up by their `t + n` offsets. You can export them to `.vcd`.
 - The VS Code debugger can step backwards and forwards through a live simulation.
-- `neo-test` generates Rust types that mirror your structs, enums, and tagged unions, so you write tests against your design's types rather than raw bit vectors. When an assertion fails, `neo-test` replays the stimulus and writes a `.neowave` trace.
+- `neo-test` and `--format cpp-test` generate Rust and C++20 types that mirror your structs, enums, and tagged unions, so you write tests against your design's types rather than raw bit vectors. When an assertion fails, both replay the stimulus and write a `.neowave` trace.
 
 ## Neo vs. SystemVerilog
 

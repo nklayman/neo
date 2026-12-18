@@ -1,6 +1,6 @@
-# Simulation, Waveforms & Rust Testing
+# Simulation, Waveforms & Typed Testing
 
-Because Neo knows every signal's exact hardware type, clock domain, and `SingleCycle` pipeline stage at compile time, it doesn't stop at emitting SystemVerilog — it ships with a **native compiled C++20 simulator** (`neo-sim`), a **rich typed waveform format** (`.neowave` + IEEE-1364 `.vcd` export), an **interactive VS Code debugger**, and a **type-safe Rust unit-testing library** (`neo-test`).
+Because Neo knows every signal's exact hardware type, clock domain, and `SingleCycle` pipeline stage at compile time, it doesn't stop at emitting SystemVerilog: it ships with a **native compiled C++20 simulator** (`neo-sim`), a **rich typed waveform format** (`.neowave` + IEEE-1364 `.vcd` export), an **interactive VS Code debugger**, and **type-safe unit-testing bindings** for both Rust (`neo-test`) and C++20 (`--format cpp-test`).
 
 <NeoSimShowcase />
 
@@ -52,7 +52,7 @@ Fast simulation also recognizes packed arrays that unconditionally shift by one 
 
 The native simulator models [byte-enabled RAM](/language-reference/hardware-modules#memory). Synchronous reads sample the previous word before any write on that edge. Asynchronous reads follow the address. The debugger includes memory contents and synchronous read outputs in each snapshot, so long sessions with large memories can use substantial memory.
 
-The simulator evaluates [clocked assertions](/language-reference/verification#clocked-properties) before updating state, on the clock named by the enclosing `seq`. It skips checks during reset and in inactive branches. On failure, `neo sim` reports the Neo source location and message and exits with a nonzero status. Interactive stepping reports an error and keeps the last successful state. In `neo-test`, a clocked assertion triggers a Rust panic and follows the configured waveform replay policy.
+The simulator evaluates [clocked assertions](/language-reference/verification#clocked-properties) before updating state, on the clock named by the enclosing `seq`. It skips checks during reset and in inactive branches. On failure, `neo sim` reports the Neo source location and message and exits with a nonzero status. Interactive stepping reports an error and keeps the last successful state. In `neo-test`, a clocked assertion triggers a Rust panic and follows the configured waveform replay policy; in `--format cpp-test`, it throws `neo_test::AssertionError` (or flushes the failure waveform and aborts under `-fno-exceptions`).
 
 Pipelines can fuse on the same clock as RAM and assertions. A pipeline can sample RAM data at its input. If a RAM address, write mask, write value or assertion depends on an intermediate stage, the simulator keeps that stage observable. Batch stepping processes checks and memory accesses in clock order on every edge, including edges inside a batch. See the [processor regression](/guide/processor#compare-native-simulation-with-icarus) and [simulation benchmarks](/guide/processor#benchmark-simulation-speed) for Icarus verification and Verilator throughput comparisons.
 
@@ -299,3 +299,79 @@ let mut dut = UnionPipeDut::builder()
 dut.save_neowave("target/waves/manual.neowave")?;
 dut.save_vcd("target/waves/manual.vcd")?;
 ```
+
+---
+
+## Type-Safe C++20 Unit Testing (`--format cpp-test`)
+
+For C++20 testbenches, `neo build --format cpp-test` generates a single self-contained `.test.hpp` header with typed C++20 wrappers for every port and composite type in your design, plus `<TopName>Dut` and `<TopName>DutBuilder`. Unlike `neo-test`, it instantiates `FastSim` and `TraceSim` directly in C++20 with zero FFI, `dlopen`, or external runtime dependencies:
+
+```bash
+# Emit a self-contained C++20 test header
+neo build examples/advanced/alu_pipeline/alu_pipeline.neo \
+  --format cpp-test \
+  --out build/AluPipeline.test.hpp
+```
+
+### Generated C++20 Type Mapping
+
+| Neo `HwType` | Generated C++20 Type | Notes |
+| --- | --- | --- |
+| `Bits(1)` | `bool` | Ergonomic flags (`zero`, `valid`, `ready`) |
+| `Bits(2..=64)` | `uint8_t` / `uint16_t` / `uint32_t` / `uint64_t` | Masked to exact Neo bit width |
+| `Bits(65..=128)` | `neo_sim::u128_t` | Masked 128-bit unsigned integer |
+| `Int(1..=64)` | `int8_t` / `int16_t` / `int32_t` / `int64_t` | Two's-complement sign-extended on unpack (including odd widths like `Int(12)`) |
+| `Int(65..=128)` | `neo_sim::i128_t` | Two's-complement sign-extended 128-bit signed integer |
+| `Bits(w)` / `Int(w)` ($w > 128$) | `neo_test::WideBits<w>` / `neo_test::WideInt<w>` | Arbitrary-width wrappers with `from_hex`, `to_hex`, `from_u64`/`from_i64`, `operator==`, and `operator<<` |
+| `enum Op { Add, Sub }` | `enum class Op : uint8_t` | Sized to enum width, with `to_string` and `operator<<` |
+| `struct AluReq { ... }` | `struct AluReq` | C++20 aggregate supporting designated initializers, `operator==`, and `operator<<` |
+| `union Packet { Idle, Cmd(AluCmd), Err(Bits(3)) }` | `struct Packet` | `std::variant`-backed tagged union with `Tag` enum, static factories, `is_*`/`as_*`/`try_*`, `operator==`, and `operator<<` |
+| `Option(T)` | `std::optional<T>` | `std::nullopt` for `.Invalid` and `T` for `.Valid(T)` |
+| `Array(T, N)` / `Tuple(...)` | `std::array<T, N>` / `std::tuple<...>` | Recursive LSB-first bit packing and unpacking |
+
+### Writing C++20 Tests
+
+Include the generated header directly in any C++20 test executable (`-std=c++20`):
+
+```cpp
+#include "build/AluPipeline.test.hpp"
+#include <cassert>
+
+int main() {
+  auto dut = TopDut::builder()
+      .wave_on_failure()       // or .always_wave() / .never_wave()
+      .also_vcd(true)          // also emit .vcd alongside .neowave
+      .wave_dir("build/waves")
+      .build();
+
+  dut.set_req(AluReq{.op = AluOp::Add, .a = -120, .b = 350, .shamt = 0}).step();
+  dut.set_req({.op = AluOp::Sub, .a = 42, .b = 42, .shamt = 0}).step();
+
+  assert((dut.resp() == AluResp{.result = 230, .zero = false, .lt_signed = true}));
+
+  dut.step();
+  assert((dut.resp() == AluResp{.result = 0, .zero = true, .lt_signed = false}));
+
+  // Export explicitly at any point, or access raw FastSim& via dut.raw_sim():
+  dut.save_neowave("build/waves/manual.neowave");
+  return 0;
+}
+```
+
+### Namespacing Multiple DUTs (`--cpp-namespace`)
+
+By default, generated user types and `<TopName>Dut` live in the global namespace while `FastSim`, `TraceSim`, and bit-packing helpers stay isolated inside `neo_test_detail_<TopName>`. When a single translation unit includes multiple `.test.hpp` headers (especially when multiple designs define `@top module Top`), pass `--cpp-namespace` (supporting nested namespaces such as `tb::alu`):
+
+```bash
+neo build examples/advanced/alu_pipeline/alu_pipeline.neo \
+  --format cpp-test --cpp-namespace tb::alu --out build/Alu.test.hpp
+neo build examples/advanced/fsm_handshake/fsm_handshake.neo \
+  --format cpp-test --cpp-namespace tb::fsm --out build/Fsm.test.hpp
+```
+
+### Failure Replay and Environment Overrides
+
+- **Automatic waveform replay**: `~<TopName>Dut()` detects stack unwinding (`std::uncaught_exceptions()`) as well as explicit `dut.mark_failed()` calls (for non-throwing test harnesses), replays the recorded stimulus log through unfused `TraceSim`, and writes `.neowave` (and optional `.vcd`).
+- **Clocked assertions**: a failing `assert` inside `seq` throws `neo_test::AssertionError` (exposing `.cycle()` and `.assertion_message()`), or flushes the failure waveform and aborts when compiled with `-fno-exceptions`.
+- **Naming and overrides**: when `.test_name(...)` is not specified and `std::source_location` is available, waveform filenames default to the calling function name inside `neo-waves/` (overridable via `NEO_WAVE`, `NEO_VCD`, and `NEO_WAVE_DIR`, just like `neo-test`).
+- **Programmatic Rust API**: call `neo_sim::emit_cpp_bindings(&design, &CppBindgenOptions { namespace, include_trace, codegen_threads })` directly (`include_trace: false` omits `TraceSim` when failure replay is not needed).

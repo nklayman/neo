@@ -40,7 +40,7 @@ neo build main.neo --format sv --out PipelinedAdd.sv
 - **Cycle-accurate timing and clock domains.** Signals carry their cycle timing (`t`, `t + 1`, `Dynamic(clk)`) and clock domain in their types, so pipeline misalignment and accidental clock-domain crossings are compile errors. This includes stallable pipelines on gated clocks (`clk.gate(en)`).
 - **Latch-free, reset-checked 2-state RTL.** No `x` or `z`. Neo enforces complete drivers and exhaustive matches, prevents inferred latches in `comb`, and requires resets on control registers without forcing reset fanout onto wide datapaths.
 - **Readable output, no lock-in.** Emit synthesizable **SystemVerilog**, **FIRRTL 3.3.0** (for CIRCT), **Dyno-IR**, versioned hardware IR JSON, signal layout JSON, or **ROHD** wrapper stubs. Module hierarchy, reset policies, and signal names are preserved.
-- **Fast native simulation and Rust tests.** `neo-sim` compiles designs to standalone C++ simulators that run up to **48× faster than Verilator** on a single core, and to NVIDIA GPU kernels (`--format sim-gpu`) that run thousands of CPU instances up to **180× faster** than Verilator spread across 8 cores. Waveforms are typed `.neowave` traces, and unit tests are written in Rust with `neo-test`.
+- **Fast native simulation and typed tests.** `neo-sim` compiles designs to standalone C++ simulators that run up to **20× faster than Verilator** on a single core, and to NVIDIA GPU kernels (`--format sim-gpu`) that run thousands of CPU instances up to **377× faster** than Verilator spread across 8 cores. Waveforms are typed `.neowave` traces, and typed unit tests can be written in Rust (`neo-test`) or C++20 (`--format cpp-test`).
 - **Editor support built in.** `neo lsp` provides live diagnostics, hovers, go-to-definition, rename, and inlay hints. The VS Code extension adds a typed waveform viewer and a live interactive simulator.
 
 ### Bugs Neo catches before you simulate
@@ -122,6 +122,7 @@ neo sim --cycles 16                    # simulate natively and print a typed wav
 | `sim` | Self-contained C++20 simulator header (`--sim-trace` adds waveform hooks, `--sim-threads <N>` enables CPU multicore) |
 | `sim-gpu` | Self-contained GPU simulator header (`.gpu.hpp`, NVIDIA PTX via Clang and `libcuda.so.1`) |
 | `rust-test` | Typed Rust bindings for `neo-test` |
+| `cpp-test` | Self-contained C++20 typed testbench header (`.test.hpp`, optional `--cpp-namespace`) |
 | `ir` | Concrete hardware IR as JSON |
 | `layout` | Generated signal names with packed leaf paths, offsets, and widths |
 | `rohd-stub` | Dart wrapper stubs for [ROHD](https://intel.github.io/rohd-website/) |
@@ -138,7 +139,7 @@ neo wave build/trace.neowave --start 0 --count 16
 neo wave build/trace.neowave --to-vcd build/trace.vcd
 ```
 
-`neo-test` generates Rust types that mirror your structs, enums, and tagged unions, so you can unit-test hardware with ordinary `#[test]` functions. When an assertion fails, it replays the stimulus and writes a typed waveform of the failure. See [Simulation, Waveforms & Rust Testing](https://neo-hdl.dev/guide/simulation-and-testing).
+`neo-test` and `--format cpp-test` generate Rust and C++20 types that mirror your structs, enums, and tagged unions, so you can unit-test hardware with typed DUT handles (`<Top>Dut`). When a test or assertion fails, both replay the stimulus and write a typed waveform of the failure. See [Simulation, Waveforms & Typed Testing](https://neo-hdl.dev/guide/simulation-and-testing).
 
 For high-throughput swarm verification and time-parallel pipeline batches, `neo build --format sim-gpu` emits a freestanding `.gpu.hpp` header using coalesced 32-lane warp tiles (`AoSoA-32`) and native 32-bit `BitVec` limbs, compiling to NVIDIA PTX with Clang and loading `libcuda.so.1` dynamically without the CUDA Toolkit. See [GPU Simulation](https://neo-hdl.dev/guide/simulation-and-testing#gpu-simulation-format-sim-gpu).
 
@@ -196,7 +197,7 @@ cargo build --release -p neo-cli --features dyno --bin neo
 cargo test --workspace --all-features
 ```
 
-Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-test`, Clang with the NVPTX target and the NVIDIA driver (`libcuda.so.1`) for `--format sim-gpu`, Icarus Verilog (`iverilog`, `vvp`) for `neo test`, and Verilator, Yosys, or CIRCT (`firtool`) for working with generated output.
+Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim`, `neo-test`, and `--format cpp-test`, Clang with the NVPTX target and the NVIDIA driver (`libcuda.so.1`) for `--format sim-gpu`, Icarus Verilog (`iverilog`, `vvp`) for `neo test`, and Verilator, Yosys, or CIRCT (`firtool`) for working with generated output.
 
 ### Workspace crates
 
@@ -213,7 +214,7 @@ Optional tools: a C++20 compiler (`clang++` or `c++`) for `neo sim` and `neo-tes
 | `neo-sv` | SystemVerilog emitter and ROHD stub generator |
 | `neo-firrtl` | FIRRTL 3.3.0 emitter |
 | `neo-dyno` | Optional Dyno-IR backend built on Dyno's C++ builder (`--features dyno`) |
-| `neo-sim` | CPU and GPU C++20 simulator emitters, `.neowave` / `.vcd` trace runtime, and Rust binding generator |
+| `neo-sim` | CPU and GPU C++20 simulator emitters, `.neowave` / `.vcd` trace runtime, and Rust/C++20 test binding generators |
 | `neo-test` / `neo-test-macros` | Rust unit-testing runtime and the `neo_dut!` macro |
 | `neo-lsp` | Language server |
 | `neo-wasm` | WebAssembly build of the compiler and language server for the browser playground |
