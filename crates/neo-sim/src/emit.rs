@@ -761,9 +761,21 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
+    pub(crate) fn is_gpu_tile_backed_cached_wire(&self, sig: FlatSigId) -> bool {
+        self.is_gpu()
+            && self.use_state_cache
+            && self.cached_state_wire_set.contains(&sig)
+            && self.flat.signal(sig).width > gpu::GPU_LOCAL_CACHED_WIRE_MAX_W
+    }
+
+    pub(crate) fn cached_wire_is_local(&self, sig: FlatSigId) -> bool {
+        self.c_wires_are_locals
+            && (!self.is_gpu() || self.flat.signal(sig).width <= gpu::GPU_LOCAL_CACHED_WIRE_MAX_W)
+    }
+
     pub(crate) fn cached_wire_lvalue_expr(&self, sig: FlatSigId) -> String {
         let name = &self.sig_names[sig.0 as usize];
-        if self.is_gpu() && !self.c_wires_are_locals {
+        if self.is_gpu() && !self.cached_wire_is_local(sig) {
             if self.flat.signal(sig).width <= 64 {
                 format!("_tile->c_{name}.v[_lane]")
             } else {
@@ -776,7 +788,7 @@ impl<'a> CppEmitter<'a> {
 
     pub(crate) fn cached_wire_read_expr(&self, sig: FlatSigId) -> String {
         let name = &self.sig_names[sig.0 as usize];
-        if self.is_gpu() && !self.c_wires_are_locals {
+        if self.is_gpu() && !self.cached_wire_is_local(sig) {
             if self.flat.signal(sig).width <= 64 {
                 format!("_tile->c_{name}.v[_lane]")
             } else {
@@ -938,7 +950,13 @@ impl<'a> CppEmitter<'a> {
                     &mut self.out,
                 )?;
             }
-            gpu::emit_warp_tile_struct(&mut self.out, &shared.class_name, layout);
+            gpu::emit_warp_tile_struct(
+                &mut self.out,
+                &shared.class_name,
+                layout,
+                gpu.options.warp_size,
+                true,
+            );
             self.emit_sim_class()?;
             self.blank();
             let fused_run_eligible = self.fused_run_eligible();
@@ -2486,6 +2504,7 @@ impl<'a> CppEmitter<'a> {
             all_written_sigs.retain(|s| !alias_exprs.contains_key(s));
         }
 
+        let first_access = build_first_access_map(&sig_positions, &guards_per_pos);
         let mut gpu_depth0_wires: Vec<FlatSigId> = Vec::new();
         for &sig in &all_written_sigs {
             let fs = self.flat.signal(sig);
@@ -2503,41 +2522,77 @@ impl<'a> CppEmitter<'a> {
                 dst_map.insert(sig, ident.clone());
                 self.line(&format!("{decl_ty}{ident} = {{}};"));
             } else if self.cached_state_wire_set.contains(&sig) {
-                if !as_locals && self.is_gpu() {
+                let use_tile_c = self.is_gpu()
+                    && (!as_locals || fs.width > gpu::GPU_LOCAL_CACHED_WIRE_MAX_W);
+                let mut lazy_pos: Option<(usize, usize)> = None;
+                if (use_tile_c || as_locals)
+                    && fs.kind == SignalKind::Wire
+                    && fs.width > 64
+                    && !unconditional_reads.contains(&sig)
+                    && !sparse_target_sigs.contains(&sig)
+                    && let Some(req_gs) = cached_wire_guards.and_then(|m| m.get(&sig))
+                    && !req_gs.is_empty()
+                    && let Some((open_pos, depth)) =
+                        guard_span.span_open_and_depth(sig_positions.get(&sig))
+                {
+                    let span_lcp = &guards_per_pos[open_pos][..depth];
+                    let mut req_enriched = req_gs.clone();
+                    for (&pg, zs) in &guard_plan.zero_when_guard_false {
+                        if req_gs.iter().any(|s| zs.contains(s)) {
+                            req_enriched.insert(pg);
+                        }
+                    }
+                    if span_lcp.iter().all(|g| req_enriched.contains(g)) {
+                        lazy_pos = Some((open_pos, depth));
+                    }
+                }
+                if use_tile_c {
+                    let name = &self.sig_names[sig.0 as usize];
                     let lval = self.cached_wire_lvalue_expr(sig);
                     let rval = self.cached_wire_read_expr(sig);
                     local_wires.insert(sig, rval);
-                    dst_map.insert(sig, lval.clone());
-                    self.line(&format!("{lval} = {}{{}};", cpp_type(fs.width)));
+                    dst_map.insert(sig, lval);
+
+                    let skip_zero = !sparse_target_sigs.contains(&sig)
+                        && first_access.get(&sig).copied().is_some_and(|first_pos| {
+                            guards_per_pos[first_pos].is_empty()
+                                && matches!(
+                                    visible_items[first_pos],
+                                    EvalItem::Node(cnode @ CombNode::Assign(ai))
+                                        if !case_children.contains_key(&cnode)
+                                            && !alias_nodes.contains(&cnode)
+                                            && {
+                                                let a = &self.flat.assigns[ai];
+                                                let whole = match a.lhs {
+                                                    LValue::Whole { .. } => true,
+                                                    LValue::Slice { lo: 0, width, .. } => {
+                                                        width == fs.width
+                                                    }
+                                                    LValue::Slice { .. } => false,
+                                                };
+                                                let mut rhs_reads = HashSet::new();
+                                                collect_expr_sigs(&a.rhs, &mut rhs_reads);
+                                                FlatSigId(a.lhs.signal().0) == sig
+                                                    && whole
+                                                    && !rhs_reads.contains(&sig)
+                                            }
+                                )
+                        });
+                    if skip_zero {
+                        // First access unconditionally assigns all bits without reading `sig`.
+                    } else if let Some(pos_key) = lazy_pos {
+                        anchored_c_zero_inits.entry(pos_key).or_default().push(sig);
+                    } else if fs.width <= 64 {
+                        self.line(&format!("_tile->c_{name}.v[_lane] = {{}};"));
+                    } else {
+                        self.line(&format!("_tile->c_{name}.zero_lane(_lane);"));
+                    }
                 } else {
                     let cname = format!("c_{}", self.sig_names[sig.0 as usize]);
                     local_wires.insert(sig, cname.clone());
                     dst_map.insert(sig, cname.clone());
 
-                    let mut lazy_pos: Option<(usize, usize)> = None;
-                    if as_locals
-                        && fs.kind == SignalKind::Wire
-                        && fs.width > 64
-                        && !unconditional_reads.contains(&sig)
-                        && !sparse_target_sigs.contains(&sig)
-                        && let Some(req_gs) = cached_wire_guards.and_then(|m| m.get(&sig))
-                        && !req_gs.is_empty()
-                        && let Some((open_pos, depth)) =
-                            guard_span.span_open_and_depth(sig_positions.get(&sig))
-                    {
-                        let span_lcp = &guards_per_pos[open_pos][..depth];
-                        let mut req_enriched = req_gs.clone();
-                        for (&pg, zs) in &guard_plan.zero_when_guard_false {
-                            if req_gs.iter().any(|s| zs.contains(s)) {
-                                req_enriched.insert(pg);
-                            }
-                        }
-                        if span_lcp.iter().all(|g| req_enriched.contains(g)) {
-                            lazy_pos = Some((open_pos, depth));
-                        }
-                    }
-
-                    if let Some(pos_key) = lazy_pos {
+                    if as_locals && let Some(pos_key) = lazy_pos {
                         self.line(&format!("{} {cname};", cpp_type(fs.width)));
                         anchored_c_zero_inits.entry(pos_key).or_default().push(sig);
                     } else {
@@ -2619,8 +2674,21 @@ impl<'a> CppEmitter<'a> {
                 |this, depth| {
                     if let Some(czs) = anchored_c_zero_inits.get(&(pos, depth)) {
                         for &sig in czs {
-                            let cname = &local_wires[&sig];
-                            this.line(&format!("{cname} = {{}};"));
+                            if this.is_gpu()
+                                && (!as_locals
+                                    || this.flat.signal(sig).width > gpu::GPU_LOCAL_CACHED_WIRE_MAX_W)
+                            {
+                                let w = this.flat.signal(sig).width;
+                                let name = &this.sig_names[sig.0 as usize];
+                                if w <= 64 {
+                                    this.line(&format!("_tile->c_{name}.v[_lane] = {{}};"));
+                                } else {
+                                    this.line(&format!("_tile->c_{name}.zero_lane(_lane);"));
+                                }
+                            } else {
+                                let cname = &local_wires[&sig];
+                                this.line(&format!("{cname} = {{}};"));
+                            }
                         }
                     }
                     if let Some(decls) = anchored_wire_decls.get(&(pos, depth)) {
@@ -7157,6 +7225,7 @@ impl<'a> CppEmitter<'a> {
         };
         let empty_regs = HashSet::new();
         let owned_state_wires: HashSet<FlatSigId>;
+        let owned_tile_cached_wires: HashSet<FlatSigId>;
         let (wire_defs, scope_list): (WireDefs<'_>, [&HashSet<FlatSigId>; 3]) =
             if is_outlined || part_id.is_some() {
                 let w_sets_with_dead: [&HashSet<FlatSigId>; 5] = if part_id.is_none() {
@@ -7199,7 +7268,21 @@ impl<'a> CppEmitter<'a> {
                     &o_sets,
                     is_outlined.then_some(base_overrides),
                 );
-                (wd, [&c_k_written, override_wires, &empty_set])
+                let tile_c_ref: &HashSet<FlatSigId> =
+                    if is_outlined && part_id.is_none() && self.is_gpu() && self.use_state_cache {
+                        owned_tile_cached_wires = self
+                            .cached_state_wire_set
+                            .iter()
+                            .copied()
+                            .filter(|&s| {
+                                self.flat.signal(s).width > gpu::GPU_LOCAL_CACHED_WIRE_MAX_W
+                            })
+                            .collect();
+                        &owned_tile_cached_wires
+                    } else {
+                        &empty_set
+                    };
+                (wd, [&c_k_written, override_wires, tile_c_ref])
             } else {
                 let w_sets_with_dead: [&HashSet<FlatSigId>; 5] = [
                     &c_k_written,
@@ -7274,6 +7357,9 @@ impl<'a> CppEmitter<'a> {
         }
         let mut base_overrides: HashMap<FlatSigId, String> = HashMap::new();
         for &sig in &grp.ext_params {
+            if self.is_gpu_tile_backed_cached_wire(sig) {
+                continue;
+            }
             let pname = format!("_p_{}", sig.0);
             let pty = if let Some(&ua) = self.unpacked_arrays.get(&sig) {
                 format!("const std::array<{}, {}>&", cpp_type(ua.elem_w), ua.count)
@@ -7643,6 +7729,9 @@ impl<'a> CppEmitter<'a> {
                     args.push("_nxt".to_string());
                 }
                 for &s in &grp.ext_params {
+                    if self.is_gpu_tile_backed_cached_wire(s) {
+                        continue;
+                    }
                     args.push(self.read_sig(s, &caller_scope));
                 }
                 let fn_name = match part_id {
@@ -11595,7 +11684,9 @@ impl<'a> CppEmitter<'a> {
                         if fl == 0 && width == ua.elem_w {
                             let val = mask_expr(&rhs_s, rhs.width(), ua.elem_w);
                             self.line(&format!("{dst}[{e_first}] = {val};"));
-                        } else if ua.elem_w <= 64 {
+                        } else if ua.elem_w <= 64
+                            && !(self.is_gpu() && gpu::gpu_arr_uses_proxy(ua.elem_w, ua.count))
+                        {
                             let stmt = self.emit_set_slice_stmt(
                                 &format!("{dst}[{e_first}]"),
                                 ua.elem_w,
@@ -11673,7 +11764,7 @@ impl<'a> CppEmitter<'a> {
             let ei = lo / ua.elem_w;
             let fl = lo % ua.elem_w;
             if fl == 0 && width == ua.elem_w {
-                if self.is_gpu() && ua.elem_w > 64 {
+                if self.is_gpu() && gpu::gpu_arr_uses_proxy(ua.elem_w, ua.count) {
                     format!("static_cast<{}>({base_s}[{ei}])", cpp_type(ua.elem_w))
                 } else {
                     format!("{base_s}[{ei}]")
@@ -11716,7 +11807,7 @@ impl<'a> CppEmitter<'a> {
                         }
                         if fs.kind == SignalKind::Wire
                             && self.cached_state_wire_set.contains(&sig)
-                            && !self.c_wires_are_locals
+                            && !self.cached_wire_is_local(sig)
                         {
                             return format!("_tile->c_{}.at(_lane)", self.sig_names[sig.0 as usize]);
                         }
@@ -12104,7 +12195,7 @@ impl<'a> CppEmitter<'a> {
                         let ei = *lo / ua.elem_w;
                         let fl = *lo % ua.elem_w;
                         return Ok(if fl == 0 && sw == ua.elem_w {
-                            if self.is_gpu() && ua.elem_w > 64 {
+                            if self.is_gpu() && gpu::gpu_arr_uses_proxy(ua.elem_w, ua.count) {
                                 format!("static_cast<{}>({base_s}[{ei}])", cpp_type(ua.elem_w))
                             } else {
                                 format!("{base_s}[{ei}]")
@@ -13244,6 +13335,8 @@ impl<'a> CppEmitter<'a> {
                                     Some((format!("w_{}", self.sig_names[src.0 as usize]), Some(src)))
                                 } else if allow_cached_local
                                     && self.cached_state_wire_set.contains(&src)
+                                    && (!self.is_gpu()
+                                        || sfs.width <= gpu::GPU_LOCAL_CACHED_WIRE_MAX_W)
                                 {
                                     Some((format!("c_{}", self.sig_names[src.0 as usize]), None))
                                 } else {
@@ -13354,6 +13447,13 @@ impl<'a> CppEmitter<'a> {
             return src_expr.to_string();
         }
         if src_w <= 64 {
+            if self.is_gpu()
+                && src_expr.contains(".view(")
+                && (33..=48).contains(&src_w)
+                && (hi < 32 || lo >= 32)
+            {
+                return format!("neo_sim::slice<{src_w}, {hi}, {lo}>({src_expr})");
+            }
             let shift_ty = if src_w <= 32 { "uint32_t" } else { "uint64_t" };
             let shifted = if lo == 0 {
                 format!("{shift_ty}({src_expr})")

@@ -126,6 +126,8 @@ pub fn emit_gpu_sim_with_report(
         &unpacked_arrays,
         &sig_names,
         use_state_cache,
+        options.warp_size,
+        true,
     );
 
     let code = emit::emit_gpu_cpp(&flat, &analyzed, options, &layout)?;
@@ -292,12 +294,34 @@ pub(crate) struct WarpTileLayout {
     pub est_bytes_per_instance: usize,
 }
 
+pub(crate) const GPU_LOCAL_CACHED_WIRE_MAX_W: u32 = 128;
+
+#[inline]
+pub(crate) fn gpu_arr_uses_subbyte(elem_w: u32, count: u32) -> bool {
+    (1..=4).contains(&elem_w) && count >= 16
+}
+
+#[inline]
+pub(crate) fn gpu_arr_uses_wide_tail(elem_w: u32, count: u32) -> bool {
+    (elem_w > 64 && (1..=16).contains(&(elem_w % 32)))
+        || (count >= 4 && (33..=48).contains(&elem_w))
+}
+
+#[inline]
+pub(crate) fn gpu_arr_uses_proxy(elem_w: u32, count: u32) -> bool {
+    elem_w > 64
+        || gpu_arr_uses_subbyte(elem_w, count)
+        || gpu_arr_uses_wide_tail(elem_w, count)
+}
+
 pub(crate) fn build_warp_tile_layout(
     flat: &FlatDesign,
     analyzed: &AnalyzedDesign,
     unpacked_arrays: &HashMap<FlatSigId, UnpackedArrayInfo>,
     sig_names: &[String],
     use_state_cache: bool,
+    warp_size: u32,
+    is_top: bool,
 ) -> WarpTileLayout {
     let mut scalar_fields = Vec::new();
     let mut wide_fields = Vec::new();
@@ -307,7 +331,6 @@ pub(crate) fn build_warp_tile_layout(
     let mut cached_wide_fields = Vec::new();
     let mut small_mems = Vec::new();
     let mut large_mems = Vec::new();
-    let mut est_bytes = 0usize;
 
     for dom in &analyzed.domains {
         for &r in &dom.stateful_regs {
@@ -318,7 +341,6 @@ pub(crate) fn build_warp_tile_layout(
                     elem_w: ua.elem_w,
                     count: ua.count,
                 });
-                est_bytes += elem_bytes(ua.elem_w) * (ua.count as usize);
             } else {
                 let w = flat.signal(r).width;
                 if w <= 64 {
@@ -326,13 +348,11 @@ pub(crate) fn build_warp_tile_layout(
                         field_name: format!("r_{rname}"),
                         width: w,
                     });
-                    est_bytes += scalar_bytes(w);
                 } else {
                     wide_fields.push(WideTileField {
                         field_name: format!("r_{rname}"),
                         width: w,
                     });
-                    est_bytes += wide_bytes(w);
                 }
             }
         }
@@ -341,15 +361,11 @@ pub(crate) fn build_warp_tile_layout(
                 field_name: format!("pipe_head_{}", isl.id),
                 width: 32,
             });
-            est_bytes += 4;
             let slot_widths: Vec<u32> = isl
                 .output_regs
                 .iter()
                 .map(|&oreg| flat.signal(oreg).width)
                 .collect();
-            for &sw in &slot_widths {
-                est_bytes += elem_bytes(sw) * isl.depth;
-            }
             ring_fields.push(RingTileField {
                 island_id: isl.id,
                 depth: isl.depth,
@@ -367,13 +383,11 @@ pub(crate) fn build_warp_tile_layout(
                     field_name: fname,
                     width: w,
                 });
-                est_bytes += scalar_bytes(w);
             } else {
                 cached_wide_fields.push(WideTileField {
                     field_name: fname,
                     width: w,
                 });
-                est_bytes += wide_bytes(w);
             }
         }
     }
@@ -382,14 +396,8 @@ pub(crate) fn build_warp_tile_layout(
     scalar_fields.sort_by_key(|a| std::cmp::Reverse(scalar_bytes(a.width)));
     cached_scalar_fields.sort_by_key(|a| std::cmp::Reverse(scalar_bytes(a.width)));
 
+    let ws = warp_size as usize;
     for (i, ram) in flat.memories.iter().enumerate() {
-        let mem_bytes = elem_bytes(ram.width) * (ram.depth as usize)
-            + if ram.synchronous {
-                elem_bytes(ram.width) * (ram.reads as usize)
-            } else {
-                0
-            };
-        est_bytes += mem_bytes;
         let mf = MemTileField {
             mem_idx: i,
             depth: ram.depth,
@@ -398,6 +406,8 @@ pub(crate) fn build_warp_tile_layout(
             synchronous: ram.synchronous,
             initial: ram.initial.clone(),
         };
+        let (mem_tile_bytes, _) = warp_mem_size_align(&mf, ws);
+        let mem_bytes = mem_tile_bytes / ws;
         if mem_bytes <= 16384 {
             small_mems.push(mf);
         } else {
@@ -406,8 +416,8 @@ pub(crate) fn build_warp_tile_layout(
     }
 
     // Keep hottest (smallest) memories closest to the tile base pointer.
-    small_mems.sort_by_key(|m| (m.depth as usize) * elem_bytes(m.width));
-    large_mems.sort_by_key(|m| (m.depth as usize) * elem_bytes(m.width));
+    small_mems.sort_by_key(|m| warp_mem_size_align(m, ws).0);
+    large_mems.sort_by_key(|m| warp_mem_size_align(m, ws).0);
 
     let mut submod_fields = Vec::new();
     for tpl in &flat.submodules {
@@ -416,11 +426,15 @@ pub(crate) fn build_warp_tile_layout(
         }
         let sub_arrays = find_unpacked_array_regs(&tpl.flat, &tpl.analyzed);
         let sub_sigs: Vec<String> = tpl.flat.signals.iter().map(|s| cpp_ident(&s.name)).collect();
-        let sub_layout =
-            build_warp_tile_layout(&tpl.flat, &tpl.analyzed, &sub_arrays, &sub_sigs, false);
-        est_bytes += sub_layout
-            .est_bytes_per_instance
-            .saturating_mul(tpl.instance_count);
+        let sub_layout = build_warp_tile_layout(
+            &tpl.flat,
+            &tpl.analyzed,
+            &sub_arrays,
+            &sub_sigs,
+            false,
+            warp_size,
+            false,
+        );
         submod_fields.push(crate::submod::SubModTileField {
             template_id: tpl.id,
             cpp_name: tpl.cpp_name.clone(),
@@ -429,7 +443,7 @@ pub(crate) fn build_warp_tile_layout(
         });
     }
 
-    WarpTileLayout {
+    let mut layout = WarpTileLayout {
         scalar_fields,
         wide_fields,
         array_fields,
@@ -439,8 +453,177 @@ pub(crate) fn build_warp_tile_layout(
         small_mems,
         large_mems,
         submod_fields,
-        est_bytes_per_instance: est_bytes,
+        est_bytes_per_instance: 0,
+    };
+    let (mut tile_bytes, _) = compute_warp_tile_size_align(&layout, ws);
+    if is_top && needs_cache_skew(tile_bytes, warp_size) {
+        tile_bytes += 128;
     }
+    layout.est_bytes_per_instance = tile_bytes.div_ceil(ws);
+    layout
+}
+
+#[inline]
+fn round_up_pow2(val: usize, align: usize) -> usize {
+    if align <= 1 {
+        val
+    } else {
+        (val + align - 1) & !(align - 1)
+    }
+}
+
+#[inline]
+fn warp_scalar_align(elem_bytes: usize, warp_size: usize) -> usize {
+    let raw = elem_bytes * warp_size;
+    if raw >= 128 {
+        128
+    } else if raw >= 64 {
+        64
+    } else if raw >= 32 {
+        32
+    } else {
+        raw.max(1)
+    }
+}
+
+fn warp_arr_size_align(elem_w: u32, count: usize, warp_size: usize) -> (usize, usize) {
+    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+    if gpu_arr_uses_subbyte(elem_w, count_u32) {
+        let per_byte = if elem_w == 1 {
+            8
+        } else if elem_w == 2 {
+            4
+        } else {
+            2
+        };
+        let groups = count.div_ceil(per_byte);
+        let align = warp_scalar_align(1, warp_size);
+        return (groups * warp_size, align);
+    }
+    if gpu_arr_uses_wide_tail(elem_w, count_u32) {
+        let full32 = (elem_w as usize) / 32;
+        let tail_bytes = if (1..=8).contains(&(elem_w % 32)) {
+            1
+        } else {
+            2
+        };
+        let a_full = warp_scalar_align(4, warp_size);
+        let a_tail = warp_scalar_align(tail_bytes, warp_size);
+        let sz_full = count * full32 * 4 * warp_size;
+        let off_tail = round_up_pow2(sz_full, a_tail) + count * tail_bytes * warp_size;
+        let max_align = a_full.max(a_tail);
+        return (round_up_pow2(off_tail, max_align), max_align);
+    }
+    if elem_w <= 64 {
+        let eb = scalar_bytes(elem_w);
+        let align = warp_scalar_align(eb, warp_size);
+        return (count * eb * warp_size, align);
+    }
+    let n32 = (elem_w as usize).div_ceil(32);
+    let align = warp_scalar_align(4, warp_size);
+    (count * n32 * 4 * warp_size, align)
+}
+
+fn warp_mem_size_align(m: &MemTileField, warp_size: usize) -> (usize, usize) {
+    let (sz_w, al_w) = warp_arr_size_align(m.width, m.depth as usize, warp_size);
+    if !(m.synchronous && m.reads > 0) {
+        return (sz_w, al_w);
+    }
+    let (sz_q, al_q) = warp_arr_size_align(m.width, m.reads as usize, warp_size);
+    let off = round_up_pow2(sz_w, al_q) + sz_q;
+    let max_align = al_w.max(al_q);
+    (round_up_pow2(off, max_align), max_align)
+}
+
+fn warp_pipe_ring_size_align(rf: &RingTileField, warp_size: usize) -> (usize, usize) {
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    if rf.slot_widths.is_empty() {
+        return (1, 1);
+    }
+    for &sw in &rf.slot_widths {
+        let (sz, al) = warp_arr_size_align(sw, rf.depth, warp_size);
+        offset = round_up_pow2(offset, al);
+        offset += sz;
+        max_align = max_align.max(al);
+    }
+    (round_up_pow2(offset, max_align), max_align)
+}
+
+pub(crate) fn compute_warp_tile_size_align(
+    layout: &WarpTileLayout,
+    warp_size: usize,
+) -> (usize, usize) {
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    let mut any_field = false;
+    let mut add_field = |sz: usize, al: usize| {
+        any_field = true;
+        let al = al.max(1);
+        offset = round_up_pow2(offset, al);
+        offset += sz;
+        max_align = max_align.max(al);
+    };
+
+    for f in &layout.scalar_fields {
+        let eb = scalar_bytes(f.width);
+        let al = warp_scalar_align(eb, warp_size);
+        add_field(eb * warp_size, al);
+    }
+    for f in &layout.wide_fields {
+        let n32 = (f.width as usize).div_ceil(32);
+        let al = warp_scalar_align(4, warp_size);
+        add_field(n32 * 4 * warp_size, al);
+    }
+    for f in &layout.cached_wide_fields {
+        if f.width > GPU_LOCAL_CACHED_WIRE_MAX_W {
+            let n32 = (f.width as usize).div_ceil(32);
+            let al = warp_scalar_align(4, warp_size);
+            add_field(n32 * 4 * warp_size, al);
+        }
+    }
+    for rf in &layout.ring_fields {
+        let (sz, al) = warp_pipe_ring_size_align(rf, warp_size);
+        add_field(sz, al);
+    }
+    for f in &layout.array_fields {
+        let (sz, al) = warp_arr_size_align(f.elem_w, f.count as usize, warp_size);
+        add_field(sz, al);
+    }
+    for m in &layout.small_mems {
+        let (sz, al) = warp_mem_size_align(m, warp_size);
+        add_field(sz, al);
+    }
+    for f in &layout.cached_scalar_fields {
+        let eb = scalar_bytes(f.width);
+        let al = warp_scalar_align(eb, warp_size);
+        add_field(eb * warp_size, al);
+    }
+    for f in &layout.cached_wide_fields {
+        if f.width <= GPU_LOCAL_CACHED_WIRE_MAX_W {
+            let n32 = (f.width as usize).div_ceil(32);
+            let al = warp_scalar_align(4, warp_size);
+            add_field(n32 * 4 * warp_size, al);
+        }
+    }
+    for m in &layout.large_mems {
+        let (sz, al) = warp_mem_size_align(m, warp_size);
+        add_field(sz, al);
+    }
+    for sf in &layout.submod_fields {
+        let (sub_sz, sub_al) = compute_warp_tile_size_align(&sf.sub_layout, warp_size);
+        add_field(sub_sz * sf.instance_count, sub_al);
+    }
+
+    if !any_field {
+        return (1, 1);
+    }
+    (round_up_pow2(offset, max_align), max_align)
+}
+
+#[inline]
+fn needs_cache_skew(tile_bytes: usize, warp_size: u32) -> bool {
+    warp_size >= 32 && tile_bytes >= 4096 && tile_bytes.is_multiple_of(4096)
 }
 
 fn scalar_bytes(width: u32) -> usize {
@@ -449,18 +632,6 @@ fn scalar_bytes(width: u32) -> usize {
         9..=16 => 2,
         17..=32 => 4,
         _ => 8,
-    }
-}
-
-fn wide_bytes(width: u32) -> usize {
-    (width as usize).div_ceil(32) * 4
-}
-
-fn elem_bytes(width: u32) -> usize {
-    if width <= 64 {
-        scalar_bytes(width)
-    } else {
-        wide_bytes(width)
     }
 }
 
@@ -505,6 +676,8 @@ pub(crate) fn emit_warp_tile_struct(
     out: &mut String,
     class_name: &str,
     layout: &WarpTileLayout,
+    warp_size: u32,
+    emit_skew: bool,
 ) {
     // Emit PipeRing helper structs first.
     for rf in &layout.ring_fields {
@@ -543,6 +716,17 @@ pub(crate) fn emit_warp_tile_struct(
         let _ = writeln!(out, "}};\n");
     }
 
+    let hot_cached_wides: Vec<&WideTileField> = layout
+        .cached_wide_fields
+        .iter()
+        .filter(|f| f.width > GPU_LOCAL_CACHED_WIRE_MAX_W)
+        .collect();
+    let cold_cached_wides: Vec<&WideTileField> = layout
+        .cached_wide_fields
+        .iter()
+        .filter(|f| f.width <= GPU_LOCAL_CACHED_WIRE_MAX_W)
+        .collect();
+
     let _ = writeln!(out, "struct {class_name}WarpTile {{");
     let _ = writeln!(out, "  // 1. Hot scalar stateful registers & pipeline ring heads");
     for f in &layout.scalar_fields {
@@ -555,31 +739,27 @@ pub(crate) fn emit_warp_tile_struct(
             let _ = writeln!(out, "  neo_sim::WarpWide<{}> {};", f.width, f.field_name);
         }
     }
+    if !hot_cached_wides.is_empty() {
+        let _ = writeln!(out, "  // 3. Hot tile-backed wide cached wires (> 128b)");
+        for f in &hot_cached_wides {
+            let _ = writeln!(out, "  neo_sim::WarpWide<{}> {};", f.width, f.field_name);
+        }
+    }
     if !layout.ring_fields.is_empty() {
-        let _ = writeln!(out, "  // 3. Fused pipeline output rings");
+        let _ = writeln!(out, "  // 4. Fused pipeline output rings");
         for rf in &layout.ring_fields {
             let id = rf.island_id;
             let _ = writeln!(out, "  {class_name}WarpPipeRing_{id}<> pipe_ring_{id};");
         }
     }
     if !layout.array_fields.is_empty() {
-        let _ = writeln!(out, "  // 4. Unpacked array stateful registers");
+        let _ = writeln!(out, "  // 5. Unpacked array stateful registers");
         for f in &layout.array_fields {
             let _ = writeln!(
                 out,
                 "  neo_sim::WarpArr<{}, {}> {};",
                 f.elem_w, f.count, f.field_name
             );
-        }
-    }
-    if !layout.cached_scalar_fields.is_empty() || !layout.cached_wide_fields.is_empty() {
-        let _ = writeln!(out, "  // 5. Cached state-only combinational wires");
-        for f in &layout.cached_scalar_fields {
-            let ty = cpp_type_str(f.width);
-            let _ = writeln!(out, "  neo_sim::WarpScalar<{ty}> {};", f.field_name);
-        }
-        for f in &layout.cached_wide_fields {
-            let _ = writeln!(out, "  neo_sim::WarpWide<{}> {};", f.width, f.field_name);
         }
     }
     if !layout.small_mems.is_empty() {
@@ -592,8 +772,18 @@ pub(crate) fn emit_warp_tile_struct(
             );
         }
     }
+    if !layout.cached_scalar_fields.is_empty() || !cold_cached_wides.is_empty() {
+        let _ = writeln!(out, "  // 7. Cold register-resident cached wires (eval_state_comb only)");
+        for f in &layout.cached_scalar_fields {
+            let ty = cpp_type_str(f.width);
+            let _ = writeln!(out, "  neo_sim::WarpScalar<{ty}> {};", f.field_name);
+        }
+        for f in &cold_cached_wides {
+            let _ = writeln!(out, "  neo_sim::WarpWide<{}> {};", f.width, f.field_name);
+        }
+    }
     if !layout.large_mems.is_empty() {
-        let _ = writeln!(out, "  // 7. Large SRAMs (> 16 KiB/instance, cold tail)");
+        let _ = writeln!(out, "  // 8. Large SRAMs (> 16 KiB/instance, cold tail)");
         for m in &layout.large_mems {
             let _ = writeln!(
                 out,
@@ -603,7 +793,7 @@ pub(crate) fn emit_warp_tile_struct(
         }
     }
     if !layout.submod_fields.is_empty() {
-        let _ = writeln!(out, "  // 8. Outlined submodule instance arrays");
+        let _ = writeln!(out, "  // 9. Outlined submodule instance arrays");
         for sf in &layout.submod_fields {
             let _ = writeln!(
                 out,
@@ -623,6 +813,12 @@ pub(crate) fn emit_warp_tile_struct(
         && layout.submod_fields.is_empty()
     {
         let _ = writeln!(out, "  uint8_t _pad = 0;");
+    }
+    let (tile_bytes, _) = compute_warp_tile_size_align(layout, warp_size as usize);
+    if emit_skew && needs_cache_skew(tile_bytes, warp_size) {
+        let _ = writeln!(out, "#if NEO_GPU_WARP_SIZE == {warp_size}u");
+        let _ = writeln!(out, "  alignas(128) uint8_t _cache_skew_[128];");
+        let _ = writeln!(out, "#endif");
     }
     let _ = writeln!(out, "}};\n");
 }
@@ -709,7 +905,7 @@ pub(crate) fn emit_gpu_kernels(
             "  tile->ram_{}.words.fill_lane(lane, {init_expr});",
             m.mem_idx
         );
-        if m.synchronous {
+        if m.synchronous && m.reads > 0 {
             let _ = writeln!(
                 out,
                 "  tile->ram_{}.q.fill_lane(lane, {ty}{{}});",
@@ -753,7 +949,7 @@ pub(crate) fn emit_gpu_kernels(
                 "    _st->ram_{}.words.fill_lane(lane, {init_expr});",
                 m.mem_idx
             );
-            if m.synchronous {
+            if m.synchronous && m.reads > 0 {
                 let _ = writeln!(
                     out,
                     "    _st->ram_{}.q.fill_lane(lane, {ty}{{}});",
@@ -2176,7 +2372,7 @@ NEO_GPU_HD NEO_GPU_INLINE constexpr storage_t<ElemW> select_strided(param_t<W> b
   if constexpr (W <= 128) {
     uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
     return mask<ElemW>(static_cast<storage_t<ElemW>>(base >> bit));
-  } else if constexpr (N <= 4 || (N <= 8 && ElemW <= 64)) {
+  } else if constexpr (N <= 8) {
     switch (static_cast<uint32_t>(idx)) {
       case 0: if constexpr (0u < N) return slice<W, BaseLo + ElemW - 1u, BaseLo>(base); break;
       case 1: if constexpr (1u < N) return slice<W, BaseLo + Stride + ElemW - 1u, BaseLo + Stride>(base); break;
@@ -2437,21 +2633,89 @@ struct WarpScalar {
   alignas(ALIGN) T v[WARP];
 };
 
-template <uint32_t W, uint32_t WARP>
-NEO_GPU_HD NEO_GPU_INLINE storage_t<W> load_wide_lane(const uint32_t (*w)[WARP], uint32_t lane) noexcept {
+struct NoTail {};
+
+template <uint32_t W>
+using wide_tail_t = std::conditional_t<
+    ((W % 32u) >= 1u && (W % 32u) <= 8u), uint8_t,
+    std::conditional_t<((W % 32u) >= 9u && (W % 32u) <= 16u), uint16_t, NoTail>>;
+
+enum class WarpArrMode : uint8_t {
+  Scalar = 0,
+  SubByte = 1,
+  WideFlat = 2,
+  WideTail = 3,
+};
+
+template <uint32_t ElemW, size_t N>
+consteval WarpArrMode warp_arr_mode() noexcept {
+  if constexpr (ElemW <= 4u && N >= 16u) {
+    return WarpArrMode::SubByte;
+  } else if constexpr ((ElemW > 64u && (ElemW % 32u) >= 1u && (ElemW % 32u) <= 16u) ||
+                       (N >= 4u && ElemW >= 33u && ElemW <= 48u)) {
+    return WarpArrMode::WideTail;
+  } else if constexpr (ElemW <= 64u) {
+    return WarpArrMode::Scalar;
+  } else {
+    return WarpArrMode::WideFlat;
+  }
+}
+
+template <uint32_t W, uint32_t WARP, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE uint32_t load_wide_limb(
+    const uint32_t (*w)[WARP], const TailT* tail, uint32_t lane, size_t i) noexcept {
+  constexpr bool HAS_TAIL = !std::is_same_v<TailT, NoTail>;
   constexpr size_t N32 = (W + 31) / 32;
-  if constexpr (W <= 128) {
-    uint64_t lo = uint64_t(w[0][lane]) | (N32 > 1 ? (uint64_t(w[1][lane]) << 32) : 0ULL);
-    uint64_t hi = (N32 > 2 ? uint64_t(w[2][lane]) : 0ULL) | (N32 > 3 ? (uint64_t(w[3][lane]) << 32) : 0ULL);
+  constexpr size_t FULL32 = (HAS_TAIL && N32 > 0) ? (N32 - 1) : N32;
+  if constexpr (HAS_TAIL) {
+    if (i == FULL32) return static_cast<uint32_t>(tail[lane]);
+    return (i < FULL32) ? w[i][lane] : 0u;
+  } else {
+    (void)tail;
+    return (i < N32) ? w[i][lane] : 0u;
+  }
+}
+
+template <uint32_t W, uint32_t WARP, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE void store_wide_limb(
+    uint32_t (*w)[WARP], TailT* tail, uint32_t lane, size_t i, uint32_t v) noexcept {
+  constexpr bool HAS_TAIL = !std::is_same_v<TailT, NoTail>;
+  constexpr size_t N32 = (W + 31) / 32;
+  constexpr size_t FULL32 = (HAS_TAIL && N32 > 0) ? (N32 - 1) : N32;
+  if constexpr (HAS_TAIL) {
+    if (i == FULL32) {
+      tail[lane] = static_cast<TailT>(v);
+      return;
+    }
+    if (i < FULL32) w[i][lane] = v;
+  } else {
+    (void)tail;
+    if (i < N32) w[i][lane] = v;
+  }
+}
+
+template <uint32_t W, uint32_t WARP, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<W> load_wide_lane_tail(
+    const uint32_t (*w)[WARP], const TailT* tail, uint32_t lane) noexcept {
+  constexpr size_t N32 = (W + 31) / 32;
+  if constexpr (W <= 64) {
+    uint64_t lo = static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 0));
+    uint64_t hi = (N32 > 1) ? (static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 1)) << 32) : 0ULL;
+    return mask<W>(static_cast<storage_t<W>>(lo | hi));
+  } else if constexpr (W <= 128) {
+    uint64_t lo = static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 0)) |
+                  (N32 > 1 ? (static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 1)) << 32) : 0ULL);
+    uint64_t hi = (N32 > 2 ? static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 2)) : 0ULL) |
+                  (N32 > 3 ? (static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 3)) << 32) : 0ULL);
     return mask<W>(make_u128(hi, lo));
   } else {
     BitVec<W> r{};
     if constexpr (LIMB_BITS == 32) {
-      for (size_t i = 0; i < N32; ++i) r.w[i] = w[i][lane];
+      for (size_t i = 0; i < N32; ++i) r.w[i] = load_wide_limb<W, WARP, TailT>(w, tail, lane, i);
     } else {
       for (size_t i = 0; i < BitVec<W>::NW; ++i) {
-        uint64_t lo = w[2 * i][lane];
-        uint64_t hi = (2 * i + 1 < N32) ? uint64_t(w[2 * i + 1][lane]) : 0ULL;
+        uint64_t lo = static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 2 * i));
+        uint64_t hi = (2 * i + 1 < N32) ? static_cast<uint64_t>(load_wide_limb<W, WARP, TailT>(w, tail, lane, 2 * i + 1)) : 0ULL;
         r.w[i] = lo | (hi << 32);
       }
     }
@@ -2459,52 +2723,90 @@ NEO_GPU_HD NEO_GPU_INLINE storage_t<W> load_wide_lane(const uint32_t (*w)[WARP],
   }
 }
 
-template <uint32_t W, uint32_t WARP>
-NEO_GPU_HD NEO_GPU_INLINE void store_wide_lane(uint32_t (*w)[WARP], uint32_t lane, const storage_t<W>& val) noexcept {
+template <uint32_t W, uint32_t WARP, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE void store_wide_lane_tail(
+    uint32_t (*w)[WARP], TailT* tail, uint32_t lane, const storage_t<W>& raw_val) noexcept {
   constexpr size_t N32 = (W + 31) / 32;
-  if constexpr (W <= 128) {
+  const storage_t<W> val = mask<W>(raw_val);
+  if constexpr (W <= 64) {
+    uint64_t v64 = static_cast<uint64_t>(val);
+    store_wide_limb<W, WARP, TailT>(w, tail, lane, 0, static_cast<uint32_t>(v64));
+    if constexpr (N32 > 1) store_wide_limb<W, WARP, TailT>(w, tail, lane, 1, static_cast<uint32_t>(v64 >> 32));
+  } else if constexpr (W <= 128) {
     uint64_t lo = static_cast<uint64_t>(val);
     uint64_t hi = static_cast<uint64_t>(val >> 64);
-    w[0][lane] = static_cast<uint32_t>(lo);
-    if constexpr (N32 > 1) w[1][lane] = static_cast<uint32_t>(lo >> 32);
-    if constexpr (N32 > 2) w[2][lane] = static_cast<uint32_t>(hi);
-    if constexpr (N32 > 3) w[3][lane] = static_cast<uint32_t>(hi >> 32);
+    store_wide_limb<W, WARP, TailT>(w, tail, lane, 0, static_cast<uint32_t>(lo));
+    if constexpr (N32 > 1) store_wide_limb<W, WARP, TailT>(w, tail, lane, 1, static_cast<uint32_t>(lo >> 32));
+    if constexpr (N32 > 2) store_wide_limb<W, WARP, TailT>(w, tail, lane, 2, static_cast<uint32_t>(hi));
+    if constexpr (N32 > 3) store_wide_limb<W, WARP, TailT>(w, tail, lane, 3, static_cast<uint32_t>(hi >> 32));
   } else {
     if constexpr (LIMB_BITS == 32) {
-      for (size_t i = 0; i < N32; ++i) w[i][lane] = val.w[i];
+      for (size_t i = 0; i < N32; ++i) store_wide_limb<W, WARP, TailT>(w, tail, lane, i, val.w[i]);
     } else {
       for (size_t i = 0; i < BitVec<W>::NW; ++i) {
         uint64_t v = val.w[i];
-        w[2 * i][lane] = static_cast<uint32_t>(v);
-        if (2 * i + 1 < N32) w[2 * i + 1][lane] = static_cast<uint32_t>(v >> 32);
+        store_wide_limb<W, WARP, TailT>(w, tail, lane, 2 * i, static_cast<uint32_t>(v));
+        if (2 * i + 1 < N32) store_wide_limb<W, WARP, TailT>(w, tail, lane, 2 * i + 1, static_cast<uint32_t>(v >> 32));
       }
     }
   }
 }
 
-template <uint32_t W, uint32_t WARP = NEO_GPU_WARP_SIZE>
+template <uint32_t W, uint32_t WARP>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<W> load_wide_lane(const uint32_t (*w)[WARP], uint32_t lane) noexcept {
+  return load_wide_lane_tail<W, WARP, NoTail>(w, nullptr, lane);
+}
+
+template <uint32_t W, uint32_t WARP>
+NEO_GPU_HD NEO_GPU_INLINE void store_wide_lane(uint32_t (*w)[WARP], uint32_t lane, const storage_t<W>& val) noexcept {
+  store_wide_lane_tail<W, WARP, NoTail>(w, nullptr, lane, val);
+}
+
+template <uint32_t W, uint32_t WARP = NEO_GPU_WARP_SIZE, typename TailT = NoTail>
 struct WarpWideSlot {
   using neo_warp_slot_tag = void;
+  static constexpr bool HAS_TAIL = !std::is_same_v<TailT, NoTail>;
+  static constexpr size_t N32 = (W + 31) / 32;
+  static constexpr size_t FULL32 = (HAS_TAIL && N32 > 0) ? (N32 - 1) : N32;
   uint32_t (*w)[WARP];
+  TailT* tail;
   uint32_t lane;
-  NEO_GPU_HD NEO_GPU_INLINE explicit WarpWideSlot(uint32_t (*p)[WARP], uint32_t l) noexcept : w(p), lane(l) {}
+  NEO_GPU_HD NEO_GPU_INLINE explicit WarpWideSlot(uint32_t (*p)[WARP], uint32_t l) noexcept
+      : w(p), tail(nullptr), lane(l) {}
+  NEO_GPU_HD NEO_GPU_INLINE explicit WarpWideSlot(uint32_t (*p)[WARP], TailT* t, uint32_t l) noexcept
+      : w(p), tail(t), lane(l) {}
   WarpWideSlot(const WarpWideSlot&) = default;
-  NEO_GPU_HD NEO_GPU_INLINE storage_t<W> read() const noexcept { return load_wide_lane<W, WARP>(w, lane); }
+  NEO_GPU_HD NEO_GPU_INLINE uint32_t load_limb(size_t i) const noexcept {
+    return load_wide_limb<W, WARP, TailT>(w, tail, lane, i);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void store_limb(size_t i, uint32_t v) noexcept {
+    store_wide_limb<W, WARP, TailT>(w, tail, lane, i, v);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE storage_t<W> read() const noexcept {
+    return load_wide_lane_tail<W, WARP, TailT>(w, tail, lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void write(const storage_t<W>& v) noexcept {
+    store_wide_lane_tail<W, WARP, TailT>(w, tail, lane, v);
+  }
   NEO_GPU_HD NEO_GPU_INLINE operator storage_t<W>() const noexcept { return read(); }
   NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot& operator=(const storage_t<W>& v) noexcept {
-    store_wide_lane<W, WARP>(w, lane, v);
+    write(v);
     return *this;
   }
   NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot& operator=(const WarpWideSlot& o) noexcept {
-    store_wide_lane<W, WARP>(w, lane, o.read());
+    write(o.read());
+    return *this;
+  }
+  template <typename OtherTail>
+  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot& operator=(const WarpWideSlot<W, WARP, OtherTail>& o) noexcept {
+    write(o.read());
     return *this;
   }
   NEO_GPU_HD NEO_GPU_INLINE bool nonzero() const noexcept {
     if constexpr (W <= 128) return read() != 0;
     else {
-      constexpr size_t N32 = (W + 31) / 32;
       uint32_t acc = 0;
-      for (size_t i = 0; i < N32; ++i) acc |= w[i][lane];
+      for (size_t i = 0; i < N32; ++i) acc |= load_limb(i);
       return acc != 0;
     }
   }
@@ -2528,11 +2830,30 @@ struct WarpWideSlot {
   NEO_GPU_HD NEO_GPU_INLINE friend bool operator>=(const storage_t<W>& a, const WarpWideSlot& b) noexcept { return a >= b.read(); }
 };
 
+template <uint32_t W, uint32_t WARP, typename TA, typename TB>
+requires (!std::is_same_v<TA, TB>)
+NEO_GPU_HD NEO_GPU_INLINE bool operator==(const WarpWideSlot<W, WARP, TA>& a, const WarpWideSlot<W, WARP, TB>& b) noexcept { return a.read() == b.read(); }
+template <uint32_t W, uint32_t WARP, typename TA, typename TB>
+requires (!std::is_same_v<TA, TB>)
+NEO_GPU_HD NEO_GPU_INLINE bool operator!=(const WarpWideSlot<W, WARP, TA>& a, const WarpWideSlot<W, WARP, TB>& b) noexcept { return a.read() != b.read(); }
+template <uint32_t W, uint32_t WARP, typename TA, typename TB>
+requires (!std::is_same_v<TA, TB>)
+NEO_GPU_HD NEO_GPU_INLINE bool operator<(const WarpWideSlot<W, WARP, TA>& a, const WarpWideSlot<W, WARP, TB>& b) noexcept { return a.read() < b.read(); }
+template <uint32_t W, uint32_t WARP, typename TA, typename TB>
+requires (!std::is_same_v<TA, TB>)
+NEO_GPU_HD NEO_GPU_INLINE bool operator<=(const WarpWideSlot<W, WARP, TA>& a, const WarpWideSlot<W, WARP, TB>& b) noexcept { return a.read() <= b.read(); }
+template <uint32_t W, uint32_t WARP, typename TA, typename TB>
+requires (!std::is_same_v<TA, TB>)
+NEO_GPU_HD NEO_GPU_INLINE bool operator>(const WarpWideSlot<W, WARP, TA>& a, const WarpWideSlot<W, WARP, TB>& b) noexcept { return a.read() > b.read(); }
+template <uint32_t W, uint32_t WARP, typename TA, typename TB>
+requires (!std::is_same_v<TA, TB>)
+NEO_GPU_HD NEO_GPU_INLINE bool operator>=(const WarpWideSlot<W, WARP, TA>& a, const WarpWideSlot<W, WARP, TB>& b) noexcept { return a.read() >= b.read(); }
+
 template <uint32_t W, uint32_t WARP = NEO_GPU_WARP_SIZE>
 struct WarpWide {
   static constexpr size_t N32 = (W + 31) / 32;
   alignas(WarpScalar<uint32_t, WARP>::ALIGN) uint32_t w[N32][WARP];
-  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot<W, WARP> at(uint32_t lane) noexcept { return WarpWideSlot<W, WARP>(w, lane); }
+  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot<W, WARP, NoTail> at(uint32_t lane) noexcept { return WarpWideSlot<W, WARP, NoTail>(w, lane); }
   NEO_GPU_HD NEO_GPU_INLINE storage_t<W> at(uint32_t lane) const noexcept { return load_wide_lane<W, WARP>(w, lane); }
   NEO_GPU_HD NEO_GPU_INLINE void zero_lane(uint32_t lane) noexcept {
 #if defined(__clang__)
@@ -2548,7 +2869,30 @@ struct WarpWide {
   }
 };
 
-template <uint32_t ElemW, size_t N, uint32_t WARP = NEO_GPU_WARP_SIZE, bool IsScalar = (ElemW <= 64)>
+template <uint32_t ElemW, uint32_t WARP = NEO_GPU_WARP_SIZE>
+struct WarpSubByteSlot {
+  using neo_warp_slot_tag = void;
+  static constexpr uint32_t PER_BYTE = (ElemW == 1u) ? 8u : ((ElemW == 2u) ? 4u : 2u);
+  static constexpr uint32_t SLOT_BITS = 8u / PER_BYTE;
+  static constexpr uint8_t VAL_MASK = static_cast<uint8_t>((1u << ElemW) - 1u);
+  uint8_t* ptr;
+  uint32_t bit;
+  NEO_GPU_HD NEO_GPU_INLINE uint8_t read() const noexcept {
+    return static_cast<uint8_t>(((*ptr) >> bit) & VAL_MASK);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE operator uint8_t() const noexcept { return read(); }
+  NEO_GPU_HD NEO_GPU_INLINE WarpSubByteSlot& operator=(uint8_t v) noexcept {
+    uint8_t clear_m = static_cast<uint8_t>(~(uint32_t(VAL_MASK) << bit));
+    uint8_t ins = static_cast<uint8_t>((v & VAL_MASK) << bit);
+    *ptr = static_cast<uint8_t>((*ptr & clear_m) | ins);
+    return *this;
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpSubByteSlot& operator=(const WarpSubByteSlot& o) noexcept {
+    return (*this = o.read());
+  }
+};
+
+template <uint32_t ElemW, size_t N, uint32_t WARP = NEO_GPU_WARP_SIZE, WarpArrMode Mode = warp_arr_mode<ElemW, N>()>
 struct WarpArr;
 
 template <uint32_t ElemW, size_t N, uint32_t WARP>
@@ -2571,9 +2915,10 @@ struct WarpArrViewScalar {
 };
 
 template <uint32_t ElemW, size_t N, uint32_t WARP>
-struct WarpArr<ElemW, N, WARP, true> {
+struct WarpArr<ElemW, N, WARP, WarpArrMode::Scalar> {
   using T = storage_t<ElemW>;
   alignas(WarpScalar<T, WARP>::ALIGN) T data[N][WARP];
+  NEO_GPU_HD NEO_GPU_INLINE T& slot_at(size_t i, uint32_t lane) noexcept { return data[i][lane]; }
   NEO_GPU_HD NEO_GPU_INLINE WarpArrViewScalar<ElemW, N, WARP> view(uint32_t lane) noexcept { return {data, lane}; }
   NEO_GPU_HD NEO_GPU_INLINE WarpArrViewScalar<ElemW, N, WARP> view(uint32_t lane) const noexcept {
     return {const_cast<T(*)[WARP]>(data), lane};
@@ -2595,107 +2940,264 @@ struct WarpArr<ElemW, N, WARP, true> {
 };
 
 template <uint32_t ElemW, size_t N, uint32_t WARP>
-struct WarpArrViewWide {
-  using T = storage_t<ElemW>;
-  static constexpr size_t N32 = (ElemW + 31) / 32;
-  uint32_t (*data)[N32][WARP];
+struct WarpArrViewSubByte {
+  using T = uint8_t;
+  static constexpr uint32_t PER_BYTE = WarpSubByteSlot<ElemW, WARP>::PER_BYTE;
+  static constexpr uint32_t SLOT_BITS = WarpSubByteSlot<ElemW, WARP>::SLOT_BITS;
+  static constexpr uint32_t GROUP_SHIFT = (PER_BYTE == 8u) ? 3u : ((PER_BYTE == 4u) ? 2u : 1u);
+  static constexpr size_t GROUP_MASK = PER_BYTE - 1u;
+  static constexpr size_t GROUPS = (N + PER_BYTE - 1u) / PER_BYTE;
+  static constexpr uint8_t VAL_MASK = WarpSubByteSlot<ElemW, WARP>::VAL_MASK;
+  uint8_t (*data)[WARP];
   uint32_t lane;
-  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot<ElemW, WARP> operator[](size_t i) noexcept {
-    return WarpWideSlot<ElemW, WARP>(data[i], lane);
+  NEO_GPU_HD NEO_GPU_INLINE WarpSubByteSlot<ElemW, WARP> operator[](size_t i) noexcept {
+    return WarpSubByteSlot<ElemW, WARP>{&data[i >> GROUP_SHIFT][lane], static_cast<uint32_t>(i & GROUP_MASK) * SLOT_BITS};
   }
-  NEO_GPU_HD NEO_GPU_INLINE T operator[](size_t i) const noexcept {
-    return load_wide_lane<ElemW, WARP>(data[i], lane);
+  NEO_GPU_HD NEO_GPU_INLINE uint8_t operator[](size_t i) const noexcept {
+    return static_cast<uint8_t>((data[i >> GROUP_SHIFT][lane] >> (static_cast<uint32_t>(i & GROUP_MASK) * SLOT_BITS)) & VAL_MASK);
   }
-  NEO_GPU_HD NEO_GPU_INLINE void fill(const T& v) noexcept {
-    for (size_t i = 0; i < N; ++i) store_wide_lane<ElemW, WARP>(data[i], lane, v);
+  NEO_GPU_HD NEO_GPU_INLINE void fill(uint8_t v) noexcept {
+    uint8_t p = static_cast<uint8_t>(v & VAL_MASK);
+    if constexpr (PER_BYTE == 8u) p = p ? 0xFFu : 0x00u;
+    else if constexpr (PER_BYTE == 4u) p = static_cast<uint8_t>(p * 0x55u);
+    else p = static_cast<uint8_t>(p | (p << 4));
+    for (size_t g = 0; g < GROUPS; ++g) data[g][lane] = p;
   }
-  NEO_GPU_HD NEO_GPU_INLINE operator std::array<T, N>() const noexcept {
-    std::array<T, N> r{};
-    for (size_t i = 0; i < N; ++i) r[i] = load_wide_lane<ElemW, WARP>(data[i], lane);
+  NEO_GPU_HD NEO_GPU_INLINE operator std::array<uint8_t, N>() const noexcept {
+    std::array<uint8_t, N> r{};
+    for (size_t g = 0; g < GROUPS; ++g) {
+      uint8_t b = data[g][lane];
+      size_t base = g * PER_BYTE;
+      for (size_t k = 0; k < PER_BYTE && base + k < N; ++k) {
+        r[base + k] = static_cast<uint8_t>((b >> (static_cast<uint32_t>(k) * SLOT_BITS)) & VAL_MASK);
+      }
+    }
     return r;
   }
-  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide& operator=(const std::array<T, N>& a) noexcept {
-    for (size_t i = 0; i < N; ++i) store_wide_lane<ElemW, WARP>(data[i], lane, a[i]);
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewSubByte& operator=(const std::array<uint8_t, N>& a) noexcept {
+    for (size_t g = 0; g < GROUPS; ++g) {
+      uint8_t b = 0u;
+      size_t base = g * PER_BYTE;
+      for (size_t k = 0; k < PER_BYTE && base + k < N; ++k) {
+        b |= static_cast<uint8_t>((a[base + k] & VAL_MASK) << (static_cast<uint32_t>(k) * SLOT_BITS));
+      }
+      data[g][lane] = b;
+    }
     return *this;
   }
 };
 
 template <uint32_t ElemW, size_t N, uint32_t WARP>
-struct WarpArr<ElemW, N, WARP, false> {
+struct WarpArr<ElemW, N, WARP, WarpArrMode::SubByte> {
+  using T = uint8_t;
+  static constexpr uint32_t PER_BYTE = WarpSubByteSlot<ElemW, WARP>::PER_BYTE;
+  static constexpr uint32_t SLOT_BITS = WarpSubByteSlot<ElemW, WARP>::SLOT_BITS;
+  static constexpr uint32_t GROUP_SHIFT = WarpArrViewSubByte<ElemW, N, WARP>::GROUP_SHIFT;
+  static constexpr size_t GROUP_MASK = WarpArrViewSubByte<ElemW, N, WARP>::GROUP_MASK;
+  static constexpr size_t GROUPS = WarpArrViewSubByte<ElemW, N, WARP>::GROUPS;
+  static constexpr uint8_t VAL_MASK = WarpSubByteSlot<ElemW, WARP>::VAL_MASK;
+  alignas(WarpScalar<uint8_t, WARP>::ALIGN) uint8_t data[GROUPS][WARP];
+  NEO_GPU_HD NEO_GPU_INLINE WarpSubByteSlot<ElemW, WARP> slot_at(size_t i, uint32_t lane) noexcept {
+    return WarpSubByteSlot<ElemW, WARP>{&data[i >> GROUP_SHIFT][lane], static_cast<uint32_t>(i & GROUP_MASK) * SLOT_BITS};
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewSubByte<ElemW, N, WARP> view(uint32_t lane) noexcept { return {data, lane}; }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewSubByte<ElemW, N, WARP> view(uint32_t lane) const noexcept {
+    return {const_cast<uint8_t(*)[WARP]>(data), lane};
+  }
+  NEO_GPU_HD NEO_GPU_INLINE uint8_t at_val(size_t i, uint32_t lane) const noexcept {
+    return static_cast<uint8_t>((data[i >> GROUP_SHIFT][lane] >> (static_cast<uint32_t>(i & GROUP_MASK) * SLOT_BITS)) & VAL_MASK);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void set_val(size_t i, uint32_t lane, uint8_t v) noexcept {
+    slot_at(i, lane) = v;
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void fill_lane(uint32_t lane, uint8_t v) noexcept {
+    uint8_t p = static_cast<uint8_t>(v & VAL_MASK);
+    if constexpr (PER_BYTE == 8u) p = p ? 0xFFu : 0x00u;
+    else if constexpr (PER_BYTE == 4u) p = static_cast<uint8_t>(p * 0x55u);
+    else p = static_cast<uint8_t>(p | (p << 4));
+#if defined(__clang__)
+    if constexpr (GROUPS > 4) {
+#pragma clang loop unroll(disable)
+      for (size_t g = 0; g < GROUPS; ++g) data[g][lane] = p;
+    } else {
+      for (size_t g = 0; g < GROUPS; ++g) data[g][lane] = p;
+    }
+#else
+    for (size_t g = 0; g < GROUPS; ++g) data[g][lane] = p;
+#endif
+  }
+};
+
+template <uint32_t ElemW, size_t N, uint32_t WARP, typename TailT = NoTail>
+struct WarpArrViewWide {
+  using T = storage_t<ElemW>;
+  static constexpr bool HAS_TAIL = !std::is_same_v<TailT, NoTail>;
+  static constexpr size_t N32 = (ElemW + 31) / 32;
+  static constexpr size_t FULL32 = (HAS_TAIL && N32 > 0) ? (N32 - 1) : N32;
+  uint32_t (*data)[FULL32][WARP];
+  TailT (*tail)[WARP];
+  uint32_t lane;
+  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot<ElemW, WARP, TailT> operator[](size_t i) noexcept {
+    if constexpr (HAS_TAIL) return WarpWideSlot<ElemW, WARP, TailT>(data[i], tail[i], lane);
+    else return WarpWideSlot<ElemW, WARP, NoTail>(data[i], lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE T operator[](size_t i) const noexcept {
+    const TailT* tp = HAS_TAIL ? tail[i] : nullptr;
+    return load_wide_lane_tail<ElemW, WARP, TailT>(data[i], tp, lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void fill(const T& v) noexcept {
+    for (size_t i = 0; i < N; ++i) {
+      TailT* tp = HAS_TAIL ? tail[i] : nullptr;
+      store_wide_lane_tail<ElemW, WARP, TailT>(data[i], tp, lane, v);
+    }
+  }
+  NEO_GPU_HD NEO_GPU_INLINE operator std::array<T, N>() const noexcept {
+    std::array<T, N> r{};
+    for (size_t i = 0; i < N; ++i) {
+      const TailT* tp = HAS_TAIL ? tail[i] : nullptr;
+      r[i] = load_wide_lane_tail<ElemW, WARP, TailT>(data[i], tp, lane);
+    }
+    return r;
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide& operator=(const std::array<T, N>& a) noexcept {
+    for (size_t i = 0; i < N; ++i) {
+      TailT* tp = HAS_TAIL ? tail[i] : nullptr;
+      store_wide_lane_tail<ElemW, WARP, TailT>(data[i], tp, lane, a[i]);
+    }
+    return *this;
+  }
+};
+
+template <uint32_t ElemW, size_t N, uint32_t WARP>
+struct WarpArr<ElemW, N, WARP, WarpArrMode::WideFlat> {
   using T = storage_t<ElemW>;
   static constexpr size_t N32 = (ElemW + 31) / 32;
   alignas(WarpScalar<uint32_t, WARP>::ALIGN) uint32_t data[N][N32][WARP];
-  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide<ElemW, N, WARP> view(uint32_t lane) noexcept { return {data, lane}; }
-  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide<ElemW, N, WARP> view(uint32_t lane) const noexcept {
-    return {const_cast<uint32_t(*)[N32][WARP]>(data), lane};
+  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot<ElemW, WARP, NoTail> slot_at(size_t i, uint32_t lane) noexcept {
+    return WarpWideSlot<ElemW, WARP, NoTail>(data[i], lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide<ElemW, N, WARP, NoTail> view(uint32_t lane) noexcept {
+    return {data, nullptr, lane};
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide<ElemW, N, WARP, NoTail> view(uint32_t lane) const noexcept {
+    return {const_cast<uint32_t(*)[N32][WARP]>(data), nullptr, lane};
   }
   NEO_GPU_HD NEO_GPU_INLINE T at_val(size_t i, uint32_t lane) const noexcept {
-    return load_wide_lane<ElemW, WARP>(data[i], lane);
+    return load_wide_lane_tail<ElemW, WARP, NoTail>(data[i], nullptr, lane);
   }
   NEO_GPU_HD NEO_GPU_INLINE void set_val(size_t i, uint32_t lane, const T& v) noexcept {
-    store_wide_lane<ElemW, WARP>(data[i], lane, v);
+    store_wide_lane_tail<ElemW, WARP, NoTail>(data[i], nullptr, lane, v);
   }
   NEO_GPU_HD NEO_GPU_INLINE void fill_lane(uint32_t lane, const T& v) noexcept {
 #if defined(__clang__)
     if constexpr (N > 4) {
 #pragma clang loop unroll(disable)
-      for (size_t i = 0; i < N; ++i) store_wide_lane<ElemW, WARP>(data[i], lane, v);
+      for (size_t i = 0; i < N; ++i) store_wide_lane_tail<ElemW, WARP, NoTail>(data[i], nullptr, lane, v);
     } else {
-      for (size_t i = 0; i < N; ++i) store_wide_lane<ElemW, WARP>(data[i], lane, v);
+      for (size_t i = 0; i < N; ++i) store_wide_lane_tail<ElemW, WARP, NoTail>(data[i], nullptr, lane, v);
     }
 #else
-    for (size_t i = 0; i < N; ++i) store_wide_lane<ElemW, WARP>(data[i], lane, v);
+    for (size_t i = 0; i < N; ++i) store_wide_lane_tail<ElemW, WARP, NoTail>(data[i], nullptr, lane, v);
 #endif
   }
 };
 
-template <uint32_t W, size_t DEPTH, size_t READS, bool SYNC, uint32_t WARP = NEO_GPU_WARP_SIZE>
-struct WarpMem {
+template <uint32_t ElemW, size_t N, uint32_t WARP>
+struct WarpArr<ElemW, N, WARP, WarpArrMode::WideTail> {
+  using T = storage_t<ElemW>;
+  using TailT = wide_tail_t<ElemW>;
+  static constexpr size_t FULL32 = ElemW / 32u;
+  alignas(WarpScalar<uint32_t, WARP>::ALIGN) uint32_t data[N][FULL32][WARP];
+  alignas(WarpScalar<TailT, WARP>::ALIGN) TailT tail[N][WARP];
+  NEO_GPU_HD NEO_GPU_INLINE WarpWideSlot<ElemW, WARP, TailT> slot_at(size_t i, uint32_t lane) noexcept {
+    return WarpWideSlot<ElemW, WARP, TailT>(data[i], tail[i], lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide<ElemW, N, WARP, TailT> view(uint32_t lane) noexcept {
+    return {data, tail, lane};
+  }
+  NEO_GPU_HD NEO_GPU_INLINE WarpArrViewWide<ElemW, N, WARP, TailT> view(uint32_t lane) const noexcept {
+    return {const_cast<uint32_t(*)[FULL32][WARP]>(data), const_cast<TailT(*)[WARP]>(tail), lane};
+  }
+  NEO_GPU_HD NEO_GPU_INLINE T at_val(size_t i, uint32_t lane) const noexcept {
+    return load_wide_lane_tail<ElemW, WARP, TailT>(data[i], tail[i], lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void set_val(size_t i, uint32_t lane, const T& v) noexcept {
+    store_wide_lane_tail<ElemW, WARP, TailT>(data[i], tail[i], lane, v);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE void fill_lane(uint32_t lane, const T& v) noexcept {
+#if defined(__clang__)
+    if constexpr (N > 4) {
+#pragma clang loop unroll(disable)
+      for (size_t i = 0; i < N; ++i) store_wide_lane_tail<ElemW, WARP, TailT>(data[i], tail[i], lane, v);
+    } else {
+      for (size_t i = 0; i < N; ++i) store_wide_lane_tail<ElemW, WARP, TailT>(data[i], tail[i], lane, v);
+    }
+#else
+    for (size_t i = 0; i < N; ++i) store_wide_lane_tail<ElemW, WARP, TailT>(data[i], tail[i], lane, v);
+#endif
+  }
+};
+
+template <uint32_t W, size_t DEPTH, size_t READS, bool SYNC, uint32_t WARP = NEO_GPU_WARP_SIZE, bool HasQ = (SYNC && READS > 0)>
+struct WarpMem;
+
+template <uint32_t W, size_t DEPTH, size_t READS, bool SYNC, uint32_t WARP>
+struct WarpMem<W, DEPTH, READS, SYNC, WARP, true> {
   WarpArr<W, DEPTH, WARP> words;
-  WarpArr<W, (SYNC && READS > 0) ? READS : 1, WARP> q;
+  WarpArr<W, READS, WARP> q;
 
   NEO_GPU_HD NEO_GPU_INLINE decltype(auto) words_at(size_t idx, uint32_t lane) noexcept {
-    if constexpr (W <= 64) return words.data[idx][lane];
-    else return WarpWideSlot<W, WARP>(words.data[idx], lane);
+    return words.slot_at(idx, lane);
   }
   NEO_GPU_HD NEO_GPU_INLINE storage_t<W> words_read(size_t idx, uint32_t lane) const noexcept {
     return words.at_val(idx, lane);
   }
   NEO_GPU_HD NEO_GPU_INLINE decltype(auto) q_at(size_t port, uint32_t lane) noexcept {
-    if constexpr (W <= 64) return q.data[port][lane];
-    else return WarpWideSlot<W, WARP>(q.data[port], lane);
+    return q.slot_at(port, lane);
   }
   NEO_GPU_HD NEO_GPU_INLINE storage_t<W> q_read(size_t port, uint32_t lane) const noexcept {
     return q.at_val(port, lane);
   }
 };
 
-template <uint32_t SrcW, uint32_t WARP>
+template <uint32_t W, size_t DEPTH, size_t READS, bool SYNC, uint32_t WARP>
+struct WarpMem<W, DEPTH, READS, SYNC, WARP, false> {
+  WarpArr<W, DEPTH, WARP> words;
+
+  NEO_GPU_HD NEO_GPU_INLINE decltype(auto) words_at(size_t idx, uint32_t lane) noexcept {
+    return words.slot_at(idx, lane);
+  }
+  NEO_GPU_HD NEO_GPU_INLINE storage_t<W> words_read(size_t idx, uint32_t lane) const noexcept {
+    return words.at_val(idx, lane);
+  }
+};
+
+template <uint32_t SrcW, uint32_t WARP, typename TailT>
 NEO_GPU_HD NEO_GPU_INLINE uint32_t read_warp_u32_bits_at(
-    const uint32_t (*w)[WARP], uint32_t lane, uint32_t lo) noexcept {
+    const WarpWideSlot<SrcW, WARP, TailT>& a, uint32_t lo) noexcept {
   constexpr size_t N32 = (SrcW + 31) / 32;
   uint32_t ws = lo >> 5;
   uint32_t bs = lo & 31u;
-  uint32_t v = (ws < N32) ? (w[ws][lane] >> bs) : 0u;
-  if (bs != 0u && ws + 1u < N32) v |= w[ws + 1u][lane] << (32u - bs);
+  uint32_t v = (ws < N32) ? (a.load_limb(ws) >> bs) : 0u;
+  if (bs != 0u && ws + 1u < N32) v |= a.load_limb(ws + 1u) << (32u - bs);
   return v;
 }
 
-template <uint32_t SrcW, uint32_t WARP>
+template <uint32_t SrcW, uint32_t WARP, typename TailT>
 NEO_GPU_HD NEO_GPU_INLINE uint64_t read_warp_u64_bits_at(
-    const uint32_t (*w)[WARP], uint32_t lane, uint32_t lo) noexcept {
+    const WarpWideSlot<SrcW, WARP, TailT>& a, uint32_t lo) noexcept {
   constexpr size_t N32 = (SrcW + 31) / 32;
   uint32_t ws = lo >> 5;
   uint32_t bs = lo & 31u;
-  uint64_t v = (ws < N32) ? (static_cast<uint64_t>(w[ws][lane]) >> bs) : 0ULL;
-  if (ws + 1u < N32) v |= static_cast<uint64_t>(w[ws + 1u][lane]) << (32u - bs);
-  if (bs != 0u && ws + 2u < N32) v |= static_cast<uint64_t>(w[ws + 2u][lane]) << (64u - bs);
+  uint64_t v = (ws < N32) ? (static_cast<uint64_t>(a.load_limb(ws)) >> bs) : 0ULL;
+  if (ws + 1u < N32) v |= static_cast<uint64_t>(a.load_limb(ws + 1u)) << (32u - bs);
+  if (bs != 0u && ws + 2u < N32) v |= static_cast<uint64_t>(a.load_limb(ws + 2u)) << (64u - bs);
   return v;
 }
 
-template <uint32_t DstW, uint32_t WARP>
+template <uint32_t DstW, uint32_t WARP, typename TailT>
 NEO_GPU_HD NEO_GPU_INLINE void set_warp_u32_bits_at(
-    uint32_t (*w)[WARP], uint32_t lane, uint32_t bit, uint32_t v, uint32_t width) noexcept {
+    WarpWideSlot<DstW, WARP, TailT>& dst, uint32_t bit, uint32_t v, uint32_t width) noexcept {
   constexpr size_t N32 = (DstW + 31) / 32;
   uint32_t wi = bit >> 5;
   uint32_t bo = bit & 31u;
@@ -2703,50 +3205,50 @@ NEO_GPU_HD NEO_GPU_INLINE void set_warp_u32_bits_at(
   v &= m;
   if (bo == 0u) {
     if (width == 32u) {
-      if (wi < N32) w[wi][lane] = v;
+      if (wi < N32) dst.store_limb(wi, v);
     } else if (wi < N32) {
-      w[wi][lane] = (w[wi][lane] & ~m) | v;
+      dst.store_limb(wi, (dst.load_limb(wi) & ~m) | v);
     }
   } else if (bo + width <= 32u) {
     if (wi < N32) {
-      w[wi][lane] = (w[wi][lane] & ~(m << bo)) | (v << bo);
+      dst.store_limb(wi, (dst.load_limb(wi) & ~(m << bo)) | (v << bo));
     }
   } else {
     uint32_t m0 = ~uint32_t(0) << bo;
     uint32_t rem = bo + width - 32u;
     uint32_t hi_mask = (rem == 32u) ? ~uint32_t(0) : ((uint32_t(1) << rem) - 1u);
-    if (wi < N32) w[wi][lane] = (w[wi][lane] & ~m0) | (v << bo);
-    if (wi + 1u < N32) w[wi + 1u][lane] = (w[wi + 1u][lane] & ~hi_mask) | (v >> (32u - bo));
+    if (wi < N32) dst.store_limb(wi, (dst.load_limb(wi) & ~m0) | (v << bo));
+    if (wi + 1u < N32) dst.store_limb(wi + 1u, (dst.load_limb(wi + 1u) & ~hi_mask) | (v >> (32u - bo)));
   }
 }
 
-template <uint32_t SrcW, uint32_t Hi, uint32_t Lo, uint32_t WARP>
-NEO_GPU_HD NEO_GPU_INLINE storage_t<Hi - Lo + 1> slice(WarpWideSlot<SrcW, WARP> a) noexcept {
+template <uint32_t SrcW, uint32_t Hi, uint32_t Lo, uint32_t WARP, typename TailT>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<Hi - Lo + 1> slice(WarpWideSlot<SrcW, WARP, TailT> a) noexcept {
   constexpr uint32_t OutW = Hi - Lo + 1;
   constexpr size_t N32 = (SrcW + 31) / 32;
   if constexpr (OutW <= 32) {
     constexpr size_t ws = Lo / 32;
     constexpr uint32_t bs = Lo % 32;
-    uint32_t w0 = (ws < N32) ? (a.w[ws][a.lane] >> bs) : 0u;
+    uint32_t w0 = (ws < N32) ? (a.load_limb(ws) >> bs) : 0u;
     if constexpr (bs + OutW > 32 && ws + 1 < N32) {
-      w0 |= a.w[ws + 1][a.lane] << (32 - bs);
+      w0 |= a.load_limb(ws + 1) << (32 - bs);
     }
     return mask<OutW>(static_cast<storage_t<OutW>>(w0));
   } else if constexpr (OutW <= 64) {
-    return mask<OutW>(static_cast<storage_t<OutW>>(read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, Lo)));
+    return mask<OutW>(static_cast<storage_t<OutW>>(read_warp_u64_bits_at<SrcW, WARP, TailT>(a, Lo)));
   } else if constexpr (OutW <= 128) {
-    uint64_t w0 = read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, Lo);
-    uint64_t w1 = read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, Lo + 64u);
+    uint64_t w0 = read_warp_u64_bits_at<SrcW, WARP, TailT>(a, Lo);
+    uint64_t w1 = read_warp_u64_bits_at<SrcW, WARP, TailT>(a, Lo + 64u);
     return mask<OutW>(make_u128(w1, w0));
   } else {
     BitVec<OutW> r{};
     if constexpr (LIMB_BITS == 32) {
       for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
-        r.w[i] = read_warp_u32_bits_at<SrcW, WARP>(a.w, a.lane, Lo + static_cast<uint32_t>(i * 32u));
+        r.w[i] = read_warp_u32_bits_at<SrcW, WARP, TailT>(a, Lo + static_cast<uint32_t>(i * 32u));
       }
     } else {
       for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
-        r.w[i] = read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, Lo + static_cast<uint32_t>(i * 64u));
+        r.w[i] = read_warp_u64_bits_at<SrcW, WARP, TailT>(a, Lo + static_cast<uint32_t>(i * 64u));
       }
     }
     r.mask_top();
@@ -2754,25 +3256,25 @@ NEO_GPU_HD NEO_GPU_INLINE storage_t<Hi - Lo + 1> slice(WarpWideSlot<SrcW, WARP> 
   }
 }
 
-template <uint32_t SrcW, uint32_t OutW, uint32_t WARP>
-NEO_GPU_HD NEO_GPU_INLINE storage_t<OutW> runtime_slice(WarpWideSlot<SrcW, WARP> a, uint32_t lo) noexcept {
+template <uint32_t SrcW, uint32_t OutW, uint32_t WARP, typename TailT>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<OutW> runtime_slice(WarpWideSlot<SrcW, WARP, TailT> a, uint32_t lo) noexcept {
   if constexpr (OutW <= 32) {
-    return mask<OutW>(static_cast<storage_t<OutW>>(read_warp_u32_bits_at<SrcW, WARP>(a.w, a.lane, lo)));
+    return mask<OutW>(static_cast<storage_t<OutW>>(read_warp_u32_bits_at<SrcW, WARP, TailT>(a, lo)));
   } else if constexpr (OutW <= 64) {
-    return mask<OutW>(static_cast<storage_t<OutW>>(read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, lo)));
+    return mask<OutW>(static_cast<storage_t<OutW>>(read_warp_u64_bits_at<SrcW, WARP, TailT>(a, lo)));
   } else if constexpr (OutW <= 128) {
-    uint64_t w0 = read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, lo);
-    uint64_t w1 = read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, lo + 64u);
+    uint64_t w0 = read_warp_u64_bits_at<SrcW, WARP, TailT>(a, lo);
+    uint64_t w1 = read_warp_u64_bits_at<SrcW, WARP, TailT>(a, lo + 64u);
     return mask<OutW>(make_u128(w1, w0));
   } else {
     BitVec<OutW> r{};
     if constexpr (LIMB_BITS == 32) {
       for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
-        r.w[i] = read_warp_u32_bits_at<SrcW, WARP>(a.w, a.lane, lo + static_cast<uint32_t>(i * 32u));
+        r.w[i] = read_warp_u32_bits_at<SrcW, WARP, TailT>(a, lo + static_cast<uint32_t>(i * 32u));
       }
     } else {
       for (size_t i = 0; i < BitVec<OutW>::NW; ++i) {
-        r.w[i] = read_warp_u64_bits_at<SrcW, WARP>(a.w, a.lane, lo + static_cast<uint32_t>(i * 64u));
+        r.w[i] = read_warp_u64_bits_at<SrcW, WARP, TailT>(a, lo + static_cast<uint32_t>(i * 64u));
       }
     }
     r.mask_top();
@@ -2780,8 +3282,8 @@ NEO_GPU_HD NEO_GPU_INLINE storage_t<OutW> runtime_slice(WarpWideSlot<SrcW, WARP>
   }
 }
 
-template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N, bool DefaultZero, bool ExactPow2 = false, uint32_t WARP = NEO_GPU_WARP_SIZE>
-NEO_GPU_HD NEO_GPU_INLINE storage_t<ElemW> select_strided(WarpWideSlot<W, WARP> base, uint64_t idx) noexcept {
+template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N, bool DefaultZero, bool ExactPow2 = false, uint32_t WARP = NEO_GPU_WARP_SIZE, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<ElemW> select_strided(WarpWideSlot<W, WARP, TailT> base, uint64_t idx) noexcept {
   if constexpr (!ExactPow2) {
     if (idx >= N) {
       if constexpr (DefaultZero) return storage_t<ElemW>{};
@@ -2790,135 +3292,154 @@ NEO_GPU_HD NEO_GPU_INLINE storage_t<ElemW> select_strided(WarpWideSlot<W, WARP> 
   }
   if constexpr (ElemW == 32 && Stride == 32 && (BaseLo % 32 == 0)) {
     uint32_t slot = (BaseLo / 32) + static_cast<uint32_t>(idx);
-    return base.w[slot][base.lane];
+    return base.load_limb(slot);
   } else if constexpr (ElemW == 64 && Stride == 64 && (BaseLo % 64 == 0)) {
     uint32_t slot0 = (BaseLo / 32) + static_cast<uint32_t>(idx) * 2u;
-    uint64_t lo = static_cast<uint64_t>(base.w[slot0][base.lane]);
-    uint64_t hi = static_cast<uint64_t>(base.w[slot0 + 1u][base.lane]);
+    uint64_t lo = static_cast<uint64_t>(base.load_limb(slot0));
+    uint64_t hi = static_cast<uint64_t>(base.load_limb(slot0 + 1u));
     return lo | (hi << 32);
+  } else if constexpr (N <= 8) {
+    switch (static_cast<uint32_t>(idx)) {
+      case 0: if constexpr (0u < N) return slice<W, BaseLo + ElemW - 1u, BaseLo>(base); break;
+      case 1: if constexpr (1u < N) return slice<W, BaseLo + Stride + ElemW - 1u, BaseLo + Stride>(base); break;
+      case 2: if constexpr (2u < N) return slice<W, BaseLo + 2u * Stride + ElemW - 1u, BaseLo + 2u * Stride>(base); break;
+      case 3: if constexpr (3u < N) return slice<W, BaseLo + 3u * Stride + ElemW - 1u, BaseLo + 3u * Stride>(base); break;
+      case 4: if constexpr (4u < N) return slice<W, BaseLo + 4u * Stride + ElemW - 1u, BaseLo + 4u * Stride>(base); break;
+      case 5: if constexpr (5u < N) return slice<W, BaseLo + 5u * Stride + ElemW - 1u, BaseLo + 5u * Stride>(base); break;
+      case 6: if constexpr (6u < N) return slice<W, BaseLo + 6u * Stride + ElemW - 1u, BaseLo + 6u * Stride>(base); break;
+      case 7: if constexpr (7u < N) return slice<W, BaseLo + 7u * Stride + ElemW - 1u, BaseLo + 7u * Stride>(base); break;
+      default: break;
+    }
+    if constexpr (DefaultZero) return storage_t<ElemW>{};
+    else {
+      constexpr uint32_t LAST = (N > 0u) ? (N - 1u) : 0u;
+      return slice<W, BaseLo + LAST * Stride + ElemW - 1u, BaseLo + LAST * Stride>(base);
+    }
   } else {
     uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
-    return runtime_slice<W, ElemW, WARP>(base, bit);
+    return runtime_slice<W, ElemW, WARP, TailT>(base, bit);
   }
 }
 
-template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N, bool GuaranteedOneHot, uint32_t WARP = NEO_GPU_WARP_SIZE>
-NEO_GPU_HD NEO_GPU_INLINE storage_t<ElemW> select_onehot_strided(WarpWideSlot<W, WARP> base, uint64_t m) noexcept {
+template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t N, bool GuaranteedOneHot, uint32_t WARP = NEO_GPU_WARP_SIZE, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<ElemW> select_onehot_strided(WarpWideSlot<W, WARP, TailT> base, uint64_t m) noexcept {
   if constexpr (GuaranteedOneHot) {
     if (m == 0) return storage_t<ElemW>{};
     uint32_t idx = static_cast<uint32_t>(std::countr_zero(m));
-    return select_strided<W, BaseLo, Stride, ElemW, N, true, false, WARP>(base, idx);
+    return select_strided<W, BaseLo, Stride, ElemW, N, true, false, WARP, TailT>(base, idx);
   } else {
     if (__builtin_expect((m & (m - 1)) == 0, 1)) {
       if (m == 0) return storage_t<ElemW>{};
       uint32_t idx = static_cast<uint32_t>(std::countr_zero(m));
-      return select_strided<W, BaseLo, Stride, ElemW, N, true, false, WARP>(base, idx);
+      return select_strided<W, BaseLo, Stride, ElemW, N, true, false, WARP, TailT>(base, idx);
     }
     storage_t<ElemW> acc{};
     while (m) {
       uint32_t idx = static_cast<uint32_t>(std::countr_zero(m));
       m &= m - 1;
-      acc = neo_sim::bit_or<ElemW>(acc, select_strided<W, BaseLo, Stride, ElemW, N, true, false, WARP>(base, idx));
+      acc = neo_sim::bit_or<ElemW>(acc, select_strided<W, BaseLo, Stride, ElemW, N, true, false, WARP, TailT>(base, idx));
     }
     return acc;
   }
 }
 
-template <uint32_t W, uint32_t Lo, uint32_t ValW, uint32_t WARP>
-NEO_GPU_HD NEO_GPU_INLINE void set_slice_in_place(WarpWideSlot<W, WARP> dst, param_t<ValW> val) noexcept {
+template <uint32_t W, uint32_t Lo, uint32_t ValW, uint32_t WARP, typename TailT>
+NEO_GPU_HD NEO_GPU_INLINE void set_slice_in_place(WarpWideSlot<W, WARP, TailT> dst, param_t<ValW> val) noexcept {
   if constexpr (Lo == 0 && ValW == W) {
     dst = static_cast<storage_t<W>>(val);
-  } else if constexpr (ValW <= 32) {
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, Lo, static_cast<uint32_t>(val), ValW);
-  } else if constexpr (ValW <= 64) {
-    uint64_t v64 = static_cast<uint64_t>(val);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, Lo, static_cast<uint32_t>(v64), 32u);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, Lo + 32u, static_cast<uint32_t>(v64 >> 32), ValW - 32u);
-  } else if constexpr (ValW <= 128) {
-    set_slice_in_place<W, Lo, 64u, WARP>(dst, static_cast<uint64_t>(val));
-    set_slice_in_place<W, Lo + 64u, ValW - 64u, WARP>(dst, static_cast<storage_t<ValW - 64u>>(val >> 64));
   } else {
-    if constexpr (LIMB_BITS == 32) {
-      constexpr size_t full = ValW / 32u;
-      constexpr uint32_t rem = ValW % 32u;
-      constexpr size_t ws = Lo / 32u;
-      constexpr uint32_t bs = Lo % 32u;
-      constexpr size_t N32 = (W + 31) / 32;
-      for (size_t i = 0; i < full; ++i) {
-        uint32_t v = val.w[i];
-        if constexpr (bs == 0u) {
-          if (ws + i < N32) dst.w[ws + i][dst.lane] = v;
-        } else {
-          constexpr uint32_t m0 = ~uint32_t(0) << bs;
-          if (ws + i < N32) dst.w[ws + i][dst.lane] = (dst.w[ws + i][dst.lane] & ~m0) | (v << bs);
-          if (ws + i + 1 < N32) dst.w[ws + i + 1][dst.lane] = (dst.w[ws + i + 1][dst.lane] & m0) | (v >> (32u - bs));
-        }
-      }
-      if constexpr (rem != 0u) {
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, Lo + static_cast<uint32_t>(full * 32u), val.w[full], rem);
-      }
+    if constexpr (ValW <= 32) {
+      set_warp_u32_bits_at<W, WARP, TailT>(dst, Lo, static_cast<uint32_t>(val), ValW);
+    } else if constexpr (ValW <= 64) {
+      uint64_t v64 = static_cast<uint64_t>(val);
+      set_warp_u32_bits_at<W, WARP, TailT>(dst, Lo, static_cast<uint32_t>(v64), 32u);
+      set_warp_u32_bits_at<W, WARP, TailT>(dst, Lo + 32u, static_cast<uint32_t>(v64 >> 32), ValW - 32u);
+    } else if constexpr (ValW <= 128) {
+      set_slice_in_place<W, Lo, 64u, WARP, TailT>(dst, static_cast<uint64_t>(val));
+      set_slice_in_place<W, Lo + 64u, ValW - 64u, WARP, TailT>(dst, static_cast<storage_t<ValW - 64u>>(val >> 64));
     } else {
-      constexpr size_t full = ValW / 64u;
-      constexpr uint32_t rem = ValW % 64u;
-      for (size_t i = 0; i < full; ++i) {
-        set_slice_in_place<W, Lo + static_cast<uint32_t>(i * 64u), 64u, WARP>(dst, val.w[i]);
-      }
-      if constexpr (rem != 0u) {
-        uint64_t v = val.w[full];
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, Lo + static_cast<uint32_t>(full * 64u), static_cast<uint32_t>(v), (rem <= 32u) ? rem : 32u);
-        if constexpr (rem > 32u) {
-          set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, Lo + static_cast<uint32_t>(full * 64u) + 32u, static_cast<uint32_t>(v >> 32), rem - 32u);
+      if constexpr (LIMB_BITS == 32) {
+        constexpr size_t full = ValW / 32u;
+        constexpr uint32_t rem = ValW % 32u;
+        constexpr size_t ws = Lo / 32u;
+        constexpr uint32_t bs = Lo % 32u;
+        constexpr size_t N32 = (W + 31) / 32;
+        for (size_t i = 0; i < full; ++i) {
+          uint32_t v = val.w[i];
+          if constexpr (bs == 0u) {
+            if (ws + i < N32) dst.store_limb(ws + i, v);
+          } else {
+            constexpr uint32_t m0 = ~uint32_t(0) << bs;
+            if (ws + i < N32) dst.store_limb(ws + i, (dst.load_limb(ws + i) & ~m0) | (v << bs));
+            if (ws + i + 1 < N32) dst.store_limb(ws + i + 1, (dst.load_limb(ws + i + 1) & m0) | (v >> (32u - bs)));
+          }
+        }
+        if constexpr (rem != 0u) {
+          set_warp_u32_bits_at<W, WARP, TailT>(dst, Lo + static_cast<uint32_t>(full * 32u), val.w[full], rem);
+        }
+      } else {
+        constexpr size_t full = ValW / 64u;
+        constexpr uint32_t rem = ValW % 64u;
+        for (size_t i = 0; i < full; ++i) {
+          set_slice_in_place<W, Lo + static_cast<uint32_t>(i * 64u), 64u, WARP, TailT>(dst, val.w[i]);
+        }
+        if constexpr (rem != 0u) {
+          uint64_t v = val.w[full];
+          set_warp_u32_bits_at<W, WARP, TailT>(dst, Lo + static_cast<uint32_t>(full * 64u), static_cast<uint32_t>(v), (rem <= 32u) ? rem : 32u);
+          if constexpr (rem > 32u) {
+            set_warp_u32_bits_at<W, WARP, TailT>(dst, Lo + static_cast<uint32_t>(full * 64u) + 32u, static_cast<uint32_t>(v >> 32), rem - 32u);
+          }
         }
       }
     }
     if constexpr (Lo + ValW > W && (W % 32u) != 0u) {
       constexpr size_t N32 = (W + 31) / 32;
       constexpr uint32_t TOP_M = (uint32_t(1) << (W % 32u)) - 1u;
-      dst.w[N32 - 1][dst.lane] &= TOP_M;
+      dst.store_limb(N32 - 1, dst.load_limb(N32 - 1) & TOP_M);
     }
   }
 }
 
-template <uint32_t W, uint32_t ValW, uint32_t WARP>
-NEO_GPU_HD NEO_GPU_INLINE void runtime_set_slice_in_place(WarpWideSlot<W, WARP> dst, uint32_t lo, param_t<ValW> val) noexcept {
+template <uint32_t W, uint32_t ValW, uint32_t WARP, typename TailT>
+NEO_GPU_HD NEO_GPU_INLINE void runtime_set_slice_in_place(WarpWideSlot<W, WARP, TailT> dst, uint32_t lo, param_t<ValW> val) noexcept {
   if constexpr (ValW <= 32) {
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo, static_cast<uint32_t>(val), ValW);
+    set_warp_u32_bits_at<W, WARP, TailT>(dst, lo, static_cast<uint32_t>(val), ValW);
   } else if constexpr (ValW <= 64) {
     uint64_t v64 = static_cast<uint64_t>(val);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo, static_cast<uint32_t>(v64), 32u);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + 32u, static_cast<uint32_t>(v64 >> 32), ValW - 32u);
+    set_warp_u32_bits_at<W, WARP, TailT>(dst, lo, static_cast<uint32_t>(v64), 32u);
+    set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + 32u, static_cast<uint32_t>(v64 >> 32), ValW - 32u);
   } else if constexpr (ValW <= 128) {
     uint64_t lo64 = static_cast<uint64_t>(val);
     uint64_t hi64 = static_cast<uint64_t>(val >> 64);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo, static_cast<uint32_t>(lo64), 32u);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + 32u, static_cast<uint32_t>(lo64 >> 32), 32u);
-    set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + 64u, static_cast<uint32_t>(hi64), (ValW - 64u <= 32u) ? (ValW - 64u) : 32u);
+    set_warp_u32_bits_at<W, WARP, TailT>(dst, lo, static_cast<uint32_t>(lo64), 32u);
+    set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + 32u, static_cast<uint32_t>(lo64 >> 32), 32u);
+    set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + 64u, static_cast<uint32_t>(hi64), (ValW - 64u <= 32u) ? (ValW - 64u) : 32u);
     if constexpr (ValW > 96u) {
-      set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + 96u, static_cast<uint32_t>(hi64 >> 32), ValW - 96u);
+      set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + 96u, static_cast<uint32_t>(hi64 >> 32), ValW - 96u);
     }
   } else {
     if constexpr (LIMB_BITS == 32) {
       constexpr size_t full = ValW / 32u;
       constexpr uint32_t rem = ValW % 32u;
       for (size_t i = 0; i < full; ++i) {
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + static_cast<uint32_t>(i * 32u), val.w[i], 32u);
+        set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + static_cast<uint32_t>(i * 32u), val.w[i], 32u);
       }
       if constexpr (rem != 0u) {
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + static_cast<uint32_t>(full * 32u), val.w[full], rem);
+        set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + static_cast<uint32_t>(full * 32u), val.w[full], rem);
       }
     } else {
       constexpr size_t full = ValW / 64u;
       constexpr uint32_t rem = ValW % 64u;
       for (size_t i = 0; i < full; ++i) {
         uint64_t v = val.w[i];
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + static_cast<uint32_t>(i * 64u), static_cast<uint32_t>(v), 32u);
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + static_cast<uint32_t>(i * 64u) + 32u, static_cast<uint32_t>(v >> 32), 32u);
+        set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + static_cast<uint32_t>(i * 64u), static_cast<uint32_t>(v), 32u);
+        set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + static_cast<uint32_t>(i * 64u) + 32u, static_cast<uint32_t>(v >> 32), 32u);
       }
       if constexpr (rem != 0u) {
         uint64_t v = val.w[full];
-        set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + static_cast<uint32_t>(full * 64u), static_cast<uint32_t>(v), (rem <= 32u) ? rem : 32u);
+        set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + static_cast<uint32_t>(full * 64u), static_cast<uint32_t>(v), (rem <= 32u) ? rem : 32u);
         if constexpr (rem > 32u) {
-          set_warp_u32_bits_at<W, WARP>(dst.w, dst.lane, lo + static_cast<uint32_t>(full * 64u) + 32u, static_cast<uint32_t>(v >> 32), rem - 32u);
+          set_warp_u32_bits_at<W, WARP, TailT>(dst, lo + static_cast<uint32_t>(full * 64u) + 32u, static_cast<uint32_t>(v >> 32), rem - 32u);
         }
       }
     }
@@ -2927,33 +3448,33 @@ NEO_GPU_HD NEO_GPU_INLINE void runtime_set_slice_in_place(WarpWideSlot<W, WARP> 
     if (lo + ValW > W) {
       constexpr size_t N32 = (W + 31) / 32;
       constexpr uint32_t TOP_M = (uint32_t(1) << (W % 32u)) - 1u;
-      dst.w[N32 - 1][dst.lane] &= TOP_M;
+      dst.store_limb(N32 - 1, dst.load_limb(N32 - 1) & TOP_M);
     }
   }
 }
 
-template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t Count, bool ExactPow2 = false, uint32_t WARP = NEO_GPU_WARP_SIZE>
-NEO_GPU_HD NEO_GPU_INLINE void set_slice_strided(WarpWideSlot<W, WARP> dst, uint64_t idx, param_t<ElemW> val) noexcept {
+template <uint32_t W, uint32_t BaseLo, uint32_t Stride, uint32_t ElemW, uint32_t Count, bool ExactPow2 = false, uint32_t WARP = NEO_GPU_WARP_SIZE, typename TailT = NoTail>
+NEO_GPU_HD NEO_GPU_INLINE void set_slice_strided(WarpWideSlot<W, WARP, TailT> dst, uint64_t idx, param_t<ElemW> val) noexcept {
   if constexpr (!ExactPow2) {
     if (idx >= Count) return;
   }
   if constexpr (ElemW == 32 && Stride == 32 && (BaseLo % 32 == 0)) {
     uint32_t slot = (BaseLo / 32) + static_cast<uint32_t>(idx);
-    dst.w[slot][dst.lane] = static_cast<uint32_t>(val);
+    dst.store_limb(slot, static_cast<uint32_t>(val));
   } else if constexpr (ElemW == 64 && Stride == 64 && (BaseLo % 64 == 0)) {
     uint32_t slot0 = (BaseLo / 32) + static_cast<uint32_t>(idx) * 2u;
     uint64_t v64 = static_cast<uint64_t>(val);
-    dst.w[slot0][dst.lane] = static_cast<uint32_t>(v64);
-    dst.w[slot0 + 1u][dst.lane] = static_cast<uint32_t>(v64 >> 32);
+    dst.store_limb(slot0, static_cast<uint32_t>(v64));
+    dst.store_limb(slot0 + 1u, static_cast<uint32_t>(v64 >> 32));
   } else {
     uint32_t bit = BaseLo + static_cast<uint32_t>(idx) * Stride;
-    runtime_set_slice_in_place<W, ElemW, WARP>(dst, bit, val);
+    runtime_set_slice_in_place<W, ElemW, WARP, TailT>(dst, bit, val);
   }
 }
 
-template <uint32_t W, uint32_t WARP = NEO_GPU_WARP_SIZE>
+template <uint32_t W, uint32_t WARP = NEO_GPU_WARP_SIZE, typename TailT = NoTail>
 NEO_GPU_HD NEO_GPU_INLINE void write_masked_bytes(
-    WarpWideSlot<W, WARP> dst, param_t<W> data, uint64_t wm) noexcept {
+    WarpWideSlot<W, WARP, TailT> dst, param_t<W> data, uint64_t wm) noexcept {
   static_assert(W >= 8 && (W % 8) == 0 && W <= 512);
   constexpr size_t N32 = (W + 31) / 32;
   constexpr uint32_t TOP_BYTES = ((W % 32u) == 0u) ? 4u : ((W % 32u) / 8u);
@@ -2963,7 +3484,9 @@ NEO_GPU_HD NEO_GPU_INLINE void write_masked_bytes(
     uint32_t bm4 = static_cast<uint32_t>(wm >> (i * 4u)) & full_bm4;
     if (bm4 == 0u) continue;
     uint32_t vw = 0u;
-    if constexpr (W <= 128) {
+    if constexpr (W <= 64) {
+      vw = static_cast<uint32_t>(static_cast<uint64_t>(data) >> (i * 32u));
+    } else if constexpr (W <= 128) {
       vw = static_cast<uint32_t>(data >> (i * 32u));
     } else if constexpr (LIMB_BITS == 32) {
       vw = data.w[i];
@@ -2971,13 +3494,45 @@ NEO_GPU_HD NEO_GPU_INLINE void write_masked_bytes(
       vw = static_cast<uint32_t>(data.w[i >> 1] >> ((i & 1u) * 32u));
     }
     if (bm4 == full_bm4) {
-      if (i + 1u == N32 && TOP_BYTES < 4u) vw &= ((1u << (TOP_BYTES * 8u)) - 1u);
-      dst.w[i][dst.lane] = vw;
+      if constexpr (TOP_BYTES < 4u) {
+        if (i + 1u == N32) vw &= ((1u << (TOP_BYTES * 8u)) - 1u);
+      }
+      dst.store_limb(i, vw);
     } else {
       uint32_t bm = expand_byte_mask4(bm4);
-      dst.w[i][dst.lane] = (dst.w[i][dst.lane] & ~bm) | (vw & bm);
+      dst.store_limb(i, (dst.load_limb(i) & ~bm) | (vw & bm));
     }
   }
+}
+
+template <uint32_t SrcW, uint32_t Hi, uint32_t Lo, uint32_t WARP>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<Hi - Lo + 1> slice(WarpSubByteSlot<SrcW, WARP> a) noexcept {
+  return mask<Hi - Lo + 1>(static_cast<uint8_t>(a.read() >> Lo));
+}
+
+template <uint32_t SrcW, uint32_t OutW, uint32_t WARP>
+NEO_GPU_HD NEO_GPU_INLINE storage_t<OutW> runtime_slice(WarpSubByteSlot<SrcW, WARP> a, uint32_t lo) noexcept {
+  return mask<OutW>(static_cast<uint8_t>(a.read() >> lo));
+}
+
+template <uint32_t W, uint32_t Lo, uint32_t ValW, uint32_t WARP>
+NEO_GPU_HD NEO_GPU_INLINE void set_slice_in_place(WarpSubByteSlot<W, WARP> dst, param_t<ValW> val) noexcept {
+  if constexpr (Lo == 0 && ValW == W) {
+    dst = static_cast<uint8_t>(val);
+  } else {
+    constexpr uint32_t SM = (ValW >= 32u) ? ~uint32_t(0) : ((1u << ValW) - 1u);
+    uint8_t cur = dst.read();
+    uint8_t next = static_cast<uint8_t>((cur & ~(SM << Lo)) | ((static_cast<uint32_t>(val) & SM) << Lo));
+    dst = static_cast<uint8_t>(next & ((1u << W) - 1u));
+  }
+}
+
+template <uint32_t W, uint32_t ValW, uint32_t WARP>
+NEO_GPU_HD NEO_GPU_INLINE void runtime_set_slice_in_place(WarpSubByteSlot<W, WARP> dst, uint32_t lo, param_t<ValW> val) noexcept {
+  constexpr uint32_t SM = (ValW >= 32u) ? ~uint32_t(0) : ((1u << ValW) - 1u);
+  uint8_t cur = dst.read();
+  uint8_t next = static_cast<uint8_t>((cur & ~(SM << lo)) | ((static_cast<uint32_t>(val) & SM) << lo));
+  dst = static_cast<uint8_t>(next & ((1u << W) - 1u));
 }
 
 template <uint32_t ElemW, uint32_t BaseLo, uint32_t Stride, uint32_t SubW, uint32_t Count, bool DefaultZero, bool ExactPow2 = false, typename ArrView>

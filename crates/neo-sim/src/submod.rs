@@ -1242,7 +1242,7 @@ pub(crate) fn emit_gpu_submodule_template(
         codegen_threads: 1,
     };
     if let Some(layout) = sub_layout {
-        gpu::emit_warp_tile_struct(out, &tpl.cpp_name, layout);
+        gpu::emit_warp_tile_struct(out, &tpl.cpp_name, layout, gpu_options.warp_size, false);
     }
     let dummy_layout;
     let layout_ref = if let Some(l) = sub_layout {

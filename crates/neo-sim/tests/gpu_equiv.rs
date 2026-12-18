@@ -3019,3 +3019,501 @@ module BigTile(clk: Clock) where clk.hasReset {
         "expected _SubMod_0_ handle struct in GPU header"
     );
 }
+
+fn check_tile_sizes_on_host(tag: &str, gpu_hpp: &str, extra_cpp_checks: &str) {
+    let dir = TempDir::new(tag);
+    fs::write(dir.path().join("design.gpu.hpp"), gpu_hpp).unwrap();
+    let cpp = format!(
+        "#include \"design.gpu.hpp\"\n#include <cstdio>\nint main() {{\n{extra_cpp_checks}\n  std::printf(\"OK {tag}\\n\");\n  return 0;\n}}\n"
+    );
+    let cpp_path = dir.path().join("check_layout.cpp");
+    fs::write(&cpp_path, cpp).unwrap();
+    let out = clang_host_compile_and_run(dir.path(), &[&cpp_path], "check_layout", "-O2");
+    assert!(out.contains(&format!("OK {tag}")), "{out}");
+}
+
+#[test]
+fn equiv_compact_wide_tail_memories_and_arrays() {
+    let design = elaborate_source(
+        r#"
+module ByteMemWide(depth: UInt, bytes: UInt, clk: Clock)
+where depth >= 2, bytes >= 1 {
+  input raddr(Dynamic(clk)): Array(Bits(clog2(depth)), 1);
+  output rdata(Dynamic(clk)): Array(Bits(8 * bytes), 1);
+  input waddr(Dynamic(clk)): Array(Bits(clog2(depth)), 1);
+  input wdata(Dynamic(clk)): Array(Bits(8 * bytes), 1);
+  input wmask(Dynamic(clk)): Array(Bits(bytes), 1);
+} {
+  memory(clk, depth, true, 0);
+}
+
+@top module CompactWideTailTest(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  input op(Dynamic(clk)): Bits(2);
+  input a64(Dynamic(clk)): Bits(6);
+  input a32(Dynamic(clk)): Bits(5);
+  input a16(Dynamic(clk)): Bits(4);
+  input arr_idx(Dynamic(clk)): Int(4);
+  input arr_widx(Dynamic(clk)): Int(4);
+  input arr_idx8(Dynamic(clk)): Int(3);
+  input wd72(Dynamic(clk)): Bits(72);
+  input wm72(Dynamic(clk)): Bits(9);
+  input wd80(Dynamic(clk)): Bits(80);
+  input wm80(Dynamic(clk)): Bits(10);
+  input wd136(Dynamic(clk)): Bits(136);
+  input wm136(Dynamic(clk)): Bits(17);
+  input slice21(Dynamic(clk)): Bits(21);
+  input val144(Dynamic(clk)): Bits(144);
+  output rd72(Dynamic(clk)): Bits(72);
+  output rd80(Dynamic(clk)): Bits(80);
+  output rd136(Dynamic(clk)): Bits(136);
+  output out69(Dynamic(clk)): Bits(69);
+  output out144(Dynamic(clk)): Bits(144);
+  output out144_hi(Dynamic(clk)): Bits(40);
+} {
+  let d = Dynamic(clk);
+
+  mod m72 = ByteMemWide(64, 9, clk);
+  mod m80 = ByteMemWide(32, 10, clk);
+  mod m136 = ByteMemWide(16, 17, clk);
+
+  reg arr69(d): Array(Bits(69), 16) = 0;
+  reg arr69_s(d): Array(Bits(69), 16) = 0;
+  reg arr144(d): Array(Bits(144), 8) = (
+    8.toBits(144) ## 7.toBits(144) ## 6.toBits(144) ## 5.toBits(144) ##
+    4.toBits(144) ## 3.toBits(144) ## 2.toBits(144) ## 1.toBits(144)
+  ).castTo(Array(Bits(144), 8));
+  reg arr144_s(d): Array(Bits(144), 4) = 0;
+
+  comb {
+    m72.raddr[0] = a64;
+    m72.waddr[0] = a64 ^ 0x15#6;
+    m72.wdata[0] = wd72;
+    m72.wmask[0] = if en { wm72 } else { 0#9 };
+
+    m80.raddr[0] = a32;
+    m80.waddr[0] = a32 ^ 0x0B#5;
+    m80.wdata[0] = wd80;
+    m80.wmask[0] = if en { wm80 } else { 0#10 };
+
+    m136.raddr[0] = a16;
+    m136.waddr[0] = a16 ^ 0x5#4;
+    m136.wdata[0] = wd136;
+    m136.wmask[0] = if en { wm136 } else { 0#17 };
+  }
+
+  assign rd72 = m72.rdata[0];
+  assign rd80 = m80.rdata[0];
+  assign rd136 = m136.rdata[0];
+  assign out69 = arr69.select(arr_idx) ^ arr69_s.select(arr_idx);
+  assign out144 = arr144.select(arr_idx8) ^ arr144_s.select(arr_idx8{1:0});
+  assign out144_hi = arr144.select(arr_idx8 ^ 1#3){143:104} ^ arr144_s[2]{143:104};
+
+  seq clk {
+    if en {
+      arr69.write(arr_widx, slice21 ## arr69.select(arr_widx){47:0});
+      arr144.write(arr_idx8, val144);
+    }
+    for i in 0..16 {
+      if en && (arr_widx == i.toInt(4)) {
+        arr69_s[i]{68:48} = slice21;
+        arr69_s[i]{47:27} = arr69_s[i]{47:27} ^ slice21;
+        arr69_s[i]{26:0} = slice21 ## 0x3F#6;
+      }
+    }
+    for i in 0..4 {
+      if en && (arr_idx8{1:0} == i.toInt(2)) {
+        arr144_s[i]{143:112} = val144{31:0};
+        arr144_s[i]{111:0} = val144{111:0};
+      }
+    }
+  }
+}
+"#,
+    );
+
+    let gpu_hpp32 = run_standard_equiv_with_opts(
+        "compact_wide_tail_32",
+        &design,
+        true,
+        true,
+        64,
+        2,
+        20,
+        35,
+        false,
+    );
+    let _ = run_standard_equiv_with_opts(
+        "compact_wide_tail_64",
+        &design,
+        true,
+        false,
+        64,
+        2,
+        20,
+        35,
+        false,
+    );
+
+    assert!(gpu_hpp32.contains("neo_sim::WarpMem<72, 64, 1, true>"));
+    assert!(gpu_hpp32.contains("neo_sim::WarpMem<80, 32, 1, true>"));
+    assert!(gpu_hpp32.contains("neo_sim::WarpMem<136, 16, 1, true>"));
+    assert!(gpu_hpp32.contains("neo_sim::WarpArr<69, 16>"));
+    assert!(gpu_hpp32.contains("neo_sim::WarpArr<144, 8>"));
+
+    let (_, rep) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
+    let expected_min = 9 * 65 + 10 * 33 + 17 * 17 + 9 * 32 + 18 * 12;
+    assert!(
+        rep.est_bytes_per_instance >= expected_min && rep.est_bytes_per_instance < expected_min + 64,
+        "unexpected packed wide-tail est_bytes_per_instance={} (expected around {})",
+        rep.est_bytes_per_instance,
+        expected_min
+    );
+
+    check_tile_sizes_on_host(
+        "compact_wide_tail_sizes",
+        &gpu_hpp32,
+        &format!(
+            r#"
+  static_assert(sizeof(neo_sim::WarpArr<72, 64, 32>) == 64 * 9 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<80, 32, 32>) == 32 * 10 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<136, 16, 32>) == 16 * 17 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<69, 16, 32>) == 16 * 9 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<144, 8, 32>) == 8 * 18 * 32);
+  static_assert(sizeof(CompactWideTailTestGpuSimWarpTile) == {} * 32);
+"#,
+            rep.est_bytes_per_instance
+        ),
+    );
+}
+
+#[test]
+fn equiv_compact_split_33_48_and_subbyte_arrays() {
+    let design = elaborate_source(
+        r#"
+module SyncMem40(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(5), 1);
+  output rdata(Dynamic(clk)): Array(Bits(40), 1);
+  input waddr(Dynamic(clk)): Array(Bits(5), 1);
+  input wdata(Dynamic(clk)): Array(Bits(40), 1);
+  input wmask(Dynamic(clk)): Array(Bits(5), 1);
+} {
+  memory(clk, 32, true, 0);
+}
+
+module AsyncMem32NoQ(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(clk)): Array(Bits(32), 1);
+  input waddr(Dynamic(clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(clk)): Array(Bits(32), 1);
+  input wmask(Dynamic(clk)): Array(Bits(4), 1);
+} {
+  memory(clk, 16, false, 0);
+}
+
+@top module CompactSplitSubByteTest(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  input op(Dynamic(clk)): Bits(1);
+  input bit_in(Dynamic(clk)): Bits(1);
+  input idx16(Dynamic(clk)): Int(4);
+  input idx8(Dynamic(clk)): Int(3);
+  input idx24(Dynamic(clk)): Int(5);
+  input idx19(Dynamic(clk)): Int(5);
+  input addr5(Dynamic(clk)): Bits(5);
+  input v37(Dynamic(clk)): Bits(37);
+  input v48(Dynamic(clk)): Bits(48);
+  input v2(Dynamic(clk)): Bits(2);
+  input v3(Dynamic(clk)): Bits(3);
+  input v4(Dynamic(clk)): Bits(4);
+  input v40(Dynamic(clk)): Bits(40);
+  input wm5(Dynamic(clk)): Bits(5);
+  input wm4(Dynamic(clk)): Bits(4);
+  output o37(Dynamic(clk)): Bits(37);
+  output o37_slices(Dynamic(clk)): Bits(44);
+  output o48(Dynamic(clk)): Bits(48);
+  output o2(Dynamic(clk)): Bits(2);
+  output o3(Dynamic(clk)): Bits(3);
+  output o4(Dynamic(clk)): Bits(4);
+  output o_pipe1(Dynamic(clk)): Bits(1);
+  output o_m40(Dynamic(clk)): Bits(40);
+  output o_amem(Dynamic(clk)): Bits(32);
+} {
+  let d = Dynamic(clk);
+
+  reg a37(d): Array(Bits(37), 16) = 0;
+  reg a37_s(d): Array(Bits(37), 4) = 0;
+  reg a48(d): Array(Bits(48), 8) = 0;
+  reg a48_s(d): Array(Bits(48), 6) = 0;
+  reg a2(d): Array(Bits(2), 24) = (
+    3#2 ## 2#2 ## 1#2 ## 0#2 ## 3#2 ## 2#2 ## 1#2 ## 0#2 ##
+    2#2 ## 1#2 ## 0#2 ## 3#2 ## 1#2 ## 2#2 ## 3#2 ## 0#2 ##
+    0#2 ## 1#2 ## 2#2 ## 3#2 ## 3#2 ## 2#2 ## 1#2 ## 0#2
+  ).castTo(Array(Bits(2), 24));
+  reg a3(d): Array(Bits(3), 19) = (
+    5#3 ## 4#3 ## 3#3 ## 2#3 ## 1#3 ## 0#3 ## 7#3 ## 6#3 ##
+    5#3 ## 4#3 ## 3#3 ## 2#3 ## 1#3 ## 0#3 ## 6#3 ## 5#3 ##
+    4#3 ## 2#3 ## 1#3
+  ).castTo(Array(Bits(3), 19));
+  reg a3_s(d): Array(Bits(3), 16) = 0;
+  reg a4(d): Array(Bits(4), 16) = 0;
+  reg a4_s(d): Array(Bits(4), 16) = 0;
+
+  // 16-stage feed-forward 1-bit pipeline triggers WarpArr<1, 16> inside WarpPipeRing.
+  reg p1(d): Bits(1) = 0;
+  reg p2(d): Bits(1) = 0;
+  reg p3(d): Bits(1) = 0;
+  reg p4(d): Bits(1) = 0;
+  reg p5(d): Bits(1) = 0;
+  reg p6(d): Bits(1) = 0;
+  reg p7(d): Bits(1) = 0;
+  reg p8(d): Bits(1) = 0;
+  reg p9(d): Bits(1) = 0;
+  reg p10(d): Bits(1) = 0;
+  reg p11(d): Bits(1) = 0;
+  reg p12(d): Bits(1) = 0;
+  reg p13(d): Bits(1) = 0;
+  reg p14(d): Bits(1) = 0;
+  reg p15(d): Bits(1) = 0;
+  reg p16(d): Bits(1) = 0;
+
+  mod m40 = SyncMem40(clk);
+  mod amem = AsyncMem32NoQ(clk);
+
+  comb {
+    m40.raddr[0] = addr5;
+    m40.waddr[0] = addr5 ^ 0xA#5;
+    m40.wdata[0] = v40;
+    m40.wmask[0] = if en { wm5 } else { 0#5 };
+
+    amem.raddr[0] = addr5{3:0};
+    amem.waddr[0] = addr5{3:0} ^ 0x5#4;
+    amem.wdata[0] = v40{31:0};
+    amem.wmask[0] = if en { wm4 } else { 0#4 };
+  }
+
+  logic safe24(d): Int(5) = if idx24 >= 24#5 { 23#5 } else { idx24 };
+  logic safe19(d): Int(5) = if idx19 >= 19#5 { 18#5 } else { idx19 };
+
+  assign o37 = a37.select(idx16) ^ a37_s.select(idx16{1:0});
+  assign o37_slices = a37_s[1]{36:32} ## a37_s[2]{34:28} ## a37_s[3]{31:0};
+  assign o48 = a48.select(idx8) ^ a48_s[4];
+  assign o2 = a2.select(safe24);
+  assign o3 = a3.select(safe19) ^ a3_s[5];
+  assign o4 = a4.select(idx16) ^ a4_s[7];
+  assign o_pipe1 = p16;
+  assign o_m40 = m40.rdata[0];
+  assign o_amem = amem.rdata[0];
+
+  seq clk {
+    p1 = bit_in; p2 = p1; p3 = p2; p4 = p3;
+    p5 = p4; p6 = p5; p7 = p6; p8 = p7;
+    p9 = p8; p10 = p9; p11 = p10; p12 = p11;
+    p13 = p12; p14 = p13; p15 = p14; p16 = p15;
+    if en && (op == 0#1) {
+      a37.write(idx16, v37);
+      a48.write(idx8, v48);
+      a2.write(safe24, v2);
+      if idx19 < 19#5 {
+        a3.write(idx19, v3);
+      }
+      a4.write(idx16, v4);
+    }
+    if en && (op == 1#1) {
+      for i in 0..4 {
+        if (idx16{1:0}) == i.toInt(2) {
+          a37_s[i]{36:35} = v37{1:0};
+          a37_s[i]{34:28} = v37{11:5};
+          a37_s[i]{27:0} = v37{27:0};
+        }
+      }
+      for i in 0..6 {
+        if idx8 == i.toInt(3) {
+          a48_s[i]{47:32} = v48{15:0};
+          a48_s[i]{31:0} = v48{31:0};
+        }
+      }
+      for i in 0..16 {
+        if idx16 == i.toInt(4) {
+          a3_s[i]{2:1} = v3{1:0};
+          a3_s[i]{0} = v3{2};
+          a4_s[i]{3:2} = v4{1:0};
+          a4_s[i]{1:0} = v4{3:2};
+        }
+      }
+    }
+  }
+}
+"#,
+    );
+
+    let gpu_hpp = run_standard_equiv_with_opts(
+        "compact_split_subbyte",
+        &design,
+        true,
+        true,
+        64,
+        3,
+        25,
+        40,
+        false,
+    );
+
+    assert!(gpu_hpp.contains("neo_sim::WarpArr<37, 16>"));
+    assert!(gpu_hpp.contains("neo_sim::WarpArr<48, 8>"));
+    assert!(gpu_hpp.contains("neo_sim::WarpArr<2, 24>"));
+    assert!(gpu_hpp.contains("neo_sim::WarpArr<3, 19>"));
+    assert!(gpu_hpp.contains("neo_sim::WarpArr<4, 16>"));
+    assert!(gpu_hpp.contains("neo_sim::WarpMem<40, 32, 1, true>"));
+    assert!(gpu_hpp.contains("neo_sim::WarpMem<32, 16, 1, false>"));
+
+    let (_, rep) = emit_gpu_sim_with_report(&design, &GpuSimOptions::default()).unwrap();
+    check_tile_sizes_on_host(
+        "compact_split_subbyte_sizes",
+        &gpu_hpp,
+        &format!(
+            r#"
+  static_assert(sizeof(neo_sim::WarpArr<37, 16, 32>) == 16 * 5 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<48, 8, 32>) == 8 * 6 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<1, 32, 32>) == 4 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<2, 24, 32>) == 6 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<3, 19, 32>) == 10 * 32);
+  static_assert(sizeof(neo_sim::WarpArr<4, 16, 32>) == 8 * 32);
+  static_assert(sizeof(neo_sim::WarpMem<40, 32, 1, true, 32>) == (32 * 5 + 8) * 32);
+  static_assert(sizeof(neo_sim::WarpMem<32, 16, 1, false, 32>) == 16 * 4 * 32);
+  static_assert(sizeof(CompactSplitSubByteTestGpuSimWarpTile) == {} * 32);
+"#,
+            rep.est_bytes_per_instance
+        ),
+    );
+}
+
+#[test]
+fn equiv_tile_backed_wide_cached_wires_and_outlined_gated() {
+    let design = elaborate_source(
+        r#"
+@top module TileWideCachedTest(clk: Clock(reset: sync)) {
+  input en_g(Dynamic(clk)): Bits(1);
+  input sel8(Dynamic(clk)): Bits(8);
+  input sel3(Dynamic(clk)): Int(3);
+  input x64(Dynamic(clk)): Bits(64);
+  output out_a(Dynamic(clk)): Bits(160);
+  output out_b(Dynamic(clk)): Bits(256);
+  output out_oh(Dynamic(clk)): Bits(146);
+  output out_g(Dynamic(clk)): Bits(128);
+} {
+  let d = Dynamic(clk);
+
+  reg seed0(d): Bits(64) = 0x1122334455667788#64;
+  reg seed1(d): Bits(64) = 0x99AABBCCDDEEFF01#64;
+  reg r_guard(d): Bits(1) = 0;
+  reg r_a(d): Bits(160) = 0;
+  reg r_b(d): Bits(256) = 0;
+  reg r_vec(d): Bits(1168) = 0;
+  reg r_g0(d): Bits(64) = 1#64;
+  reg r_g1(d): Bits(64) = 2#64;
+  reg r_g2(d): Bits(64) = 3#64;
+  reg r_g3(d): Bits(64) = 4#64;
+  reg r_g_acc(d): Bits(128) = 0;
+
+  // State-only wide (> 128b) wires:
+  // 1) c_uncond: whole-wire unconditional assign (tests skip_zero on _tile->c_*)
+  logic c_uncond(d): Bits(160) = seed0 ## (seed1 ^ 0xA5A5A5A5A5A5A5A5#64) ## seed0{31:0};
+
+  // 2) c_guarded: state-only guarded wire (tests anchored_c_zero_inits via zero_lane)
+  logic c_guarded(d): Bits(256) = if r_guard {
+    seed0 ## seed1 ## (seed0 ^ seed1) ## (seed0.asInt() + seed1.asInt()).castTo(Bits(64))
+  } else {
+    0#256
+  };
+
+  // 3) c_parts: piece-wise partial slices into a 512-bit cached wire
+  logic c_parts(d): Bits(512);
+  assign c_parts{255:0} = c_guarded;
+  assign c_parts{415:256} = c_uncond;
+  assign c_parts{511:416} = seed0 ## seed1{31:0};
+
+  // 4) c_vec: 1168-bit state-only wire read via select_onehot_strided (N=8, ElemW=146)
+  logic c_vec(d): Bits(1168) = r_vec ^ (c_parts ## c_parts ## c_uncond{143:0});
+
+  assign out_a = r_a;
+  assign out_b = r_b;
+  assign out_oh =
+      (if (sel8{0}) { c_vec{145:0} } else { 0#146 })
+    | (if (sel8{1}) { c_vec{291:146} } else { 0#146 })
+    | (if (sel8{2}) { c_vec{437:292} } else { 0#146 })
+    | (if (sel8{3}) { c_vec{583:438} } else { 0#146 })
+    | (if (sel8{4}) { c_vec{729:584} } else { 0#146 })
+    | (if (sel8{5}) { c_vec{875:730} } else { 0#146 })
+    | (if (sel8{6}) { c_vec{1021:876} } else { 0#146 })
+    | (if (sel8{7}) { c_vec{1167:1022} } else { 0#146 });
+  assign out_g = r_g_acc;
+
+  // Single-owner combinational cone (>= 12 nodes) consumed by `if en_g`, reading all >128b cached wires.
+  logic vec_slice_64(d): Bits(64) = (c_vec.castTo(Array(Bits(146), 8)).select(sel3)){63:0};
+  logic g0(d): Int(64) = (r_g0 ^ c_uncond{63:0}).asInt();
+  logic g1(d): Int(64) = g0 + c_uncond{127:64}.asInt();
+  logic g2(d): Int(64) = g1 ^ (if r_guard { c_guarded{63:0} } else { x64 }).asInt();
+  logic g3(d): Int(64) = g2 + c_parts{511:448}.asInt();
+  logic g4(d): Int(64) = g3 ^ c_parts{319:256}.asInt();
+  logic g5(d): Int(64) = g4 + vec_slice_64.asInt();
+  logic g6(d): Int(64) = g5 ^ r_g1.asInt();
+  logic g7(d): Int(64) = g6 + r_g2.asInt();
+  logic g8(d): Int(64) = g7 ^ c_vec{63:0}.asInt();
+  logic g9(d): Int(64) = g8 + c_guarded{127:64}.asInt();
+  logic g10(d): Int(64) = g9 ^ c_parts{127:64}.asInt();
+  logic g11(d): Int(64) = g10 + c_uncond{159:128}.zextend(64).asInt();
+  logic g12(d): Int(64) = g11 ^ r_g3.asInt();
+
+  seq clk {
+    seed0 = (seed0.asInt() + x64.asInt() + 1#64).castTo(Bits(64));
+    seed1 = seed1 ^ (x64 << 3#6);
+    r_guard = (x64{0}) ^ seed0{1};
+    r_a = c_uncond ^ r_a;
+    r_b = if r_guard { c_guarded ^ c_parts{255:0} } else { r_b };
+    r_vec = (r_vec{1021:0} ## (c_uncond{145:0})) ^ c_vec;
+
+    if en_g {
+      r_g0 = g12.castTo(Bits(64)) ^ x64;
+      r_g1 = (r_g0.asInt() + g3).castTo(Bits(64));
+      r_g2 = (r_g1.asInt() ^ g5).castTo(Bits(64));
+      r_g3 = (r_g2.asInt() + g6).castTo(Bits(64));
+      r_g_acc = (g12.castTo(Bits(64)) ## g11.castTo(Bits(64))) ^ (r_g3 ## r_g0);
+    }
+  }
+}
+"#,
+    );
+
+    let gpu_hpp = run_standard_equiv_with_opts(
+        "tile_wide_cached_outlined",
+        &design,
+        true,
+        true,
+        64,
+        2,
+        20,
+        35,
+        false,
+    );
+
+    for w in [160u32, 256, 512, 1168] {
+        assert!(
+            gpu_hpp.contains(&format!("neo_sim::WarpWide<{w}> c_")),
+            "expected tile field WarpWide<{w}> c_* in GPU header"
+        );
+    }
+    assert!(
+        gpu_hpp.contains("NEO_GPU_HD NEO_GPU_NOINLINE static void step_gated_"),
+        "expected outlined step_gated_ helper in GPU header"
+    );
+    let sig_start = gpu_hpp.find("NEO_GPU_HD NEO_GPU_NOINLINE static void step_gated_").unwrap();
+    let sig_end = gpu_hpp[sig_start..].find('{').unwrap() + sig_start;
+    let sig_line = &gpu_hpp[sig_start..sig_end];
+    for w in [160u32, 256, 512, 1168] {
+        assert!(
+            !sig_line.contains(&format!("neo_sim::param_t<{w}>")),
+            "tile-backed >128b cached wire ({w}b) should not be passed in step_gated params: {sig_line}"
+        );
+    }
+}
+
