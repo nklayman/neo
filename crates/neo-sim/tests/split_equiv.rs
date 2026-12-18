@@ -1652,3 +1652,631 @@ int main() { SplitSim s; s.step(); return 0; }"#,
         );
     }
 }
+
+#[test]
+fn split_repcut_check_assertions_and_partition0_preservation() {
+    let src = r#"
+@top
+module RepCutSplitAssertTop(clk: Clock(reset: sync)) {
+  input en_a(Dynamic(clk));
+  input en_b(Dynamic(clk));
+  input din(Dynamic(clk)): Int(32);
+  input fail_b(Dynamic(clk));
+  output out_a(Dynamic(clk)): Int(32);
+  output out_b(Dynamic(clk)): Int(32);
+  output out_cross(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  reg a0(t): Int(32) = 10#32;
+  reg a1(t): Int(32) = 20#32;
+  logic am0(t): Int(32) = a0 ^ din;
+  logic am1(t): Int(32) = am0 + a1;
+  logic am2(t): Int(32) = am1 ^ 0x1111#32;
+  logic am3(t): Int(32) = am2 + a0;
+  logic am4(t): Int(32) = am3 ^ 0x2222#32;
+  logic am5(t): Int(32) = am4 + a1;
+  logic am6(t): Int(32) = am5 ^ 0x3333#32;
+  logic am7(t): Int(32) = am6 + a0;
+  logic am8(t): Int(32) = am7 ^ 0x4444#32;
+  logic am9(t): Int(32) = am8 + a1;
+  logic am10(t): Int(32) = am9 ^ 0x5555#32;
+  logic am11(t): Int(32) = am10 + a0;
+  logic am12(t): Int(32) = am11 ^ 0x6666#32;
+  logic am13(t): Int(32) = am12 + a1;
+  logic am14(t): Int(32) = am13 ^ 0x7777#32;
+  logic am15(t): Int(32) = am14 + a0;
+
+  reg b0(t): Int(32) = 7#32;
+  reg b1(t): Int(32) = 11#32;
+
+  logic b_mix0(t): Int(32) = b0 ^ din;
+  logic b_mix1(t): Int(32) = b_mix0 + b1;
+  logic b_mix2(t): Int(32) = b_mix1 ^ 0x5555#32;
+  logic fail_cond(t) = fail_b && ((b_mix2 | 1#32) != 0#32);
+  logic pred_b(t) = !fail_cond;
+
+  seq clk {
+    if en_a {
+      a0 = a0 + b0 + am15 + 1#32;
+    } else {
+      a0 = a0 + am15 + 3#32;
+    }
+  }
+  seq clk {
+    a1 = a1 ^ am15;
+  }
+  seq clk {
+    assert(pred_b, "p1_boom");
+    if en_b {
+      b0 = b0 + a0 + b_mix2;
+      b1 = b1 ^ b0;
+    } else {
+      b1 = b1 + 3#32;
+    }
+  }
+
+  assign out_a = a0 ^ a1;
+  assign out_b = b0 + b1;
+  assign out_cross = a0 + b0;
+}
+"#;
+    let design = compile_neo_source(src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref repcut assert");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                threads: 2,
+                force_partition: true,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 8,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "rc_assert".to_string(),
+        },
+    )
+    .expect("split repcut assert");
+
+    let pr = &split.report.intra_cycle_partitions[0].1;
+    assert!(pr.applied, "expected RepCut applied: {pr:?}");
+    assert_eq!(pr.num_partitions, 2);
+    assert!(!split.header.contains("step_clk_serial"));
+    assert!(!split.header.contains("_Serial_"));
+    assert!(
+        !split
+            .units
+            .iter()
+            .any(|u| u.source.contains("step_clk_serial"))
+    );
+    assert!(split.header.contains("check_clk_assertions"));
+    assert!(
+        split
+            .units
+            .iter()
+            .any(|u| u.source.contains("check_clk_assertions"))
+    );
+    let p0_src = split
+        .units
+        .iter()
+        .find_map(|u| {
+            u.source
+                .split("void SplitSim::step_part_0(")
+                .nth(1)
+                .and_then(|s| s.split("\n}\n").next())
+        })
+        .expect("SplitSim::step_part_0 in split units");
+    assert!(!p0_src.contains("p1_boom"));
+    let p1_src = split
+        .units
+        .iter()
+        .find_map(|u| {
+            u.source
+                .split("void SplitSim::step_part_1(")
+                .nth(1)
+                .and_then(|s| s.split("\n}\n").next())
+        })
+        .expect("SplitSim::step_part_1 in split units");
+    assert!(p1_src.contains("p1_boom"));
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+
+int main() {
+    // 1. step_clk() under neo_capture_assertions = true.
+    {
+        RefSim ref;
+        SplitSim spl;
+        ref.step_reset();
+        spl.step_reset();
+        ref.neo_capture_assertions = true;
+        spl.neo_capture_assertions = true;
+
+        for (uint64_t c = 0; c < 30; ++c) {
+            const uint8_t ea = (c % 2 == 0) ? 1 : 0;
+            const uint8_t eb = (c % 3 != 0) ? 1 : 0;
+            const int32_t din = static_cast<int32_t>(c * 0x10203u + 17u);
+            ref.en_a = spl.en_a = ea;
+            ref.en_b = spl.en_b = eb;
+            ref.din = spl.din = din;
+            ref.fail_b = spl.fail_b = 0;
+            ref.step();
+            spl.step();
+            assert(ref.neo_assertion_failure == nullptr && spl.neo_assertion_failure == nullptr);
+            assert(spl.out_a == ref.out_a && spl.out_b == ref.out_b && spl.out_cross == ref.out_cross);
+        }
+
+        const int32_t pre_a = ref.out_a;
+        const int32_t pre_b = ref.out_b;
+        const int32_t pre_cross = ref.out_cross;
+
+        ref.en_a = spl.en_a = 1;
+        ref.en_b = spl.en_b = 1;
+        ref.din = spl.din = 0x12345678;
+        ref.fail_b = spl.fail_b = 1;
+        ref.step();
+        spl.step();
+        assert(ref.neo_assertion_failure != nullptr && spl.neo_assertion_failure != nullptr);
+        assert(std::strcmp(ref.neo_assertion_failure, spl.neo_assertion_failure) == 0);
+        assert(std::strstr(spl.neo_assertion_failure, "p1_boom") != nullptr);
+        assert(spl.out_a == pre_a && ref.out_a == pre_a);
+        assert(spl.out_b == pre_b && ref.out_b == pre_b);
+        assert(spl.out_cross == pre_cross && ref.out_cross == pre_cross);
+
+        ref.neo_assertion_failure = nullptr;
+        spl.neo_assertion_failure = nullptr;
+        for (uint64_t c = 0; c < 15; ++c) {
+            ref.en_a = spl.en_a = 1;
+            ref.en_b = spl.en_b = 1;
+            ref.din = spl.din = static_cast<int32_t>(c * 97u + 5u);
+            ref.fail_b = spl.fail_b = 0;
+            ref.step();
+            spl.step();
+            assert(spl.neo_assertion_failure == nullptr);
+            assert(spl.out_a == ref.out_a && spl.out_b == ref.out_b && spl.out_cross == ref.out_cross);
+        }
+    }
+
+    // 2. run() under neo_capture_assertions = true.
+    {
+        RefSim ref;
+        SplitSim spl;
+        ref.step_reset();
+        spl.step_reset();
+        ref.neo_capture_assertions = true;
+        spl.neo_capture_assertions = true;
+
+        uint64_t r_k = 0, s_k = 0;
+        uint64_t r_done = ref.run([&](const RefSim::Outputs& o, RefSim::Inputs& in) -> bool {
+            in.en_a = 1;
+            in.en_b = (r_k % 2 == 0) ? 1 : 0;
+            in.din = static_cast<int32_t>(o.out_a ^ static_cast<int32_t>(r_k * 13u));
+            in.fail_b = 0;
+            ++r_k;
+            return true;
+        }, 12);
+        uint64_t s_done = spl.run([&](const SplitSim::Outputs& o, SplitSim::Inputs& in) -> bool {
+            in.en_a = 1;
+            in.en_b = (s_k % 2 == 0) ? 1 : 0;
+            in.din = static_cast<int32_t>(o.out_a ^ static_cast<int32_t>(s_k * 13u));
+            in.fail_b = 0;
+            ++s_k;
+            return true;
+        }, 12);
+        assert(r_done == 12 && s_done == 12);
+        assert(ref.neo_assertion_failure == nullptr && spl.neo_assertion_failure == nullptr);
+        assert(spl.out_a == ref.out_a && spl.out_b == ref.out_b && spl.out_cross == ref.out_cross);
+
+        int32_t ref_before = 0, spl_before = 0;
+        uint64_t r_c = 0, s_c = 0;
+        r_done = ref.run([&](const RefSim::Outputs& o, RefSim::Inputs& in) -> bool {
+            if (r_c == 5) ref_before = o.out_a;
+            in.en_a = 1;
+            in.en_b = 1;
+            in.din = static_cast<int32_t>(o.out_cross + static_cast<int32_t>(r_c * 31u + 1u));
+            in.fail_b = (r_c == 5) ? 1 : 0;
+            ++r_c;
+            return true;
+        }, 20);
+        s_done = spl.run([&](const SplitSim::Outputs& o, SplitSim::Inputs& in) -> bool {
+            if (s_c == 5) spl_before = o.out_a;
+            in.en_a = 1;
+            in.en_b = 1;
+            in.din = static_cast<int32_t>(o.out_cross + static_cast<int32_t>(s_c * 31u + 1u));
+            in.fail_b = (s_c == 5) ? 1 : 0;
+            ++s_c;
+            return true;
+        }, 20);
+        assert(r_done == 5 && s_done == 5);
+        assert(ref.neo_assertion_failure && spl.neo_assertion_failure);
+        assert(std::strcmp(ref.neo_assertion_failure, spl.neo_assertion_failure) == 0);
+        assert(spl_before == ref_before);
+        assert(spl.out_a == ref_before && ref.out_a == ref_before);
+        assert(spl.out_a == ref.out_a && spl.out_b == ref.out_b && spl.out_cross == ref.out_cross);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "split_repcut_assert",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+    if has_gxx() {
+        parallel_compile_split_and_run(
+            "split_repcut_assert_gcc",
+            "g++",
+            None,
+            &split,
+            "split.sim.hpp",
+            r#"#include "split.sim.hpp"
+int main() { SplitSim s; s.neo_capture_assertions = true; s.step(); return 0; }"#,
+            &["-Werror=attributes"],
+        );
+    }
+}
+
+#[test]
+fn split_repcut_framed_assertions_early_late_and_tu_affinity() {
+    use std::fmt::Write as _;
+
+    let mut src = String::from(
+        "@top\n\
+         module BigRepCutSplitTop(clk: Clock(reset: sync)) {\n\
+           input en_a(Dynamic(clk));\n\
+           input en_b(Dynamic(clk));\n\
+           input sel_a(Dynamic(clk));\n\
+           input fail_b(Dynamic(clk));\n\
+           input din(Dynamic(clk)): Int(32);\n\
+           output out_a(Dynamic(clk)): Int(32);\n\
+           output out_b(Dynamic(clk)): Int(32);\n\
+           output out_cross(Dynamic(clk)): Int(32);\n\
+         } {\n\
+           let t = Dynamic(clk);\n",
+    );
+    for i in 0..16 {
+        let _ = writeln!(src, "  reg a_{i}(t): Int(32) = {}#32;", i + 1);
+    }
+    for i in 0..85 {
+        let _ = writeln!(src, "  reg sa_{i}(t): Int(32) = {}#32;", i + 201);
+    }
+    for i in 0..8 {
+        let _ = writeln!(src, "  reg b_{i}(t): Int(32) = {}#32;", i + 101);
+    }
+    // Early chains read by outlined gated groups.
+    for i in 0..40 {
+        if i == 0 {
+            let _ = writeln!(src, "  logic ea_{i}(t): Int(32) = a_0 + din;");
+            let _ = writeln!(src, "  logic eb_{i}(t): Int(32) = b_0 ^ din;");
+        } else {
+            let _ = writeln!(
+                src,
+                "  logic ea_{i}(t): Int(32) = ea_{} ^ a_{} ^ {}#32;",
+                i - 1,
+                i % 16,
+                i * 7 + 1
+            );
+            let _ = writeln!(
+                src,
+                "  logic eb_{i}(t): Int(32) = eb_{} + b_{} + {}#32;",
+                i - 1,
+                i % 8,
+                i * 11 + 3
+            );
+        }
+    }
+    // Large late chains read ONLY by base_seq_stmts after gated groups (> 1500 lines each),
+    // reading registers (`sa_*`, `b_0`) untouched by the gated groups `en_a`/`en_b`.
+    for i in 0..1700 {
+        if i == 0 {
+            let _ = writeln!(src, "  logic late_a_{i}(t): Int(32) = sa_0 ^ din;");
+        } else {
+            let _ = writeln!(
+                src,
+                "  logic late_a_{i}(t): Int(32) = (late_a_{} + sa_{}) ^ {}#32;",
+                i - 1,
+                i % 85,
+                i * 13 + 5
+            );
+        }
+    }
+    for i in 0..1550 {
+        if i == 0 {
+            let _ = writeln!(src, "  logic late_b_{i}(t): Int(32) = b_0 + din;");
+        } else {
+            let _ = writeln!(
+                src,
+                "  logic late_b_{i}(t): Int(32) = (late_b_{} ^ b_0) + {}#32;",
+                i - 1,
+                i * 17 + 7
+            );
+        }
+    }
+    // Large combinational assertion cone in partition 1 (> 1500 lines -> triggers _Chk_clkFrame).
+    for i in 0..1550 {
+        if i == 0 {
+            let _ = writeln!(src, "  logic ac_{i}(t): Int(32) = b_0 + din;");
+        } else {
+            let _ = writeln!(
+                src,
+                "  logic ac_{i}(t): Int(32) = (ac_{} ^ b_0) + {}#32;",
+                i - 1,
+                i * 5 + 9
+            );
+        }
+    }
+    src.push_str(
+        "  logic p1_pred(t) = !(fail_b && ((ac_1549 | 1#32) != 0#32));\n\
+           seq clk {\n\
+             if en_a {\n",
+    );
+    for i in 1..16 {
+        let _ = writeln!(
+            src,
+            "      a_{i} = a_{i} + ea_39 + {}#32;",
+            (i * 19 + 1) & 0xFFFF
+        );
+    }
+    src.push_str("    }\n    if sel_a {\n");
+    for row in 0..85 {
+        let _ = writeln!(
+            src,
+            "      sa_{row} = sa_{row} ^ late_a_1699 ^ {}#32;",
+            (row * 23 + 7) & 0xFFFF
+        );
+    }
+    src.push_str("    } else {\n");
+    for row in 0..85 {
+        let _ = writeln!(
+            src,
+            "      sa_{row} = sa_{row} + {}#32;",
+            (row * 3 + 1) & 0xFFFF
+        );
+    }
+    src.push_str(
+        "    }\n\
+             a_0 = a_0 + b_0 + late_a_1699 + 1#32;\n\
+           }\n\
+           seq clk {\n\
+             assert(p1_pred, \"p1_large_boom\");\n\
+             if en_b {\n",
+    );
+    for i in 1..8 {
+        let _ = writeln!(
+            src,
+            "      b_{i} = b_{i} ^ eb_39 ^ {}#32;",
+            (i * 29 + 3) & 0xFFFF
+        );
+    }
+    src.push_str(
+        "    }\n\
+             b_0 = b_0 + a_0 + late_b_1549 + 3#32;\n\
+           }\n\
+           assign out_a = a_0 ^ a_1 ^ a_7 ^ a_15 ^ sa_0 ^ sa_84;\n\
+           assign out_b = b_0 + b_1 + b_7;\n\
+           assign out_cross = a_0 + b_0;\n\
+         }\n",
+    );
+
+    let design = compile_neo_source(&src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref big repcut");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                threads: 2,
+                force_partition: true,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 8,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "big_rc".to_string(),
+        },
+    )
+    .expect("split big repcut");
+
+    let pr = &split.report.intra_cycle_partitions[0].1;
+    assert!(pr.applied, "expected K=2 RepCut applied: {pr:?}");
+    assert_eq!(pr.num_partitions, 2);
+    assert!(!split.header.contains("step_clk_serial"));
+    assert!(!split.header.contains("_Serial_"));
+    assert!(
+        split.header.contains("struct _Chk_clkFrame {"),
+        "expected framed _Chk_clkFrame for large assertion cone"
+    );
+    assert!(
+        split.header.contains("_chk_clk_asserts("),
+        "expected _chk_clk_asserts helper in header"
+    );
+    assert!(
+        split.header.contains("struct _Part_0FrameLate {"),
+        "expected _Part_0FrameLate for large late_nodes"
+    );
+    let p0_frame = split
+        .header
+        .split("struct _Part_0Frame {")
+        .nth(1)
+        .and_then(|s| s.split("\n  };").next())
+        .expect("_Part_0Frame body");
+    assert!(
+        !p0_frame.contains("w_late_a_"),
+        "late-only wire must not bloat _Part_0Frame:\n{p0_frame}"
+    );
+    assert!(
+        split.units.len() >= 6,
+        "expected K=2 with max_units=8 not to starve TUs, got {} units",
+        split.units.len()
+    );
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+    ref.neo_capture_assertions = true;
+    spl.neo_capture_assertions = true;
+
+    for (uint64_t c = 0; c < 25; ++c) {
+        ref.en_a = spl.en_a = (c % 2 == 0) ? 1 : 0;
+        ref.en_b = spl.en_b = (c % 3 == 0) ? 1 : 0;
+        ref.sel_a = spl.sel_a = (c % 4 == 0) ? 1 : 0;
+        ref.fail_b = spl.fail_b = 0;
+        ref.din = spl.din = static_cast<int32_t>(c * 0x10101u + 7u);
+        ref.step();
+        spl.step();
+        assert(ref.neo_assertion_failure == nullptr && spl.neo_assertion_failure == nullptr);
+        assert(spl.out_a == ref.out_a && spl.out_b == ref.out_b && spl.out_cross == ref.out_cross);
+    }
+
+    const int32_t pre_a = ref.out_a;
+    const int32_t pre_b = ref.out_b;
+    const int32_t pre_cross = ref.out_cross;
+    ref.en_a = spl.en_a = 1;
+    ref.en_b = spl.en_b = 1;
+    ref.sel_a = spl.sel_a = 1;
+    ref.fail_b = spl.fail_b = 1;
+    ref.din = spl.din = 0x55AA33CC;
+    ref.step();
+    spl.step();
+    assert(ref.neo_assertion_failure && spl.neo_assertion_failure);
+    assert(std::strcmp(ref.neo_assertion_failure, spl.neo_assertion_failure) == 0);
+    assert(std::strstr(spl.neo_assertion_failure, "p1_large_boom") != nullptr);
+    assert(spl.out_a == pre_a && spl.out_b == pre_b && spl.out_cross == pre_cross);
+
+    ref.neo_assertion_failure = nullptr;
+    spl.neo_assertion_failure = nullptr;
+    ref.fail_b = spl.fail_b = 0;
+    ref.step();
+    spl.step();
+    assert(spl.neo_assertion_failure == nullptr);
+    assert(spl.out_a == ref.out_a && spl.out_b == ref.out_b && spl.out_cross == ref.out_cross);
+
+    // Also test run() under neo_capture_assertions = true with framed check_clk_assertions().
+    {
+        RefSim ref_r;
+        SplitSim spl_r;
+        ref_r.step_reset();
+        spl_r.step_reset();
+        ref_r.neo_capture_assertions = true;
+        spl_r.neo_capture_assertions = true;
+
+        uint64_t r_k = 0, s_k = 0;
+        uint64_t r_done = ref_r.run([&](const RefSim::Outputs& o, RefSim::Inputs& in) -> bool {
+            in.en_a = 1;
+            in.en_b = (r_k % 2 == 0) ? 1 : 0;
+            in.sel_a = (r_k % 3 == 0) ? 1 : 0;
+            in.fail_b = 0;
+            in.din = static_cast<int32_t>(o.out_a ^ static_cast<int32_t>(r_k * 23u + 5u));
+            ++r_k;
+            return true;
+        }, 10);
+        uint64_t s_done = spl_r.run([&](const SplitSim::Outputs& o, SplitSim::Inputs& in) -> bool {
+            in.en_a = 1;
+            in.en_b = (s_k % 2 == 0) ? 1 : 0;
+            in.sel_a = (s_k % 3 == 0) ? 1 : 0;
+            in.fail_b = 0;
+            in.din = static_cast<int32_t>(o.out_a ^ static_cast<int32_t>(s_k * 23u + 5u));
+            ++s_k;
+            return true;
+        }, 10);
+        assert(r_done == 10 && s_done == 10);
+        assert(ref_r.neo_assertion_failure == nullptr && spl_r.neo_assertion_failure == nullptr);
+        assert(spl_r.out_a == ref_r.out_a && spl_r.out_b == ref_r.out_b && spl_r.out_cross == ref_r.out_cross);
+
+        int32_t ref_pre_a = 0, ref_pre_b = 0, ref_pre_cross = 0;
+        int32_t spl_pre_a = 0;
+        uint64_t r_c = 0, s_c = 0;
+        r_done = ref_r.run([&](const RefSim::Outputs& o, RefSim::Inputs& in) -> bool {
+            if (r_c == 4) {
+                ref_pre_a = o.out_a;
+                ref_pre_b = o.out_b;
+                ref_pre_cross = o.out_cross;
+            }
+            in.en_a = 1;
+            in.en_b = 1;
+            in.sel_a = 1;
+            in.fail_b = (r_c == 4) ? 1 : 0;
+            in.din = static_cast<int32_t>(o.out_cross + static_cast<int32_t>(r_c * 41u + 9u));
+            ++r_c;
+            return true;
+        }, 15);
+        s_done = spl_r.run([&](const SplitSim::Outputs& o, SplitSim::Inputs& in) -> bool {
+            if (s_c == 4) {
+                spl_pre_a = o.out_a;
+            }
+            in.en_a = 1;
+            in.en_b = 1;
+            in.sel_a = 1;
+            in.fail_b = (s_c == 4) ? 1 : 0;
+            in.din = static_cast<int32_t>(o.out_cross + static_cast<int32_t>(s_c * 41u + 9u));
+            ++s_c;
+            return true;
+        }, 15);
+        assert(r_done == 4 && s_done == 4);
+        assert(ref_r.neo_assertion_failure && spl_r.neo_assertion_failure);
+        assert(std::strcmp(ref_r.neo_assertion_failure, spl_r.neo_assertion_failure) == 0);
+        assert(std::strstr(spl_r.neo_assertion_failure, "p1_large_boom") != nullptr);
+        assert(spl_pre_a == ref_pre_a);
+        assert(spl_r.out_a == ref_pre_a && ref_r.out_a == ref_pre_a);
+        assert(spl_r.out_b == ref_pre_b && spl_r.out_cross == ref_pre_cross);
+        assert(spl_r.out_a == ref_r.out_a && spl_r.out_b == ref_r.out_b && spl_r.out_cross == ref_r.out_cross);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "split_big_repcut_assert",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+    if has_gxx() {
+        parallel_compile_split_and_run(
+            "split_big_repcut_assert_gcc",
+            "g++",
+            None,
+            &split,
+            "split.sim.hpp",
+            r#"#include "split.sim.hpp"
+int main() { SplitSim s; s.neo_capture_assertions = true; s.step(); return 0; }"#,
+            &["-Werror=attributes"],
+        );
+    }
+}

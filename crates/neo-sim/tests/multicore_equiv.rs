@@ -2008,3 +2008,267 @@ int main() {
         &[],
     );
 }
+
+#[test]
+fn mt_repcut_assertion_capture_partition1_preserves_partition0_state() {
+    let src = r#"
+@top
+module RepCutAssertP1Top(clk: Clock(reset: sync)) {
+  input en_a(Dynamic(clk));
+  input en_b(Dynamic(clk));
+  input din(Dynamic(clk)): Int(32);
+  input fail_b(Dynamic(clk));
+  output out_a(Dynamic(clk)): Int(32);
+  output out_b(Dynamic(clk)): Int(32);
+  output out_cross(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  // Bank A (single heavy cluster so LPT places it in partition 0): no failing assertion.
+  reg a0(t): Int(32) = 10#32;
+  reg a1(t): Int(32) = 20#32;
+  logic am0(t): Int(32) = a0 ^ din;
+  logic am1(t): Int(32) = am0 + a1;
+  logic am2(t): Int(32) = am1 ^ 0x1111#32;
+  logic am3(t): Int(32) = am2 + a0;
+  logic am4(t): Int(32) = am3 ^ 0x2222#32;
+  logic am5(t): Int(32) = am4 + a1;
+  logic am6(t): Int(32) = am5 ^ 0x3333#32;
+  logic am7(t): Int(32) = am6 + a0;
+  logic am8(t): Int(32) = am7 ^ 0x4444#32;
+  logic am9(t): Int(32) = am8 + a1;
+  logic am10(t): Int(32) = am9 ^ 0x5555#32;
+  logic am11(t): Int(32) = am10 + a0;
+  logic am12(t): Int(32) = am11 ^ 0x6666#32;
+  logic am13(t): Int(32) = am12 + a1;
+  logic am14(t): Int(32) = am13 ^ 0x7777#32;
+  logic am15(t): Int(32) = am14 + a0;
+
+  // Bank B (lighter -> partition 1): contains an assertion driven by state + input combinational logic.
+  reg b0(t): Int(32) = 7#32;
+  reg b1(t): Int(32) = 11#32;
+
+  logic b_mix0(t): Int(32) = b0 ^ din;
+  logic b_mix1(t): Int(32) = b_mix0 + b1;
+  logic b_mix2(t): Int(32) = b_mix1 ^ 0x5555#32;
+  logic fail_cond(t) = fail_b && ((b_mix2 | 1#32) != 0#32);
+  logic pred_b(t) = !fail_cond;
+
+  seq clk {
+    if en_a {
+      a0 = a0 + b0 + am15 + 1#32;
+    } else {
+      a0 = a0 + am15 + 3#32;
+    }
+  }
+  seq clk {
+    a1 = a1 ^ am15;
+  }
+  seq clk {
+    assert(pred_b, "p1_boom");
+    if en_b {
+      b0 = b0 + a0 + b_mix2;
+      b1 = b1 ^ b0;
+    } else {
+      b1 = b1 + 3#32;
+    }
+  }
+
+  assign out_a = a0 ^ a1;
+  assign out_b = b0 + b1;
+  assign out_cross = a0 + b0;
+}
+"#;
+    let design = compile_neo_source(src);
+    let (h1, _) = emit_sim_cpp(&design, "RefSim", 1, false);
+    let (h2, rep2) = emit_sim_cpp(&design, "MtSim", 2, true);
+    let (_, pr2) = &rep2.intra_cycle_partitions[0];
+    assert!(pr2.applied, "expected K=2 RepCut applied: {pr2:?}");
+    assert_eq!(pr2.num_partitions, 2);
+    assert!(
+        !h2.contains("step_clk_serial"),
+        "expected step_clk_serial() to be eliminated"
+    );
+    assert!(
+        h2.contains("check_clk_assertions"),
+        "expected cold check_clk_assertions() in partitioned header"
+    );
+    let p0_fn = h2
+        .split("void step_part_0(")
+        .nth(1)
+        .and_then(|s| s.split("void step_part_1(").next())
+        .expect("step_part_0 body");
+    assert!(
+        !p0_fn.contains("p1_boom"),
+        "expected partition 0 to have no p1_boom assertion"
+    );
+    let p1_fn = h2
+        .split("void step_part_1(")
+        .nth(1)
+        .and_then(|s| s.split("void eval_post_barrier_outputs(").next())
+        .expect("step_part_1 body");
+    assert!(
+        p1_fn.contains("p1_boom"),
+        "expected partition 1 to own p1_boom assertion"
+    );
+
+    let cpp_main = r#"
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include "ref_sim.hpp"
+#include "mt_sim.hpp"
+
+int main() {
+  // 1. step_clk() under neo_capture_assertions = true: normal, failing P1, and recovery.
+  {
+    RefSim ref;
+    MtSim mt;
+    MtSim mt1;
+    mt1.set_threads(1u);
+    ref.step_clk_reset();
+    mt.step_clk_reset();
+    mt1.step_clk_reset();
+    ref.neo_capture_assertions = true;
+    mt.neo_capture_assertions = true;
+    mt1.neo_capture_assertions = true;
+
+    for (uint64_t c = 0; c < 30; ++c) {
+      const uint8_t ea = (c % 2 == 0) ? 1 : 0;
+      const uint8_t eb = (c % 3 != 0) ? 1 : 0;
+      const int32_t din = static_cast<int32_t>(c * 0x10203u + 17u);
+      ref.en_a = mt.en_a = mt1.en_a = ea;
+      ref.en_b = mt.en_b = mt1.en_b = eb;
+      ref.din = mt.din = mt1.din = din;
+      ref.fail_b = mt.fail_b = mt1.fail_b = 0;
+      ref.step_clk();
+      mt.step_clk();
+      mt1.step_clk();
+      assert(ref.neo_assertion_failure == nullptr);
+      assert(mt.neo_assertion_failure == nullptr);
+      assert(mt1.neo_assertion_failure == nullptr);
+      assert(mt.out_a == ref.out_a && mt1.out_a == ref.out_a);
+      assert(mt.out_b == ref.out_b && mt1.out_b == ref.out_b);
+      assert(mt.out_cross == ref.out_cross && mt1.out_cross == ref.out_cross);
+    }
+
+    const int32_t pre_a = ref.out_a;
+    const int32_t pre_b = ref.out_b;
+    const int32_t pre_cross = ref.out_cross;
+
+    // Trigger assertion in partition 1; partition 0 must stay completely unmodified.
+    ref.en_a = mt.en_a = mt1.en_a = 1;
+    ref.en_b = mt.en_b = mt1.en_b = 1;
+    ref.din = mt.din = mt1.din = 0x12345678;
+    ref.fail_b = mt.fail_b = mt1.fail_b = 1;
+    ref.step_clk();
+    mt.step_clk();
+    mt1.step_clk();
+    assert(ref.neo_assertion_failure != nullptr);
+    assert(mt.neo_assertion_failure != nullptr);
+    assert(mt1.neo_assertion_failure != nullptr);
+    assert(std::strcmp(ref.neo_assertion_failure, mt.neo_assertion_failure) == 0);
+    assert(std::strcmp(ref.neo_assertion_failure, mt1.neo_assertion_failure) == 0);
+    assert(std::strstr(mt.neo_assertion_failure, "p1_boom") != nullptr);
+    assert(mt.out_a == pre_a && mt1.out_a == pre_a && ref.out_a == pre_a);
+    assert(mt.out_b == pre_b && mt1.out_b == pre_b && ref.out_b == pre_b);
+    assert(mt.out_cross == pre_cross && mt1.out_cross == pre_cross && ref.out_cross == pre_cross);
+
+    // Clear failure and continue stepping: internal P0/P1 registers must match T=1 cycle-for-cycle.
+    ref.neo_assertion_failure = nullptr;
+    mt.neo_assertion_failure = nullptr;
+    mt1.neo_assertion_failure = nullptr;
+    for (uint64_t c = 0; c < 15; ++c) {
+      ref.en_a = mt.en_a = mt1.en_a = 1;
+      ref.en_b = mt.en_b = mt1.en_b = 1;
+      ref.din = mt.din = mt1.din = static_cast<int32_t>(c * 97u + 5u);
+      ref.fail_b = mt.fail_b = mt1.fail_b = 0;
+      ref.step_clk();
+      mt.step_clk();
+      mt1.step_clk();
+      assert(mt.neo_assertion_failure == nullptr);
+      assert(mt.out_a == ref.out_a && mt1.out_a == ref.out_a);
+      assert(mt.out_b == ref.out_b && mt1.out_b == ref.out_b);
+      assert(mt.out_cross == ref.out_cross && mt1.out_cross == ref.out_cross);
+    }
+  }
+
+  // 2. run_clk() under neo_capture_assertions = true: non-failing and failing cycles.
+  {
+    RefSim ref;
+    MtSim mt;
+    ref.step_clk_reset();
+    mt.step_clk_reset();
+    ref.neo_capture_assertions = true;
+    mt.neo_capture_assertions = true;
+
+    uint64_t r_k = 0, m_k = 0;
+    uint64_t r_done = ref.run_clk([&](const RefSim::Outputs& o, RefSim::Inputs& in) -> bool {
+      in.en_a = 1;
+      in.en_b = (r_k % 2 == 0) ? 1 : 0;
+      in.din = static_cast<int32_t>(o.out_a ^ static_cast<int32_t>(r_k * 13u));
+      in.fail_b = 0;
+      ++r_k;
+      return true;
+    }, 12);
+    uint64_t m_done = mt.run_clk([&](const MtSim::Outputs& o, MtSim::Inputs& in) -> bool {
+      in.en_a = 1;
+      in.en_b = (m_k % 2 == 0) ? 1 : 0;
+      in.din = static_cast<int32_t>(o.out_a ^ static_cast<int32_t>(m_k * 13u));
+      in.fail_b = 0;
+      ++m_k;
+      return true;
+    }, 12);
+    assert(r_done == 12 && m_done == 12);
+    assert(ref.neo_assertion_failure == nullptr && mt.neo_assertion_failure == nullptr);
+    assert(mt.out_a == ref.out_a && mt.out_b == ref.out_b && mt.out_cross == ref.out_cross);
+
+    const int32_t pre_a = ref.out_a;
+    const int32_t pre_b = ref.out_b;
+    const int32_t pre_cross = ref.out_cross;
+    int32_t ref_before_fail_a = pre_a;
+    int32_t mt_before_fail_a = pre_a;
+
+    uint64_t r_c = 0, m_c = 0;
+    r_done = ref.run_clk([&](const RefSim::Outputs& o, RefSim::Inputs& in) -> bool {
+      if (r_c == 5) ref_before_fail_a = o.out_a;
+      in.en_a = 1;
+      in.en_b = 1;
+      in.din = static_cast<int32_t>(o.out_cross + static_cast<int32_t>(r_c * 31u + 1u));
+      in.fail_b = (r_c == 5) ? 1 : 0;
+      ++r_c;
+      return true;
+    }, 20);
+    m_done = mt.run_clk([&](const MtSim::Outputs& o, MtSim::Inputs& in) -> bool {
+      if (m_c == 5) mt_before_fail_a = o.out_a;
+      in.en_a = 1;
+      in.en_b = 1;
+      in.din = static_cast<int32_t>(o.out_cross + static_cast<int32_t>(m_c * 31u + 1u));
+      in.fail_b = (m_c == 5) ? 1 : 0;
+      ++m_c;
+      return true;
+    }, 20);
+    assert(r_done == 5 && m_done == 5);
+    assert(ref.neo_assertion_failure && mt.neo_assertion_failure);
+    assert(std::strcmp(ref.neo_assertion_failure, mt.neo_assertion_failure) == 0);
+    assert(mt_before_fail_a == ref_before_fail_a);
+    assert(mt.out_a == ref_before_fail_a && ref.out_a == ref_before_fail_a);
+    assert(mt.out_a == ref.out_a && mt.out_b == ref.out_b && mt.out_cross == ref.out_cross);
+
+    ref.neo_assertion_failure = nullptr;
+    mt.neo_assertion_failure = nullptr;
+    ref.fail_b = mt.fail_b = 0;
+    ref.step_clk();
+    mt.step_clk();
+    assert(mt.neo_assertion_failure == nullptr);
+    assert(mt.out_a == ref.out_a && mt.out_b == ref.out_b && mt.out_cross == ref.out_cross);
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp(
+        "repcut_assert_p1_preserves_p0",
+        &[("ref_sim.hpp", &h1), ("mt_sim.hpp", &h2)],
+        cpp_main,
+        &[],
+    );
+}

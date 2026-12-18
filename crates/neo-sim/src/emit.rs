@@ -266,6 +266,13 @@ pub(crate) struct FoldedAssertionPlan {
     pub(crate) groups: Vec<FoldedAssertionGroup>,
 }
 
+pub(crate) struct AssertConePlan {
+    pub(crate) live_nodes: Vec<CombNode>,
+    pub(crate) guard_plan: PreSeqGuardPlan,
+    pub(crate) external_uses: HashSet<FlatSigId>,
+    pub(crate) assertion_plan: FoldedAssertionPlan,
+}
+
 pub(crate) enum ReadScope<'a> {
     /// Top-level / `eval_comb` / `step`: reads ports from `this->`, stateful regs from `r_`,
     /// ring outputs from `pipe_ring_k[pipe_head_k].o_slot`, comb wires from locals `w_`.
@@ -3650,25 +3657,31 @@ impl<'a> CppEmitter<'a> {
         self.line("}");
         self.blank();
 
-        // 4. `step_<clk>_serial()` fallback when capturing assertions.
-        if !self.flat.assertions.is_empty() {
+        // 4. Cold `check_<clk>_assertions()` when capturing assertions (`neo_capture_assertions`).
+        let has_dom_asserts = self.flat.assertions.iter().any(|a| a.clock == dom.clock);
+        if has_dom_asserts {
+            let assert_plan = self.plan_assert_cone(dom);
             self.part_ctx = PartitionEmitMode::Serial;
-            self.line(&format!("void step_{cname}_serial() noexcept {{"));
+            self.assert_return_bool = true;
+            self.line(&format!(
+                "[[gnu::cold]] [[gnu::noinline]] bool check_{cname}_assertions() noexcept {{"
+            ));
             self.indent += 1;
-            self.emit_domain_step_body(dom, false)?;
-            self.line("eval_comb();");
+            let body_res = self.emit_check_assertions_body(dom, &assert_plan);
             self.indent -= 1;
             self.line("}");
+            self.assert_return_bool = false;
             self.part_ctx = PartitionEmitMode::None;
+            body_res?;
             self.blank();
         }
 
         // 5. Public `step_<clk>()`
         self.line(&format!("void step_{cname}() noexcept {{"));
         self.indent += 1;
-        if !self.flat.assertions.is_empty() {
+        if has_dom_asserts {
             self.line(&format!(
-                "if (__builtin_expect(neo_capture_assertions, 0)) {{ step_{cname}_serial(); return; }}"
+                "if (__builtin_expect(neo_capture_assertions, 0)) {{ if (check_{cname}_assertions()) return; }}"
             ));
         }
         self.line(&format!("step_{cname}_parallel_dispatch();"));
@@ -3707,22 +3720,15 @@ impl<'a> CppEmitter<'a> {
             for name in &ins {
                 self.line(&format!("{name} = _in.{name};"));
             }
-            if !self.flat.assertions.is_empty() {
+            if has_dom_asserts {
                 self.line("if (__builtin_expect(neo_capture_assertions, 0)) {");
-                self.line(&format!("  step_{cname}_serial();"));
-                self.line("  if (neo_assertion_failure != nullptr) break;");
-                self.line("} else {");
-                self.line(&format!(
-                    "  step_{cname}_parallel_dispatch_pool(_pool, _active);"
-                ));
-                self.line("  eval_post_barrier_outputs();");
+                self.line(&format!("  if (check_{cname}_assertions()) break;"));
                 self.line("}");
-            } else {
-                self.line(&format!(
-                    "step_{cname}_parallel_dispatch_pool(_pool, _active);"
-                ));
-                self.line("eval_post_barrier_outputs();");
             }
+            self.line(&format!(
+                "step_{cname}_parallel_dispatch_pool(_pool, _active);"
+            ));
+            self.line("eval_post_barrier_outputs();");
             self.indent -= 1;
             self.line("}");
             for name in &ins {
@@ -4672,23 +4678,12 @@ impl<'a> CppEmitter<'a> {
         }
     }
 
-    pub(crate) fn seed_domain_guard_uses(
-        &self,
-        dom: &ClockDomainAnalysis,
-        reset_active: bool,
-        assertion_plan: &FoldedAssertionPlan,
-    ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
-        self.seed_domain_guard_uses_subset(dom, reset_active, assertion_plan, None, None, None)
-    }
-
-    pub(crate) fn seed_domain_guard_uses_subset(
+    pub(crate) fn seed_assertion_guard_uses_subset(
         &self,
         dom: &ClockDomainAnalysis,
         reset_active: bool,
         assertion_plan: &FoldedAssertionPlan,
         allowed_asserts: Option<&HashSet<usize>>,
-        allowed_mems: Option<&HashSet<usize>>,
-        allowed_islands: Option<&HashSet<usize>>,
     ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
         let mut unconditional_reads: HashSet<FlatSigId> = HashSet::new();
         let mut extra_guarded_reads: Vec<(FlatSigId, HashSet<FlatSigId>)> = Vec::new();
@@ -4813,6 +4808,182 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
+        (unconditional_reads, extra_guarded_reads)
+    }
+
+    /// Computes the backward combinational cone of active steady-state assertions on `dom.clock`.
+    pub(crate) fn plan_assert_cone(&self, dom: &ClockDomainAnalysis) -> AssertConePlan {
+        let mut owned_comb: HashSet<CombNode> = HashSet::new();
+        for d in &self.analyzed.domains {
+            for isl in &d.fused_islands {
+                owned_comb.extend(isl.owned_comb_nodes.iter().copied());
+            }
+        }
+
+        let topo = &self.analyzed.comb_topo;
+        let mut node_reads: Vec<Vec<FlatSigId>> = Vec::with_capacity(topo.len());
+        let mut drivers_by_sig: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+        let mut rs = HashSet::new();
+        let mut ws = Vec::new();
+        for (idx, &cnode) in topo.iter().enumerate() {
+            if owned_comb.contains(&cnode) {
+                node_reads.push(Vec::new());
+                continue;
+            }
+            ws.clear();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            ws.sort_unstable_by_key(|s| s.0);
+            ws.dedup();
+            for &w in &ws {
+                drivers_by_sig.entry(w).or_default().push(idx);
+            }
+            rs.clear();
+            collect_comb_node_read_sigs(cnode, self.flat, &mut rs);
+            node_reads.push(rs.iter().copied().collect());
+        }
+
+        let mut visited_sigs: HashSet<FlatSigId> = HashSet::new();
+        let mut queue: VecDeque<FlatSigId> = VecDeque::new();
+        for check in &self.flat.assertions {
+            if check.clock == dom.clock && visited_sigs.insert(check.predicate) {
+                queue.push_back(check.predicate);
+            }
+        }
+        let mut visited_nodes: HashSet<usize> = HashSet::new();
+        while let Some(sig) = queue.pop_front() {
+            let kind = self.flat.signal(sig).kind;
+            if kind == SignalKind::Reg
+                || kind == SignalKind::PortInput
+                || self.analyzed.ring_output_regs.contains_key(&sig)
+            {
+                continue;
+            }
+            if let Some(drivers) = drivers_by_sig.get(&sig) {
+                for &nidx in drivers {
+                    if visited_nodes.insert(nidx) {
+                        for &rsig in &node_reads[nidx] {
+                            if visited_sigs.insert(rsig) {
+                                queue.push_back(rsig);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut node_indices: Vec<usize> = visited_nodes.into_iter().collect();
+        node_indices.sort_unstable();
+        let assert_cone_nodes: Vec<CombNode> =
+            node_indices.into_iter().map(|idx| topo[idx]).collect();
+
+        let mut available_wires = self.cached_state_wire_set.clone();
+        let mut available_outputs = self.cached_state_output_set.clone();
+        for &cnode in &assert_cone_nodes {
+            ws.clear();
+            collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
+            for &sig in &ws {
+                match self.flat.signal(sig).kind {
+                    SignalKind::Wire => {
+                        available_wires.insert(sig);
+                    }
+                    SignalKind::PortOutput => {
+                        available_outputs.insert(sig);
+                    }
+                    SignalKind::PortInput | SignalKind::Reg => {}
+                }
+            }
+        }
+
+        let assertion_plan =
+            self.plan_folded_assertions(dom, false, &available_wires, &available_outputs);
+        let (unconditional_reads, extra_guarded_reads) =
+            self.seed_assertion_guard_uses_subset(dom, false, &assertion_plan, None);
+        let non_scalar_regs: HashSet<FlatSigId> = self.unpacked_arrays.keys().copied().collect();
+        let empty_wdefs = WireDefs::default();
+        let empty_set = HashSet::new();
+        let guard_plan = plan_pre_seq_guards(
+            &assert_cone_nodes,
+            &[],
+            &empty_wdefs,
+            &self.guaranteed_onehot,
+            &unconditional_reads,
+            &extra_guarded_reads,
+            &self.cached_state_wire_set,
+            &self.cached_state_output_set,
+            &non_scalar_regs,
+            &empty_set,
+            &empty_set,
+            self.flat,
+        );
+        let live_nodes: Vec<CombNode> = assert_cone_nodes
+            .into_iter()
+            .filter(|cnode| {
+                ws.clear();
+                collect_comb_node_written_sigs(*cnode, self.flat, &mut ws);
+                ws.is_empty() || !ws.iter().all(|s| guard_plan.dead_sigs.contains(s))
+            })
+            .collect();
+        let mut external_uses = unconditional_reads;
+        for (s, _) in &extra_guarded_reads {
+            external_uses.insert(*s);
+        }
+        self.collect_assertion_reads_for_dom(dom, false, &assertion_plan, &mut external_uses);
+        for gs in guard_plan.node_guards.values() {
+            external_uses.extend(gs.iter().copied());
+        }
+        AssertConePlan {
+            live_nodes,
+            guard_plan,
+            external_uses,
+            assertion_plan,
+        }
+    }
+
+    pub(crate) fn emit_check_assertions_body(
+        &mut self,
+        dom: &ClockDomainAnalysis,
+        plan: &AssertConePlan,
+    ) -> Result<(), SimError> {
+        let mut dst_map: HashMap<FlatSigId, String> = HashMap::new();
+        let mut local_wires: HashMap<FlatSigId, String> = HashMap::new();
+        let empty_overrides = HashMap::new();
+        self.emit_clustered_comb_nodes(
+            &plan.live_nodes,
+            &plan.guard_plan.node_guards,
+            &plan.external_uses,
+            &empty_overrides,
+            &mut dst_map,
+            &mut local_wires,
+        )?;
+        let empty_ring = HashMap::new();
+        let ascope = ReadScope::Member {
+            overrides: &local_wires,
+            ring_elem_overrides: &empty_ring,
+        };
+        self.emit_assertions_only(dom, false, &plan.assertion_plan, &ascope);
+        self.line("return false;");
+        Ok(())
+    }
+
+    pub(crate) fn seed_domain_guard_uses(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        assertion_plan: &FoldedAssertionPlan,
+    ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
+        self.seed_domain_guard_uses_subset(dom, reset_active, assertion_plan, None, None, None)
+    }
+
+    pub(crate) fn seed_domain_guard_uses_subset(
+        &self,
+        dom: &ClockDomainAnalysis,
+        reset_active: bool,
+        assertion_plan: &FoldedAssertionPlan,
+        allowed_asserts: Option<&HashSet<usize>>,
+        allowed_mems: Option<&HashSet<usize>>,
+        allowed_islands: Option<&HashSet<usize>>,
+    ) -> (HashSet<FlatSigId>, Vec<(FlatSigId, HashSet<FlatSigId>)>) {
+        let (mut unconditional_reads, mut extra_guarded_reads) =
+            self.seed_assertion_guard_uses_subset(dom, reset_active, assertion_plan, allowed_asserts);
         for (mi, ram) in self.flat.memories.iter().enumerate() {
             if allowed_mems.is_some_and(|s| !s.contains(&mi)) {
                 continue;
@@ -7701,100 +7872,13 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let (early_nodes, late_nodes): (Vec<CombNode>, Vec<CombNode>) =
-            if steady_plan.groups.is_empty() || steady_plan.base_pre_nodes.is_empty() {
-                (steady_plan.base_pre_nodes.clone(), Vec::new())
-            } else {
-                let n = steady_plan.base_pre_nodes.len();
-                let mut g_owned_mems: HashSet<usize> = HashSet::new();
-                let mut g_owned_island_regs: HashSet<FlatSigId> = HashSet::new();
-                let mut g_written_regs: HashSet<FlatSigId> = HashSet::new();
-                let mut tmp_rs = HashSet::new();
-                for grp in &steady_plan.groups {
-                    g_owned_mems.extend(grp.memories.iter().copied());
-                    for &ii in &grp.island_indices {
-                        g_owned_island_regs
-                            .extend(dom.fused_islands[ii].output_regs.iter().copied());
-                    }
-                    collect_stmt_sig_io(&grp.seq_stmts, &mut g_written_regs, &mut tmp_rs);
-                }
-                let cross_shadow_set: HashSet<FlatSigId> =
-                    steady_plan.cross_shadows.iter().copied().collect();
-
-                let mut node_writes: Vec<Vec<FlatSigId>> = Vec::with_capacity(n);
-                let mut node_reads: Vec<Vec<FlatSigId>> = Vec::with_capacity(n);
-                let mut writers_of: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
-                let mut r_set = HashSet::new();
-                for (idx, &cnode) in steady_plan.base_pre_nodes.iter().enumerate() {
-                    let mut ws = Vec::new();
-                    collect_comb_node_written_sigs(cnode, self.flat, &mut ws);
-                    ws.sort();
-                    ws.dedup();
-                    for &w in &ws {
-                        writers_of.entry(w).or_default().push(idx);
-                    }
-                    r_set.clear();
-                    collect_comb_node_read_sigs(cnode, self.flat, &mut r_set);
-                    if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
-                        r_set.extend(gs.iter().copied());
-                    }
-                    node_writes.push(ws);
-                    node_reads.push(r_set.iter().copied().collect());
-                }
-
-                let mut is_early = vec![false; n];
-                let mut queue: Vec<usize> = Vec::new();
-                for (idx, &cnode) in steady_plan.base_pre_nodes.iter().enumerate() {
-                    let seed = node_writes[idx].iter().any(|w| {
-                        early_needed_sigs.contains(w)
-                            || self.flat.signal(*w).kind == SignalKind::PortOutput
-                            || self.cached_state_wire_set.contains(w)
-                    }) || matches!(
-                        cnode,
-                        CombNode::MemoryRead { memory, .. } if g_owned_mems.contains(&memory)
-                    ) || node_reads[idx].iter().any(|r| {
-                        g_owned_island_regs.contains(r)
-                            || (g_written_regs.contains(r) && !cross_shadow_set.contains(r))
-                    });
-                    if seed {
-                        is_early[idx] = true;
-                        queue.push(idx);
-                    }
-                }
-                while let Some(idx) = queue.pop() {
-                    for &w in &node_writes[idx] {
-                        if let Some(ws) = writers_of.get(&w) {
-                            for &wi in ws {
-                                if !is_early[wi] {
-                                    is_early[wi] = true;
-                                    queue.push(wi);
-                                }
-                            }
-                        }
-                    }
-                    for &r in &node_reads[idx] {
-                        if let Some(ws) = writers_of.get(&r) {
-                            for &wi in ws {
-                                if !is_early[wi] {
-                                    is_early[wi] = true;
-                                    queue.push(wi);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut early = Vec::new();
-                let mut late = Vec::new();
-                for (idx, &cnode) in steady_plan.base_pre_nodes.iter().enumerate() {
-                    if is_early[idx] {
-                        early.push(cnode);
-                    } else {
-                        late.push(cnode);
-                    }
-                }
-                (early, late)
-            };
+        let (early_nodes, late_nodes) = split_early_late_base_pre_nodes(
+            self.flat,
+            dom,
+            steady_plan,
+            &early_needed_sigs,
+            &self.cached_state_wire_set,
+        );
 
         let mut early_external_uses = early_needed_sigs;
         early_external_uses.extend(base_post_reads.iter().copied());
@@ -13850,6 +13934,105 @@ fn ring_wrap_expr(isl: &PipelineIsland, offset: &str) -> String {
     } else {
         format!("((_base_head_{} + {offset}) % {}U)", isl.id, isl.depth)
     }
+}
+
+pub(crate) fn split_early_late_base_pre_nodes(
+    flat: &FlatDesign,
+    dom: &ClockDomainAnalysis,
+    steady_plan: &DomainSteadyPlan,
+    early_needed_sigs: &HashSet<FlatSigId>,
+    cached_state_wire_set: &HashSet<FlatSigId>,
+) -> (Vec<CombNode>, Vec<CombNode>) {
+    if steady_plan.groups.is_empty() || steady_plan.base_pre_nodes.is_empty() {
+        return (steady_plan.base_pre_nodes.clone(), Vec::new());
+    }
+    let n = steady_plan.base_pre_nodes.len();
+    let mut g_owned_mems: HashSet<usize> = HashSet::new();
+    let mut g_owned_island_regs: HashSet<FlatSigId> = HashSet::new();
+    let mut g_written_regs: HashSet<FlatSigId> = HashSet::new();
+    let mut tmp_rs = HashSet::new();
+    for grp in &steady_plan.groups {
+        g_owned_mems.extend(grp.memories.iter().copied());
+        for &ii in &grp.island_indices {
+            g_owned_island_regs.extend(dom.fused_islands[ii].output_regs.iter().copied());
+        }
+        collect_stmt_sig_io(&grp.seq_stmts, &mut g_written_regs, &mut tmp_rs);
+    }
+    let cross_shadow_set: HashSet<FlatSigId> = steady_plan.cross_shadows.iter().copied().collect();
+
+    let mut node_writes: Vec<Vec<FlatSigId>> = Vec::with_capacity(n);
+    let mut node_reads: Vec<Vec<FlatSigId>> = Vec::with_capacity(n);
+    let mut writers_of: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+    let mut r_set = HashSet::new();
+    for (idx, &cnode) in steady_plan.base_pre_nodes.iter().enumerate() {
+        let mut ws = Vec::new();
+        collect_comb_node_written_sigs(cnode, flat, &mut ws);
+        ws.sort();
+        ws.dedup();
+        for &w in &ws {
+            writers_of.entry(w).or_default().push(idx);
+        }
+        r_set.clear();
+        collect_comb_node_read_sigs(cnode, flat, &mut r_set);
+        if let Some(gs) = steady_plan.guard_plan.node_guards.get(&cnode) {
+            r_set.extend(gs.iter().copied());
+        }
+        node_writes.push(ws);
+        node_reads.push(r_set.iter().copied().collect());
+    }
+
+    let mut is_early = vec![false; n];
+    let mut queue: Vec<usize> = Vec::new();
+    for (idx, &cnode) in steady_plan.base_pre_nodes.iter().enumerate() {
+        let seed = node_writes[idx].iter().any(|w| {
+            early_needed_sigs.contains(w)
+                || flat.signal(*w).kind == SignalKind::PortOutput
+                || cached_state_wire_set.contains(w)
+        }) || matches!(
+            cnode,
+            CombNode::MemoryRead { memory, .. } if g_owned_mems.contains(&memory)
+        ) || node_reads[idx].iter().any(|r| {
+            g_owned_island_regs.contains(r)
+                || (g_written_regs.contains(r) && !cross_shadow_set.contains(r))
+        });
+        if seed {
+            is_early[idx] = true;
+            queue.push(idx);
+        }
+    }
+    while let Some(idx) = queue.pop() {
+        for &w in &node_writes[idx] {
+            if let Some(ws) = writers_of.get(&w) {
+                for &wi in ws {
+                    if !is_early[wi] {
+                        is_early[wi] = true;
+                        queue.push(wi);
+                    }
+                }
+            }
+        }
+        for &r in &node_reads[idx] {
+            if let Some(ws) = writers_of.get(&r) {
+                for &wi in ws {
+                    if !is_early[wi] {
+                        is_early[wi] = true;
+                        queue.push(wi);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut early = Vec::new();
+    let mut late = Vec::new();
+    for (idx, &cnode) in steady_plan.base_pre_nodes.iter().enumerate() {
+        if is_early[idx] {
+            early.push(cnode);
+        } else {
+            late.push(cnode);
+        }
+    }
+    (early, late)
 }
 
 pub(crate) fn collect_comb_node_written_sigs(node: CombNode, flat: &FlatDesign, out: &mut Vec<FlatSigId>) {
