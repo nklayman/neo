@@ -158,9 +158,12 @@ pub(crate) struct Elaborator<'a> {
     pub(crate) module_debug: BTreeMap<ModuleId, neo_ir::IrModuleDebug>,
     pub(crate) top_modules: Vec<ModuleId>,
     pub(crate) used_module_names: HashSet<String>,
+    pub(crate) module_name_counters: HashMap<String, u32>,
     pub(crate) reserved_top_names: HashMap<SpecKey, String>,
     pub(crate) clock_gate_module: Option<ModuleId>,
     pub(crate) cdc_mod_cache: HashMap<cdc::CdcModKey, ModuleId>,
+    pub(crate) reset_dep_cache: HashMap<(FileId, usize), bool>,
+    pub(crate) binding_val_cache: HashMap<(FileId, usize), crate::value::Val>,
     pub(crate) next_module_id: u32,
 }
 
@@ -185,9 +188,12 @@ impl<'a> Elaborator<'a> {
             module_debug: BTreeMap::new(),
             top_modules: Vec::new(),
             used_module_names,
+            module_name_counters: HashMap::new(),
             reserved_top_names: HashMap::new(),
             clock_gate_module: None,
             cdc_mod_cache: HashMap::new(),
+            reset_dep_cache: HashMap::new(),
+            binding_val_cache: HashMap::new(),
             next_module_id: 0,
         }
     }
@@ -282,13 +288,13 @@ impl<'a> Elaborator<'a> {
         if self.used_module_names.insert(base.clone()) {
             return base;
         }
-        let mut idx = 1u32;
+        let counter = self.module_name_counters.entry(base.clone()).or_insert(1);
         loop {
-            let cand = format!("{base}_{idx}");
+            let cand = format!("{base}_{}", *counter);
+            *counter += 1;
             if self.used_module_names.insert(cand.clone()) {
                 return cand;
             }
-            idx += 1;
         }
     }
 

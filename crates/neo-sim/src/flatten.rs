@@ -1064,50 +1064,62 @@ impl<'a> Flattener<'a> {
 }
 
 fn infer_expr_timing(expr: &Expr, signals: &[FlatSignal]) -> Option<FlatTiming> {
-    fn join_opt(a: Option<FlatTiming>, b: Option<FlatTiming>) -> Option<FlatTiming> {
-        match (a, b) {
-            (None, x) | (x, None) => x,
-            (Some(x), Some(y)) => Some(x.join(&y)),
+    let mut acc: Option<FlatTiming> = None;
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        let leaf = match e {
+            Expr::Const(_) => Some(FlatTiming::Constant),
+            Expr::Signal { id, .. } => {
+                signals.get(id.0 as usize).and_then(|s| s.timing.clone())
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => {
+                stack.push(operand);
+                None
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+                None
+            }
+            Expr::Concat { parts, .. } => {
+                for p in parts.iter().rev() {
+                    stack.push(p);
+                }
+                Some(FlatTiming::Constant)
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(else_val);
+                stack.push(then_val);
+                stack.push(cond);
+                None
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                for el in elements.iter().rev() {
+                    stack.push(el);
+                }
+                stack.push(index);
+                None
+            }
+        };
+        if let Some(t) = leaf {
+            acc = Some(match acc {
+                None => t,
+                Some(prev) => prev.join(&t),
+            });
         }
     }
-    match expr {
-        Expr::Const(_) => Some(FlatTiming::Constant),
-        Expr::Signal { id, .. } => signals.get(id.0 as usize).and_then(|s| s.timing.clone()),
-        Expr::Unary { operand, .. }
-        | Expr::Slice { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => infer_expr_timing(operand, signals),
-        Expr::Binary { lhs, rhs, .. } => join_opt(
-            infer_expr_timing(lhs, signals),
-            infer_expr_timing(rhs, signals),
-        ),
-        Expr::Concat { parts, .. } => Some(
-            parts
-                .iter()
-                .filter_map(|p| infer_expr_timing(p, signals))
-                .fold(FlatTiming::Constant, |acc, part| acc.join(&part)),
-        ),
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => join_opt(
-            join_opt(
-                infer_expr_timing(cond, signals),
-                infer_expr_timing(then_val, signals),
-            ),
-            infer_expr_timing(else_val, signals),
-        ),
-        Expr::Select {
-            index, elements, ..
-        } => elements
-            .iter()
-            .fold(infer_expr_timing(index, signals), |acc, e| {
-                join_opt(acc, infer_expr_timing(e, signals))
-            }),
-    }
+    acc
 }
 
 fn infer_stmt_timings(
@@ -1141,9 +1153,31 @@ fn infer_stmt_timings(
                 then_stmts,
                 else_stmts,
             } => {
-                let next_guard = join_with_guard(infer_expr_timing(cond, signals), guard);
-                infer_stmt_timings(then_stmts, signals, next_guard.as_ref(), out);
-                infer_stmt_timings(else_stmts, signals, next_guard.as_ref(), out);
+                let mut cur_cond = cond;
+                let mut cur_then = then_stmts.as_slice();
+                let mut cur_else = else_stmts.as_slice();
+                let mut cur_guard = guard.cloned();
+                loop {
+                    cur_guard = join_with_guard(
+                        infer_expr_timing(cur_cond, signals),
+                        cur_guard.as_ref(),
+                    );
+                    infer_stmt_timings(cur_then, signals, cur_guard.as_ref(), out);
+                    if cur_else.len() == 1
+                        && let Stmt::If {
+                            cond: nc,
+                            then_stmts: nt,
+                            else_stmts: ne,
+                        } = &cur_else[0]
+                    {
+                        cur_cond = nc;
+                        cur_then = nt.as_slice();
+                        cur_else = ne.as_slice();
+                    } else {
+                        infer_stmt_timings(cur_else, signals, cur_guard.as_ref(), out);
+                        break;
+                    }
+                }
             }
             Stmt::Case {
                 scrutinee,
@@ -1237,12 +1271,43 @@ fn remap_expr(expr: &Expr, map: &HashMap<SignalId, FlatSigId>) -> Result<Expr, S
             then_val,
             else_val,
             width,
-        } => Expr::Mux {
-            cond: Box::new(remap_expr(cond, map)?),
-            then_val: Box::new(remap_expr(then_val, map)?),
-            else_val: Box::new(remap_expr(else_val, map)?),
-            width: *width,
-        },
+        } => {
+            if matches!(else_val.as_ref(), Expr::Mux { .. }) {
+                let mut arms = vec![(cond.as_ref(), then_val.as_ref(), *width)];
+                let mut cur = else_val.as_ref();
+                while let Expr::Mux {
+                    cond: nc,
+                    then_val: nt,
+                    else_val: ne,
+                    width: nw,
+                } = cur
+                {
+                    arms.push((nc.as_ref(), nt.as_ref(), *nw));
+                    cur = ne.as_ref();
+                }
+                let mut remapped_arms = Vec::with_capacity(arms.len());
+                for (ac, at, aw) in arms {
+                    remapped_arms.push((remap_expr(ac, map)?, remap_expr(at, map)?, aw));
+                }
+                let mut acc = remap_expr(cur, map)?;
+                for (rc, rt, rw) in remapped_arms.into_iter().rev() {
+                    acc = Expr::Mux {
+                        cond: Box::new(rc),
+                        then_val: Box::new(rt),
+                        else_val: Box::new(acc),
+                        width: rw,
+                    };
+                }
+                acc
+            } else {
+                Expr::Mux {
+                    cond: Box::new(remap_expr(cond, map)?),
+                    then_val: Box::new(remap_expr(then_val, map)?),
+                    else_val: Box::new(remap_expr(else_val, map)?),
+                    width: *width,
+                }
+            }
+        }
         Expr::Select {
             index,
             elements,
@@ -1272,11 +1337,47 @@ fn remap_stmts(stmts: &[Stmt], map: &HashMap<SignalId, FlatSigId>) -> Result<Vec
                 cond,
                 then_stmts,
                 else_stmts,
-            } => Ok(Stmt::If {
-                cond: remap_expr(cond, map)?,
-                then_stmts: remap_stmts(then_stmts, map)?,
-                else_stmts: remap_stmts(else_stmts, map)?,
-            }),
+            } => {
+                if else_stmts.len() == 1 && matches!(else_stmts[0], Stmt::If { .. }) {
+                    let mut arms = vec![(cond, then_stmts.as_slice())];
+                    let mut cur = else_stmts.as_slice();
+                    while cur.len() == 1
+                        && let Stmt::If {
+                            cond: nc,
+                            then_stmts: nt,
+                            else_stmts: ne,
+                        } = &cur[0]
+                    {
+                        arms.push((nc, nt.as_slice()));
+                        cur = ne.as_slice();
+                    }
+                    let mut remapped_arms = Vec::with_capacity(arms.len());
+                    for (ac, at) in arms {
+                        remapped_arms.push((remap_expr(ac, map)?, remap_stmts(at, map)?));
+                    }
+                    let mut rev = remapped_arms.into_iter().rev();
+                    let (last_c, last_t) = rev.next().unwrap();
+                    let mut cur_if = Stmt::If {
+                        cond: last_c,
+                        then_stmts: last_t,
+                        else_stmts: remap_stmts(cur, map)?,
+                    };
+                    for (rc, rt) in rev {
+                        cur_if = Stmt::If {
+                            cond: rc,
+                            then_stmts: rt,
+                            else_stmts: vec![cur_if],
+                        };
+                    }
+                    Ok(cur_if)
+                } else {
+                    Ok(Stmt::If {
+                        cond: remap_expr(cond, map)?,
+                        then_stmts: remap_stmts(then_stmts, map)?,
+                        else_stmts: remap_stmts(else_stmts, map)?,
+                    })
+                }
+            }
             Stmt::Case {
                 scrutinee,
                 unique,

@@ -481,18 +481,38 @@ impl std_fmt::Debug for FuncDecl {
 pub struct IntExpr(z3::ast::Int);
 
 impl IntExpr {
+    /// Returns the concrete `i64` value if this AST is already a numeral, without calling `Z3_simplify`.
+    pub fn try_i64(&self) -> Option<i64> {
+        Self::try_numeral_i64(&self.0)
+    }
+
     /// Integer addition: `self + other`.
     pub fn add(&self, other: &IntExpr) -> IntExpr {
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0))
+            && let Some(sum) = a.checked_add(b)
+        {
+            return IntExpr(z3::ast::Int::from_i64(sum));
+        }
         IntExpr(z3::ast::Int::add(&[&self.0, &other.0]))
     }
 
     /// Integer subtraction: `self - other`.
     pub fn sub(&self, other: &IntExpr) -> IntExpr {
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0))
+            && let Some(diff) = a.checked_sub(b)
+        {
+            return IntExpr(z3::ast::Int::from_i64(diff));
+        }
         IntExpr(z3::ast::Int::sub(&[&self.0, &other.0]))
     }
 
     /// Integer multiplication: `self * other`.
     pub fn mul(&self, other: &IntExpr) -> IntExpr {
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0))
+            && let Some(prod) = a.checked_mul(b)
+        {
+            return IntExpr(z3::ast::Int::from_i64(prod));
+        }
         IntExpr(z3::ast::Int::mul(&[&self.0, &other.0]))
     }
 
@@ -513,44 +533,85 @@ impl IntExpr {
 
     /// Unary negation: `-self`.
     pub fn neg(&self) -> IntExpr {
+        if let Some(a) = Self::try_numeral_i64(&self.0)
+            && let Some(neg) = a.checked_neg()
+        {
+            return IntExpr(z3::ast::Int::from_i64(neg));
+        }
         IntExpr(self.0.unary_minus())
     }
 
     /// Equality: `self == other`.
     pub fn eq(&self, other: &IntExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(true));
+        }
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0)) {
+            return BoolExpr(z3::ast::Bool::from_bool(a == b));
+        }
         BoolExpr(self.0.eq(&other.0))
     }
 
     /// Inequality: `self != other`.
     pub fn neq(&self, other: &IntExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(false));
+        }
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0)) {
+            return BoolExpr(z3::ast::Bool::from_bool(a != b));
+        }
         BoolExpr(self.0.ne(&other.0))
     }
 
     /// Strict less-than: `self < other`.
     pub fn lt(&self, other: &IntExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(false));
+        }
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0)) {
+            return BoolExpr(z3::ast::Bool::from_bool(a < b));
+        }
         BoolExpr(self.0.lt(&other.0))
     }
 
     /// Less-than-or-equal: `self <= other`.
     pub fn le(&self, other: &IntExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(true));
+        }
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0)) {
+            return BoolExpr(z3::ast::Bool::from_bool(a <= b));
+        }
         BoolExpr(self.0.le(&other.0))
     }
 
     /// Strict greater-than: `self > other`.
     pub fn gt(&self, other: &IntExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(false));
+        }
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0)) {
+            return BoolExpr(z3::ast::Bool::from_bool(a > b));
+        }
         BoolExpr(self.0.gt(&other.0))
     }
 
     /// Greater-than-or-equal: `self >= other`.
     pub fn ge(&self, other: &IntExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(true));
+        }
+        if let (Some(a), Some(b)) = (Self::try_numeral_i64(&self.0), Self::try_numeral_i64(&other.0)) {
+            return BoolExpr(z3::ast::Bool::from_bool(a >= b));
+        }
         BoolExpr(self.0.ge(&other.0))
     }
 
     /// Returns a simplified version of this integer expression via `Z3_simplify`.
     ///
-    /// Returns `self` unchanged if the active Z3 context has been cancelled.
+    /// Returns `self` unchanged if it is already a numeral or the active Z3 context has been cancelled.
     pub fn simplify(&self) -> IntExpr {
-        if current_context_cancelled() {
+        if self.0.kind() == z3::AstKind::Numeral || current_context_cancelled() {
             return self.clone();
         }
         IntExpr(self.0.simplify())
@@ -607,36 +668,75 @@ pub struct BoolExpr(z3::ast::Bool);
 impl BoolExpr {
     /// Logical negation: `!self`.
     pub fn not(&self) -> BoolExpr {
+        if let Some(b) = self.0.as_bool() {
+            return BoolExpr(z3::ast::Bool::from_bool(!b));
+        }
         BoolExpr(self.0.not())
     }
 
     /// Logical conjunction: `self && other`.
     pub fn and(&self, other: &BoolExpr) -> BoolExpr {
+        match (self.0.as_bool(), other.0.as_bool()) {
+            (Some(false), _) | (_, Some(false)) => return BoolExpr(z3::ast::Bool::from_bool(false)),
+            (Some(true), _) => return other.clone(),
+            (_, Some(true)) => return self.clone(),
+            (None, None) => {}
+        }
         BoolExpr(z3::ast::Bool::and(&[&self.0, &other.0]))
     }
 
     /// Logical disjunction: `self || other`.
     pub fn or(&self, other: &BoolExpr) -> BoolExpr {
+        match (self.0.as_bool(), other.0.as_bool()) {
+            (Some(true), _) | (_, Some(true)) => return BoolExpr(z3::ast::Bool::from_bool(true)),
+            (Some(false), _) => return other.clone(),
+            (_, Some(false)) => return self.clone(),
+            (None, None) => {}
+        }
         BoolExpr(z3::ast::Bool::or(&[&self.0, &other.0]))
     }
 
     /// Logical exclusive-or: `self ^ other`.
     pub fn xor(&self, other: &BoolExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(false));
+        }
+        if let (Some(a), Some(b)) = (self.0.as_bool(), other.0.as_bool()) {
+            return BoolExpr(z3::ast::Bool::from_bool(a ^ b));
+        }
         BoolExpr(self.0.xor(&other.0))
     }
 
     /// Logical implication: `self => other`.
     pub fn implies(&self, other: &BoolExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(true));
+        }
+        if let (Some(a), Some(b)) = (self.0.as_bool(), other.0.as_bool()) {
+            return BoolExpr(z3::ast::Bool::from_bool(!a || b));
+        }
         BoolExpr(self.0.implies(&other.0))
     }
 
     /// Boolean equivalence: `self == other`.
     pub fn eq(&self, other: &BoolExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(true));
+        }
+        if let (Some(a), Some(b)) = (self.0.as_bool(), other.0.as_bool()) {
+            return BoolExpr(z3::ast::Bool::from_bool(a == b));
+        }
         BoolExpr(self.0.eq(&other.0))
     }
 
     /// Boolean inequality: `self != other`.
     pub fn neq(&self, other: &BoolExpr) -> BoolExpr {
+        if self.0 == other.0 {
+            return BoolExpr(z3::ast::Bool::from_bool(false));
+        }
+        if let (Some(a), Some(b)) = (self.0.as_bool(), other.0.as_bool()) {
+            return BoolExpr(z3::ast::Bool::from_bool(a != b));
+        }
         BoolExpr(self.0.ne(&other.0))
     }
 
@@ -652,9 +752,9 @@ impl BoolExpr {
 
     /// Returns a simplified version of this Boolean expression via `Z3_simplify`.
     ///
-    /// Returns `self` unchanged if the active Z3 context has been cancelled.
+    /// Returns `self` unchanged if it is already a constant or the active Z3 context has been cancelled.
     pub fn simplify(&self) -> BoolExpr {
-        if current_context_cancelled() {
+        if self.0.as_bool().is_some() || current_context_cancelled() {
             return self.clone();
         }
         BoolExpr(self.0.simplify())
@@ -906,6 +1006,60 @@ impl Z3Solver {
     /// Checks whether `premise => conclusion` is valid under the current solver assertions.
     pub fn check_implies(&self, premise: &BoolExpr, conclusion: &BoolExpr) -> Validity {
         self.check_validity(&premise.implies(conclusion))
+    }
+
+    /// Checks whether `a == b` is valid, fast-pathing identical ASTs and concrete numerals.
+    pub fn check_int_eq(&self, a: &IntExpr, b: &IntExpr) -> Validity {
+        if self.is_cancelled() {
+            return Validity::Unknown;
+        }
+        if a == b {
+            return Validity::Valid;
+        }
+        if let (Some(x), Some(y)) = (a.try_i64(), b.try_i64()) {
+            return if x == y {
+                Validity::Valid
+            } else {
+                Validity::Invalid
+            };
+        }
+        self.check_validity(&a.eq(b))
+    }
+
+    /// Checks whether `a == b` is valid, fast-pathing identical ASTs and concrete Booleans.
+    pub fn check_bool_eq(&self, a: &BoolExpr, b: &BoolExpr) -> Validity {
+        if self.is_cancelled() {
+            return Validity::Unknown;
+        }
+        if a == b {
+            return Validity::Valid;
+        }
+        if let (Some(x), Some(y)) = (a.0.as_bool(), b.0.as_bool()) {
+            return if x == y {
+                Validity::Valid
+            } else {
+                Validity::Invalid
+            };
+        }
+        self.check_validity(&a.eq(b))
+    }
+
+    /// Checks whether `a >= b` is valid, fast-pathing identical ASTs and concrete numerals.
+    pub fn check_int_ge(&self, a: &IntExpr, b: &IntExpr) -> Validity {
+        if self.is_cancelled() {
+            return Validity::Unknown;
+        }
+        if a == b {
+            return Validity::Valid;
+        }
+        if let (Some(x), Some(y)) = (a.try_i64(), b.try_i64()) {
+            return if x >= y {
+                Validity::Valid
+            } else {
+                Validity::Invalid
+            };
+        }
+        self.check_validity(&a.ge(b))
     }
 
     /// Attempts to extract concrete counterexample values for the tracked `vars` that appear in

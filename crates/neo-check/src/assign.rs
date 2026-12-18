@@ -15,12 +15,207 @@ pub enum AssignOutcome {
     SolverUnknown,
 }
 
+/// Concrete, quantifier-free projection step used to index assignments in [`AssignTracker`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ConcreteStep {
+    Field(String),
+    TupleIndex(u32),
+    ArrayIndex(i64),
+}
+
+enum ConcreteKind {
+    Whole,
+    Exact(Vec<ConcreteStep>),
+    BitSel {
+        prefix: Vec<ConcreteStep>,
+        ranges: Vec<(i64, i64)>,
+    },
+    Symbolic,
+}
+
+pub(crate) fn path_to_concrete_steps(steps: &[AssignStep]) -> Option<Vec<ConcreteStep>> {
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            AssignStep::Field(f) => out.push(ConcreteStep::Field(f.clone())),
+            AssignStep::TupleIndex(i) => out.push(ConcreteStep::TupleIndex(*i)),
+            AssignStep::ArrayIndex(idx) => out.push(ConcreteStep::ArrayIndex(idx.as_i64()?)),
+            AssignStep::BitSelect(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn path_is_unguarded(path: &AssignPath) -> bool {
+    path.bound_vars.is_empty()
+        && path
+            .guard
+            .as_ref()
+            .is_none_or(|g| g.as_bool() == Some(true))
+}
+
+fn classify_path_steps(path: &AssignPath) -> ConcreteKind {
+    if !path.bound_vars.is_empty() {
+        return ConcreteKind::Symbolic;
+    }
+    if path.steps.is_empty() {
+        return ConcreteKind::Whole;
+    }
+    let mut prefix = Vec::with_capacity(path.steps.len());
+    for (i, step) in path.steps.iter().enumerate() {
+        match step {
+            AssignStep::Field(f) => prefix.push(ConcreteStep::Field(f.clone())),
+            AssignStep::TupleIndex(idx) => prefix.push(ConcreteStep::TupleIndex(*idx)),
+            AssignStep::ArrayIndex(idx) => {
+                let Some(v) = idx.as_i64() else {
+                    return ConcreteKind::Symbolic;
+                };
+                prefix.push(ConcreteStep::ArrayIndex(v));
+            }
+            AssignStep::BitSelect(r) => {
+                if i + 1 != path.steps.len() {
+                    return ConcreteKind::Symbolic;
+                }
+                let mut ranges = Vec::with_capacity(r.len());
+                for (m, l) in r {
+                    let (Some(mi), Some(li)) = (m.as_i64(), l.as_i64()) else {
+                        return ConcreteKind::Symbolic;
+                    };
+                    ranges.push((mi, li));
+                }
+                return ConcreteKind::BitSel { prefix, ranges };
+            }
+        }
+    }
+    ConcreteKind::Exact(prefix)
+}
+
+#[derive(Debug, Clone, Default)]
+struct RootBucket {
+    paths: Vec<AssignPath>,
+    whole_unguarded: Option<usize>,
+    whole_entries: Vec<usize>,
+    concrete_exact: HashMap<Vec<ConcreteStep>, Vec<usize>>,
+    concrete_exact_unguarded: HashMap<Vec<ConcreteStep>, usize>,
+    concrete_prefixes: HashSet<Vec<ConcreteStep>>,
+    concrete_bitsel: HashMap<Vec<ConcreteStep>, Vec<usize>>,
+    concrete_bitsel_unguarded: HashMap<Vec<ConcreteStep>, Vec<(i64, i64)>>,
+    symbolic_indices: Vec<usize>,
+}
+
+impl RootBucket {
+    fn push(&mut self, path: AssignPath) {
+        let idx = self.paths.len();
+        let unguarded = path_is_unguarded(&path);
+        match classify_path_steps(&path) {
+            ConcreteKind::Whole => {
+                if unguarded {
+                    self.whole_unguarded.get_or_insert(idx);
+                }
+                self.whole_entries.push(idx);
+            }
+            ConcreteKind::Exact(key) => {
+                for len in 1..key.len() {
+                    self.concrete_prefixes.insert(key[..len].to_vec());
+                }
+                if unguarded {
+                    self.concrete_exact_unguarded
+                        .entry(key.clone())
+                        .or_insert(idx);
+                }
+                self.concrete_exact.entry(key).or_default().push(idx);
+            }
+            ConcreteKind::BitSel { prefix, ranges } => {
+                for len in 1..=prefix.len() {
+                    self.concrete_prefixes.insert(prefix[..len].to_vec());
+                }
+                if unguarded {
+                    self.concrete_bitsel_unguarded
+                        .entry(prefix.clone())
+                        .or_default()
+                        .extend(ranges);
+                }
+                self.concrete_bitsel.entry(prefix).or_default().push(idx);
+            }
+            ConcreteKind::Symbolic => {
+                self.symbolic_indices.push(idx);
+            }
+        }
+        self.paths.push(path);
+    }
+
+    fn covers_unguarded_concrete(&self, steps: &[AssignStep]) -> bool {
+        if self.whole_unguarded.is_some() {
+            return true;
+        }
+        if steps.is_empty() {
+            return false;
+        }
+        if let Some(key) = path_to_concrete_steps(steps) {
+            for len in 1..=key.len() {
+                if self.concrete_exact_unguarded.contains_key(&key[..len]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some((AssignStep::BitSelect(target_ranges), prefix_steps)) = steps.split_last()
+            && let Some(prefix) = path_to_concrete_steps(prefix_steps)
+        {
+            for len in 1..=prefix.len() {
+                if self.concrete_exact_unguarded.contains_key(&prefix[..len]) {
+                    return true;
+                }
+            }
+            if let Some(avail) = self.concrete_bitsel_unguarded.get(&prefix) {
+                let mut target_concrete = Vec::with_capacity(target_ranges.len());
+                for (m, l) in target_ranges {
+                    let (Some(mi), Some(li)) = (m.as_i64(), l.as_i64()) else {
+                        return false;
+                    };
+                    if li > mi {
+                        return false;
+                    }
+                    target_concrete.push((li, mi));
+                }
+                return ranges_cover_all(avail, &target_concrete);
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn ranges_cover_all(avail: &[(i64, i64)], needed: &[(i64, i64)]) -> bool {
+    if avail.is_empty() {
+        return false;
+    }
+    let mut intervals: Vec<(i64, i64)> = avail
+        .iter()
+        .map(|&(m, l)| (l.min(m), m.max(l)))
+        .collect();
+    intervals.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some((_, cur_hi)) = merged.last_mut()
+            && lo <= cur_hi.saturating_add(1)
+        {
+            *cur_hi = (*cur_hi).max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    needed.iter().all(|&(t_lo, t_hi)| {
+        let pos = merged.partition_point(|&(lo, _)| lo <= t_lo);
+        pos > 0 && merged[pos - 1].1 >= t_hi
+    })
+}
+
 /// Tracks hierarchical hardware assignments within a module or logic block,
-/// indexed by [`AssignRoot`] for O(1) root filtering.
+/// indexed by [`AssignRoot`] and concrete step keys for fast conflict/coverage queries.
 #[derive(Debug, Clone, Default)]
 pub struct AssignTracker {
     assigned: Vec<AssignPath>,
-    by_root: HashMap<AssignRoot, Vec<AssignPath>>,
+    by_root: HashMap<AssignRoot, RootBucket>,
 }
 
 impl AssignTracker {
@@ -44,17 +239,100 @@ impl AssignTracker {
     }
 
     pub(crate) fn paths_for_root(&self, root: &AssignRoot) -> &[AssignPath] {
-        self.by_root.get(root).map_or(&[], Vec::as_slice)
+        self.by_root.get(root).map_or(&[], |b| b.paths.as_slice())
+    }
+
+    pub(crate) fn has_concrete_exact(&self, root: &AssignRoot, key: &[ConcreteStep]) -> bool {
+        let Some(bucket) = self.by_root.get(root) else {
+            return false;
+        };
+        if bucket.whole_unguarded.is_some() {
+            return true;
+        }
+        (1..=key.len()).any(|len| bucket.concrete_exact_unguarded.contains_key(&key[..len]))
+    }
+
+    pub(crate) fn concrete_bitsel_unguarded(
+        &self,
+        root: &AssignRoot,
+        prefix: &[ConcreteStep],
+    ) -> &[(i64, i64)] {
+        self.by_root
+            .get(root)
+            .and_then(|b| b.concrete_bitsel_unguarded.get(prefix))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Checks whether `path` overlaps any already-recorded assignment without recording it.
     pub fn check_conflict(&self, path: &AssignPath, solver: &Z3Solver) -> AssignOutcome {
+        let Some(bucket) = self.by_root.get(&path.root) else {
+            return AssignOutcome::Ok;
+        };
         let mut saw_unknown = false;
-        for existing in self.paths_for_root(&path.root) {
-            match paths_disjoint(existing, path, solver) {
-                Validity::Valid => {}
-                Validity::Invalid => return AssignOutcome::Conflict,
-                Validity::Unknown => saw_unknown = true,
+        let check_indices = |indices: &[usize], saw_unknown: &mut bool| -> Option<AssignOutcome> {
+            for &idx in indices {
+                match paths_disjoint(&bucket.paths[idx], path, solver) {
+                    Validity::Valid => {}
+                    Validity::Invalid => return Some(AssignOutcome::Conflict),
+                    Validity::Unknown => *saw_unknown = true,
+                }
+            }
+            None
+        };
+
+        match classify_path_steps(path) {
+            ConcreteKind::Exact(key) if !bucket.concrete_prefixes.contains(&key) => {
+                if let Some(res) = check_indices(&bucket.whole_entries, &mut saw_unknown) {
+                    return res;
+                }
+                for len in 1..=key.len() {
+                    if let Some(idxs) = bucket.concrete_exact.get(&key[..len])
+                        && let Some(res) = check_indices(idxs, &mut saw_unknown)
+                    {
+                        return res;
+                    }
+                }
+                for len in 0..=key.len() {
+                    if let Some(idxs) = bucket.concrete_bitsel.get(&key[..len])
+                        && let Some(res) = check_indices(idxs, &mut saw_unknown)
+                    {
+                        return res;
+                    }
+                }
+                if let Some(res) = check_indices(&bucket.symbolic_indices, &mut saw_unknown) {
+                    return res;
+                }
+            }
+            ConcreteKind::BitSel { prefix, .. } if !bucket.concrete_prefixes.contains(&prefix) => {
+                if let Some(res) = check_indices(&bucket.whole_entries, &mut saw_unknown) {
+                    return res;
+                }
+                for len in 1..=prefix.len() {
+                    if let Some(idxs) = bucket.concrete_exact.get(&prefix[..len])
+                        && let Some(res) = check_indices(idxs, &mut saw_unknown)
+                    {
+                        return res;
+                    }
+                }
+                for len in 0..=prefix.len() {
+                    if let Some(idxs) = bucket.concrete_bitsel.get(&prefix[..len])
+                        && let Some(res) = check_indices(idxs, &mut saw_unknown)
+                    {
+                        return res;
+                    }
+                }
+                if let Some(res) = check_indices(&bucket.symbolic_indices, &mut saw_unknown) {
+                    return res;
+                }
+            }
+            _ => {
+                for existing in &bucket.paths {
+                    match paths_disjoint(existing, path, solver) {
+                        Validity::Valid => {}
+                        Validity::Invalid => return AssignOutcome::Conflict,
+                        Validity::Unknown => saw_unknown = true,
+                    }
+                }
             }
         }
         if saw_unknown {
@@ -109,6 +387,19 @@ impl AssignTracker {
             .retain(|root, _| !matches!(root, AssignRoot::Signal { id, .. } if *id == signal_id));
     }
 
+    /// Removes all assignments targeting any local signal ID in `signal_ids` in a single pass.
+    pub fn remove_signal_roots(&mut self, signal_ids: &HashSet<u32>) {
+        if signal_ids.is_empty() {
+            return;
+        }
+        self.assigned.retain(|p| {
+            !matches!(p.root, AssignRoot::Signal { id, .. } if signal_ids.contains(&id))
+        });
+        self.by_root.retain(|root, _| {
+            !matches!(root, AssignRoot::Signal { id, .. } if signal_ids.contains(&id))
+        });
+    }
+
     /// Removes all assignments targeting any root in `roots` (used when exiting a scoped block
     /// such as a module-level `for` loop or `if` branch).
     pub fn remove_roots(&mut self, roots: &HashSet<AssignRoot>) {
@@ -121,7 +412,10 @@ impl AssignTracker {
 
     /// Checks whether `self` contains an equivalent assignment path (same steps and guard) to `target`.
     pub fn contains_exact(&self, target: &AssignPath, solver: &Z3Solver) -> bool {
-        self.paths_for_root(&target.root).iter().any(|p| {
+        let Some(bucket) = self.by_root.get(&target.root) else {
+            return false;
+        };
+        let matches_path = |p: &AssignPath| {
             if paths_equal(p, target, solver) != Validity::Valid {
                 return false;
             }
@@ -131,10 +425,43 @@ impl AssignTracker {
                     g1 == g2 || solver.check_validity(&g1.eq(g2)) == Validity::Valid
                 }
                 (None, Some(g)) | (Some(g), None) => {
-                    solver.check_validity(g) == Validity::Valid
+                    g.as_bool() == Some(true) || solver.check_validity(g) == Validity::Valid
                 }
             }
-        })
+        };
+        match classify_path_steps(target) {
+            ConcreteKind::Whole => {
+                bucket
+                    .whole_entries
+                    .iter()
+                    .any(|&i| matches_path(&bucket.paths[i]))
+                    || bucket
+                        .symbolic_indices
+                        .iter()
+                        .any(|&i| matches_path(&bucket.paths[i]))
+            }
+            ConcreteKind::Exact(key) => {
+                bucket
+                    .concrete_exact
+                    .get(&key)
+                    .is_some_and(|idxs| idxs.iter().any(|&i| matches_path(&bucket.paths[i])))
+                    || bucket
+                        .symbolic_indices
+                        .iter()
+                        .any(|&i| matches_path(&bucket.paths[i]))
+            }
+            ConcreteKind::BitSel { prefix, .. } => {
+                bucket
+                    .concrete_bitsel
+                    .get(&prefix)
+                    .is_some_and(|idxs| idxs.iter().any(|&i| matches_path(&bucket.paths[i])))
+                    || bucket
+                        .symbolic_indices
+                        .iter()
+                        .any(|&i| matches_path(&bucket.paths[i]))
+            }
+            ConcreteKind::Symbolic => bucket.paths.iter().any(matches_path),
+        }
     }
 
     /// Checks whether two branch assignment sets assign the exact same set of targets,
@@ -207,12 +534,20 @@ impl AssignTracker {
     /// cover all instances of `target` (handling symbolic array indices, bit-select ranges,
     /// path guards, and quantified loop variables).
     pub fn covers_path(&self, target: &AssignPath, ctx: &Z3Context, solver: &Z3Solver) -> bool {
+        let Some(bucket) = self.by_root.get(&target.root) else {
+            return !is_guard_satisfiable(target.guard.as_ref(), solver);
+        };
+
+        if target.bound_vars.is_empty() && bucket.covers_unguarded_concrete(&target.steps) {
+            return true;
+        }
+
         // Fast check: if target's guard is unsatisfiable (e.g. empty loop `0..0`), it is vacuously covered.
         if !is_guard_satisfiable(target.guard.as_ref(), solver) {
             return true;
         }
 
-        let candidates = self.paths_for_root(&target.root);
+        let candidates = &bucket.paths;
         if candidates.is_empty() {
             return false;
         }
@@ -287,7 +622,11 @@ impl AssignTracker {
 }
 
 fn is_guard_satisfiable(guard: Option<&BoolExpr>, solver: &Z3Solver) -> bool {
-    guard.is_none_or(|g| solver.check_validity(&g.not()) != Validity::Valid)
+    guard.is_none_or(|g| match g.as_bool() {
+        Some(true) => true,
+        Some(false) => false,
+        None => solver.check_validity(&g.not()) != Validity::Valid,
+    })
 }
 
 fn is_field_tuple_prefix(short: &[AssignStep], long: &[AssignStep]) -> bool {
@@ -369,6 +708,7 @@ pub fn path_covers(wrapper: &AssignPath, target: &AssignPath, solver: &Z3Solver)
         return false;
     }
     if let Some(ref wg) = wrapper.guard
+        && wg.as_bool() != Some(true)
         && check_with_opt_guard(target.guard.as_ref(), wg, solver) != Validity::Valid
     {
         return false;
@@ -381,10 +721,31 @@ pub fn path_covers(wrapper: &AssignPath, target: &AssignPath, solver: &Z3Solver)
             (AssignStep::Field(f1), AssignStep::Field(f2)) => f1 == f2,
             (AssignStep::TupleIndex(i1), AssignStep::TupleIndex(i2)) => i1 == i2,
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                if i1 == i2 {
+                    return true;
+                }
+                if let (Some(v1), Some(v2)) = (i1.as_i64(), i2.as_i64()) {
+                    if v1 == v2 {
+                        return true;
+                    }
+                    if target.guard.is_none() {
+                        return false;
+                    }
+                }
                 check_with_opt_guard(target.guard.as_ref(), &i1.eq(i2), solver) == Validity::Valid
             }
             (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => r2.iter().all(|(m2, l2)| {
+                let c2 = m2.as_i64().zip(l2.as_i64());
                 r1.iter().any(|(m1, l1)| {
+                    if let (Some((cm1, cl1)), Some((cm2, cl2))) = (m1.as_i64().zip(l1.as_i64()), c2)
+                    {
+                        if cm1 >= cm2 && cl1 <= cl2 {
+                            return true;
+                        }
+                        if target.guard.is_none() {
+                            return false;
+                        }
+                    }
                     check_with_opt_guard(
                         target.guard.as_ref(),
                         &m1.ge(m2).and(&l1.le(l2)),
@@ -397,11 +758,21 @@ pub fn path_covers(wrapper: &AssignPath, target: &AssignPath, solver: &Z3Solver)
 }
 
 fn combine_guards(a: Option<&BoolExpr>, b: Option<&BoolExpr>) -> Option<BoolExpr> {
+    let a = a.filter(|g| g.as_bool() != Some(true));
+    let b = b.filter(|g| g.as_bool() != Some(true));
     match (a, b) {
         (None, None) => None,
         (Some(g), None) | (None, Some(g)) => Some(g.clone()),
         (Some(ga), Some(gb)) => Some(ga.and(gb)),
     }
+}
+
+fn const_bit_ranges(r: &[(IntExpr, IntExpr)]) -> Option<Vec<(i64, i64)>> {
+    let mut out = Vec::with_capacity(r.len());
+    for (m, l) in r {
+        out.push((m.as_i64()?, l.as_i64()?));
+    }
+    Some(out)
 }
 
 /// Checks whether two assignment paths are provably disjoint (accounting for guards).
@@ -430,6 +801,15 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
                 }
             }
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
+                if i1 == i2 {
+                    continue;
+                }
+                if let (Some(v1), Some(v2)) = (i1.as_i64(), i2.as_i64()) {
+                    if v1 != v2 {
+                        return Validity::Valid;
+                    }
+                    continue;
+                }
                 let cond = i1.neq(i2);
                 match check_with_opt_guard(combined_guard.as_ref(), &cond, solver) {
                     Validity::Valid => return Validity::Valid,
@@ -444,6 +824,20 @@ pub fn paths_disjoint(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Vali
                 disjuncts.push(cond);
             }
             (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => {
+                if let (Some(c1), Some(c2)) = (const_bit_ranges(r1), const_bit_ranges(r2)) {
+                    let disjoint = c1
+                        .iter()
+                        .all(|&(m1, l1)| c2.iter().all(|&(m2, l2)| m1 < l2 || m2 < l1));
+                    if disjoint {
+                        return Validity::Valid;
+                    }
+                    if c1 == c2 {
+                        // Identical virtual bit coordinates: deeper chained bit-selects can still
+                        // prove disjointness.
+                        continue;
+                    }
+                    break;
+                }
                 let Some(cond) = bit_ranges_disjoint_expr(r1, r2) else {
                     return Validity::Valid;
                 };
@@ -510,6 +904,17 @@ fn bit_ranges_equal(
     }
     let mut acc = Validity::Valid;
     for ((m1, l1), (m2, l2)) in r1.iter().zip(r2.iter()) {
+        if m1 == m2 && l1 == l2 {
+            continue;
+        }
+        if let (Some(cm1), Some(cl1), Some(cm2), Some(cl2)) =
+            (m1.as_i64(), l1.as_i64(), m2.as_i64(), l2.as_i64())
+        {
+            if cm1 == cm2 && cl1 == cl2 {
+                continue;
+            }
+            return Validity::Invalid;
+        }
         match check_with_opt_guard(guard, &m1.eq(m2).and(&l1.eq(l2)), solver) {
             Validity::Valid => {}
             Validity::Invalid => return Validity::Invalid,
@@ -542,7 +947,17 @@ pub fn paths_equal(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Validit
                 }
             }
             (AssignStep::ArrayIndex(i1), AssignStep::ArrayIndex(i2)) => {
-                solver.check_validity(&i1.eq(i2))
+                if i1 == i2 {
+                    Validity::Valid
+                } else if let (Some(v1), Some(v2)) = (i1.as_i64(), i2.as_i64()) {
+                    if v1 == v2 {
+                        Validity::Valid
+                    } else {
+                        Validity::Invalid
+                    }
+                } else {
+                    solver.check_validity(&i1.eq(i2))
+                }
             }
             (AssignStep::BitSelect(r1), AssignStep::BitSelect(r2)) => {
                 if r1.len() != r2.len() {
@@ -550,6 +965,18 @@ pub fn paths_equal(a: &AssignPath, b: &AssignPath, solver: &Z3Solver) -> Validit
                 } else {
                     let mut r_acc = Validity::Valid;
                     for ((m1, l1), (m2, l2)) in r1.iter().zip(r2.iter()) {
+                        if m1 == m2 && l1 == l2 {
+                            continue;
+                        }
+                        if let (Some(cm1), Some(cl1), Some(cm2), Some(cl2)) =
+                            (m1.as_i64(), l1.as_i64(), m2.as_i64(), l2.as_i64())
+                        {
+                            if cm1 == cm2 && cl1 == cl2 {
+                                continue;
+                            }
+                            r_acc = Validity::Invalid;
+                            break;
+                        }
                         let cond = m1.eq(m2).and(&l1.eq(l2));
                         r_acc = crate::types::combine_validity(r_acc, solver.check_validity(&cond));
                         if r_acc == Validity::Invalid {

@@ -821,32 +821,44 @@ pub fn match_comb_slice_mux_update<'a>(
 
 /// Checks if a signal `SignalId` appears anywhere inside an `Expr`.
 pub fn expr_reads_sig(expr: &Expr, target: SignalId) -> bool {
-    match expr {
-        Expr::Const(_) => false,
-        Expr::Signal { id, .. } => *id == target,
-        Expr::Unary { operand, .. }
-        | Expr::Slice { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => expr_reads_sig(operand, target),
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_reads_sig(lhs, target) || expr_reads_sig(rhs, target)
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Const(_) => {}
+            Expr::Signal { id, .. } => {
+                if *id == target {
+                    return true;
+                }
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Expr::Concat { parts, .. } => stack.extend(parts.iter().rev()),
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(else_val);
+                stack.push(then_val);
+                stack.push(cond);
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.extend(elements.iter().rev());
+                stack.push(index);
+            }
         }
-        Expr::Concat { parts, .. } => parts.iter().any(|p| expr_reads_sig(p, target)),
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            expr_reads_sig(cond, target)
-                || expr_reads_sig(then_val, target)
-                || expr_reads_sig(else_val, target)
-        }
-        Expr::Select {
-            index, elements, ..
-        } => expr_reads_sig(index, target) || elements.iter().any(|e| expr_reads_sig(e, target)),
     }
+    false
 }
 
 #[cfg(test)]

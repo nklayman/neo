@@ -1752,100 +1752,100 @@ pub fn plan_pre_seq_guards(
 }
 
 fn collect_reg_guard_cands(expr: &Expr, flat: &FlatDesign, out: &mut HashSet<FlatSigId>) {
-    match expr {
-        Expr::Slice { operand, .. } => {
-            if let Expr::Signal { id, width } = operand.as_ref()
-                && (1..=64).contains(width)
-                && flat.signal(FlatSigId(id.0)).kind == SignalKind::Reg
-            {
-                out.insert(FlatSigId(id.0));
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Slice { operand, .. } => {
+                if let Expr::Signal { id, width } = operand.as_ref()
+                    && (1..=64).contains(width)
+                    && flat.signal(FlatSigId(id.0)).kind == SignalKind::Reg
+                {
+                    out.insert(FlatSigId(id.0));
+                }
+                stack.push(operand);
             }
-            collect_reg_guard_cands(operand, flat, out);
-        }
-        Expr::Unary { op, operand, .. } => {
-            if *op == UnaryOp::RedOr
-                && let Expr::Signal { id, width } = operand.as_ref()
-                && (1..=64).contains(width)
-                && flat.signal(FlatSigId(id.0)).kind == SignalKind::Reg
-            {
-                out.insert(FlatSigId(id.0));
+            Expr::Unary { op, operand, .. } => {
+                if *op == UnaryOp::RedOr
+                    && let Expr::Signal { id, width } = operand.as_ref()
+                    && (1..=64).contains(width)
+                    && flat.signal(FlatSigId(id.0)).kind == SignalKind::Reg
+                {
+                    out.insert(FlatSigId(id.0));
+                }
+                stack.push(operand);
             }
-            collect_reg_guard_cands(operand, flat, out);
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if *op == BinaryOp::BitAnd {
-                for side in [lhs.as_ref(), rhs.as_ref()] {
-                    if let Expr::Signal { id, width } = side
-                        && (1..=64).contains(width)
-                        && flat.signal(FlatSigId(id.0)).kind == SignalKind::Reg
-                    {
-                        out.insert(FlatSigId(id.0));
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if *op == BinaryOp::BitAnd {
+                    for side in [lhs.as_ref(), rhs.as_ref()] {
+                        if let Expr::Signal { id, width } = side
+                            && (1..=64).contains(width)
+                            && flat.signal(FlatSigId(id.0)).kind == SignalKind::Reg
+                        {
+                            out.insert(FlatSigId(id.0));
+                        }
                     }
                 }
+                stack.push(rhs);
+                stack.push(lhs);
             }
-            collect_reg_guard_cands(lhs, flat, out);
-            collect_reg_guard_cands(rhs, flat, out);
-        }
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            visit_positive_guard_sigs(cond, &mut |sig| {
-                let fs = flat.signal(sig);
-                if fs.kind == SignalKind::Reg && (1..=64).contains(&fs.width) {
-                    out.insert(sig);
-                }
-            });
-            collect_reg_guard_cands(cond, flat, out);
-            collect_reg_guard_cands(then_val, flat, out);
-            collect_reg_guard_cands(else_val, flat, out);
-        }
-        Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => collect_reg_guard_cands(operand, flat, out),
-        Expr::Concat { parts, .. } => {
-            for p in parts {
-                collect_reg_guard_cands(p, flat, out);
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                visit_positive_guard_sigs(cond, &mut |sig| {
+                    let fs = flat.signal(sig);
+                    if fs.kind == SignalKind::Reg && (1..=64).contains(&fs.width) {
+                        out.insert(sig);
+                    }
+                });
+                stack.push(else_val);
+                stack.push(then_val);
+                stack.push(cond);
             }
-        }
-        Expr::Select {
-            index, elements, ..
-        } => {
-            collect_reg_guard_cands(index, flat, out);
-            for el in elements {
-                collect_reg_guard_cands(el, flat, out);
+            Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(operand),
+            Expr::Concat { parts, .. } => stack.extend(parts.iter().rev()),
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.extend(elements.iter().rev());
+                stack.push(index);
             }
+            Expr::Const(_) | Expr::Signal { .. } => {}
         }
-        Expr::Const(_) | Expr::Signal { .. } => {}
     }
 }
 
 fn collect_stmt_reg_guard_cands(stmts: &[Stmt], flat: &FlatDesign, out: &mut HashSet<FlatSigId>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { rhs, .. } => collect_reg_guard_cands(rhs, flat, out),
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                collect_reg_guard_cands(cond, flat, out);
-                collect_stmt_reg_guard_cands(then_stmts, flat, out);
-                collect_stmt_reg_guard_cands(else_stmts, flat, out);
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                collect_reg_guard_cands(scrutinee, flat, out);
-                for it in items {
-                    collect_stmt_reg_guard_cands(&it.stmts, flat, out);
+    let mut stack = vec![stmts];
+    while let Some(cur) = stack.pop() {
+        for stmt in cur {
+            match stmt {
+                Stmt::Assign { rhs, .. } => collect_reg_guard_cands(rhs, flat, out),
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    collect_reg_guard_cands(cond, flat, out);
+                    stack.push(else_stmts);
+                    stack.push(then_stmts);
                 }
-                collect_stmt_reg_guard_cands(default, flat, out);
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    collect_reg_guard_cands(scrutinee, flat, out);
+                    stack.push(default);
+                    for it in items.iter().rev() {
+                        stack.push(&it.stmts);
+                    }
+                }
             }
         }
     }
@@ -1856,59 +1856,65 @@ fn collect_expr_guarded_reads(
     gs: &FastSet<FlatSigId>,
     ug: &mut GuardUseTable,
 ) {
-    match expr {
-        Expr::Const(_) => {}
-        Expr::Signal { id, .. } => {
-            ug.push_raw(FlatSigId(id.0), gs);
-        }
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            collect_expr_guarded_reads(cond, gs, ug);
-            let mut then_g = gs.clone();
-            visit_positive_guard_sigs(cond, &mut |sig| {
-                then_g.insert(sig);
-            });
-            collect_expr_guarded_reads(then_val, &then_g, ug);
-            collect_expr_guarded_reads(else_val, gs, ug);
-        }
-        Expr::Unary { operand, .. }
-        | Expr::Slice { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => {
-            collect_expr_guarded_reads(operand, gs, ug);
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if *op == BinaryOp::BitOr
-                && let Some(oh) = match_select_onehot(expr)
-                && oh.mask_lo == 0
-                && oh.count == oh.mask_w
-                && oh.mask_w <= 64
-            {
-                ug.push_raw(oh.mask_sig, gs);
-                let mut base_g = gs.clone();
-                base_g.insert(oh.mask_sig);
-                ug.push_raw(oh.base_sig, &base_g);
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Const(_) => return,
+            Expr::Signal { id, .. } => {
+                ug.push_raw(FlatSigId(id.0), gs);
                 return;
             }
-            collect_expr_guarded_reads(lhs, gs, ug);
-            collect_expr_guarded_reads(rhs, gs, ug);
-        }
-        Expr::Concat { parts, .. } => {
-            for p in parts {
-                collect_expr_guarded_reads(p, gs, ug);
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                collect_expr_guarded_reads(cond, gs, ug);
+                let mut then_g = gs.clone();
+                visit_positive_guard_sigs(cond, &mut |sig| {
+                    then_g.insert(sig);
+                });
+                collect_expr_guarded_reads(then_val, &then_g, ug);
+                cur = else_val;
             }
-        }
-        Expr::Select {
-            index, elements, ..
-        } => {
-            collect_expr_guarded_reads(index, gs, ug);
-            for el in elements {
-                collect_expr_guarded_reads(el, gs, ug);
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => {
+                cur = operand;
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if *op == BinaryOp::BitOr
+                    && let Some(oh) = match_select_onehot(cur)
+                    && oh.mask_lo == 0
+                    && oh.count == oh.mask_w
+                    && oh.mask_w <= 64
+                {
+                    ug.push_raw(oh.mask_sig, gs);
+                    let mut base_g = gs.clone();
+                    base_g.insert(oh.mask_sig);
+                    ug.push_raw(oh.base_sig, &base_g);
+                    return;
+                }
+                collect_expr_guarded_reads(lhs, gs, ug);
+                cur = rhs;
+            }
+            Expr::Concat { parts, .. } => {
+                for p in parts {
+                    collect_expr_guarded_reads(p, gs, ug);
+                }
+                return;
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                collect_expr_guarded_reads(index, gs, ug);
+                for el in elements {
+                    collect_expr_guarded_reads(el, gs, ug);
+                }
+                return;
             }
         }
     }
@@ -1921,68 +1927,74 @@ fn collect_expr_guarded_reads_walk(
     ug: &mut GuardUseTable,
     enrich: &impl Fn(&mut FastSet<FlatSigId>),
 ) {
-    match expr {
-        Expr::Const(_) => {}
-        Expr::Signal { id, .. } => {
-            ug.push_collapsed(FlatSigId(id.0), gs, already_enriched, enrich);
-        }
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            collect_expr_guarded_reads_walk(cond, gs, already_enriched, ug, enrich);
-            let mut then_g = gs.clone();
-            let mut changed = false;
-            visit_positive_guard_sigs(cond, &mut |sig| {
-                if then_g.insert(sig) {
-                    changed = true;
-                }
-            });
-            collect_expr_guarded_reads_walk(
-                then_val,
-                &then_g,
-                already_enriched && !changed,
-                ug,
-                enrich,
-            );
-            collect_expr_guarded_reads_walk(else_val, gs, already_enriched, ug, enrich);
-        }
-        Expr::Unary { operand, .. }
-        | Expr::Slice { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => {
-            collect_expr_guarded_reads_walk(operand, gs, already_enriched, ug, enrich);
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if *op == BinaryOp::BitOr
-                && let Some(oh) = match_select_onehot(expr)
-                && oh.mask_lo == 0
-                && oh.count == oh.mask_w
-                && oh.mask_w <= 64
-            {
-                ug.push_collapsed(oh.mask_sig, gs, already_enriched, enrich);
-                let mut base_g = gs.clone();
-                let added = base_g.insert(oh.mask_sig);
-                ug.push_collapsed(oh.base_sig, &base_g, already_enriched && !added, enrich);
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Const(_) => return,
+            Expr::Signal { id, .. } => {
+                ug.push_collapsed(FlatSigId(id.0), gs, already_enriched, enrich);
                 return;
             }
-            collect_expr_guarded_reads_walk(lhs, gs, already_enriched, ug, enrich);
-            collect_expr_guarded_reads_walk(rhs, gs, already_enriched, ug, enrich);
-        }
-        Expr::Concat { parts, .. } => {
-            for p in parts {
-                collect_expr_guarded_reads_walk(p, gs, already_enriched, ug, enrich);
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                collect_expr_guarded_reads_walk(cond, gs, already_enriched, ug, enrich);
+                let mut then_g = gs.clone();
+                let mut changed = false;
+                visit_positive_guard_sigs(cond, &mut |sig| {
+                    if then_g.insert(sig) {
+                        changed = true;
+                    }
+                });
+                collect_expr_guarded_reads_walk(
+                    then_val,
+                    &then_g,
+                    already_enriched && !changed,
+                    ug,
+                    enrich,
+                );
+                cur = else_val;
             }
-        }
-        Expr::Select {
-            index, elements, ..
-        } => {
-            collect_expr_guarded_reads_walk(index, gs, already_enriched, ug, enrich);
-            for el in elements {
-                collect_expr_guarded_reads_walk(el, gs, already_enriched, ug, enrich);
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => {
+                cur = operand;
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if *op == BinaryOp::BitOr
+                    && let Some(oh) = match_select_onehot(cur)
+                    && oh.mask_lo == 0
+                    && oh.count == oh.mask_w
+                    && oh.mask_w <= 64
+                {
+                    ug.push_collapsed(oh.mask_sig, gs, already_enriched, enrich);
+                    let mut base_g = gs.clone();
+                    let added = base_g.insert(oh.mask_sig);
+                    ug.push_collapsed(oh.base_sig, &base_g, already_enriched && !added, enrich);
+                    return;
+                }
+                collect_expr_guarded_reads_walk(lhs, gs, already_enriched, ug, enrich);
+                cur = rhs;
+            }
+            Expr::Concat { parts, .. } => {
+                for p in parts {
+                    collect_expr_guarded_reads_walk(p, gs, already_enriched, ug, enrich);
+                }
+                return;
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                collect_expr_guarded_reads_walk(index, gs, already_enriched, ug, enrich);
+                for el in elements {
+                    collect_expr_guarded_reads_walk(el, gs, already_enriched, ug, enrich);
+                }
+                return;
             }
         }
     }
@@ -2228,71 +2240,81 @@ fn expr_is_zero_when(
     wire_alias_src: &FastMap<FlatSigId, FlatSigId>,
     bit_source_map: &FastMap<(FlatSigId, u32), FlatSigId>,
 ) -> bool {
-    match expr {
-        Expr::Const(c) => !c.bits.bytes().any(|b| b != b'0'),
-        Expr::Signal { id, .. } => zeros.contains(&FlatSigId(id.0)),
-        Expr::Slice { operand, hi, lo } => {
-            if hi == lo
-                && let Expr::Signal { id, .. } = operand.as_ref()
-                && let Some(src) =
-                    resolve_bit_source(FlatSigId(id.0), *lo, wire_alias_src, bit_source_map)
-                && zeros.contains(&src)
-            {
-                return true;
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Const(c) => return !c.bits.bytes().any(|b| b != b'0'),
+            Expr::Signal { id, .. } => return zeros.contains(&FlatSigId(id.0)),
+            Expr::Slice { operand, hi, lo } => {
+                if hi == lo
+                    && let Expr::Signal { id, .. } = operand.as_ref()
+                    && let Some(src) =
+                        resolve_bit_source(FlatSigId(id.0), *lo, wire_alias_src, bit_source_map)
+                    && zeros.contains(&src)
+                {
+                    return true;
+                }
+                cur = operand;
             }
-            expr_is_zero_when(operand, zeros, wire_alias_src, bit_source_map)
-        }
-        Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. }
-        | Expr::Repeat { operand, .. } => {
-            expr_is_zero_when(operand, zeros, wire_alias_src, bit_source_map)
-        }
-        Expr::Unary { op, operand, .. } => match op {
-            UnaryOp::RedOr | UnaryOp::RedAnd | UnaryOp::RedXor => {
-                expr_is_zero_when(operand, zeros, wire_alias_src, bit_source_map)
+            Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. }
+            | Expr::Repeat { operand, .. } => {
+                cur = operand;
             }
-            UnaryOp::BitNot | UnaryOp::LogNot => false,
-        },
-        Expr::Concat { parts, .. } => parts
-            .iter()
-            .all(|p| expr_is_zero_when(p, zeros, wire_alias_src, bit_source_map)),
-        Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinaryOp::BitAnd | BinaryOp::Mul => {
-                expr_is_zero_when(lhs, zeros, wire_alias_src, bit_source_map)
-                    || expr_is_zero_when(rhs, zeros, wire_alias_src, bit_source_map)
+            Expr::Unary { op, operand, .. } => match op {
+                UnaryOp::RedOr | UnaryOp::RedAnd | UnaryOp::RedXor => {
+                    cur = operand;
+                }
+                UnaryOp::BitNot | UnaryOp::LogNot => return false,
+            },
+            Expr::Concat { parts, .. } => {
+                return parts
+                    .iter()
+                    .all(|p| expr_is_zero_when(p, zeros, wire_alias_src, bit_source_map));
             }
-            BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Add | BinaryOp::Sub => {
-                expr_is_zero_when(lhs, zeros, wire_alias_src, bit_source_map)
-                    && expr_is_zero_when(rhs, zeros, wire_alias_src, bit_source_map)
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinaryOp::BitAnd | BinaryOp::Mul => {
+                    return expr_is_zero_when(lhs, zeros, wire_alias_src, bit_source_map)
+                        || expr_is_zero_when(rhs, zeros, wire_alias_src, bit_source_map);
+                }
+                BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Add | BinaryOp::Sub => {
+                    if !expr_is_zero_when(lhs, zeros, wire_alias_src, bit_source_map) {
+                        return false;
+                    }
+                    cur = rhs;
+                }
+                BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr => {
+                    cur = lhs;
+                }
+                _ => return false,
+            },
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                if let Some(pe) = match_priority_encode(cur) {
+                    cur = pe.operand;
+                    continue;
+                }
+                if expr_is_zero_when(cond, zeros, wire_alias_src, bit_source_map) {
+                    cur = else_val;
+                } else {
+                    if !expr_is_zero_when(then_val, zeros, wire_alias_src, bit_source_map) {
+                        return false;
+                    }
+                    cur = else_val;
+                }
             }
-            BinaryOp::Shl | BinaryOp::LShr | BinaryOp::AShr => {
-                expr_is_zero_when(lhs, zeros, wire_alias_src, bit_source_map)
+            Expr::Select {
+                index, elements, ..
+            } => {
+                let _ = index;
+                return elements
+                    .iter()
+                    .all(|e| expr_is_zero_when(e, zeros, wire_alias_src, bit_source_map));
             }
-            _ => false,
-        },
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            if let Some(pe) = match_priority_encode(expr) {
-                return expr_is_zero_when(pe.operand, zeros, wire_alias_src, bit_source_map);
-            }
-            if expr_is_zero_when(cond, zeros, wire_alias_src, bit_source_map) {
-                expr_is_zero_when(else_val, zeros, wire_alias_src, bit_source_map)
-            } else {
-                expr_is_zero_when(then_val, zeros, wire_alias_src, bit_source_map)
-                    && expr_is_zero_when(else_val, zeros, wire_alias_src, bit_source_map)
-            }
-        }
-        Expr::Select {
-            index, elements, ..
-        } => {
-            let _ = index;
-            elements
-                .iter()
-                .all(|e| expr_is_zero_when(e, zeros, wire_alias_src, bit_source_map))
         }
     }
 }

@@ -808,8 +808,13 @@ impl<'a> Elaborator<'a> {
     fn resolve_decl_ref_on_lookup(&mut self, file_id: FileId, item_idx: usize, span: Span) -> Val {
         match self.get_item(file_id, item_idx) {
             TopLevelItem::Binding(b) => {
+                if let Some(cached) = self.binding_val_cache.get(&(file_id, item_idx)) {
+                    return cached.clone();
+                }
                 let scope = self.file_scopes[&file_id].clone();
-                self.eval_expr(&b.expr, &scope, None, None)
+                let val = self.eval_expr(&b.expr, &scope, None, None);
+                self.binding_val_cache.insert((file_id, item_idx), val.clone());
+                val
             }
             TopLevelItem::Enum(decl) => {
                 if let Some(layout) = self.checked.hir.enum_layouts.get(&(file_id, item_idx)) {
@@ -3661,41 +3666,98 @@ impl<'a> Elaborator<'a> {
         mut builder: Option<&mut ModuleBuilder>,
     ) -> Val {
         let one_bit = ElabType::Bits(1);
-        let cond_val = self.eval_expr(cond_expr, scope, Some(&one_bit), builder.as_deref_mut());
-        match cond_val {
-            Val::Bool(true) => self.eval_expr(then_branch, scope, expected_ty, builder),
-            Val::Bool(false) => match else_branch {
-                Some(eb) => self.eval_expr(eb, scope, expected_ty, builder),
-                None => Val::Void,
-            },
-            Val::HwExpr(cond_hw) => {
-                let Some(eb) = else_branch else {
-                    return Val::Void;
-                };
-                let Some(then_hw) =
-                    self.eval_hw(then_branch, scope, expected_ty, builder.as_deref_mut())
-                else {
-                    return Val::Invalid;
-                };
-                let Some(else_hw) = self.eval_hw(eb, scope, expected_ty, builder) else {
-                    return Val::Invalid;
-                };
-                let res_ty = then_hw.ty.join(&else_hw.ty);
-                let w = res_ty.width();
-                let expr = if w == 0 {
-                    Expr::Const(BitConst::zero(0))
-                } else {
-                    Expr::Mux {
-                        cond: Box::new(cond_hw.expr),
-                        then_val: Box::new(then_hw.expr),
-                        else_val: Box::new(else_hw.expr),
-                        width: w,
+        let mut cur_cond = cond_expr;
+        let mut cur_then = then_branch;
+        let mut cur_else = else_branch;
+        let mut hw_arms: Vec<(Expr, HwExpr)> = Vec::new();
+
+        let final_hw = loop {
+            let cond_val =
+                self.eval_expr(cur_cond, scope, Some(&one_bit), builder.as_deref_mut());
+            match cond_val {
+                Val::Bool(true) => {
+                    if hw_arms.is_empty() {
+                        return self.eval_expr(cur_then, scope, expected_ty, builder);
                     }
-                };
-                Val::HwExpr(HwExpr::rvalue(expr, res_ty))
+                    let Some(hw) =
+                        self.eval_hw(cur_then, scope, expected_ty, builder.as_deref_mut())
+                    else {
+                        return Val::Invalid;
+                    };
+                    break hw;
+                }
+                Val::Bool(false) => {
+                    let Some(eb) = cur_else else {
+                        return Val::Void;
+                    };
+                    if let AstExpr::If {
+                        cond: next_c,
+                        then_branch: next_t,
+                        else_branch: next_e,
+                        ..
+                    } = eb
+                    {
+                        cur_cond = next_c;
+                        cur_then = next_t;
+                        cur_else = next_e.as_deref();
+                        continue;
+                    }
+                    if hw_arms.is_empty() {
+                        return self.eval_expr(eb, scope, expected_ty, builder);
+                    }
+                    let Some(hw) = self.eval_hw(eb, scope, expected_ty, builder) else {
+                        return Val::Invalid;
+                    };
+                    break hw;
+                }
+                Val::HwExpr(cond_hw) => {
+                    let Some(eb) = cur_else else {
+                        return Val::Void;
+                    };
+                    let Some(then_hw) =
+                        self.eval_hw(cur_then, scope, expected_ty, builder.as_deref_mut())
+                    else {
+                        return Val::Invalid;
+                    };
+                    hw_arms.push((cond_hw.expr, then_hw));
+                    if let AstExpr::If {
+                        cond: next_c,
+                        then_branch: next_t,
+                        else_branch: next_e,
+                        ..
+                    } = eb
+                    {
+                        cur_cond = next_c;
+                        cur_then = next_t;
+                        cur_else = next_e.as_deref();
+                        continue;
+                    }
+                    let Some(else_hw) = self.eval_hw(eb, scope, expected_ty, builder) else {
+                        return Val::Invalid;
+                    };
+                    break else_hw;
+                }
+                _ => return Val::Invalid,
             }
-            _ => Val::Invalid,
+        };
+
+        let mut acc = final_hw;
+        while let Some((cond_expr, then_hw)) = hw_arms.pop() {
+            let res_ty = then_hw.ty.join(&acc.ty);
+            let w = res_ty.width();
+            let expr = if w == 0 {
+                Expr::Const(BitConst::zero(0))
+            } else {
+                Expr::Mux {
+                    cond: Box::new(cond_expr),
+                    then_val: Box::new(then_hw.expr),
+                    else_val: Box::new(acc.expr),
+                    width: w,
+                }
+            };
+            acc = HwExpr::rvalue(expr, res_ty);
         }
+        Val::HwExpr(acc)
     }
 
     fn eval_logic_call_rvalue(

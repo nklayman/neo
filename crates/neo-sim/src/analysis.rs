@@ -2359,156 +2359,170 @@ fn abs_exec_stmts(
 }
 
 fn abs_eval_expr(expr: &Expr, env: &HashMap<FlatSigId, AbsVal>) -> AbsVal {
-    match expr {
-        Expr::Const(c) => AbsVal::Const(c.clone()),
-        Expr::Signal { id, .. } => env
-            .get(&FlatSigId(id.0))
-            .cloned()
-            .unwrap_or(AbsVal::Unknown),
-        Expr::Slice { operand, hi, lo } => match abs_eval_expr(operand, env) {
-            AbsVal::Const(c) => {
-                let sw = hi.saturating_sub(*lo).saturating_add(1);
-                let len = c.bits.len();
-                let mut bits = String::with_capacity(sw as usize);
-                for bit_idx in (*lo..=*hi).rev() {
-                    let ch = if (bit_idx as usize) < len {
-                        c.bits.as_bytes()[len - 1 - (bit_idx as usize)] as char
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Const(c) => return AbsVal::Const(c.clone()),
+            Expr::Signal { id, .. } => {
+                return env
+                    .get(&FlatSigId(id.0))
+                    .cloned()
+                    .unwrap_or(AbsVal::Unknown);
+            }
+            Expr::Slice { operand, hi, lo } => match abs_eval_expr(operand, env) {
+                AbsVal::Const(c) => {
+                    let sw = hi.saturating_sub(*lo).saturating_add(1);
+                    let len = c.bits.len();
+                    let mut bits = String::with_capacity(sw as usize);
+                    for bit_idx in (*lo..=*hi).rev() {
+                        let ch = if (bit_idx as usize) < len {
+                            c.bits.as_bytes()[len - 1 - (bit_idx as usize)] as char
+                        } else {
+                            '0'
+                        };
+                        bits.push(ch);
+                    }
+                    return AbsVal::Const(BitConst { width: sw, bits });
+                }
+                AbsVal::KnownLowTag { tag_width, tag_val } if *hi < tag_width => {
+                    let sw = hi - lo + 1;
+                    let v = (tag_val >> *lo) & ((1u64 << sw) - 1);
+                    return AbsVal::Const(BitConst::from_u64(v, sw));
+                }
+                _ => return AbsVal::Unknown,
+            },
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => match abs_eval_expr(cond, env) {
+                AbsVal::Const(c) => {
+                    cur = if c.bits.bytes().any(|b| b == b'1') {
+                        then_val
                     } else {
-                        '0'
+                        else_val
                     };
-                    bits.push(ch);
                 }
-                AbsVal::Const(BitConst { width: sw, bits })
-            }
-            AbsVal::KnownLowTag { tag_width, tag_val } if *hi < tag_width => {
-                let sw = hi - lo + 1;
-                let v = (tag_val >> *lo) & ((1u64 << sw) - 1);
-                AbsVal::Const(BitConst::from_u64(v, sw))
-            }
-            _ => AbsVal::Unknown,
-        },
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => match abs_eval_expr(cond, env) {
-            AbsVal::Const(c) => {
-                if c.bits.bytes().any(|b| b == b'1') {
-                    abs_eval_expr(then_val, env)
-                } else {
-                    abs_eval_expr(else_val, env)
-                }
-            }
-            _ => AbsVal::Unknown,
-        },
-        Expr::Concat { parts, width } => {
-            let mut const_parts = Vec::with_capacity(parts.len());
-            let mut all_const = true;
-            for p in parts {
-                match abs_eval_expr(p, env) {
-                    AbsVal::Const(c) => const_parts.push(Expr::Const(c)),
-                    _ => {
-                        all_const = false;
-                        break;
+                _ => return AbsVal::Unknown,
+            },
+            Expr::Concat { parts, width } => {
+                let mut const_parts = Vec::with_capacity(parts.len());
+                let mut all_const = true;
+                for p in parts {
+                    match abs_eval_expr(p, env) {
+                        AbsVal::Const(c) => const_parts.push(Expr::Const(c)),
+                        _ => {
+                            all_const = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if all_const {
-                fold_const_expr(&Expr::Concat {
-                    parts: const_parts,
-                    width: *width,
-                })
-                .map_or(AbsVal::Unknown, AbsVal::Const)
-            } else if let Some(last) = parts.last()
-                && let AbsVal::Const(c) = abs_eval_expr(last, env)
-                && c.width <= 8
-                && let Some(tag_val) = c.as_u64()
-            {
-                AbsVal::KnownLowTag {
-                    tag_width: c.width,
-                    tag_val,
-                }
-            } else {
-                AbsVal::Unknown
-            }
-        }
-        Expr::Unary { op, operand, width } => match abs_eval_expr(operand, env) {
-            AbsVal::Const(c) => fold_const_expr(&Expr::Unary {
-                op: *op,
-                operand: Box::new(Expr::Const(c)),
-                width: *width,
-            })
-            .map_or(AbsVal::Unknown, AbsVal::Const),
-            _ => AbsVal::Unknown,
-        },
-        Expr::Binary {
-            op,
-            lhs,
-            rhs,
-            width,
-        } => match (abs_eval_expr(lhs, env), abs_eval_expr(rhs, env)) {
-            (AbsVal::Const(a), AbsVal::Const(b)) => fold_const_expr(&Expr::Binary {
-                op: *op,
-                lhs: Box::new(Expr::Const(a)),
-                rhs: Box::new(Expr::Const(b)),
-                width: *width,
-            })
-            .map_or(AbsVal::Unknown, AbsVal::Const),
-            _ => AbsVal::Unknown,
-        },
-        Expr::ZeroExtend { operand, width } => match abs_eval_expr(operand, env) {
-            AbsVal::Const(c) => fold_const_expr(&Expr::ZeroExtend {
-                operand: Box::new(Expr::Const(c)),
-                width: *width,
-            })
-            .map_or(AbsVal::Unknown, AbsVal::Const),
-            _ => AbsVal::Unknown,
-        },
-        Expr::SignExtend { operand, width } => match abs_eval_expr(operand, env) {
-            AbsVal::Const(c) => fold_const_expr(&Expr::SignExtend {
-                operand: Box::new(Expr::Const(c)),
-                width: *width,
-            })
-            .map_or(AbsVal::Unknown, AbsVal::Const),
-            _ => AbsVal::Unknown,
-        },
-        Expr::Repeat {
-            operand,
-            count,
-            width,
-        } => match abs_eval_expr(operand, env) {
-            AbsVal::Const(c) => fold_const_expr(&Expr::Repeat {
-                operand: Box::new(Expr::Const(c)),
-                count: *count,
-                width: *width,
-            })
-            .map_or(AbsVal::Unknown, AbsVal::Const),
-            _ => AbsVal::Unknown,
-        },
-        Expr::Select {
-            index,
-            elements,
-            default_zero,
-            width,
-        } => match abs_eval_expr(index, env) {
-            AbsVal::Const(idx_c) => {
-                if let Some(i) = idx_c.as_u64().map(|v| v as usize) {
-                    if let Some(el) = elements.get(i) {
-                        abs_eval_expr(el, env)
-                    } else if *default_zero {
-                        AbsVal::Const(BitConst::zero(*width))
-                    } else if let Some(last) = elements.last() {
-                        abs_eval_expr(last, env)
-                    } else {
-                        AbsVal::Const(BitConst::zero(*width))
+                return if all_const {
+                    fold_const_expr(&Expr::Concat {
+                        parts: const_parts,
+                        width: *width,
+                    })
+                    .map_or(AbsVal::Unknown, AbsVal::Const)
+                } else if let Some(last) = parts.last()
+                    && let AbsVal::Const(c) = abs_eval_expr(last, env)
+                    && c.width <= 8
+                    && let Some(tag_val) = c.as_u64()
+                {
+                    AbsVal::KnownLowTag {
+                        tag_width: c.width,
+                        tag_val,
                     }
                 } else {
                     AbsVal::Unknown
-                }
+                };
             }
-            _ => AbsVal::Unknown,
-        },
+            Expr::Unary { op, operand, width } => {
+                return match abs_eval_expr(operand, env) {
+                    AbsVal::Const(c) => fold_const_expr(&Expr::Unary {
+                        op: *op,
+                        operand: Box::new(Expr::Const(c)),
+                        width: *width,
+                    })
+                    .map_or(AbsVal::Unknown, AbsVal::Const),
+                    _ => AbsVal::Unknown,
+                };
+            }
+            Expr::Binary {
+                op,
+                lhs,
+                rhs,
+                width,
+            } => {
+                return match (abs_eval_expr(lhs, env), abs_eval_expr(rhs, env)) {
+                    (AbsVal::Const(a), AbsVal::Const(b)) => fold_const_expr(&Expr::Binary {
+                        op: *op,
+                        lhs: Box::new(Expr::Const(a)),
+                        rhs: Box::new(Expr::Const(b)),
+                        width: *width,
+                    })
+                    .map_or(AbsVal::Unknown, AbsVal::Const),
+                    _ => AbsVal::Unknown,
+                };
+            }
+            Expr::ZeroExtend { operand, width } => {
+                return match abs_eval_expr(operand, env) {
+                    AbsVal::Const(c) => fold_const_expr(&Expr::ZeroExtend {
+                        operand: Box::new(Expr::Const(c)),
+                        width: *width,
+                    })
+                    .map_or(AbsVal::Unknown, AbsVal::Const),
+                    _ => AbsVal::Unknown,
+                };
+            }
+            Expr::SignExtend { operand, width } => {
+                return match abs_eval_expr(operand, env) {
+                    AbsVal::Const(c) => fold_const_expr(&Expr::SignExtend {
+                        operand: Box::new(Expr::Const(c)),
+                        width: *width,
+                    })
+                    .map_or(AbsVal::Unknown, AbsVal::Const),
+                    _ => AbsVal::Unknown,
+                };
+            }
+            Expr::Repeat {
+                operand,
+                count,
+                width,
+            } => {
+                return match abs_eval_expr(operand, env) {
+                    AbsVal::Const(c) => fold_const_expr(&Expr::Repeat {
+                        operand: Box::new(Expr::Const(c)),
+                        count: *count,
+                        width: *width,
+                    })
+                    .map_or(AbsVal::Unknown, AbsVal::Const),
+                    _ => AbsVal::Unknown,
+                };
+            }
+            Expr::Select {
+                index,
+                elements,
+                default_zero,
+                width,
+            } => match abs_eval_expr(index, env) {
+                AbsVal::Const(idx_c) => {
+                    let Some(i) = idx_c.as_u64().map(|v| v as usize) else {
+                        return AbsVal::Unknown;
+                    };
+                    if let Some(el) = elements.get(i) {
+                        cur = el;
+                    } else if *default_zero {
+                        return AbsVal::Const(BitConst::zero(*width));
+                    } else if let Some(last) = elements.last() {
+                        cur = last;
+                    } else {
+                        return AbsVal::Const(BitConst::zero(*width));
+                    }
+                }
+                _ => return AbsVal::Unknown,
+            },
+        }
     }
 }
 

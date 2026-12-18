@@ -1,5 +1,5 @@
 //! Prove coverage of an arbitrary leaf, without enumerating a parameterized array.
-use crate::assign::AssignTracker;
+use crate::assign::{AssignTracker, ConcreteStep, path_to_concrete_steps, ranges_cover_all};
 use crate::checker::Checker;
 use crate::types::{AssignPath, AssignRoot, AssignStep, LogicTy};
 use neo_diag::{Diagnostic, Span};
@@ -165,6 +165,74 @@ impl Checker<'_> {
             && self.solver.check_validity(&size.eq(capacity)) == Validity::Valid
     }
 
+    fn is_concretely_covered(
+        &mut self,
+        ty: &LogicTy,
+        root: &AssignRoot,
+        prefix: &mut Vec<ConcreteStep>,
+        tracker: &AssignTracker,
+    ) -> bool {
+        if tracker.has_concrete_exact(root, prefix) {
+            return true;
+        }
+        match ty {
+            LogicTy::Invalid => true,
+            LogicTy::Struct { decl, args } => {
+                let Some(fields) = self.instantiate_struct_fields(*decl, args) else {
+                    return false;
+                };
+                for (field, fty, _) in fields {
+                    prefix.push(ConcreteStep::Field(field));
+                    let covered = self.is_concretely_covered(&fty, root, prefix, tracker);
+                    prefix.pop();
+                    if !covered {
+                        return false;
+                    }
+                }
+                true
+            }
+            LogicTy::Tuple(elems) => {
+                for (i, elem_ty) in elems.iter().enumerate() {
+                    prefix.push(ConcreteStep::TupleIndex(i as u32));
+                    let covered = self.is_concretely_covered(elem_ty, root, prefix, tracker);
+                    prefix.pop();
+                    if !covered {
+                        return false;
+                    }
+                }
+                true
+            }
+            LogicTy::Array { elem, len } => {
+                let Some(n) = len.as_i64() else {
+                    return false;
+                };
+                if !(0..=65536).contains(&n) {
+                    return false;
+                }
+                for i in 0..n {
+                    prefix.push(ConcreteStep::ArrayIndex(i));
+                    let covered = self.is_concretely_covered(elem, root, prefix, tracker);
+                    prefix.pop();
+                    if !covered {
+                        return false;
+                    }
+                }
+                true
+            }
+            LogicTy::Bits(w) | LogicTy::Int(w) => {
+                let Some(width) = w.as_i64() else {
+                    return false;
+                };
+                if width <= 0 {
+                    return true;
+                }
+                let avail = tracker.concrete_bitsel_unguarded(root, prefix);
+                ranges_cover_all(avail, &[(0, width - 1)])
+            }
+            _ => false,
+        }
+    }
+
     fn find_gap(
         &mut self,
         ty: &LogicTy,
@@ -172,6 +240,16 @@ impl Checker<'_> {
         tracker: &AssignTracker,
     ) -> Option<Gap> {
         if tracker.covers_path(path, &self.ctx, &self.solver) {
+            return None;
+        }
+        if path.bound_vars.is_empty()
+            && path
+                .guard
+                .as_ref()
+                .is_none_or(|g| g.as_bool() == Some(true))
+            && let Some(mut concrete_prefix) = path_to_concrete_steps(&path.steps)
+            && self.is_concretely_covered(ty, &path.root, &mut concrete_prefix, tracker)
+        {
             return None;
         }
         match ty {
@@ -214,6 +292,22 @@ impl Checker<'_> {
         lo: &IntExpr,
         hi: &IntExpr,
     ) -> Option<Gap> {
+        if path.bound_vars.is_empty()
+            && path
+                .guard
+                .as_ref()
+                .is_none_or(|g| g.as_bool() == Some(true))
+            && let (Some(lo_i), Some(hi_i), Some(prefix)) =
+                (lo.as_i64(), hi.as_i64(), path_to_concrete_steps(&path.steps))
+            && (tracker.has_concrete_exact(&path.root, &prefix)
+                || lo_i > hi_i
+                || ranges_cover_all(
+                    tracker.concrete_bitsel_unguarded(&path.root, &prefix),
+                    &[(lo_i, hi_i)],
+                ))
+        {
+            return None;
+        }
         let bit = self.ctx.fresh_int("bit");
         let bound = bit.ge(lo).and(&bit.le(hi));
         self.leaf_gap(
@@ -255,13 +349,7 @@ impl Checker<'_> {
             .local_types
             .get(&path.root)
             .cloned()
-            .or_else(|| {
-                self.mod_ctx
-                    .sinks
-                    .iter()
-                    .find(|s| s.root == path.root)
-                    .map(|s| s.ty.clone())
-            })
+            .or_else(|| self.mod_ctx.sink_types.get(&path.root).cloned())
         else {
             return false;
         };

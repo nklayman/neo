@@ -823,8 +823,8 @@ pub fn combine_validity(a: Validity, b: Validity) -> Validity {
 pub fn type_arg_eq(a: &TypeArg, b: &TypeArg, solver: &Z3Solver) -> Validity {
     match (a, b) {
         (TypeArg::Invalid, _) | (_, TypeArg::Invalid) => Validity::Valid,
-        (TypeArg::UInt(x), TypeArg::UInt(y)) => solver.check_validity(&x.eq(y)),
-        (TypeArg::Bool(x), TypeArg::Bool(y)) => solver.check_validity(&x.eq(y)),
+        (TypeArg::UInt(x), TypeArg::UInt(y)) => solver.check_int_eq(x, y),
+        (TypeArg::Bool(x), TypeArg::Bool(y)) => solver.check_bool_eq(x, y),
         (TypeArg::LogicType(x), TypeArg::LogicType(y)) => logic_ty_eq(x, y, solver),
         (TypeArg::Timing(x), TypeArg::Timing(y)) => x.eq_with_solver(y, solver),
         (TypeArg::Clock(x), TypeArg::Clock(y)) => {
@@ -842,8 +842,8 @@ pub fn type_arg_eq(a: &TypeArg, b: &TypeArg, solver: &Z3Solver) -> Validity {
 pub fn logic_ty_eq(a: &LogicTy, b: &LogicTy, solver: &Z3Solver) -> Validity {
     match (a, b) {
         (LogicTy::Invalid, _) | (_, LogicTy::Invalid) => Validity::Valid,
-        (LogicTy::Bits(w1), LogicTy::Bits(w2)) => solver.check_validity(&w1.eq(w2)),
-        (LogicTy::Int(w1), LogicTy::Int(w2)) => solver.check_validity(&w1.eq(w2)),
+        (LogicTy::Bits(w1), LogicTy::Bits(w2)) => solver.check_int_eq(w1, w2),
+        (LogicTy::Int(w1), LogicTy::Int(w2)) => solver.check_int_eq(w1, w2),
         (LogicTy::Enum(d1), LogicTy::Enum(d2)) => {
             if d1 == d2 {
                 Validity::Valid
@@ -877,7 +877,7 @@ pub fn logic_ty_eq(a: &LogicTy, b: &LogicTy, solver: &Z3Solver) -> Validity {
             if eq_elem == Validity::Invalid {
                 return Validity::Invalid;
             }
-            combine_validity(eq_elem, solver.check_validity(&l1.eq(l2)))
+            combine_validity(eq_elem, solver.check_int_eq(l1, l2))
         }
         (
             LogicTy::Struct { decl: d1, args: a1 },
@@ -912,9 +912,9 @@ pub fn logic_ty_eq(a: &LogicTy, b: &LogicTy, solver: &Z3Solver) -> Validity {
 pub fn is_assignable_to(src: &LogicTy, dst: &LogicTy, solver: &Z3Solver) -> Validity {
     match (src, dst) {
         (LogicTy::Invalid, _) | (_, LogicTy::Invalid) => Validity::Valid,
-        (LogicTy::Int(w_src), LogicTy::Bits(w_dst)) => solver.check_validity(&w_src.eq(w_dst)),
-        (LogicTy::Bits(w_src), LogicTy::Bits(w_dst)) => solver.check_validity(&w_src.eq(w_dst)),
-        (LogicTy::Int(w_src), LogicTy::Int(w_dst)) => solver.check_validity(&w_src.eq(w_dst)),
+        (LogicTy::Int(w_src), LogicTy::Bits(w_dst)) => solver.check_int_eq(w_src, w_dst),
+        (LogicTy::Bits(w_src), LogicTy::Bits(w_dst)) => solver.check_int_eq(w_src, w_dst),
+        (LogicTy::Int(w_src), LogicTy::Int(w_dst)) => solver.check_int_eq(w_src, w_dst),
         (LogicTy::Option(t1), LogicTy::Option(t2)) => is_assignable_to(t1, t2, solver),
         (LogicTy::Tuple(v1), LogicTy::Tuple(v2)) => {
             if v1.len() != v2.len() {
@@ -934,7 +934,7 @@ pub fn is_assignable_to(src: &LogicTy, dst: &LogicTy, solver: &Z3Solver) -> Vali
             if sub_elem == Validity::Invalid {
                 return Validity::Invalid;
             }
-            combine_validity(sub_elem, solver.check_validity(&l1.eq(l2)))
+            combine_validity(sub_elem, solver.check_int_eq(l1, l2))
         }
         _ => logic_ty_eq(src, dst, solver),
     }

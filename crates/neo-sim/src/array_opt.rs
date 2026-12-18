@@ -151,101 +151,102 @@ pub fn find_unpacked_array_regs(
 }
 
 fn check_expr_reads(expr: &Expr, cands: &mut HashMap<FlatSigId, UnpackedArrayInfo>) {
-    match expr {
-        Expr::Const(_) => {}
-        Expr::Signal { id, .. } => {
-            // A bare whole-register read cannot be represented without repacking.
-            cands.remove(&FlatSigId(id.0));
-        }
-        Expr::Slice { operand, hi, lo } => {
-            if let Expr::Signal { id, .. } = operand.as_ref() {
-                let sig = FlatSigId(id.0);
-                if let Some(&ua) = cands.get(&sig) {
-                    let valid =
-                        *lo <= *hi && *hi < ua.total_w && (*lo / ua.elem_w) == (*hi / ua.elem_w);
-                    if !valid {
-                        cands.remove(&sig);
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Const(_) => {}
+            Expr::Signal { id, .. } => {
+                // A bare whole-register read cannot be represented without repacking.
+                cands.remove(&FlatSigId(id.0));
+            }
+            Expr::Slice { operand, hi, lo } => {
+                if let Expr::Signal { id, .. } = operand.as_ref() {
+                    let sig = FlatSigId(id.0);
+                    if let Some(&ua) = cands.get(&sig) {
+                        let valid = *lo <= *hi
+                            && *hi < ua.total_w
+                            && (*lo / ua.elem_w) == (*hi / ua.elem_w);
+                        if !valid {
+                            cands.remove(&sig);
+                        }
+                        continue;
                     }
-                    return;
                 }
+                stack.push(operand);
             }
-            check_expr_reads(operand, cands);
-        }
-        Expr::Unary { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => check_expr_reads(operand, cands),
-        Expr::Binary { lhs, rhs, .. } => {
-            check_expr_reads(lhs, cands);
-            check_expr_reads(rhs, cands);
-        }
-        Expr::Concat { parts, .. } => {
-            for p in parts {
-                check_expr_reads(p, cands);
+            Expr::Unary { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
             }
-        }
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            check_expr_reads(cond, cands);
-            check_expr_reads(then_val, cands);
-            check_expr_reads(else_val, cands);
-        }
-        Expr::Select {
-            index, elements, ..
-        } => {
-            check_expr_reads(index, cands);
-            for el in elements {
-                check_expr_reads(el, cands);
+            Expr::Concat { parts, .. } => stack.extend(parts.iter().rev()),
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(else_val);
+                stack.push(then_val);
+                stack.push(cond);
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.extend(elements.iter().rev());
+                stack.push(index);
             }
         }
     }
 }
 
 fn check_stmts_rw(stmts: &[Stmt], cands: &mut HashMap<FlatSigId, UnpackedArrayInfo>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { lhs, rhs } => {
-                check_expr_reads(rhs, cands);
-                let dst = FlatSigId(lhs.signal().0);
-                if let Some(&ua) = cands.get(&dst) {
-                    let valid = match *lhs {
-                        LValue::Whole { .. } => matches!(rhs, Expr::Const(_)),
-                        LValue::Slice { lo, width, .. } => {
-                            width == 0
-                                || (lo + width <= ua.total_w
-                                    && ((lo / ua.elem_w) == ((lo + width - 1) / ua.elem_w)
-                                        || matches!(rhs, Expr::Const(_))))
+    let mut stack = vec![stmts];
+    while let Some(cur) = stack.pop() {
+        for stmt in cur {
+            match stmt {
+                Stmt::Assign { lhs, rhs } => {
+                    check_expr_reads(rhs, cands);
+                    let dst = FlatSigId(lhs.signal().0);
+                    if let Some(&ua) = cands.get(&dst) {
+                        let valid = match *lhs {
+                            LValue::Whole { .. } => matches!(rhs, Expr::Const(_)),
+                            LValue::Slice { lo, width, .. } => {
+                                width == 0
+                                    || (lo + width <= ua.total_w
+                                        && ((lo / ua.elem_w) == ((lo + width - 1) / ua.elem_w)
+                                            || matches!(rhs, Expr::Const(_))))
+                            }
+                        };
+                        if !valid {
+                            cands.remove(&dst);
                         }
-                    };
-                    if !valid {
-                        cands.remove(&dst);
                     }
                 }
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                check_expr_reads(cond, cands);
-                check_stmts_rw(then_stmts, cands);
-                check_stmts_rw(else_stmts, cands);
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                check_expr_reads(scrutinee, cands);
-                for it in items {
-                    check_stmts_rw(&it.stmts, cands);
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    check_expr_reads(cond, cands);
+                    stack.push(else_stmts);
+                    stack.push(then_stmts);
                 }
-                check_stmts_rw(default, cands);
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    check_expr_reads(scrutinee, cands);
+                    stack.push(default);
+                    for it in items.iter().rev() {
+                        stack.push(&it.stmts);
+                    }
+                }
             }
         }
     }

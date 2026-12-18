@@ -45,7 +45,7 @@ impl Checker<'_> {
         } else {
             self.check_memory(decl, args, scope);
         }
-        self.mod_ctx.sinks.clear();
+        self.mod_ctx.clear_sinks();
     }
 
     fn check_memory(&mut self, decl: &ModuleDecl, args: &[Expr], scope: &Scope) {

@@ -4,7 +4,7 @@ use neo_diag::Span;
 
 use crate::assign::AssignTracker;
 use crate::checker::{DotTargetInfo, HoverInfo, InlayHintInfo, SymbolRef};
-use crate::module::{CombReadState, ModuleCombEdge, ModuleSink};
+use crate::module::{CombReadStack, ModuleCombEdge, ModuleSink};
 use crate::timing::{ClockDomain, TimingVal};
 use crate::types::{AssignPath, AssignRoot, CtrlRead, DeclId, LogicFnCaptureState, RegisterInfo};
 
@@ -168,6 +168,7 @@ pub(crate) struct ModuleCheckCtx {
     pub(crate) current_module: Option<DeclId>,
     pub(crate) assigns: Option<AssignTracker>,
     pub(crate) sinks: Vec<ModuleSink>,
+    pub(crate) sink_types: HashMap<AssignRoot, crate::types::LogicTy>,
     pub(crate) local_types: HashMap<AssignRoot, crate::types::LogicTy>,
     pub(crate) seq_locals: std::collections::HashSet<AssignRoot>,
     /// Roots declared in the current module or inner scoped blocks (`for`, `if`), drained at
@@ -200,6 +201,26 @@ pub(crate) struct ModuleCheckCtx {
     /// the same clock.
     #[allow(clippy::type_complexity)]
     pub(crate) reset_synced_clocks: Vec<((u32, u32, Option<u32>), ClockDomain)>,
+}
+
+impl ModuleCheckCtx {
+    pub(crate) fn push_sink(&mut self, sink: ModuleSink) {
+        self.sink_types.insert(sink.root.clone(), sink.ty.clone());
+        self.sinks.push(sink);
+    }
+
+    pub(crate) fn drain_sinks_from(&mut self, start: usize) -> Vec<ModuleSink> {
+        let drained = self.sinks.split_off(start);
+        for sink in &drained {
+            self.sink_types.remove(&sink.root);
+        }
+        drained
+    }
+
+    pub(crate) fn clear_sinks(&mut self) {
+        self.sinks.clear();
+        self.sink_types.clear();
+    }
 }
 
 /// What a control decision reads (§6.4): the tag of a matched union, or a whole value.
@@ -252,7 +273,7 @@ pub(crate) struct LogicBlockCtx {
     pub(crate) in_assign_lhs: bool,
     pub(crate) in_projection_base: bool,
     pub(crate) active_seq_clock: Option<ClockDomain>,
-    pub(crate) active_comb_reads: Option<CombReadState>,
+    pub(crate) active_comb_reads: Option<CombReadStack>,
     pub(crate) active_guard_timings: Vec<(TimingVal, Span)>,
     pub(crate) active_guard_reads: Vec<Vec<AssignPath>>,
     pub(crate) comb_read_sink: Option<Vec<AssignPath>>,
@@ -263,7 +284,7 @@ impl LogicBlockCtx {
     pub(crate) fn for_comb() -> Self {
         Self {
             in_logic_block: true,
-            active_comb_reads: Some(CombReadState::default()),
+            active_comb_reads: Some(CombReadStack::new()),
             ..Self::default()
         }
     }
@@ -279,7 +300,7 @@ impl LogicBlockCtx {
     pub(crate) fn for_logic_fn(min_local_sid: u32) -> Self {
         Self {
             in_logic_block: true,
-            active_comb_reads: Some(CombReadState::default()),
+            active_comb_reads: Some(CombReadStack::new()),
             active_logic_fn_capture: Some(LogicFnCaptureState {
                 min_local_sid,
                 assigns: Vec::new(),

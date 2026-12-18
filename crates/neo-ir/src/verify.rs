@@ -71,6 +71,12 @@ struct BitDrive {
     source: DriverSource,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SigDrives {
+    intervals: Vec<BitDrive>,
+    has_overlap: bool,
+}
+
 /// Validates all structural, width, reference, and driver invariants of an [`IrDesign`].
 pub fn verify_design(design: &IrDesign) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
@@ -110,7 +116,7 @@ pub fn verify_design(design: &IrDesign) -> Result<(), Vec<VerifyError>> {
 
     let (topo_order, cyclic_mods) = verify_module_cycles(design, &module_map, &mut errors);
 
-    let mut child_port_maps: HashMap<ModuleId, HashMap<&str, &IrPort>> = HashMap::new();
+    let mut child_port_maps: HashMap<ModuleId, HashMap<&str, (&IrPort, Option<u32>)>> = HashMap::new();
     for m in &design.modules {
         verify_module(m, &module_map, &mut child_port_maps, &mut errors);
     }
@@ -246,6 +252,12 @@ fn verify_comb_loops(
     // Maps child ModuleId -> (child_output_port_name -> list of (out_lo, out_hi,
     // list of (child_input_port_name, in_lo, in_hi)) combinational feedthroughs).
     let mut module_feedthroughs: HashMap<ModuleId, PortFeedthroughs> = HashMap::new();
+    let mut instantiated_mods: HashSet<ModuleId> = HashSet::new();
+    for m in module_map.values() {
+        for inst in &m.instances {
+            instantiated_mods.insert(inst.module);
+        }
+    }
 
     for &mod_id in topo_order {
         let Some(&m) = module_map.get(&mod_id) else {
@@ -259,7 +271,7 @@ fn verify_comb_loops(
         let graph = build_bit_segment_graph(m, &sig_map, raw_edges);
         let found_cycle = find_comb_cycle(m, &sig_map, &graph, errors);
 
-        if !found_cycle && !cyclic_mods.contains(&mod_id) {
+        if !found_cycle && !cyclic_mods.contains(&mod_id) && instantiated_mods.contains(&mod_id) {
             let ft = compute_port_feedthroughs(m, &graph);
             module_feedthroughs.insert(mod_id, ft);
         }
@@ -287,8 +299,17 @@ fn collect_module_comb_edges(
 
     // 2. Combinational blocks.
     let mut ctrl_reads = Vec::new();
+    let mut ctrl_read_set = HashSet::new();
+    let mut read_scratch = Vec::new();
     for block in &m.comb_blocks {
-        collect_stmt_comb_edges(&block.stmts, sig_map, &mut ctrl_reads, &mut raw_edges);
+        collect_stmt_comb_edges(
+            &block.stmts,
+            sig_map,
+            &mut ctrl_reads,
+            &mut ctrl_read_set,
+            &mut read_scratch,
+            &mut raw_edges,
+        );
     }
 
     // 3. Cross-instance bit-accurate combinational feedthroughs (only for acyclic child modules).
@@ -627,8 +648,26 @@ fn collect_stmt_comb_edges(
     stmts: &[Stmt],
     sig_map: &HashMap<SignalId, &IrSignal>,
     ctrl_reads: &mut Vec<BitInterval>,
+    ctrl_read_set: &mut HashSet<BitInterval>,
+    read_scratch: &mut Vec<BitInterval>,
     edges: &mut Vec<CombEdge>,
 ) {
+    let push_unique = |buf: &mut Vec<BitInterval>,
+                       reads: &mut Vec<BitInterval>,
+                       set: &mut HashSet<BitInterval>| {
+        for iv in buf.drain(..) {
+            if set.insert(iv) {
+                reads.push(iv);
+            }
+        }
+    };
+    let truncate_ctrl =
+        |saved: usize, reads: &mut Vec<BitInterval>, set: &mut HashSet<BitInterval>| {
+            for iv in reads.drain(saved..) {
+                set.remove(&iv);
+            }
+        };
+
     for stmt in stmts {
         match stmt {
             Stmt::Assign { lhs, rhs } => {
@@ -646,10 +685,43 @@ fn collect_stmt_comb_edges(
                 else_stmts,
             } => {
                 let saved = ctrl_reads.len();
-                collect_expr_comb_reads(cond, sig_map, ctrl_reads);
-                collect_stmt_comb_edges(then_stmts, sig_map, ctrl_reads, edges);
-                collect_stmt_comb_edges(else_stmts, sig_map, ctrl_reads, edges);
-                ctrl_reads.truncate(saved);
+                let mut cur_cond = cond;
+                let mut cur_then = then_stmts.as_slice();
+                let mut cur_else = else_stmts.as_slice();
+                loop {
+                    read_scratch.clear();
+                    collect_expr_comb_reads(cur_cond, sig_map, read_scratch);
+                    push_unique(read_scratch, ctrl_reads, ctrl_read_set);
+                    collect_stmt_comb_edges(
+                        cur_then,
+                        sig_map,
+                        ctrl_reads,
+                        ctrl_read_set,
+                        read_scratch,
+                        edges,
+                    );
+                    if let [Stmt::If {
+                        cond: next_c,
+                        then_stmts: next_t,
+                        else_stmts: next_e,
+                    }] = cur_else
+                    {
+                        cur_cond = next_c;
+                        cur_then = next_t;
+                        cur_else = next_e;
+                    } else {
+                        collect_stmt_comb_edges(
+                            cur_else,
+                            sig_map,
+                            ctrl_reads,
+                            ctrl_read_set,
+                            read_scratch,
+                            edges,
+                        );
+                        break;
+                    }
+                }
+                truncate_ctrl(saved, ctrl_reads, ctrl_read_set);
             }
             Stmt::Case {
                 scrutinee,
@@ -658,12 +730,28 @@ fn collect_stmt_comb_edges(
                 ..
             } => {
                 let saved = ctrl_reads.len();
-                collect_expr_comb_reads(scrutinee, sig_map, ctrl_reads);
+                read_scratch.clear();
+                collect_expr_comb_reads(scrutinee, sig_map, read_scratch);
+                push_unique(read_scratch, ctrl_reads, ctrl_read_set);
                 for item in items {
-                    collect_stmt_comb_edges(&item.stmts, sig_map, ctrl_reads, edges);
+                    collect_stmt_comb_edges(
+                        &item.stmts,
+                        sig_map,
+                        ctrl_reads,
+                        ctrl_read_set,
+                        read_scratch,
+                        edges,
+                    );
                 }
-                collect_stmt_comb_edges(default, sig_map, ctrl_reads, edges);
-                ctrl_reads.truncate(saved);
+                collect_stmt_comb_edges(
+                    default,
+                    sig_map,
+                    ctrl_reads,
+                    ctrl_read_set,
+                    read_scratch,
+                    edges,
+                );
+                truncate_ctrl(saved, ctrl_reads, ctrl_read_set);
             }
         }
     }
@@ -789,7 +877,7 @@ fn collect_expr_comb_reads(
 fn verify_module<'a>(
     m: &'a IrModule,
     module_map: &HashMap<ModuleId, &'a IrModule>,
-    child_port_maps: &mut HashMap<ModuleId, HashMap<&'a str, &'a IrPort>>,
+    child_port_maps: &mut HashMap<ModuleId, HashMap<&'a str, (&'a IrPort, Option<u32>)>>,
     errors: &mut Vec<VerifyError>,
 ) {
     let mut sig_map: HashMap<SignalId, &IrSignal> = HashMap::new();
@@ -981,7 +1069,7 @@ fn verify_module<'a>(
     }
 
     // Track per-signal bit-interval drivers.
-    let mut drives: HashMap<SignalId, Vec<BitDrive>> = HashMap::new();
+    let mut drives: HashMap<SignalId, SigDrives> = HashMap::new();
 
     // Check instances.
     let mut seen_inst_names: HashSet<&str> = HashSet::new();
@@ -1003,9 +1091,12 @@ fn verify_module<'a>(
             continue;
         };
         let child_ports = child_port_maps.entry(inst.module).or_insert_with(|| {
+            let child_widths: HashMap<SignalId, u32> =
+                child.signals.iter().map(|s| (s.id, s.width)).collect();
             let mut map = HashMap::with_capacity(child.ports.len());
             for p in &child.ports {
-                map.entry(p.name.as_str()).or_insert(p);
+                map.entry(p.name.as_str())
+                    .or_insert((p, child_widths.get(&p.signal).copied()));
             }
             map
         });
@@ -1020,7 +1111,9 @@ fn verify_module<'a>(
                     ),
                 ));
             }
-            let Some(child_port) = child_ports.get(port_name.as_str()).copied() else {
+            let Some((child_port, child_sig_width)) =
+                child_ports.get(port_name.as_str()).copied()
+            else {
                 errors.push(VerifyError::in_module(
                     &m.name,
                     format!(
@@ -1040,14 +1133,14 @@ fn verify_module<'a>(
                 ));
                 continue;
             };
-            if let Some(child_sig) = child.signal(child_port.signal)
-                && parent_sig.width != child_sig.width
+            if let Some(child_width) = child_sig_width
+                && parent_sig.width != child_width
             {
                 errors.push(VerifyError::in_module(
                     &m.name,
                     format!(
                         "instance '{}' port '{}' width mismatch: parent signal '{}' is {} bits, child port is {} bits",
-                        inst.name, port_name, parent_sig.name, parent_sig.width, child_sig.width
+                        inst.name, port_name, parent_sig.name, parent_sig.width, child_width
                     ),
                 ));
             }
@@ -1189,7 +1282,7 @@ fn verify_stmt(
     sig_map: &HashMap<SignalId, &IrSignal>,
     stmt: &Stmt,
     source: &DriverSource,
-    drives: &mut HashMap<SignalId, Vec<BitDrive>>,
+    drives: &mut HashMap<SignalId, SigDrives>,
     errors: &mut Vec<VerifyError>,
 ) {
     match stmt {
@@ -1222,22 +1315,39 @@ fn verify_stmt(
             then_stmts,
             else_stmts,
         } => {
-            verify_expr(m, sig_map, cond, errors);
-            if cond.width() != 1 {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "{}: if condition must have width 1, found {}",
-                        source.describe(),
-                        cond.width()
-                    ),
-                ));
-            }
-            for s in then_stmts {
-                verify_stmt(m, sig_map, s, source, drives, errors);
-            }
-            for s in else_stmts {
-                verify_stmt(m, sig_map, s, source, drives, errors);
+            let mut cur_cond = cond;
+            let mut cur_then = then_stmts.as_slice();
+            let mut cur_else = else_stmts.as_slice();
+            loop {
+                verify_expr(m, sig_map, cur_cond, errors);
+                if cur_cond.width() != 1 {
+                    errors.push(VerifyError::in_module(
+                        &m.name,
+                        format!(
+                            "{}: if condition must have width 1, found {}",
+                            source.describe(),
+                            cur_cond.width()
+                        ),
+                    ));
+                }
+                for s in cur_then {
+                    verify_stmt(m, sig_map, s, source, drives, errors);
+                }
+                if let [Stmt::If {
+                    cond: next_c,
+                    then_stmts: next_t,
+                    else_stmts: next_e,
+                }] = cur_else
+                {
+                    cur_cond = next_c;
+                    cur_then = next_t;
+                    cur_else = next_e;
+                } else {
+                    for s in cur_else {
+                        verify_stmt(m, sig_map, s, source, drives, errors);
+                    }
+                    break;
+                }
             }
         }
         Stmt::Case {
@@ -1319,7 +1429,7 @@ fn record_drive(
     lo: u32,
     hi_excl: u32,
     source: &DriverSource,
-    drives: &mut HashMap<SignalId, Vec<BitDrive>>,
+    drives: &mut HashMap<SignalId, SigDrives>,
     errors: &mut Vec<VerifyError>,
 ) {
     if sig.kind == SignalKind::PortInput {
@@ -1367,61 +1477,132 @@ fn record_drive(
         return;
     }
 
+    let push_conflict = |prev: &BitDrive, errors: &mut Vec<VerifyError>| match (&prev.source, source) {
+        (
+            DriverSource::SeqBlock {
+                clock: c1,
+                edge: e1,
+                ..
+            },
+            DriverSource::SeqBlock {
+                clock: c2,
+                edge: e2,
+                ..
+            },
+        ) if c1 != c2 || e1 != e2 => {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                format!(
+                    "register '{}' bits [{}..{}] driven by multiple clock domains ({} and {})",
+                    sig.name,
+                    lo.max(prev.lo),
+                    hi_excl.min(prev.hi_excl),
+                    prev.source.describe(),
+                    source.describe()
+                ),
+            ));
+        }
+        _ => {
+            errors.push(VerifyError::in_module(
+                &m.name,
+                format!(
+                    "signal '{}' bits [{}..{}] have multiple/conflicting drivers ({} and {})",
+                    sig.name,
+                    lo.max(prev.lo),
+                    hi_excl.min(prev.hi_excl),
+                    prev.source.describe(),
+                    source.describe()
+                ),
+            ));
+        }
+    };
+
     let entry = drives.entry(sig.id).or_default();
+    if !entry.has_overlap {
+        let start = entry.intervals.partition_point(|d| d.hi_excl < lo);
+        let mut end = start;
+        while end < entry.intervals.len() && entry.intervals[end].lo <= hi_excl {
+            end += 1;
+        }
+        let mut saw_conflict = false;
+        for prev in &entry.intervals[start..end] {
+            if prev.source == *source && prev.lo <= lo && prev.hi_excl >= hi_excl {
+                return;
+            }
+            let overlaps = prev.lo < hi_excl && lo < prev.hi_excl;
+            if overlaps && prev.source != *source {
+                push_conflict(prev, errors);
+                saw_conflict = true;
+            }
+        }
+        if !saw_conflict {
+            let mut merged_lo = lo;
+            let mut merged_hi = hi_excl;
+            let mut replacement: Vec<BitDrive> = Vec::with_capacity(end - start + 1);
+            let mut inserted = false;
+            for prev in entry.intervals.drain(start..end) {
+                if prev.source == *source {
+                    merged_lo = merged_lo.min(prev.lo);
+                    merged_hi = merged_hi.max(prev.hi_excl);
+                } else {
+                    if !inserted && prev.lo > merged_lo {
+                        replacement.push(BitDrive {
+                            lo: merged_lo,
+                            hi_excl: merged_hi,
+                            source: source.clone(),
+                        });
+                        inserted = true;
+                    }
+                    replacement.push(prev);
+                }
+            }
+            if !inserted {
+                replacement.push(BitDrive {
+                    lo: merged_lo,
+                    hi_excl: merged_hi,
+                    source: source.clone(),
+                });
+            }
+            entry.intervals.splice(start..start, replacement);
+            return;
+        }
+        entry.has_overlap = true;
+        let mut merged_lo = lo;
+        let mut merged_hi = hi_excl;
+        entry.intervals.retain(|prev| {
+            if prev.source == *source && prev.lo <= merged_hi && merged_lo <= prev.hi_excl {
+                merged_lo = merged_lo.min(prev.lo);
+                merged_hi = merged_hi.max(prev.hi_excl);
+                false
+            } else {
+                true
+            }
+        });
+        entry.intervals.push(BitDrive {
+            lo: merged_lo,
+            hi_excl: merged_hi,
+            source: source.clone(),
+        });
+        return;
+    }
+
     if entry
+        .intervals
         .iter()
         .any(|prev| prev.source == *source && prev.lo <= lo && prev.hi_excl >= hi_excl)
     {
         return;
     }
-    for prev in entry.iter() {
+    for prev in &entry.intervals {
         let overlaps = prev.lo < hi_excl && lo < prev.hi_excl;
         if !overlaps || prev.source == *source {
             continue;
         }
-        match (&prev.source, source) {
-            (
-                DriverSource::SeqBlock {
-                    clock: c1,
-                    edge: e1,
-                    ..
-                },
-                DriverSource::SeqBlock {
-                    clock: c2,
-                    edge: e2,
-                    ..
-                },
-            ) if c1 != c2 || e1 != e2 => {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "register '{}' bits [{}..{}] driven by multiple clock domains ({} and {})",
-                        sig.name,
-                        lo.max(prev.lo),
-                        hi_excl.min(prev.hi_excl),
-                        prev.source.describe(),
-                        source.describe()
-                    ),
-                ));
-            }
-            _ => {
-                errors.push(VerifyError::in_module(
-                    &m.name,
-                    format!(
-                        "signal '{}' bits [{}..{}] have multiple/conflicting drivers ({} and {})",
-                        sig.name,
-                        lo.max(prev.lo),
-                        hi_excl.min(prev.hi_excl),
-                        prev.source.describe(),
-                        source.describe()
-                    ),
-                ));
-            }
-        }
+        push_conflict(prev, errors);
     }
     let mut merged_lo = lo;
     let mut merged_hi = hi_excl;
-    entry.retain(|prev| {
+    entry.intervals.retain(|prev| {
         if prev.source == *source && prev.lo <= merged_hi && merged_lo <= prev.hi_excl {
             merged_lo = merged_lo.min(prev.lo);
             merged_hi = merged_hi.max(prev.hi_excl);
@@ -1430,7 +1611,7 @@ fn record_drive(
             true
         }
     });
-    entry.push(BitDrive {
+    entry.intervals.push(BitDrive {
         lo: merged_lo,
         hi_excl: merged_hi,
         source: source.clone(),

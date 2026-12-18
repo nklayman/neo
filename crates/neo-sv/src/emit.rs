@@ -1986,12 +1986,44 @@ impl<'a> ModuleEmitter<'a> {
                 cond,
                 then_val,
                 else_val,
-                ..
+                width,
             } => {
-                let c = self.lower_expr(cond, false, true, sink, Prec::Unary);
-                let t = self.lower_expr(then_val, false, true, sink, Prec::BitOr);
-                let e = self.lower_expr(else_val, false, true, sink, Prec::Ternary);
-                (format!("{c} ? {t} : {e}"), Prec::Ternary)
+                if matches!(else_val.as_ref(), Expr::Mux { .. }) {
+                    let mut arms: Vec<(&Expr, &Expr, u32)> =
+                        vec![(cond.as_ref(), then_val.as_ref(), *width)];
+                    let mut cur = else_val.as_ref();
+                    while let Expr::Mux {
+                        cond: nc,
+                        then_val: nt,
+                        else_val: ne,
+                        width: nw,
+                    } = cur
+                    {
+                        arms.push((nc.as_ref(), nt.as_ref(), *nw));
+                        cur = ne.as_ref();
+                    }
+                    let mut rendered_arms = Vec::with_capacity(arms.len());
+                    for (ac, at, aw) in arms {
+                        let cs = self.lower_expr(ac, false, true, sink, Prec::Unary);
+                        let ts = self.lower_expr(at, false, true, sink, Prec::BitOr);
+                        rendered_arms.push((cs, ts, aw));
+                    }
+                    let mut cur_e = self.lower_expr(cur, false, true, sink, Prec::Ternary);
+                    for (idx, (c, t, arm_w)) in rendered_arms.into_iter().enumerate().rev() {
+                        let raw = format!("{c} ? {t} : {cur_e}");
+                        cur_e = if idx > 0 && (depth + idx).is_multiple_of(24) {
+                            self.hoist_wire(arm_w, raw, sink)
+                        } else {
+                            raw
+                        };
+                    }
+                    (cur_e, Prec::Ternary)
+                } else {
+                    let c = self.lower_expr(cond, false, true, sink, Prec::Unary);
+                    let t = self.lower_expr(then_val, false, true, sink, Prec::BitOr);
+                    let e = self.lower_expr(else_val, false, true, sink, Prec::Ternary);
+                    (format!("{c} ? {t} : {e}"), Prec::Ternary)
+                }
             }
             Expr::Select { .. } => unreachable!(),
         };

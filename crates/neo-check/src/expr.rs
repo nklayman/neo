@@ -432,7 +432,7 @@ impl Checker<'_> {
                 let one = self.ctx.int_val(1);
                 let ty = match exp {
                     LogicTy::Int(w)
-                        if self.solver.check_validity(&w.eq(&one)) == Validity::Valid =>
+                        if self.solver.check_int_eq(w, &one) == Validity::Valid =>
                     {
                         LogicTy::Int(one)
                     }
@@ -459,14 +459,17 @@ impl Checker<'_> {
             }
         };
 
-        let zero = self.ctx.int_val(0);
-        if !self.require_valid(
-            &w.ge(&zero),
-            w_expr.span(),
-            "argument_invariant_error",
-            || format!("Constant width `{w}` must be non-negative (>= 0)."),
-        ) {
-            return MetaVal::Invalid;
+        let concrete_w = w.as_i64();
+        if !concrete_w.is_some_and(|cw| cw >= 0) {
+            let zero = self.ctx.int_val(0);
+            if !self.require_valid(
+                &w.ge(&zero),
+                w_expr.span(),
+                "argument_invariant_error",
+                || format!("Constant width `{w}` must be non-negative (>= 0)."),
+            ) {
+                return MetaVal::Invalid;
+            }
         }
 
         let req_bits = if value == 0 {
@@ -474,9 +477,11 @@ impl Checker<'_> {
         } else {
             (128 - value.leading_zeros()) as i64
         };
-        self.warn_if_truncated(value, req_bits, &w, span);
+        if req_bits > 0 && !concrete_w.is_some_and(|cw| cw >= req_bits) {
+            self.warn_if_truncated(value, req_bits, &w, span);
+        }
 
-        let masked = match w.as_i64() {
+        let masked = match concrete_w {
             Some(0) => 0,
             Some(cw) if cw > 0 && cw < 128 => value & ((1u128 << cw) - 1),
             _ => value,
@@ -1747,15 +1752,19 @@ impl Checker<'_> {
             cur = lhs.as_ref();
         }
 
-        let one_bit_hint = LogicTy::Bits(self.ctx.int_val(1));
-        let first_lhs_hint = steps.last().and_then(|(op, _, _, _)| {
-            matches!(op, Operator::And | Operator::Or).then_some(&one_bit_hint)
-        });
+        let has_logical = steps
+            .iter()
+            .any(|(op, _, _, _)| matches!(op, Operator::And | Operator::Or));
+        let one_bit_hint = has_logical.then(|| LogicTy::Bits(self.ctx.int_val(1)));
+        let first_lhs_hint = steps
+            .last()
+            .and_then(|(op, _, _, _)| matches!(op, Operator::And | Operator::Or).then_some(()))
+            .and(one_bit_hint.as_ref());
         let mut acc = self.eval_expr(cur, scope, first_lhs_hint);
 
         let total_steps = steps.len();
         for (idx, (op, rhs_expr, lhs_span, bin_span)) in steps.into_iter().rev().enumerate() {
-            let rhs_hint_owned: Option<LogicTy> = match &acc {
+            let rhs_hint: Option<&LogicTy> = match &acc {
                 MetaVal::LogicVal(lv)
                     if matches!(
                         op,
@@ -1775,14 +1784,14 @@ impl Checker<'_> {
                             | Operator::Ge
                     ) =>
                 {
-                    Some(lv.ty.clone())
+                    Some(&lv.ty)
                 }
                 MetaVal::LogicVal(_) if matches!(op, Operator::And | Operator::Or) => {
-                    Some(one_bit_hint.clone())
+                    one_bit_hint.as_ref()
                 }
                 _ => None,
             };
-            let rhs = self.eval_expr(rhs_expr, scope, rhs_hint_owned.as_ref());
+            let rhs = self.eval_expr(rhs_expr, scope, rhs_hint);
             acc = self.apply_binary_op(op, acc, rhs, lhs_span, rhs_expr.span(), bin_span);
             if idx + 1 < total_steps {
                 self.record_dot_target(bin_span, &acc);
@@ -1981,11 +1990,13 @@ impl Checker<'_> {
                 let both_int = matches!((&a.ty, &b.ty), (LogicTy::Int(_), LogicTy::Int(_)));
                 match op {
                     Operator::BitAnd | Operator::BitOr | Operator::BitXor => {
-                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
-                            format!(
-                                "Bitwise `{op}` requires matching widths, got `{w1}` and `{w2}`."
-                            )
-                        });
+                        if self.solver.check_int_eq(w1, w2) != Validity::Valid {
+                            self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                                format!(
+                                    "Bitwise `{op}` requires matching widths, got `{w1}` and `{w2}`."
+                                )
+                            });
+                        }
                         let res_ty = if both_int {
                             LogicTy::Int(w1.clone())
                         } else {
@@ -1996,25 +2007,31 @@ impl Checker<'_> {
 
                     Operator::And | Operator::Or => {
                         let one = self.ctx.int_val(1);
-                        self.require_valid(&w1.eq(&one), lhs_span, "type_mismatch", || {
-                            format!(
-                                "Logical `{op}` requires 1-bit operands, got width `{w1}` on LHS."
-                            )
-                        });
-                        self.require_valid(&w2.eq(&one), rhs_span, "type_mismatch", || {
-                            format!(
-                                "Logical `{op}` requires 1-bit operands, got width `{w2}` on RHS."
-                            )
-                        });
+                        if self.solver.check_int_eq(w1, &one) != Validity::Valid {
+                            self.require_valid(&w1.eq(&one), lhs_span, "type_mismatch", || {
+                                format!(
+                                    "Logical `{op}` requires 1-bit operands, got width `{w1}` on LHS."
+                                )
+                            });
+                        }
+                        if self.solver.check_int_eq(w2, &one) != Validity::Valid {
+                            self.require_valid(&w2.eq(&one), rhs_span, "type_mismatch", || {
+                                format!(
+                                    "Logical `{op}` requires 1-bit operands, got width `{w2}` on RHS."
+                                )
+                            });
+                        }
                         MetaVal::LogicVal(LogicValInfo::rvalue(LogicTy::Bits(one), timing))
                     }
 
                     Operator::Eq | Operator::Ne => {
-                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
-                            format!(
-                                "Equality `{op}` requires matching widths, got `{w1}` and `{w2}`."
-                            )
-                        });
+                        if self.solver.check_int_eq(w1, w2) != Validity::Valid {
+                            self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                                format!(
+                                    "Equality `{op}` requires matching widths, got `{w1}` and `{w2}`."
+                                )
+                            });
+                        }
                         MetaVal::LogicVal(LogicValInfo::rvalue(
                             LogicTy::Bits(self.ctx.int_val(1)),
                             timing,
@@ -2057,11 +2074,13 @@ impl Checker<'_> {
                             );
                             return MetaVal::Invalid;
                         }
-                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
-                            format!(
-                                "Arithmetic `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
-                            )
-                        });
+                        if self.solver.check_int_eq(w1, w2) != Validity::Valid {
+                            self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                                format!(
+                                    "Arithmetic `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
+                                )
+                            });
+                        }
                         if matches!(op, Operator::Div | Operator::Mod) && b.const_val == Some(0) {
                             self.emit_error(
                                 "division_by_zero",
@@ -2086,11 +2105,13 @@ impl Checker<'_> {
                             );
                             return MetaVal::Invalid;
                         }
-                        self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
-                            format!(
-                                "Comparison `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
-                            )
-                        });
+                        if self.solver.check_int_eq(w1, w2) != Validity::Valid {
+                            self.require_valid(&w1.eq(w2), span, "type_mismatch", || {
+                                format!(
+                                    "Comparison `{op}` requires matching widths, got `Int({w1})` and `Int({w2})`."
+                                )
+                            });
+                        }
                         MetaVal::LogicVal(LogicValInfo::rvalue(
                             LogicTy::Bits(self.ctx.int_val(1)),
                             timing,
@@ -2411,6 +2432,73 @@ impl Checker<'_> {
         Some((scrutinee, variants, scr_reads))
     }
 
+    fn eval_symbolic_if_expr(
+        &mut self,
+        b: &BoolExpr,
+        then_expr: &Expr,
+        else_expr: Option<&Expr>,
+        span: Span,
+        scope: &Scope,
+        expected_ty: Option<&LogicTy>,
+    ) -> MetaVal {
+        let tv = self.with_solver_scope(|this| {
+            this.solver.assert(b);
+            this.eval_expr(then_expr, scope, expected_ty)
+        });
+        let Some(else_e) = else_expr else {
+            return MetaVal::Void;
+        };
+        let ev = self.with_solver_scope(|this| {
+            this.solver.assert(&b.not());
+            this.eval_expr(else_e, scope, expected_ty)
+        });
+        match (tv, ev) {
+            (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
+                let ty = self.join_branch_types(&t.ty, &e.ty, span);
+                let timing = self.join_timings(&t.timing, &e.timing, span);
+                let mut result = LogicValInfo::rvalue(ty, timing);
+                result.tag_only = t.tag_only;
+                result.tag_only.merge(&e.tag_only);
+                MetaVal::LogicVal(result)
+            }
+            (MetaVal::UInt(t), MetaVal::UInt(e)) => {
+                MetaVal::UInt(b.ite_int(&t, &e).simplify())
+            }
+            (MetaVal::Bool(t), MetaVal::Bool(e)) => {
+                MetaVal::Bool(b.ite_bool(&t, &e).simplify())
+            }
+            (MetaVal::Range(t), MetaVal::Range(e)) => {
+                let one = self.ctx.int_val(1);
+                let (t_end, e_end, inclusive) = if t.inclusive == e.inclusive {
+                    (t.end, e.end, t.inclusive)
+                } else {
+                    let te = if t.inclusive { t.end.add(&one) } else { t.end };
+                    let ee = if e.inclusive { e.end.add(&one) } else { e.end };
+                    (te, ee, false)
+                };
+                MetaVal::Range(crate::types::RangeInfo {
+                    start: b.ite_int(&t.start, &e.start).simplify(),
+                    end: b.ite_int(&t_end, &e_end).simplify(),
+                    inclusive,
+                })
+            }
+            (MetaVal::Void, MetaVal::Void) => MetaVal::Void,
+            (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+            (a, c) => {
+                self.emit_error(
+                    "type_mismatch",
+                    span,
+                    format!(
+                        "Incompatible `if` branch kinds `{}` and `{}`.",
+                        a.kind_name(),
+                        c.kind_name()
+                    ),
+                );
+                MetaVal::Invalid
+            }
+        }
+    }
+
     fn eval_if_expr(
         &mut self,
         cond_expr: &Expr,
@@ -2420,113 +2508,128 @@ impl Checker<'_> {
         scope: &Scope,
         expected_ty: Option<&LogicTy>,
     ) -> MetaVal {
-        let cond_val = match self.resolve_if_condition(cond_expr, scope, false) {
-            ResolvedIfCond::ConstBool(true) => {
-                return self.eval_expr(then_expr, scope, expected_ty);
-            }
-            ResolvedIfCond::ConstBool(false) => {
-                return match else_expr {
-                    Some(e) => self.eval_expr(e, scope, expected_ty),
-                    None => MetaVal::Void,
-                };
-            }
-            ResolvedIfCond::SymbolicBool(b) => {
-                let tv = self.with_solver_scope(|this| {
-                    this.solver.assert(&b);
-                    this.eval_expr(then_expr, scope, expected_ty)
-                });
-                let Some(else_e) = else_expr else {
-                    return MetaVal::Void;
-                };
-                let ev = self.with_solver_scope(|this| {
-                    this.solver.assert(&b.not());
-                    this.eval_expr(else_e, scope, expected_ty)
-                });
-                return match (tv, ev) {
-                    (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
-                        let ty = self.join_branch_types(&t.ty, &e.ty, span);
-                        let timing = self.join_timings(&t.timing, &e.timing, span);
-                        let mut result = LogicValInfo::rvalue(ty, timing);
-                        result.tag_only = t.tag_only;
-                        result.tag_only.merge(&e.tag_only);
-                        MetaVal::LogicVal(result)
+        let mut cur_cond = cond_expr;
+        let mut cur_then = then_expr;
+        let mut cur_else = else_expr;
+        let mut cur_span = span;
+        let mut hw_arms: Vec<(TimingVal, MetaVal, Span)> = Vec::new();
+
+        let final_val = loop {
+            let cond_val = match self.resolve_if_condition(cur_cond, scope, false) {
+                ResolvedIfCond::ConstBool(true) => {
+                    let v = self.eval_expr(cur_then, scope, expected_ty);
+                    if hw_arms.is_empty() {
+                        return v;
                     }
-                    (MetaVal::UInt(t), MetaVal::UInt(e)) => {
-                        MetaVal::UInt(b.ite_int(&t, &e).simplify())
-                    }
-                    (MetaVal::Bool(t), MetaVal::Bool(e)) => {
-                        MetaVal::Bool(b.ite_bool(&t, &e).simplify())
-                    }
-                    (MetaVal::Range(t), MetaVal::Range(e)) => {
-                        let one = self.ctx.int_val(1);
-                        let (t_end, e_end, inclusive) = if t.inclusive == e.inclusive {
-                            (t.end, e.end, t.inclusive)
-                        } else {
-                            let te = if t.inclusive { t.end.add(&one) } else { t.end };
-                            let ee = if e.inclusive { e.end.add(&one) } else { e.end };
-                            (te, ee, false)
-                        };
-                        MetaVal::Range(crate::types::RangeInfo {
-                            start: b.ite_int(&t.start, &e.start).simplify(),
-                            end: b.ite_int(&t_end, &e_end).simplify(),
-                            inclusive,
-                        })
-                    }
-                    (MetaVal::Void, MetaVal::Void) => MetaVal::Void,
-                    (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
-                    (a, c) => {
+                    break v;
+                }
+                ResolvedIfCond::ConstBool(false) => {
+                    if let Some(eb) = cur_else {
+                        if let Expr::If {
+                            cond,
+                            then_branch,
+                            else_branch,
+                            span: next_span,
+                            ..
+                        } = eb
+                        {
+                            cur_cond = cond;
+                            cur_then = then_branch;
+                            cur_else = else_branch.as_deref();
+                            cur_span = *next_span;
+                            continue;
+                        }
+                        let v = self.eval_expr(eb, scope, expected_ty);
+                        if hw_arms.is_empty() {
+                            return v;
+                        }
+                        break v;
+                    } else if hw_arms.is_empty() {
+                        return MetaVal::Void;
+                    } else {
                         self.emit_error(
-                            "type_mismatch",
-                            span,
-                            format!(
-                                "Incompatible `if` branch kinds `{}` and `{}`.",
-                                a.kind_name(),
-                                c.kind_name()
-                            ),
+                            "inconsistent_conditional_assignments",
+                            cur_span,
+                            "`if` used as a value expression must have an `else` branch.",
                         );
-                        MetaVal::Invalid
+                        return MetaVal::Invalid;
                     }
-                };
-            }
-            ResolvedIfCond::Logic { val, .. } => val,
-            ResolvedIfCond::Invalid => return MetaVal::Invalid,
-        };
+                }
+                ResolvedIfCond::SymbolicBool(b) => {
+                    let v = self.eval_symbolic_if_expr(
+                        &b,
+                        cur_then,
+                        cur_else,
+                        cur_span,
+                        scope,
+                        expected_ty,
+                    );
+                    if hw_arms.is_empty() {
+                        return v;
+                    }
+                    break v;
+                }
+                ResolvedIfCond::Logic { val, .. } => val,
+                ResolvedIfCond::Invalid => return MetaVal::Invalid,
+            };
 
-        let Some(else_e) = else_expr else {
-            self.emit_error(
-                "inconsistent_conditional_assignments",
-                span,
-                "`if` used as a value expression must have an `else` branch.",
-            );
-            return MetaVal::Invalid;
-        };
-
-        let tv = self.eval_expr(then_expr, scope, expected_ty);
-        let ev = self.eval_expr(else_e, scope, expected_ty);
-        match (tv, ev) {
-            (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
-                let ty = self.join_branch_types(&t.ty, &e.ty, span);
-                let t1 = self.join_timings(&cond_val.timing, &t.timing, span);
-                let timing = self.join_timings(&t1, &e.timing, span);
-                let mut result = LogicValInfo::rvalue(ty, timing);
-                result.tag_only = t.tag_only;
-                result.tag_only.merge(&e.tag_only);
-                MetaVal::LogicVal(result)
-            }
-            (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
-            (a, c) => {
+            let Some(else_e) = cur_else else {
                 self.emit_error(
-                    "type_mismatch",
-                    span,
-                    format!(
-                        "`if` branches must evaluate to logic values, got `{}` and `{}`.",
-                        a.kind_name(),
-                        c.kind_name()
-                    ),
+                    "inconsistent_conditional_assignments",
+                    cur_span,
+                    "`if` used as a value expression must have an `else` branch.",
                 );
-                MetaVal::Invalid
+                return MetaVal::Invalid;
+            };
+
+            let tv = self.eval_expr(cur_then, scope, expected_ty);
+            hw_arms.push((cond_val.timing, tv, cur_span));
+
+            if let Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                span: next_span,
+                ..
+            } = else_e
+            {
+                cur_cond = cond;
+                cur_then = then_branch;
+                cur_else = else_branch.as_deref();
+                cur_span = *next_span;
+                continue;
             }
+            break self.eval_expr(else_e, scope, expected_ty);
+        };
+
+        let mut acc = final_val;
+        while let Some((cond_timing, tv, arm_span)) = hw_arms.pop() {
+            acc = match (tv, acc) {
+                (MetaVal::LogicVal(t), MetaVal::LogicVal(e)) => {
+                    let ty = self.join_branch_types(&t.ty, &e.ty, arm_span);
+                    let t1 = self.join_timings(&cond_timing, &t.timing, arm_span);
+                    let timing = self.join_timings(&t1, &e.timing, arm_span);
+                    let mut result = LogicValInfo::rvalue(ty, timing);
+                    result.tag_only = t.tag_only;
+                    result.tag_only.merge(&e.tag_only);
+                    MetaVal::LogicVal(result)
+                }
+                (MetaVal::Invalid, _) | (_, MetaVal::Invalid) => MetaVal::Invalid,
+                (a, c) => {
+                    self.emit_error(
+                        "type_mismatch",
+                        arm_span,
+                        format!(
+                            "`if` branches must evaluate to logic values, got `{}` and `{}`.",
+                            a.kind_name(),
+                            c.kind_name()
+                        ),
+                    );
+                    MetaVal::Invalid
+                }
+            };
         }
+        acc
     }
 
     fn eval_case_expr(

@@ -668,7 +668,6 @@ impl Checker<'_> {
         span: Span,
     ) {
         let is_reg = self.is_register_root(&path.root);
-        let name = path.display_name();
         if in_seq && !is_reg && !is_seq_local {
             let msg = match &path.root {
                 AssignRoot::Signal { id, name: root } if self.mod_ctx.ctrl.outputs.contains(id) => {
@@ -679,12 +678,16 @@ impl Checker<'_> {
                 AssignRoot::Signal { name: root, .. } => format!(
                     "`{root}` is a `logic`, which is always combinational, so it can't be assigned in `seq`. Declare it `reg {root}(...)` instead."
                 ),
-                AssignRoot::SubmodulePort { .. } | AssignRoot::InterfaceField { .. } => format!(
-                    "`{name}` is not a register, so it can't be assigned in `seq`. Assign a `reg` in `seq` and drive `{name}` from it."
-                ),
+                AssignRoot::SubmodulePort { .. } | AssignRoot::InterfaceField { .. } => {
+                    let name = path.display_name();
+                    format!(
+                        "`{name}` is not a register, so it can't be assigned in `seq`. Assign a `reg` in `seq` and drive `{name}` from it."
+                    )
+                }
             };
             self.emit_error("seq_assigns_non_register", span, msg);
         } else if !in_seq && is_reg {
+            let name = path.display_name();
             self.emit_error(
                 "reg_assigned_outside_seq",
                 span,

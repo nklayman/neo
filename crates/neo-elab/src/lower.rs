@@ -106,7 +106,14 @@ impl<'a> Elaborator<'a> {
             return Err(None);
         };
         let non_timing_args: Vec<ConcreteArg> = args.iter().filter_map(CallArg::to_concrete).collect();
-        let (arg_resets, reset_kinds) = if is_top || module_may_depend_on_reset(decl) {
+        let may_depend_on_reset = if let Some(&cached) = self.reset_dep_cache.get(&(file_id, item_idx)) {
+            cached
+        } else {
+            let v = module_may_depend_on_reset(decl);
+            self.reset_dep_cache.insert((file_id, item_idx), v);
+            v
+        };
+        let (arg_resets, reset_kinds) = if is_top || may_depend_on_reset {
             arg_resets(args, is_top)
         } else {
             (vec![None; args.len()], vec![None; args.len()])
@@ -1834,157 +1841,16 @@ impl<'a> Elaborator<'a> {
                 );
             }
 
-            AstExpr::Block(block) => {
-                let mut child = scope.child();
-                for stmt in &block.stmts {
-                    match stmt {
-                        AstStmt::Let { name, expr, .. } => {
-                            let v = self.eval_expr(expr, &child, None, Some(builder));
-                            if mode == LogicMode::Comb {
-                                builder.drain_inline_comb(out_stmts);
-                            }
-                            child.insert(name.name.clone(), v);
-                        }
-                        AstStmt::LogicDecl {
-                            name,
-                            timing,
-                            ty,
-                            init,
-                            ..
-                        } => {
-                            let Some((sig_id, lty, target)) = self.declare_logic_signal(
-                                name,
-                                timing,
-                                ty.as_ref(),
-                                &mut child,
-                                builder,
-                            ) else {
-                                continue;
-                            };
-                            if mode == LogicMode::Seq {
-                                builder.mark_seq_local(sig_id);
-                            }
-
-                            if mode == LogicMode::Comb
-                                && branch_depth > 0
-                                && builder.has_inline_comb()
-                            {
-                                // Pre-initialize branch-local wires to zero in the enclosing
-                                // `comb` block preamble so conditional branches stay in-place
-                                // without inferring latches or separate `always_comb` blocks.
-                                builder.add_inline_comb_default_zero(sig_id, lty.width());
-                            }
-
-                            if let Some(init_expr) = init {
-                                if mode == LogicMode::Seq {
-                                    // Emit into the parallel combinational block so later
-                                    // conditional writes to `sig_id` share a single driver.
-                                    if let Some(comb_out) = seq_comb.as_deref_mut() {
-                                        self.lower_logic_stmt_expr(
-                                            init_expr,
-                                            &child,
-                                            LogicMode::Comb,
-                                            Some((&target, &lty)),
-                                            0,
-                                            builder,
-                                            comb_out,
-                                            None,
-                                        );
-                                    }
-                                } else if branch_depth > 0 && !builder.has_inline_comb() {
-                                    // Fallback when outside an inline comb context.
-                                    let mut init_stmts = Vec::new();
-                                    self.lower_logic_stmt_expr(
-                                        init_expr,
-                                        &child,
-                                        LogicMode::Comb,
-                                        Some((&target, &lty)),
-                                        0,
-                                        builder,
-                                        &mut init_stmts,
-                                        None,
-                                    );
-                                    if init_stmts.len() == 1
-                                        && let Stmt::Assign { lhs, rhs } = &init_stmts[0]
-                                        && lhs.signal() == sig_id
-                                    {
-                                        builder.push_assign(lhs.clone(), rhs.clone());
-                                    } else {
-                                        let comb_idx = builder.comb_block_count();
-                                        builder.push_comb_block(Some(name.name.clone()), init_stmts);
-                                        if builder.comb_block_count() > comb_idx
-                                            && let Some(loc) = self.span_to_loc(init_expr.span())
-                                        {
-                                            builder.set_comb_loc(comb_idx, loc);
-                                        }
-                                    }
-                                } else {
-                                    self.lower_logic_stmt_expr(
-                                        init_expr,
-                                        &child,
-                                        LogicMode::Comb,
-                                        Some((&target, &lty)),
-                                        branch_depth,
-                                        builder,
-                                        out_stmts,
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                        AstStmt::For {
-                            var, iter, body, ..
-                        } => {
-                            if let Some(values) =
-                                self.eval_for_range_values(iter, &child, Some(builder))
-                            {
-                                let body_expr = AstExpr::Block(body.clone());
-                                for val in values {
-                                    let mut iter_scope = child.child();
-                                    iter_scope.insert(var.name.clone(), Val::UInt(val));
-                                    builder.push_loop_index(val as i128);
-                                    self.lower_logic_stmt_expr(
-                                        &body_expr,
-                                        &iter_scope,
-                                        mode,
-                                        None,
-                                        branch_depth,
-                                        builder,
-                                        out_stmts,
-                                        seq_comb.as_deref_mut(),
-                                    );
-                                    builder.pop_loop_index();
-                                }
-                            }
-                        }
-                        AstStmt::ExprStmt { expr, .. } => {
-                            self.lower_logic_stmt_expr(
-                                expr,
-                                &child,
-                                mode,
-                                None,
-                                branch_depth,
-                                builder,
-                                out_stmts,
-                                seq_comb.as_deref_mut(),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(ref tail) = block.tail {
-                    self.lower_logic_stmt_expr(
-                        tail,
-                        &child,
-                        mode,
-                        ret,
-                        branch_depth,
-                        builder,
-                        out_stmts,
-                        seq_comb,
-                    );
-                }
-            }
+            AstExpr::Block(block) => self.lower_logic_block(
+                block,
+                scope,
+                mode,
+                ret,
+                branch_depth,
+                builder,
+                out_stmts,
+                seq_comb,
+            ),
 
             AstExpr::If {
                 cond,
@@ -1992,84 +1858,175 @@ impl<'a> Elaborator<'a> {
                 else_branch,
                 ..
             } => {
-                let one_bit = ElabType::Bits(1);
-                let cond_val = self.eval_expr(cond, scope, Some(&one_bit), Some(builder));
-                if mode == LogicMode::Comb {
-                    builder.drain_inline_comb(out_stmts);
-                }
-                match cond_val {
-                    Val::Bool(true) => {
-                        self.lower_logic_stmt_expr(
-                            then_branch,
-                            scope,
-                            mode,
-                            ret,
-                            branch_depth,
-                            builder,
-                            out_stmts,
-                            seq_comb,
-                        );
+                let mut cur_cond = cond.as_ref();
+                let mut cur_then = then_branch.as_ref();
+                let mut cur_else = else_branch.as_deref();
+                let mut hw_arms: Vec<(Vec<Stmt>, Expr, Vec<Stmt>, Vec<Stmt>)> = Vec::new();
+                let mut pending_pre: Vec<Stmt> = Vec::new();
+                let mut tail_stmts = Vec::new();
+                let mut tail_comb = Vec::new();
+                let track_comb = seq_comb.is_some();
+
+                let direct_return = loop {
+                    let one_bit = ElabType::Bits(1);
+                    let cond_val =
+                        self.eval_expr(cur_cond, scope, Some(&one_bit), Some(builder));
+                    if mode == LogicMode::Comb {
+                        builder.drain_inline_comb(&mut pending_pre);
                     }
-                    Val::Bool(false) => {
-                        if let Some(eb) = else_branch {
+                    match cond_val {
+                        Val::Bool(true) => {
+                            if hw_arms.is_empty() {
+                                out_stmts.extend(pending_pre);
+                                self.lower_logic_stmt_expr(
+                                    cur_then,
+                                    scope,
+                                    mode,
+                                    ret,
+                                    branch_depth,
+                                    builder,
+                                    out_stmts,
+                                    seq_comb.as_deref_mut(),
+                                );
+                                break true;
+                            }
+                            tail_stmts.extend(pending_pre);
                             self.lower_logic_stmt_expr(
-                                eb,
-                                scope,
-                                mode,
-                                ret,
-                                branch_depth,
-                                builder,
-                                out_stmts,
-                                seq_comb,
-                            );
-                        }
-                    }
-                    Val::HwExpr(cond_hw) => {
-                        let track_comb = seq_comb.is_some();
-                        let mut then_stmts = Vec::new();
-                        let mut then_comb = Vec::new();
-                        self.lower_logic_stmt_expr(
-                            then_branch,
-                            scope,
-                            mode,
-                            ret,
-                            branch_depth + 1,
-                            builder,
-                            &mut then_stmts,
-                            track_comb.then_some(&mut then_comb),
-                        );
-                        let mut else_stmts = Vec::new();
-                        let mut else_comb = Vec::new();
-                        if let Some(eb) = else_branch {
-                            self.lower_logic_stmt_expr(
-                                eb,
+                                cur_then,
                                 scope,
                                 mode,
                                 ret,
                                 branch_depth + 1,
                                 builder,
-                                &mut else_stmts,
-                                track_comb.then_some(&mut else_comb),
+                                &mut tail_stmts,
+                                track_comb.then_some(&mut tail_comb),
                             );
+                            break false;
                         }
-                        if !then_stmts.is_empty() || !else_stmts.is_empty() {
-                            out_stmts.push(Stmt::If {
-                                cond: cond_hw.expr.clone(),
-                                then_stmts,
-                                else_stmts,
-                            });
+                        Val::Bool(false) => {
+                            if let Some(eb) = cur_else {
+                                if let AstExpr::If {
+                                    cond: next_c,
+                                    then_branch: next_t,
+                                    else_branch: next_e,
+                                    ..
+                                } = eb
+                                {
+                                    cur_cond = next_c;
+                                    cur_then = next_t;
+                                    cur_else = next_e.as_deref();
+                                    continue;
+                                }
+                                if hw_arms.is_empty() {
+                                    out_stmts.extend(pending_pre);
+                                    self.lower_logic_stmt_expr(
+                                        eb,
+                                        scope,
+                                        mode,
+                                        ret,
+                                        branch_depth,
+                                        builder,
+                                        out_stmts,
+                                        seq_comb.as_deref_mut(),
+                                    );
+                                    break true;
+                                }
+                                tail_stmts.extend(pending_pre);
+                                self.lower_logic_stmt_expr(
+                                    eb,
+                                    scope,
+                                    mode,
+                                    ret,
+                                    branch_depth + 1,
+                                    builder,
+                                    &mut tail_stmts,
+                                    track_comb.then_some(&mut tail_comb),
+                                );
+                                break false;
+                            } else if hw_arms.is_empty() {
+                                out_stmts.extend(pending_pre);
+                                break true;
+                            } else {
+                                tail_stmts.extend(pending_pre);
+                                break false;
+                            }
                         }
-                        if let Some(comb_out) = seq_comb
-                            && (!then_comb.is_empty() || !else_comb.is_empty())
-                        {
-                            comb_out.push(Stmt::If {
-                                cond: cond_hw.expr,
-                                then_stmts: then_comb,
-                                else_stmts: else_comb,
-                            });
+                        Val::HwExpr(cond_hw) => {
+                            let pre = std::mem::take(&mut pending_pre);
+                            let mut then_stmts = Vec::new();
+                            let mut then_comb = Vec::new();
+                            self.lower_logic_stmt_expr(
+                                cur_then,
+                                scope,
+                                mode,
+                                ret,
+                                branch_depth + 1,
+                                builder,
+                                &mut then_stmts,
+                                track_comb.then_some(&mut then_comb),
+                            );
+                            hw_arms.push((pre, cond_hw.expr, then_stmts, then_comb));
+                            if let Some(eb) = cur_else {
+                                if let AstExpr::If {
+                                    cond: next_c,
+                                    then_branch: next_t,
+                                    else_branch: next_e,
+                                    ..
+                                } = eb
+                                {
+                                    cur_cond = next_c;
+                                    cur_then = next_t;
+                                    cur_else = next_e.as_deref();
+                                    continue;
+                                }
+                                self.lower_logic_stmt_expr(
+                                    eb,
+                                    scope,
+                                    mode,
+                                    ret,
+                                    branch_depth + 1,
+                                    builder,
+                                    &mut tail_stmts,
+                                    track_comb.then_some(&mut tail_comb),
+                                );
+                            }
+                            break false;
+                        }
+                        _ => {
+                            if hw_arms.is_empty() {
+                                out_stmts.extend(pending_pre);
+                                break true;
+                            }
+                            tail_stmts.extend(pending_pre);
+                            break false;
                         }
                     }
-                    _ => {}
+                };
+                if direct_return {
+                    return;
+                }
+                let mut acc_stmts = tail_stmts;
+                let mut acc_comb = tail_comb;
+                while let Some((mut pre_stmts, cond_expr, then_stmts, then_comb)) = hw_arms.pop() {
+                    if !then_stmts.is_empty() || !acc_stmts.is_empty() {
+                        pre_stmts.push(Stmt::If {
+                            cond: cond_expr.clone(),
+                            then_stmts,
+                            else_stmts: acc_stmts,
+                        });
+                    }
+                    acc_stmts = pre_stmts;
+                    if track_comb && (!then_comb.is_empty() || !acc_comb.is_empty()) {
+                        acc_comb = vec![Stmt::If {
+                            cond: cond_expr,
+                            then_stmts: then_comb,
+                            else_stmts: acc_comb,
+                        }];
+                    }
+                }
+                out_stmts.extend(acc_stmts);
+                if let Some(comb_out) = seq_comb {
+                    comb_out.extend(acc_comb);
                 }
             }
 
@@ -2353,6 +2310,173 @@ impl<'a> Elaborator<'a> {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_logic_block(
+        &mut self,
+        block: &BlockExpr,
+        scope: &Scope,
+        mode: LogicMode,
+        ret: Option<(&AssignTarget, &ElabType)>,
+        branch_depth: usize,
+        builder: &mut ModuleBuilder,
+        out_stmts: &mut Vec<Stmt>,
+        mut seq_comb: Option<&mut Vec<Stmt>>,
+    ) {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            self.emit_error(
+                "elab_max_depth",
+                block.span,
+                format!("Maximum elaboration statement depth ({MAX_EVAL_DEPTH}) exceeded."),
+            );
+            return;
+        }
+        self.eval_depth += 1;
+        let mut child = scope.child();
+        for stmt in &block.stmts {
+            match stmt {
+                AstStmt::Let { name, expr, .. } => {
+                    let v = self.eval_expr(expr, &child, None, Some(builder));
+                    if mode == LogicMode::Comb {
+                        builder.drain_inline_comb(out_stmts);
+                    }
+                    child.insert(name.name.clone(), v);
+                }
+                AstStmt::LogicDecl {
+                    name,
+                    timing,
+                    ty,
+                    init,
+                    ..
+                } => {
+                    let Some((sig_id, lty, target)) = self.declare_logic_signal(
+                        name,
+                        timing,
+                        ty.as_ref(),
+                        &mut child,
+                        builder,
+                    ) else {
+                        continue;
+                    };
+                    if mode == LogicMode::Seq {
+                        builder.mark_seq_local(sig_id);
+                    }
+
+                    if mode == LogicMode::Comb && branch_depth > 0 && builder.has_inline_comb() {
+                        // Pre-initialize branch-local wires to zero in the enclosing
+                        // `comb` block preamble so conditional branches stay in-place
+                        // without inferring latches or separate `always_comb` blocks.
+                        builder.add_inline_comb_default_zero(sig_id, lty.width());
+                    }
+
+                    if let Some(init_expr) = init {
+                        if mode == LogicMode::Seq {
+                            // Emit into the parallel combinational block so later
+                            // conditional writes to `sig_id` share a single driver.
+                            if let Some(comb_out) = seq_comb.as_deref_mut() {
+                                self.lower_logic_stmt_expr(
+                                    init_expr,
+                                    &child,
+                                    LogicMode::Comb,
+                                    Some((&target, &lty)),
+                                    0,
+                                    builder,
+                                    comb_out,
+                                    None,
+                                );
+                            }
+                        } else if branch_depth > 0 && !builder.has_inline_comb() {
+                            // Fallback when outside an inline comb context.
+                            let mut init_stmts = Vec::new();
+                            self.lower_logic_stmt_expr(
+                                init_expr,
+                                &child,
+                                LogicMode::Comb,
+                                Some((&target, &lty)),
+                                0,
+                                builder,
+                                &mut init_stmts,
+                                None,
+                            );
+                            if init_stmts.len() == 1
+                                && let Stmt::Assign { lhs, rhs } = &init_stmts[0]
+                                && lhs.signal() == sig_id
+                            {
+                                builder.push_assign(lhs.clone(), rhs.clone());
+                            } else {
+                                let comb_idx = builder.comb_block_count();
+                                builder.push_comb_block(Some(name.name.clone()), init_stmts);
+                                if builder.comb_block_count() > comb_idx
+                                    && let Some(loc) = self.span_to_loc(init_expr.span())
+                                {
+                                    builder.set_comb_loc(comb_idx, loc);
+                                }
+                            }
+                        } else {
+                            self.lower_logic_stmt_expr(
+                                init_expr,
+                                &child,
+                                LogicMode::Comb,
+                                Some((&target, &lty)),
+                                branch_depth,
+                                builder,
+                                out_stmts,
+                                None,
+                            );
+                        }
+                    }
+                }
+                AstStmt::For {
+                    var, iter, body, ..
+                } => {
+                    if let Some(values) = self.eval_for_range_values(iter, &child, Some(builder)) {
+                        for val in values {
+                            let mut iter_scope = child.child();
+                            iter_scope.insert(var.name.clone(), Val::UInt(val));
+                            builder.push_loop_index(val as i128);
+                            self.lower_logic_block(
+                                body,
+                                &iter_scope,
+                                mode,
+                                None,
+                                branch_depth,
+                                builder,
+                                out_stmts,
+                                seq_comb.as_deref_mut(),
+                            );
+                            builder.pop_loop_index();
+                        }
+                    }
+                }
+                AstStmt::ExprStmt { expr, .. } => {
+                    self.lower_logic_stmt_expr(
+                        expr,
+                        &child,
+                        mode,
+                        None,
+                        branch_depth,
+                        builder,
+                        out_stmts,
+                        seq_comb.as_deref_mut(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref tail) = block.tail {
+            self.lower_logic_stmt_expr(
+                tail,
+                &child,
+                mode,
+                ret,
+                branch_depth,
+                builder,
+                out_stmts,
+                seq_comb,
+            );
+        }
+        self.eval_depth -= 1;
+    }
 }
 
 fn emit_case_stmts(
@@ -2396,35 +2520,40 @@ fn timing_may_depend_on_reset(timing: &neo_syntax::TimingExpr) -> bool {
 
 /// Conservatively reports whether `decl` may depend on a clock parameter's reset (so purely
 /// combinational modules aren't duplicated per reset kind).
-#[inline(never)]
-fn collect_written_stmt_signals(stmts: &[Stmt], out: &mut Vec<SignalId>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { lhs, .. } => {
-                let s = lhs.signal();
-                if !out.contains(&s) {
-                    out.push(s);
-                }
-            }
-            Stmt::If {
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                collect_written_stmt_signals(then_stmts, out);
-                collect_written_stmt_signals(else_stmts, out);
-            }
-            Stmt::Case { items, default, .. } => {
-                collect_written_stmt_signals_in_items(items, out);
-                collect_written_stmt_signals(default, out);
-            }
-        }
-    }
-}
-
 fn collect_written_stmt_signals_in_items(items: &[CaseItem], out: &mut Vec<SignalId>) {
     for item in items {
         collect_written_stmt_signals(&item.stmts, out);
+    }
+}
+
+fn collect_written_stmt_signals(stmts: &[Stmt], out: &mut Vec<SignalId>) {
+    let mut seen: std::collections::HashSet<SignalId> = out.iter().copied().collect();
+    let mut stack = vec![stmts];
+    while let Some(slice) = stack.pop() {
+        for stmt in slice {
+            match stmt {
+                Stmt::Assign { lhs, .. } => {
+                    let s = lhs.signal();
+                    if seen.insert(s) {
+                        out.push(s);
+                    }
+                }
+                Stmt::If {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } => {
+                    stack.push(else_stmts.as_slice());
+                    stack.push(then_stmts.as_slice());
+                }
+                Stmt::Case { items, default, .. } => {
+                    stack.push(default.as_slice());
+                    for item in items.iter().rev() {
+                        stack.push(item.stmts.as_slice());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2615,9 +2744,30 @@ fn expr_may_depend_on_reset(expr: &AstExpr) -> bool {
             else_branch,
             ..
         } => {
-            expr_may_depend_on_reset(cond)
-                || expr_may_depend_on_reset(then_branch)
-                || else_branch.as_deref().is_some_and(expr_may_depend_on_reset)
+            let mut cur_cond = cond.as_ref();
+            let mut cur_then = then_branch.as_ref();
+            let mut cur_else = else_branch.as_deref();
+            loop {
+                if expr_may_depend_on_reset(cur_cond) || expr_may_depend_on_reset(cur_then) {
+                    return true;
+                }
+                let Some(eb) = cur_else else {
+                    return false;
+                };
+                if let AstExpr::If {
+                    cond: next_c,
+                    then_branch: next_t,
+                    else_branch: next_e,
+                    ..
+                } = eb
+                {
+                    cur_cond = next_c;
+                    cur_then = next_t;
+                    cur_else = next_e.as_deref();
+                } else {
+                    return expr_may_depend_on_reset(eb);
+                }
+            }
         }
         AstExpr::Case {
             scrutinee, arms, ..

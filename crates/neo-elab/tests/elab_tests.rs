@@ -3576,3 +3576,50 @@ module DualRamTop(wr_clk: Clock, rd_clk: Clock) {
     assert!(mem_sv.contains("always @(posedge rd_clk) if (rd_clk_en) rdata <="), "{mem_sv}");
     assert!(mem_sv.contains("always @(posedge wr_clk) begin"), "{mem_sv}");
 }
+
+#[test]
+fn long_300_else_if_and_512_element_explicit_array_elaborate_and_verify() {
+    use std::fmt::Write;
+
+    let mut src = String::from(
+        r#"
+module Helper(t: Timing) {
+  input a(t): Int(8);
+  output b(t): Int(8);
+} {
+  assign b = a + 1#8;
+}
+
+@top
+module Top(clk: Clock(reset: sync)) {
+  input sel(Dynamic(clk)): Int(10);
+  input arr_in(Dynamic(clk)): Array(Int(8), 512);
+  output y_expr(Dynamic(clk)): Int(10);
+  output y_comb(Dynamic(clk)): Int(10);
+  output y_arr(Dynamic(clk)): Array(Int(8), 512);
+  output h_out(Dynamic(clk)): Int(8);
+} {
+  let t = Dynamic(clk);
+  assign y_expr = "#,
+    );
+    for i in 0..300 {
+        let _ = write!(src, "if sel == {i}#10 {{ {}#10 }} else ", (i + 3) & 1023);
+    }
+    src.push_str("{ 1023#10 };\n  comb {\n    ");
+    for i in 0..300 {
+        let _ = write!(src, "if sel == {i}#10 {{ y_comb = {}#10; }} else ", (i + 5) & 1023);
+    }
+    src.push_str("{ y_comb = 999#10; };\n  }\n  assign {\n");
+    for i in 0..512 {
+        let _ = writeln!(src, "    y_arr[{i}] = arr_in[{i}];");
+    }
+    src.push_str("  }\n");
+    for i in 0..32 {
+        let _ = writeln!(src, "  mod h{i} = Helper(t);");
+        let _ = writeln!(src, "  assign h{i}.a = arr_in[{i}];");
+    }
+    src.push_str("  assign h_out = h0.b ^ h31.b;\n}\n");
+
+    let design = elaborate_ok(&src);
+    assert_full_pipeline(&design);
+}

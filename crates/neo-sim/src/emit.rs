@@ -11216,12 +11216,54 @@ impl<'a> CppEmitter<'a> {
                         ),
                     });
                 }
-                let c = self.emit_expr(cond, scope)?;
-                let c_bool = to_bool_expr(&c, cond.width());
-                let t = self.emit_expr(then_val, scope)?;
-                let e = self.emit_expr(else_val, scope)?;
-                let ty = cpp_type(*width);
-                format!("(({c_bool}) ? static_cast<{ty}>({t}) : static_cast<{ty}>({e}))")
+                if matches!(else_val.as_ref(), Expr::Mux { .. }) {
+                    let mut arms: Vec<(&Expr, &Expr)> = vec![(cond.as_ref(), then_val.as_ref())];
+                    let mut cur = else_val.as_ref();
+                    while let Expr::Mux {
+                        cond: nc,
+                        then_val: nt,
+                        else_val: ne,
+                        width: nw,
+                    } = cur
+                    {
+                        if *nw != *width || match_priority_encode(cur).is_some() {
+                            break;
+                        }
+                        arms.push((nc.as_ref(), nt.as_ref()));
+                        cur = ne.as_ref();
+                    }
+                    let ty = cpp_type(*width);
+                    let mut rendered_arms = Vec::with_capacity(arms.len());
+                    for (ac, at) in arms {
+                        let c = self.emit_expr(ac, scope)?;
+                        let c_bool = to_bool_expr(&c, ac.width());
+                        let t = self.emit_expr(at, scope)?;
+                        rendered_arms.push((c_bool, t));
+                    }
+                    let mut acc = self.emit_expr(cur, scope)?;
+                    if rendered_arms.len() >= 8 {
+                        let mut body = format!("[&]() noexcept -> {ty} {{ ");
+                        for (c_bool, t) in rendered_arms {
+                            let _ = write!(body, "if ({c_bool}) return static_cast<{ty}>({t}); ");
+                        }
+                        let _ = write!(body, "return static_cast<{ty}>({acc}); }}()");
+                        body
+                    } else {
+                        for (c_bool, t) in rendered_arms.into_iter().rev() {
+                            acc = format!(
+                                "(({c_bool}) ? static_cast<{ty}>({t}) : static_cast<{ty}>({acc}))"
+                            );
+                        }
+                        acc
+                    }
+                } else {
+                    let c = self.emit_expr(cond, scope)?;
+                    let c_bool = to_bool_expr(&c, cond.width());
+                    let t = self.emit_expr(then_val, scope)?;
+                    let e = self.emit_expr(else_val, scope)?;
+                    let ty = cpp_type(*width);
+                    format!("(({c_bool}) ? static_cast<{ty}>({t}) : static_cast<{ty}>({e}))")
+                }
             }
             Expr::Select {
                 index,

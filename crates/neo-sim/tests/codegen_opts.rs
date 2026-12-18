@@ -2298,3 +2298,51 @@ int main() {
 "#;
     compile_and_run_diff_cpp("write_masked_bytes_widths", &fast_hpp, &ref_hpp, harness);
 }
+
+#[test]
+fn long_300_else_if_chain_simulates_accurately() {
+    use std::fmt::Write;
+
+    let mut src = String::from(
+        "@top module Top(clk: Clock(reset: sync)) {\n  input sel(Dynamic(clk)): Int(10);\n  output y_expr(Dynamic(clk)): Int(10);\n  output y_comb(Dynamic(clk)): Int(10);\n  output y_seq(Dynamic(clk)): Int(10);\n} {\n  let t = Dynamic(clk);\n  reg r(t): Int(10) = 0;\n  assign y_expr = ",
+    );
+    for i in 0..300 {
+        let _ = write!(src, "if sel == {i}#10 {{ {}#10 }} else ", (i * 2 + 1) & 1023);
+    }
+    src.push_str("{ 1000#10 };\n  comb {\n    ");
+    for i in 0..300 {
+        let _ = write!(src, "if sel == {i}#10 {{ y_comb = {}#10; }} else ", (i * 3 + 5) & 1023);
+    }
+    src.push_str("{ y_comb = 777#10; };\n  }\n  seq clk {\n    ");
+    for i in 0..300 {
+        let _ = write!(src, "if sel == {i}#10 {{ r = {}#10; }} else ", (i + 17) & 1023);
+    }
+    src.push_str("{ r = 888#10; };\n  }\n  assign y_seq = r;\n}\n");
+
+    let hpp = emit_from_neo(&src, SimOptions::default());
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim dut;
+  dut.step_reset();
+  const uint16_t sels[] = {0, 1, 149, 298, 299, 300, 511};
+  for (uint16_t s : sels) {
+    dut.sel = s;
+    dut.step();
+    uint16_t exp_expr = (s < 300) ? uint16_t((s * 2 + 1) & 1023) : 1000;
+    uint16_t exp_comb = (s < 300) ? uint16_t((s * 3 + 5) & 1023) : 777;
+    uint16_t exp_seq  = (s < 300) ? uint16_t((s + 17) & 1023) : 888;
+    if (dut.y_expr != exp_expr || dut.y_comb != exp_comb || dut.y_seq != exp_seq) {
+      std::fprintf(stderr, "Mismatch at sel=%u: expr=%u/%u comb=%u/%u seq=%u/%u\n",
+                   s, dut.y_expr, exp_expr, dut.y_comb, exp_comb, dut.y_seq, exp_seq);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("long_300_else_if", &hpp, harness);
+}

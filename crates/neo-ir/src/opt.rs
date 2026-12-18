@@ -76,6 +76,87 @@ fn fold_constants_module(m: &mut IrModule) -> bool {
     changed
 }
 
+fn fold_if_chain(
+    mut cond: Expr,
+    mut then_stmts: Vec<Stmt>,
+    mut else_stmts: Vec<Stmt>,
+    changed: &mut bool,
+    out: &mut Vec<Stmt>,
+) {
+    let mut arms: Vec<(Expr, Vec<Stmt>)> = Vec::new();
+    let tail_stmts: Vec<Stmt> = loop {
+        *changed |= fold_expr(&mut cond);
+        *changed |= fold_stmts(&mut then_stmts);
+        if let Expr::Const(ref c) = cond
+            && let Some(v) = c.as_u128()
+        {
+            *changed = true;
+            if v != 0 {
+                break then_stmts;
+            }
+            if else_stmts.len() == 1
+                && matches!(else_stmts[0], Stmt::If { .. })
+                && let Stmt::If {
+                    cond: nc,
+                    then_stmts: nt,
+                    else_stmts: ne,
+                } = else_stmts.pop().unwrap()
+            {
+                cond = nc;
+                then_stmts = nt;
+                else_stmts = ne;
+                continue;
+            }
+            *changed |= fold_stmts(&mut else_stmts);
+            break else_stmts;
+        }
+        if else_stmts.len() == 1
+            && matches!(else_stmts[0], Stmt::If { .. })
+            && let Stmt::If {
+                cond: nc,
+                then_stmts: nt,
+                else_stmts: ne,
+            } = else_stmts.pop().unwrap()
+        {
+            arms.push((cond, then_stmts));
+            cond = nc;
+            then_stmts = nt;
+            else_stmts = ne;
+            continue;
+        }
+        *changed |= fold_stmts(&mut else_stmts);
+        arms.push((cond, then_stmts));
+        break else_stmts;
+    };
+
+    let mut acc = tail_stmts;
+    while let Some((c, t)) = arms.pop() {
+        if t.is_empty() && acc.is_empty() {
+            *changed = true;
+        } else if t.is_empty() {
+            let mut inv = Expr::Unary {
+                op: UnaryOp::LogNot,
+                operand: Box::new(c),
+                width: 1,
+            };
+            fold_expr(&mut inv);
+            *changed = true;
+            acc = vec![Stmt::If {
+                cond: inv,
+                then_stmts: acc,
+                else_stmts: Vec::new(),
+            }];
+        } else {
+            acc = vec![Stmt::If {
+                cond: c,
+                then_stmts: t,
+                else_stmts: acc,
+            }];
+        }
+    }
+    out.extend(acc);
+}
+
 fn fold_stmts(stmts: &mut Vec<Stmt>) -> bool {
     let mut changed = false;
     let old = std::mem::take(stmts);
@@ -86,44 +167,11 @@ fn fold_stmts(stmts: &mut Vec<Stmt>) -> bool {
                 stmts.push(Stmt::Assign { lhs, rhs });
             }
             Stmt::If {
-                mut cond,
-                mut then_stmts,
-                mut else_stmts,
+                cond,
+                then_stmts,
+                else_stmts,
             } => {
-                changed |= fold_expr(&mut cond);
-                changed |= fold_stmts(&mut then_stmts);
-                changed |= fold_stmts(&mut else_stmts);
-                if let Expr::Const(ref c) = cond
-                    && let Some(v) = c.as_u128()
-                {
-                    changed = true;
-                    if v != 0 {
-                        stmts.extend(then_stmts);
-                    } else {
-                        stmts.extend(else_stmts);
-                    }
-                } else if then_stmts.is_empty() && else_stmts.is_empty() {
-                    changed = true;
-                } else if then_stmts.is_empty() {
-                    let mut inv = Expr::Unary {
-                        op: UnaryOp::LogNot,
-                        operand: Box::new(cond),
-                        width: 1,
-                    };
-                    fold_expr(&mut inv);
-                    changed = true;
-                    stmts.push(Stmt::If {
-                        cond: inv,
-                        then_stmts: else_stmts,
-                        else_stmts: Vec::new(),
-                    });
-                } else {
-                    stmts.push(Stmt::If {
-                        cond,
-                        then_stmts,
-                        else_stmts,
-                    });
-                }
+                fold_if_chain(cond, then_stmts, else_stmts, &mut changed, stmts);
             }
             Stmt::Case {
                 mut scrutinee,
@@ -1698,26 +1746,40 @@ fn copy_propagate_module(m: &mut IrModule, mut debug: Option<&mut IrModuleDebug>
 
     direct_alias.retain(|sid, _| assign_count.get(sid).copied() == Some(1));
 
-    // Resolve transitive alias chains (breaking if a cycle is encountered).
+    // Resolve transitive alias chains with memoization (breaking if a cycle is encountered).
     let mut resolved: HashMap<SignalId, Expr> = HashMap::new();
+    let mut cyclic_set: HashSet<SignalId> = HashSet::new();
     for (&sid, rhs) in &direct_alias {
+        if resolved.contains_key(&sid) || cyclic_set.contains(&sid) {
+            continue;
+        }
+        let mut chain = vec![sid];
         let mut cur = rhs.clone();
         let mut seen: HashSet<SignalId> = HashSet::new();
         seen.insert(sid);
-        let mut cyclic = false;
+        let mut hit_cycle = false;
         while let Expr::Signal { id: next, .. } = cur {
-            if !seen.insert(next) {
-                cyclic = true;
+            if let Some(target) = resolved.get(&next) {
+                cur = target.clone();
+                break;
+            }
+            if cyclic_set.contains(&next) || !seen.insert(next) {
+                hit_cycle = true;
                 break;
             }
             if let Some(next_rhs) = direct_alias.get(&next) {
+                chain.push(next);
                 cur = next_rhs.clone();
             } else {
                 break;
             }
         }
-        if !cyclic {
-            resolved.insert(sid, cur);
+        if hit_cycle {
+            cyclic_set.extend(chain);
+        } else {
+            for node in chain {
+                resolved.insert(node, cur.clone());
+            }
         }
     }
 
@@ -1911,6 +1973,17 @@ fn fold_output_port_aliases(m: &mut IrModule, mut debug: Option<&mut IrModuleDeb
         }
     }
 
+    let mut inst_or_prop_refs: HashSet<SignalId> = HashSet::new();
+    for p in &m.properties {
+        inst_or_prop_refs.extend([p.predicate, p.clock]);
+        inst_or_prop_refs.extend(p.reset);
+    }
+    for inst in &m.instances {
+        for &(_, s) in &inst.connections {
+            inst_or_prop_refs.insert(s);
+        }
+    }
+
     // Identify candidates: `assign port_out = Signal(syn_wire)`.
     let mut wire_to_port: HashMap<SignalId, SignalId> = HashMap::new();
     let mut drop_assign_indices: HashSet<usize> = HashSet::new();
@@ -1945,12 +2018,7 @@ fn fold_output_port_aliases(m: &mut IrModule, mut debug: Option<&mut IrModuleDeb
         let port_driven_elsewhere = assign_writes.get(&port_sid).copied().unwrap_or(0) != 1
             || comb_writes.contains(&port_sid)
             || seq_writes.contains(&port_sid)
-            || m.instances
-                .iter()
-                .any(|inst| inst.connections.iter().any(|(_, s)| *s == port_sid))
-            || m.properties
-                .iter()
-                .any(|p| p.predicate == port_sid || p.clock == port_sid || p.reset == Some(port_sid));
+            || inst_or_prop_refs.contains(&port_sid);
         let wire_safe = !ext_refs.contains(&wire_sid)
             && !seq_writes.contains(&wire_sid)
             && (assign_writes.contains_key(&wire_sid) || comb_writes.contains(&wire_sid))
@@ -2012,26 +2080,29 @@ fn rewrite_lvalue_signal(lhs: &mut LValue, new_sig: SignalId) {
 }
 
 fn rewrite_stmt_lhs_signals(stmts: &mut [Stmt], map: &HashMap<SignalId, SignalId>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { lhs, .. } => {
-                if let Some(&new_sig) = map.get(&lhs.signal()) {
-                    rewrite_lvalue_signal(lhs, new_sig);
+    let mut stack: Vec<&mut [Stmt]> = vec![stmts];
+    while let Some(slice) = stack.pop() {
+        for stmt in slice {
+            match stmt {
+                Stmt::Assign { lhs, .. } => {
+                    if let Some(&new_sig) = map.get(&lhs.signal()) {
+                        rewrite_lvalue_signal(lhs, new_sig);
+                    }
                 }
-            }
-            Stmt::If {
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                rewrite_stmt_lhs_signals(then_stmts, map);
-                rewrite_stmt_lhs_signals(else_stmts, map);
-            }
-            Stmt::Case { items, default, .. } => {
-                for item in items {
-                    rewrite_stmt_lhs_signals(&mut item.stmts, map);
+                Stmt::If {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } => {
+                    stack.push(else_stmts.as_mut_slice());
+                    stack.push(then_stmts.as_mut_slice());
                 }
-                rewrite_stmt_lhs_signals(default, map);
+                Stmt::Case { items, default, .. } => {
+                    stack.push(default.as_mut_slice());
+                    for item in items.iter_mut().rev() {
+                        stack.push(item.stmts.as_mut_slice());
+                    }
+                }
             }
         }
     }
@@ -2039,43 +2110,46 @@ fn rewrite_stmt_lhs_signals(stmts: &mut [Stmt], map: &HashMap<SignalId, SignalId
 
 fn collect_stmt_rhs_signals(stmts: &[Stmt], counts: &mut HashMap<SignalId, usize>) {
     let mut buf = Vec::new();
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { rhs, .. } => {
-                buf.clear();
-                collect_expr_signals(rhs, &mut buf);
-                for &r in &buf {
-                    *counts.entry(r).or_insert(0) += 1;
+    let mut stack = vec![stmts];
+    while let Some(slice) = stack.pop() {
+        for stmt in slice {
+            match stmt {
+                Stmt::Assign { rhs, .. } => {
+                    buf.clear();
+                    collect_expr_signals(rhs, &mut buf);
+                    for &r in &buf {
+                        *counts.entry(r).or_insert(0) += 1;
+                    }
                 }
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                buf.clear();
-                collect_expr_signals(cond, &mut buf);
-                for &r in &buf {
-                    *counts.entry(r).or_insert(0) += 1;
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    buf.clear();
+                    collect_expr_signals(cond, &mut buf);
+                    for &r in &buf {
+                        *counts.entry(r).or_insert(0) += 1;
+                    }
+                    stack.push(else_stmts.as_slice());
+                    stack.push(then_stmts.as_slice());
                 }
-                collect_stmt_rhs_signals(then_stmts, counts);
-                collect_stmt_rhs_signals(else_stmts, counts);
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                buf.clear();
-                collect_expr_signals(scrutinee, &mut buf);
-                for &r in &buf {
-                    *counts.entry(r).or_insert(0) += 1;
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    buf.clear();
+                    collect_expr_signals(scrutinee, &mut buf);
+                    for &r in &buf {
+                        *counts.entry(r).or_insert(0) += 1;
+                    }
+                    stack.push(default.as_slice());
+                    for item in items.iter().rev() {
+                        stack.push(item.stmts.as_slice());
+                    }
                 }
-                for item in items {
-                    collect_stmt_rhs_signals(&item.stmts, counts);
-                }
-                collect_stmt_rhs_signals(default, counts);
             }
         }
     }
@@ -2083,31 +2157,34 @@ fn collect_stmt_rhs_signals(stmts: &[Stmt], counts: &mut HashMap<SignalId, usize
 
 fn substitute_stmts(stmts: &mut [Stmt], map: &HashMap<SignalId, Expr>) -> bool {
     let mut changed = false;
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { rhs, .. } => {
-                changed |= substitute_expr(rhs, map);
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                changed |= substitute_expr(cond, map);
-                changed |= substitute_stmts(then_stmts, map);
-                changed |= substitute_stmts(else_stmts, map);
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                changed |= substitute_expr(scrutinee, map);
-                for item in items {
-                    changed |= substitute_stmts(&mut item.stmts, map);
+    let mut stack: Vec<&mut [Stmt]> = vec![stmts];
+    while let Some(slice) = stack.pop() {
+        for stmt in slice {
+            match stmt {
+                Stmt::Assign { rhs, .. } => {
+                    changed |= substitute_expr(rhs, map);
                 }
-                changed |= substitute_stmts(default, map);
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    changed |= substitute_expr(cond, map);
+                    stack.push(else_stmts.as_mut_slice());
+                    stack.push(then_stmts.as_mut_slice());
+                }
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    changed |= substitute_expr(scrutinee, map);
+                    stack.push(default.as_mut_slice());
+                    for item in items.iter_mut().rev() {
+                        stack.push(item.stmts.as_mut_slice());
+                    }
+                }
             }
         }
     }
@@ -2214,24 +2291,27 @@ fn eliminate_dead_wires_module(m: &mut IrModule) -> bool {
 }
 
 fn collect_stmt_lhs_signals(stmts: &[Stmt], out: &mut HashSet<SignalId>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { lhs, .. } => {
-                out.insert(lhs.signal());
-            }
-            Stmt::If {
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                collect_stmt_lhs_signals(then_stmts, out);
-                collect_stmt_lhs_signals(else_stmts, out);
-            }
-            Stmt::Case { items, default, .. } => {
-                for item in items {
-                    collect_stmt_lhs_signals(&item.stmts, out);
+    let mut stack = vec![stmts];
+    while let Some(slice) = stack.pop() {
+        for stmt in slice {
+            match stmt {
+                Stmt::Assign { lhs, .. } => {
+                    out.insert(lhs.signal());
                 }
-                collect_stmt_lhs_signals(default, out);
+                Stmt::If {
+                    then_stmts,
+                    else_stmts,
+                    ..
+                } => {
+                    stack.push(else_stmts.as_slice());
+                    stack.push(then_stmts.as_slice());
+                }
+                Stmt::Case { items, default, .. } => {
+                    stack.push(default.as_slice());
+                    for item in items.iter().rev() {
+                        stack.push(item.stmts.as_slice());
+                    }
+                }
             }
         }
     }
@@ -2239,38 +2319,41 @@ fn collect_stmt_lhs_signals(stmts: &[Stmt], out: &mut HashSet<SignalId>) {
 
 fn collect_stmt_all_signals(stmts: &[Stmt], out: &mut HashSet<SignalId>) {
     let mut rhs_buf = Vec::new();
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { lhs, rhs } => {
-                out.insert(lhs.signal());
-                rhs_buf.clear();
-                collect_expr_signals(rhs, &mut rhs_buf);
-                out.extend(rhs_buf.iter().copied());
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                rhs_buf.clear();
-                collect_expr_signals(cond, &mut rhs_buf);
-                out.extend(rhs_buf.iter().copied());
-                collect_stmt_all_signals(then_stmts, out);
-                collect_stmt_all_signals(else_stmts, out);
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                rhs_buf.clear();
-                collect_expr_signals(scrutinee, &mut rhs_buf);
-                out.extend(rhs_buf.iter().copied());
-                for item in items {
-                    collect_stmt_all_signals(&item.stmts, out);
+    let mut stack = vec![stmts];
+    while let Some(slice) = stack.pop() {
+        for stmt in slice {
+            match stmt {
+                Stmt::Assign { lhs, rhs } => {
+                    out.insert(lhs.signal());
+                    rhs_buf.clear();
+                    collect_expr_signals(rhs, &mut rhs_buf);
+                    out.extend(rhs_buf.iter().copied());
                 }
-                collect_stmt_all_signals(default, out);
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    rhs_buf.clear();
+                    collect_expr_signals(cond, &mut rhs_buf);
+                    out.extend(rhs_buf.iter().copied());
+                    stack.push(else_stmts.as_slice());
+                    stack.push(then_stmts.as_slice());
+                }
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    rhs_buf.clear();
+                    collect_expr_signals(scrutinee, &mut rhs_buf);
+                    out.extend(rhs_buf.iter().copied());
+                    stack.push(default.as_slice());
+                    for item in items.iter().rev() {
+                        stack.push(item.stmts.as_slice());
+                    }
+                }
             }
         }
     }

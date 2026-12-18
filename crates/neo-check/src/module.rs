@@ -5,10 +5,10 @@ use neo_syntax::{
     AssignBody, BlockExpr, CasePattern, Expr, FieldName, Ident, InterfaceItem, MatchPattern,
     ModuleIo, ParamBlock, ParamDecl, Stmt, TimingExpr,
 };
-use neo_z3::{CheckResult, SymbolicVar, Validity};
+use neo_z3::{CheckResult, SymbolicVar, Validity, Z3Context, Z3Solver};
 
-use crate::assign::{AssignOutcome, AssignTracker};
-use crate::checker::Checker;
+use crate::assign::{AssignOutcome, AssignTracker, ConcreteStep, path_to_concrete_steps};
+use crate::checker::{CachedModuleInst, Checker};
 use crate::expr::{CaseCheckState, MAX_EXPR_DEPTH};
 use crate::scope::Scope;
 use crate::hir::HirClockPort;
@@ -25,6 +25,292 @@ pub(crate) struct CombReadState {
     pub written: AssignTracker,
     /// Signals/paths that were read BEFORE being written along the current execution path in this `comb` block.
     pub read_before_write: Vec<AssignPath>,
+    rbw_by_root: HashMap<AssignRoot, Vec<usize>>,
+    rbw_symbolic_by_root: HashMap<AssignRoot, Vec<usize>>,
+    rbw_concrete: HashMap<AssignRoot, HashSet<(Vec<ConcreteStep>, Option<neo_z3::BoolExpr>)>>,
+}
+
+impl CombReadState {
+    fn matches_any_rbw_idx(&self, idxs: &[usize], path: &AssignPath, solver: &Z3Solver) -> bool {
+        idxs.iter().any(|&i| {
+            let p = &self.read_before_write[i];
+            p.guard == path.guard
+                && crate::assign::paths_equal(p, path, solver) == Validity::Valid
+        })
+    }
+
+    pub(crate) fn contains_rbw_exact(&self, path: &AssignPath, solver: &Z3Solver) -> bool {
+        if path.bound_vars.is_empty()
+            && let Some(csteps) = path_to_concrete_steps(&path.steps)
+        {
+            if let Some(set) = self.rbw_concrete.get(&path.root)
+                && set.contains(&(csteps, path.guard.clone()))
+            {
+                return true;
+            }
+            return self
+                .rbw_symbolic_by_root
+                .get(&path.root)
+                .is_some_and(|idxs| self.matches_any_rbw_idx(idxs, path, solver));
+        }
+        self.rbw_by_root
+            .get(&path.root)
+            .is_some_and(|idxs| self.matches_any_rbw_idx(idxs, path, solver))
+    }
+
+    pub(crate) fn push_rbw_dedup(&mut self, path: AssignPath, solver: &Z3Solver) {
+        if path.bound_vars.is_empty()
+            && let Some(csteps) = path_to_concrete_steps(&path.steps)
+        {
+            let key = (csteps, path.guard.clone());
+            if self
+                .rbw_concrete
+                .get(&path.root)
+                .is_some_and(|set| set.contains(&key))
+            {
+                return;
+            }
+            if let Some(sym_idxs) = self.rbw_symbolic_by_root.get(&path.root)
+                && self.matches_any_rbw_idx(sym_idxs, &path, solver)
+            {
+                return;
+            }
+            self.rbw_concrete
+                .entry(path.root.clone())
+                .or_default()
+                .insert(key);
+            let idx = self.read_before_write.len();
+            self.rbw_by_root
+                .entry(path.root.clone())
+                .or_default()
+                .push(idx);
+            self.read_before_write.push(path);
+            return;
+        }
+        if let Some(idxs) = self.rbw_by_root.get(&path.root)
+            && self.matches_any_rbw_idx(idxs, &path, solver)
+        {
+            return;
+        }
+        let idx = self.read_before_write.len();
+        self.rbw_by_root
+            .entry(path.root.clone())
+            .or_default()
+            .push(idx);
+        self.rbw_symbolic_by_root
+            .entry(path.root.clone())
+            .or_default()
+            .push(idx);
+        self.read_before_write.push(path);
+    }
+
+    pub(crate) fn has_rbw_conflict(&self, write_path: &AssignPath, solver: &Z3Solver) -> bool {
+        let Some(idxs) = self.rbw_by_root.get(&write_path.root) else {
+            return false;
+        };
+        idxs.iter().any(|&i| {
+            crate::assign::paths_disjoint(&self.read_before_write[i], write_path, solver)
+                != Validity::Valid
+        })
+    }
+
+    pub(crate) fn remove_signal_roots(&mut self, signal_ids: &HashSet<u32>) {
+        self.written.remove_signal_roots(signal_ids);
+        let has_rbw = self
+            .rbw_by_root
+            .keys()
+            .any(|r| matches!(r, AssignRoot::Signal { id, .. } if signal_ids.contains(id)));
+        if !has_rbw {
+            return;
+        }
+        self.read_before_write
+            .retain(|p| !matches!(p.root, AssignRoot::Signal { id, .. } if signal_ids.contains(&id)));
+        self.rbw_by_root.clear();
+        self.rbw_symbolic_by_root.clear();
+        self.rbw_concrete.clear();
+        for (idx, p) in self.read_before_write.iter().enumerate() {
+            self.rbw_by_root.entry(p.root.clone()).or_default().push(idx);
+            if p.bound_vars.is_empty()
+                && let Some(csteps) = path_to_concrete_steps(&p.steps)
+            {
+                self.rbw_concrete
+                    .entry(p.root.clone())
+                    .or_default()
+                    .insert((csteps, p.guard.clone()));
+            } else {
+                self.rbw_symbolic_by_root
+                    .entry(p.root.clone())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+}
+
+/// Zero-clone lexical stack of `CombReadState` layers for nested branches inside a `comb` block.
+#[derive(Debug, Clone)]
+pub(crate) struct CombReadStack {
+    layers: Vec<CombReadState>,
+}
+
+impl Default for CombReadStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CombReadStack {
+    pub(crate) fn new() -> Self {
+        Self {
+            layers: vec![CombReadState::default()],
+        }
+    }
+
+    pub(crate) fn top(&self) -> &CombReadState {
+        self.layers
+            .last()
+            .expect("CombReadStack always has at least one layer")
+    }
+
+    pub(crate) fn top_mut(&mut self) -> &mut CombReadState {
+        self.layers
+            .last_mut()
+            .expect("CombReadStack always has at least one layer")
+    }
+
+    pub(crate) fn push_layer(&mut self) {
+        self.layers.push(CombReadState::default());
+    }
+
+    pub(crate) fn pop_layer(&mut self) -> CombReadState {
+        debug_assert!(self.layers.len() > 1, "cannot pop bottom CombReadStack layer");
+        self.layers.pop().expect("CombReadStack layer")
+    }
+
+    pub(crate) fn is_written(&self, path: &AssignPath, ctx: &Z3Context, solver: &Z3Solver) -> bool {
+        if self
+            .layers
+            .iter()
+            .any(|l| l.written.covers_path(path, ctx, solver))
+        {
+            return true;
+        }
+        if self.layers.len() > 1 {
+            let root_layers = self
+                .layers
+                .iter()
+                .filter(|l| !l.written.paths_for_root(&path.root).is_empty())
+                .count();
+            if root_layers >= 2 {
+                let mut combined = AssignTracker::new();
+                for l in &self.layers {
+                    for p in l.written.paths_for_root(&path.root) {
+                        combined.insert_unchecked(p.clone(), solver);
+                    }
+                }
+                return combined.covers_path(path, ctx, solver);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn contains_rbw_in_outer(&self, path: &AssignPath, solver: &Z3Solver) -> bool {
+        let outer_len = self.layers.len().saturating_sub(1);
+        self.layers[..outer_len]
+            .iter()
+            .any(|l| l.contains_rbw_exact(path, solver))
+    }
+
+    pub(crate) fn record_read(&mut self, path: AssignPath, ctx: &Z3Context, solver: &Z3Solver) {
+        if self.is_written(&path, ctx, solver) || self.contains_rbw_in_outer(&path, solver) {
+            return;
+        }
+        self.top_mut().push_rbw_dedup(path, solver);
+    }
+
+    pub(crate) fn has_rbw_conflict(&self, write_path: &AssignPath, solver: &Z3Solver) -> bool {
+        self.layers
+            .iter()
+            .any(|l| l.has_rbw_conflict(write_path, solver))
+    }
+
+    pub(crate) fn record_write(&mut self, path: AssignPath, solver: &Z3Solver) {
+        self.top_mut().written.insert_unchecked(path, solver);
+    }
+
+    pub(crate) fn remove_signal_roots(&mut self, signal_ids: &HashSet<u32>) {
+        self.top_mut().remove_signal_roots(signal_ids);
+    }
+
+    pub(crate) fn merge_branches(
+        &mut self,
+        branches: Vec<CombReadState>,
+        exhaustive: bool,
+        ctx: &Z3Context,
+        solver: &Z3Solver,
+    ) {
+        if exhaustive && let Some(first) = branches.first() {
+            let mut to_insert = Vec::new();
+            for p in first.written.assigned_paths() {
+                if self.is_written(p, ctx, solver) {
+                    continue;
+                }
+                let outer_has_root = self
+                    .layers
+                    .iter()
+                    .any(|l| !l.written.paths_for_root(&p.root).is_empty());
+                let all_cover = branches.iter().skip(1).all(|other| {
+                    if other.written.covers_path(p, ctx, solver) {
+                        return true;
+                    }
+                    if !outer_has_root {
+                        return false;
+                    }
+                    let mut combined = AssignTracker::new();
+                    for l in &self.layers {
+                        for op in l.written.paths_for_root(&p.root) {
+                            combined.insert_unchecked(op.clone(), solver);
+                        }
+                    }
+                    for op in other.written.paths_for_root(&p.root) {
+                        combined.insert_unchecked(op.clone(), solver);
+                    }
+                    combined.covers_path(p, ctx, solver)
+                });
+                if all_cover {
+                    to_insert.push(p.clone());
+                }
+            }
+            let top = self.top_mut();
+            for p in to_insert {
+                top.written.insert_unchecked(p, solver);
+            }
+        }
+        for br in branches {
+            for r in br.read_before_write {
+                if !self.contains_rbw_in_outer(&r, solver) {
+                    self.top_mut().push_rbw_dedup(r, solver);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn merge_symbolic_branches(
+        &mut self,
+        branches: Vec<CombReadState>,
+        solver: &Z3Solver,
+    ) {
+        for br in branches {
+            for r in br.read_before_write {
+                if !self.contains_rbw_in_outer(&r, solver) {
+                    self.top_mut().push_rbw_dedup(r, solver);
+                }
+            }
+            for w in br.written.assigned_paths() {
+                self.top_mut().written.insert_unchecked(w.clone(), solver);
+            }
+        }
+    }
 }
 
 /// Directed combinational dependency recorded within a module (`dst` depends on `srcs`).
@@ -126,20 +412,23 @@ impl Checker<'_> {
             this.visiting_decls.push((decl_id, param_args.clone()));
             let mut field_entries: Vec<(String, LogicTy, Span)> = Vec::new();
             let mut field_summaries: Vec<String> = Vec::new();
+            let emit_ide = !this.ide.is_suppressed();
             for field in &decl.fields {
                 let fty = this.resolve_logic_type_opt(field.ty.as_ref(), &param_scope);
                 this.check_type_for_recursion(&fty, field.span);
-                let fty_str = this.format_ty(&fty);
-                let width_suffix = this
-                    .compute_bit_width_silent(&fty)
-                    .map(|w| format!(", width: {w}"))
-                    .unwrap_or_default();
-                this.record_hover(
-                    field.name.span,
-                    format!("{}: {fty_str}", field.name.name),
-                    format!("field of struct {}{width_suffix}", decl.name.name),
-                );
-                field_summaries.push(format!("{}: {fty_str}", field.name.name));
+                if emit_ide {
+                    let fty_str = this.format_ty(&fty);
+                    let width_suffix = this
+                        .compute_bit_width_silent(&fty)
+                        .map(|w| format!(", width: {w}"))
+                        .unwrap_or_default();
+                    this.record_hover(
+                        field.name.span,
+                        format!("{}: {fty_str}", field.name.name),
+                        format!("field of struct {}{width_suffix}", decl.name.name),
+                    );
+                    field_summaries.push(format!("{}: {fty_str}", field.name.name));
+                }
                 field_entries.push((field.name.name.clone(), fty, field.name.span));
             }
             this.visiting_decls.pop();
@@ -148,32 +437,36 @@ impl Checker<'_> {
             let mut getter_ret_tys: Vec<(String, LogicTy, Span)> = Vec::new();
             for getter in &decl.getters {
                 let gty = this.resolve_logic_type_opt(getter.ty.as_ref(), &param_scope);
-                let gty_str = this.format_ty(&gty);
-                let width_suffix = this
-                    .compute_bit_width_silent(&gty)
-                    .map(|w| format!(", width: {w}"))
-                    .unwrap_or_default();
-                this.record_hover(
-                    getter.name.span,
-                    format!("get {}: {gty_str}", getter.name.name),
-                    format!("getter on struct {}{width_suffix}", decl.name.name),
-                );
-                getter_summaries.push(format!("{}: {gty_str}", getter.name.name));
+                if emit_ide {
+                    let gty_str = this.format_ty(&gty);
+                    let width_suffix = this
+                        .compute_bit_width_silent(&gty)
+                        .map(|w| format!(", width: {w}"))
+                        .unwrap_or_default();
+                    this.record_hover(
+                        getter.name.span,
+                        format!("get {}: {gty_str}", getter.name.name),
+                        format!("getter on struct {}{width_suffix}", decl.name.name),
+                    );
+                    getter_summaries.push(format!("{}: {gty_str}", getter.name.name));
+                }
                 getter_ret_tys.push((getter.name.name.clone(), gty, getter.name.span));
             }
 
-            let (struct_title, _) = this.format_decl_hover(decl_id);
-            let struct_detail = match (field_summaries.is_empty(), getter_summaries.is_empty()) {
-                (true, true) => "fields: (none)".to_string(),
-                (false, true) => format!("fields: {}", field_summaries.join(", ")),
-                (true, false) => format!("getters: {}", getter_summaries.join(", ")),
-                (false, false) => format!(
-                    "fields: {}; getters: {}",
-                    field_summaries.join(", "),
-                    getter_summaries.join(", ")
-                ),
-            };
-            this.record_hover(decl.name.span, struct_title, struct_detail);
+            if emit_ide {
+                let (struct_title, _) = this.format_decl_hover(decl_id);
+                let struct_detail = match (field_summaries.is_empty(), getter_summaries.is_empty()) {
+                    (true, true) => "fields: (none)".to_string(),
+                    (false, true) => format!("fields: {}", field_summaries.join(", ")),
+                    (true, false) => format!("getters: {}", getter_summaries.join(", ")),
+                    (false, false) => format!(
+                        "fields: {}; getters: {}",
+                        field_summaries.join(", "),
+                        getter_summaries.join(", ")
+                    ),
+                };
+                this.record_hover(decl.name.span, struct_title, struct_detail);
+            }
             if decl.params.params.is_empty() {
                 this.record_dot_target(
                     decl.name.span,
@@ -679,7 +972,9 @@ impl Checker<'_> {
                         let meta_val = MetaVal::Clock(clk);
                         this.record_meta_val_hover(name.span, &name.name, &meta_val);
                         this.record_dot_target(name.span, &meta_val);
-                        io_summaries.push(format!("output {}: Clock", name.name));
+                        if !this.ide.is_suppressed() {
+                            io_summaries.push(format!("output {}: Clock", name.name));
+                        }
                         mod_scope.insert(name.name.clone(), meta_val, Some(name.span));
                     }
                     ModuleIo::Port {
@@ -725,20 +1020,22 @@ impl Checker<'_> {
                         } else {
                             "input"
                         };
-                        let ty_str = this.format_ty(&lty);
-                        let mut detail = this.format_logic_val_detail(&lty, &t);
-                        if let Some(reset) = reg
-                            && let Some(note) = this.implied_reset_note(&lty, reset)
-                        {
-                            detail.push_str("; ");
-                            detail.push_str(&note);
+                        if !this.ide.is_suppressed() {
+                            let ty_str = this.format_ty(&lty);
+                            let mut detail = this.format_logic_val_detail(&lty, &t);
+                            if let Some(reset) = reg
+                                && let Some(note) = this.implied_reset_note(&lty, reset)
+                            {
+                                detail.push_str("; ");
+                                detail.push_str(&note);
+                            }
+                            this.record_hover(
+                                name.span,
+                                format!("{dir} {}: {ty_str}", name.name),
+                                detail,
+                            );
+                            io_summaries.push(format!("{dir} {}: {ty_str}", name.name));
                         }
-                        this.record_hover(
-                            name.span,
-                            format!("{dir} {}: {ty_str}", name.name),
-                            detail,
-                        );
-                        io_summaries.push(format!("{dir} {}: {ty_str}", name.name));
                         let val = if *is_output {
                             let sid = this.fresh_signal_id();
                             this.mod_ctx.ctrl.outputs.insert(sid);
@@ -747,7 +1044,7 @@ impl Checker<'_> {
                             }
                             let path = AssignPath::signal(sid, name.name.clone());
                             port_outputs.push((format!("port:{}", name.name), path.root.clone()));
-                            this.mod_ctx.sinks.push(ModuleSink {
+                            this.mod_ctx.push_sink(ModuleSink {
                                 ty: lty.clone(),
                                 root: path.root.clone(),
                                 span: name.span,
@@ -815,15 +1112,17 @@ impl Checker<'_> {
                             def_span: name.span,
                         };
                         let dir = if *is_consumer { "consumes" } else { "provides" };
-                        let intf_ty_str = this.format_interface_kind(&inst.kind, &inst.args);
-                        let intf_detail =
-                            this.format_interface_fields_summary(&inst.fields, &inst.field_order);
-                        this.record_hover(
-                            name.span,
-                            format!("{dir} {}: {intf_ty_str}", name.name),
-                            intf_detail,
-                        );
-                        io_summaries.push(format!("{dir} {}: {intf_ty_str}", name.name));
+                        if !this.ide.is_suppressed() {
+                            let intf_ty_str = this.format_interface_kind(&inst.kind, &inst.args);
+                            let intf_detail =
+                                this.format_interface_fields_summary(&inst.fields, &inst.field_order);
+                            this.record_hover(
+                                name.span,
+                                format!("{dir} {}: {intf_ty_str}", name.name),
+                                intf_detail,
+                            );
+                            io_summaries.push(format!("{dir} {}: {intf_ty_str}", name.name));
+                        }
                         for fname in &inst.field_order {
                             let finfo = &inst.fields[fname];
                             let flat_name = format!("{}_{}", name.name, finfo.name);
@@ -861,7 +1160,7 @@ impl Checker<'_> {
                             let field_key = format!("intf:{}.{}", name.name, finfo.name);
                             if inst.field_is_assignable(finfo) {
                                 port_outputs.push((field_key, field_root.clone()));
-                                this.mod_ctx.sinks.push(ModuleSink {
+                                this.mod_ctx.push_sink(ModuleSink {
                                     ty: finfo.ty.clone(),
                                     root: field_root,
                                     span: name.span,
@@ -882,13 +1181,15 @@ impl Checker<'_> {
                 }
             }
 
-            let (mod_title, _) = this.format_decl_hover(decl_id);
-            let mod_detail = if io_summaries.is_empty() {
-                "ports: (none)".to_string()
-            } else {
-                format!("ports: {}", io_summaries.join(", "))
-            };
-            this.record_hover(decl.name.span, mod_title, mod_detail);
+            if !this.ide.is_suppressed() {
+                let (mod_title, _) = this.format_decl_hover(decl_id);
+                let mod_detail = if io_summaries.is_empty() {
+                    "ports: (none)".to_string()
+                } else {
+                    format!("ports: {}", io_summaries.join(", "))
+                };
+                this.record_hover(decl.name.span, mod_title, mod_detail);
+            }
 
             this.mod_ctx.assigns = Some(AssignTracker::new());
 
@@ -912,6 +1213,7 @@ impl Checker<'_> {
 
             this.check_module_comb_cycles(
                 decl_id,
+                decl.is_top,
                 &final_comb_edges,
                 &final_root_loop_vars,
                 &port_inputs,
@@ -2128,27 +2430,69 @@ impl Checker<'_> {
             return MetaVal::Invalid;
         }
         if let Some(caller_mod) = self.mod_ctx.current_module {
-            if let Some(path) = self.module_can_reach(decl_id, caller_mod) {
-                let mut names = vec![format!("`{}`", self.decls.get(caller_mod).name)];
-                for id in path {
-                    names.push(format!("`{}`", self.decls.get(id).name));
+            let already_edge = self
+                .module_inst_edges
+                .get(&caller_mod)
+                .is_some_and(|edges| edges.contains(&decl_id));
+            if !already_edge {
+                if let Some(path) = self.module_can_reach(decl_id, caller_mod) {
+                    let mut names = vec![format!("`{}`", self.decls.get(caller_mod).name)];
+                    for id in path {
+                        names.push(format!("`{}`", self.decls.get(id).name));
+                    }
+                    self.emit_error(
+                        "recursive_module",
+                        call_span,
+                        format!(
+                            "Recursive module instantiation cycle detected: {}.",
+                            names.join(" -> ")
+                        ),
+                    );
+                    return MetaVal::Invalid;
                 }
-                self.emit_error(
-                    "recursive_module",
-                    call_span,
-                    format!(
-                        "Recursive module instantiation cycle detected: {}.",
-                        names.join(" -> ")
-                    ),
-                );
-                return MetaVal::Invalid;
-            }
-            let edges = self.module_inst_edges.entry(caller_mod).or_default();
-            if !edges.contains(&decl_id) {
-                edges.push(decl_id);
+                self.module_inst_edges
+                    .entry(caller_mod)
+                    .or_default()
+                    .push(decl_id);
             }
         }
         let decl = self.get_module_decl(decl_id);
+        let can_cache = self.active_path_guards.is_empty()
+            && decl.implementation().is_none()
+            && !decl
+                .io
+                .iter()
+                .any(|io| matches!(io, ModuleIo::ClockOutput { .. }));
+        let cache_key = can_cache.then(|| {
+            let clock_sigs = collect_arg_clock_sigs(args);
+            (decl_id, args.to_vec(), clock_sigs)
+        });
+        if let Some(ref key) = cache_key
+            && let Some(cached) = self.module_inst_cache.get(key).cloned()
+        {
+            let mod_inst_id = self.fresh_inst_id();
+            let mut interfaces = cached.interfaces;
+            for iname in &cached.interface_order {
+                if let Some(intf) = interfaces.get_mut(iname) {
+                    intf.inst_id = self.fresh_inst_id();
+                }
+            }
+            return MetaVal::ModuleInst(ModuleInstInfo {
+                comb_feedthroughs: cached.comb_feedthroughs,
+                origin: ModuleOrigin::Decl(decl_id),
+                args: args.to_vec(),
+                inst_id: mod_inst_id,
+                inst_name: decl.name.name.clone(),
+                ports: cached.ports,
+                port_order: cached.port_order,
+                clock_outputs: HashMap::new(),
+                clock_output_order: Vec::new(),
+                interfaces,
+                interface_order: cached.interface_order,
+                def_span: call_span,
+            });
+        }
+        let diag_start = self.diagnostics.len();
         self.visiting_decls.push((decl_id, args.to_vec()));
         let res = self.with_suppressed_ide_info(|this| {
             let mod_inst_id = this.fresh_inst_id();
@@ -2260,6 +2604,20 @@ impl Checker<'_> {
                 }
                 _ => this.module_comb_feedthroughs.get(&decl_id).cloned().unwrap_or_default(),
             };
+            if let Some(key) = cache_key
+                && this.diagnostics.len() == diag_start
+            {
+                this.module_inst_cache.insert(
+                    key,
+                    CachedModuleInst {
+                        ports: ports.clone(),
+                        port_order: port_order.clone(),
+                        interfaces: interfaces.clone(),
+                        interface_order: interface_order.clone(),
+                        comb_feedthroughs: comb_feedthroughs.clone(),
+                    },
+                );
+            }
             MetaVal::ModuleInst(ModuleInstInfo {
                 comb_feedthroughs,
                 origin: ModuleOrigin::Decl(decl_id),
@@ -2322,18 +2680,20 @@ impl Checker<'_> {
                 let path = AssignPath::signal(sid, name.name.clone());
                 self.register_local_root(&path.root);
                 let val_info = LogicValInfo::assignable(lty.clone(), t.clone(), path);
-                let ty_str = self.format_ty(&lty);
-                let mut detail = self.format_logic_val_detail(&lty, &t);
-                if let Some(note) = self.implied_reset_note(&lty, reset) {
-                    detail.push_str("; ");
-                    detail.push_str(&note);
+                if !self.ide.is_suppressed() {
+                    let ty_str = self.format_ty(&lty);
+                    let mut detail = self.format_logic_val_detail(&lty, &t);
+                    if let Some(note) = self.implied_reset_note(&lty, reset) {
+                        detail.push_str("; ");
+                        detail.push_str(&note);
+                    }
+                    self.record_hover(name.span, format!("reg {}: {ty_str}", name.name), detail);
                 }
-                self.record_hover(name.span, format!("reg {}: {ty_str}", name.name), detail);
                 let meta_val = MetaVal::LogicVal(val_info);
                 self.record_dot_target(name.span, &meta_val);
                 scope.insert(name.name.clone(), meta_val, Some(name.span));
                 self.register_decl(sid, name, &t, &lty, reset, *span, scope);
-                self.mod_ctx.sinks.push(ModuleSink {
+                self.mod_ctx.push_sink(ModuleSink {
                     ty: lty,
                     root: AssignRoot::Signal {
                         id: sid,
@@ -2363,7 +2723,7 @@ impl Checker<'_> {
                     false,
                 ) && init.is_none()
                 {
-                    self.mod_ctx.sinks.push(ModuleSink {
+                    self.mod_ctx.push_sink(ModuleSink {
                         ty: lty,
                         root: AssignRoot::Signal {
                             id: sid,
@@ -2463,7 +2823,7 @@ impl Checker<'_> {
                                 };
                                 self.register_local_root(&port_root);
                                 if !port.is_output {
-                                    self.mod_ctx.sinks.push(ModuleSink {
+                                    self.mod_ctx.push_sink(ModuleSink {
                                         ty: port.ty.clone(),
                                         root: port_root,
                                         span: name.span,
@@ -2483,7 +2843,7 @@ impl Checker<'_> {
                                     };
                                     self.register_local_root(&field_root);
                                     if intf.field_is_assignable(finfo) {
-                                        self.mod_ctx.sinks.push(ModuleSink {
+                                        self.mod_ctx.push_sink(ModuleSink {
                                             ty: finfo.ty.clone(),
                                             root: field_root,
                                             span: name.span,
@@ -2691,12 +3051,14 @@ impl Checker<'_> {
             .add(&self.ctx.int_val(i64::from(range.inclusive)));
         self.loop_domains
             .insert(i_sym.clone(), (guard.clone(), count.simplify()));
-        let op = if range.inclusive { "..=" } else { ".." };
-        self.record_hover(
-            var.span,
-            format!("{}: UInt", var.name),
-            format!("loop variable in {}{op}{}", range.start, range.end),
-        );
+        if !self.ide.is_suppressed() {
+            let op = if range.inclusive { "..=" } else { ".." };
+            self.record_hover(
+                var.span,
+                format!("{}: UInt", var.name),
+                format!("loop variable in {}{op}{}", range.start, range.end),
+            );
+        }
         self.record_dot_target(var.span, &MetaVal::UInt(i_sym.clone()));
         Some((i_sym, guard))
     }
@@ -2750,7 +3112,7 @@ impl Checker<'_> {
                 );
             }
         }
-        let local_sinks = self.mod_ctx.sinks.split_off(sinks_start);
+        let local_sinks = self.mod_ctx.drain_sinks_from(sinks_start);
         let local_roots: HashSet<AssignRoot> = self
             .mod_ctx
             .local_roots
@@ -2976,7 +3338,7 @@ impl Checker<'_> {
 
             this.check_module_block_body(body, child);
 
-            let local_sinks = this.mod_ctx.sinks.split_off(sinks_start);
+            let local_sinks = this.mod_ctx.drain_sinks_from(sinks_start);
             let local_roots: HashSet<AssignRoot> = this
                 .mod_ctx
                 .local_roots
@@ -3035,9 +3397,11 @@ impl Checker<'_> {
             self.mod_ctx.seq_locals.insert(path.root.clone());
         }
         val_info.is_seq_local = is_seq_local;
-        let ty_str = self.format_ty(&lty);
-        let detail = self.format_logic_val_detail(&lty, &t);
-        self.record_hover(name.span, format!("logic {}: {ty_str}", name.name), detail);
+        if !self.ide.is_suppressed() {
+            let ty_str = self.format_ty(&lty);
+            let detail = self.format_logic_val_detail(&lty, &t);
+            self.record_hover(name.span, format!("logic {}: {ty_str}", name.name), detail);
+        }
         let meta_val = MetaVal::LogicVal(val_info.clone());
         if ty.is_none() {
             self.record_type_inlay_hint(name.span, &meta_val);
@@ -3297,8 +3661,9 @@ impl Checker<'_> {
             };
             self.require_coverage(&lty, root, tracker, lspan, "undriven_logic");
         }
-        for sid in local_ids {
-            tracker.remove_signal_root(sid);
+        if !local_ids.is_empty() {
+            let id_set: HashSet<u32> = local_ids.into_iter().collect();
+            tracker.remove_signal_roots(&id_set);
         }
         scope.pop_frame();
     }
@@ -3456,9 +3821,14 @@ impl Checker<'_> {
     }
 
     fn is_zero_width_ty(&mut self, ty: &LogicTy) -> bool {
+        if let LogicTy::Bits(w) | LogicTy::Int(w) = ty
+            && let Some(cw) = w.as_i64()
+        {
+            return cw == 0;
+        }
         if let Some(w) = self.compute_bit_width_silent(ty) {
             let zero = self.ctx.int_val(0);
-            self.solver.check_validity(&w.eq(&zero)) == Validity::Valid
+            self.solver.check_int_eq(&w, &zero) == Validity::Valid
         } else {
             false
         }
@@ -3505,13 +3875,16 @@ impl Checker<'_> {
     fn check_module_comb_cycles(
         &mut self,
         decl_id: DeclId,
+        is_top: bool,
         edges: &[ModuleCombEdge],
         root_loop_vars: &HashMap<AssignRoot, Vec<neo_z3::IntExpr>>,
         port_inputs: &[(String, AssignRoot)],
         port_outputs: &[(String, AssignRoot)],
     ) {
         if edges.is_empty() {
-            self.module_comb_feedthroughs.insert(decl_id, Vec::new());
+            if !is_top {
+                self.module_comb_feedthroughs.insert(decl_id, Vec::new());
+            }
             return;
         }
 
@@ -3525,6 +3898,7 @@ impl Checker<'_> {
         type LoopRels = Vec<(bool, bool, bool)>;
         type EdgeRel = Option<LoopRels>;
         let mut adj: Vec<Vec<(usize, EdgeRel)>> = vec![Vec::new(); edges.len()];
+        let mut adj_index: Vec<HashMap<usize, usize>> = vec![HashMap::new(); edges.len()];
 
         for (i, edge) in edges.iter().enumerate() {
             for src in &edge.srcs {
@@ -3532,8 +3906,8 @@ impl Checker<'_> {
                     continue;
                 };
                 for &j in cand_dsts {
-                    if let Some((_, existing_rel)) = adj[i].iter().find(|(v, _)| *v == j) {
-                        match existing_rel {
+                    if let Some(&edge_pos) = adj_index[i].get(&j) {
+                        match &adj[i][edge_pos].1 {
                             None => continue,
                             Some(rels) if rels.iter().all(|&(lt, eq, gt)| lt && eq && gt) => {
                                 continue;
@@ -3605,8 +3979,9 @@ impl Checker<'_> {
                     };
 
                     if overlaps {
-                        if let Some(existing) = adj[i].iter_mut().find(|(v, _)| *v == j) {
+                        if let Some(&edge_pos) = adj_index[i].get(&j) {
                             // Merge relations if multiple `srcs` of edge `i` hit `j`.
+                            let existing = &mut adj[i][edge_pos];
                             existing.1 = match (existing.1.take(), rel) {
                                 (Some(mut r1), Some(r2)) if r1.len() == r2.len() => {
                                     for (a, b) in r1.iter_mut().zip(r2.iter()) {
@@ -3619,6 +3994,8 @@ impl Checker<'_> {
                                 _ => None,
                             };
                         } else {
+                            let edge_pos = adj[i].len();
+                            adj_index[i].insert(j, edge_pos);
                             adj[i].push((j, rel));
                         }
                     }
@@ -3703,7 +4080,7 @@ impl Checker<'_> {
             }
         }
 
-        if found_cycle {
+        if found_cycle || is_top {
             return;
         }
 
@@ -3840,18 +4217,10 @@ impl Checker<'_> {
             return;
         }
         let stamped = self.stamp_path(path);
-        let Some(ref mut state) = self.logic_ctx.active_comb_reads else {
+        let Some(ref mut stack) = self.logic_ctx.active_comb_reads else {
             return;
         };
-        if state.written.covers_path(&stamped, &self.ctx, &self.solver) {
-            return;
-        }
-        if !state.read_before_write.iter().any(|p| {
-            crate::assign::paths_equal(p, &stamped, &self.solver) == Validity::Valid
-                && p.guard == stamped.guard
-        }) {
-            state.read_before_write.push(stamped);
-        }
+        stack.record_read(stamped, &self.ctx, &self.solver);
     }
 
     /// Checks whether writing `path` in an active `comb` block violates read-before-write
@@ -3861,13 +4230,10 @@ impl Checker<'_> {
             return;
         }
         let stamped = self.stamp_path(path);
-        let Some(ref state) = self.logic_ctx.active_comb_reads else {
+        let Some(ref stack) = self.logic_ctx.active_comb_reads else {
             return;
         };
-        let conflict = state
-            .read_before_write
-            .iter()
-            .any(|r| crate::assign::paths_disjoint(r, &stamped, &self.solver) != Validity::Valid);
+        let conflict = stack.has_rbw_conflict(&stamped, &self.solver);
         if conflict {
             self.emit_error(
                 "comb_read_before_write",
@@ -3878,71 +4244,8 @@ impl Checker<'_> {
                 ),
             );
         }
-        if let Some(ref mut state) = self.logic_ctx.active_comb_reads {
-            state.written.insert_unchecked(stamped, &self.solver);
-        }
-    }
-
-    fn merge_comb_read_states(
-        &self,
-        base: CombReadState,
-        branches: Vec<CombReadState>,
-        exhaustive: bool,
-    ) -> CombReadState {
-        let mut merged_reads = base.read_before_write;
-        for br in &branches {
-            for r in &br.read_before_write {
-                if !merged_reads.iter().any(|p| {
-                    crate::assign::paths_equal(p, r, &self.solver) == Validity::Valid
-                        && p.guard == r.guard
-                }) {
-                    merged_reads.push(r.clone());
-                }
-            }
-        }
-        let mut merged_written = base.written;
-        if exhaustive && let Some(first) = branches.first() {
-            for p in first.written.assigned_paths() {
-                if branches
-                    .iter()
-                    .skip(1)
-                    .all(|other| other.written.covers_path(p, &self.ctx, &self.solver))
-                {
-                    merged_written.insert_unchecked(p.clone(), &self.solver);
-                }
-            }
-        }
-        CombReadState {
-            written: merged_written,
-            read_before_write: merged_reads,
-        }
-    }
-
-    /// Merges `CombReadState`s from compile-time (`SymbolicBool`) `if`/`else` branches whose
-    /// written paths already carry mutually-exclusive guards (`b` and `!b`).
-    fn merge_symbolic_comb_read_states(
-        &self,
-        base: CombReadState,
-        branches: Vec<CombReadState>,
-    ) -> CombReadState {
-        let mut merged_reads = base.read_before_write;
-        let mut merged_written = base.written;
-        for br in branches {
-            for r in br.read_before_write {
-                if !merged_reads.iter().any(|p| {
-                    crate::assign::paths_equal(p, &r, &self.solver) == Validity::Valid
-                        && p.guard == r.guard
-                }) {
-                    merged_reads.push(r);
-                }
-            }
-            for w in br.written.assigned_paths() {
-                merged_written.insert_unchecked(w.clone(), &self.solver);
-            }
-        }
-        CombReadState {
-            written: merged_written,
-            read_before_write: merged_reads,
+        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+            stack.record_write(stamped, &self.solver);
         }
     }
 
@@ -4177,152 +4480,16 @@ impl Checker<'_> {
                 else_branch,
                 else_span,
                 span,
-            } => {
-                let if_head_span = Span::new(span.file, span.start, cond.span().end);
-                let (guard_timing, guard_reads, symbolic_bool_cond) =
-                    match self.resolve_if_condition(cond, scope, true) {
-                        crate::expr::ResolvedIfCond::ConstBool(true) => {
-                            return self.check_logic_block_expr(then_branch, scope, mode, ret);
-                        }
-                        crate::expr::ResolvedIfCond::ConstBool(false) => {
-                            return match else_branch {
-                                Some(eb) => self.check_logic_block_expr(eb, scope, mode, ret),
-                                None => AssignTracker::new(),
-                            };
-                        }
-                        crate::expr::ResolvedIfCond::SymbolicBool(b) => (None, None, Some(b)),
-                        crate::expr::ResolvedIfCond::Logic { val, reads } => {
-                            (Some((val.timing, cond.span())), Some(reads), None)
-                        }
-                        crate::expr::ResolvedIfCond::Invalid => (None, None, None),
-                    };
-
-                self.with_guard(guard_timing, guard_reads, |this| {
-                    let base_reads = this.logic_ctx.active_comb_reads.take();
-                    if let Some(ref br) = base_reads {
-                        this.logic_ctx.active_comb_reads = Some(br.clone());
-                    }
-                    let then_assigns = if let Some(ref b) = symbolic_bool_cond {
-                        this.with_path_guard(b.clone(), |this| {
-                            this.check_logic_block_expr(then_branch, scope, mode, ret)
-                        })
-                    } else {
-                        this.check_logic_block_expr(then_branch, scope, mode, ret)
-                    };
-                    let then_reads = this.logic_ctx.active_comb_reads.take();
-
-                    if let Some(else_e) = else_branch {
-                        if let Some(ref br) = base_reads {
-                            this.logic_ctx.active_comb_reads = Some(br.clone());
-                        }
-                        let else_assigns = if let Some(ref b) = symbolic_bool_cond {
-                            this.with_path_guard(b.not(), |this| {
-                                this.check_logic_block_expr(else_e, scope, mode, ret)
-                            })
-                        } else {
-                            this.check_logic_block_expr(else_e, scope, mode, ret)
-                        };
-                        let else_reads = this.logic_ctx.active_comb_reads.take();
-                        if let (Some(base), Some(tr), Some(er)) =
-                            (base_reads, then_reads, else_reads)
-                        {
-                            this.logic_ctx.active_comb_reads = Some(if symbolic_bool_cond.is_some() {
-                                this.merge_symbolic_comb_read_states(base, vec![tr, er])
-                            } else {
-                                this.merge_comb_read_states(base, vec![tr, er], true)
-                            });
-                        }
-                        if symbolic_bool_cond.is_some() {
-                            // Compile-time `if` elaborates away (not a hardware mux): union the
-                            // mutually-exclusive guarded assignments without requiring identical targets.
-                            let mut union = AssignTracker::new();
-                            for p in then_assigns.assigned_paths() {
-                                union.insert_unchecked(p.clone(), &this.solver);
-                            }
-                            for p in else_assigns.assigned_paths() {
-                                union.insert_unchecked(p.clone(), &this.solver);
-                            }
-                            union
-                        } else {
-                            let else_head_span = else_span.unwrap_or_else(|| else_e.span());
-                            this.merge_branch_assignments(
-                                mode,
-                                vec![
-                                    BranchAssigns {
-                                        kind_label: "`if` branch",
-                                        other_noun: "branch",
-                                        span: if_head_span,
-                                        assigns: then_assigns,
-                                    },
-                                    BranchAssigns {
-                                        kind_label: "`else` branch",
-                                        other_noun: "branch",
-                                        span: else_head_span,
-                                        assigns: else_assigns,
-                                    },
-                                ],
-                            )
-                        }
-                    } else {
-                        if let (Some(base), Some(tr)) = (base_reads, then_reads) {
-                            this.logic_ctx.active_comb_reads = Some(if symbolic_bool_cond.is_some() {
-                                this.merge_symbolic_comb_read_states(base, vec![tr])
-                            } else {
-                                this.merge_comb_read_states(base, vec![tr], false)
-                            });
-                        }
-                        if ret.is_some() {
-                            this.emit_error(
-                                "inconsistent_conditional_assignments",
-                                *span,
-                                "`if` returning a value must include an `else` branch.",
-                            );
-                        } else if symbolic_bool_cond.is_none()
-                            && (mode == LogicMode::Comb || then_assigns.assigned_paths().iter()
-                                .any(|p| this.mod_ctx.seq_locals.contains(&p.root)))
-                            && then_assigns.has_any_satisfiable(&this.solver)
-                        {
-                            // Q5: hardware `if` in `comb` requires `else` when `then` makes any assignment.
-                            let mut names: Vec<String> = Vec::new();
-                            let mut related_spans: Vec<(Span, String)> = Vec::new();
-                            let mut seen_related = HashSet::new();
-                            for p in then_assigns.assigned_paths() {
-                                let satisfiable = p.guard.as_ref().is_none_or(|g| {
-                                    this.solver.check_validity(&g.not()) != Validity::Valid
-                                });
-                                if satisfiable && (mode == LogicMode::Comb || this.mod_ctx.seq_locals.contains(&p.root)) {
-                                    let name = p.display_name();
-                                    if !names.contains(&name) {
-                                        names.push(name.clone());
-                                    }
-                                    if let Some(assign_span) = p.span
-                                        && seen_related.insert(assign_span)
-                                    {
-                                        related_spans.push((assign_span, name));
-                                    }
-                                }
-                            }
-                            let formatted = format_backtick_list(&names);
-                            let mut diag = Diagnostic::error(
-                                "inconsistent_conditional_assignments",
-                                if_head_span,
-                                format!(
-                                    "`if` inside `{}` assigns {formatted} without an `else` branch (would infer a latch).", if mode == LogicMode::Comb {"comb"} else {"seq"}
-                                ),
-                            );
-                            for (assign_span, name) in related_spans {
-                                diag = diag.with_related(
-                                    assign_span,
-                                    format!("`{name}` is assigned here"),
-                                );
-                            }
-                            this.diagnostics.push(diag);
-                        }
-                        // In `seq` (or compile-time `if`), partial/missing `else` is allowed.
-                        then_assigns
-                    }
-                })
-            }
+            } => self.check_logic_if_chain(
+                cond,
+                then_branch,
+                else_branch.as_deref(),
+                *else_span,
+                *span,
+                scope,
+                mode,
+                ret,
+            ),
 
             Expr::Case {
                 scrutinee,
@@ -4341,13 +4508,17 @@ impl Checker<'_> {
 
                 let mut case_state = CaseCheckState::default();
                 let branch_groups = self.with_guard(guard_timing, guard_reads, |this| {
-                    let base_reads = this.logic_ctx.active_comb_reads.take();
-                    let mut branch_reads: Vec<CombReadState> = Vec::with_capacity(arms.len());
+                    let has_comb = this.logic_ctx.active_comb_reads.is_some();
+                    let mut branch_reads: Vec<CombReadState> = if has_comb {
+                        Vec::with_capacity(arms.len())
+                    } else {
+                        Vec::new()
+                    };
                     let mut groups = Vec::with_capacity(arms.len());
 
                     for (arm_idx, arm) in arms.iter().enumerate() {
-                        if let Some(ref br) = base_reads {
-                            this.logic_ctx.active_comb_reads = Some(br.clone());
+                        if let Some(ref mut stack) = this.logic_ctx.active_comb_reads {
+                            stack.push_layer();
                         }
                         let pat_guard = this.check_case_arm_pattern(
                             arm_idx,
@@ -4366,15 +4537,14 @@ impl Checker<'_> {
                             span: arm.pattern.span(),
                             assigns: arm_assigns,
                         });
-                        if let Some(ar) = this.logic_ctx.active_comb_reads.take() {
-                            branch_reads.push(ar);
+                        if let Some(ref mut stack) = this.logic_ctx.active_comb_reads {
+                            branch_reads.push(stack.pop_layer());
                         }
                     }
 
-                    if let Some(base) = base_reads {
+                    if let Some(ref mut stack) = this.logic_ctx.active_comb_reads {
                         let exhaustive = !branch_reads.is_empty();
-                        this.logic_ctx.active_comb_reads =
-                            Some(this.merge_comb_read_states(base, branch_reads, exhaustive));
+                        stack.merge_branches(branch_reads, exhaustive, &this.ctx, &this.solver);
                     }
                     groups
                 });
@@ -4403,13 +4573,17 @@ impl Checker<'_> {
                     Some((scrutinee_val.timing.clone(), scrutinee.span())),
                     Some(scr_reads),
                     |this| {
-                        let base_reads = this.logic_ctx.active_comb_reads.take();
-                        let mut branch_reads: Vec<CombReadState> = Vec::with_capacity(arms.len());
+                        let has_comb = this.logic_ctx.active_comb_reads.is_some();
+                        let mut branch_reads: Vec<CombReadState> = if has_comb {
+                            Vec::with_capacity(arms.len())
+                        } else {
+                            Vec::new()
+                        };
                         let mut groups = Vec::with_capacity(arms.len());
 
                         for arm in arms {
-                            if let Some(ref br) = base_reads {
-                                this.logic_ctx.active_comb_reads = Some(br.clone());
+                            if let Some(ref mut stack) = this.logic_ctx.active_comb_reads {
+                                stack.push_layer();
                             }
                             let arm_scope = this.bind_match_pattern(
                                 &arm.pattern,
@@ -4431,15 +4605,19 @@ impl Checker<'_> {
                                 span: arm.pattern.span(),
                                 assigns: arm_assigns,
                             });
-                            if let Some(ar) = this.logic_ctx.active_comb_reads.take() {
-                                branch_reads.push(ar);
+                            if let Some(ref mut stack) = this.logic_ctx.active_comb_reads {
+                                branch_reads.push(stack.pop_layer());
                             }
                         }
 
-                        if let Some(base) = base_reads {
+                        if let Some(ref mut stack) = this.logic_ctx.active_comb_reads {
                             let exhaustive = !branch_reads.is_empty();
-                            this.logic_ctx.active_comb_reads =
-                                Some(this.merge_comb_read_states(base, branch_reads, exhaustive));
+                            stack.merge_branches(
+                                branch_reads,
+                                exhaustive,
+                                &this.ctx,
+                                &this.solver,
+                            );
                         }
                         groups
                     },
@@ -4858,13 +5036,11 @@ impl Checker<'_> {
             self.require_coverage(&lty, root, &block_tracker, lspan, "undriven_logic");
         }
 
-        for sid in local_ids {
-            block_tracker.remove_signal_root(sid);
+        if !local_ids.is_empty() {
+            let id_set: HashSet<u32> = local_ids.into_iter().collect();
+            block_tracker.remove_signal_roots(&id_set);
             if let Some(ref mut reads) = self.logic_ctx.active_comb_reads {
-                reads.written.remove_signal_root(sid);
-                reads
-                    .read_before_write
-                    .retain(|p| !matches!(p.root, AssignRoot::Signal { id, .. } if id == sid));
+                reads.remove_signal_roots(&id_set);
             }
         }
         block_tracker
@@ -4884,7 +5060,7 @@ impl Checker<'_> {
                 .logic_ctx
                 .active_comb_reads
                 .as_ref()
-                .map_or(0, |s| s.read_before_write.len());
+                .map_or(0, |s| s.top().read_before_write.len());
             let assigns = this.with_expr_depth(body.span, |this| {
                 this.check_logic_block(body, child, mode, None)
             });
@@ -4892,7 +5068,7 @@ impl Checker<'_> {
                 .logic_ctx
                 .active_comb_reads
                 .as_ref()
-                .map(|s| s.read_before_write[rbw_start_len..].to_vec())
+                .map(|s| s.top().read_before_write[rbw_start_len..].to_vec())
                 .unwrap_or_default();
             (assigns, loop_rbw)
         }) else {
@@ -5109,30 +5285,32 @@ impl Checker<'_> {
                 for branch in &branches {
                     for p in branch.assigns.assigned_paths() {
                         union.insert_unchecked(p.clone(), &self.solver);
-                        let temporary = self.mod_ctx.seq_locals.contains(&p.root);
-                        // A register may hold for a cycle. Branches which do write it
-                        // must agree on which parts this statement drives.
-                        if let Some(other) = branches.iter().find(|other| {
-                            (temporary || other.assigns.has_any_for_root(&p.root, &self.solver))
-                                && !self.branch_covers(&other.assigns, p)
-                        }) {
-                            let message = if temporary {
-                                format!(
-                                    "Sequential temporary `{}` needs an explicit value on every path.",
-                                    p.display_name()
-                                )
-                            } else {
-                                format!(
-                                    "This branch updates only part of a register. Also assign `{}` or hold the entire register.",
-                                    p.display_name()
-                                )
-                            };
-                            self.emit_error(
-                                "inconsistent_conditional_assignments",
-                                other.span,
-                                message,
-                            );
-                        }
+                    }
+                }
+                for p in union.assigned_paths() {
+                    let temporary = self.mod_ctx.seq_locals.contains(&p.root);
+                    // A register may hold for a cycle. Branches which do write it
+                    // must agree on which parts this statement drives.
+                    if let Some(other) = branches.iter().find(|other| {
+                        (temporary || other.assigns.has_any_for_root(&p.root, &self.solver))
+                            && !self.branch_covers(&other.assigns, p)
+                    }) {
+                        let message = if temporary {
+                            format!(
+                                "Sequential temporary `{}` needs an explicit value on every path.",
+                                p.display_name()
+                            )
+                        } else {
+                            format!(
+                                "This branch updates only part of a register. Also assign `{}` or hold the entire register.",
+                                p.display_name()
+                            )
+                        };
+                        self.emit_error(
+                            "inconsistent_conditional_assignments",
+                            other.span,
+                            message,
+                        );
                     }
                 }
                 union
@@ -5294,6 +5472,438 @@ impl Checker<'_> {
         }
         clk
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_logic_if_chain(
+        &mut self,
+        cond_expr: &Expr,
+        then_expr: &Expr,
+        else_expr: Option<&Expr>,
+        else_span: Option<Span>,
+        span: Span,
+        scope: &Scope,
+        mode: LogicMode,
+        ret: Option<&LogicValInfo>,
+    ) -> AssignTracker {
+        let has_comb = self.logic_ctx.active_comb_reads.is_some();
+        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+            stack.push_layer();
+        }
+        let mut pushed_timings = 0usize;
+        let mut pushed_reads = 0usize;
+        let mut seen_concrete_guard_reads: HashSet<(AssignRoot, Vec<ConcreteStep>)> =
+            HashSet::new();
+        let mut hw_branches: Vec<BranchAssigns> = Vec::new();
+        let mut hw_branch_reads: Vec<CombReadState> = Vec::new();
+
+        let mut cur_cond = cond_expr;
+        let mut cur_then = then_expr;
+        let mut cur_else = else_expr;
+        let mut cur_else_span = else_span;
+        let mut cur_span = span;
+        let mut prev_else_head_span = span;
+        let mut last_if_head_span = span;
+        let mut last_arm_full_span = span;
+        let mut early_result: Option<AssignTracker> = None;
+        let mut has_final_else = false;
+
+        loop {
+            let if_head_span = Span::new(cur_span.file, cur_span.start, cur_cond.span().end);
+            let resolved_cond = self.resolve_if_condition(cur_cond, scope, true);
+
+            let (guard_timing, guard_reads) = match resolved_cond {
+                crate::expr::ResolvedIfCond::ConstBool(true) => {
+                    if hw_branches.is_empty() {
+                        let assigns = self.check_logic_block_expr(cur_then, scope, mode, ret);
+                        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                            let cond_layer = stack.pop_layer();
+                            stack.merge_symbolic_branches(vec![cond_layer], &self.solver);
+                        }
+                        early_result = Some(assigns);
+                        break;
+                    }
+                    if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                        stack.push_layer();
+                    }
+                    let assigns = self.check_logic_block_expr(cur_then, scope, mode, ret);
+                    if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                        hw_branch_reads.push(stack.pop_layer());
+                    }
+                    hw_branches.push(BranchAssigns {
+                        kind_label: "`else` branch",
+                        other_noun: "branch",
+                        span: prev_else_head_span,
+                        assigns,
+                    });
+                    has_final_else = true;
+                    break;
+                }
+                crate::expr::ResolvedIfCond::ConstBool(false) => {
+                    if let Some(eb) = cur_else {
+                        let next_else_head = cur_else_span.unwrap_or_else(|| eb.span());
+                        if let Expr::If {
+                            cond,
+                            then_branch,
+                            else_branch,
+                            else_span: next_es,
+                            span: next_span,
+                        } = eb
+                        {
+                            prev_else_head_span = next_else_head;
+                            cur_cond = cond;
+                            cur_then = then_branch;
+                            cur_else = else_branch.as_deref();
+                            cur_else_span = *next_es;
+                            cur_span = *next_span;
+                            continue;
+                        }
+                        if hw_branches.is_empty() {
+                            let assigns = self.check_logic_block_expr(eb, scope, mode, ret);
+                            if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                                let cond_layer = stack.pop_layer();
+                                stack.merge_symbolic_branches(vec![cond_layer], &self.solver);
+                            }
+                            early_result = Some(assigns);
+                            break;
+                        }
+                        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                            stack.push_layer();
+                        }
+                        let assigns = self.check_logic_block_expr(eb, scope, mode, ret);
+                        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                            hw_branch_reads.push(stack.pop_layer());
+                        }
+                        hw_branches.push(BranchAssigns {
+                            kind_label: "`else` branch",
+                            other_noun: "branch",
+                            span: next_else_head,
+                            assigns,
+                        });
+                        has_final_else = true;
+                        break;
+                    }
+                    if hw_branches.is_empty() {
+                        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                            let cond_layer = stack.pop_layer();
+                            stack.merge_symbolic_branches(vec![cond_layer], &self.solver);
+                        }
+                        early_result = Some(AssignTracker::new());
+                        break;
+                    }
+                    if has_comb {
+                        hw_branch_reads.push(CombReadState::default());
+                    }
+                    hw_branches.push(BranchAssigns {
+                        kind_label: "`else` branch",
+                        other_noun: "branch",
+                        span: prev_else_head_span,
+                        assigns: AssignTracker::new(),
+                    });
+                    has_final_else = true;
+                    break;
+                }
+                crate::expr::ResolvedIfCond::SymbolicBool(b) => {
+                    let (assigns, sym_reads) = self.check_symbolic_logic_if(
+                        &b, cur_then, cur_else, cur_span, scope, mode, ret,
+                    );
+                    if hw_branches.is_empty() {
+                        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                            let cond_layer = stack.pop_layer();
+                            stack.merge_symbolic_branches(vec![cond_layer], &self.solver);
+                            stack.merge_symbolic_branches(sym_reads, &self.solver);
+                        }
+                        early_result = Some(assigns);
+                        break;
+                    }
+                    if has_comb {
+                        let mut combined = CombReadState::default();
+                        for br in sym_reads {
+                            for r in br.read_before_write {
+                                combined.push_rbw_dedup(r, &self.solver);
+                            }
+                            for w in br.written.assigned_paths() {
+                                combined.written.insert_unchecked(w.clone(), &self.solver);
+                            }
+                        }
+                        hw_branch_reads.push(combined);
+                    }
+                    hw_branches.push(BranchAssigns {
+                        kind_label: "`else` branch",
+                        other_noun: "branch",
+                        span: prev_else_head_span,
+                        assigns,
+                    });
+                    has_final_else = true;
+                    break;
+                }
+                crate::expr::ResolvedIfCond::Logic { val, reads } => {
+                    (Some((val.timing, cur_cond.span())), Some(reads))
+                }
+                crate::expr::ResolvedIfCond::Invalid => (None, None),
+            };
+
+            if let Some(t) = guard_timing {
+                self.logic_ctx.active_guard_timings.push(t);
+                pushed_timings += 1;
+            }
+            if let Some(reads) = guard_reads
+                && let Some(filtered) = dedup_guard_reads(reads, &mut seen_concrete_guard_reads)
+            {
+                self.logic_ctx.active_guard_reads.push(filtered);
+                pushed_reads += 1;
+            }
+
+            if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                stack.push_layer();
+            }
+            let then_assigns = self.check_logic_block_expr(cur_then, scope, mode, ret);
+            if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                hw_branch_reads.push(stack.pop_layer());
+            }
+            hw_branches.push(BranchAssigns {
+                kind_label: "`if` branch",
+                other_noun: "branch",
+                span: if_head_span,
+                assigns: then_assigns,
+            });
+
+            if let Some(else_e) = cur_else {
+                let next_else_head = cur_else_span.unwrap_or_else(|| else_e.span());
+                if let Expr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                    else_span: next_es,
+                    span: next_span,
+                } = else_e
+                {
+                    prev_else_head_span = next_else_head;
+                    cur_cond = cond;
+                    cur_then = then_branch;
+                    cur_else = else_branch.as_deref();
+                    cur_else_span = *next_es;
+                    cur_span = *next_span;
+                    continue;
+                }
+                if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                    stack.push_layer();
+                }
+                let else_assigns = self.check_logic_block_expr(else_e, scope, mode, ret);
+                if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                    hw_branch_reads.push(stack.pop_layer());
+                }
+                hw_branches.push(BranchAssigns {
+                    kind_label: "`else` branch",
+                    other_noun: "branch",
+                    span: next_else_head,
+                    assigns: else_assigns,
+                });
+                has_final_else = true;
+                break;
+            } else {
+                last_if_head_span = if_head_span;
+                last_arm_full_span = cur_span;
+                has_final_else = false;
+                break;
+            }
+        }
+
+        let new_read_len = self.logic_ctx.active_guard_reads.len() - pushed_reads;
+        self.logic_ctx.active_guard_reads.truncate(new_read_len);
+        let new_timing_len = self.logic_ctx.active_guard_timings.len() - pushed_timings;
+        self.logic_ctx
+            .active_guard_timings
+            .truncate(new_timing_len);
+
+        if let Some(res) = early_result {
+            return res;
+        }
+
+        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+            let cond_layer = stack.pop_layer();
+            stack.merge_symbolic_branches(vec![cond_layer], &self.solver);
+            stack.merge_branches(hw_branch_reads, has_final_else, &self.ctx, &self.solver);
+        }
+
+        if has_final_else {
+            self.merge_branch_assignments(mode, hw_branches)
+        } else {
+            if let Some(last) = hw_branches.last() {
+                self.emit_missing_else_error(
+                    last_if_head_span,
+                    last_arm_full_span,
+                    &last.assigns,
+                    mode,
+                    ret,
+                );
+            }
+            if hw_branches.len() == 1 {
+                hw_branches.pop().unwrap().assigns
+            } else {
+                self.merge_branch_assignments(mode, hw_branches)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_symbolic_logic_if(
+        &mut self,
+        b: &neo_z3::BoolExpr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        span: Span,
+        scope: &Scope,
+        mode: LogicMode,
+        ret: Option<&LogicValInfo>,
+    ) -> (AssignTracker, Vec<CombReadState>) {
+        let mut sym_reads = Vec::with_capacity(2);
+        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+            stack.push_layer();
+        }
+        let then_assigns = self.with_path_guard(b.clone(), |this| {
+            this.check_logic_block_expr(then_branch, scope, mode, ret)
+        });
+        if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+            sym_reads.push(stack.pop_layer());
+        }
+        if let Some(else_e) = else_branch {
+            if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                stack.push_layer();
+            }
+            let else_assigns = self.with_path_guard(b.not(), |this| {
+                this.check_logic_block_expr(else_e, scope, mode, ret)
+            });
+            if let Some(ref mut stack) = self.logic_ctx.active_comb_reads {
+                sym_reads.push(stack.pop_layer());
+            }
+            let mut union = AssignTracker::new();
+            for p in then_assigns.assigned_paths() {
+                union.insert_unchecked(p.clone(), &self.solver);
+            }
+            for p in else_assigns.assigned_paths() {
+                union.insert_unchecked(p.clone(), &self.solver);
+            }
+            (union, sym_reads)
+        } else {
+            if ret.is_some() {
+                self.emit_error(
+                    "inconsistent_conditional_assignments",
+                    span,
+                    "`if` returning a value must include an `else` branch.",
+                );
+            }
+            (then_assigns, sym_reads)
+        }
+    }
+
+    fn emit_missing_else_error(
+        &mut self,
+        if_head_span: Span,
+        full_span: Span,
+        then_assigns: &AssignTracker,
+        mode: LogicMode,
+        ret: Option<&LogicValInfo>,
+    ) {
+        if ret.is_some() {
+            self.emit_error(
+                "inconsistent_conditional_assignments",
+                full_span,
+                "`if` returning a value must include an `else` branch.",
+            );
+        } else if (mode == LogicMode::Comb
+            || then_assigns
+                .assigned_paths()
+                .iter()
+                .any(|p| self.mod_ctx.seq_locals.contains(&p.root)))
+            && then_assigns.has_any_satisfiable(&self.solver)
+        {
+            // Q5: hardware `if` in `comb` requires `else` when `then` makes any assignment.
+            let mut names: Vec<String> = Vec::new();
+            let mut related_spans: Vec<(Span, String)> = Vec::new();
+            let mut seen_related = HashSet::new();
+            for p in then_assigns.assigned_paths() {
+                let satisfiable = p
+                    .guard
+                    .as_ref()
+                    .is_none_or(|g| self.solver.check_validity(&g.not()) != Validity::Valid);
+                if satisfiable
+                    && (mode == LogicMode::Comb || self.mod_ctx.seq_locals.contains(&p.root))
+                {
+                    let name = p.display_name();
+                    if !names.contains(&name) {
+                        names.push(name.clone());
+                    }
+                    if let Some(assign_span) = p.span
+                        && seen_related.insert(assign_span)
+                    {
+                        related_spans.push((assign_span, name));
+                    }
+                }
+            }
+            let formatted = format_backtick_list(&names);
+            let mut diag = Diagnostic::error(
+                "inconsistent_conditional_assignments",
+                if_head_span,
+                format!(
+                    "`if` inside `{}` assigns {formatted} without an `else` branch (would infer a latch).",
+                    if mode == LogicMode::Comb { "comb" } else { "seq" }
+                ),
+            );
+            for (assign_span, name) in related_spans {
+                diag = diag.with_related(assign_span, format!("`{name}` is assigned here"));
+            }
+            self.diagnostics.push(diag);
+        }
+    }
+}
+
+fn collect_arg_clock_sigs(args: &[TypeArg]) -> Vec<(u32, Option<u32>, neo_z3::BoolExpr)> {
+    let mut out = Vec::new();
+    for arg in args {
+        match arg {
+            TypeArg::Clock(ClockDomain::Clock {
+                id,
+                reset_source,
+                has_reset,
+                ..
+            }) => {
+                out.push((*id, *reset_source, has_reset.clone()));
+            }
+            TypeArg::Timing(t) => {
+                if let Some(ClockDomain::Clock {
+                    id,
+                    reset_source,
+                    has_reset,
+                    ..
+                }) = t.clock_domain()
+                {
+                    out.push((*id, *reset_source, has_reset.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn dedup_guard_reads(
+    reads: Vec<AssignPath>,
+    seen_concrete: &mut HashSet<(AssignRoot, Vec<ConcreteStep>)>,
+) -> Option<Vec<AssignPath>> {
+    let mut filtered = Vec::with_capacity(reads.len());
+    for p in reads {
+        if p.bound_vars.is_empty()
+            && p.guard.is_none()
+            && let Some(csteps) = path_to_concrete_steps(&p.steps)
+        {
+            if seen_concrete.insert((p.root.clone(), csteps)) {
+                filtered.push(p);
+            }
+        } else {
+            filtered.push(p);
+        }
+    }
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 fn rename_fresh_timing_clock(timing: &mut TimingVal, fresh_names: &HashMap<u32, String>) {
@@ -5733,10 +6343,29 @@ fn collect_referenced_params(
             else_branch,
             ..
         } => {
-            collect_referenced_params(cond, params, shadowed, found, multiple);
-            collect_referenced_params(then_branch, params, shadowed, found, multiple);
-            if let Some(e) = else_branch {
-                collect_referenced_params(e, params, shadowed, found, multiple);
+            let mut cur_cond = cond.as_ref();
+            let mut cur_then = then_branch.as_ref();
+            let mut cur_else = else_branch.as_deref();
+            loop {
+                collect_referenced_params(cur_cond, params, shadowed, found, multiple);
+                collect_referenced_params(cur_then, params, shadowed, found, multiple);
+                let Some(e) = cur_else else {
+                    break;
+                };
+                if let Expr::If {
+                    cond: next_c,
+                    then_branch: next_t,
+                    else_branch: next_e,
+                    ..
+                } = e
+                {
+                    cur_cond = next_c;
+                    cur_then = next_t;
+                    cur_else = next_e.as_deref();
+                } else {
+                    collect_referenced_params(e, params, shadowed, found, multiple);
+                    break;
+                }
             }
         }
         Expr::Case {

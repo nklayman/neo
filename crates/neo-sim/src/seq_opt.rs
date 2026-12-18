@@ -1710,32 +1710,44 @@ fn expr_reads_any_in(expr: &Expr, sigs: &HashSet<FlatSigId>) -> bool {
     if sigs.is_empty() {
         return false;
     }
-    match expr {
-        Expr::Const(_) => false,
-        Expr::Signal { id, .. } => sigs.contains(&FlatSigId(id.0)),
-        Expr::Unary { operand, .. }
-        | Expr::Slice { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => expr_reads_any_in(operand, sigs),
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_reads_any_in(lhs, sigs) || expr_reads_any_in(rhs, sigs)
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Const(_) => {}
+            Expr::Signal { id, .. } => {
+                if sigs.contains(&FlatSigId(id.0)) {
+                    return true;
+                }
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Expr::Concat { parts, .. } => stack.extend(parts.iter().rev()),
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(else_val);
+                stack.push(then_val);
+                stack.push(cond);
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.extend(elements.iter().rev());
+                stack.push(index);
+            }
         }
-        Expr::Concat { parts, .. } => parts.iter().any(|p| expr_reads_any_in(p, sigs)),
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => {
-            expr_reads_any_in(cond, sigs)
-                || expr_reads_any_in(then_val, sigs)
-                || expr_reads_any_in(else_val, sigs)
-        }
-        Expr::Select {
-            index, elements, ..
-        } => expr_reads_any_in(index, sigs) || elements.iter().any(|e| expr_reads_any_in(e, sigs)),
     }
+    false
 }
 
 fn or_term_inv_reads_any(term: &OrMaskTerm, written: &HashSet<FlatSigId>) -> bool {

@@ -380,7 +380,7 @@ impl TimingVal {
                 },
             ) => {
                 if t1 == t2 && ClockDomain::in_same_aligned_family(c1, c2) {
-                    solver.check_validity(&o1.eq(o2))
+                    solver.check_int_eq(o1, o2)
                 } else {
                     Validity::Invalid
                 }
@@ -443,7 +443,7 @@ impl TimingVal {
                             };
                         }
                         if t1 == t2 {
-                            match solver.check_validity(&o1.eq(o2)) {
+                            match solver.check_int_eq(o1, o2) {
                                 Validity::Valid => TimingAssign::Ok,
                                 Validity::Invalid => TimingAssign::TimingMismatch,
                                 Validity::Unknown => TimingAssign::Unknown,
@@ -495,7 +495,7 @@ impl TimingVal {
                         if t1 != t2 {
                             return TimingJoin::Mismatch;
                         }
-                        return match solver.check_validity(&o1.eq(o2)) {
+                        return match solver.check_int_eq(o1, o2) {
                             Validity::Valid => {
                                 let root = ClockDomain::merge(ca.family_root(), cb.family_root())
                                     .unwrap_or_else(|| ca.family_root().clone());
@@ -542,7 +542,7 @@ impl TimingVal {
                         if t1 != t2 {
                             return TimingJoin::Mismatch;
                         }
-                        match solver.check_validity(&o1.eq(o2)) {
+                        match solver.check_int_eq(o1, o2) {
                             Validity::Valid => TimingJoin::Joined(Self::SingleCycle {
                                 trigger: *t1,
                                 offset: o1.clone(),

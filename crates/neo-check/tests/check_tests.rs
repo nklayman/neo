@@ -8534,3 +8534,155 @@ module CombRam(wr_clk: Clock, rd_clk: Clock) {
         );
     }
 }
+
+#[test]
+fn explicit_512_element_array_coverage_conflict_and_missing() {
+    use std::fmt::Write;
+
+    let build_src = |replace_last_with_510: bool| {
+        let mut s = String::from(
+            "@top module Arr512(clk: Clock) { input x: Array(Int(8), 512); output y: Array(Int(8), 512); } {\n  assign {\n",
+        );
+        for i in 0..511 {
+            let _ = writeln!(s, "    y[{i}] = x[{i}];");
+        }
+        if replace_last_with_510 {
+            s.push_str("    y[510] = x[511];\n");
+        } else {
+            s.push_str("    y[511] = x[511];\n");
+        }
+        s.push_str("  }\n}\n");
+        s
+    };
+
+    let ok_checked = check_single(&build_src(false));
+    assert!(
+        !ok_checked.has_errors(),
+        "expected full 512-element assignment to succeed: {:?}",
+        ok_checked.diagnostics
+    );
+
+    let bad_checked = check_single(&build_src(true));
+    let codes = error_codes(&bad_checked);
+    assert!(codes.contains(&"incomplete_assignment"), "{codes:?}");
+    assert!(codes.contains(&"multi_assignment"), "{codes:?}");
+}
+
+#[test]
+fn long_300_else_if_chain_and_512_case_seq_check() {
+    use std::fmt::Write;
+
+    // 300-branch `else if` in expression, `comb`, and `seq` positions.
+    let mut else_if_src = String::from(
+        "@top module ElseIf300(clk: Clock(reset: sync)) {\n  input sel(Dynamic(clk)): Int(10);\n  output y_expr(Dynamic(clk)): Int(10);\n  output y_comb(Dynamic(clk)): Int(10);\n  output y_seq(Dynamic(clk)): Int(10);\n} {\n  let t = Dynamic(clk);\n  reg r(t): Int(10) = 0;\n  assign y_expr = ",
+    );
+    for i in 0..300 {
+        let _ = write!(else_if_src, "if sel == {i}#10 {{ {}#10 }} else ", (i * 3 + 1) & 1023);
+    }
+    else_if_src.push_str("{ 1023#10 };\n  comb {\n    ");
+    for i in 0..300 {
+        let _ = write!(else_if_src, "if sel == {i}#10 {{ y_comb = {}#10; }} else ", (i + 7) & 1023);
+    }
+    else_if_src.push_str("{ y_comb = 555#10; };\n  }\n  seq clk {\n    ");
+    for i in 0..300 {
+        let _ = write!(else_if_src, "if sel == {i}#10 {{ r = {}#10; }} else ", (i + 11) & 1023);
+    }
+    else_if_src.push_str("{ r = 777#10; };\n  }\n  assign y_seq = r;\n}\n");
+
+    let checked = check_single(&else_if_src);
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+
+    // 512-arm `case` in `seq` updating 16 partial-slice registers, and catching one missing slice.
+    let build_case = |omit_partial_in_arm257: bool| {
+        let mut s = String::from(
+            "@top module SeqCase512(clk: Clock(reset: sync)) {\n  input op(Dynamic(clk)): Int(9);\n  input v(Dynamic(clk)): Bits(16);\n  output o(Dynamic(clk)): Bits(16);\n} {\n  let t = Dynamic(clk);\n",
+        );
+        for r in 0..16 {
+            let _ = writeln!(s, "  reg r{r}(t): Bits(16) = 0;");
+        }
+        s.push_str("  seq clk {\n    case op {\n");
+        for arm in 0..511 {
+            let _ = write!(s, "      {arm}#9 => {{\n");
+            for r in 0..16 {
+                if omit_partial_in_arm257 && arm == 257 && r == 3 {
+                    s.push_str(&format!("        r{r}{{7:0}} = v{{7:0}};\n"));
+                } else {
+                    let _ = writeln!(s, "        r{r} = v;");
+                }
+            }
+            s.push_str("      },\n");
+        }
+        s.push_str("      _ => {\n");
+        for r in 0..16 {
+            let _ = writeln!(s, "        r{r} = 0#16;");
+        }
+        s.push_str("      },\n    };\n  }\n  assign o = r0 ^ r15;\n}\n");
+        s
+    };
+
+    let ok_case = check_single(&build_case(false));
+    assert!(!ok_case.has_errors(), "{:?}", ok_case.diagnostics);
+
+    let bad_case = check_single(&build_case(true));
+    let codes = error_codes(&bad_case);
+    assert!(
+        codes.contains(&"inconsistent_conditional_assignments"),
+        "{codes:?}"
+    );
+}
+
+#[test]
+fn repeated_module_and_clock_output_instantiation_checks() {
+    use std::fmt::Write;
+
+    let mut src = String::from(
+        r#"
+module Leaf(clk: Clock) where clk.hasReset {
+  input x(Dynamic(clk)): Int(8);
+  output y(Dynamic(clk)): Int(8);
+} {
+  reg q(Dynamic(clk)): Int(8) = 0;
+  seq clk { q = x; }
+  assign y = q;
+}
+
+module ClkGen(clk: Clock) {
+  output out_clk: Clock = clk.divide(2);
+  output q(Dynamic(out_clk)): Int(8);
+} {
+  reg r(Dynamic(out_clk)): Int(8) noreset;
+  seq out_clk { r = r + 1#8; }
+  assign q = r;
+}
+
+@top module Top(clk: Clock(reset: sync), clk_no_rst: Clock) {
+  input a(Dynamic(clk)): Int(8);
+  input a_nr(Dynamic(clk_no_rst)): Int(8);
+  output sum_out(Dynamic(clk)): Int(8);
+  output synced_y(Dynamic(clk_no_rst)): Int(8);
+  output c0_q(Dynamic(clk)): Int(8);
+} {
+  logic chains(Dynamic(clk)): Array(Int(8), 65);
+  assign chains[0] = a;
+"#,
+    );
+    for i in 0..64 {
+        let _ = writeln!(src, "  mod u{i} = Leaf(clk);");
+        let _ = writeln!(src, "  assign u{i}.x = chains[{i}];");
+        let _ = writeln!(src, "  assign chains[{}] = u{i}.y;", i + 1);
+    }
+    src.push_str(
+        r#"
+  mod cg0 = ClkGen(clk);
+  mod cg1 = ClkGen(clk);
+  mod synced = Leaf(clk_no_rst.withResetFrom(clk));
+  assign synced.x = a_nr;
+  assign synced_y = synced.y;
+  assign sum_out = chains[64] + cg0.q + cg1.q;
+  assign c0_q = cg0.q;
+}
+"#,
+    );
+    let checked = check_single(&src);
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+}

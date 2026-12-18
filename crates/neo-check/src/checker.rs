@@ -13,8 +13,8 @@ use crate::hir::{CheckedHir, DeclOrigin, HirEnumLayout, HirResolution};
 use crate::scope::Scope;
 use crate::timing::{ClockDomain, ClockFamilyInfo, ClockRelation, TimingVal};
 use crate::types::{
-    AssignPath, DeclEntry, DeclId, DeclKind, DeclStore, LogicTy, MetaVal, TypeArg,
-    TypeWidthResolver,
+    AssignPath, DeclEntry, DeclId, DeclKind, DeclStore, InterfaceInstInfo, LogicTy, MetaVal,
+    PortInfo, TypeArg, TypeWidthResolver,
 };
 
 /// Configuration options for symbolic checking.
@@ -159,8 +159,18 @@ impl CheckedProgram {
 }
 
 type InstCacheKey = (DeclId, Vec<TypeArg>);
+type ModuleInstCacheKey = (DeclId, Vec<TypeArg>, Vec<(u32, Option<u32>, BoolExpr)>);
 type CachedStructField = (String, LogicTy, Span);
 type CachedUnionVariant = (String, Option<LogicTy>, Span);
+
+#[derive(Clone)]
+pub(crate) struct CachedModuleInst {
+    pub(crate) ports: HashMap<String, PortInfo>,
+    pub(crate) port_order: Vec<String>,
+    pub(crate) interfaces: HashMap<String, InterfaceInstInfo>,
+    pub(crate) interface_order: Vec<String>,
+    pub(crate) comb_feedthroughs: Vec<(String, String)>,
+}
 
 /// Central stateful checker driving symbolic validation across a loaded program.
 pub(crate) struct Checker<'a> {
@@ -191,6 +201,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) loop_domains: HashMap<IntExpr, (BoolExpr, IntExpr)>,
     pub(crate) struct_fields_cache: HashMap<InstCacheKey, Vec<CachedStructField>>,
     pub(crate) union_variants_cache: HashMap<InstCacheKey, Vec<CachedUnionVariant>>,
+    pub(crate) module_inst_cache: HashMap<ModuleInstCacheKey, CachedModuleInst>,
 }
 
 impl<'a> Checker<'a> {
@@ -226,6 +237,7 @@ impl<'a> Checker<'a> {
             loop_domains: HashMap::new(),
             struct_fields_cache: HashMap::new(),
             union_variants_cache: HashMap::new(),
+            module_inst_cache: HashMap::new(),
         }
     }
 

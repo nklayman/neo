@@ -2180,15 +2180,22 @@ impl Parser {
 /// Returns true when an `if` expression ends with a `{ ... }` block (including `else if` chains),
 /// allowing an optional trailing semicolon in statement position.
 fn is_block_ended_if(expr: &Expr) -> bool {
-    match expr {
-        Expr::If {
-            then_branch,
-            else_branch,
-            ..
-        } => match else_branch {
-            Some(eb) => matches!(eb.as_ref(), Expr::Block(_)) || is_block_ended_if(eb),
-            None => matches!(then_branch.as_ref(), Expr::Block(_)),
-        },
-        _ => false,
+    let mut cur = expr;
+    while let Expr::If {
+        then_branch,
+        else_branch,
+        ..
+    } = cur
+    {
+        match else_branch {
+            Some(eb) => {
+                if matches!(eb.as_ref(), Expr::Block(_)) {
+                    return true;
+                }
+                cur = eb;
+            }
+            None => return matches!(then_branch.as_ref(), Expr::Block(_)),
+        }
     }
+    false
 }

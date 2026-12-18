@@ -1777,10 +1777,44 @@ impl<'a> ModuleEmitter<'a> {
                 else_val,
                 ..
             } => {
-                let c = self.lower_expr(cond, indent, out)?;
-                let t = self.lower_expr(then_val, indent, out)?;
-                let e = self.lower_expr(else_val, indent, out)?;
-                Ok(format!("mux({c}, {t}, {e})"))
+                if matches!(else_val.as_ref(), Expr::Mux { .. }) {
+                    let mut arms: Vec<(&Expr, &Expr)> = vec![(cond.as_ref(), then_val.as_ref())];
+                    let mut cur = else_val.as_ref();
+                    while let Expr::Mux {
+                        cond: nc,
+                        then_val: nt,
+                        else_val: ne,
+                        ..
+                    } = cur
+                    {
+                        arms.push((nc.as_ref(), nt.as_ref()));
+                        cur = ne.as_ref();
+                    }
+                    let mut rendered_arms = Vec::with_capacity(arms.len());
+                    for (ac, at) in arms {
+                        let cs = self.lower_expr(ac, indent, out)?;
+                        let ts = self.lower_expr(at, indent, out)?;
+                        rendered_arms.push((cs, ts));
+                    }
+                    let mut acc = self.lower_expr(cur, indent, out)?;
+                    for (idx, (c, t)) in rendered_arms.into_iter().enumerate().rev() {
+                        let rendered = format!("mux({c}, {t}, {acc})");
+                        if idx > 0 && (self.expr_depth + idx).is_multiple_of(12) {
+                            let node_name = self.fresh_node("_e_");
+                            push_indent(out, indent);
+                            let _ = writeln!(out, "node {node_name} = {rendered}");
+                            acc = node_name;
+                        } else {
+                            acc = rendered;
+                        }
+                    }
+                    Ok(acc)
+                } else {
+                    let c = self.lower_expr(cond, indent, out)?;
+                    let t = self.lower_expr(then_val, indent, out)?;
+                    let e = self.lower_expr(else_val, indent, out)?;
+                    Ok(format!("mux({c}, {t}, {e})"))
+                }
             }
             Expr::Select {
                 index,

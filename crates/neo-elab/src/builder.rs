@@ -116,6 +116,7 @@ pub(crate) struct ModuleBuilder {
     pending_seq: Vec<(String, ClockEdge, Vec<Stmt>)>,
     pending_seq_locs: HashMap<(String, ClockEdge), IrLoc>,
     used_names: HashSet<String>,
+    name_counters: HashMap<String, u32>,
     temp_counter: u32,
     seq_locals: HashSet<SignalId>,
     inline_comb: Option<InlineCombState>,
@@ -172,6 +173,7 @@ impl ModuleBuilder {
             pending_seq: Vec::new(),
             pending_seq_locs: HashMap::new(),
             used_names: HashSet::new(),
+            name_counters: HashMap::new(),
             temp_counter: 0,
             seq_locals: HashSet::new(),
             inline_comb: None,
@@ -370,60 +372,169 @@ impl ModuleBuilder {
     /// Evaluates a constant IR expression (including unary/binary/mux/select ops and references
     /// to constant wires in `self.assigns`) into a [`BitConst`].
     pub(crate) fn eval_const_expr(&self, expr: &Expr) -> Option<BitConst> {
-        let mut inlined = expr.clone();
         let mut visiting = HashSet::new();
-        self.inline_const_signals(&mut inlined, &mut visiting);
-        neo_ir::fold_const_expr(&inlined).or_else(|| crate::eval::eval_const_bits(&inlined))
+        let mut memo = HashMap::new();
+        let folded = self.eval_and_fold_const(expr, &mut visiting, &mut memo);
+        neo_ir::fold_const_expr(&folded).or_else(|| crate::eval::eval_const_bits(&folded))
     }
 
-    fn inline_const_signals(&self, expr: &mut Expr, visiting: &mut HashSet<SignalId>) {
+    fn eval_and_fold_const(
+        &self,
+        expr: &Expr,
+        visiting: &mut HashSet<SignalId>,
+        memo: &mut HashMap<SignalId, Expr>,
+    ) -> Expr {
+        let fold_node = |e: Expr| -> Expr {
+            if let Some(c) = neo_ir::fold_const_expr(&e).or_else(|| crate::eval::eval_const_bits(&e))
+            {
+                Expr::Const(c)
+            } else {
+                e
+            }
+        };
         match expr {
-            Expr::Const(_) => {}
+            Expr::Const(_) => expr.clone(),
             Expr::Signal { id, .. } => {
-                let sig = *id;
-                if !visiting.insert(sig) {
-                    return;
+                if let Some(cached) = memo.get(id) {
+                    return cached.clone();
                 }
-                if let Some(&Some(idx)) = self.whole_assign_idx.get(&sig) {
-                    let mut sub = self.assigns[idx].rhs.clone();
-                    self.inline_const_signals(&mut sub, visiting);
-                    *expr = sub;
+                if !visiting.insert(*id) {
+                    return expr.clone();
                 }
-                visiting.remove(&sig);
+                let res = if let Some(&Some(idx)) = self.whole_assign_idx.get(id) {
+                    let evaluated = self.eval_and_fold_const(&self.assigns[idx].rhs, visiting, memo);
+                    let folded = fold_node(evaluated);
+                    if matches!(folded, Expr::Const(_)) || expr_node_count(&folded, 17) <= 16 {
+                        folded
+                    } else {
+                        expr.clone()
+                    }
+                } else {
+                    expr.clone()
+                };
+                visiting.remove(id);
+                memo.insert(*id, res.clone());
+                res
             }
-            Expr::Unary { operand, .. }
-            | Expr::Slice { operand, .. }
-            | Expr::Repeat { operand, .. }
-            | Expr::ZeroExtend { operand, .. }
-            | Expr::SignExtend { operand, .. } => {
-                self.inline_const_signals(operand, visiting);
+            Expr::Unary { op, operand, width } => {
+                let sub = self.eval_and_fold_const(operand, visiting, memo);
+                fold_node(Expr::Unary {
+                    op: *op,
+                    operand: Box::new(sub),
+                    width: *width,
+                })
             }
-            Expr::Binary { lhs, rhs, .. } => {
-                self.inline_const_signals(lhs, visiting);
-                self.inline_const_signals(rhs, visiting);
+            Expr::Slice { operand, hi, lo } => {
+                let sub = self.eval_and_fold_const(operand, visiting, memo);
+                fold_node(Expr::Slice {
+                    operand: Box::new(sub),
+                    hi: *hi,
+                    lo: *lo,
+                })
             }
-            Expr::Concat { parts, .. } => {
-                for p in parts {
-                    self.inline_const_signals(p, visiting);
-                }
+            Expr::Repeat {
+                operand,
+                count,
+                width,
+            } => {
+                let sub = self.eval_and_fold_const(operand, visiting, memo);
+                fold_node(Expr::Repeat {
+                    operand: Box::new(sub),
+                    count: *count,
+                    width: *width,
+                })
+            }
+            Expr::ZeroExtend { operand, width } => {
+                let sub = self.eval_and_fold_const(operand, visiting, memo);
+                fold_node(Expr::ZeroExtend {
+                    operand: Box::new(sub),
+                    width: *width,
+                })
+            }
+            Expr::SignExtend { operand, width } => {
+                let sub = self.eval_and_fold_const(operand, visiting, memo);
+                fold_node(Expr::SignExtend {
+                    operand: Box::new(sub),
+                    width: *width,
+                })
+            }
+            Expr::Binary {
+                op,
+                lhs,
+                rhs,
+                width,
+            } => {
+                let l = self.eval_and_fold_const(lhs, visiting, memo);
+                let r = self.eval_and_fold_const(rhs, visiting, memo);
+                fold_node(Expr::Binary {
+                    op: *op,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    width: *width,
+                })
+            }
+            Expr::Concat { parts, width } => {
+                let folded_parts = parts
+                    .iter()
+                    .map(|p| self.eval_and_fold_const(p, visiting, memo))
+                    .collect();
+                fold_node(Expr::Concat {
+                    parts: folded_parts,
+                    width: *width,
+                })
             }
             Expr::Mux {
                 cond,
                 then_val,
                 else_val,
-                ..
+                width,
             } => {
-                self.inline_const_signals(cond, visiting);
-                self.inline_const_signals(then_val, visiting);
-                self.inline_const_signals(else_val, visiting);
+                let c = self.eval_and_fold_const(cond, visiting, memo);
+                if let Expr::Const(ref bc) = c
+                    && let Some(cv) = bc.as_u128()
+                {
+                    let taken = if cv != 0 { then_val } else { else_val };
+                    return self.eval_and_fold_const(taken, visiting, memo);
+                }
+                let t = self.eval_and_fold_const(then_val, visiting, memo);
+                let e = self.eval_and_fold_const(else_val, visiting, memo);
+                fold_node(Expr::Mux {
+                    cond: Box::new(c),
+                    then_val: Box::new(t),
+                    else_val: Box::new(e),
+                    width: *width,
+                })
             }
             Expr::Select {
-                index, elements, ..
+                index,
+                elements,
+                default_zero,
+                width,
             } => {
-                self.inline_const_signals(index, visiting);
-                for el in elements {
-                    self.inline_const_signals(el, visiting);
+                let idx = self.eval_and_fold_const(index, visiting, memo);
+                if let Expr::Const(ref ic) = idx
+                    && let Some(iv) = ic.as_u128()
+                {
+                    if let Ok(i) = usize::try_from(iv)
+                        && i < elements.len()
+                    {
+                        return self.eval_and_fold_const(&elements[i], visiting, memo);
+                    }
+                    if *default_zero {
+                        return Expr::Const(BitConst::zero(*width));
+                    }
+                    return expr.clone();
                 }
+                let elems = elements
+                    .iter()
+                    .map(|el| self.eval_and_fold_const(el, visiting, memo))
+                    .collect();
+                fold_node(Expr::Select {
+                    index: Box::new(idx),
+                    elements: elems,
+                    default_zero: *default_zero,
+                    width: *width,
+                })
             }
         }
     }
@@ -1151,13 +1262,13 @@ impl ModuleBuilder {
         if self.used_names.insert(base.to_string()) {
             return base.to_string();
         }
-        let mut idx = 1u32;
+        let counter = self.name_counters.entry(base.to_string()).or_insert(1);
         loop {
-            let cand = format!("{base}_{idx}");
+            let cand = format!("{base}_{}", *counter);
+            *counter += 1;
             if self.used_names.insert(cand.clone()) {
                 return cand;
             }
-            idx += 1;
         }
     }
 
@@ -2269,4 +2380,51 @@ fn rewrite_expr_signals(
             }
         }
     }
+}
+
+fn expr_node_count(expr: &Expr, limit: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        count += 1;
+        if count >= limit {
+            return count;
+        }
+        match cur {
+            Expr::Const(_) | Expr::Signal { .. } => {}
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => stack.push(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            Expr::Concat { parts, .. } => {
+                for p in parts {
+                    stack.push(p);
+                }
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(cond);
+                stack.push(then_val);
+                stack.push(else_val);
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                stack.push(index);
+                for el in elements {
+                    stack.push(el);
+                }
+            }
+        }
+    }
+    count
 }
