@@ -16,7 +16,7 @@ use neo_ir::{BinaryOp, BitConst, Expr, LValue, SignalId, SignalKind, Stmt, Unary
 use crate::analysis::{
     collect_expr_sigs, collect_stmt_sig_io, visit_expr_sigs, visit_stmt_sig_io,
 };
-use crate::fast_hash::FastMap;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::flatten::{FlatDesign, FlatSigId};
 use crate::patterns::{
     SelectOneHotMatch, extract_eq_const, match_decoded_slice_writes, match_select_onehot,
@@ -47,7 +47,29 @@ pub struct WireDefEntry<'a> {
 /// via dense signal-ID bitsets instead of repeatedly scanning `flat.assigns` and `flat.comb_blocks`.
 pub struct WireDefIndex<'a> {
     pub entries: Vec<WireDefEntry<'a>>,
-    pub by_sig: HashMap<FlatSigId, usize>,
+    pub by_sig: FastMap<FlatSigId, usize>,
+}
+
+#[inline]
+fn entry_reads_safe(
+    reads: &[FlatSigId],
+    flat: &FlatDesign,
+    unshadowed_written_regs: &HashSet<FlatSigId>,
+    in_wires: impl Fn(FlatSigId) -> bool,
+    in_outputs: impl Fn(FlatSigId) -> bool,
+    allowed_port_inputs: Option<&HashMap<FlatSigId, String>>,
+) -> bool {
+    reads.iter().all(|&r| {
+        if unshadowed_written_regs.contains(&r) {
+            return false;
+        }
+        match flat.signal(r).kind {
+            SignalKind::Wire => in_wires(r),
+            SignalKind::PortOutput => in_outputs(r),
+            SignalKind::PortInput => allowed_port_inputs.is_none_or(|m| m.contains_key(&r)),
+            SignalKind::Reg => true,
+        }
+    })
 }
 
 #[inline]
@@ -89,7 +111,7 @@ impl<'a> WireDefIndex<'a> {
         }
 
         let mut entries = Vec::new();
-        let mut by_sig = HashMap::new();
+        let mut by_sig = FastMap::default();
         for (idx, (&count, rhs_opt)) in counts.iter().zip(whole_rhs.iter()).enumerate() {
             if count == 1
                 && let Some(rhs) = *rhs_opt
@@ -106,6 +128,79 @@ impl<'a> WireDefIndex<'a> {
         Self { entries, by_sig }
     }
 
+    fn extend_safe_from_stack(
+        &self,
+        flat: &FlatDesign,
+        unshadowed_written_regs: &HashSet<FlatSigId>,
+        available_wires: &[&HashSet<FlatSigId>],
+        available_outputs: &[&HashSet<FlatSigId>],
+        allowed_port_inputs: Option<&HashMap<FlatSigId, String>>,
+        visited: &mut FastSet<FlatSigId>,
+        stack: &mut Vec<FlatSigId>,
+        defs: &mut WireDefs<'a>,
+    ) {
+        let in_sets = |sets: &[&HashSet<FlatSigId>], sig: FlatSigId| -> bool {
+            sets.iter().any(|set| set.contains(&sig))
+        };
+        while let Some(sig) = stack.pop() {
+            let Some(&ei) = self.by_sig.get(&sig) else {
+                continue;
+            };
+            let entry = &self.entries[ei];
+            if entry_reads_safe(
+                &entry.reads,
+                flat,
+                unshadowed_written_regs,
+                |r| in_sets(available_wires, r),
+                |r| in_sets(available_outputs, r),
+                allowed_port_inputs,
+            ) {
+                defs.insert(entry.sig, entry.rhs);
+                for &r in &entry.reads {
+                    if self.by_sig.contains_key(&r) && visited.insert(r) {
+                        stack.push(r);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn extend_safe_for_exprs(
+        &self,
+        flat: &FlatDesign,
+        exprs: &[&Expr],
+        unshadowed_written_regs: &HashSet<FlatSigId>,
+        available_wires: &[&HashSet<FlatSigId>],
+        available_outputs: &[&HashSet<FlatSigId>],
+        allowed_port_inputs: Option<&HashMap<FlatSigId, String>>,
+        visited: &mut FastSet<FlatSigId>,
+        defs: &mut WireDefs<'a>,
+    ) {
+        if exprs.is_empty() || self.entries.is_empty() {
+            return;
+        }
+        let mut stack: Vec<FlatSigId> = Vec::new();
+        for &e in exprs {
+            visit_expr_sigs(e, |s| {
+                if self.by_sig.contains_key(&s) && visited.insert(s) {
+                    stack.push(s);
+                }
+            });
+        }
+        if !stack.is_empty() {
+            self.extend_safe_from_stack(
+                flat,
+                unshadowed_written_regs,
+                available_wires,
+                available_outputs,
+                allowed_port_inputs,
+                visited,
+                &mut stack,
+                defs,
+            );
+        }
+    }
+
     pub fn filter_safe_for_stmts(
         &self,
         flat: &FlatDesign,
@@ -118,46 +213,61 @@ impl<'a> WireDefIndex<'a> {
         if stmts.is_empty() || self.entries.is_empty() {
             return WireDefs::default();
         }
-        let mut seeds = HashSet::new();
-        let mut ws_dummy = HashSet::new();
-        collect_stmt_sig_io(stmts, &mut ws_dummy, &mut seeds);
-        if seeds.is_empty() {
-            return WireDefs::default();
-        }
-        let in_sets = |sets: &[&HashSet<FlatSigId>], sig: FlatSigId| -> bool {
-            sets.iter().any(|set| set.contains(&sig))
-        };
         let mut defs = WireDefs::default();
-        let mut visited: HashSet<FlatSigId> = HashSet::new();
+        let mut visited: FastSet<FlatSigId> = FastSet::default();
         let mut stack: Vec<FlatSigId> = Vec::new();
-        for s in seeds {
+        visit_stmt_sig_io(stmts, &mut |_| {}, &mut |s| {
             if self.by_sig.contains_key(&s) && visited.insert(s) {
                 stack.push(s);
             }
+        });
+        if stack.is_empty() {
+            return defs;
         }
-        while let Some(sig) = stack.pop() {
+        self.extend_safe_from_stack(
+            flat,
+            unshadowed_written_regs,
+            available_wires,
+            available_outputs,
+            allowed_port_inputs,
+            &mut visited,
+            &mut stack,
+            &mut defs,
+        );
+        defs
+    }
+
+    /// Filters `self` down to safe single-writer definitions whose signal is in
+    /// `available_wires` or `available_outputs`, looking up only in-scope signals via
+    /// `by_sig` instead of scanning all `self.entries` across the whole `FlatDesign`.
+    pub fn filter_safe_for_available(
+        &self,
+        flat: &FlatDesign,
+        unshadowed_written_regs: &HashSet<FlatSigId>,
+        available_wires: &HashSet<FlatSigId>,
+        available_outputs: &HashSet<FlatSigId>,
+    ) -> WireDefs<'a> {
+        if self.entries.is_empty() || (available_wires.is_empty() && available_outputs.is_empty()) {
+            return WireDefs::default();
+        }
+        let mut defs = WireDefs::with_capacity_and_hasher(
+            (available_wires.len() + available_outputs.len()).min(self.entries.len()),
+            Default::default(),
+        );
+        for &sig in available_wires.iter().chain(available_outputs.iter()) {
             let Some(&ei) = self.by_sig.get(&sig) else {
                 continue;
             };
             let entry = &self.entries[ei];
-            let safe = entry.reads.iter().all(|&r| {
-                if unshadowed_written_regs.contains(&r) {
-                    return false;
-                }
-                match flat.signal(r).kind {
-                    SignalKind::Wire => in_sets(available_wires, r),
-                    SignalKind::PortOutput => in_sets(available_outputs, r),
-                    SignalKind::PortInput => allowed_port_inputs.is_none_or(|m| m.contains_key(&r)),
-                    SignalKind::Reg => true,
-                }
-            });
-            if safe {
+            if entry_reads_safe(
+                &entry.reads,
+                flat,
+                unshadowed_written_regs,
+                |r| available_wires.contains(&r),
+                |r| available_outputs.contains(&r),
+                None,
+            ) {
                 defs.insert(entry.sig, entry.rhs);
-                for &r in &entry.reads {
-                    if self.by_sig.contains_key(&r) && visited.insert(r) {
-                        stack.push(r);
-                    }
-                }
             }
         }
         defs

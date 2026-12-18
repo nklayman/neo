@@ -13,12 +13,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use neo_ir::{Expr, PortDir, SignalKind, Stmt};
 
-use crate::analysis::{
-    self, AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, collect_expr_sigs,
-    collect_stmt_sig_io,
-};
+use crate::analysis::{self, AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode};
 use crate::array_opt::UnpackedArrayInfo;
 use crate::emit::SimOptions;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::flatten::{ClockId, FlatDesign, FlatScope, FlatSigId};
 
 /// Fixed per-cycle cost of running partitioned, in the same work units as `stmt_cost` and the
@@ -112,7 +110,6 @@ pub(crate) struct DomainPartitionPlan {
     pub island_owner: HashMap<usize, usize>,
     pub boundary_islands: HashSet<usize>,
     pub post_barrier_output_comb_nodes: Vec<CombNode>,
-    pub report: PartitionReport,
 }
 
 #[derive(Clone)]
@@ -133,8 +130,42 @@ impl BitSet {
     }
 
     #[inline]
+    fn clear(&mut self, bit: usize) {
+        self.words[bit / 64] &= !(1u64 << (bit % 64));
+    }
+
+    #[inline]
     fn test(&self, bit: usize) -> bool {
         (self.words[bit / 64] >> (bit % 64)) & 1u64 != 0
+    }
+
+    #[inline]
+    fn for_each_bit(&self, mut f: impl FnMut(usize)) {
+        for (wi, &w) in self.words.iter().enumerate() {
+            let mut v = w;
+            let base = wi * 64;
+            while v != 0 {
+                let tz = v.trailing_zeros() as usize;
+                f(base + tz);
+                v &= v - 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn any_bit(&self, mut pred: impl FnMut(usize) -> bool) -> bool {
+        for (wi, &w) in self.words.iter().enumerate() {
+            let mut v = w;
+            let base = wi * 64;
+            while v != 0 {
+                let tz = v.trailing_zeros() as usize;
+                if pred(base + tz) {
+                    return true;
+                }
+                v &= v - 1;
+            }
+        }
+        false
     }
 
     fn union_with(&mut self, other: &Self) {
@@ -145,15 +176,9 @@ impl BitSet {
 
     fn total_cost(&self, costs: &[f64]) -> f64 {
         let mut sum = 0.0;
-        for (wi, &w) in self.words.iter().enumerate() {
-            let mut v = w;
-            let base = wi * 64;
-            while v != 0 {
-                let tz = v.trailing_zeros() as usize;
-                sum += costs[base + tz];
-                v &= v - 1;
-            }
-        }
+        self.for_each_bit(|bit| {
+            sum += costs[bit];
+        });
         sum
     }
 
@@ -184,42 +209,53 @@ impl BitSet {
         }
         sum
     }
-
-    fn to_sorted_indices(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        for (wi, &w) in self.words.iter().enumerate() {
-            let mut v = w;
-            let base = wi * 64;
-            while v != 0 {
-                let tz = v.trailing_zeros() as usize;
-                out.push(base + tz);
-                v &= v - 1;
-            }
-        }
-        out
-    }
 }
 
 fn expr_ops(expr: &Expr) -> usize {
-    match expr {
-        Expr::Const(_) | Expr::Signal { .. } => 0,
-        Expr::Unary { operand, .. }
-        | Expr::Slice { operand, .. }
-        | Expr::Repeat { operand, .. }
-        | Expr::ZeroExtend { operand, .. }
-        | Expr::SignExtend { operand, .. } => 1 + expr_ops(operand),
-        Expr::Binary { lhs, rhs, .. } => 1 + expr_ops(lhs) + expr_ops(rhs),
-        Expr::Mux {
-            cond,
-            then_val,
-            else_val,
-            ..
-        } => 1 + expr_ops(cond) + expr_ops(then_val) + expr_ops(else_val),
-        Expr::Concat { parts, .. } => parts.len() + parts.iter().map(expr_ops).sum::<usize>(),
-        Expr::Select {
-            index, elements, ..
-        } => 1 + expr_ops(index) + elements.len() + elements.iter().map(expr_ops).sum::<usize>(),
+    let mut total = 0usize;
+    let mut stack = Vec::with_capacity(16);
+    stack.push(expr);
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Const(_) | Expr::Signal { .. } => {}
+            Expr::Unary { operand, .. }
+            | Expr::Slice { operand, .. }
+            | Expr::Repeat { operand, .. }
+            | Expr::ZeroExtend { operand, .. }
+            | Expr::SignExtend { operand, .. } => {
+                total += 1;
+                stack.push(operand);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                total += 1;
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            Expr::Mux {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                total += 1;
+                stack.push(cond);
+                stack.push(then_val);
+                stack.push(else_val);
+            }
+            Expr::Concat { parts, .. } => {
+                total += parts.len();
+                stack.extend(parts.iter());
+            }
+            Expr::Select {
+                index, elements, ..
+            } => {
+                total += 1 + elements.len();
+                stack.push(index);
+                stack.extend(elements.iter());
+            }
+        }
     }
+    total
 }
 
 fn width_factor(w: u32) -> f64 {
@@ -233,38 +269,50 @@ fn width_factor(w: u32) -> f64 {
 }
 
 fn stmt_cost(stmts: &[Stmt], depth: i32, flat: &FlatDesign) -> f64 {
-    let scale = 0.5_f64.powi(depth);
-    let mut c = 0.0;
-    for st in stmts {
-        match st {
-            Stmt::Assign { lhs, rhs } => {
-                let w = flat.signal(FlatSigId(lhs.signal().0)).width;
-                c += scale * (width_factor(w) + 0.25 * (expr_ops(rhs) as f64));
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                c += scale * (1.0 + 0.25 * (expr_ops(cond) as f64));
-                c += stmt_cost(then_stmts, depth + 1, flat);
-                c += stmt_cost(else_stmts, depth + 1, flat);
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                c += scale * (1.5 + 0.25 * (expr_ops(scrutinee) as f64));
-                for it in items {
-                    c += stmt_cost(&it.stmts, depth + 1, flat);
+    let mut total = 0.0;
+    let mut stack: Vec<(&[Stmt], i32)> = Vec::with_capacity(16);
+    stack.push((stmts, depth));
+    while let Some((cur_stmts, d)) = stack.pop() {
+        let scale = 0.5_f64.powi(d);
+        for st in cur_stmts {
+            match st {
+                Stmt::Assign { lhs, rhs } => {
+                    let w = flat.signal(FlatSigId(lhs.signal().0)).width;
+                    total += scale * (width_factor(w) + 0.25 * (expr_ops(rhs) as f64));
                 }
-                c += stmt_cost(default, depth + 1, flat);
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    total += scale * (1.0 + 0.25 * (expr_ops(cond) as f64));
+                    if !else_stmts.is_empty() {
+                        stack.push((else_stmts, d + 1));
+                    }
+                    if !then_stmts.is_empty() {
+                        stack.push((then_stmts, d + 1));
+                    }
+                }
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    total += scale * (1.5 + 0.25 * (expr_ops(scrutinee) as f64));
+                    if !default.is_empty() {
+                        stack.push((default, d + 1));
+                    }
+                    for it in items.iter().rev() {
+                        if !it.stmts.is_empty() {
+                            stack.push((&it.stmts, d + 1));
+                        }
+                    }
+                }
             }
         }
     }
-    c
+    total
 }
 
 #[derive(Clone)]
@@ -283,7 +331,7 @@ enum RawItemKind {
 struct RawItem {
     kind: RawItemKind,
     writes_regs: Vec<FlatSigId>,
-    seed_reads: HashSet<FlatSigId>,
+    seed_reads: FastSet<FlatSigId>,
     seq_cost: f64,
     cone: BitSet,
 }
@@ -296,9 +344,9 @@ struct StateUnit {
     islands: Vec<usize>,
     assertions: Vec<usize>,
     cone: BitSet,
-    reg_reads: HashSet<FlatSigId>,
-    sync_ram_reads: HashSet<usize>,
-    island_reads: HashSet<usize>,
+    reg_reads: FastSet<FlatSigId>,
+    sync_ram_reads: FastSet<usize>,
+    island_reads: FastSet<usize>,
     seq_cost: f64,
     comb_cost: f64,
 }
@@ -361,7 +409,7 @@ fn collect_flat_scopes(
     scope_id: usize,
     cur_path: &mut Vec<String>,
     nodes: &mut Vec<ScopeNode>,
-    path_to_scope: &mut HashMap<Vec<String>, usize>,
+    path_to_scope: &mut FastMap<Vec<String>, usize>,
 ) {
     let child_depth = nodes[scope_id].depth + 1;
     for child in &scope.children {
@@ -386,7 +434,7 @@ fn build_hierarchy_info(
         parent: 0,
         depth: 0,
     }];
-    let mut path_to_scope = HashMap::new();
+    let mut path_to_scope = FastMap::default();
     path_to_scope.insert(Vec::new(), 0usize);
     let mut cur_path = Vec::new();
     collect_flat_scopes(&flat.hierarchy, 0, &mut cur_path, &mut nodes, &mut path_to_scope);
@@ -458,8 +506,8 @@ fn build_hierarchy_info(
 struct CoarsenCluster {
     unit_indices: Vec<usize>,
     cone: BitSet,
-    writes_regs: HashSet<FlatSigId>,
-    reg_reads: HashSet<FlatSigId>,
+    writes_regs: FastSet<FlatSigId>,
+    reg_reads: FastSet<FlatSigId>,
     seq_cost: f64,
     comb_cost: f64,
     scope_id: usize,
@@ -543,11 +591,11 @@ struct CombGraph {
     node_reads_sigs: Vec<Vec<FlatSigId>>,
     node_writes_sigs: Vec<Vec<FlatSigId>>,
     node_preds: Vec<Vec<usize>>,
-    writers_by_sig: HashMap<FlatSigId, Vec<(usize, u32, u32)>>,
+    writers_by_sig: FastMap<FlatSigId, Vec<(usize, u32, u32)>>,
 }
 
 impl CombGraph {
-    fn build(flat: &FlatDesign, analyzed: &AnalyzedDesign, owned_comb: &HashSet<CombNode>) -> Self {
+    fn build(flat: &FlatDesign, analyzed: &AnalyzedDesign, owned_comb: &FastSet<CombNode>) -> Self {
         let num_nodes = analyzed.comb_topo.len();
         let mut node_costs = vec![0.0; num_nodes];
         let mut node_writes_iv: Vec<Vec<(FlatSigId, u32, u32)>> = vec![Vec::new(); num_nodes];
@@ -603,7 +651,7 @@ impl CombGraph {
             node_writes_sigs[idx] = ws;
         }
 
-        let mut writers_by_sig: HashMap<FlatSigId, Vec<(usize, u32, u32)>> = HashMap::new();
+        let mut writers_by_sig: FastMap<FlatSigId, Vec<(usize, u32, u32)>> = FastMap::default();
         for (idx, writes) in node_writes_iv.iter().enumerate() {
             for &(sig, lo, hi) in writes {
                 if flat.signal(sig).kind != SignalKind::Reg {
@@ -613,7 +661,7 @@ impl CombGraph {
         }
 
         let mut node_preds: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         for (idx, reads) in node_reads_iv.iter().enumerate() {
             if owned_comb.contains(&analyzed.comb_topo[idx]) {
                 continue;
@@ -643,10 +691,14 @@ impl CombGraph {
         }
     }
 
-    fn backward_cone_for_seeds(&self, seeds: &HashSet<FlatSigId>, flat: &FlatDesign) -> BitSet {
+    fn backward_cone_for_seeds(
+        &self,
+        seeds: impl IntoIterator<Item = FlatSigId>,
+        flat: &FlatDesign,
+    ) -> BitSet {
         let mut cone = BitSet::new(self.num_nodes);
         let mut stack = Vec::new();
-        for &sig in seeds {
+        for sig in seeds {
             if flat.signal(sig).kind == SignalKind::Reg {
                 continue;
             }
@@ -744,13 +796,13 @@ fn plan_single_domain_partition(
         );
     }
 
-    let mut owned_comb = HashSet::new();
+    let mut owned_comb = FastSet::default();
     for isl in &dom.fused_islands {
         owned_comb.extend(isl.owned_comb_nodes.iter().copied());
     }
     let graph = CombGraph::build(flat, analyzed, &owned_comb);
 
-    let stateful_set: HashSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
+    let stateful_set: FastSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
     let mut all_seq: Vec<Stmt> = Vec::with_capacity(
         dom.stateful_reset_seq_stmts.len() + dom.stateful_unreset_seq_stmts.len(),
     );
@@ -765,13 +817,24 @@ fn plan_single_domain_partition(
     let split_thresh = (0.25 * total_seq_cost / (req_t as f64)).max(12.0);
 
     let mut raw_items: Vec<RawItem> = Vec::new();
-    let mut written_stateful_regs: HashSet<FlatSigId> = HashSet::new();
+    let mut written_stateful_regs: FastSet<FlatSigId> = FastSet::default();
+    let mut ws: FastSet<FlatSigId> = FastSet::default();
+    let mut rs: FastSet<FlatSigId> = FastSet::default();
 
     for (orig_order, stmt) in all_seq.into_iter().enumerate() {
-        let mut ws = HashSet::new();
-        let mut rs = HashSet::new();
-        collect_stmt_sig_io(std::slice::from_ref(&stmt), &mut ws, &mut rs);
-        ws.retain(|s| stateful_set.contains(s));
+        ws.clear();
+        rs.clear();
+        analysis::visit_stmt_sig_io(
+            std::slice::from_ref(&stmt),
+            &mut |w| {
+                if stateful_set.contains(&w) {
+                    ws.insert(w);
+                }
+            },
+            &mut |r| {
+                rs.insert(r);
+            },
+        );
         let cost = raw_costs[orig_order];
         if ws.len() > 1 && cost > split_thresh {
             let mut sorted_ws: Vec<FlatSigId> = ws.iter().copied().collect();
@@ -782,15 +845,24 @@ fn plan_single_domain_partition(
                     &HashSet::from([r]),
                 );
                 for f_stmt in filtered {
-                    let mut f_ws = HashSet::new();
-                    let mut f_rs = HashSet::new();
-                    collect_stmt_sig_io(std::slice::from_ref(&f_stmt), &mut f_ws, &mut f_rs);
-                    f_ws.retain(|s| stateful_set.contains(s));
-                    let mut w_vec: Vec<FlatSigId> = f_ws.iter().copied().collect();
+                    let mut f_ws: FastSet<FlatSigId> = FastSet::default();
+                    let mut f_rs: FastSet<FlatSigId> = FastSet::default();
+                    analysis::visit_stmt_sig_io(
+                        std::slice::from_ref(&f_stmt),
+                        &mut |w| {
+                            if stateful_set.contains(&w) {
+                                f_ws.insert(w);
+                            }
+                        },
+                        &mut |r| {
+                            f_rs.insert(r);
+                        },
+                    );
+                    let mut w_vec: Vec<FlatSigId> = f_ws.into_iter().collect();
                     w_vec.sort();
                     written_stateful_regs.extend(w_vec.iter().copied());
                     let f_cost = stmt_cost(std::slice::from_ref(&f_stmt), 0, flat);
-                    let cone = graph.backward_cone_for_seeds(&f_rs, flat);
+                    let cone = graph.backward_cone_for_seeds(f_rs.iter().copied(), flat);
                     raw_items.push(RawItem {
                         kind: RawItemKind::Seq {
                             orig_order,
@@ -808,7 +880,8 @@ fn plan_single_domain_partition(
             let mut w_vec: Vec<FlatSigId> = ws.iter().copied().collect();
             w_vec.sort();
             written_stateful_regs.extend(w_vec.iter().copied());
-            let cone = graph.backward_cone_for_seeds(&rs, flat);
+            let seed_reads = std::mem::take(&mut rs);
+            let cone = graph.backward_cone_for_seeds(seed_reads.iter().copied(), flat);
             raw_items.push(RawItem {
                 kind: RawItemKind::Seq {
                     orig_order,
@@ -816,17 +889,17 @@ fn plan_single_domain_partition(
                     writes: w_vec.clone(),
                 },
                 writes_regs: w_vec,
-                seed_reads: rs,
+                seed_reads,
                 seq_cost: cost,
                 cone,
             });
         }
     }
 
-    let mut mem_item_idx: HashMap<usize, usize> = HashMap::new();
+    let mut mem_item_idx: FastMap<usize, usize> = FastMap::default();
     for &mi in &active_mems {
         let ram = &flat.memories[mi];
-        let mut seeds = HashSet::new();
+        let mut seeds = FastSet::default();
         if ram.clock == dom.clock {
             seeds.extend([ram.waddr, ram.wdata, ram.wmask]);
             seeds.extend(ram.enable);
@@ -835,7 +908,7 @@ fn plan_single_domain_partition(
             seeds.insert(ram.raddr);
             seeds.extend(ram.read_enable);
         }
-        let cone = graph.backward_cone_for_seeds(&seeds, flat);
+        let cone = graph.backward_cone_for_seeds(seeds.iter().copied(), flat);
         let idx = raw_items.len();
         mem_item_idx.insert(mi, idx);
         raw_items.push(RawItem {
@@ -848,11 +921,13 @@ fn plan_single_domain_partition(
     }
 
     for (ii, isl) in dom.fused_islands.iter().enumerate() {
-        let mut seeds: HashSet<FlatSigId> = isl.input_signals.iter().copied().collect();
+        let mut seeds: FastSet<FlatSigId> = isl.input_signals.iter().copied().collect();
         if let Some(ref gate) = isl.gate {
-            collect_expr_sigs(gate, &mut seeds);
+            analysis::visit_expr_sigs(gate, |r| {
+                seeds.insert(r);
+            });
         }
-        let cone = graph.backward_cone_for_seeds(&seeds, flat);
+        let cone = graph.backward_cone_for_seeds(seeds.iter().copied(), flat);
         raw_items.push(RawItem {
             kind: RawItemKind::Island(ii),
             writes_regs: Vec::new(),
@@ -864,8 +939,9 @@ fn plan_single_domain_partition(
 
     for (ai, check) in flat.assertions.iter().enumerate() {
         if check.clock == dom.clock {
-            let seeds = HashSet::from([check.predicate]);
-            let cone = graph.backward_cone_for_seeds(&seeds, flat);
+            let mut seeds = FastSet::default();
+            seeds.insert(check.predicate);
+            let cone = graph.backward_cone_for_seeds(std::iter::once(check.predicate), flat);
             raw_items.push(RawItem {
                 kind: RawItemKind::Assertion(ai),
                 writes_regs: Vec::new(),
@@ -881,7 +957,7 @@ fn plan_single_domain_partition(
             raw_items.push(RawItem {
                 kind: RawItemKind::UnwrittenReg(r),
                 writes_regs: vec![r],
-                seed_reads: HashSet::new(),
+                seed_reads: FastSet::default(),
                 seq_cost: 0.1,
                 cone: BitSet::new(graph.num_nodes),
             });
@@ -892,7 +968,7 @@ fn plan_single_domain_partition(
     // 1) Overlapping register writers.
     // 2) Asynchronous RAM readers merged with their RAM's owner.
     let mut uf = UnionFind::new(raw_items.len());
-    let mut reg_first_writer: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut reg_first_writer: FastMap<FlatSigId, usize> = FastMap::default();
     for (idx, item) in raw_items.iter().enumerate() {
         for &r in &item.writes_regs {
             if let Some(&first) = reg_first_writer.get(&r) {
@@ -903,26 +979,26 @@ fn plan_single_domain_partition(
         }
     }
 
-    let async_mem_set: HashSet<usize> = active_mems
+    let async_mem_set: FastSet<usize> = active_mems
         .iter()
         .copied()
         .filter(|&mi| !flat.memories[mi].synchronous)
         .collect();
     if !async_mem_set.is_empty() {
         for (idx, item) in raw_items.iter().enumerate() {
-            for node_idx in item.cone.to_sorted_indices() {
+            item.cone.for_each_bit(|node_idx| {
                 if let CombNode::MemoryRead { memory, .. } = analyzed.comb_topo[node_idx]
                     && async_mem_set.contains(&memory)
                     && let Some(&m_idx) = mem_item_idx.get(&memory)
                 {
                     uf.union(m_idx, idx);
                 }
-            }
+            });
         }
     }
 
     // Collapse Union-Find groups into atomic `StateUnit`s.
-    let mut group_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut group_map: FastMap<usize, Vec<usize>> = FastMap::default();
     for i in 0..raw_items.len() {
         group_map.entry(uf.find(i)).or_default().push(i);
     }
@@ -933,12 +1009,12 @@ fn plan_single_domain_partition(
     for root in group_roots {
         let member_indices = &group_map[&root];
         let mut seq_stmts = Vec::new();
-        let mut writes_set = HashSet::new();
+        let mut writes_set = FastSet::default();
         let mut memories = Vec::new();
         let mut islands = Vec::new();
         let mut assertions = Vec::new();
         let mut cone = BitSet::new(graph.num_nodes);
-        let mut seed_reads = HashSet::new();
+        let mut seed_reads = FastSet::default();
         let mut seq_cost = 0.0;
 
         for &mi in member_indices {
@@ -970,9 +1046,9 @@ fn plan_single_domain_partition(
         islands.sort();
         assertions.sort();
 
-        let mut reg_reads = HashSet::new();
-        let mut sync_ram_reads = HashSet::new();
-        let mut island_reads = HashSet::new();
+        let mut reg_reads = FastSet::default();
+        let mut sync_ram_reads = FastSet::default();
+        let mut island_reads = FastSet::default();
         let mut record_sig = |sig: FlatSigId| {
             if stateful_set.contains(&sig) {
                 reg_reads.insert(sig);
@@ -983,8 +1059,7 @@ fn plan_single_domain_partition(
         for &sig in &seed_reads {
             record_sig(sig);
         }
-        let cone_indices = cone.to_sorted_indices();
-        for &node_idx in &cone_indices {
+        cone.for_each_bit(|node_idx| {
             if let CombNode::MemoryRead { memory, .. } = analyzed.comb_topo[node_idx]
                 && flat.memories[memory].synchronous
             {
@@ -993,7 +1068,7 @@ fn plan_single_domain_partition(
             for &rsig in &graph.node_reads_sigs[node_idx] {
                 record_sig(rsig);
             }
-        }
+        });
         let comb_cost = cone.total_cost(&graph.node_costs);
         units.push(StateUnit {
             seq_stmts,
@@ -1044,11 +1119,9 @@ fn plan_single_domain_partition(
         ks
     };
 
-    let mut best_plan: Option<DomainPartitionPlan> = None;
-    let mut last_decline_report: Option<PartitionReport> = None;
-
-    for &k in &candidate_ks {
-        let (plan_opt, rep) = run_repcut_for_k(
+    let cg_threads = crate::emit::resolve_codegen_threads(options.codegen_threads);
+    let outcomes = crate::emit::run_parallel(candidate_ks, cg_threads, |k| {
+        Ok(search_repcut_for_k(
             k,
             req_t,
             total_unique_work,
@@ -1057,26 +1130,32 @@ fn plan_single_domain_partition(
             &hier,
             &graph,
             flat,
-            analyzed,
             dom,
-            unpacked_arrays,
             options,
-        );
-        if let Some(plan) = plan_opt {
-            let take = match &best_plan {
+        ))
+    })
+    .expect("infallible search_repcut_for_k");
+
+    let mut best_cand: Option<RepCutSearchResult> = None;
+    let mut last_decline_report: Option<PartitionReport> = None;
+
+    for outcome in outcomes {
+        if let Some(cand) = outcome.candidate {
+            let take = match &best_cand {
                 None => true,
-                Some(prev) => plan.report.predicted_speedup > prev.report.predicted_speedup,
+                Some(prev) => cand.report.predicted_speedup > prev.report.predicted_speedup,
             };
             if take {
-                best_plan = Some(plan);
+                best_cand = Some(cand);
             }
         } else {
-            last_decline_report = Some(rep);
+            last_decline_report = Some(outcome.report);
         }
     }
 
-    if let Some(plan) = best_plan {
-        let rep = plan.report.clone();
+    if let Some(winner) = best_cand {
+        let (plan, rep) =
+            finalize_repcut_plan(winner, &units, &graph, flat, analyzed, dom, unpacked_arrays);
         (Some(plan), rep)
     } else {
         let rep = last_decline_report
@@ -1085,8 +1164,141 @@ fn plan_single_domain_partition(
     }
 }
 
+struct PartBucket {
+    clusters: Vec<usize>,
+    cone: BitSet,
+    seq_cost: f64,
+    comb_cost: f64,
+}
+
+fn refine_buckets_phase_c(
+    buckets: &mut [PartBucket],
+    clusters: &[CoarsenCluster],
+    node_costs: &[f64],
+    num_nodes: usize,
+) {
+    if buckets.is_empty() {
+        return;
+    }
+    let actual_k = buckets.len();
+    let mut p_max_refcnt: Vec<u32> = vec![0; num_nodes];
+    let mut refcnt_owner: Option<usize> = None;
+
+    for _pass in 0..8 {
+        let mut bucket_costs: Vec<f64> = Vec::with_capacity(actual_k);
+        let mut p_max = 0usize;
+        let mut max_cost = f64::NEG_INFINITY;
+        for (i, b) in buckets.iter().enumerate() {
+            let c = b.seq_cost + b.comb_cost;
+            bucket_costs.push(c);
+            if c.total_cmp(&max_cost) != std::cmp::Ordering::Less {
+                max_cost = c;
+                p_max = i;
+            }
+        }
+        if buckets[p_max].clusters.len() <= 1 {
+            break;
+        }
+        if refcnt_owner != Some(p_max) {
+            p_max_refcnt.fill(0);
+            for &ci in &buckets[p_max].clusters {
+                clusters[ci].cone.for_each_bit(|n| {
+                    p_max_refcnt[n] += 1;
+                });
+            }
+            refcnt_owner = Some(p_max);
+        }
+
+        let mut best_move: Option<(usize /*cluster_pos*/, usize /*dst*/, f64 /*new_max*/)> = None;
+        let cand_positions: Vec<usize> = if clusters.len() > 256 && buckets[p_max].clusters.len() > 64
+        {
+            let mut pos_list: Vec<usize> = (0..buckets[p_max].clusters.len()).collect();
+            pos_list.sort_by(|&a, &b| {
+                let ca = clusters[buckets[p_max].clusters[a]].total_work();
+                let cb = clusters[buckets[p_max].clusters[b]].total_work();
+                cb.total_cmp(&ca).then(a.cmp(&b))
+            });
+            pos_list.truncate(64);
+            pos_list
+        } else {
+            (0..buckets[p_max].clusters.len()).collect()
+        };
+
+        for pos in cand_positions {
+            let ci = buckets[p_max].clusters[pos];
+            let mut removed_comb = 0.0;
+            clusters[ci].cone.for_each_bit(|n| {
+                if p_max_refcnt[n] == 1 {
+                    removed_comb += node_costs[n];
+                }
+            });
+            let src_seq = (buckets[p_max].seq_cost - clusters[ci].seq_cost).max(0.0);
+            let src_comb = (buckets[p_max].comb_cost - removed_comb).max(0.0);
+            let src_new_cost = src_seq + src_comb;
+            for dst in 0..actual_k {
+                if dst == p_max {
+                    continue;
+                }
+                let added_comb = buckets[dst].cone.union_cost_delta(&clusters[ci].cone, node_costs);
+                let dst_new_cost = bucket_costs[dst] + clusters[ci].seq_cost + added_comb;
+                let mut overall_max = src_new_cost.max(dst_new_cost);
+                for (oi, &oc) in bucket_costs.iter().enumerate() {
+                    if oi != p_max && oi != dst {
+                        overall_max = overall_max.max(oc);
+                    }
+                }
+                if overall_max + 1e-6 < max_cost
+                    && best_move.is_none_or(|(_, _, bm)| overall_max < bm)
+                {
+                    best_move = Some((pos, dst, overall_max));
+                }
+            }
+        }
+
+        let Some((pos, dst, _)) = best_move else {
+            break;
+        };
+        let ci = buckets[p_max].clusters.swap_remove(pos);
+        clusters[ci].cone.for_each_bit(|n| {
+            p_max_refcnt[n] -= 1;
+            if p_max_refcnt[n] == 0 {
+                buckets[p_max].cone.clear(n);
+            }
+        });
+        buckets[p_max].seq_cost = buckets[p_max]
+            .clusters
+            .iter()
+            .map(|&c| clusters[c].seq_cost)
+            .sum();
+        buckets[p_max].comb_cost = buckets[p_max].cone.total_cost(node_costs);
+
+        buckets[dst].clusters.push(ci);
+        buckets[dst].cone.union_with(&clusters[ci].cone);
+        buckets[dst].seq_cost += clusters[ci].seq_cost;
+        buckets[dst].comb_cost = buckets[dst].cone.total_cost(node_costs);
+    }
+}
+
+struct RepCutSearchResult {
+    actual_k: usize,
+    part_unit_indices: Vec<Vec<usize>>,
+    part_cones: Vec<BitSet>,
+    reg_owner: FastMap<FlatSigId, usize>,
+    mem_owner: FastMap<usize, usize>,
+    island_owner: FastMap<usize, usize>,
+    boundary_regs: FastSet<FlatSigId>,
+    boundary_sync_rams: FastSet<usize>,
+    boundary_islands: FastSet<usize>,
+    report: PartitionReport,
+}
+
+struct RepCutSearchOutcome {
+    report: PartitionReport,
+    candidate: Option<RepCutSearchResult>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_repcut_for_k(
+fn search_repcut_for_k(
     k: usize,
     requested_threads: usize,
     total_unique_work: f64,
@@ -1095,11 +1307,9 @@ fn run_repcut_for_k(
     hier: &HierarchyInfo,
     graph: &CombGraph,
     flat: &FlatDesign,
-    analyzed: &AnalyzedDesign,
     dom: &ClockDomainAnalysis,
-    unpacked_arrays: &HashMap<FlatSigId, UnpackedArrayInfo>,
     options: &SimOptions,
-) -> (Option<DomainPartitionPlan>, PartitionReport) {
+) -> RepCutSearchOutcome {
     let mut clusters: Vec<CoarsenCluster> = units
         .iter()
         .enumerate()
@@ -1183,8 +1393,8 @@ fn run_repcut_for_k(
         let mut order_small: Vec<usize> = (0..n_c).collect();
         order_small.sort_by(|&a, &b| weights[a].total_cmp(&weights[b]).then(a.cmp(&b)));
 
-        let mut reg_readers: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
-        let mut reg_writers: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+        let mut reg_readers: FastMap<FlatSigId, Vec<usize>> = FastMap::default();
+        let mut reg_writers: FastMap<FlatSigId, Vec<usize>> = FastMap::default();
         let mut node_deg = vec![0u16; graph.num_nodes];
         let mut node_clusters: Vec<Vec<usize>> = vec![Vec::new(); graph.num_nodes];
         for (ci, c) in clusters.iter().enumerate() {
@@ -1194,7 +1404,7 @@ fn run_repcut_for_k(
             for &r in &c.reg_reads {
                 reg_readers.entry(r).or_default().push(ci);
             }
-            for node_idx in c.cone.to_sorted_indices() {
+            c.cone.for_each_bit(|node_idx| {
                 let d = &mut node_deg[node_idx];
                 if *d <= 24 {
                     *d += 1;
@@ -1205,7 +1415,7 @@ fn run_repcut_for_k(
                         node_clusters[node_idx].shrink_to_fit();
                     }
                 }
-            }
+            });
         }
 
         let mut matched = vec![false; n_c];
@@ -1258,20 +1468,21 @@ fn run_repcut_for_k(
                 }
             }
             if cands.len() < 48 {
-                'gather_nd: for node_idx in clusters[i].cone.to_sorted_indices() {
+                clusters[i].cone.any_bit(|node_idx| {
                     if node_deg[node_idx] > 24 {
-                        continue;
+                        return false;
                     }
                     for &j in &node_clusters[node_idx] {
                         if !matched[j] && seen_stamp[j] != stamp {
                             seen_stamp[j] = stamp;
                             cands.push(j);
                             if cands.len() >= 48 {
-                                break 'gather_nd;
+                                return true;
                             }
                         }
                     }
-                }
+                    false
+                });
             }
             for &j in &order_small {
                 if cands.len() >= 64 {
@@ -1348,12 +1559,6 @@ fn run_repcut_for_k(
         wb.total_cmp(&wa).then(a.cmp(&b))
     });
 
-    struct PartBucket {
-        clusters: Vec<usize>,
-        cone: BitSet,
-        seq_cost: f64,
-        comb_cost: f64,
-    }
     let mut buckets: Vec<PartBucket> = (0..k)
         .map(|_| PartBucket {
             clusters: Vec::new(),
@@ -1387,99 +1592,27 @@ fn run_repcut_for_k(
     buckets.retain(|b| !b.clusters.is_empty());
     let actual_k = buckets.len();
     if actual_k < 2 {
-        return (
-            None,
-            PartitionReport::skipped(requested_threads, "clusters collapsed into 1 partition"),
-        );
+        return RepCutSearchOutcome {
+            report: PartitionReport::skipped(
+                requested_threads,
+                "clusters collapsed into 1 partition",
+            ),
+            candidate: None,
+        };
     }
 
     // Phase C: Local move refinement (up to 8 passes).
-    let recompute_bucket = |b: &mut PartBucket| {
-        b.cone = BitSet::new(graph.num_nodes);
-        b.seq_cost = 0.0;
-        for &ci in &b.clusters {
-            b.cone.union_with(&clusters[ci].cone);
-            b.seq_cost += clusters[ci].seq_cost;
-        }
-        b.comb_cost = b.cone.total_cost(&graph.node_costs);
-    };
-
-    for _pass in 0..8 {
-        let (p_max, max_cost) = buckets
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (i, b.seq_cost + b.comb_cost))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-        if buckets[p_max].clusters.len() <= 1 {
-            break;
-        }
-        let mut best_move: Option<(usize /*cluster_pos*/, usize /*dst*/, f64 /*new_max*/)> = None;
-        let cand_positions: Vec<usize> = if clusters.len() > 256 && buckets[p_max].clusters.len() > 64
-        {
-            let mut pos_list: Vec<usize> = (0..buckets[p_max].clusters.len()).collect();
-            pos_list.sort_by(|&a, &b| {
-                let ca = clusters[buckets[p_max].clusters[a]].total_work();
-                let cb = clusters[buckets[p_max].clusters[b]].total_work();
-                cb.total_cmp(&ca).then(a.cmp(&b))
-            });
-            pos_list.truncate(64);
-            pos_list
-        } else {
-            (0..buckets[p_max].clusters.len()).collect()
-        };
-        for pos in cand_positions {
-            let ci = buckets[p_max].clusters[pos];
-            // Compute p_max cost without cluster `ci`.
-            let mut src_cone = BitSet::new(graph.num_nodes);
-            let mut src_seq = 0.0;
-            for (other_pos, &other_ci) in buckets[p_max].clusters.iter().enumerate() {
-                if other_pos != pos {
-                    src_cone.union_with(&clusters[other_ci].cone);
-                    src_seq += clusters[other_ci].seq_cost;
-                }
-            }
-            let src_new_cost = src_seq + src_cone.total_cost(&graph.node_costs);
-            for dst in 0..actual_k {
-                if dst == p_max {
-                    continue;
-                }
-                let added_comb = buckets[dst]
-                    .cone
-                    .union_cost_delta(&clusters[ci].cone, &graph.node_costs);
-                let dst_new_cost =
-                    buckets[dst].seq_cost + buckets[dst].comb_cost + clusters[ci].seq_cost + added_comb;
-                let mut overall_max = src_new_cost.max(dst_new_cost);
-                for (oi, ob) in buckets.iter().enumerate() {
-                    if oi != p_max && oi != dst {
-                        overall_max = overall_max.max(ob.seq_cost + ob.comb_cost);
-                    }
-                }
-                if overall_max + 1e-6 < max_cost
-                    && best_move.is_none_or(|(_, _, bm)| overall_max < bm)
-                {
-                    best_move = Some((pos, dst, overall_max));
-                }
-            }
-        }
-        let Some((pos, dst, _)) = best_move else {
-            break;
-        };
-        let ci = buckets[p_max].clusters.swap_remove(pos);
-        buckets[dst].clusters.push(ci);
-        recompute_bucket(&mut buckets[p_max]);
-        recompute_bucket(&mut buckets[dst]);
-    }
+    refine_buckets_phase_c(&mut buckets, &clusters, &graph.node_costs, graph.num_nodes);
 
     // Phase D: Assign state owners and classify boundary state.
     let mut part_unit_indices: Vec<Vec<usize>> = vec![Vec::new(); actual_k];
-    let mut part_reg_reads: Vec<HashSet<FlatSigId>> = vec![HashSet::new(); actual_k];
-    let mut part_sync_ram_reads: Vec<HashSet<usize>> = vec![HashSet::new(); actual_k];
-    let mut part_island_reads: Vec<HashSet<usize>> = vec![HashSet::new(); actual_k];
+    let mut part_reg_reads: Vec<FastSet<FlatSigId>> = vec![FastSet::default(); actual_k];
+    let mut part_sync_ram_reads: Vec<FastSet<usize>> = vec![FastSet::default(); actual_k];
+    let mut part_island_reads: Vec<FastSet<usize>> = vec![FastSet::default(); actual_k];
 
-    let mut reg_owner: HashMap<FlatSigId, usize> = HashMap::new();
-    let mut mem_owner: HashMap<usize, usize> = HashMap::new();
-    let mut island_owner: HashMap<usize, usize> = HashMap::new();
+    let mut reg_owner: FastMap<FlatSigId, usize> = FastMap::default();
+    let mut mem_owner: FastMap<usize, usize> = FastMap::default();
+    let mut island_owner: FastMap<usize, usize> = FastMap::default();
 
     for (pid, b) in buckets.iter().enumerate() {
         for &ci in &b.clusters {
@@ -1503,7 +1636,7 @@ fn run_repcut_for_k(
     }
 
     // Boundary classification across partitions.
-    let mut boundary_regs: HashSet<FlatSigId> = HashSet::new();
+    let mut boundary_regs: FastSet<FlatSigId> = FastSet::default();
     for (&r, &owner) in &reg_owner {
         if (0..actual_k).any(|pid| pid != owner && part_reg_reads[pid].contains(&r)) {
             boundary_regs.insert(r);
@@ -1514,7 +1647,7 @@ fn run_repcut_for_k(
         .map(|&r| flat.signal(r).width.div_ceil(8) as usize)
         .sum();
 
-    let mut boundary_sync_rams: HashSet<usize> = HashSet::new();
+    let mut boundary_sync_rams: FastSet<usize> = FastSet::default();
     for (&mi, &owner) in &mem_owner {
         if flat.memories[mi].synchronous
             && (0..actual_k).any(|pid| pid != owner && part_sync_ram_reads[pid].contains(&mi))
@@ -1523,7 +1656,7 @@ fn run_repcut_for_k(
         }
     }
 
-    let mut boundary_islands: HashSet<usize> = HashSet::new();
+    let mut boundary_islands: FastSet<usize> = FastSet::default();
     for (&isl_id, &owner) in &island_owner {
         if (0..actual_k).any(|pid| pid != owner && part_island_reads[pid].contains(&isl_id)) {
             boundary_islands.insert(isl_id);
@@ -1543,23 +1676,22 @@ fn run_repcut_for_k(
         1.0
     };
 
-    let make_report =
-        |skip_reason: Option<String>, par_outs: usize, post_outs: usize| PartitionReport {
-            requested_threads,
-            num_partitions: if skip_reason.is_none() { actual_k } else { 1 },
-            applied: skip_reason.is_none(),
-            skip_reason,
-            total_unique_work,
-            max_partition_work,
-            predicted_speedup,
-            comb_replication_ratio,
-            boundary_regs: boundary_regs.len(),
-            boundary_bytes,
-            boundary_sync_rams: boundary_sync_rams.len(),
-            boundary_islands: boundary_islands.len(),
-            parallel_outputs: par_outs,
-            post_barrier_outputs: post_outs,
-        };
+    let make_report = |skip_reason: Option<String>| PartitionReport {
+        requested_threads,
+        num_partitions: if skip_reason.is_none() { actual_k } else { 1 },
+        applied: skip_reason.is_none(),
+        skip_reason,
+        total_unique_work,
+        max_partition_work,
+        predicted_speedup,
+        comb_replication_ratio,
+        boundary_regs: boundary_regs.len(),
+        boundary_bytes,
+        boundary_sync_rams: boundary_sync_rams.len(),
+        boundary_islands: boundary_islands.len(),
+        parallel_outputs: 0,
+        post_barrier_outputs: 0,
+    };
 
     if !options.force_partition {
         let skip_reason = if predicted_speedup < MIN_PREDICTED_SPEEDUP {
@@ -1574,11 +1706,55 @@ fn run_repcut_for_k(
             None
         };
         if skip_reason.is_some() {
-            return (None, make_report(skip_reason, 0, 0));
+            return RepCutSearchOutcome {
+                report: make_report(skip_reason),
+                candidate: None,
+            };
         }
     }
 
-    // Phase F: Finalize partition statements, private shadows, and outputs.
+    let report = make_report(None);
+    let part_cones = buckets.into_iter().map(|b| b.cone).collect();
+    RepCutSearchOutcome {
+        report: report.clone(),
+        candidate: Some(RepCutSearchResult {
+            actual_k,
+            part_unit_indices,
+            part_cones,
+            reg_owner,
+            mem_owner,
+            island_owner,
+            boundary_regs,
+            boundary_sync_rams,
+            boundary_islands,
+            report,
+        }),
+    }
+}
+
+/// Phase F: Finalizes partition statements, private shadows, and outputs for the winning `K`.
+fn finalize_repcut_plan(
+    cand: RepCutSearchResult,
+    units: &[StateUnit],
+    graph: &CombGraph,
+    flat: &FlatDesign,
+    analyzed: &AnalyzedDesign,
+    dom: &ClockDomainAnalysis,
+    unpacked_arrays: &HashMap<FlatSigId, UnpackedArrayInfo>,
+) -> (DomainPartitionPlan, PartitionReport) {
+    let RepCutSearchResult {
+        actual_k,
+        part_unit_indices,
+        part_cones,
+        reg_owner,
+        mem_owner,
+        island_owner,
+        boundary_regs,
+        boundary_sync_rams,
+        boundary_islands,
+        mut report,
+    } = cand;
+
     let mut part_specs: Vec<PartitionSpec> = Vec::with_capacity(actual_k);
     let mut boundary_reg_uncond: HashMap<FlatSigId, bool> = HashMap::new();
 
@@ -1607,12 +1783,19 @@ fn run_repcut_for_k(
         assertions.sort();
         assertions.dedup();
 
+        let target_boundary_regs: FastSet<FlatSigId> = all_regs
+            .iter()
+            .copied()
+            .filter(|r| boundary_regs.contains(r) && !unpacked_arrays.contains_key(r))
+            .collect();
+        let uncond_boundary_set =
+            analysis::unconditionally_assigned_regs(&seq_stmts, &target_boundary_regs, flat);
+
         let mut private_regs = Vec::new();
         let mut part_boundary_regs = Vec::new();
         for r in all_regs {
             if boundary_regs.contains(&r) {
-                let uncond = !unpacked_arrays.contains_key(&r)
-                    && analysis::is_unconditionally_assigned(&seq_stmts, r, flat.signal(r).width);
+                let uncond = !unpacked_arrays.contains_key(&r) && uncond_boundary_set.contains(&r);
                 boundary_reg_uncond.insert(r, uncond);
                 part_boundary_regs.push(r);
             } else {
@@ -1638,12 +1821,8 @@ fn run_repcut_for_k(
             .collect();
         private_shadows.sort();
 
-        let comb_nodes: Vec<CombNode> = buckets[pid]
-            .cone
-            .to_sorted_indices()
-            .into_iter()
-            .map(|idx| analyzed.comb_topo[idx])
-            .collect();
+        let mut comb_nodes = Vec::new();
+        part_cones[pid].for_each_bit(|idx| comb_nodes.push(analyzed.comb_topo[idx]));
 
         part_specs.push(PartitionSpec {
             id: pid,
@@ -1667,16 +1846,17 @@ fn run_repcut_for_k(
         cand_owner: Option<usize>,
     }
     let mut out_cands: Vec<OutCand> = Vec::new();
-    let mut port_cand_owner: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut port_cand_owner: FastMap<FlatSigId, usize> = FastMap::default();
+    let mut leaf_owners: FastSet<usize> = FastSet::default();
 
     for p in &flat.ports {
         if p.dir != PortDir::Output || p.width == 0 {
             continue;
         }
-        let cone = graph.backward_cone_for_seeds(&HashSet::from([p.signal]), flat);
-        let mut leaf_owners: HashSet<usize> = HashSet::new();
+        let cone = graph.backward_cone_for_seeds(std::iter::once(p.signal), flat);
+        leaf_owners.clear();
         let mut reads_input = false;
-        let check_sig = |sig: FlatSigId, owners: &mut HashSet<usize>, r_in: &mut bool| {
+        let check_sig = |sig: FlatSigId, owners: &mut FastSet<usize>, r_in: &mut bool| {
             let kind = flat.signal(sig).kind;
             if kind == SignalKind::PortInput {
                 *r_in = true;
@@ -1689,7 +1869,7 @@ fn run_repcut_for_k(
             }
         };
         check_sig(p.signal, &mut leaf_owners, &mut reads_input);
-        for node_idx in cone.to_sorted_indices() {
+        cone.for_each_bit(|node_idx| {
             if let CombNode::MemoryRead { memory, .. } = analyzed.comb_topo[node_idx]
                 && let Some(&o) = mem_owner.get(&memory)
             {
@@ -1698,7 +1878,7 @@ fn run_repcut_for_k(
             for &rsig in &graph.node_reads_sigs[node_idx] {
                 check_sig(rsig, &mut leaf_owners, &mut reads_input);
             }
-        }
+        });
         let cand_owner = if !reads_input && leaf_owners.len() == 1 {
             let o = *leaf_owners.iter().next().unwrap();
             port_cand_owner.insert(p.signal, o);
@@ -1720,7 +1900,7 @@ fn run_repcut_for_k(
             let Some(owner) = oc.cand_owner else {
                 continue;
             };
-            let conflict = oc.cone.to_sorted_indices().into_iter().any(|nidx| {
+            let conflict = oc.cone.any_bit(|nidx| {
                 graph.node_writes_sigs[nidx].iter().any(|&wsig| {
                     flat.signal(wsig).kind == SignalKind::PortOutput
                         && port_cand_owner.get(&wsig) != Some(&owner)
@@ -1756,39 +1936,166 @@ fn run_repcut_for_k(
     let mut parallel_outputs = 0usize;
     for (pid, ps) in part_specs.iter_mut().enumerate() {
         parallel_outputs += ps.owned_outputs.len();
-        ps.owned_output_comb_nodes = part_out_cones[pid]
-            .to_sorted_indices()
-            .into_iter()
-            .map(|idx| analyzed.comb_topo[idx])
-            .collect();
+        part_out_cones[pid].for_each_bit(|idx| {
+            ps.owned_output_comb_nodes.push(analyzed.comb_topo[idx]);
+        });
     }
-    let post_barrier_output_comb_nodes: Vec<CombNode> = post_barrier_cone
-        .to_sorted_indices()
-        .into_iter()
-        .map(|idx| analyzed.comb_topo[idx])
-        .collect();
+    let mut post_barrier_output_comb_nodes: Vec<CombNode> = Vec::new();
+    post_barrier_cone.for_each_bit(|idx| {
+        post_barrier_output_comb_nodes.push(analyzed.comb_topo[idx]);
+    });
 
-    let report = make_report(None, parallel_outputs, post_barrier_outputs.len());
+    report.parallel_outputs = parallel_outputs;
+    report.post_barrier_outputs = post_barrier_outputs.len();
 
     let plan = DomainPartitionPlan {
         clock: dom.clock,
         partitions: part_specs,
-        reg_owner,
-        boundary_regs,
+        reg_owner: reg_owner.into_iter().collect(),
+        boundary_regs: boundary_regs.into_iter().collect(),
         boundary_reg_uncond,
-        mem_owner,
-        boundary_sync_rams,
-        island_owner,
-        boundary_islands,
+        mem_owner: mem_owner.into_iter().collect(),
+        boundary_sync_rams: boundary_sync_rams.into_iter().collect(),
+        island_owner: island_owner.into_iter().collect(),
+        boundary_islands: boundary_islands.into_iter().collect(),
         post_barrier_output_comb_nodes,
-        report: report.clone(),
     };
-    (Some(plan), report)
+    (plan, report)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MIN_PREDICTED_SPEEDUP, predict_speedup};
+    use std::collections::{HashMap, HashSet};
+
+    use neo_ir::{
+        BinaryOp, BitConst, CaseItem, Expr, HwType, IrAssign, IrCombBlock, LValue, SignalId,
+        SignalKind, Stmt,
+    };
+
+    use super::{
+        BitSet, CoarsenCluster, MIN_PREDICTED_SPEEDUP, PartBucket, expr_ops, predict_speedup,
+        refine_buckets_phase_c, stmt_cost,
+    };
+    use crate::analysis;
+    use crate::fast_hash::FastSet;
+    use crate::flatten::{FlatDesign, FlatScope, FlatSigId, FlatSignal};
+    use crate::seq_opt::WireDefIndex;
+
+    fn make_sig(id: u32, name: &str, kind: SignalKind, width: u32) -> FlatSignal {
+        FlatSignal {
+            id: FlatSigId(id),
+            name: name.to_string(),
+            path: vec![name.to_string()],
+            kind,
+            width,
+            hw_type: HwType::Bits { width },
+            timing: None,
+        }
+    }
+
+    fn make_flat(signals: Vec<FlatSignal>) -> FlatDesign {
+        FlatDesign {
+            top_name: "Top".to_string(),
+            hierarchy: FlatScope {
+                name: "Top".to_string(),
+                module: "Top".to_string(),
+                source_module: "Top".to_string(),
+                loc: None,
+                signals: vec![],
+                children: vec![],
+            },
+            clocks: vec![],
+            ports: vec![],
+            signals,
+            assigns: vec![],
+            comb_blocks: vec![],
+            seq_blocks: vec![],
+            memories: vec![],
+            assertions: vec![],
+            submodules: vec![],
+            submodule_insts: vec![],
+            submodule_eval_blocks: HashMap::new(),
+        }
+    }
+
+    fn sig_expr(id: u32, width: u32) -> Expr {
+        Expr::Signal {
+            id: SignalId(id),
+            width,
+        }
+    }
+
+    fn refine_buckets_brute_force(
+        buckets: &mut [PartBucket],
+        clusters: &[CoarsenCluster],
+        node_costs: &[f64],
+        num_nodes: usize,
+    ) {
+        let actual_k = buckets.len();
+        let recompute_bucket = |b: &mut PartBucket| {
+            b.cone = BitSet::new(num_nodes);
+            b.seq_cost = 0.0;
+            for &ci in &b.clusters {
+                b.cone.union_with(&clusters[ci].cone);
+                b.seq_cost += clusters[ci].seq_cost;
+            }
+            b.comb_cost = b.cone.total_cost(node_costs);
+        };
+        for _pass in 0..8 {
+            let (p_max, max_cost) = buckets
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i, b.seq_cost + b.comb_cost))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            if buckets[p_max].clusters.len() <= 1 {
+                break;
+            }
+            let mut best_move: Option<(usize, usize, f64)> = None;
+            for pos in 0..buckets[p_max].clusters.len() {
+                let ci = buckets[p_max].clusters[pos];
+                let mut src_cone = BitSet::new(num_nodes);
+                let mut src_seq = 0.0;
+                for (other_pos, &other_ci) in buckets[p_max].clusters.iter().enumerate() {
+                    if other_pos != pos {
+                        src_cone.union_with(&clusters[other_ci].cone);
+                        src_seq += clusters[other_ci].seq_cost;
+                    }
+                }
+                let src_new_cost = src_seq + src_cone.total_cost(node_costs);
+                for dst in 0..actual_k {
+                    if dst == p_max {
+                        continue;
+                    }
+                    let added_comb = buckets[dst]
+                        .cone
+                        .union_cost_delta(&clusters[ci].cone, node_costs);
+                    let dst_new_cost = buckets[dst].seq_cost
+                        + buckets[dst].comb_cost
+                        + clusters[ci].seq_cost
+                        + added_comb;
+                    let mut overall_max = src_new_cost.max(dst_new_cost);
+                    for (oi, ob) in buckets.iter().enumerate() {
+                        if oi != p_max && oi != dst {
+                            overall_max = overall_max.max(ob.seq_cost + ob.comb_cost);
+                        }
+                    }
+                    if overall_max + 1e-6 < max_cost
+                        && best_move.is_none_or(|(_, _, bm)| overall_max < bm)
+                    {
+                        best_move = Some((pos, dst, overall_max));
+                    }
+                }
+            }
+            let Some((pos, dst, _)) = best_move else {
+                break;
+            };
+            let ci = buckets[p_max].clusters.swap_remove(pos);
+            buckets[dst].clusters.push(ci);
+            recompute_bucket(&mut buckets[p_max]);
+            recompute_bucket(&mut buckets[dst]);
+        }
+    }
 
     /// Work metrics of real designs with their measured partitioned speedup (i9-13900).
     #[test]
@@ -1834,5 +2141,423 @@ mod tests {
             .max_by(|a, b| predict(a).total_cmp(&predict(b)))
             .unwrap();
         assert_eq!(fastest.0, "QuadBoomChip K=4");
+    }
+
+    #[test]
+    fn single_pass_unconditional_coverage_matches_is_unconditionally_assigned() {
+        let cond = FlatSigId(0);
+        let sel = FlatSigId(1);
+        let val = FlatSigId(2);
+        let r_whole = FlatSigId(3);
+        let r_disjoint_full = FlatSigId(4);
+        let r_overlap_full = FlatSigId(5);
+        let r_gap = FlatSigId(6);
+        let r_if_both_plus_tail = FlatSigId(7);
+        let r_if_no_else = FlatSigId(8);
+        let r_case_exhaustive = FlatSigId(9);
+        let r_case_non_exhaustive = FlatSigId(10);
+        let r_case_default_empty_arm = FlatSigId(11);
+        let r_zero_width = FlatSigId(12);
+        let r_ignored = FlatSigId(13);
+
+        let flat = make_flat(vec![
+            make_sig(0, "cond", SignalKind::PortInput, 1),
+            make_sig(1, "sel", SignalKind::PortInput, 2),
+            make_sig(2, "val", SignalKind::PortInput, 8),
+            make_sig(3, "r_whole", SignalKind::Reg, 8),
+            make_sig(4, "r_disjoint_full", SignalKind::Reg, 8),
+            make_sig(5, "r_overlap_full", SignalKind::Reg, 8),
+            make_sig(6, "r_gap", SignalKind::Reg, 8),
+            make_sig(7, "r_if_both_plus_tail", SignalKind::Reg, 8),
+            make_sig(8, "r_if_no_else", SignalKind::Reg, 8),
+            make_sig(9, "r_case_exhaustive", SignalKind::Reg, 8),
+            make_sig(10, "r_case_non_exhaustive", SignalKind::Reg, 8),
+            make_sig(11, "r_case_default_empty_arm", SignalKind::Reg, 8),
+            make_sig(12, "r_zero_width", SignalKind::Reg, 0),
+            make_sig(13, "r_ignored", SignalKind::Reg, 8),
+        ]);
+
+        let assign_whole = |r: FlatSigId| Stmt::Assign {
+            lhs: LValue::Whole {
+                signal: SignalId(r.0),
+            },
+            rhs: sig_expr(val.0, 8),
+        };
+        let assign_slice = |r: FlatSigId, lo: u32, width: u32| Stmt::Assign {
+            lhs: LValue::Slice {
+                signal: SignalId(r.0),
+                lo,
+                width,
+            },
+            rhs: Expr::Const(BitConst::from_u64(0, width)),
+        };
+
+        let stmts = vec![
+            assign_whole(r_whole),
+            assign_whole(r_ignored),
+            // Disjoint slices [0..3] + [3..8]
+            assign_slice(r_disjoint_full, 0, 3),
+            assign_slice(r_disjoint_full, 3, 5),
+            // Overlapping slices [0..5] + [3..12] (clamped to width 8)
+            assign_slice(r_overlap_full, 0, 5),
+            assign_slice(r_overlap_full, 3, 9),
+            // Gap at bit 3: [0..3] + [4..8]
+            assign_slice(r_gap, 0, 3),
+            assign_slice(r_gap, 4, 4),
+            // If/else where both arms cover [0..4], followed by [4..8]
+            Stmt::If {
+                cond: sig_expr(cond.0, 1),
+                then_stmts: vec![assign_whole(r_if_both_plus_tail)],
+                else_stmts: vec![assign_slice(r_if_both_plus_tail, 0, 4)],
+            },
+            assign_slice(r_if_both_plus_tail, 4, 4),
+            // If without else
+            Stmt::If {
+                cond: sig_expr(cond.0, 1),
+                then_stmts: vec![assign_whole(r_if_no_else)],
+                else_stmts: vec![],
+            },
+            // Exhaustive 2-bit case without default (all 4 patterns)
+            Stmt::Case {
+                scrutinee: sig_expr(sel.0, 2),
+                items: vec![
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(0, 2), BitConst::from_u64(1, 2)],
+                        stmts: vec![assign_whole(r_case_exhaustive)],
+                    },
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(2, 2)],
+                        stmts: vec![
+                            assign_slice(r_case_exhaustive, 0, 4),
+                            assign_slice(r_case_exhaustive, 4, 4),
+                        ],
+                    },
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(3, 2)],
+                        stmts: vec![assign_slice(r_case_exhaustive, 0, 6)],
+                    },
+                ],
+                default: vec![],
+                unique: false,
+            },
+            assign_slice(r_case_exhaustive, 6, 2),
+            // Non-exhaustive 2-bit case without default (missing pattern 3)
+            Stmt::Case {
+                scrutinee: sig_expr(sel.0, 2),
+                items: vec![
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(0, 2), BitConst::from_u64(1, 2)],
+                        stmts: vec![assign_whole(r_case_non_exhaustive)],
+                    },
+                    CaseItem {
+                        patterns: vec![BitConst::from_u64(2, 2)],
+                        stmts: vec![assign_whole(r_case_non_exhaustive)],
+                    },
+                ],
+                default: vec![],
+                unique: false,
+            },
+            // Case with default but an empty item arm
+            Stmt::Case {
+                scrutinee: sig_expr(sel.0, 2),
+                items: vec![CaseItem {
+                    patterns: vec![BitConst::from_u64(0, 2)],
+                    stmts: vec![],
+                }],
+                default: vec![assign_whole(r_case_default_empty_arm)],
+                unique: false,
+            },
+        ];
+
+        let target_regs = [
+            r_whole,
+            r_disjoint_full,
+            r_overlap_full,
+            r_gap,
+            r_if_both_plus_tail,
+            r_if_no_else,
+            r_case_exhaustive,
+            r_case_non_exhaustive,
+            r_case_default_empty_arm,
+            r_zero_width,
+        ];
+        let targets: FastSet<FlatSigId> = target_regs.iter().copied().collect();
+        let got = analysis::unconditionally_assigned_regs(&stmts, &targets, &flat);
+
+        assert!(!got.contains(&r_ignored));
+        for &r in &target_regs {
+            let expected = analysis::is_unconditionally_assigned(&stmts, r, flat.signal(r).width);
+            assert_eq!(
+                got.contains(&r),
+                expected,
+                "mismatch for signal {:?} ({})",
+                r,
+                flat.signal(r).name
+            );
+        }
+        assert!(got.contains(&r_whole));
+        assert!(got.contains(&r_disjoint_full));
+        assert!(got.contains(&r_overlap_full));
+        assert!(!got.contains(&r_gap));
+        assert!(got.contains(&r_if_both_plus_tail));
+        assert!(!got.contains(&r_if_no_else));
+        assert!(got.contains(&r_case_exhaustive));
+        assert!(!got.contains(&r_case_non_exhaustive));
+        assert!(!got.contains(&r_case_default_empty_arm));
+        assert!(got.contains(&r_zero_width));
+    }
+
+    #[test]
+    fn phase_c_refcnt_matches_brute_force_cone_recomputation() {
+        let num_nodes = 135;
+        let node_costs: Vec<f64> = (0..num_nodes).map(|i| 1.0 + (i % 7) as f64 * 0.5).collect();
+
+        let make_cluster = |bits: &[usize], seq_cost: f64| -> CoarsenCluster {
+            let mut cone = BitSet::new(num_nodes);
+            for &b in bits {
+                cone.set(b);
+            }
+            let comb_cost = cone.total_cost(&node_costs);
+            CoarsenCluster {
+                unit_indices: vec![],
+                cone,
+                writes_regs: FastSet::default(),
+                reg_reads: FastSet::default(),
+                seq_cost,
+                comb_cost,
+                scope_id: 0,
+            }
+        };
+
+        // Construct clusters with unique and shared nodes across multiple 64-bit words so
+        // Phase C performs multiple moves and switches `p_max` across passes.
+        let clusters = vec![
+            make_cluster(&[0, 1, 2, 63, 64, 130], 40.0),
+            make_cluster(&[1, 2, 10, 11, 64, 131], 35.0),
+            make_cluster(&[2, 20, 21, 22, 65, 132], 32.0),
+            make_cluster(&[30, 31, 63, 130], 28.0),
+            make_cluster(&[40, 41, 42, 70], 8.0),
+            make_cluster(&[50, 51, 80, 81], 6.0),
+        ];
+
+        let make_buckets = |groups: &[&[usize]]| -> Vec<PartBucket> {
+            groups
+                .iter()
+                .map(|&cs| {
+                    let mut cone = BitSet::new(num_nodes);
+                    let mut seq_cost = 0.0;
+                    for &ci in cs {
+                        cone.union_with(&clusters[ci].cone);
+                        seq_cost += clusters[ci].seq_cost;
+                    }
+                    let comb_cost = cone.total_cost(&node_costs);
+                    PartBucket {
+                        clusters: cs.to_vec(),
+                        cone,
+                        seq_cost,
+                        comb_cost,
+                    }
+                })
+                .collect()
+        };
+
+        let init = [&[0, 1, 2, 3][..], &[4][..], &[5][..]];
+        let mut fast_buckets = make_buckets(&init);
+        let mut ref_buckets = make_buckets(&init);
+
+        refine_buckets_phase_c(&mut fast_buckets, &clusters, &node_costs, num_nodes);
+        refine_buckets_brute_force(&mut ref_buckets, &clusters, &node_costs, num_nodes);
+
+        assert!(fast_buckets[0].clusters.len() < 4);
+        for (fb, rb) in fast_buckets.iter().zip(ref_buckets.iter()) {
+            assert_eq!(fb.clusters, rb.clusters);
+            assert_eq!(fb.cone.words, rb.cone.words);
+            assert!((fb.seq_cost - rb.seq_cost).abs() < 1e-12);
+            assert!((fb.comb_cost - rb.comb_cost).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn wire_def_index_filter_safe_for_available_matches_filter_safe() {
+        let mut flat = make_flat(vec![
+            make_sig(0, "in_a", SignalKind::PortInput, 8),
+            make_sig(1, "reg_safe", SignalKind::Reg, 8),
+            make_sig(2, "reg_mut", SignalKind::Reg, 8),
+            make_sig(3, "w_avail_ok", SignalKind::Wire, 8),
+            make_sig(4, "w_avail_chain", SignalKind::Wire, 8),
+            make_sig(5, "w_avail_bad_reg", SignalKind::Wire, 8),
+            make_sig(6, "w_avail_bad_dep", SignalKind::Wire, 8),
+            make_sig(7, "w_outside", SignalKind::Wire, 8),
+            make_sig(8, "w_multi", SignalKind::Wire, 8),
+            make_sig(9, "w_cb", SignalKind::Wire, 8),
+            make_sig(10, "out_avail", SignalKind::PortOutput, 8),
+            make_sig(11, "out_unavail", SignalKind::PortOutput, 8),
+            make_sig(12, "w_reads_out_avail", SignalKind::Wire, 8),
+            make_sig(13, "w_reads_out_unavail", SignalKind::Wire, 8),
+        ]);
+        let add_expr = |a: u32, b: u32| Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(sig_expr(a, 8)),
+            rhs: Box::new(sig_expr(b, 8)),
+            width: 8,
+        };
+        flat.assigns = vec![
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(3) },
+                rhs: add_expr(0, 1),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(4) },
+                rhs: sig_expr(3, 8),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(5) },
+                rhs: sig_expr(2, 8),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(6) },
+                rhs: sig_expr(7, 8),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(7) },
+                rhs: sig_expr(1, 8),
+            },
+            IrAssign {
+                lhs: LValue::Slice {
+                    signal: SignalId(8),
+                    lo: 0,
+                    width: 4,
+                },
+                rhs: Expr::Const(BitConst::from_u64(0, 4)),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(10) },
+                rhs: sig_expr(1, 8),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(12) },
+                rhs: sig_expr(10, 8),
+            },
+            IrAssign {
+                lhs: LValue::Whole { signal: SignalId(13) },
+                rhs: sig_expr(11, 8),
+            },
+        ];
+        flat.comb_blocks = vec![IrCombBlock {
+            name: None,
+            stmts: vec![Stmt::Assign {
+                lhs: LValue::Whole { signal: SignalId(9) },
+                rhs: sig_expr(1, 8),
+            }],
+        }];
+
+        let index = WireDefIndex::build(&flat);
+        let unshadowed = HashSet::from([FlatSigId(2)]);
+        let avail_out = HashSet::from([FlatSigId(10)]);
+
+        // 1. When `avail_w` covers all wires, `filter_safe_for_available` matches `filter_safe` identically.
+        let all_wires = HashSet::from([
+            FlatSigId(3),
+            FlatSigId(4),
+            FlatSigId(5),
+            FlatSigId(6),
+            FlatSigId(7),
+            FlatSigId(8),
+            FlatSigId(9),
+            FlatSigId(12),
+            FlatSigId(13),
+        ]);
+        let full_ref = index.filter_safe(&flat, &unshadowed, &all_wires, &avail_out);
+        let full_fast = index.filter_safe_for_available(&flat, &unshadowed, &all_wires, &avail_out);
+        assert_eq!(full_fast, full_ref);
+
+        // 2. On a subset of `available_wires`, `filter_safe_for_available` matches `filter_safe` on all
+        //    signals in `available_wires | available_outputs`.
+        let sub_wires = HashSet::from([
+            FlatSigId(3),
+            FlatSigId(4),
+            FlatSigId(5),
+            FlatSigId(6),
+            FlatSigId(8),
+            FlatSigId(9),
+            FlatSigId(12),
+            FlatSigId(13),
+        ]);
+        let sub_ref = index.filter_safe(&flat, &unshadowed, &sub_wires, &avail_out);
+        let sub_fast = index.filter_safe_for_available(&flat, &unshadowed, &sub_wires, &avail_out);
+        for &s in sub_wires.iter().chain(avail_out.iter()) {
+            assert_eq!(sub_fast.get(&s), sub_ref.get(&s), "mismatch on {:?}", s);
+        }
+        assert!(sub_fast.contains_key(&FlatSigId(3)));
+        assert!(sub_fast.contains_key(&FlatSigId(4)));
+        assert!(sub_fast.contains_key(&FlatSigId(10)));
+        assert!(sub_fast.contains_key(&FlatSigId(12)));
+        assert!(!sub_fast.contains_key(&FlatSigId(5)));
+        assert!(!sub_fast.contains_key(&FlatSigId(6)));
+        assert!(!sub_fast.contains_key(&FlatSigId(7)));
+        assert!(!sub_fast.contains_key(&FlatSigId(13)));
+
+        // 3. `extend_safe_for_exprs` matches `filter_safe` on reachable predicate/expression cones.
+        let e_chain = sig_expr(4, 8);
+        let e_bad = sig_expr(6, 8);
+        let mut cone_defs = Default::default();
+        let mut visited = FastSet::default();
+        index.extend_safe_for_exprs(
+            &flat,
+            &[&e_chain, &e_bad],
+            &unshadowed,
+            &[&sub_wires],
+            &[&avail_out],
+            None,
+            &mut visited,
+            &mut cone_defs,
+        );
+        assert_eq!(cone_defs.get(&FlatSigId(4)), sub_ref.get(&FlatSigId(4)));
+        assert_eq!(cone_defs.get(&FlatSigId(3)), sub_ref.get(&FlatSigId(3)));
+        assert!(!cone_defs.contains_key(&FlatSigId(6)));
+    }
+
+    #[test]
+    fn iterative_expr_ops_and_stmt_cost_handle_deep_trees() {
+        let flat = make_flat(vec![
+            make_sig(0, "c", SignalKind::PortInput, 1),
+            make_sig(1, "x", SignalKind::PortInput, 8),
+            make_sig(2, "r", SignalKind::Reg, 8),
+        ]);
+        let mut deep_expr = sig_expr(1, 8);
+        for _ in 0..2000 {
+            deep_expr = Expr::Mux {
+                cond: Box::new(sig_expr(0, 1)),
+                then_val: Box::new(deep_expr),
+                else_val: Box::new(sig_expr(1, 8)),
+                width: 8,
+            };
+        }
+        assert_eq!(expr_ops(&deep_expr), 2000);
+
+        let mut deep_stmts = vec![Stmt::Assign {
+            lhs: LValue::Whole { signal: SignalId(2) },
+            rhs: sig_expr(1, 8),
+        }];
+        for _ in 0..2000 {
+            deep_stmts = vec![Stmt::If {
+                cond: sig_expr(0, 1),
+                then_stmts: deep_stmts,
+                else_stmts: vec![],
+            }];
+        }
+        let c = stmt_cost(&deep_stmts, 0, &flat);
+        assert!(c > 1.9 && c < 2.1, "unexpected deep stmt_cost {c}");
+
+        let mut bs = BitSet::new(200);
+        for b in [0, 63, 64, 127, 128, 199] {
+            bs.set(b);
+        }
+        bs.clear(63);
+        let mut seen = Vec::new();
+        bs.for_each_bit(|b| seen.push(b));
+        assert_eq!(seen, vec![0, 64, 127, 128, 199]);
+        assert!(bs.any_bit(|b| b == 128));
+        assert!(!bs.any_bit(|b| b == 63));
     }
 }

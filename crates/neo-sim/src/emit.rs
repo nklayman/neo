@@ -11,8 +11,9 @@ use crate::SimError;
 use crate::analysis::{
     AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
     PipelineIsland, collect_expr_sigs, collect_seq_shadow_needs, collect_stmt_sig_io,
-    visit_expr_sigs,
+    visit_expr_sigs, visit_stmt_sig_io,
 };
+use crate::fast_hash::{FastMap, FastSet};
 use crate::array_opt::{UnpackedArrayInfo, find_unpacked_array_regs};
 use crate::comb_opt::{
     CaseSinkPlan, CombIdxExpr, PreSeqGuardPlan, SchedItem, SparseCombLoop,
@@ -328,6 +329,184 @@ pub(crate) struct PartitionSubset<'a> {
     pub(crate) island_set: HashSet<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PredDef<'a> {
+    Assign(&'a Expr),
+    CombBlock(&'a [Stmt]),
+}
+
+/// Precomputed domain-level reader/writer/predicate metadata shared across `step_<clk>()`,
+/// `step_<clk>_reset()`, and all RepCut partitions `0..K-1`.
+pub(crate) struct DomainAssertionIndex<'a> {
+    pub(crate) non_assert_readers: FastSet<FlatSigId>,
+    pub(crate) writer_counts: FastMap<FlatSigId, usize>,
+    pub(crate) pred_defs: FastMap<FlatSigId, PredDef<'a>>,
+    pub(crate) pred_assert_counts_steady: FastMap<FlatSigId, usize>,
+    pub(crate) pred_assert_counts_reset: FastMap<FlatSigId, usize>,
+}
+
+impl<'a> DomainAssertionIndex<'a> {
+    fn build_flat_base(
+        flat: &'a FlatDesign,
+    ) -> (
+        FastSet<FlatSigId>,
+        FastMap<FlatSigId, usize>,
+        FastMap<FlatSigId, PredDef<'a>>,
+    ) {
+        let mut base_readers: FastSet<FlatSigId> = FastSet::default();
+        let mut writer_counts: FastMap<FlatSigId, usize> = FastMap::default();
+        let mut pred_defs: FastMap<FlatSigId, PredDef<'a>> = FastMap::default();
+
+        for a in &flat.assigns {
+            visit_expr_sigs(&a.rhs, |r| {
+                base_readers.insert(r);
+            });
+            let s = FlatSigId(a.lhs.signal().0);
+            *writer_counts.entry(s).or_insert(0) += 1;
+            if let LValue::Whole { .. } = a.lhs {
+                pred_defs.insert(s, PredDef::Assign(&a.rhs));
+            }
+        }
+
+        let mut ws: FastSet<FlatSigId> = FastSet::default();
+        for cb in &flat.comb_blocks {
+            ws.clear();
+            visit_stmt_sig_io(
+                &cb.stmts,
+                &mut |w| {
+                    ws.insert(w);
+                },
+                &mut |r| {
+                    base_readers.insert(r);
+                },
+            );
+            for &w in &ws {
+                *writer_counts.entry(w).or_insert(0) += 1;
+            }
+            if ws.len() == 1
+                && let Some(&w) = ws.iter().next()
+            {
+                pred_defs.insert(w, PredDef::CombBlock(&cb.stmts));
+            }
+        }
+
+        (base_readers, writer_counts, pred_defs)
+    }
+
+    fn from_flat_base(
+        flat: &'a FlatDesign,
+        dom: &ClockDomainAnalysis,
+        mut non_assert_readers: FastSet<FlatSigId>,
+        writer_counts: FastMap<FlatSigId, usize>,
+        pred_defs: FastMap<FlatSigId, PredDef<'a>>,
+    ) -> Self {
+        for stm in [
+            &dom.stateful_reset_seq_stmts,
+            &dom.stateful_unreset_seq_stmts,
+            &dom.stateful_reset_stmts,
+        ] {
+            visit_stmt_sig_io(
+                stm,
+                &mut |_| {},
+                &mut |r| {
+                    non_assert_readers.insert(r);
+                },
+            );
+        }
+        for ram in &flat.memories {
+            if ram.clock == dom.clock {
+                if let Some(en) = ram.enable {
+                    non_assert_readers.insert(en);
+                }
+                non_assert_readers.extend([ram.waddr, ram.wdata, ram.wmask]);
+            }
+            if ram.synchronous && ram.read_clock == dom.clock {
+                if let Some(en) = ram.read_enable {
+                    non_assert_readers.insert(en);
+                }
+                non_assert_readers.insert(ram.raddr);
+            }
+        }
+        for isl in &dom.fused_islands {
+            non_assert_readers.extend(isl.input_signals.iter().copied());
+            if let Some(gate) = &isl.gate {
+                visit_expr_sigs(gate, |r| {
+                    non_assert_readers.insert(r);
+                });
+            }
+        }
+
+        let mut pred_assert_counts_steady: FastMap<FlatSigId, usize> = FastMap::default();
+        let mut pred_assert_counts_reset: FastMap<FlatSigId, usize> = FastMap::default();
+        for c in &flat.assertions {
+            if c.clock == dom.clock {
+                *pred_assert_counts_steady.entry(c.predicate).or_insert(0) += 1;
+                if !c.disabled_on_reset {
+                    *pred_assert_counts_reset.entry(c.predicate).or_insert(0) += 1;
+                }
+            }
+        }
+
+        Self {
+            non_assert_readers,
+            writer_counts,
+            pred_defs,
+            pred_assert_counts_steady,
+            pred_assert_counts_reset,
+        }
+    }
+
+    pub(crate) fn build_single(flat: &'a FlatDesign, dom: &ClockDomainAnalysis) -> Self {
+        let (base_readers, writer_counts, pred_defs) = Self::build_flat_base(flat);
+        Self::from_flat_base(flat, dom, base_readers, writer_counts, pred_defs)
+    }
+
+    pub(crate) fn build_for_domains(
+        flat: &'a FlatDesign,
+        domains: &[ClockDomainAnalysis],
+        enable_trace: bool,
+    ) -> FastMap<ClockId, Self> {
+        if enable_trace || flat.assertions.is_empty() || domains.is_empty() {
+            return FastMap::default();
+        }
+        let active_domains: Vec<&ClockDomainAnalysis> = domains
+            .iter()
+            .filter(|dom| flat.assertions.iter().any(|c| c.clock == dom.clock))
+            .collect();
+        if active_domains.is_empty() {
+            return FastMap::default();
+        }
+
+        let (base_readers, writer_counts, pred_defs) = Self::build_flat_base(flat);
+        let mut base_readers = Some(base_readers);
+        let mut writer_counts = Some(writer_counts);
+        let mut pred_defs = Some(pred_defs);
+
+        let mut out = FastMap::default();
+        let last = active_domains.len() - 1;
+        for (i, dom) in active_domains.into_iter().enumerate() {
+            let (nr, wc, pd) = if i == last {
+                (
+                    base_readers.take().unwrap(),
+                    writer_counts.take().unwrap(),
+                    pred_defs.take().unwrap(),
+                )
+            } else {
+                (
+                    base_readers.as_ref().unwrap().clone(),
+                    writer_counts.as_ref().unwrap().clone(),
+                    pred_defs.as_ref().unwrap().clone(),
+                )
+            };
+            out.insert(
+                dom.clock,
+                Self::from_flat_base(flat, dom, nr, wc, pd),
+            );
+        }
+        out
+    }
+}
+
 pub(crate) struct EmitShared<'a> {
     pub(crate) flat: &'a FlatDesign,
     pub(crate) analyzed: &'a AnalyzedDesign,
@@ -365,6 +544,8 @@ pub(crate) struct EmitShared<'a> {
     pub(crate) reset_port_sigs: HashSet<FlatSigId>,
     /// Precomputed single-writer whole-assign wire definitions for fast O(N) filtering.
     pub(crate) wire_def_index: WireDefIndex<'a>,
+    /// Precomputed per-domain assertion metadata (empty when tracing or no assertions exist).
+    pub(crate) domain_assertion_indices: FastMap<ClockId, DomainAssertionIndex<'a>>,
 }
 
 pub(crate) struct CppEmitter<'a> {
@@ -607,6 +788,11 @@ impl<'a> EmitShared<'a> {
             find_unpacked_array_regs(flat, analyzed)
         };
         let wire_def_index = WireDefIndex::build(flat);
+        let domain_assertion_indices = DomainAssertionIndex::build_for_domains(
+            flat,
+            &analyzed.domains,
+            options.enable_trace,
+        );
         Self {
             flat,
             analyzed,
@@ -629,6 +815,7 @@ impl<'a> EmitShared<'a> {
             gpu,
             reset_port_sigs,
             wire_def_index,
+            domain_assertion_indices,
         }
     }
 }
@@ -1698,10 +1885,16 @@ impl<'a> CppEmitter<'a> {
             self.emit_pipe_out_to_outputs_helper(isl, &domains[0])?;
             self.blank();
         }
-        let steady_plans: Vec<DomainSteadyPlan> =
+        let steady_plans: Vec<Option<DomainSteadyPlan>> =
             run_parallel(domains.iter().collect(), cg_threads, |dom| {
+                if self
+                    .active_partition_plan
+                    .is_some_and(|pp| pp.clock == dom.clock)
+                {
+                    return Ok(None);
+                }
                 let sub = CppEmitter::sub(self.shared, 0);
-                Ok(sub.plan_domain_steady_state(dom))
+                Ok(Some(sub.plan_domain_steady_state(dom)))
             })?;
 
         // 6. `eval_state_comb()` (if caching enabled) and `eval_comb()`.
@@ -1721,7 +1914,7 @@ impl<'a> CppEmitter<'a> {
         if !self.is_gpu() && domains.len() >= 2 && cg_threads > 1 {
             let dom_count = domains.len();
             let inner_threads = (cg_threads / dom_count).max(1);
-            let dom_items: Vec<(usize, &ClockDomainAnalysis, &DomainSteadyPlan)> = domains
+            let dom_items: Vec<(usize, &ClockDomainAnalysis, &Option<DomainSteadyPlan>)> = domains
                 .iter()
                 .zip(steady_plans.iter())
                 .enumerate()
@@ -2136,7 +2329,7 @@ impl<'a> CppEmitter<'a> {
     pub(crate) fn compute_eval_state_cached_guards(
         &self,
         domains: &[ClockDomainAnalysis],
-        steady_plans: &[DomainSteadyPlan],
+        steady_plans: &[Option<DomainSteadyPlan>],
     ) -> Option<HashMap<FlatSigId, HashSet<FlatSigId>>> {
         if !self.use_state_cache
             || !self.analyzed.input_output_comb_nodes.is_empty()
@@ -2153,7 +2346,8 @@ impl<'a> CppEmitter<'a> {
         {
             return None;
         }
-        let mut shared = steady_plans[0].cached_wire_guards.clone();
+        let steady_plan0 = steady_plans[0].as_ref()?;
+        let mut shared = steady_plan0.cached_wire_guards.clone();
         if self.flat.clocks[0].reset_port_name.is_some() {
             let (
                 _pre_nodes,
@@ -3099,7 +3293,7 @@ impl<'a> CppEmitter<'a> {
         dom_idx: usize,
         clk: &FlatClock,
         dom: &ClockDomainAnalysis,
-        steady_plan: &DomainSteadyPlan,
+        steady_plan: &Option<DomainSteadyPlan>,
         cg_threads: usize,
     ) -> Result<(), SimError> {
         let cname = cpp_ident(&clk.name);
@@ -3116,6 +3310,9 @@ impl<'a> CppEmitter<'a> {
                 cg_threads,
             );
         }
+        let steady_plan = steady_plan
+            .as_ref()
+            .expect("missing steady_plan for non-partitioned domain");
         let outlined_indices: Vec<usize> = steady_plan
             .groups
             .iter()
@@ -3860,6 +4057,7 @@ impl<'a> CppEmitter<'a> {
             None,
             available_wires,
             available_outputs,
+            self.domain_assertion_indices.get(&dom.clock),
         )
     }
 
@@ -3870,55 +4068,12 @@ impl<'a> CppEmitter<'a> {
         allowed_asserts: Option<&HashSet<usize>>,
         available_wires: &HashSet<FlatSigId>,
         available_outputs: &HashSet<FlatSigId>,
+        precomputed: Option<&DomainAssertionIndex<'a>>,
     ) -> FoldedAssertionPlan {
         if self.options.enable_trace || self.flat.assertions.is_empty() {
             return FoldedAssertionPlan::default();
         }
 
-        // 1. Collect signals read by any non-assertion construct (must never fold away).
-        let mut non_assert_readers: HashSet<FlatSigId> = HashSet::new();
-        for a in &self.flat.assigns {
-            collect_expr_sigs(&a.rhs, &mut non_assert_readers);
-        }
-        for cb in &self.flat.comb_blocks {
-            let mut ws = HashSet::new();
-            collect_stmt_sig_io(&cb.stmts, &mut ws, &mut non_assert_readers);
-        }
-        for stm in [
-            &dom.stateful_reset_seq_stmts,
-            &dom.stateful_unreset_seq_stmts,
-            &dom.stateful_reset_stmts,
-        ] {
-            let mut ws = HashSet::new();
-            collect_stmt_sig_io(stm, &mut ws, &mut non_assert_readers);
-        }
-        for ram in &self.flat.memories {
-            if ram.clock == dom.clock {
-                if let Some(en) = ram.enable {
-                    non_assert_readers.insert(en);
-                }
-                non_assert_readers.extend([ram.waddr, ram.wdata, ram.wmask]);
-            }
-            if ram.synchronous && ram.read_clock == dom.clock {
-                if let Some(en) = ram.read_enable {
-                    non_assert_readers.insert(en);
-                }
-                non_assert_readers.insert(ram.raddr);
-            }
-        }
-        for isl in &dom.fused_islands {
-            non_assert_readers.extend(isl.input_signals.iter().copied());
-            if let Some(gate) = &isl.gate {
-                collect_expr_sigs(gate, &mut non_assert_readers);
-            }
-        }
-
-        let mut pred_assert_counts: HashMap<FlatSigId, usize> = HashMap::new();
-        for c in &self.flat.assertions {
-            if c.clock == dom.clock && !(reset_active && c.disabled_on_reset) {
-                *pred_assert_counts.entry(c.predicate).or_insert(0) += 1;
-            }
-        }
         let active_checks: Vec<(usize, &crate::flatten::FlatAssertion)> = self
             .flat
             .assertions
@@ -3930,41 +4085,29 @@ impl<'a> CppEmitter<'a> {
                     && allowed_asserts.is_none_or(|s| s.contains(ai))
             })
             .collect();
-
-        // Build map of unique writers (`CombBlock` or `Assign`) for assertion predicates.
-        enum PredDef<'b> {
-            Assign(&'b Expr),
-            CombBlock(&'b [Stmt]),
-        }
-        let mut writer_counts: HashMap<FlatSigId, usize> = HashMap::new();
-        let mut pred_defs: HashMap<FlatSigId, PredDef<'_>> = HashMap::new();
-        for a in &self.flat.assigns {
-            let s = FlatSigId(a.lhs.signal().0);
-            *writer_counts.entry(s).or_insert(0) += 1;
-            if let LValue::Whole { .. } = a.lhs {
-                pred_defs.insert(s, PredDef::Assign(&a.rhs));
-            }
-        }
-        for cb in &self.flat.comb_blocks {
-            let mut ws = HashSet::new();
-            let mut rs = HashSet::new();
-            collect_stmt_sig_io(&cb.stmts, &mut ws, &mut rs);
-            for &w in &ws {
-                *writer_counts.entry(w).or_insert(0) += 1;
-            }
-            if ws.len() == 1
-                && let Some(&w) = ws.iter().next()
-            {
-                pred_defs.insert(w, PredDef::CombBlock(&cb.stmts));
-            }
+        if active_checks.len() < 2 {
+            return FoldedAssertionPlan::default();
         }
 
-        let assert_wire_defs = self.wire_def_index.filter_safe(
-            self.flat,
-            &HashSet::new(),
-            available_wires,
-            available_outputs,
-        );
+        let local_index;
+        let assert_idx = if let Some(idx) = precomputed.or_else(|| self.domain_assertion_indices.get(&dom.clock)) {
+            idx
+        } else {
+            local_index = DomainAssertionIndex::build_single(self.flat, dom);
+            &local_index
+        };
+        let non_assert_readers = &assert_idx.non_assert_readers;
+        let writer_counts = &assert_idx.writer_counts;
+        let pred_defs = &assert_idx.pred_defs;
+        let pred_assert_counts = if reset_active {
+            &assert_idx.pred_assert_counts_reset
+        } else {
+            &assert_idx.pred_assert_counts_steady
+        };
+
+        let mut assert_wire_defs = WireDefs::default();
+        let mut assert_wire_visited: FastSet<FlatSigId> = FastSet::default();
+        let empty_unshadowed = HashSet::new();
 
         let is_eligible_pred = |pred: FlatSigId| -> bool {
             let info = self.flat.signal(pred);
@@ -4121,6 +4264,21 @@ impl<'a> CppEmitter<'a> {
                     skip_conds.push(skip_opt);
                     enq_conds.push(enq_c);
                     body_exprs.push(body_e);
+                }
+                if ok {
+                    let mut cone_exprs: Vec<&Expr> = Vec::with_capacity(enq_conds.len() * 2);
+                    cone_exprs.extend(enq_conds.iter().copied());
+                    cone_exprs.extend(skip_conds.iter().flatten().copied());
+                    self.wire_def_index.extend_safe_for_exprs(
+                        self.flat,
+                        &cone_exprs,
+                        &empty_unshadowed,
+                        &[available_wires],
+                        &[available_outputs],
+                        None,
+                        &mut assert_wire_visited,
+                        &mut assert_wire_defs,
+                    );
                 }
                 if ok
                     && let Some(IndexedGuard::SingleIndex {
@@ -5200,7 +5358,7 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let candidate_wire_defs = self.wire_def_index.filter_safe(
+        let candidate_wire_defs = self.wire_def_index.filter_safe_for_available(
             self.flat,
             &HashSet::new(),
             &available_wires,
@@ -5271,6 +5429,7 @@ impl<'a> CppEmitter<'a> {
             assert_set,
             &available_wires,
             &available_outputs,
+            self.domain_assertion_indices.get(&dom.clock),
         );
         let (unconditional_reads, extra_guarded_reads) = self.seed_domain_guard_uses_subset(
             dom,
@@ -7883,7 +8042,7 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let candidate_wire_defs = self.wire_def_index.filter_safe(
+        let candidate_wire_defs = self.wire_def_index.filter_safe_for_available(
             self.flat,
             &HashSet::new(),
             &available_wires,

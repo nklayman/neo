@@ -2052,10 +2052,16 @@ impl<'a> SplitEmitter<'a> {
         let base_em = CppEmitter::new(shared);
         let all_islands = base_em.sorted_islands();
         let domains = analyzed.domains.clone();
-        let steady_plans: Vec<DomainSteadyPlan> =
+        let steady_plans: Vec<Option<DomainSteadyPlan>> =
             run_parallel(domains.iter().collect(), cg_threads, |dom| {
+                if shared
+                    .active_partition_plan
+                    .is_some_and(|pp| pp.clock == dom.clock)
+                {
+                    return Ok(None);
+                }
                 let sub = CppEmitter::sub(shared, 0);
-                Ok(sub.plan_domain_steady_state(dom))
+                Ok(Some(sub.plan_domain_steady_state(dom)))
             })?;
         let shared_c_guards = base_em.compute_eval_state_cached_guards(&domains, &steady_plans);
 
@@ -2247,8 +2253,8 @@ impl<'a> SplitEmitter<'a> {
         header.blank();
 
         // 4. Per-clock stepping, reset, batch, and RepCut methods
-        let steady_plans_shared: Vec<Arc<DomainSteadyPlan>> =
-            steady_plans.into_iter().map(Arc::new).collect();
+        let steady_plans_shared: Vec<Option<Arc<DomainSteadyPlan>>> =
+            steady_plans.into_iter().map(|opt| opt.map(Arc::new)).collect();
         for (dom_idx, (dom, steady_plan)) in
             domains.iter().zip(steady_plans_shared.iter()).enumerate()
         {
@@ -2882,13 +2888,16 @@ impl<'a> SplitEmitter<'a> {
         dom_idx: usize,
         clk: &FlatClock,
         dom: &Arc<ClockDomainAnalysis>,
-        steady_plan: &Arc<DomainSteadyPlan>,
+        steady_plan: &Option<Arc<DomainSteadyPlan>>,
         header: &mut CppEmitter<'a>,
         priv_frames: &mut CppEmitter<'a>,
         priv_decls: &mut CppEmitter<'a>,
         jobs: &mut Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + 'a>>,
         next_id: &mut usize,
     ) -> Result<(), SimError> {
+        let steady_plan = steady_plan
+            .as_ref()
+            .expect("missing steady_plan for non-partitioned domain");
         let shared = self.shared;
         let cls = &shared.class_name;
         let cname = cpp_ident(&clk.name);

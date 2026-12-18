@@ -8,6 +8,7 @@ use neo_ir::{
 };
 
 use crate::SimError;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::flatten::{ClockId, FlatClock, FlatDesign, FlatSeqBlock, FlatSigId, FlatTiming};
 
 /// A combinational evaluation unit in the flattened design.
@@ -480,7 +481,8 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut reg_full_const_reset: HashMap<FlatSigId, bool> = HashMap::new();
         // Enables of registers written only as `if gate { <full write> }`.
         let mut reg_gate: HashMap<FlatSigId, Expr> = HashMap::new();
-        let mut uncond_by_sbi: HashMap<usize, HashMap<FlatSigId, Vec<(u32, u32)>>> = HashMap::new();
+        let mut uncond_by_sbi: FastMap<usize, FastMap<FlatSigId, Vec<(u32, u32)>>> =
+            FastMap::default();
 
         for &r in &regs_on_clk {
             let sig = flat.signal(r);
@@ -506,7 +508,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             // A gated stage is checked as its inner write; the island keeps the gate.
             let uncond_map = uncond_by_sbi
                 .entry(sbis[0])
-                .or_insert_with(|| compute_unconditional_writes(&sb.stmts, flat));
+                .or_insert_with(|| compute_unconditional_writes_for(&sb.stmts, None, flat));
             let is_uncond = sig.width == 0
                 || uncond_map
                     .get(&r)
@@ -1484,17 +1486,24 @@ fn split_gate(stmts: &[Stmt], reg: FlatSigId, width: u32) -> Option<(Expr, Vec<S
         .then(|| (cond.clone(), then_stmts.clone()))
 }
 
-/// Computes guaranteed unconditionally written `[lo, hi)` bit ranges for every signal written
-/// on all control-flow paths through `stmts` in a single traversal.
-fn compute_unconditional_writes(
+/// Computes guaranteed unconditionally written `[lo, hi)` bit ranges for signals written
+/// on all control-flow paths through `stmts` in a single traversal. When `targets` is `Some`,
+/// only signals in `targets` are tracked.
+fn compute_unconditional_writes_for(
     stmts: &[Stmt],
+    targets: Option<&FastSet<FlatSigId>>,
     flat: &FlatDesign,
-) -> HashMap<FlatSigId, Vec<(u32, u32)>> {
-    let mut acc: HashMap<FlatSigId, Vec<(u32, u32)>> = HashMap::new();
+) -> FastMap<FlatSigId, Vec<(u32, u32)>> {
+    let mut acc: FastMap<FlatSigId, Vec<(u32, u32)>> = FastMap::default();
     for stmt in stmts {
         match stmt {
             Stmt::Assign { lhs, .. } => {
                 let sig = FlatSigId(lhs.signal().0);
+                if let Some(t) = targets
+                    && !t.contains(&sig)
+                {
+                    continue;
+                }
                 let width = flat.signal(sig).width;
                 if width == 0 {
                     continue;
@@ -1515,11 +1524,11 @@ fn compute_unconditional_writes(
                 ..
             } => {
                 if !else_stmts.is_empty() && !then_stmts.is_empty() {
-                    let a = compute_unconditional_writes(then_stmts, flat);
+                    let a = compute_unconditional_writes_for(then_stmts, targets, flat);
                     if a.is_empty() {
                         continue;
                     }
-                    let b = compute_unconditional_writes(else_stmts, flat);
+                    let b = compute_unconditional_writes_for(else_stmts, targets, flat);
                     for (sig, ra) in a {
                         if let Some(rb) = b.get(&sig) {
                             let isect = intersect_ranges(&ra, rb);
@@ -1538,7 +1547,7 @@ fn compute_unconditional_writes(
             } => {
                 let sw = scrutinee.width();
                 let exhaustive_without_default = if sw <= 16 {
-                    let mut uniq: HashSet<&neo_ir::BitConst> = HashSet::new();
+                    let mut uniq: FastSet<&neo_ir::BitConst> = FastSet::default();
                     for item in items {
                         for p in &item.patterns {
                             uniq.insert(p);
@@ -1550,9 +1559,9 @@ fn compute_unconditional_writes(
                 };
                 if !default.is_empty() || (exhaustive_without_default && !items.is_empty()) {
                     let mut common = if !default.is_empty() {
-                        compute_unconditional_writes(default, flat)
+                        compute_unconditional_writes_for(default, targets, flat)
                     } else {
-                        compute_unconditional_writes(&items[0].stmts, flat)
+                        compute_unconditional_writes_for(&items[0].stmts, targets, flat)
                     };
                     if common.is_empty() {
                         continue;
@@ -1563,7 +1572,7 @@ fn compute_unconditional_writes(
                             common.clear();
                             break;
                         }
-                        let arm = compute_unconditional_writes(&item.stmts, flat);
+                        let arm = compute_unconditional_writes_for(&item.stmts, targets, flat);
                         common.retain(|sig, cr| {
                             let Some(ar) = arm.get(sig) else {
                                 return false;
@@ -1586,6 +1595,31 @@ fn compute_unconditional_writes(
         *ranges = merge_ranges(std::mem::take(ranges));
     }
     acc
+}
+
+/// Returns the subset of `targets` whose entire bit range `[0..width)` is unconditionally
+/// overwritten on every control-flow path through `stmts`, computed in a single traversal.
+pub(crate) fn unconditionally_assigned_regs(
+    stmts: &[Stmt],
+    targets: &FastSet<FlatSigId>,
+    flat: &FlatDesign,
+) -> FastSet<FlatSigId> {
+    if targets.is_empty() {
+        return FastSet::default();
+    }
+    let written = compute_unconditional_writes_for(stmts, Some(targets), flat);
+    let mut out = FastSet::default();
+    for &sig in targets {
+        let width = flat.signal(sig).width;
+        if width == 0
+            || written
+                .get(&sig)
+                .is_some_and(|ranges| covered_bits(ranges, width) == width)
+        {
+            out.insert(sig);
+        }
+    }
+    out
 }
 
 /// Checks if `reg` has all bits `[0..width)` unconditionally overwritten on every path through `stmts`.
