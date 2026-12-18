@@ -1699,12 +1699,27 @@ module QuadTileTop(clk: Clock(reset: sync)) {
 
     let design = compile_neo_source(&tile_body);
     let (h_ref, _) = emit_sim_cpp(&design, "QuadRef", 1, false);
-    let (h_mt, rep_mt) = emit_sim_cpp(&design, "QuadMt", 4, false);
+    // Balanced 4-way, but far too little work per cycle to pay for a barrier: the automatic gate
+    // must keep it single-threaded.
+    let (h_auto, rep_auto) = emit_sim_cpp(&design, "QuadAuto", 4, false);
+    let (_, pr_auto) = &rep_auto.intra_cycle_partitions[0];
+    assert!(!pr_auto.applied, "expected auto decline: {pr_auto:?}");
+    assert!(pr_auto.predicted_speedup < 1.0, "{pr_auto:?}");
+    assert!(
+        pr_auto
+            .skip_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sync cost")),
+        "{pr_auto:?}"
+    );
+    assert!(!h_auto.contains("step_part_"));
+
+    let (h_mt, rep_mt) = emit_sim_cpp(&design, "QuadMt", 4, true);
     assert_eq!(rep_mt.intra_cycle_partitions.len(), 1);
     let (_, pr) = &rep_mt.intra_cycle_partitions[0];
     assert!(
         pr.applied,
-        "expected auto Phase A0 partitioning, got {:?}",
+        "expected Phase A0 partitioning, got {:?}",
         pr.skip_reason
     );
     assert_eq!(pr.num_partitions, 4, "expected 4 tile partitions");
@@ -1713,11 +1728,8 @@ module QuadTileTop(clk: Clock(reset: sync)) {
         "comb_replication_ratio too high: {}",
         pr.comb_replication_ratio
     );
-    assert!(
-        pr.predicted_speedup >= 3.5,
-        "predicted_speedup too low: {}",
-        pr.predicted_speedup
-    );
+    let balance = pr.total_unique_work / pr.max_partition_work;
+    assert!(balance >= 3.5, "tiles are poorly balanced: {balance}");
 
     let cpp_main = r#"
 #include <cstdint>

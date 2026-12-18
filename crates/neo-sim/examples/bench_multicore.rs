@@ -1128,8 +1128,8 @@ module FourCoreCluster(clk: Clock(reset: sync)) {
   assign ram{c}.wmask[0] = 0xff#8;
 "#,
         ));
-        // Build rich per-core combinational + sequential work so total_unique_work > 1500
-        // and each core reads only 1 boundary register from its ring neighbor.
+        // Build rich per-core combinational + sequential work where each core reads only
+        // 1 boundary register from its ring neighbor.
         for r in 0..40 {
             let rn1 = (r + 1) % 40;
             let rn2 = (r + 2) % 40;
@@ -1160,12 +1160,12 @@ module FourCoreCluster(clk: Clock(reset: sync)) {
 fn bench_repcut_axis() {
     println!("--- Axis 4: RepCut Intra-Cycle Partitioning (1 Barrier / Cycle) ---");
 
-    // 1. Synthetic 4-Core Coupled SoC Cluster (auto-partitioned by heuristic)
+    // 1. Synthetic 4-Core Coupled SoC Cluster (forced: too small for the automatic gate)
     let cluster_src = synthetic_4core_cluster_source();
     let d_cl = compile_source(&cluster_src);
     let (h_c1, _) = emit_cpp(&d_cl, "Cl1", 1, false);
-    let (h_c2, rep_c2) = emit_cpp(&d_cl, "Cl2", 2, false);
-    let (h_c4, rep_c4) = emit_cpp(&d_cl, "Cl4", 4, false);
+    let (h_c2, rep_c2) = emit_cpp(&d_cl, "Cl2", 2, true);
+    let (h_c4, rep_c4) = emit_cpp(&d_cl, "Cl4", 4, true);
     print_part_report("4CoreCluster", &rep_c2);
     print_part_report("4CoreCluster", &rep_c4);
     assert!(rep_c2.intra_cycle_partitions[0].1.applied);
@@ -1453,10 +1453,16 @@ int main(int argc, char** argv) {
     if soc_src.is_file() {
         let d_bs = compile_project(&soc_src);
         let (hs1, _) = emit_cpp(&d_bs, "Bs1", 1, false);
-        let (hs2, rep_s2) = emit_cpp(&d_bs, "Bs2", 2, false);
-        let (hs4, rep_s4) = emit_cpp(&d_bs, "Bs4", 4, false);
-        print_part_report("BoomSoc auto T=2", &rep_s2);
-        print_part_report("BoomSoc auto T=4", &rep_s4);
+        let (hs2, rep_s2) = emit_cpp(&d_bs, "Bs2", 2, true);
+        let (hs4, rep_s4) = emit_cpp(&d_bs, "Bs4", 4, true);
+        let (_, rep_sa) = emit_cpp(&d_bs, "BsAuto", 4, false);
+        print_part_report("BoomSoc auto T=4", &rep_sa);
+        assert!(
+            !rep_sa.intra_cycle_partitions[0].1.applied,
+            "BoomSoc is slower partitioned, so the automatic gate must decline it"
+        );
+        print_part_report("BoomSoc force K=2", &rep_s2);
+        print_part_report("BoomSoc force K=4", &rep_s4);
 
         let cpp_bs = r#"
 #include <algorithm>

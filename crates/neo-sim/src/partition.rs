@@ -21,6 +21,26 @@ use crate::array_opt::UnpackedArrayInfo;
 use crate::emit::SimOptions;
 use crate::flatten::{ClockId, FlatDesign, FlatScope, FlatSigId};
 
+/// Fixed per-cycle cost of running partitioned, in the same work units as `stmt_cost` and the
+/// `CombGraph` node costs: the fork-join barrier plus single-thread optimizations that do not
+/// apply across partitions.
+///
+/// This and `SYNC_WORK_PER_BOUNDARY_BYTE` are fitted to measured BOOM throughput on one host,
+/// where a unit is about 0.05 ns (see "Gate calibration" in `design/multicore-sim.md`).
+const SYNC_WORK_PER_CYCLE: f64 = 20_000.0;
+
+/// Additional per-cycle cost of each boundary register byte, which moves between cores.
+const SYNC_WORK_PER_BOUNDARY_BYTE: f64 = 1.4;
+
+/// Minimum predicted wall-clock speedup before a domain is partitioned automatically.
+const MIN_PREDICTED_SPEEDUP: f64 = 1.15;
+
+/// Predicted wall-clock speedup over the single-threaded simulator, including per-cycle sync cost.
+fn predict_speedup(total_unique_work: f64, max_partition_work: f64, boundary_bytes: usize) -> f64 {
+    let sync_work = SYNC_WORK_PER_CYCLE + SYNC_WORK_PER_BOUNDARY_BYTE * boundary_bytes as f64;
+    total_unique_work / (max_partition_work + sync_work)
+}
+
 /// Summary of intra-cycle RepCut partitioning for one clock domain.
 #[derive(Debug, Clone)]
 pub struct PartitionReport {
@@ -30,6 +50,8 @@ pub struct PartitionReport {
     pub skip_reason: Option<String>,
     pub total_unique_work: f64,
     pub max_partition_work: f64,
+    /// Predicted wall-clock speedup over single-threaded execution, including per-cycle sync cost.
+    /// `total_unique_work / max_partition_work` gives the ideal speedup without it.
     pub predicted_speedup: f64,
     pub comb_replication_ratio: f64,
     pub boundary_regs: usize,
@@ -1449,100 +1471,7 @@ fn run_repcut_for_k(
         recompute_bucket(&mut buckets[dst]);
     }
 
-    // Phase D: Profitability gate.
-    let max_partition_work = buckets
-        .iter()
-        .map(|b| b.seq_cost + b.comb_cost)
-        .fold(0.0_f64, f64::max);
-    let sum_part_comb: f64 = buckets.iter().map(|b| b.comb_cost).sum();
-    let predicted_speedup = if max_partition_work > 0.0 {
-        total_unique_work / max_partition_work
-    } else {
-        1.0
-    };
-    let comb_replication_ratio = if total_unique_comb_cost > 0.0 {
-        sum_part_comb / total_unique_comb_cost
-    } else {
-        1.0
-    };
-
-    let make_report = |applied: bool,
-                       skip_reason: Option<String>,
-                       b_regs: usize,
-                       b_bytes: usize,
-                       b_rams: usize,
-                       b_isls: usize,
-                       par_outs: usize,
-                       post_outs: usize| PartitionReport {
-        requested_threads,
-        num_partitions: if applied { actual_k } else { 1 },
-        applied,
-        skip_reason,
-        total_unique_work,
-        max_partition_work,
-        predicted_speedup,
-        comb_replication_ratio,
-        boundary_regs: b_regs,
-        boundary_bytes: b_bytes,
-        boundary_sync_rams: b_rams,
-        boundary_islands: b_isls,
-        parallel_outputs: par_outs,
-        post_barrier_outputs: post_outs,
-    };
-
-    if !options.force_partition {
-        if total_unique_work < 1500.0 {
-            return (
-                None,
-                make_report(
-                    false,
-                    Some("total work below multicore profitability threshold".to_string()),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ),
-            );
-        }
-        if predicted_speedup < 1.25 {
-            return (
-                None,
-                make_report(
-                    false,
-                    Some(format!(
-                        "predicted speedup {predicted_speedup:.2}x below 1.25x threshold"
-                    )),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ),
-            );
-        }
-        if comb_replication_ratio > 2.2 {
-            return (
-                None,
-                make_report(
-                    false,
-                    Some(format!(
-                        "combinational replication {comb_replication_ratio:.2}x exceeds 2.2x threshold"
-                    )),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ),
-            );
-        }
-    }
-
-    // Phase E: Finalize partition ownership, boundary buffers, private shadows, and outputs.
+    // Phase D: Assign state owners and classify boundary state.
     let mut part_unit_indices: Vec<Vec<usize>> = vec![Vec::new(); actual_k];
     let mut part_reg_reads: Vec<HashSet<FlatSigId>> = vec![HashSet::new(); actual_k];
     let mut part_sync_ram_reads: Vec<HashSet<usize>> = vec![HashSet::new(); actual_k];
@@ -1601,6 +1530,55 @@ fn run_repcut_for_k(
         }
     }
 
+    // Phase E: Profitability gate.
+    let max_partition_work = buckets
+        .iter()
+        .map(|b| b.seq_cost + b.comb_cost)
+        .fold(0.0_f64, f64::max);
+    let sum_part_comb: f64 = buckets.iter().map(|b| b.comb_cost).sum();
+    let predicted_speedup = predict_speedup(total_unique_work, max_partition_work, boundary_bytes);
+    let comb_replication_ratio = if total_unique_comb_cost > 0.0 {
+        sum_part_comb / total_unique_comb_cost
+    } else {
+        1.0
+    };
+
+    let make_report =
+        |skip_reason: Option<String>, par_outs: usize, post_outs: usize| PartitionReport {
+            requested_threads,
+            num_partitions: if skip_reason.is_none() { actual_k } else { 1 },
+            applied: skip_reason.is_none(),
+            skip_reason,
+            total_unique_work,
+            max_partition_work,
+            predicted_speedup,
+            comb_replication_ratio,
+            boundary_regs: boundary_regs.len(),
+            boundary_bytes,
+            boundary_sync_rams: boundary_sync_rams.len(),
+            boundary_islands: boundary_islands.len(),
+            parallel_outputs: par_outs,
+            post_barrier_outputs: post_outs,
+        };
+
+    if !options.force_partition {
+        let skip_reason = if predicted_speedup < MIN_PREDICTED_SPEEDUP {
+            Some(format!(
+                "predicted speedup {predicted_speedup:.2}x (including per-cycle sync cost) below {MIN_PREDICTED_SPEEDUP}x threshold"
+            ))
+        } else if comb_replication_ratio > 2.2 {
+            Some(format!(
+                "combinational replication {comb_replication_ratio:.2}x exceeds 2.2x threshold"
+            ))
+        } else {
+            None
+        };
+        if skip_reason.is_some() {
+            return (None, make_report(skip_reason, 0, 0));
+        }
+    }
+
+    // Phase F: Finalize partition statements, private shadows, and outputs.
     let mut part_specs: Vec<PartitionSpec> = Vec::with_capacity(actual_k);
     let mut boundary_reg_uncond: HashMap<FlatSigId, bool> = HashMap::new();
 
@@ -1790,16 +1768,7 @@ fn run_repcut_for_k(
         .map(|idx| analyzed.comb_topo[idx])
         .collect();
 
-    let report = make_report(
-        true,
-        None,
-        boundary_regs.len(),
-        boundary_bytes,
-        boundary_sync_rams.len(),
-        boundary_islands.len(),
-        parallel_outputs,
-        post_barrier_outputs.len(),
-    );
+    let report = make_report(None, parallel_outputs, post_barrier_outputs.len());
 
     let plan = DomainPartitionPlan {
         clock: dom.clock,
@@ -1815,4 +1784,55 @@ fn run_repcut_for_k(
         report: report.clone(),
     };
     (Some(plan), report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_PREDICTED_SPEEDUP, predict_speedup};
+
+    /// Work metrics of real designs with their measured partitioned speedup (i9-13900).
+    #[test]
+    fn speedup_prediction_agrees_with_measured_designs() {
+        let predict = |(_, total, max_part, bytes, _): &(&str, f64, f64, usize, f64)| {
+            predict_speedup(*total, *max_part, *bytes)
+        };
+        let dual = [
+            ("DualBoomChip K=2", 59_612.0, 30_142.0, 692, 1.44),
+            ("DualBoomChip K=4", 59_654.0, 15_931.0, 9_449, 1.59),
+        ];
+        let triple = [
+            ("TripleBoomChip K=2", 89_389.0, 57_944.0, 12_045, 1.00),
+            ("TripleBoomChip K=3", 89_389.0, 30_409.0, 2_688, 1.81),
+            ("TripleBoomChip K=4", 89_389.0, 29_710.0, 7_331, 1.83),
+            ("TripleBoomChip K=8", 89_452.0, 15_950.0, 14_811, 1.84),
+        ];
+        let quad = [
+            ("QuadBoomChip K=2", 119_166.0, 60_147.0, 1_377, 1.52),
+            ("QuadBoomChip K=4", 119_166.0, 30_737.0, 4_044, 2.42),
+            ("QuadBoomChip K=8", 119_250.0, 17_822.0, 22_852, 1.93),
+        ];
+        let single = [
+            ("4CoreCluster K=2", 1_824.0, 912.0, 160, 0.37),
+            ("4CoreCluster K=4", 1_824.0, 456.0, 160, 0.36),
+            ("BoomCached K=2", 27_510.0, 14_739.0, 3_224, 0.66),
+            ("BoomCached K=4", 27_510.0, 13_175.0, 6_276, 0.61),
+            ("BoomSoc K=2", 29_777.0, 15_921.0, 3_055, 0.71),
+            ("BoomSoc K=4", 29_777.0, 11_065.0, 4_203, 0.74),
+        ];
+        for case in single.iter().chain(&dual).chain(&triple).chain(&quad) {
+            let (design, .., measured) = *case;
+            let predicted = predict(case);
+            assert_eq!(
+                predicted >= MIN_PREDICTED_SPEEDUP,
+                measured >= MIN_PREDICTED_SPEEDUP,
+                "{design}: predicted {predicted:.2}x, measured {measured:.2}x"
+            );
+        }
+        // More partitions is not always faster: splitting inside a tile adds boundary state.
+        let fastest = quad
+            .iter()
+            .max_by(|a, b| predict(a).total_cmp(&predict(b)))
+            .unwrap();
+        assert_eq!(fastest.0, "QuadBoomChip K=4");
+    }
 }

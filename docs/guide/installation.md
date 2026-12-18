@@ -195,7 +195,7 @@ neo build [path] [--format <format>] [--out <path>] [--top <module>] [--split-fi
 - `--split-files`: With `--format sv` and a directory `--out`, write one `.sv` file per module.
 - `--sim-no-fuse`: With `--format sim` or `--format sim-gpu`, disable `SingleCycle` and `Dynamic` pipeline fusion (cycle-accurate reference mode keeping all internal pipeline registers).
 - `--sim-trace`: With `--format sim`, include `.neowave` / `.vcd` waveform writers and state snapshot hooks (rejected with `--format sim-gpu`).
-- `--sim-threads <N>`: With `--format sim` (and without `--sim-trace`), target CPU thread count `N >= 1` for multicore C++20 simulation (default `1`, single-threaded with zero threading runtime).
+- `--sim-threads <N>`: With `--format sim` (and without `--sim-trace`), target CPU thread count `N >= 1` for multicore C++20 simulation (default `1`, single-threaded with zero threading runtime). A single design instance is split across threads only when the predicted speedup outweighs the cost of synchronizing every cycle, so small and single-core designs keep running on one thread.
 
 See [Code Generation](/language-reference/code-generation) for details on each format.
 

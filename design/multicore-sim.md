@@ -94,13 +94,31 @@ When a large single-clock design (`StandardLoop` or `ClosedLoopSuperStep`) has t
    - **Phase A1 (Batched / Fine-Grained Agglomerative Coarsening)**: When `clusters.len() > (k * 4).max(160)`, performs `O(n_c)` batched heavy-edge matching (indexing `writes_regs`, `reg_reads`, and low-degree combinational nodes) up to `cap = 0.55 * total_unique_work / k`, then finishes with exact greedy pairwise merges down to `<= 4 * k`.
    - **Phase B (Balanced K-way Greedy Packing)**: Assigns heaviest clusters first to minimize makespan `seq_cost + comb_cost(union_cone)` including replicated combinational cost (`union_cost_delta`).
    - **Phase C (Local Move Refinement)**: Up to 8 passes moving individual clusters off the bottleneck partition when total makespan strictly improves (examining the top-64 heaviest clusters on the bottleneck when `clusters.len() > 256` and the bottleneck exceeds 64 clusters).
-4. **Phase D (Profitability Gate)**: Searches candidate `K` in `[max_k, max_k/2, ..., 2]` (or `[max_k]` when `SimOptions::force_partition` is true). Unless `force_partition` is enabled, declines partitioning when:
-   - `total_unique_work < 1500.0` (work too small to amortize a cross-core barrier),
-   - `predicted_speedup < 1.25` (`total_unique_work / max_partition_work`), or
+4. **Phase D (Ownership & Boundary Classification)**: Any state owned by partition `k` and read by `j != k` is classified into `boundary_regs`, `boundary_sync_rams`, or `boundary_islands`.
+5. **Phase E (Profitability Gate)**: Searches candidate `K` in `[max_k, max_k/2, ..., 2]` (or `[max_k]` when `SimOptions::force_partition` is true) and keeps the candidate with the highest `predicted_speedup`. Unless `force_partition` is enabled, declines partitioning when:
+   - `predicted_speedup < 1.15`, where `predicted_speedup = total_unique_work / (max_partition_work + 20000 + 1.4 * boundary_bytes)` (see [Gate calibration](#gate-calibration)), or
    - `comb_replication_ratio > 2.2` (`sum(part.comb_cost) / total_unique_comb_cost`).
-5. **Phase E (Boundary & Output Classification)**:
-   - Any state owned by partition `k` and read by `j != k` is classified into `boundary_regs`, `boundary_sync_rams`, or `boundary_islands`.
-   - Top-level output ports whose backward cone reads zero `PortInput`s and references state from only a single partition `k` (and writes no non-owned `PortOutput`s) become parallel `owned_outputs` on `PartOut_{k}`; all remaining outputs run post-barrier on the main thread.
+6. **Phase F (Output Classification)**: Top-level output ports whose backward cone reads zero `PortInput`s and references state from only a single partition `k` (and writes no non-owned `PortOutput`s) become parallel `owned_outputs` on `PartOut_{k}`; all remaining outputs run post-barrier on the main thread.
+
+#### Gate calibration
+
+Balanced work alone does not predict wall-clock speedup. `BoomSoc` divides its work `2.69x` at `K=4` but runs at `0.74x`, because every cycle also pays for the barrier, for single-thread optimizations that do not apply across partitions, and for moving boundary state between cores. The gate charges a fixed `20000` work units per cycle (about `1 us`) plus `1.4` units per boundary register byte. The byte term also stops it from splitting inside a tile just because more threads are available: `QuadBoomChip` is faster at `K=4` than at `K=8`.
+
+| Design | `K` | `total / max_p` | Boundary | Predicted | Measured | Gate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `BoomSoc` | `2` | `1.87x` | `3055 B` | `0.74x` | `0.71x` | declined |
+| `BoomSoc` | `4` | `2.69x` | `4203 B` | `0.81x` | `0.74x` | declined |
+| `DualBoomChip` | `2` | `1.98x` | `692 B` | `1.17x` | `1.44x` | accepted |
+| `DualBoomChip` | `4` | `3.74x` | `9449 B` | `1.21x` | `1.59x` | accepted |
+| `TripleBoomChip` | `2` | `1.54x` | `12045 B` | `0.94x` | `1.00x` | declined |
+| `TripleBoomChip` | `3` | `2.94x` | `2688 B` | `1.65x` | `1.81x` | accepted |
+| `TripleBoomChip` | `4` | `3.01x` | `7331 B` | `1.49x` | `1.83x` | accepted |
+| `TripleBoomChip` | `8` | `5.61x` | `14811 B` | `1.58x` | `1.84x` | accepted |
+| `QuadBoomChip` | `2` | `1.98x` | `1377 B` | `1.45x` | `1.52x` | accepted |
+| `QuadBoomChip` | `4` | `3.88x` | `4044 B` | `2.11x` | `2.42x` | accepted |
+| `QuadBoomChip` | `8` | `6.69x` | `22852 B` | `1.71x` | `1.93x` | accepted, but `K=4` wins |
+
+Measured on the i9-13900 host described in [Benchmarks](#9-benchmarks), relative to the `T=1` simulator. `DualBoomChip` and `TripleBoomChip` are `QuadBoomChip` with two and one tiles removed. `TripleBoomChip` was not used to choose the constants. They are fitted to one host, so a machine with slower core-to-core communication may need a higher cost.
 
 ### Double-Buffered C++ Execution & Per-Partition Outlining (`emit.rs`)
 
@@ -142,7 +160,7 @@ When a large single-clock design (`StandardLoop` or `ClosedLoopSuperStep`) has t
 - **CLI (`neo build`)**:
   - `--sim-threads <N>` (default `1`): sets `SimOptions::threads`. Values `< 1` fail cleanly; `--sim-threads > 1` is only supported with `--format sim` and rejected when combined with `--sim-trace` or other output formats.
 - **Rust (`crates/neo-sim`)**:
-  - `SimOptions { threads: usize, force_partition: bool, .. }`: `force_partition` bypasses the Phase D work/speedup/replication heuristic (useful for small test harnesses).
+  - `SimOptions { threads: usize, force_partition: bool, .. }`: `force_partition` bypasses the Phase E speedup/replication gate (useful for small test harnesses).
   - `SimReport`: includes `threads`, `independent_clock_domains`, and `intra_cycle_partitions: Vec<(String, PartitionReport)>` where `PartitionReport` reports `requested_threads`, `num_partitions`, `applied`, `skip_reason`, `total_unique_work`, `max_partition_work`, `predicted_speedup`, `comb_replication_ratio`, `boundary_regs`, `boundary_bytes`, `boundary_sync_rams`, `boundary_islands`, `parallel_outputs`, and `post_barrier_outputs`.
 - **Generated C++20 API (`threads > 1`)**:
   - `<Class>::kDefaultThreads` (`static constexpr uint32_t`)
@@ -156,7 +174,7 @@ When a large single-clock design (`StandardLoop` or `ClosedLoopSuperStep`) has t
 
 - **Thread-wakeup & spawn amortization (`OpenLoopVectorized` and `Multi-Clock`)**: Short batches (`n <= 4096`) where pool creation/wakeup dominates a few microseconds of compute run slower multi-threaded (`0.07x-0.24x`), crossing over around `n ~ 64k` (`1.21x-1.29x` on 2-clock `OpenLoop` / `StandardLoop`) and scaling up to `3.10x` (`4-clk OpenLoop`) and `4.61x` (`WidePipe16`) at `n = 1M`. Reusing one simulator instance across repeated `step_batch*` calls keeps the pinned `WorkerPool` warm and avoids repeated thread creation overhead.
 - **RepCut intra-cycle scaling vs single-core latency**: RepCut requires one full cross-core thread barrier **every clock cycle** (`~350-500 ns` on x86_64 cache-coherency fabrics).
-  - For single-core / fine-grained designs where `neo-sim` already executes a cycle in `~0.15-1.5 us` (`4CoreCluster` at `6.62 MHz`, `BoomCached` at `746.4 kcyc/s`, `BoomSoc` at `647.7 kcyc/s`), per-cycle barrier latency and partitioning state duplication (`K=2@1T` is `0.67x` on `BoomSoc`) keep RepCut at `0.36x-0.90x` wall speedup (`0.90x` on `BoomSoc T=4`, `2.48x` faster than single-thread Verilator on `4CoreCluster`), whereas `<Class>Swarm` scales independent instances cleanly (`5.17x-5.79x` at `T=8`).
+  - For single-core / fine-grained designs where `neo-sim` already executes a cycle in `~0.15-1.5 us` (`4CoreCluster` at `6.62 MHz`, `BoomCached` at `746.4 kcyc/s`, `BoomSoc` at `647.7 kcyc/s`), per-cycle barrier latency and partitioning state duplication (`K=2@1T` is `0.67x` on `BoomSoc`) make RepCut slower than one thread (`0.36x-0.90x`). The automatic gate therefore leaves these designs single-threaded, and the RepCut rows for them below use `force_partition`. Instead, `<Class>Swarm` scales independent instances cleanly (`5.17x-5.79x` at `T=8`).
   - Once per-cycle compute significantly exceeds barrier latency (`QuadBoomChip` integrating four coupled `BoomSoc` tiles at `140.6 kcyc/s`, ~`7.1 us/cycle` single-thread), hierarchy-aware Phase A0 coarsening isolates the four tiles cleanly (`comb_rep = 1.01x-1.03x`, only `121-248` boundary registers, `0` boundary sync RAMs, `K=4@1T` single-thread partitioning overhead only `0.92x`), and RepCut delivers **`1.64x` at `T=2`** and **`2.63x` wall speedup at `T=4`** (`370.1 kcyc/s`, `1.48 M tile-cyc/s` vs `0.56 M tile-cyc/s` at `T=1`) running identically cycle-for-cycle.
 - **Swarm & OpenLoop compatibility**: Multi-instance `<Class>Swarm` (`T=4` or `T=8`), time-parallel `OpenLoopVectorized` (`n >= 64k`), and hierarchical multi-tile SoCs (`QuadBoomChip` under RepCut) provide complementary multicore speedups depending on whether workload parallelism is across instances, feed-forward time, or intra-cycle hardware blocks.
 
@@ -200,14 +218,14 @@ Measured via `cargo run --release -p neo-sim --example bench_multicore` (`crates
 
 ### Axis 4: RepCut Intra-Cycle Partitioning (Partition Metrics & Throughput)
 
-| Design | `K` | Work (`max_p`) | Pred Speedup | Comb Rep | Boundary State | `par / post` Out |
+| Design | `K` | Work (`max_p`) | `total / max_p` | Comb Rep | Boundary State | `par / post` Out |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `4CoreCluster` (auto) | `2` | `1824` (`912`) | `2.00x` | `1.00x` | `20` regs (`160 B`), `4` sram | `0 / 1` |
-| `4CoreCluster` (auto) | `4` | `1824` (`456`) | `4.00x` | `1.00x` | `20` regs (`160 B`), `4` sram | `0 / 1` |
-| `BoomCached` (auto / `force K=2`) | `2` | `27510` (`14739`) | `1.87x` | `1.04x` | `106` regs (`3224 B`), `0` sram | `13 / 12` |
+| `4CoreCluster` (`force K=2`) | `2` | `1824` (`912`) | `2.00x` | `1.00x` | `20` regs (`160 B`), `4` sram | `0 / 1` |
+| `4CoreCluster` (`force K=4`) | `4` | `1824` (`456`) | `4.00x` | `1.00x` | `20` regs (`160 B`), `4` sram | `0 / 1` |
+| `BoomCached` (`force K=2`) | `2` | `27510` (`14739`) | `1.87x` | `1.04x` | `106` regs (`3224 B`), `0` sram | `13 / 12` |
 | `BoomCached` (`force K=4`) | `4` | `27510` (`13175`) | `2.09x` | `2.23x` | `158` regs (`6276 B`), `24` sram | `10 / 15` |
-| `BoomSoc` (auto) | `2` | `29777` (`15921`) | `1.87x` | `1.03x` | `110` regs (`3055 B`), `0` sram | `30 / 18` |
-| `BoomSoc` (auto) | `4` | `29777` (`11065`) | `2.69x` | `1.69x` | `181` regs (`4203 B`), `0` sram | `29 / 19` |
+| `BoomSoc` (`force K=2`) | `2` | `29777` (`15921`) | `1.87x` | `1.03x` | `110` regs (`3055 B`), `0` sram | `30 / 18` |
+| `BoomSoc` (`force K=4`) | `4` | `29777` (`11065`) | `2.69x` | `1.69x` | `181` regs (`4203 B`), `0` sram | `29 / 19` |
 | `QuadBoomChip` (auto, `14.90s` codegen) | `2` | `119166` (`60147`) | `1.98x` | `1.01x` | `121` regs (`1377 B`), `0` sram | `24 / 18` |
 | `QuadBoomChip` (auto, `14.44s` codegen) | `4` | `119166` (`30737`) | `3.88x` | `1.03x` | `248` regs (`4044 B`), `0` sram | `24 / 18` |
 
