@@ -175,6 +175,28 @@ pub(crate) fn emit_cpp_with_mt(
     Ok(em.out)
 }
 
+/// Emits CPU submodule template classes and `<ClassName>` without `#pragma once`,
+/// `#include` preamble, or `neo_sim` runtime helpers (for embedding inside a namespace).
+pub(crate) fn emit_cpp_class_only(
+    flat: &FlatDesign,
+    analyzed: &AnalyzedDesign,
+    options: &SimOptions,
+) -> Result<String, SimError> {
+    let empty_indep = ClockIndependenceInfo::empty(flat.clocks.len());
+    let no_parts = vec![None; analyzed.domains.len()];
+    let shared = EmitShared::new_with_mt(flat, analyzed, options, None, &empty_indep, &no_parts);
+    let mut em = CppEmitter::new(&shared);
+    em.out.reserve(16 * 1024);
+    for tpl in &shared.flat.submodules {
+        if tpl.instance_count == 0 {
+            continue;
+        }
+        crate::submod::emit_cpu_submodule_template(tpl, None, &mut em.out)?;
+    }
+    em.emit_sim_class()?;
+    Ok(em.out)
+}
+
 /// Emits a self-contained GPU warp-tiled C++20/CUDA/NVPTX simulator header.
 pub(crate) fn emit_gpu_cpp(
     flat: &FlatDesign,
@@ -14358,7 +14380,7 @@ fn is_cpp_keyword(s: &str) -> bool {
     )
 }
 
-const CPP_RUNTIME_HELPERS: &str = r#"#ifndef NEO_SIM_RUNTIME_DEFINED
+pub(crate) const CPP_RUNTIME_HELPERS: &str = r#"#ifndef NEO_SIM_RUNTIME_DEFINED
 #define NEO_SIM_RUNTIME_DEFINED
 #if defined(__GNUC__) || defined(__clang__)
 #define NEO_SIM_NOINLINE [[gnu::noinline]]
@@ -15265,7 +15287,7 @@ template <uint32_t W>
 #endif // NEO_SIM_RUNTIME_DEFINED
 "#;
 
-const CPP_TRACE_HELPERS: &str = r#"
+pub(crate) const CPP_TRACE_HELPERS: &str = r#"
 #ifndef NEO_SIM_TRACE_HELPERS_DEFINED
 #define NEO_SIM_TRACE_HELPERS_DEFINED
 namespace neo_sim {

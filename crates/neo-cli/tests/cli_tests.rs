@@ -1583,3 +1583,165 @@ module SplitInteractiveTop(clk: Clock(reset: sync)) {
         }
     }
 }
+
+#[test]
+fn cli_build_cpp_test_header_namespace_compile_and_flag_validation() {
+    let dir = TempDir::new("cli_cpp_test");
+    let src_path = dir.write_file(
+        "counter.neo",
+        r#"
+@top
+module Counter(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  output count(Dynamic(clk)): Int(8);
+} {
+  reg r(Dynamic(clk)): Int(8) = 0#8;
+  seq clk {
+    if en { r = r + 1#8; }
+  }
+  assign count = r;
+}
+"#,
+    );
+    let src_str = src_path.to_str().unwrap();
+
+    // 1. `neo build --format cpp-test` to stdout.
+    let (code, cpp_out, stderr) =
+        run_cli_capture(&["neo", "build", src_str, "--format", "cpp-test"]);
+    assert_eq!(code, 0, "cpp-test stdout failed:\n{stderr}");
+    assert!(cpp_out.contains("class CounterDut {"));
+    assert!(cpp_out.contains("[[nodiscard]] int8_t count() const"));
+
+    // 2. `--out <dir>/` creates `<Top>.test.hpp`.
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_dir_slash = format!("{}/", out_dir.display());
+    let (code, stdout, stderr) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "cpp-test",
+        "--out",
+        &out_dir_slash,
+    ]);
+    assert_eq!(code, 0, "cpp-test dir out failed:\n{stderr}");
+    assert!(stdout.is_empty());
+    let generated_hdr = out_dir.join("Counter.test.hpp");
+    assert!(
+        generated_hdr.is_file(),
+        "expected `{}` to exist",
+        generated_hdr.display()
+    );
+    assert_eq!(std::fs::read_to_string(&generated_hdr).unwrap(), cpp_out);
+
+    // 3. `--cpp-namespace tb::counter` wraps output in `namespace tb::counter {` and compiles.
+    let ns_hdr = out_dir.join("CounterNs.test.hpp");
+    let (code, _, stderr) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "cpp-test",
+        "--cpp-namespace",
+        "tb::counter",
+        "--out",
+        ns_hdr.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "cpp-test namespaced failed:\n{stderr}");
+    let ns_text = std::fs::read_to_string(&ns_hdr).unwrap();
+    assert!(ns_text.contains("namespace tb::counter {"));
+    assert!(ns_text.contains("class CounterDut {"));
+
+    if let Some(cxx) = find_cpp_compiler() {
+        let driver = dir.write_file(
+            "main.cpp",
+            r#"
+#include "Counter.test.hpp"
+#include "CounterNs.test.hpp"
+#include <cassert>
+
+int main() {
+  auto c1 = CounterDut::builder().never_wave().build();
+  c1.reset(1).set_en(true).step_n(2);
+  assert(c1.count() == 2);
+
+  auto c2 = tb::counter::CounterDut::builder().never_wave().build();
+  c2.reset(1).set_en(true).step_n(4);
+  assert(c2.count() == 4);
+  return 0;
+}
+"#,
+        );
+        let bin = dir.path().join("cli_cpp_test_bin");
+        let compile = std::process::Command::new(cxx)
+            .args(["-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I"])
+            .arg(&out_dir)
+            .arg(&driver)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("invoke cpp compiler");
+        assert!(
+            compile.status.success(),
+            "C++ compilation failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(&bin)
+            .output()
+            .expect("run compiled cpp test");
+        assert!(
+            run.status.success(),
+            "C++ test binary failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // 4. Negative flag validation cases.
+    let (c1, _, e1) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "sv",
+        "--cpp-namespace",
+        "tb",
+    ]);
+    assert_eq!(c1, 1);
+    assert!(e1.contains("--cpp-namespace"), "stderr: {e1}");
+
+    let (c2, _, e2) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "cpp-test",
+        "--cpp-namespace",
+        "tb::class",
+    ]);
+    assert_eq!(c2, 1);
+    assert!(e2.contains("keyword"), "stderr: {e2}");
+
+    let (c3, _, e3) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "cpp-test",
+        "--cpp-namespace",
+        "neo_sim",
+    ]);
+    assert_eq!(c3, 1);
+    assert!(e3.contains("reserved"), "stderr: {e3}");
+
+    let (c4, _, e4) = run_cli_capture(&[
+        "neo",
+        "build",
+        src_str,
+        "--format",
+        "cpp-test",
+        "--sim-trace",
+    ]);
+    assert_eq!(c4, 1);
+    assert!(e4.contains("--sim-trace"), "stderr: {e4}");
+}

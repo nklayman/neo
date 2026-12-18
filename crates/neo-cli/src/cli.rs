@@ -11,9 +11,10 @@ use neo_dyno::{DynoOptions, emit_dyno};
 use neo_firrtl::{FirrtlOptions, emit_firrtl};
 use neo_ir::{IrDesign, sanitize_ident};
 use neo_sim::{
-    GpuSimOptions, RustBindgenOptions, SimOptions, SplitSimOptions, emit_gpu_sim,
-    emit_interactive_cpp, emit_interactive_split, emit_rust_bindings, emit_sim, emit_sim_split,
-    format_neowave_table, neowave_to_vcd, should_split_interactive,
+    CppBindgenOptions, GpuSimOptions, RustBindgenOptions, SimOptions, SplitSimOptions,
+    emit_cpp_bindings, emit_gpu_sim, emit_interactive_cpp, emit_interactive_split,
+    emit_rust_bindings, emit_sim, emit_sim_split, format_neowave_table, neowave_to_vcd,
+    should_split_interactive, validate_cpp_namespace,
 };
 use neo_sv::{SvOptions, emit_rohd_stubs, emit_sv, emit_sv_split};
 use neo_workspace::{
@@ -113,6 +114,8 @@ pub enum BuildFormat {
     SimGpu,
     #[value(name = "rust-test")]
     RustTest,
+    #[value(name = "cpp-test")]
+    CppTest,
     Ir,
     Layout,
     #[value(name = "rohd-stub")]
@@ -128,6 +131,7 @@ impl BuildFormat {
             BuildFormat::Sim => "sim.hpp",
             BuildFormat::SimGpu => "gpu.hpp",
             BuildFormat::RustTest => "sim.rs",
+            BuildFormat::CppTest => "test.hpp",
             BuildFormat::Ir => "neo.ir.json",
             BuildFormat::Layout => "layout.json",
             BuildFormat::RohdStub => "rohd.dart",
@@ -244,6 +248,10 @@ pub struct BuildArgs {
     /// Target CPU thread count for multicore `--format sim` parallelization (`1` disables multicore runtime).
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub sim_threads: usize,
+
+    /// Optional C++ namespace for `--format cpp-test` generated types and `<Top>Dut` (supports `a::b`).
+    #[arg(long, value_name = "NAMESPACE")]
+    pub cpp_namespace: Option<String>,
 
     /// Control ANSI color output for diagnostics.
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
@@ -399,6 +407,7 @@ where
                 sim_no_fuse: false,
                 sim_trace: false,
                 sim_threads: 1,
+                cpp_namespace: None,
                 color: check.color,
                 message_format: check.message_format,
                 deny_warnings: check.deny_warnings,
@@ -839,6 +848,26 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
         );
         return 1;
     }
+    if args.sim_trace && args.format == BuildFormat::CppTest {
+        let _ = writeln!(
+            stderr,
+            "error: `--sim-trace` is only supported with `--format sim` (`--format cpp-test` already includes failure-replay tracing)"
+        );
+        return 1;
+    }
+    if let Some(ref ns) = args.cpp_namespace {
+        if args.format != BuildFormat::CppTest {
+            let _ = writeln!(
+                stderr,
+                "error: `--cpp-namespace` is only supported with `--format cpp-test`"
+            );
+            return 1;
+        }
+        if let Err(err) = validate_cpp_namespace(ns) {
+            let _ = writeln!(stderr, "error: {err}");
+            return 1;
+        }
+    }
 
     let cfg = FrontendConfig {
         path: &args.path,
@@ -994,15 +1023,33 @@ fn run_build<W1: Write, W2: Write>(args: &BuildArgs, stdout: &mut W1, stderr: &m
                 return 1;
             }
         },
-        BuildFormat::RustTest => {
-            match emit_rust_bindings(&design, &RustBindgenOptions::default()) {
-                Ok(b) => b.rust_code,
-                Err(err) => {
-                    let _ = writeln!(stderr, "error: {err}");
-                    return 1;
-                }
+        BuildFormat::RustTest => match emit_rust_bindings(
+            &design,
+            &RustBindgenOptions {
+                codegen_threads: args.jobs,
+                ..RustBindgenOptions::default()
+            },
+        ) {
+            Ok(b) => b.rust_code,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
             }
-        }
+        },
+        BuildFormat::CppTest => match emit_cpp_bindings(
+            &design,
+            &CppBindgenOptions {
+                namespace: args.cpp_namespace.clone(),
+                codegen_threads: args.jobs,
+                ..CppBindgenOptions::default()
+            },
+        ) {
+            Ok(b) => b.header,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return 1;
+            }
+        },
         BuildFormat::Layout => crate::sim::layout(&design),
         BuildFormat::Ir => match design.to_json_pretty() {
             Ok(mut json) => {

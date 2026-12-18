@@ -21,6 +21,7 @@ pub mod rust_bindgen;
 pub(crate) mod seq_opt;
 pub mod split;
 pub(crate) mod submod;
+pub mod test_bindgen;
 pub mod trace;
 
 use std::fmt;
@@ -36,6 +37,9 @@ pub use gpu::{GpuSimOptions, GpuSimReport, emit_gpu_sim, emit_gpu_sim_with_repor
 pub use interactive::{emit_interactive_cpp, emit_interactive_split, should_split_interactive};
 pub use partition::PartitionReport;
 pub use rust_bindgen::{RustBindgenOptions, RustBindings, emit_rust_bindings};
+pub use test_bindgen::cpp::{
+    CppBindgenOptions, CppBindings, emit_cpp_bindings, validate_cpp_namespace,
+};
 pub use split::{
     SplitSimOptions, SplitSimOutput, SplitUnit, emit_sim_split, emit_sim_split_with_report,
 };
