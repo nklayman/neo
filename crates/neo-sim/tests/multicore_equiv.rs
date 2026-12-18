@@ -2137,18 +2137,14 @@ module RepCutAssertP1Top(clk: Clock(reset: sync)) {
         .nth(1)
         .and_then(|s| s.split("void step_part_1(").next())
         .expect("step_part_0 body");
-    assert!(
-        !p0_fn.contains("p1_boom"),
-        "expected partition 0 to have no p1_boom assertion"
-    );
     let p1_fn = h2
         .split("void step_part_1(")
         .nth(1)
         .and_then(|s| s.split("void eval_post_barrier_outputs(").next())
         .expect("step_part_1 body");
     assert!(
-        p1_fn.contains("p1_boom"),
-        "expected partition 1 to own p1_boom assertion"
+        p0_fn.contains("p1_boom") ^ p1_fn.contains("p1_boom"),
+        "expected exactly one partition to own p1_boom assertion"
     );
 
     let cpp_main = r#"
@@ -2572,5 +2568,277 @@ int main() {
         &[("ring_ref.hpp", &h1), ("ring_mt4.hpp", &h4)],
         cpp_main,
         &["-Wall", "-Wextra"],
+    );
+}
+
+#[test]
+fn mt_repcut_lightest_on_zero_equiv() {
+    let asym_src = r#"
+@top
+module AsymLightestTop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(32);
+  output q(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  reg light0(t): Int(32) = 1#32;
+  reg med_a(t): Int(32) = 2#32;
+  reg med_b(t): Int(32) = 3#32;
+  reg heavy0(t): Int(32) = 4#32;
+
+  logic ma1(t): Int(32) = (med_a + din) ^ (med_a << 1#5);
+  logic ma2(t): Int(32) = (ma1 * 0x01000193#32) ^ (ma1 >> 3#5);
+
+  logic mb1(t): Int(32) = (med_b + din) ^ (med_b << 2#5);
+  logic mb2(t): Int(32) = (mb1 * 0x01000193#32) ^ (mb1 >> 5#5);
+  logic mb3(t): Int(32) = (mb2 + mb1) ^ (mb2 << 4#5);
+
+  logic h1(t): Int(32) = (heavy0 + din) ^ (heavy0 << 1#5);
+  logic h2(t): Int(32) = (h1 * 0x9e3779b1#32) ^ (h1 >> 7#5);
+  logic h3(t): Int(32) = (h2 + h1) ^ (h2 << 3#5);
+  logic h4(t): Int(32) = (h3 * 0x85ebca6b#32) ^ (h3 >> 9#5);
+  logic h5(t): Int(32) = (h4 + h3) ^ (h4 << 5#5);
+
+  seq clk { light0 = light0 + din; }
+  seq clk { med_a = ma2 + 1#32; }
+  seq clk { med_b = mb3 + 2#32; }
+  seq clk { heavy0 = h5 + 3#32; }
+
+  assign q = light0 ^ med_a ^ med_b ^ heavy0;
+}
+"#;
+
+    let d_asym = compile_neo_source(asym_src);
+    let (h_asym_ref, _) = emit_sim_cpp(&d_asym, "AsymRef", 1, false);
+    let (h_asym_mt, rep_asym) = emit_sim_cpp(&d_asym, "AsymMt", 4, true);
+    let (_, pr_asym) = &rep_asym.intra_cycle_partitions[0];
+    assert!(pr_asym.applied, "expected asymmetric partition");
+    assert_eq!(pr_asym.num_partitions, 4);
+
+    let p0_start = h_asym_mt
+        .find("struct alignas(64) PartState_0")
+        .expect("PartState_0 in header");
+    let p0_end = p0_start + h_asym_mt[p0_start..].find("} part_0_;").expect("part_0_");
+    let p0_block = &h_asym_mt[p0_start..p0_end];
+    assert!(
+        p0_block.contains("r_light0"),
+        "expected lightest state r_light0 in PartState_0:\n{p0_block}"
+    );
+
+    let cpp_main = r#"
+#include <cstdint>
+#include <cstdio>
+#include "asym_ref.hpp"
+#include "asym_mt.hpp"
+
+int main() {
+  AsymRef asym_ref;
+  AsymMt asym_mt4;
+  AsymMt asym_mt2;
+  asym_mt2.set_threads(2u);
+  AsymMt asym_mt1;
+  asym_mt1.set_threads(1u);
+
+  asym_ref.step_clk_reset();
+  asym_mt4.step_clk_reset();
+  asym_mt2.step_clk_reset();
+  asym_mt1.step_clk_reset();
+
+  for (uint64_t c = 0; c < 1000; ++c) {
+    const int32_t d = static_cast<int32_t>(c * 2654435761u + 17u);
+    asym_ref.din = d; asym_mt4.din = d; asym_mt2.din = d; asym_mt1.din = d;
+    asym_ref.step_clk(); asym_mt4.step_clk(); asym_mt2.step_clk(); asym_mt1.step_clk();
+    if (asym_mt4.q != asym_ref.q || asym_mt2.q != asym_ref.q || asym_mt1.q != asym_ref.q) {
+      std::fprintf(stderr, "asym lightest-0 mismatch at cycle %llu\n", (unsigned long long)c);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp(
+        "repcut_lightest_0",
+        &[("asym_ref.hpp", &h_asym_ref), ("asym_mt.hpp", &h_asym_mt)],
+        cpp_main,
+        &[],
+    );
+}
+
+#[test]
+fn mt_repcut_unwritten_reg_sync_and_async_reset_equiv() {
+    let sync_src = r#"
+@top
+module UnwrittenSyncTop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(64);
+  output out_state(Dynamic(clk)): Int(64);
+  output out_in(Dynamic(clk)): Int(64);
+} {
+  let t = Dynamic(clk);
+  logic never_en(t) = 0#1;
+  reg cfg_ro(t): Bits(64) = 0x123456789abcdef0#64;
+  reg cfg_wide(t): Bits(128) = 0xfedcba98765432100123456789abcdef#128;
+  reg p0(t): Int(64) = 11#64;
+  reg p1(t): Int(64) = 22#64;
+  reg p2(t): Int(64) = 33#64;
+  reg p3(t): Int(64) = 44#64;
+
+  seq clk {
+    if never_en {
+      cfg_ro = 0#64;
+      cfg_wide = 0#128;
+    }
+  }
+  seq clk { p0 = (p0 + (p3 ^ cfg_ro.asInt())) ^ cfg_wide{63:0}.asInt() ^ din; }
+  seq clk { p1 = (p1 + (p0 ^ cfg_ro.asInt())) ^ cfg_wide{127:64}.asInt() ^ (din << 1#6); }
+  seq clk { p2 = (p2 + (p1 ^ cfg_ro.asInt())) ^ cfg_wide{63:0}.asInt() ^ (din << 2#6); }
+  seq clk { p3 = (p3 + (p2 ^ cfg_ro.asInt())) ^ cfg_wide{127:64}.asInt() ^ (din << 3#6); }
+
+  assign out_state = p0 ^ p1 ^ p2 ^ p3 ^ cfg_ro.asInt() ^ cfg_wide{63:0}.asInt();
+  assign out_in = out_state + din;
+}
+"#;
+
+    let async_src = r#"
+@top
+module UnwrittenAsyncTop(clk: Clock(reset: async, active: low)) {
+  input din(Dynamic(clk)): Int(64);
+  output out_sum(Dynamic(clk)): Int(64);
+} {
+  let t = Dynamic(clk);
+  logic never_en(t) = 0#1;
+  reg cfg_async_ro(t): Bits(64) = 0x0badc0de11223344#64;
+  reg a0(t): Int(64) = 5#64;
+  reg a1(t): Int(64) = 6#64;
+  reg a2(t): Int(64) = 7#64;
+  reg a3(t): Int(64) = 8#64;
+
+  seq clk {
+    if never_en { cfg_async_ro = 0#64; }
+  }
+  seq clk { a0 = a0 + (a3 ^ cfg_async_ro.asInt()) + din; }
+  seq clk { a1 = a1 + (a0 ^ cfg_async_ro.asInt()) + (din << 1#6); }
+  seq clk { a2 = a2 + (a1 ^ cfg_async_ro.asInt()) + (din << 2#6); }
+  seq clk { a3 = a3 + (a2 ^ cfg_async_ro.asInt()) + (din << 3#6); }
+
+  assign out_sum = a0 + a1 + a2 + a3 + cfg_async_ro.asInt();
+}
+"#;
+
+    let d_sync = compile_neo_source(sync_src);
+    let (hs_ref, _) = emit_sim_cpp(&d_sync, "UwSyncRef", 1, false);
+    let (hs_mt, rep_s) = emit_sim_cpp(&d_sync, "UwSyncMt", 4, true);
+    let (_, pr_s) = &rep_s.intra_cycle_partitions[0];
+    assert!(pr_s.applied && pr_s.num_partitions == 4);
+
+    let b_start = hs_mt.find("struct BoundaryBank").expect("BoundaryBank");
+    let b_end = b_start + hs_mt[b_start..].find("BoundaryBank boundary_[2];").unwrap();
+    let bank_code = &hs_mt[b_start..b_end];
+    assert!(
+        !bank_code.contains("r_cfg_ro") && !bank_code.contains("r_cfg_wide"),
+        "UnwrittenRegs must not appear in BoundaryBank:\n{bank_code}"
+    );
+    assert!(
+        bank_code.contains("r_p0"),
+        "written cross-partition reg p0 should still appear in BoundaryBank:\n{bank_code}"
+    );
+
+    let d_async = compile_neo_source(async_src);
+    let (ha_ref, _) = emit_sim_cpp(&d_async, "UwAsyncRef", 1, false);
+    let (ha_mt, rep_a) = emit_sim_cpp(&d_async, "UwAsyncMt", 4, true);
+    let (_, pr_a) = &rep_a.intra_cycle_partitions[0];
+    assert!(pr_a.applied && pr_a.num_partitions == 4);
+    let ba_start = ha_mt
+        .find("struct BoundaryBank")
+        .expect("BoundaryBank async");
+    let ba_end = ba_start
+        + ha_mt[ba_start..]
+            .find("BoundaryBank boundary_[2];")
+            .unwrap();
+    assert!(
+        !ha_mt[ba_start..ba_end].contains("r_cfg_async_ro"),
+        "async UnwrittenReg must not appear in BoundaryBank"
+    );
+
+    let cpp_main = r#"
+#include <cstdint>
+#include <cstdio>
+#include "uws_ref.hpp"
+#include "uws_mt.hpp"
+#include "uwa_ref.hpp"
+#include "uwa_mt.hpp"
+
+int main() {
+  UwSyncRef sref;
+  UwSyncMt smt4;
+  UwSyncMt smt2;
+  smt2.set_threads(2u);
+  UwSyncMt smt1;
+  smt1.set_threads(1u);
+
+  if (smt4.out_state != sref.out_state || smt4.out_in != sref.out_in) {
+    std::fprintf(stderr, "pre-reset sync mismatch\n");
+    return 1;
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    sref.step_clk_reset(); smt4.step_clk_reset(); smt2.step_clk_reset(); smt1.step_clk_reset();
+    if (smt4.out_state != sref.out_state || smt4.out_in != sref.out_in ||
+        smt2.out_state != sref.out_state || smt1.out_state != sref.out_state) {
+      std::fprintf(stderr, "init reset sync mismatch\n");
+      return 1;
+    }
+  }
+
+  for (uint64_t c = 0; c < 1200; ++c) {
+    const int64_t din = static_cast<int64_t>(c * 0x9e3779b97f4a7c15ULL + 13ULL);
+    sref.din = din; smt4.din = din; smt2.din = din; smt1.din = din;
+    if (c == 600) {
+      sref.clk_rst = 1; smt4.clk_rst = 1; smt2.clk_rst = 1; smt1.clk_rst = 1;
+      sref.step_clk_checked(); smt4.step_clk_checked(); smt2.step_clk_checked(); smt1.step_clk_checked();
+      sref.clk_rst = 0; smt4.clk_rst = 0; smt2.clk_rst = 0; smt1.clk_rst = 0;
+    } else {
+      sref.step_clk(); smt4.step_clk(); smt2.step_clk(); smt1.step_clk();
+    }
+    if (smt4.out_state != sref.out_state || smt4.out_in != sref.out_in ||
+        smt2.out_state != sref.out_state || smt2.out_in != sref.out_in ||
+        smt1.out_state != sref.out_state || smt1.out_in != sref.out_in) {
+      std::fprintf(stderr, "sync unwritten reg mismatch at cycle %llu\n", (unsigned long long)c);
+      return 1;
+    }
+  }
+
+  UwAsyncRef aref;
+  UwAsyncMt amt4;
+  for (uint64_t c = 0; c < 800; ++c) {
+    const int64_t din = static_cast<int64_t>(c * 0xbf58476d1ce4e5b9ULL + 7ULL);
+    aref.din = din; amt4.din = din;
+    if (c == 0 || c == 350) {
+      aref.clk_rst_n = 0; amt4.clk_rst_n = 0;
+      aref.apply_async_reset_clk(); amt4.apply_async_reset_clk();
+      aref.clk_rst_n = 1; amt4.clk_rst_n = 1;
+    } else if (c == 600) {
+      aref.clk_rst_n = 0; amt4.clk_rst_n = 0;
+      aref.step_clk_checked(); amt4.step_clk_checked();
+      aref.clk_rst_n = 1; amt4.clk_rst_n = 1;
+    } else {
+      aref.step_clk(); amt4.step_clk();
+    }
+    if (amt4.out_sum != aref.out_sum) {
+      std::fprintf(stderr, "async unwritten reg mismatch at cycle %llu\n", (unsigned long long)c);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp(
+        "repcut_unwritten_reg_sync_async",
+        &[
+            ("uws_ref.hpp", &hs_ref),
+            ("uws_mt.hpp", &hs_mt),
+            ("uwa_ref.hpp", &ha_ref),
+            ("uwa_mt.hpp", &ha_mt),
+        ],
+        cpp_main,
+        &[],
     );
 }

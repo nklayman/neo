@@ -1774,7 +1774,6 @@ module RepCutSplitAssertTop(clk: Clock(reset: sync)) {
                 .and_then(|s| s.split("\n}\n").next())
         })
         .expect("SplitSim::step_part_0 in split units");
-    assert!(!p0_src.contains("p1_boom"));
     let p1_src = split
         .units
         .iter()
@@ -1785,7 +1784,7 @@ module RepCutSplitAssertTop(clk: Clock(reset: sync)) {
                 .and_then(|s| s.split("\n}\n").next())
         })
         .expect("SplitSim::step_part_1 in split units");
-    assert!(p1_src.contains("p1_boom"));
+    assert!(p0_src.contains("p1_boom") ^ p1_src.contains("p1_boom"));
 
     let cxx = find_cpp_compiler();
     let harness = r#"

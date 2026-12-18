@@ -952,8 +952,10 @@ fn plan_single_domain_partition(
         }
     }
 
+    let mut unwritten_regs: FastSet<FlatSigId> = FastSet::default();
     for &r in &dom.stateful_regs {
         if !written_stateful_regs.contains(&r) {
+            unwritten_regs.insert(r);
             raw_items.push(RawItem {
                 kind: RawItemKind::UnwrittenReg(r),
                 writes_regs: vec![r],
@@ -1131,6 +1133,7 @@ fn plan_single_domain_partition(
             &graph,
             flat,
             dom,
+            &unwritten_regs,
             options,
         ))
     })
@@ -1308,6 +1311,7 @@ fn search_repcut_for_k(
     graph: &CombGraph,
     flat: &FlatDesign,
     dom: &ClockDomainAnalysis,
+    unwritten_regs: &FastSet<FlatSigId>,
     options: &SimOptions,
 ) -> RepCutSearchOutcome {
     let mut clusters: Vec<CoarsenCluster> = units
@@ -1604,6 +1608,14 @@ fn search_repcut_for_k(
     // Phase C: Local move refinement (up to 8 passes).
     refine_buckets_phase_c(&mut buckets, &clusters, &graph.node_costs, graph.num_nodes);
 
+    // Assign lightest partition to id = 0 so coordinator thread 0 (`step_part_0`) carries
+    // the least simulation work alongside dispatch, post-barrier outputs, and host IO.
+    buckets.sort_by(|a, b| {
+        (a.seq_cost + a.comb_cost)
+            .total_cmp(&(b.seq_cost + b.comb_cost))
+            .then_with(|| a.clusters.iter().min().cmp(&b.clusters.iter().min()))
+    });
+
     // Phase D: Assign state owners and classify boundary state.
     let mut part_unit_indices: Vec<Vec<usize>> = vec![Vec::new(); actual_k];
     let mut part_reg_reads: Vec<FastSet<FlatSigId>> = vec![FastSet::default(); actual_k];
@@ -1635,10 +1647,12 @@ fn search_repcut_for_k(
         }
     }
 
-    // Boundary classification across partitions.
+    // Boundary classification across partitions (read-only UnwrittenRegs stay private).
     let mut boundary_regs: FastSet<FlatSigId> = FastSet::default();
     for (&r, &owner) in &reg_owner {
-        if (0..actual_k).any(|pid| pid != owner && part_reg_reads[pid].contains(&r)) {
+        if !unwritten_regs.contains(&r)
+            && (0..actual_k).any(|pid| pid != owner && part_reg_reads[pid].contains(&r))
+        {
             boundary_regs.insert(r);
         }
     }
@@ -1966,20 +1980,192 @@ fn finalize_repcut_plan(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::path::Path;
 
+    use neo_check::check_program;
+    use neo_diag::DiagnosticFormatter;
+    use neo_elab::elaborate;
     use neo_ir::{
         BinaryOp, BitConst, CaseItem, Expr, HwType, IrAssign, IrCombBlock, LValue, SignalId,
-        SignalKind, Stmt,
+        SignalKind, Stmt, verify_design,
     };
+    use neo_workspace::{MemorySourceProvider, Workspace};
 
     use super::{
-        BitSet, CoarsenCluster, MIN_PREDICTED_SPEEDUP, PartBucket, expr_ops, predict_speedup,
-        refine_buckets_phase_c, stmt_cost,
+        BitSet, CoarsenCluster, MIN_PREDICTED_SPEEDUP, PartBucket, expr_ops,
+        plan_domain_partitions, predict_speedup, refine_buckets_phase_c, stmt_cost,
     };
     use crate::analysis;
+    use crate::emit::SimOptions;
     use crate::fast_hash::FastSet;
-    use crate::flatten::{FlatDesign, FlatScope, FlatSigId, FlatSignal};
+    use crate::flatten::{FlatDesign, FlatScope, FlatSigId, FlatSignal, flatten_design};
     use crate::seq_opt::WireDefIndex;
+
+    fn compile_test_neo(src: &str) -> (FlatDesign, crate::analysis::AnalyzedDesign) {
+        let provider = MemorySourceProvider::new().with_file("/proj/src/main.neo", src);
+        let mut ws = Workspace::new();
+        let prog = ws
+            .load_program(
+                Path::new("/proj/src/main.neo"),
+                Path::new("/proj/src"),
+                &provider,
+            )
+            .expect("load_program");
+        let checked = check_program(&prog);
+        if checked.has_errors() {
+            let fmt = DiagnosticFormatter::new(false);
+            panic!(
+                "check errors:\n{}",
+                fmt.format_all(&checked.diagnostics, ws.source_db())
+            );
+        }
+        let res = elaborate(&prog, &checked);
+        assert!(res.diagnostics.is_empty(), "elab diagnostics");
+        let ir = res.design.expect("elaborated design");
+        verify_design(&ir).expect("verify_design");
+        let flat = flatten_design(&ir).expect("flatten_design");
+        let analyzed = analysis::analyze_design(&flat, true).expect("analyze_design");
+        (flat, analyzed)
+    }
+
+    #[test]
+    fn lightest_partition_assigned_to_id_zero() {
+        let src = r#"
+@top
+module AsymTop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(32);
+  output q(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  reg light0(t): Int(32) = 1#32;
+  reg med_a(t): Int(32) = 2#32;
+  reg med_b(t): Int(32) = 3#32;
+  reg heavy0(t): Int(32) = 4#32;
+
+  logic ma1(t): Int(32) = (med_a + din) ^ (med_a << 1#5);
+  logic ma2(t): Int(32) = (ma1 * 0x01000193#32) ^ (ma1 >> 3#5);
+
+  logic mb1(t): Int(32) = (med_b + din) ^ (med_b << 2#5);
+  logic mb2(t): Int(32) = (mb1 * 0x01000193#32) ^ (mb1 >> 5#5);
+  logic mb3(t): Int(32) = (mb2 + mb1) ^ (mb2 << 4#5);
+
+  logic h1(t): Int(32) = (heavy0 + din) ^ (heavy0 << 1#5);
+  logic h2(t): Int(32) = (h1 * 0x9e3779b1#32) ^ (h1 >> 7#5);
+  logic h3(t): Int(32) = (h2 + h1) ^ (h2 << 3#5);
+  logic h4(t): Int(32) = (h3 * 0x85ebca6b#32) ^ (h3 >> 9#5);
+  logic h5(t): Int(32) = (h4 + h3) ^ (h4 << 5#5);
+
+  seq clk { light0 = light0 + din; }
+  seq clk { med_a = ma2 + 1#32; }
+  seq clk { med_b = mb3 + 2#32; }
+  seq clk { heavy0 = h5 + 3#32; }
+
+  assign q = light0 ^ med_a ^ med_b ^ heavy0;
+}
+"#;
+        let (flat, analyzed) = compile_test_neo(src);
+        let opts = SimOptions {
+            threads: 4,
+            force_partition: true,
+            ..SimOptions::default()
+        };
+        let plans = plan_domain_partitions(&flat, &analyzed, &HashMap::new(), &opts);
+        let plan = plans[0].0.as_ref().expect("expected 4 partitions");
+        assert_eq!(plan.partitions.len(), 4);
+        let light_sig = flat
+            .signals
+            .iter()
+            .find(|s| s.name == "light0")
+            .expect("light0")
+            .id;
+        assert_eq!(
+            plan.reg_owner[&light_sig], 0,
+            "lightest partition must be assigned id 0, got owners={:?}",
+            plan.reg_owner
+        );
+        let comb_counts: Vec<usize> = plan.partitions.iter().map(|p| p.comb_nodes.len()).collect();
+        assert_eq!(
+            comb_counts[0],
+            *comb_counts.iter().min().unwrap(),
+            "partition 0 should hold minimum comb work: {comb_counts:?}"
+        );
+    }
+
+    #[test]
+    fn unwritten_reg_excluded_from_boundary_regs() {
+        let src = r#"
+@top
+module UnwrittenRegTop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(64);
+  output out_sum(Dynamic(clk)): Int(64);
+} {
+  let t = Dynamic(clk);
+  logic never_en(t) = 0#1;
+  reg cfg_ro(t): Bits(64) = 0x123456789abcdef0#64;
+  reg p0(t): Int(64) = 1#64;
+  reg p1(t): Int(64) = 2#64;
+  reg p2(t): Int(64) = 3#64;
+  reg p3(t): Int(64) = 4#64;
+
+  seq clk {
+    if never_en { cfg_ro = 0#64; }
+  }
+  seq clk { p0 = p0 + (p3 ^ cfg_ro.asInt()) + din; }
+  seq clk { p1 = p1 + (p0 ^ cfg_ro.asInt()) + (din << 1#6); }
+  seq clk { p2 = p2 + (p1 ^ cfg_ro.asInt()) + (din << 2#6); }
+  seq clk { p3 = p3 + (p2 ^ cfg_ro.asInt()) + (din << 3#6); }
+
+  assign out_sum = p0 + p1 + p2 + p3 + cfg_ro.asInt();
+}
+"#;
+        let (flat, analyzed) = compile_test_neo(src);
+        let opts = SimOptions {
+            threads: 4,
+            force_partition: true,
+            ..SimOptions::default()
+        };
+        let plans = plan_domain_partitions(&flat, &analyzed, &HashMap::new(), &opts);
+        let plan = plans[0].0.as_ref().expect("expected partitioned plan");
+
+        let cfg_sig = flat
+            .signals
+            .iter()
+            .find(|s| s.name == "cfg_ro")
+            .expect("cfg_ro")
+            .id;
+        let dom = &analyzed.domains[0];
+        assert!(dom.stateful_regs.contains(&cfg_sig));
+        let mut seq_written = HashSet::new();
+        let mut seq_read = HashSet::new();
+        analysis::collect_stmt_sig_io(&dom.stateful_reset_seq_stmts, &mut seq_written, &mut seq_read);
+        analysis::collect_stmt_sig_io(
+            &dom.stateful_unreset_seq_stmts,
+            &mut seq_written,
+            &mut seq_read,
+        );
+        assert!(
+            !seq_written.contains(&cfg_sig),
+            "cfg_ro should be an UnwrittenReg in steady-state seq stmts"
+        );
+        let p0_sig = flat.signals.iter().find(|s| s.name == "p0").unwrap().id;
+        let owner = plan.reg_owner[&cfg_sig];
+        assert!(
+            !plan.boundary_regs.contains(&cfg_sig),
+            "read-only UnwrittenReg must stay out of boundary_regs"
+        );
+        assert!(
+            plan.partitions[owner].private_regs.contains(&cfg_sig),
+            "owner's private_regs must contain cfg_ro"
+        );
+        assert!(
+            !plan.partitions[owner].boundary_regs.contains(&cfg_sig),
+            "owner's boundary_regs must not contain cfg_ro"
+        );
+        assert!(
+            plan.boundary_regs.contains(&p0_sig),
+            "written cross-partition reg p0 must still be a boundary reg"
+        );
+    }
 
     fn make_sig(id: u32, name: &str, kind: SignalKind, width: u32) -> FlatSignal {
         FlatSignal {
