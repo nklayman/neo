@@ -352,6 +352,7 @@ pub fn find_sparse_comb_loops(
     let mut readers_by_sig: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
     let mut node_to_pos: HashMap<CombNode, usize> = HashMap::with_capacity(nodes.len());
     let mut rs_buf: HashSet<FlatSigId> = HashSet::new();
+
     for (pos, &node) in nodes.iter().enumerate() {
         node_to_pos.insert(node, pos);
         let mut ws = Vec::new();
@@ -1438,28 +1439,17 @@ pub fn plan_pre_seq_guards(
         }
     }
 
-    let node_assigns_only_zero = |wn: CombNode, dst: FlatSigId, zeros: &FastSet<FlatSigId>| -> bool {
-        match wn {
-            CombNode::Assign(ai) => {
-                expr_is_zero_when(&flat.assigns[ai].rhs, zeros, &wire_alias_src, &bit_source_map)
+    let mut cb_nonzero_cache: FastMap<usize, FastSet<FlatSigId>> = FastMap::default();
+    let invalidate_cb_cache = |sig: FlatSigId,
+                               consumers_of: &FastMap<FlatSigId, Vec<CombNode>>,
+                               cache: &mut FastMap<usize, FastSet<FlatSigId>>| {
+        if let Some(cons) = consumers_of.get(&sig) {
+            for &cnode in cons {
+                if let CombNode::CombBlock(bi) = cnode {
+                    cache.remove(&bi);
+                }
             }
-            CombNode::CombBlock(bi) => stmts_assigns_only_zero(
-                &flat.comb_blocks[bi].stmts,
-                dst,
-                zeros,
-                &wire_alias_src,
-                &bit_source_map,
-            ),
-            CombNode::MemoryRead { .. } => false,
         }
-    };
-    let all_writers_zero = |dst: FlatSigId, zeros: &FastSet<FlatSigId>| -> bool {
-        let Some(ws) = writers_of.get(&dst) else {
-            return false;
-        };
-        flat_writer_counts.get(&dst) == Some(&ws.len())
-            && !ws.is_empty()
-            && ws.iter().all(|&wn| node_assigns_only_zero(wn, dst, zeros))
     };
 
     // Forward sparse worklist zero-propagation per seed.
@@ -1471,10 +1461,13 @@ pub fn plan_pre_seq_guards(
         let zeros_init = seed_map.remove(&seed).unwrap();
         let mut zeros = zeros_init.clone();
         let mut queue: VecDeque<FlatSigId> = zeros_init.into_iter().collect();
+        cb_nonzero_cache.clear();
+        let mut checked_dst: FastSet<FlatSigId> = FastSet::default();
         while let Some(u) = queue.pop_front() {
             if let Some(aliases) = wire_aliases_by_src.get(&u) {
                 for &dst in aliases {
                     if zeros.insert(dst) {
+                        invalidate_cb_cache(dst, &consumers_of, &mut cb_nonzero_cache);
                         queue.push_back(dst);
                     }
                 }
@@ -1482,6 +1475,7 @@ pub fn plan_pre_seq_guards(
             if let Some(ros) = red_or_fwd.get(&u) {
                 for &dst in ros {
                     if zeros.insert(dst) {
+                        invalidate_cb_cache(dst, &consumers_of, &mut cb_nonzero_cache);
                         queue.push_back(dst);
                     }
                 }
@@ -1489,27 +1483,61 @@ pub fn plan_pre_seq_guards(
             if let Some(bas) = bitand_fwd.get(&u) {
                 for &dst in bas {
                     if zeros.insert(dst) {
+                        invalidate_cb_cache(dst, &consumers_of, &mut cb_nonzero_cache);
                         queue.push_back(dst);
                     }
                 }
             }
             if let Some(cons) = consumers_of.get(&u) {
+                checked_dst.clear();
+                let mut try_mark_dst = |dst: FlatSigId| {
+                    if zeros.contains(&dst) || !checked_dst.insert(dst) {
+                        return;
+                    }
+                    let all_zero = writers_of.get(&dst).is_some_and(|ws| {
+                        flat_writer_counts.get(&dst) == Some(&ws.len())
+                            && !ws.is_empty()
+                            && ws.iter().all(|&wn| match wn {
+                                CombNode::Assign(wai) => expr_is_zero_when(
+                                    &flat.assigns[wai].rhs,
+                                    &zeros,
+                                    &wire_alias_src,
+                                    &bit_source_map,
+                                ),
+                                CombNode::CombBlock(wbi) => {
+                                    let nonzero = cb_nonzero_cache
+                                        .entry(wbi)
+                                        .or_insert_with(|| {
+                                            let mut nz = FastSet::default();
+                                            collect_stmts_nonzero_writes(
+                                                &flat.comb_blocks[wbi].stmts,
+                                                &zeros,
+                                                &wire_alias_src,
+                                                &bit_source_map,
+                                                &mut nz,
+                                            );
+                                            nz
+                                        });
+                                    !nonzero.contains(&dst)
+                                }
+                                CombNode::MemoryRead { .. } => false,
+                            })
+                    });
+                    if all_zero {
+                        zeros.insert(dst);
+                        invalidate_cb_cache(dst, &consumers_of, &mut cb_nonzero_cache);
+                        queue.push_back(dst);
+                    }
+                };
                 for &cnode in cons {
                     match cnode {
                         CombNode::Assign(ai) => {
-                            let dst = FlatSigId(flat.assigns[ai].lhs.signal().0);
-                            if !zeros.contains(&dst) && all_writers_zero(dst, &zeros) {
-                                zeros.insert(dst);
-                                queue.push_back(dst);
-                            }
+                            try_mark_dst(FlatSigId(flat.assigns[ai].lhs.signal().0));
                         }
                         CombNode::CombBlock(_) => {
                             if let Some(ws) = comb_block_writes.get(&cnode) {
                                 for &dst in ws {
-                                    if !zeros.contains(&dst) && all_writers_zero(dst, &zeros) {
-                                        zeros.insert(dst);
-                                        queue.push_back(dst);
-                                    }
+                                    try_mark_dst(dst);
                                 }
                             }
                         }
@@ -2135,103 +2163,74 @@ fn collect_stmt_bit_sources(
     }
 }
 
-fn stmts_assigns_only_zero(
+fn collect_stmts_nonzero_writes(
     stmts: &[Stmt],
-    dst: FlatSigId,
     zeros: &FastSet<FlatSigId>,
     wire_alias_src: &FastMap<FlatSigId, FlatSigId>,
     bit_source_map: &FastMap<(FlatSigId, u32), FlatSigId>,
-) -> bool {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign { lhs, rhs } => {
-                if FlatSigId(lhs.signal().0) == dst
-                    && !expr_is_zero_when(rhs, zeros, wire_alias_src, bit_source_map)
-                {
-                    return false;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_stmts,
-                else_stmts,
-            } => {
-                if expr_is_zero_when(cond, zeros, wire_alias_src, bit_source_map) {
-                    if !stmts_assigns_only_zero(
-                        else_stmts,
-                        dst,
-                        zeros,
-                        wire_alias_src,
-                        bit_source_map,
-                    ) {
-                        return false;
+    nonzero: &mut FastSet<FlatSigId>,
+) {
+    let mut stack: Vec<&[Stmt]> = vec![stmts];
+    while let Some(cur) = stack.pop() {
+        for stmt in cur {
+            match stmt {
+                Stmt::Assign { lhs, rhs } => {
+                    let dst = FlatSigId(lhs.signal().0);
+                    if !nonzero.contains(&dst)
+                        && !expr_is_zero_when(rhs, zeros, wire_alias_src, bit_source_map)
+                    {
+                        nonzero.insert(dst);
                     }
-                } else if !stmts_assigns_only_zero(
+                }
+                Stmt::If {
+                    cond,
                     then_stmts,
-                    dst,
-                    zeros,
-                    wire_alias_src,
-                    bit_source_map,
-                ) || !stmts_assigns_only_zero(
                     else_stmts,
-                    dst,
-                    zeros,
-                    wire_alias_src,
-                    bit_source_map,
-                ) {
-                    return false;
+                } => {
+                    if expr_is_zero_when(cond, zeros, wire_alias_src, bit_source_map) {
+                        if !else_stmts.is_empty() {
+                            stack.push(else_stmts);
+                        }
+                    } else {
+                        if !then_stmts.is_empty() {
+                            stack.push(then_stmts);
+                        }
+                        if !else_stmts.is_empty() {
+                            stack.push(else_stmts);
+                        }
+                    }
                 }
-            }
-            Stmt::Case {
-                scrutinee,
-                items,
-                default,
-                ..
-            } => {
-                if expr_is_zero_when(scrutinee, zeros, wire_alias_src, bit_source_map) {
-                    if let Some(zero_item) = items
-                        .iter()
-                        .find(|it| it.patterns.iter().any(|p| p.as_u128() == Some(0)))
-                    {
-                        if !stmts_assigns_only_zero(
-                            &zero_item.stmts,
-                            dst,
-                            zeros,
-                            wire_alias_src,
-                            bit_source_map,
-                        ) {
-                            return false;
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    if expr_is_zero_when(scrutinee, zeros, wire_alias_src, bit_source_map) {
+                        if let Some(zero_item) = items
+                            .iter()
+                            .find(|it| it.patterns.iter().any(|p| p.as_u128() == Some(0)))
+                        {
+                            if !zero_item.stmts.is_empty() {
+                                stack.push(&zero_item.stmts);
+                            }
+                        } else if !default.is_empty() {
+                            stack.push(default);
                         }
-                    } else if !stmts_assigns_only_zero(
-                        default,
-                        dst,
-                        zeros,
-                        wire_alias_src,
-                        bit_source_map,
-                    ) {
-                        return false;
-                    }
-                } else {
-                    for it in items {
-                        if !stmts_assigns_only_zero(
-                            &it.stmts,
-                            dst,
-                            zeros,
-                            wire_alias_src,
-                            bit_source_map,
-                        ) {
-                            return false;
+                    } else {
+                        for it in items {
+                            if !it.stmts.is_empty() {
+                                stack.push(&it.stmts);
+                            }
                         }
-                    }
-                    if !stmts_assigns_only_zero(default, dst, zeros, wire_alias_src, bit_source_map)
-                    {
-                        return false;
+                        if !default.is_empty() {
+                            stack.push(default);
+                        }
                     }
                 }
             }
         }
     }
-    true
 }
 
 fn expr_is_zero_when(
@@ -2382,30 +2381,42 @@ fn collect_seq_guarded_reads(
                         then_g.insert(sig);
                     });
                 }
-                let mut then_tr = tracker.fork();
-                collect_seq_guarded_reads(
-                    then_stmts,
-                    wire_defs,
-                    guaranteed_onehot,
-                    flat,
-                    in_scope_wires,
-                    &then_g,
-                    &mut then_tr,
-                    use_guards,
-                );
-                let mut else_tr = tracker.fork();
-                collect_seq_guarded_reads(
-                    else_stmts,
-                    wire_defs,
-                    guaranteed_onehot,
-                    flat,
-                    in_scope_wires,
-                    cur_guards,
-                    &mut else_tr,
-                    use_guards,
-                );
-                tracker.mutated_unshadowed = then_tr.mutated_unshadowed;
-                tracker.merge(else_tr);
+                if else_stmts.is_empty() {
+                    collect_seq_guarded_reads(
+                        then_stmts,
+                        wire_defs,
+                        guaranteed_onehot,
+                        flat,
+                        in_scope_wires,
+                        &then_g,
+                        tracker,
+                        use_guards,
+                    );
+                } else {
+                    let cp = tracker.checkpoint();
+                    collect_seq_guarded_reads(
+                        then_stmts,
+                        wire_defs,
+                        guaranteed_onehot,
+                        flat,
+                        in_scope_wires,
+                        &then_g,
+                        tracker,
+                        use_guards,
+                    );
+                    let then_delta = tracker.rollback_delta(cp);
+                    collect_seq_guarded_reads(
+                        else_stmts,
+                        wire_defs,
+                        guaranteed_onehot,
+                        flat,
+                        in_scope_wires,
+                        cur_guards,
+                        tracker,
+                        use_guards,
+                    );
+                    tracker.reapply(&then_delta);
+                }
             }
             Stmt::Case {
                 scrutinee,
@@ -2414,10 +2425,9 @@ fn collect_seq_guarded_reads(
                 ..
             } => {
                 record_expr(scrutinee, cur_guards, use_guards);
-                let entry_tr = tracker.fork();
-                let mut merged = entry_tr.mutated_unshadowed.clone();
+                let mut arm_added = Vec::new();
                 for item in items {
-                    let mut arm_tr = entry_tr.fork();
+                    let acp = tracker.checkpoint();
                     collect_seq_guarded_reads(
                         &item.stmts,
                         wire_defs,
@@ -2425,24 +2435,24 @@ fn collect_seq_guarded_reads(
                         flat,
                         in_scope_wires,
                         cur_guards,
-                        &mut arm_tr,
+                        tracker,
                         use_guards,
                     );
-                    merged.extend(arm_tr.mutated_unshadowed);
+                    arm_added.extend(tracker.rollback_delta(acp));
                 }
-                let mut def_tr = entry_tr.fork();
-                collect_seq_guarded_reads(
-                    default,
-                    wire_defs,
-                    guaranteed_onehot,
-                    flat,
-                    in_scope_wires,
-                    cur_guards,
-                    &mut def_tr,
-                    use_guards,
-                );
-                merged.extend(def_tr.mutated_unshadowed);
-                tracker.mutated_unshadowed = merged;
+                if !default.is_empty() {
+                    collect_seq_guarded_reads(
+                        default,
+                        wire_defs,
+                        guaranteed_onehot,
+                        flat,
+                        in_scope_wires,
+                        cur_guards,
+                        tracker,
+                        use_guards,
+                    );
+                }
+                tracker.reapply(&arm_added);
             }
         }
     }
@@ -2762,6 +2772,9 @@ pub fn find_case_sinks(
         }
     }
 
+    let mut case_arm_readers: HashMap<CombNode, HashMap<FlatSigId, Vec<usize>>> = HashMap::new();
+    let mut case_scrut_reads: HashMap<CombNode, HashSet<FlatSigId>> = HashMap::new();
+
     for (pos, &node) in nodes.iter().enumerate() {
         if skip_nodes.contains(&node) || matches!(node, CombNode::MemoryRead { .. }) {
             continue;
@@ -2821,33 +2834,39 @@ pub fn find_case_sinks(
         if scrutinee.width() == 1 && items.len() == 2 && default.is_empty() {
             continue;
         }
-        let mut scrut_reads = HashSet::new();
-        collect_expr_sigs(scrutinee, &mut scrut_reads);
-        if scrut_reads.contains(&w) {
+        if !case_scrut_reads.contains_key(&target) {
+            let mut scrut_reads = HashSet::new();
+            collect_expr_sigs(scrutinee, &mut scrut_reads);
+            case_scrut_reads.insert(target, scrut_reads);
+            let mut arm_map: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+            let mut aw = HashSet::new();
+            let mut ar = HashSet::new();
+            for (arm_idx, item) in items.iter().enumerate() {
+                aw.clear();
+                ar.clear();
+                collect_stmt_sig_io(&item.stmts, &mut aw, &mut ar);
+                for &sig in &ar {
+                    arm_map.entry(sig).or_default().push(arm_idx);
+                }
+            }
+            if !default.is_empty() {
+                aw.clear();
+                ar.clear();
+                collect_stmt_sig_io(default, &mut aw, &mut ar);
+                for &sig in &ar {
+                    arm_map.entry(sig).or_default().push(items.len());
+                }
+            }
+            case_arm_readers.insert(target, arm_map);
+        }
+        if case_scrut_reads[&target].contains(&w) {
             continue;
         }
 
-        // Find which case arms read `w`.
-        let mut arms_reading_w: Vec<usize> = Vec::new();
-        for (arm_idx, item) in items.iter().enumerate() {
-            let mut aw = HashSet::new();
-            let mut ar = HashSet::new();
-            collect_stmt_sig_io(&item.stmts, &mut aw, &mut ar);
-            if ar.contains(&w) {
-                arms_reading_w.push(arm_idx);
-            }
-        }
-        if !default.is_empty() {
-            let mut aw = HashSet::new();
-            let mut ar = HashSet::new();
-            collect_stmt_sig_io(default, &mut aw, &mut ar);
-            if ar.contains(&w) {
-                arms_reading_w.push(items.len());
-            }
-        }
-        if arms_reading_w.is_empty() {
+        // Look up pre-indexed case arms reading `w`.
+        let Some(arms_reading_w) = case_arm_readers[&target].get(&w) else {
             continue;
-        }
+        };
         // Zero duplication for CombBlocks (sub-switches); allow up to 3 arms for simple Assigns.
         let max_arms = match node {
             CombNode::Assign(_) => 3,
@@ -2869,7 +2888,7 @@ pub fn find_case_sinks(
         }
 
         plan.sunk_nodes.insert(node);
-        for arm_idx in arms_reading_w {
+        for &arm_idx in arms_reading_w {
             plan.arm_prefix_nodes
                 .entry((target, arm_idx))
                 .or_default()
@@ -2898,7 +2917,7 @@ pub fn schedule_items_by_guard(items: &[SchedItem<'_>]) -> Vec<usize> {
     }
 
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); k];
-    let mut writers_of: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+    let mut last_writer: HashMap<FlatSigId, usize> = HashMap::new();
     let mut readers_since_write: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
 
     for (i, item) in items.iter().enumerate() {
@@ -2908,25 +2927,21 @@ pub fn schedule_items_by_guard(items: &[SchedItem<'_>]) -> Vec<usize> {
         ws.sort();
         ws.dedup();
 
-        // RAW: every earlier writer of a read signal (or guard) must precede `i`.
+        // RAW: latest earlier writer of a read signal (or guard) must precede `i`.
         for &r in &rs {
-            if let Some(wlist) = writers_of.get(&r) {
-                for &w in wlist {
-                    if w != i {
-                        adj[w].push(i);
-                    }
-                }
+            if let Some(&w) = last_writer.get(&r)
+                && w != i
+            {
+                adj[w].push(i);
             }
             readers_since_write.entry(r).or_default().push(i);
         }
-        // WAW + WAR: `i` must follow any earlier writer of `w` AND any earlier reader since last write.
+        // WAW + WAR: `i` must follow the latest earlier writer of `w` AND any earlier reader since last write.
         for &w in &ws {
-            if let Some(wlist) = writers_of.get(&w) {
-                for &prev_w in wlist {
-                    if prev_w != i {
-                        adj[prev_w].push(i);
-                    }
-                }
+            if let Some(&prev_w) = last_writer.get(&w)
+                && prev_w != i
+            {
+                adj[prev_w].push(i);
             }
             if let Some(rlist) = readers_since_write.remove(&w) {
                 for prev_r in rlist {
@@ -2935,7 +2950,7 @@ pub fn schedule_items_by_guard(items: &[SchedItem<'_>]) -> Vec<usize> {
                     }
                 }
             }
-            writers_of.entry(w).or_default().push(i);
+            last_writer.insert(w, i);
         }
     }
 

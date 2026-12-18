@@ -1339,3 +1339,167 @@ int main() { SplitSim s; s.step(); return 0; }"#,
         );
     }
 }
+
+#[test]
+fn outlined_large_seq_case_and_comb_block_matches_mono() {
+    use std::fmt::Write;
+
+    let mut src = String::from(
+        "@top module Top(clk: Clock(reset: sync)) {\n\
+           input sel(Dynamic(clk)): Int(8);\n\
+           input din(Dynamic(clk)): Bits(16);\n\
+           input en0(Dynamic(clk)): Bits(64);\n\
+           input en1(Dynamic(clk)): Bits(64);\n\
+           output out_a(Dynamic(clk)): Bits(16);\n\
+           output out_b(Dynamic(clk)): Bits(16);\n\
+           output out_comb(Dynamic(clk)): Bits(16);\n\
+           output out_war_dst(Dynamic(clk)): Bits(8);\n\
+         } {\n\
+           let t = Dynamic(clk);\n",
+    );
+    for r in 0..12 {
+        let _ = writeln!(src, "  reg r_{r}(t): Bits(16) = 0;");
+    }
+    for i in 0..128 {
+        let _ = writeln!(src, "  logic w_{i}(t): Bits(16);");
+    }
+    src.push_str(
+        "  logic war_tmp(t): Bits(16);\n\
+           logic war_dst(t): Bits(8);\n\
+           seq clk {\n\
+             case sel {\n",
+    );
+    for i in 0..128 {
+        let _ = write!(src, "      {i}#8 => {{");
+        for r in 0..12 {
+            let c = ((i * 17 + r * 31 + 3) & 0xFFFF) as u16;
+            let _ = write!(src, " r_{r} = din ^ {c}#16;");
+        }
+        src.push_str(" },\n");
+    }
+    src.push_str("      _ => {");
+    for r in 0..12 {
+        let c = ((0xAA55usize ^ (r * 0x1111)) & 0xFFFF) as u16;
+        let _ = write!(src, " r_{r} = din ^ {c}#16;");
+    }
+    src.push_str(
+        " },\n\
+             };\n\
+           }\n\
+           comb {\n",
+    );
+    for i in 0..128 {
+        let en = if i < 64 { "en0" } else { "en1" };
+        let bit = i % 64;
+        let _ = writeln!(
+            src,
+            "    if ({en}{{{bit}}}) {{ w_{i} = r_0 ^ {}#16; }} else {{ w_{i} = r_6 ^ {}#16; }};",
+            (i * 7 + 1) & 0xFFFF,
+            (i * 11 + 5) & 0xFFFF
+        );
+    }
+    src.push_str(
+        "    war_tmp{7:0} = r_0{7:0} ^ 0x09#8;\n\
+           war_dst = war_tmp{7:0} ^ 0x0F#8;\n\
+           war_tmp{15:8} = r_6{15:8} ^ 0x12#8;\n",
+    );
+    src.push_str("    out_comb = ");
+    for i in 0..128 {
+        if i > 0 {
+            src.push_str(" ^ ");
+        }
+        let _ = write!(src, "w_{i}");
+    }
+    src.push_str(
+        " ^ war_tmp;\n\
+           out_war_dst = war_dst;\n\
+           }\n\
+           assign out_a = r_0 ^ r_1 ^ r_2 ^ r_3 ^ r_4 ^ r_5;\n\
+           assign out_b = r_6 ^ r_7 ^ r_8 ^ r_9 ^ r_10 ^ r_11;\n\
+         }\n",
+    );
+
+    let design = compile_neo_source(&src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref large case");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                enable_trace: false,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 8,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "case_outl".to_string(),
+        },
+    )
+    .expect("split large case");
+
+    let has_c0_g0 = split.header.contains("_c0_g0")
+        || split.units.iter().any(|u| u.source.contains("_c0_g0"));
+    assert!(
+        has_c0_g0,
+        "expected outlined seq case group helper _c0_g0 in split output"
+    );
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstdint>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+    for (uint32_t cyc = 0; cyc < 140; ++cyc) {
+        uint8_t sel = static_cast<uint8_t>(cyc);
+        uint16_t din = static_cast<uint16_t>(cyc * 0x1357u + 0x2468u);
+        uint64_t e0 = 0x5555555555555555ULL ^ (uint64_t(cyc) * 0x9E3779B97F4A7C15ULL);
+        uint64_t e1 = 0xAAAAAAAAAAAAAAAAULL ^ (uint64_t(cyc) * 0xBF58476D1CE4E5B9ULL);
+        ref.sel = sel; ref.din = din; ref.en0 = e0; ref.en1 = e1;
+        spl.sel = sel; spl.din = din; spl.en0 = e0; spl.en1 = e1;
+        ref.step();
+        spl.step();
+        assert(ref.out_a == spl.out_a);
+        assert(ref.out_b == spl.out_b);
+        assert(ref.out_comb == spl.out_comb);
+        assert(ref.out_war_dst == spl.out_war_dst);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "outlined_case_comb_equiv",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+    if has_gxx() {
+        parallel_compile_split_and_run(
+            "outlined_case_comb_gcc",
+            "g++",
+            None,
+            &split,
+            "split.sim.hpp",
+            r#"#include "split.sim.hpp"
+int main() { SplitSim s; s.step(); return 0; }"#,
+            &["-Werror=attributes"],
+        );
+    }
+}

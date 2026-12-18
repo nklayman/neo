@@ -382,15 +382,16 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             if let Some(reset) = &block.reset {
                 collect_stmt_sig_io(&reset.stmts, &mut writes, &mut observed);
             }
-            for dest in writes {
-                let stmts = filter_stmts_for_regs(&block.stmts, &HashSet::from([dest]));
-                let mut reads = HashSet::new();
-                collect_stmt_sig_io(&stmts, &mut HashSet::new(), &mut reads);
-                for &src in &reads {
-                    seq_consumers.entry(src).or_default().insert(dest);
-                }
-                updates.insert((index, dest), (stmts, reads));
+        let mut by_reg = split_stmts_by_reg(&block.stmts);
+        for dest in writes {
+            let stmts = by_reg.remove(&dest).unwrap_or_default();
+            let mut reads = HashSet::new();
+            collect_stmt_sig_io(&stmts, &mut HashSet::new(), &mut reads);
+            for &src in &reads {
+                seq_consumers.entry(src).or_default().insert(dest);
             }
+            updates.insert((index, dest), (stmts, reads));
+        }
         }
     }
 
@@ -435,9 +436,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             if let Some(ref rst) = sb.reset {
                 let mut rws = HashSet::new();
                 collect_stmt_sig_io(&rst.stmts, &mut rws, &mut dummy_r);
+                let mut rst_by_reg = split_stmts_by_reg(&rst.stmts);
                 for r in &rws {
-                    let filtered = filter_stmts_for_regs(&rst.stmts, &HashSet::from([*r]));
-                    if !filtered.is_empty() {
+                    if let Some(filtered) = rst_by_reg.remove(r)
+                        && !filtered.is_empty()
+                    {
                         reg_has_reset.entry(*r).or_default().extend(filtered);
                     }
                 }
@@ -458,6 +461,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut reg_full_const_reset: HashMap<FlatSigId, bool> = HashMap::new();
         // Enables of registers written only as `if gate { <full write> }`.
         let mut reg_gate: HashMap<FlatSigId, Expr> = HashMap::new();
+        let mut uncond_by_sbi: HashMap<usize, HashMap<FlatSigId, Vec<(u32, u32)>>> = HashMap::new();
 
         for &r in &regs_on_clk {
             let sig = flat.signal(r);
@@ -481,7 +485,14 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             // Must be unconditionally overwritten on every path covering all bits [0..width),
             // or fully overwritten under a single enable that otherwise holds the register.
             // A gated stage is checked as its inner write; the island keeps the gate.
-            if !is_unconditionally_assigned(&sb.stmts, r, sig.width) {
+            let uncond_map = uncond_by_sbi
+                .entry(sbis[0])
+                .or_insert_with(|| compute_unconditional_writes(&sb.stmts, flat));
+            let is_uncond = sig.width == 0
+                || uncond_map
+                    .get(&r)
+                    .is_some_and(|ranges| covered_bits(ranges, sig.width) == sig.width);
+            if !is_uncond {
                 let key = (sbis[0], r);
                 let Some((gate, inner)) = split_gate(&updates[&key].0, r, sig.width) else {
                     continue;
@@ -1180,32 +1191,62 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
                 .all(|(s, _, _)| state_out_writers.get(s) == total_writers.get(s))
         })
         .collect();
-    // Fixed-point prune: if a node reads a wire whose writer wasn't eligible, demote it too.
-    loop {
-        let mut demoted = false;
-        let mut eligible_sigs: HashSet<FlatSigId> = HashSet::new();
-        for &cnode in &eligible_state_out {
-            let idx = comb_topo_indices[topo_pos[&cnode]];
-            for &(wsig, _, _) in &node_writes[idx] {
-                eligible_sigs.insert(wsig);
-            }
+    // Worklist prune: if a node reads a wire whose writer wasn't eligible, demote it too.
+    let node_is_eligible = |cnode: CombNode, writer_cnt: &HashMap<FlatSigId, usize>| -> bool {
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        match cnode {
+            CombNode::MemoryRead { memory, .. } if flat.memories[memory].synchronous => true,
+            _ => node_reads[idx].iter().all(|(rsig, _, _)| {
+                let k = flat.signal(*rsig).kind;
+                k == SignalKind::Reg || writer_cnt.get(rsig).copied().unwrap_or(0) > 0
+            }),
         }
-        eligible_state_out.retain(|cnode| {
-            let idx = comb_topo_indices[topo_pos[cnode]];
-            let ok = match cnode {
-                CombNode::MemoryRead { memory, .. } if flat.memories[*memory].synchronous => true,
-                _ => node_reads[idx].iter().all(|(rsig, _, _)| {
-                    let k = flat.signal(*rsig).kind;
-                    k == SignalKind::Reg || eligible_sigs.contains(rsig)
-                }),
+    };
+    let mut eligible_writer_count: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut unique_wsigs: Vec<FlatSigId> = Vec::new();
+    for &cnode in &output_comb_nodes {
+        if !eligible_state_out.contains(&cnode) {
+            continue;
+        }
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        unique_wsigs.clear();
+        unique_wsigs.extend(node_writes[idx].iter().map(|&(s, _, _)| s));
+        unique_wsigs.sort_unstable_by_key(|s| s.0);
+        unique_wsigs.dedup();
+        for &wsig in &unique_wsigs {
+            *eligible_writer_count.entry(wsig).or_insert(0) += 1;
+        }
+    }
+    let mut prune_queue: VecDeque<CombNode> = VecDeque::new();
+    for &cnode in &output_comb_nodes {
+        if eligible_state_out.contains(&cnode) && !node_is_eligible(cnode, &eligible_writer_count) {
+            prune_queue.push_back(cnode);
+        }
+    }
+    while let Some(cnode) = prune_queue.pop_front() {
+        if !eligible_state_out.remove(&cnode) {
+            continue;
+        }
+        let idx = comb_topo_indices[topo_pos[&cnode]];
+        unique_wsigs.clear();
+        unique_wsigs.extend(node_writes[idx].iter().map(|&(s, _, _)| s));
+        unique_wsigs.sort_unstable_by_key(|s| s.0);
+        unique_wsigs.dedup();
+        for &wsig in &unique_wsigs {
+            let became_zero = if let Some(cnt) = eligible_writer_count.get_mut(&wsig) {
+                *cnt -= 1;
+                *cnt == 0
+            } else {
+                false
             };
-            if !ok {
-                demoted = true;
+            if became_zero && let Some(readers) = comb_readers_by_sig.get(&wsig) {
+                for &r_idx in readers {
+                    let rn = all_nodes[r_idx];
+                    if eligible_state_out.contains(&rn) {
+                        prune_queue.push_back(rn);
+                    }
+                }
             }
-            ok
-        });
-        if !demoted {
-            break;
         }
     }
 
@@ -1389,7 +1430,112 @@ fn split_gate(stmts: &[Stmt], reg: FlatSigId, width: u32) -> Option<(Expr, Vec<S
         .then(|| (cond.clone(), then_stmts.clone()))
 }
 
+/// Computes guaranteed unconditionally written `[lo, hi)` bit ranges for every signal written
+/// on all control-flow paths through `stmts` in a single traversal.
+fn compute_unconditional_writes(
+    stmts: &[Stmt],
+    flat: &FlatDesign,
+) -> HashMap<FlatSigId, Vec<(u32, u32)>> {
+    let mut acc: HashMap<FlatSigId, Vec<(u32, u32)>> = HashMap::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, .. } => {
+                let sig = FlatSigId(lhs.signal().0);
+                let width = flat.signal(sig).width;
+                if width == 0 {
+                    continue;
+                }
+                match *lhs {
+                    LValue::Whole { .. } => acc.entry(sig).or_default().push((0, width)),
+                    LValue::Slice { lo, width: w, .. } => {
+                        let hi = lo.saturating_add(w).min(width);
+                        if lo < hi {
+                            acc.entry(sig).or_default().push((lo, hi));
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                if !else_stmts.is_empty() && !then_stmts.is_empty() {
+                    let a = compute_unconditional_writes(then_stmts, flat);
+                    if a.is_empty() {
+                        continue;
+                    }
+                    let b = compute_unconditional_writes(else_stmts, flat);
+                    for (sig, ra) in a {
+                        if let Some(rb) = b.get(&sig) {
+                            let isect = intersect_ranges(&ra, rb);
+                            if !isect.is_empty() {
+                                acc.entry(sig).or_default().extend(isect);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Case {
+                scrutinee,
+                items,
+                default,
+                ..
+            } => {
+                let sw = scrutinee.width();
+                let exhaustive_without_default = if sw <= 16 {
+                    let mut uniq: HashSet<&neo_ir::BitConst> = HashSet::new();
+                    for item in items {
+                        for p in &item.patterns {
+                            uniq.insert(p);
+                        }
+                    }
+                    uniq.len() == (1usize << sw)
+                } else {
+                    false
+                };
+                if !default.is_empty() || (exhaustive_without_default && !items.is_empty()) {
+                    let mut common = if !default.is_empty() {
+                        compute_unconditional_writes(default, flat)
+                    } else {
+                        compute_unconditional_writes(&items[0].stmts, flat)
+                    };
+                    if common.is_empty() {
+                        continue;
+                    }
+                    let start_idx = if default.is_empty() { 1 } else { 0 };
+                    for item in &items[start_idx..] {
+                        if item.stmts.is_empty() {
+                            common.clear();
+                            break;
+                        }
+                        let arm = compute_unconditional_writes(&item.stmts, flat);
+                        common.retain(|sig, cr| {
+                            let Some(ar) = arm.get(sig) else {
+                                return false;
+                            };
+                            *cr = intersect_ranges(cr, ar);
+                            !cr.is_empty()
+                        });
+                        if common.is_empty() {
+                            break;
+                        }
+                    }
+                    for (sig, rs) in common {
+                        acc.entry(sig).or_default().extend(rs);
+                    }
+                }
+            }
+        }
+    }
+    for ranges in acc.values_mut() {
+        *ranges = merge_ranges(std::mem::take(ranges));
+    }
+    acc
+}
+
 /// Checks if `reg` has all bits `[0..width)` unconditionally overwritten on every path through `stmts`.
+#[allow(dead_code)]
 pub(crate) fn is_unconditionally_assigned(stmts: &[Stmt], reg: FlatSigId, width: u32) -> bool {
     if width == 0 {
         return true;
@@ -1513,6 +1659,82 @@ fn stmts_are_const_only(stmts: &[Stmt]) -> bool {
     let mut rs = HashSet::new();
     collect_stmt_sig_io(stmts, &mut ws, &mut rs);
     rs.is_empty()
+}
+
+/// Partitions `stmts` by target signal in a single traversal, producing per-register statement
+/// slices equivalent to calling `filter_stmts_for_regs(stmts, &{r})` for every written register.
+fn split_stmts_by_reg(stmts: &[Stmt]) -> HashMap<FlatSigId, Vec<Stmt>> {
+    let mut out: HashMap<FlatSigId, Vec<Stmt>> = HashMap::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, rhs } => {
+                out.entry(FlatSigId(lhs.signal().0))
+                    .or_default()
+                    .push(Stmt::Assign {
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                    });
+            }
+            Stmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                let mut t_map = split_stmts_by_reg(then_stmts);
+                let mut e_map = split_stmts_by_reg(else_stmts);
+                let mut regs: Vec<FlatSigId> = t_map.keys().copied().collect();
+                for &r in e_map.keys() {
+                    if !t_map.contains_key(&r) {
+                        regs.push(r);
+                    }
+                }
+                for r in regs {
+                    let t = t_map.remove(&r).unwrap_or_default();
+                    let e = e_map.remove(&r).unwrap_or_default();
+                    out.entry(r).or_default().push(Stmt::If {
+                        cond: cond.clone(),
+                        then_stmts: t,
+                        else_stmts: e,
+                    });
+                }
+            }
+            Stmt::Case {
+                scrutinee,
+                unique,
+                items,
+                default,
+            } => {
+                let mut arm_maps: Vec<HashMap<FlatSigId, Vec<Stmt>>> = items
+                    .iter()
+                    .map(|it| split_stmts_by_reg(&it.stmts))
+                    .collect();
+                let mut def_map = split_stmts_by_reg(default);
+                let mut regs: HashSet<FlatSigId> = HashSet::new();
+                for m in &arm_maps {
+                    regs.extend(m.keys().copied());
+                }
+                regs.extend(def_map.keys().copied());
+                for r in regs {
+                    let new_items = items
+                        .iter()
+                        .zip(arm_maps.iter_mut())
+                        .map(|(it, amap)| neo_ir::CaseItem {
+                            patterns: it.patterns.clone(),
+                            stmts: amap.remove(&r).unwrap_or_default(),
+                        })
+                        .collect();
+                    let new_default = def_map.remove(&r).unwrap_or_default();
+                    out.entry(r).or_default().push(Stmt::Case {
+                        scrutinee: scrutinee.clone(),
+                        unique: *unique,
+                        items: new_items,
+                        default: new_default,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Filters `stmts` to retain only branches/assignments targeting signals in `keep_regs`.
@@ -1779,16 +2001,31 @@ pub(crate) fn collect_seq_shadow_needs(
     flat: &FlatDesign,
     stateful_set: &HashSet<FlatSigId>,
 ) {
+    let mut layers = vec![std::mem::take(written)];
+    collect_seq_shadow_needs_layered(stmts, &mut layers, shadowed, flat, stateful_set);
+    *written = layers.pop().unwrap();
+}
+
+fn collect_seq_shadow_needs_layered(
+    stmts: &[Stmt],
+    layers: &mut Vec<HashMap<FlatSigId, Vec<(u32, u32)>>>,
+    shadowed: &mut HashSet<FlatSigId>,
+    flat: &FlatDesign,
+    stateful_set: &HashSet<FlatSigId>,
+) {
     let check_expr = |expr: &Expr,
-                      written: &HashMap<FlatSigId, Vec<(u32, u32)>>,
+                      layers: &[HashMap<FlatSigId, Vec<(u32, u32)>>],
                       shadowed: &mut HashSet<FlatSigId>| {
         let mut reads = Vec::new();
         collect_expr_intervals(expr, flat, &mut reads);
         for (sig, lo, hi) in reads {
             if stateful_set.contains(&sig)
                 && !shadowed.contains(&sig)
-                && let Some(ranges) = written.get(&sig)
-                && ranges.iter().any(|&(wlo, whi)| lo < whi && wlo < hi)
+                && layers.iter().rev().any(|layer| {
+                    layer
+                        .get(&sig)
+                        .is_some_and(|ranges| ranges.iter().any(|&(wlo, whi)| lo < whi && wlo < hi))
+                })
             {
                 shadowed.insert(sig);
             }
@@ -1798,11 +2035,12 @@ pub(crate) fn collect_seq_shadow_needs(
     for stmt in stmts {
         match stmt {
             Stmt::Assign { lhs, rhs } => {
-                check_expr(rhs, written, shadowed);
+                check_expr(rhs, layers, shadowed);
                 if let Some((sig, lo, hi)) = lvalue_interval(lhs, flat)
                     && stateful_set.contains(&sig)
                 {
-                    let entry = written.entry(sig).or_default();
+                    let top = layers.last_mut().unwrap();
+                    let entry = top.entry(sig).or_default();
                     entry.push((lo, hi));
                     *entry = merge_ranges(std::mem::take(entry));
                 }
@@ -1812,16 +2050,47 @@ pub(crate) fn collect_seq_shadow_needs(
                 then_stmts,
                 else_stmts,
             } => {
-                check_expr(cond, written, shadowed);
+                check_expr(cond, layers, shadowed);
                 if else_stmts.is_empty() {
-                    collect_seq_shadow_needs(then_stmts, written, shadowed, flat, stateful_set);
+                    collect_seq_shadow_needs_layered(
+                        then_stmts,
+                        layers,
+                        shadowed,
+                        flat,
+                        stateful_set,
+                    );
                 } else if then_stmts.is_empty() {
-                    collect_seq_shadow_needs(else_stmts, written, shadowed, flat, stateful_set);
+                    collect_seq_shadow_needs_layered(
+                        else_stmts,
+                        layers,
+                        shadowed,
+                        flat,
+                        stateful_set,
+                    );
                 } else {
-                    let mut w_else = written.clone();
-                    collect_seq_shadow_needs(then_stmts, written, shadowed, flat, stateful_set);
-                    collect_seq_shadow_needs(else_stmts, &mut w_else, shadowed, flat, stateful_set);
-                    merge_written_map(written, w_else);
+                    layers.push(HashMap::new());
+                    collect_seq_shadow_needs_layered(
+                        then_stmts,
+                        layers,
+                        shadowed,
+                        flat,
+                        stateful_set,
+                    );
+                    let w_then = layers.pop().unwrap();
+
+                    layers.push(HashMap::new());
+                    collect_seq_shadow_needs_layered(
+                        else_stmts,
+                        layers,
+                        shadowed,
+                        flat,
+                        stateful_set,
+                    );
+                    let w_else = layers.pop().unwrap();
+
+                    let top = layers.last_mut().unwrap();
+                    merge_written_map(top, w_then);
+                    merge_written_map(top, w_else);
                 }
             }
             Stmt::Case {
@@ -1830,7 +2099,7 @@ pub(crate) fn collect_seq_shadow_needs(
                 default,
                 ..
             } => {
-                check_expr(scrutinee, written, shadowed);
+                check_expr(scrutinee, layers, shadowed);
                 let mut non_empty_arms: Vec<&[Stmt]> = items
                     .iter()
                     .filter_map(|it| (!it.stmts.is_empty()).then_some(it.stmts.as_slice()))
@@ -1841,33 +2110,29 @@ pub(crate) fn collect_seq_shadow_needs(
                 match non_empty_arms.as_slice() {
                     [] => {}
                     [only] => {
-                        collect_seq_shadow_needs(only, written, shadowed, flat, stateful_set);
+                        collect_seq_shadow_needs_layered(
+                            only,
+                            layers,
+                            shadowed,
+                            flat,
+                            stateful_set,
+                        );
                     }
-                    [first, rest @ ..] => {
-                        let base = written.clone();
-                        collect_seq_shadow_needs(first, written, shadowed, flat, stateful_set);
-                        if let Some((last, mid)) = rest.split_last() {
-                            for arm in mid {
-                                let mut w_arm = base.clone();
-                                collect_seq_shadow_needs(
-                                    arm,
-                                    &mut w_arm,
-                                    shadowed,
-                                    flat,
-                                    stateful_set,
-                                );
-                                merge_written_map(written, w_arm);
-                            }
-                            let mut w_last = base;
-                            collect_seq_shadow_needs(
-                                last,
-                                &mut w_last,
+                    arms => {
+                        let mut case_merged: HashMap<FlatSigId, Vec<(u32, u32)>> = HashMap::new();
+                        for arm in arms {
+                            layers.push(HashMap::new());
+                            collect_seq_shadow_needs_layered(
+                                arm,
+                                layers,
                                 shadowed,
                                 flat,
                                 stateful_set,
                             );
-                            merge_written_map(written, w_last);
+                            let w_arm = layers.pop().unwrap();
+                            merge_written_map(&mut case_merged, w_arm);
                         }
+                        merge_written_map(layers.last_mut().unwrap(), case_merged);
                     }
                 }
             }

@@ -2346,3 +2346,184 @@ int main() {
 "#;
     compile_and_run_cpp("long_300_else_if", &hpp, harness);
 }
+
+#[test]
+fn decoded_256_slot_seq_array_write_uses_set_array_strided() {
+    let src = r#"
+@top module Top(clk: Clock(reset: sync)) {
+  input wr_en(Dynamic(clk));
+  input wr_idx(Dynamic(clk)): Int(8);
+  input rd_idx(Dynamic(clk)): Int(8);
+  input wr_val(Dynamic(clk)): Bits(16);
+  output rd_val(Dynamic(clk)): Bits(16);
+} {
+  let t = Dynamic(clk);
+  reg mem(t): Array(Bits(16), 256) = 0;
+  assign rd_val = mem.select(rd_idx);
+  for i in 0..256 {
+    seq clk {
+      if wr_en && (wr_idx == i.toInt(8)) {
+        mem[i] = wr_val;
+      };
+    }
+  }
+}
+"#;
+
+    let hpp = emit_from_neo(src, SimOptions::default());
+    assert!(
+        hpp.contains("neo_sim::set_array_strided"),
+        "expected lifted SingleIndex set_array_strided for 256-slot array:\n{}",
+        &hpp[..hpp.len().min(4096)]
+    );
+
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim dut;
+  dut.wr_en = 0;
+  dut.wr_idx = 0;
+  dut.rd_idx = 0;
+  dut.wr_val = 0;
+  dut.step_reset();
+
+  for (uint32_t i = 0; i < 256; ++i) {
+    dut.wr_en = 1;
+    dut.wr_idx = static_cast<uint8_t>(i);
+    dut.wr_val = static_cast<uint16_t>(0xA000u ^ (i * 0x0103u));
+    dut.rd_idx = static_cast<uint8_t>((i + 255u) & 255u);
+    dut.step();
+    if (i > 0) {
+      uint16_t prev_exp = static_cast<uint16_t>(0xA000u ^ ((i - 1u) * 0x0103u));
+      if (dut.rd_val != prev_exp) {
+        std::fprintf(stderr, "Mismatch after write i=%u: got=0x%04x exp=0x%04x\n",
+                     i, dut.rd_val, prev_exp);
+        return 1;
+      }
+    }
+  }
+
+  dut.wr_en = 0;
+  dut.wr_idx = 42;
+  dut.wr_val = 0xFFFF;
+  for (uint32_t i = 0; i < 256; ++i) {
+    dut.rd_idx = static_cast<uint8_t>(i);
+    dut.eval_comb();
+    uint16_t exp = static_cast<uint16_t>(0xA000u ^ (i * 0x0103u));
+    if (dut.rd_val != exp) {
+      std::fprintf(stderr, "Readback mismatch at i=%u: got=0x%04x exp=0x%04x\n",
+                   i, dut.rd_val, exp);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("decoded_256_array_write", &hpp, harness);
+}
+
+#[test]
+fn massive_comb_block_independent_and_waw_war_exact() {
+    use std::fmt::Write;
+
+    let mut src = String::from(
+        "@top module Top(clk: Clock(reset: sync)) {\n\
+           input en0(Dynamic(clk)): Bits(64);\n\
+           input en1(Dynamic(clk)): Bits(64);\n\
+           input x(Dynamic(clk)): Bits(16);\n\
+           output out_indep(Dynamic(clk)): Bits(16);\n\
+           output out_waw(Dynamic(clk)): Bits(16);\n\
+           output out_war_src(Dynamic(clk)): Bits(16);\n\
+           output out_war_dst(Dynamic(clk)): Bits(8);\n\
+         } {\n\
+           let t = Dynamic(clk);\n",
+    );
+    for i in 0..128 {
+        let _ = writeln!(src, "  logic w_{i}(t): Bits(16);");
+    }
+    src.push_str(
+        "  logic out_waw_tmp(t): Bits(16);\n\
+           logic war_dst(t): Bits(8);\n\
+           comb {\n",
+    );
+    for i in 0..128 {
+        let en = if i < 64 { "en0" } else { "en1" };
+        let bit = i % 64;
+        let _ = writeln!(
+            src,
+            "    if ({en}{{{bit}}}) {{ w_{i} = x ^ {}#16; }} else {{ w_{i} = {}#16; }};",
+            (i * 13 + 7) & 0xFFFF,
+            (i * 5 + 3) & 0xFFFF
+        );
+    }
+    src.push_str(
+        "    out_waw_tmp{7:0} = x{7:0} ^ 0x5A#8;\n\
+           war_dst = out_waw_tmp{7:0} ^ 0x3C#8;\n\
+           out_waw_tmp{15:8} = (en0{0} ? w_0{15:8} : 0xA5#8) ^ x{15:8};\n",
+    );
+    src.push_str("    out_indep = ");
+    for i in 0..128 {
+        if i > 0 {
+            src.push_str(" ^ ");
+        }
+        let _ = write!(src, "w_{i}");
+    }
+    src.push_str(
+        ";\n\
+           out_waw = out_waw_tmp;\n\
+           out_war_src = out_waw_tmp ^ 0x00FF#16;\n\
+           out_war_dst = war_dst ^ 0x11#8;\n\
+         }\n\
+         }\n",
+    );
+
+    let hpp = emit_from_neo(&src, SimOptions::default());
+    let harness = r#"
+#include "dut.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  TopSim dut;
+  for (uint32_t c = 0; c < 32; ++c) {
+    uint64_t e0 = 0x0123456789ABCDEFULL ^ (uint64_t(c) * 0x1020304050607081ULL);
+    uint64_t e1 = 0xFEDCBA9876543210ULL ^ (uint64_t(c) * 0x0F0E0D0C0B0A0908ULL);
+    uint16_t x = static_cast<uint16_t>((c * 0x3D1u) ^ 0x55A3u);
+    dut.en0 = e0;
+    dut.en1 = e1;
+    dut.x = x;
+    dut.eval_comb();
+
+    uint16_t exp_indep = 0;
+    uint16_t w0 = 0;
+    for (uint32_t i = 0; i < 128; ++i) {
+      uint64_t word = (i < 64) ? e0 : e1;
+      bool bit = ((word >> (i % 64)) & 1ULL) != 0;
+      uint16_t wi = bit ? static_cast<uint16_t>(x ^ ((i * 13u + 7u) & 0xFFFFu))
+                        : static_cast<uint16_t>((i * 5u + 3u) & 0xFFFFu);
+      exp_indep ^= wi;
+      if (i == 0) w0 = wi;
+    }
+    uint8_t lo = static_cast<uint8_t>((x & 0xFFu) ^ 0x5Au);
+    uint8_t war_d = static_cast<uint8_t>(lo ^ 0x3Cu);
+    uint8_t hi = static_cast<uint8_t>((((e0 & 1ULL) ? (w0 >> 8) : 0xA5u) ^ (x >> 8)) & 0xFFu);
+    uint16_t exp_waw = static_cast<uint16_t>((uint16_t(hi) << 8) | lo);
+    uint16_t exp_war_src = static_cast<uint16_t>(exp_waw ^ 0x00FFu);
+    uint8_t exp_war_dst = static_cast<uint8_t>(war_d ^ 0x11u);
+
+    if (dut.out_indep != exp_indep || dut.out_waw != exp_waw ||
+        dut.out_war_src != exp_war_src || dut.out_war_dst != exp_war_dst) {
+      std::fprintf(stderr, "Mismatch at c=%u: indep=%x/%x waw=%x/%x src=%x/%x dst=%x/%x\n",
+                   c, dut.out_indep, exp_indep, dut.out_waw, exp_waw,
+                   dut.out_war_src, exp_war_src, dut.out_war_dst, exp_war_dst);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp("massive_comb_waw_war", &hpp, harness);
+}

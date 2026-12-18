@@ -273,8 +273,7 @@ pub fn match_select_onehot(expr: &Expr) -> Option<SelectOneHotMatch> {
         return None;
     }
     let mut leaves: Vec<&Expr> = Vec::new();
-    collect_bitor_leaves(expr, &mut leaves);
-    if leaves.len() < 2 || leaves.len() > 64 {
+    if !collect_bitor_mux_leaves(expr, 64, &mut leaves) || leaves.len() < 2 {
         return None;
     }
 
@@ -350,19 +349,30 @@ pub fn match_select_onehot(expr: &Expr) -> Option<SelectOneHotMatch> {
     })
 }
 
-fn collect_bitor_leaves<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    if let Expr::Binary {
-        op: BinaryOp::BitOr,
-        lhs,
-        rhs,
-        ..
-    } = expr
-    {
-        collect_bitor_leaves(lhs, out);
-        collect_bitor_leaves(rhs, out);
-    } else {
-        out.push(expr);
+fn collect_bitor_mux_leaves<'a>(
+    expr: &'a Expr,
+    max_leaves: usize,
+    out: &mut Vec<&'a Expr>,
+) -> bool {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Binary {
+            op: BinaryOp::BitOr,
+            lhs,
+            rhs,
+            ..
+        } = cur
+        {
+            stack.push(rhs);
+            stack.push(lhs);
+        } else {
+            if !matches!(cur, Expr::Mux { .. }) || out.len() >= max_leaves {
+                return false;
+            }
+            out.push(cur);
+        }
     }
+    true
 }
 
 /// Identifies signals statically guaranteed to have at most one set bit (e.g. `firstOne()` = `x & (0 - x)`

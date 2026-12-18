@@ -9,6 +9,7 @@ use neo_ir::{
 };
 
 use crate::SimError;
+use crate::analysis::collect_stmt_sig_io;
 
 /// Global identifier for a signal in a [`FlatDesign`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -886,12 +887,12 @@ impl<'a> Flattener<'a> {
             });
         }
 
-        // 3. Emit comb blocks with remapped SignalIds.
+        // 3. Emit comb blocks with remapped SignalIds, splitting independent top-level
+        // statements into separate IrCombBlocks so demand/guard analysis and C++ chunking
+        // operate at per-statement granularity.
         for cb in &m.comb_blocks {
-            self.comb_blocks.push(IrCombBlock {
-                name: cb.name.clone(),
-                stmts: remap_stmts(&cb.stmts, &sig_map)?,
-            });
+            let remapped = remap_stmts(&cb.stmts, &sig_map)?;
+            split_independent_comb_block(cb.name.as_deref(), remapped, &mut self.comb_blocks);
         }
 
         // 4. Emit seq blocks mapped to root ClockId.
@@ -1399,4 +1400,227 @@ fn remap_stmts(stmts: &[Stmt], map: &HashMap<SignalId, FlatSigId>) -> Result<Vec
             }),
         })
         .collect()
+}
+
+struct SmallUnionFind {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl SmallUnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        if self.rank[ra] == self.rank[rb] {
+            self.rank[ra] += 1;
+        }
+    }
+}
+
+/// Partitions independent top-level statements inside a combinational block into separate
+/// `IrCombBlock`s while keeping all WAW/WAR-related statements and any cross-statement RAW cycles
+/// unified in original statement order.
+fn split_independent_comb_block(
+    name: Option<&str>,
+    stmts: Vec<Stmt>,
+    out: &mut Vec<IrCombBlock>,
+) {
+    let n = stmts.len();
+    if n < 2 {
+        out.push(IrCombBlock {
+            name: name.map(str::to_string),
+            stmts,
+        });
+        return;
+    }
+
+    let mut stmt_writes: Vec<HashSet<FlatSigId>> = Vec::with_capacity(n);
+    let mut stmt_reads: Vec<HashSet<FlatSigId>> = Vec::with_capacity(n);
+    for stmt in &stmts {
+        let mut ws = HashSet::new();
+        let mut rs = HashSet::new();
+        collect_stmt_sig_io(std::slice::from_ref(stmt), &mut ws, &mut rs);
+        stmt_writes.push(ws);
+        stmt_reads.push(rs);
+    }
+
+    let mut uf = SmallUnionFind::new(n);
+    let mut last_writer: HashMap<FlatSigId, usize> = HashMap::new();
+    let mut readers_since_write: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        // Record reads before writes of `i` so a self-read doesn't trigger extra drain.
+        for &w in &stmt_writes[i] {
+            if let Some(prev_w) = last_writer.insert(w, i) {
+                uf.union(i, prev_w);
+            }
+            if let Some(rlist) = readers_since_write.remove(&w) {
+                for m in rlist {
+                    uf.union(i, m);
+                }
+            }
+        }
+        for &r in &stmt_reads[i] {
+            readers_since_write.entry(r).or_default().push(i);
+        }
+    }
+
+    let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
+    let mut stmt_comp = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = uf.find(i);
+        let next_id = root_to_comp.len();
+        let cid = *root_to_comp.entry(r).or_insert(next_id);
+        stmt_comp.push(cid);
+    }
+    let num_comps = root_to_comp.len();
+    if num_comps <= 1 {
+        out.push(IrCombBlock {
+            name: name.map(str::to_string),
+            stmts,
+        });
+        return;
+    }
+
+    // Build cross-component RAW graph and collapse any SCCs with >1 component so splitting
+    // can never introduce a combinational dependency cycle across emitted `CombBlock`s.
+    let mut comp_readers: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+    let mut comp_writes: Vec<Vec<FlatSigId>> = vec![Vec::new(); num_comps];
+    for i in 0..n {
+        let cid = stmt_comp[i];
+        for &r in &stmt_reads[i] {
+            comp_readers.entry(r).or_default().push(cid);
+        }
+        for &w in &stmt_writes[i] {
+            comp_writes[cid].push(w);
+        }
+    }
+    for v in comp_readers.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_comps];
+    let mut seen_stamp = vec![0u32; num_comps];
+    let mut stamp = 0u32;
+    for cw in 0..num_comps {
+        stamp += 1;
+        seen_stamp[cw] = stamp;
+        for &w in &comp_writes[cw] {
+            if let Some(rcs) = comp_readers.get(&w) {
+                for &cr in rcs {
+                    if seen_stamp[cr] != stamp {
+                        seen_stamp[cr] = stamp;
+                        adj[cw].push(cr);
+                    }
+                }
+            }
+        }
+    }
+
+    // Iterative Tarjan's SCC over `0..num_comps`.
+    let mut index_counter = 0usize;
+    let mut indices = vec![usize::MAX; num_comps];
+    let mut lowlink = vec![0usize; num_comps];
+    let mut on_stack = vec![false; num_comps];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+    let mut comp_uf = SmallUnionFind::new(num_comps);
+
+    for start in 0..num_comps {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        dfs_stack.push((start, 0));
+
+        while let Some((v, ei)) = dfs_stack.last_mut() {
+            let v = *v;
+            if *ei < adj[v].len() {
+                let w = adj[v][*ei];
+                *ei += 1;
+                if indices[w] == usize::MAX {
+                    indices[w] = index_counter;
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    dfs_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                dfs_stack.pop();
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v] {
+                    let first = tarjan_stack.pop().unwrap();
+                    on_stack[first] = false;
+                    if first != v {
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            comp_uf.union(first, w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut final_root_to_gid: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<Vec<Stmt>> = Vec::new();
+    for (i, stmt) in stmts.into_iter().enumerate() {
+        let root = comp_uf.find(stmt_comp[i]);
+        let gid = *final_root_to_gid.entry(root).or_insert_with(|| {
+            let g = groups.len();
+            groups.push(Vec::new());
+            g
+        });
+        groups[gid].push(stmt);
+    }
+
+    if groups.len() <= 1 {
+        let single_stmts = groups.into_iter().next().unwrap_or_default();
+        out.push(IrCombBlock {
+            name: name.map(str::to_string),
+            stmts: single_stmts,
+        });
+    } else {
+        for (gi, g_stmts) in groups.into_iter().enumerate() {
+            out.push(IrCombBlock {
+                name: name.map(|n| format!("{n}__s{gi}")),
+                stmts: g_stmts,
+            });
+        }
+    }
 }

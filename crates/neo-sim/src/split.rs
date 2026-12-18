@@ -13,7 +13,7 @@ use neo_ir::{IrDesign, IrResetKind, LValue, SignalId, SignalKind, Stmt};
 
 use crate::analysis::{
     AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
-    PipelineIsland, collect_expr_sigs, collect_stmt_sig_io,
+    PipelineIsland, collect_expr_sigs, collect_stmt_sig_io, visit_expr_sigs,
 };
 use crate::comb_opt::{
     CaseSinkPlan, SchedItem, SparseCombLoop, collect_comb_idx_expr_sigs,
@@ -25,7 +25,7 @@ use crate::emit::{
     CppEmitter, DomainSteadyPlan, EmitShared, GatedGroupPlan, OwnedCombSliceMuxUpdate,
     PartitionEmitMode, PartitionSubset, ReadScope, SimOptions, build_case_children,
     collapse_comb_slice_mux_items, collect_case_subtree_positions, collect_comb_node_written_sigs,
-    collect_slice_mux_positions, compute_span_lcp, cpp_ident, cpp_type, find_open_pos,
+    collect_slice_mux_positions, cpp_ident, cpp_type, GuardSpanIndex,
     island_has_comb_work, resolve_codegen_threads, run_parallel,
 };
 use crate::flatten::{FlatClock, FlatDesign, FlatSigId};
@@ -42,6 +42,9 @@ const EVAL_PIPE_INLINE_MAX_LINES: usize = 600;
 const FRAME_METHOD_THRESHOLD_LINES: usize = 1500;
 const OUTLINE_COMB_GUARD_LINES: usize = 100;
 const OUTLINE_SEQ_IF_LINES: usize = 80;
+const OUTLINE_SEQ_CASE_LINES: usize = 120;
+const OUTLINE_SEQ_CASE_GROUP_LINES: usize = 300;
+const OUTLINE_SEQ_CASE_MAX_ARMS: usize = 64;
 const CHUNK_TARGET_LINES: usize = 1600;
 const SINGLE_CHUNK_INLINE_MAX_LINES: usize = 2000;
 
@@ -352,20 +355,6 @@ struct CombFramePlan {
 }
 
 #[derive(Clone)]
-enum SeqAtomicUnit {
-    Range {
-        start: usize,
-        end: usize,
-        init_mutated: HashSet<FlatSigId>,
-    },
-    OutlinedIf {
-        stmt_idx: usize,
-        outlined_idx: usize,
-        init_mutated: HashSet<FlatSigId>,
-    },
-}
-
-#[derive(Clone)]
 enum SeqChunkOp {
     Range {
         start: usize,
@@ -375,6 +364,13 @@ enum SeqChunkOp {
     CallOutlined {
         stmt_idx: usize,
         outlined_idx: usize,
+        init_mutated: HashSet<FlatSigId>,
+    },
+    CallOutlinedCase {
+        stmt_idx: usize,
+        outlined_idx: usize,
+        groups: Vec<(usize, usize)>,
+        has_default: bool,
         init_mutated: HashSet<FlatSigId>,
     },
 }
@@ -485,6 +481,259 @@ fn stmt_covers_sig_before_read(
     Some(cur)
 }
 
+struct CombBlockCoverSummary {
+    covered: HashMap<FlatSigId, Vec<(u32, u32)>>,
+    unshielded_reads: HashSet<FlatSigId>,
+    needs_exact: HashSet<FlatSigId>,
+    kills_unwritten: bool,
+}
+
+#[derive(Default)]
+struct CombBlockCoverCache {
+    cache: HashMap<usize, CombBlockCoverSummary>,
+}
+
+fn mark_cover_read(
+    r: FlatSigId,
+    flat: &FlatDesign,
+    cur: &HashMap<FlatSigId, Vec<(u32, u32)>>,
+    unshielded: &mut HashSet<FlatSigId>,
+    needs_exact: &mut HashSet<FlatSigId>,
+) {
+    let w = flat.signal(r).width;
+    if cur.get(&r).is_some_and(|iv| is_full_cover(iv, w)) {
+        return;
+    }
+    unshielded.insert(r);
+    if cur.get(&r).is_some_and(|iv| !iv.is_empty()) {
+        needs_exact.insert(r);
+    }
+}
+
+fn prune_partial_on_barrier(
+    cur: &mut HashMap<FlatSigId, Vec<(u32, u32)>>,
+    needs_exact: &mut HashSet<FlatSigId>,
+    flat: &FlatDesign,
+) -> bool {
+    cur.retain(|&sig, iv| {
+        let w = flat.signal(sig).width;
+        if is_full_cover(iv, w) {
+            true
+        } else {
+            if !iv.is_empty() {
+                needs_exact.insert(sig);
+            }
+            false
+        }
+    });
+    true
+}
+
+fn summarize_stmts_cover(
+    stmts: &[Stmt],
+    flat: &FlatDesign,
+    cur: &mut HashMap<FlatSigId, Vec<(u32, u32)>>,
+    unshielded: &mut HashSet<FlatSigId>,
+    needs_exact: &mut HashSet<FlatSigId>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { lhs, rhs } => {
+                visit_expr_sigs(rhs, |r| {
+                    mark_cover_read(r, flat, cur, unshielded, needs_exact);
+                });
+                let w_sig = FlatSigId(lhs.signal().0);
+                if !unshielded.contains(&w_sig) {
+                    let total_w = flat.signal(w_sig).width;
+                    let iv = cur.entry(w_sig).or_default();
+                    if !is_full_cover(iv, total_w) {
+                        match *lhs {
+                            LValue::Whole { .. } => add_interval(iv, 0, total_w),
+                            LValue::Slice { lo, width, .. } => {
+                                add_interval(iv, lo, (lo + width).min(total_w))
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                cond,
+                then_stmts,
+                else_stmts,
+            } => {
+                visit_expr_sigs(cond, |r| {
+                    mark_cover_read(r, flat, cur, unshielded, needs_exact);
+                });
+                let mut t_cur = HashMap::new();
+                let mut t_u = HashSet::new();
+                let t_kills =
+                    summarize_stmts_cover(then_stmts, flat, &mut t_cur, &mut t_u, needs_exact);
+                let mut e_cur = HashMap::new();
+                let mut e_u = HashSet::new();
+                let e_kills =
+                    summarize_stmts_cover(else_stmts, flat, &mut e_cur, &mut e_u, needs_exact);
+                for r in t_u.into_iter().chain(e_u.into_iter()) {
+                    mark_cover_read(r, flat, cur, unshielded, needs_exact);
+                }
+                for (sig, t_iv) in t_cur {
+                    if unshielded.contains(&sig) {
+                        continue;
+                    }
+                    let w = flat.signal(sig).width;
+                    if cur.get(&sig).is_some_and(|iv| is_full_cover(iv, w)) {
+                        continue;
+                    }
+                    if let Some(e_iv) = e_cur.get(&sig) {
+                        let inter = intersect_intervals(&t_iv, e_iv);
+                        if !inter.is_empty() {
+                            let dst = cur.entry(sig).or_default();
+                            for (lo, hi) in inter {
+                                add_interval(dst, lo, hi);
+                            }
+                        }
+                    }
+                }
+                if t_kills || e_kills {
+                    return prune_partial_on_barrier(cur, needs_exact, flat);
+                }
+            }
+            Stmt::Case {
+                scrutinee,
+                items,
+                default,
+                ..
+            } => {
+                visit_expr_sigs(scrutinee, |r| {
+                    mark_cover_read(r, flat, cur, unshielded, needs_exact);
+                });
+                if default.is_empty() {
+                    return prune_partial_on_barrier(cur, needs_exact, flat);
+                }
+                let mut joined_cur = HashMap::new();
+                let mut def_u = HashSet::new();
+                let mut any_kills = summarize_stmts_cover(
+                    default,
+                    flat,
+                    &mut joined_cur,
+                    &mut def_u,
+                    needs_exact,
+                );
+                for r in def_u {
+                    mark_cover_read(r, flat, cur, unshielded, needs_exact);
+                }
+                joined_cur.retain(|sig, _| !unshielded.contains(sig));
+                for item in items {
+                    let mut arm_cur = HashMap::new();
+                    let mut arm_u = HashSet::new();
+                    if summarize_stmts_cover(
+                        &item.stmts,
+                        flat,
+                        &mut arm_cur,
+                        &mut arm_u,
+                        needs_exact,
+                    ) {
+                        any_kills = true;
+                    }
+                    for r in arm_u {
+                        mark_cover_read(r, flat, cur, unshielded, needs_exact);
+                    }
+                    if !joined_cur.is_empty() {
+                        joined_cur.retain(|sig, j_iv| {
+                            if unshielded.contains(sig) {
+                                return false;
+                            }
+                            if let Some(a_iv) = arm_cur.get(sig) {
+                                let inter = intersect_intervals(j_iv, a_iv);
+                                if !inter.is_empty() {
+                                    *j_iv = inter;
+                                    return true;
+                                }
+                            }
+                            false
+                        });
+                    }
+                }
+                for (sig, iv) in joined_cur {
+                    if !unshielded.contains(&sig) {
+                        let w = flat.signal(sig).width;
+                        if !cur.get(&sig).is_some_and(|c| is_full_cover(c, w)) {
+                            let dst = cur.entry(sig).or_default();
+                            for (lo, hi) in iv {
+                                add_interval(dst, lo, hi);
+                            }
+                        }
+                    }
+                }
+                if any_kills {
+                    return prune_partial_on_barrier(cur, needs_exact, flat);
+                }
+            }
+        }
+    }
+    false
+}
+
+impl CombBlockCoverCache {
+    fn eval_block(
+        &mut self,
+        bi: usize,
+        sig: FlatSigId,
+        total_w: u32,
+        covered: &[(u32, u32)],
+        flat: &FlatDesign,
+    ) -> Option<Vec<(u32, u32)>> {
+        let summary = self.cache.entry(bi).or_insert_with(|| {
+            let mut covered_map = HashMap::new();
+            let mut unshielded_reads = HashSet::new();
+            let mut needs_exact = HashSet::new();
+            let kills_unwritten = summarize_stmts_cover(
+                &flat.comb_blocks[bi].stmts,
+                flat,
+                &mut covered_map,
+                &mut unshielded_reads,
+                &mut needs_exact,
+            );
+            CombBlockCoverSummary {
+                covered: covered_map,
+                unshielded_reads,
+                needs_exact,
+                kills_unwritten,
+            }
+        });
+        if summary.needs_exact.contains(&sig)
+            || ((summary.kills_unwritten || summary.unshielded_reads.contains(&sig))
+                && !covered.is_empty())
+        {
+            return stmt_covers_sig_before_read(
+                &flat.comb_blocks[bi].stmts,
+                SignalId(sig.0),
+                total_w,
+                covered,
+            );
+        }
+        if covered.is_empty() {
+            if summary.unshielded_reads.contains(&sig) {
+                return None;
+            }
+            if summary.kills_unwritten {
+                return summary
+                    .covered
+                    .get(&sig)
+                    .filter(|iv| is_full_cover(iv, total_w))
+                    .cloned();
+            }
+        }
+        let mut out = covered.to_vec();
+        if let Some(ivs) = summary.covered.get(&sig) {
+            for &(lo, hi) in ivs {
+                add_interval(&mut out, lo, hi);
+            }
+        }
+        Some(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn can_skip_frame_zero_init(
     sig: FlatSigId,
     sig_positions: &HashMap<FlatSigId, Vec<usize>>,
@@ -493,6 +742,7 @@ fn can_skip_frame_zero_init(
     slice_mux_updates: &[OwnedCombSliceMuxUpdate],
     case_children: &HashMap<CombNode, Vec<CombNode>>,
     unpacked_arrays: &HashMap<FlatSigId, crate::array_opt::UnpackedArrayInfo>,
+    cover_cache: &mut CombBlockCoverCache,
     flat: &FlatDesign,
 ) -> bool {
     if unpacked_arrays.contains_key(&sig) {
@@ -542,12 +792,9 @@ fn can_skip_frame_zero_init(
                         }
                     }
                     CombNode::CombBlock(bi) => {
-                        let Some(new_cov) = stmt_covers_sig_before_read(
-                            &flat.comb_blocks[bi].stmts,
-                            sig_id,
-                            total_w,
-                            &covered,
-                        ) else {
+                        let Some(new_cov) =
+                            cover_cache.eval_block(bi, sig, total_w, &covered, flat)
+                        else {
                             return false;
                         };
                         covered = new_cov;
@@ -617,6 +864,7 @@ fn plan_comb_frame(
         &shared.unpacked_arrays,
     );
     let guard_slices: Vec<&[FlatSigId]> = guards_per_pos.iter().map(Vec::as_slice).collect();
+    let guard_span = GuardSpanIndex::build(&guard_slices);
 
     let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
     let mut all_written_wires: Vec<FlatSigId> = Vec::new();
@@ -852,6 +1100,7 @@ fn plan_comb_frame(
     let mut frame_wires: HashSet<FlatSigId> = HashSet::new();
     let mut uninit_frame_fields: Vec<FrameFieldInit> = Vec::new();
     let mut zero_frame_fields: Vec<FrameFieldInit> = Vec::new();
+    let mut cover_cache = CombBlockCoverCache::default();
     let mut zero_inits: Vec<String> = Vec::new();
     for (sig, init_stmt) in preset_zero_inits {
         if !can_skip_frame_zero_init(
@@ -862,6 +1111,7 @@ fn plan_comb_frame(
             &slice_mux_updates,
             &case_children,
             &shared.unpacked_arrays,
+            &mut cover_cache,
             flat,
         ) {
             zero_inits.push(init_stmt.clone());
@@ -892,13 +1142,13 @@ fn plan_comb_frame(
             let vname = format!("w_{sname}");
             dst_map.insert(sig, vname.clone());
             read_overrides.insert(sig, vname);
-            if let Some(span_lcp) = compute_span_lcp(sig_positions.get(&sig), &guard_slices)
+            if let Some(span_lcp) = guard_span.span_lcp(sig_positions.get(&sig))
                 && !span_root_guards.contains(&sig)
                 && !span_lcp.contains(&sig)
             {
                 let depth = span_lcp.len();
                 let first_pos = *sig_positions[&sig].iter().min().unwrap();
-                let open_pos = find_open_pos(first_pos, span_lcp, &guard_slices);
+                let open_pos = guard_span.open_pos_at_depth(first_pos, depth);
                 anchored_decls
                     .entry((open_pos, depth))
                     .or_default()
@@ -939,6 +1189,7 @@ fn plan_comb_frame(
                         &slice_mux_updates,
                         &case_children,
                         &shared.unpacked_arrays,
+                        &mut cover_cache,
                         flat,
                     );
                     func_locals.entry(sole_owner).or_default().push((sig, skip_zero));
@@ -954,6 +1205,7 @@ fn plan_comb_frame(
                 &slice_mux_updates,
                 &case_children,
                 &shared.unpacked_arrays,
+                &mut cover_cache,
                 flat,
             );
             frame_wires.insert(sig);
@@ -1166,6 +1418,65 @@ fn emit_comb_chunk_units(
     Ok(())
 }
 
+fn push_seq_range_op(
+    ops_weighted: &mut Vec<(SeqChunkOp, usize)>,
+    tracker: &SeqMutTracker<'_>,
+    start: usize,
+    end: usize,
+    weight: usize,
+) {
+    if let Some((SeqChunkOp::Range { end: prev_end, .. }, prev_l)) = ops_weighted.last_mut()
+        && *prev_end == start
+    {
+        *prev_end = end;
+        *prev_l += weight;
+    } else {
+        ops_weighted.push((
+            SeqChunkOp::Range {
+                start,
+                end,
+                init_mutated: tracker.mutated_unshadowed.clone(),
+            },
+            weight,
+        ));
+    }
+}
+
+fn try_group_outlined_case(items: &[neo_ir::CaseItem]) -> Option<(Vec<(usize, usize)>, usize)> {
+    let mut seen_pats: HashSet<u64> = HashSet::new();
+    let mut total_pats = 0usize;
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut cur_lo = 0usize;
+    let mut cur_arms = 0usize;
+    let mut cur_lines = 0usize;
+
+    for (arm_idx, item) in items.iter().enumerate() {
+        for pat in &item.patterns {
+            let v = pat.as_u64()?;
+            if !seen_pats.insert(v) {
+                return None;
+            }
+        }
+        total_pats += item.patterns.len();
+        let arm_l = 1 + item.stmts.iter().map(est_stmt_lines).sum::<usize>();
+        if cur_arms > 0
+            && (cur_arms >= OUTLINE_SEQ_CASE_MAX_ARMS
+                || cur_lines + arm_l > OUTLINE_SEQ_CASE_GROUP_LINES)
+        {
+            groups.push((cur_lo, arm_idx));
+            cur_lo = arm_idx;
+            cur_arms = 0;
+            cur_lines = 0;
+        }
+        cur_arms += 1;
+        cur_lines += arm_l;
+    }
+    if cur_lo < items.len() {
+        groups.push((cur_lo, items.len()));
+    }
+    (!groups.is_empty()).then_some((groups, total_pats))
+}
+
 fn plan_seq_chunks(
     em: &CppEmitter<'_>,
     stmts: &[Stmt],
@@ -1176,25 +1487,19 @@ fn plan_seq_chunks(
     writable_unshadowed: &HashSet<FlatSigId>,
 ) -> SeqChunkPlan {
     let mut tracker = SeqMutTracker::new(initial_mutated, writable_unshadowed);
-    let mut raw_units: Vec<(SeqAtomicUnit, usize)> = Vec::new();
+    let mut ops_weighted: Vec<(SeqChunkOp, usize)> = Vec::new();
     let mut outlined_counter = 0usize;
+    let mut outlined_case_counter = 0usize;
+    let mut has_outlined = false;
     let mut idx = 0usize;
     while idx < stmts.len() {
-        let snap = tracker.mutated_unshadowed.clone();
         if let Some((consumed, sig, ..)) = match_decoded_slice_writes(&stmts[idx..]) {
-            tracker.record_sig(sig);
             let l: usize = stmts[idx..idx + consumed]
                 .iter()
                 .map(est_stmt_lines)
                 .sum();
-            raw_units.push((
-                SeqAtomicUnit::Range {
-                    start: idx,
-                    end: idx + consumed,
-                    init_mutated: snap,
-                },
-                l,
-            ));
+            push_seq_range_op(&mut ops_weighted, &tracker, idx, idx + consumed, l);
+            tracker.record_sig(sig);
             idx += consumed;
             continue;
         }
@@ -1207,90 +1512,63 @@ fn plan_seq_chunks(
         ) && action_safe_at_pos(&stmts[idx..idx + consumed], &action, &tracker, em.shared.flat)
             && em.can_emit_indexed_action(&action, dst_map)
         {
+            push_seq_range_op(&mut ops_weighted, &tracker, idx, idx + consumed, 16);
             tracker.record_action(&action);
-            raw_units.push((
-                SeqAtomicUnit::Range {
-                    start: idx,
-                    end: idx + consumed,
-                    init_mutated: snap,
-                },
-                16,
-            ));
             idx += consumed;
             continue;
         }
         let stmt = &stmts[idx];
-        tracker.record_stmt(stmt);
         let l = est_stmt_lines(stmt);
         if let Stmt::If { else_stmts, .. } = stmt
             && else_stmts.is_empty()
             && l >= OUTLINE_SEQ_IF_LINES
         {
+            let snap = tracker.mutated_unshadowed.clone();
+            tracker.record_stmt(stmt);
             let oi = outlined_counter;
             outlined_counter += 1;
-            raw_units.push((
-                SeqAtomicUnit::OutlinedIf {
+            has_outlined = true;
+            ops_weighted.push((
+                SeqChunkOp::CallOutlined {
                     stmt_idx: idx,
                     outlined_idx: oi,
                     init_mutated: snap,
                 },
-                l,
+                1,
             ));
-        } else {
-            raw_units.push((
-                SeqAtomicUnit::Range {
-                    start: idx,
-                    end: idx + 1,
+        } else if let Stmt::Case {
+            scrutinee,
+            items,
+            default,
+            ..
+        } = stmt
+            && let sw = scrutinee.width()
+            && sw > 0
+            && sw <= 64
+            && !items.is_empty()
+            && l >= OUTLINE_SEQ_CASE_LINES
+            && let Some((groups, total_pats)) = try_group_outlined_case(items)
+        {
+            let snap = tracker.mutated_unshadowed.clone();
+            tracker.record_stmt(stmt);
+            let oi = outlined_case_counter;
+            outlined_case_counter += 1;
+            has_outlined = true;
+            ops_weighted.push((
+                SeqChunkOp::CallOutlinedCase {
+                    stmt_idx: idx,
+                    outlined_idx: oi,
+                    groups,
+                    has_default: !default.is_empty(),
                     init_mutated: snap,
                 },
-                l,
+                1 + total_pats / 16,
             ));
+        } else {
+            push_seq_range_op(&mut ops_weighted, &tracker, idx, idx + 1, l);
+            tracker.record_stmt(stmt);
         }
         idx += 1;
-    }
-
-    let mut has_outlined = false;
-    let mut ops_weighted: Vec<(SeqChunkOp, usize)> = Vec::new();
-    for (u, l) in raw_units {
-        match u {
-            SeqAtomicUnit::OutlinedIf {
-                stmt_idx,
-                outlined_idx,
-                init_mutated,
-            } => {
-                has_outlined = true;
-                ops_weighted.push((
-                    SeqChunkOp::CallOutlined {
-                        stmt_idx,
-                        outlined_idx,
-                        init_mutated,
-                    },
-                    1,
-                ));
-            }
-            SeqAtomicUnit::Range {
-                start,
-                end,
-                init_mutated,
-            } => {
-                if let Some((SeqChunkOp::Range { end: prev_end, .. }, prev_l)) =
-                    ops_weighted.last_mut()
-                    && *prev_end == start
-                {
-                    *prev_end = end;
-                    *prev_l += l;
-                } else {
-                    ops_weighted.push((
-                        SeqChunkOp::Range {
-                            start,
-                            end,
-                            init_mutated,
-                        },
-                        l,
-                    ));
-                }
-            }
-        }
     }
 
     let total_chunk_weight: usize = ops_weighted.iter().map(|(_, w)| *w).sum();
@@ -1380,6 +1658,70 @@ fn emit_seq_ops(
                 } else {
                     em.line(&format!("if ({c_bool}) {sblk_prefix}_{outlined_idx}(_f);"));
                 }
+            }
+            SeqChunkOp::CallOutlinedCase {
+                stmt_idx,
+                outlined_idx,
+                groups,
+                has_default,
+                ..
+            } => {
+                let Stmt::Case {
+                    scrutinee, items, ..
+                } = &stmts[*stmt_idx]
+                else {
+                    unreachable!();
+                };
+                let sc = em.emit_expr(scrutinee, read_scope)?;
+                em.line("{");
+                em.indent += 1;
+                em.line(&format!("const uint64_t _sc = static_cast<uint64_t>({sc});"));
+                em.line("switch (_sc) {");
+                em.indent += 1;
+                for (g_idx, &(lo, hi)) in groups.iter().enumerate() {
+                    let mut has_any_pat = false;
+                    for item in &items[lo..hi] {
+                        for pat in &item.patterns {
+                            let v = pat.as_u64().unwrap();
+                            em.line(&format!("case {v}ULL:"));
+                            has_any_pat = true;
+                        }
+                    }
+                    if has_any_pat {
+                        em.line("{");
+                        em.indent += 1;
+                        if has_cur_nxt {
+                            em.line(&format!(
+                                "{sblk_prefix}_c{outlined_idx}_g{g_idx}(_f, _cur, _nxt, _sc);"
+                            ));
+                        } else {
+                            em.line(&format!(
+                                "{sblk_prefix}_c{outlined_idx}_g{g_idx}(_f, _sc);"
+                            ));
+                        }
+                        em.line("break;");
+                        em.indent -= 1;
+                        em.line("}");
+                    }
+                }
+                if *has_default {
+                    em.line("default: {");
+                    em.indent += 1;
+                    if has_cur_nxt {
+                        em.line(&format!(
+                            "{sblk_prefix}_c{outlined_idx}_def(_f, _cur, _nxt);"
+                        ));
+                    } else {
+                        em.line(&format!("{sblk_prefix}_c{outlined_idx}_def(_f);"));
+                    }
+                    em.line("break;");
+                    em.indent -= 1;
+                    em.line("}");
+                }
+                em.indent -= 1;
+                em.line("}");
+                em.indent -= 1;
+                em.line("}");
             }
         }
     }
@@ -1481,39 +1823,33 @@ fn collect_gated_external_reads_complete(
             avail_w.insert(sig);
         }
     }
-    let mut wire_def_avail = avail_w.clone();
-    let mut wire_def_avail_outputs = available_outputs.clone();
-    if part_id.is_none() {
-        wire_def_avail.extend(shared.cached_state_wire_set.iter().copied());
-        wire_def_avail_outputs.extend(shared.cached_state_output_set.iter().copied());
-    }
-    for &cnode in &steady_plan.base_pre_nodes {
-        let mut ws = Vec::new();
-        collect_comb_node_written_sigs(cnode, shared.flat, &mut ws);
-        for sig in ws {
-            match shared.flat.signal(sig).kind {
-                SignalKind::Wire => {
-                    wire_def_avail.insert(sig);
-                }
-                SignalKind::PortOutput => {
-                    wire_def_avail_outputs.insert(sig);
-                }
-                SignalKind::PortInput | SignalKind::Reg => {}
-            }
-        }
-    }
-    for &sig in &c_k_written {
-        if shared.flat.signal(sig).kind == SignalKind::PortOutput {
-            wire_def_avail_outputs.insert(sig);
-        }
-    }
-    wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
+    let empty_set = HashSet::new();
+    let c_k_outs: HashSet<FlatSigId> = c_k_written
+        .iter()
+        .copied()
+        .filter(|&sig| shared.flat.signal(sig).kind == SignalKind::PortOutput)
+        .collect();
+    let extra_state_outs: &HashSet<FlatSigId> = if part_id.is_none() {
+        &shared.cached_state_output_set
+    } else {
+        &empty_set
+    };
     let empty_regs = HashSet::new();
-    let wire_defs = shared.wire_def_index.filter_safe_with_port_inputs(
+    let wire_defs = shared.wire_def_index.filter_safe_for_stmts(
         shared.flat,
+        &grp.seq_stmts,
         &empty_regs,
-        &wire_def_avail,
-        &wire_def_avail_outputs,
+        &[
+            &avail_w,
+            &steady_plan.base_written_wires,
+            &steady_plan.guard_plan.dead_sigs,
+        ],
+        &[
+            available_outputs,
+            &steady_plan.base_written_outs,
+            &c_k_outs,
+            extra_state_outs,
+        ],
         restrict_port_inputs.then_some(base_overrides),
     );
     let sub_em = CppEmitter::sub(shared, 0);
@@ -2425,11 +2761,9 @@ impl<'a> SplitEmitter<'a> {
                 let dst = sub_em.port_output_expr(sig);
                 preset_dsts.insert(sig, dst.clone());
                 preset_z.push((sig, format!("{dst} = {{}};")));
-            } else {
+            } else if shared.options.enable_trace && shared.traced_wires.contains(&sig) {
                 ext_uses.insert(sig);
-                if shared.options.enable_trace && shared.traced_wires.contains(&sig) {
-                    traced_wire_sigs.push(sig);
-                }
+                traced_wire_sigs.push(sig);
             }
         }
 
@@ -3712,39 +4046,33 @@ impl<'a> SplitEmitter<'a> {
                 avail_w.insert(sig);
             }
         }
-        let mut wire_def_avail = avail_w.clone();
-        let mut wire_def_avail_outputs = avail_outs;
-        if part_id.is_none() {
-            wire_def_avail.extend(shared.cached_state_wire_set.iter().copied());
-            wire_def_avail_outputs.extend(shared.cached_state_output_set.iter().copied());
-        }
-        for &cnode in &steady_plan.base_pre_nodes {
-            let mut ws = Vec::new();
-            collect_comb_node_written_sigs(cnode, flat, &mut ws);
-            for sig in ws {
-                match flat.signal(sig).kind {
-                    SignalKind::Wire => {
-                        wire_def_avail.insert(sig);
-                    }
-                    SignalKind::PortOutput => {
-                        wire_def_avail_outputs.insert(sig);
-                    }
-                    SignalKind::PortInput | SignalKind::Reg => {}
-                }
-            }
-        }
-        for &sig in &c_k_written {
-            if flat.signal(sig).kind == SignalKind::PortOutput {
-                wire_def_avail_outputs.insert(sig);
-            }
-        }
-        wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
+        let empty_set = HashSet::new();
+        let c_k_outs: HashSet<FlatSigId> = c_k_written
+            .iter()
+            .copied()
+            .filter(|&sig| flat.signal(sig).kind == SignalKind::PortOutput)
+            .collect();
+        let extra_state_outs: &HashSet<FlatSigId> = if part_id.is_none() {
+            &shared.cached_state_output_set
+        } else {
+            &empty_set
+        };
         let empty_regs = HashSet::new();
-        let wire_defs_map = shared.wire_def_index.filter_safe_with_port_inputs(
+        let wire_defs_map = shared.wire_def_index.filter_safe_for_stmts(
             flat,
+            &grp.seq_stmts,
             &empty_regs,
-            &wire_def_avail,
-            &wire_def_avail_outputs,
+            &[
+                &avail_w,
+                &steady_plan.base_written_wires,
+                &steady_plan.guard_plan.dead_sigs,
+            ],
+            &[
+                &avail_outs,
+                &steady_plan.base_written_outs,
+                &c_k_outs,
+                extra_state_outs,
+            ],
             parent_frame.is_none().then_some(&frame_base_overrides),
         );
         let wire_defs = Arc::new(wire_defs_map);
@@ -4040,29 +4368,16 @@ impl<'a> SplitEmitter<'a> {
         } else {
             shared.cached_state_output_set.clone()
         };
-        for &cnode in &steady_plan.base_pre_nodes {
-            let mut ws = Vec::new();
-            collect_comb_node_written_sigs(cnode, flat, &mut ws);
-            for sig in ws {
-                match flat.signal(sig).kind {
-                    SignalKind::Wire => {
-                        base_avail_wires.insert(sig);
-                    }
-                    SignalKind::PortOutput => {
-                        base_avail_outputs.insert(sig);
-                    }
-                    SignalKind::PortInput | SignalKind::Reg => {}
-                }
-            }
-        }
-        let mut base_wire_def_avail = base_avail_wires.clone();
-        base_wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
+        base_avail_wires.extend(steady_plan.base_written_wires.iter().copied());
+        base_avail_outputs.extend(steady_plan.base_written_outs.iter().copied());
         let empty_regs = HashSet::new();
-        let base_wire_defs = Arc::new(shared.wire_def_index.filter_safe(
+        let base_wire_defs = Arc::new(shared.wire_def_index.filter_safe_for_stmts(
             flat,
+            &steady_plan.base_seq_stmts,
             &empty_regs,
-            &base_wire_def_avail,
-            &base_avail_outputs,
+            &[&base_avail_wires, &steady_plan.guard_plan.dead_sigs],
+            &[&base_avail_outputs],
+            None,
         ));
         let base_avail_w_arc = Arc::new(base_avail_wires);
         let base_avail_out_arc = Arc::new(base_avail_outputs);
@@ -4414,6 +4729,11 @@ impl<'a> SplitEmitter<'a> {
                 overrides: &cross_overrides,
                 ring_elem_overrides: &empty_ring,
             };
+            let cross_wire_set: HashSet<FlatSigId> = cross_overrides
+                .keys()
+                .copied()
+                .filter(|&sig| flat.signal(sig).kind == SignalKind::Wire)
+                .collect();
             for (g_idx, grp) in sp_c.groups.iter().enumerate() {
                 let en_s = sub.read_sig(grp.root_en, &caller_scope);
                 if grp.should_outline() {
@@ -4429,13 +4749,14 @@ impl<'a> SplitEmitter<'a> {
                 } else {
                     sub.line(&format!("if (({en_s}) != 0) {{"));
                     sub.indent += 1;
-                    sub.emit_gated_group_body(
+                    sub.emit_gated_group_body_with_override_wires(
                         &dom_c,
                         &sp_c,
                         grp,
                         &cross_overrides,
                         false,
                         &base_avail_out_arc,
+                        Some(&cross_wire_set),
                     )?;
                     sub.indent -= 1;
                     sub.line("}");
@@ -5049,67 +5370,208 @@ impl<'a> SplitEmitter<'a> {
         let sblk_pfx = format!("{tag}_sblk");
 
         for op in &seq_plan.ops {
-            if let SeqChunkOp::CallOutlined {
-                stmt_idx,
-                outlined_idx,
-                init_mutated,
-            } = op
-            {
-                let fn_name = format!("{sblk_pfx}_{outlined_idx}");
-                priv_decls.line(&format!(
-                    "[[gnu::noinline]] void {fn_name}(const {frame_name}& _f{part_params}) noexcept;"
-                ));
-                let sid = *next_id;
-                *next_id += 1;
-                let cls_s = cls.clone();
-                let frm = frame_name.to_string();
-                let st_idx = *stmt_idx;
-                let stmts_c = Arc::clone(stmts);
-                let wd_c = Arc::clone(wire_defs);
-                let ov_c = Arc::clone(seq_overrides);
-                let rd_c = Arc::clone(reg_dsts);
-                let isw_c = Arc::clone(in_scope_wires);
-                let wr_c = Arc::clone(writable_unshadowed);
-                let init_m = init_mutated.clone();
-                jobs.push(Box::new(move || {
-                    let Stmt::If { then_stmts, .. } = &stmts_c[st_idx] else {
-                        unreachable!();
-                    };
-                    let mut sub = CppEmitter::sub(shared, 0);
-                    sub.part_ctx = part_mode;
-                    sub.line(&format!(
-                        "void {cls_s}::{fn_name}(const {frm}& _f{part_params}) noexcept {{"
+            match op {
+                SeqChunkOp::Range { .. } => {}
+                SeqChunkOp::CallOutlined {
+                    stmt_idx,
+                    outlined_idx,
+                    init_mutated,
+                } => {
+                    let fn_name = format!("{sblk_pfx}_{outlined_idx}");
+                    priv_decls.line(&format!(
+                        "[[gnu::noinline]] void {fn_name}(const {frame_name}& _f{part_params}) noexcept;"
                     ));
-                    sub.indent += 1;
-                    sub.line("(void)_f;");
-                    if has_cur_nxt {
-                        sub.line("(void)_cur; (void)_nxt;");
+                    let sid = *next_id;
+                    *next_id += 1;
+                    let cls_s = cls.clone();
+                    let frm = frame_name.to_string();
+                    let st_idx = *stmt_idx;
+                    let stmts_c = Arc::clone(stmts);
+                    let wd_c = Arc::clone(wire_defs);
+                    let ov_c = Arc::clone(seq_overrides);
+                    let rd_c = Arc::clone(reg_dsts);
+                    let isw_c = Arc::clone(in_scope_wires);
+                    let wr_c = Arc::clone(writable_unshadowed);
+                    let init_m = init_mutated.clone();
+                    jobs.push(Box::new(move || {
+                        let Stmt::If { then_stmts, .. } = &stmts_c[st_idx] else {
+                            unreachable!();
+                        };
+                        let mut sub = CppEmitter::sub(shared, 0);
+                        sub.part_ctx = part_mode;
+                        sub.line(&format!(
+                            "void {cls_s}::{fn_name}(const {frm}& _f{part_params}) noexcept {{"
+                        ));
+                        sub.indent += 1;
+                        sub.line("(void)_f;");
+                        if has_cur_nxt {
+                            sub.line("(void)_cur; (void)_nxt;");
+                        }
+                        let empty_ring = HashMap::new();
+                        let seq_scope = ReadScope::Member {
+                            overrides: &ov_c,
+                            ring_elem_overrides: &empty_ring,
+                        };
+                        let mut tr = SeqMutTracker::new(&init_m, &wr_c);
+                        sub.emit_stmts_with_seq_opt(
+                            then_stmts,
+                            &wd_c,
+                            &seq_scope,
+                            &rd_c,
+                            &isw_c,
+                            &mut tr,
+                        )?;
+                        sub.indent -= 1;
+                        sub.line("}");
+                        sub.part_ctx = PartitionEmitMode::None;
+                        let lines = sub.out.lines().count();
+                        Ok(SplitMethod {
+                            stable_id: sid,
+                            code: sub.out,
+                            lines,
+                            affinity: None,
+                        })
+                    }));
+                }
+                SeqChunkOp::CallOutlinedCase {
+                    stmt_idx,
+                    outlined_idx,
+                    groups,
+                    has_default,
+                    init_mutated,
+                } => {
+                    for (g_idx, &(lo, hi)) in groups.iter().enumerate() {
+                        let fn_name = format!("{sblk_pfx}_c{outlined_idx}_g{g_idx}");
+                        priv_decls.line(&format!(
+                            "[[gnu::noinline]] void {fn_name}(const {frame_name}& _f{part_params}, uint64_t _sc) noexcept;"
+                        ));
+                        let sid = *next_id;
+                        *next_id += 1;
+                        let cls_s = cls.clone();
+                        let frm = frame_name.to_string();
+                        let st_idx = *stmt_idx;
+                        let stmts_c = Arc::clone(stmts);
+                        let wd_c = Arc::clone(wire_defs);
+                        let ov_c = Arc::clone(seq_overrides);
+                        let rd_c = Arc::clone(reg_dsts);
+                        let isw_c = Arc::clone(in_scope_wires);
+                        let wr_c = Arc::clone(writable_unshadowed);
+                        let init_m = init_mutated.clone();
+                        jobs.push(Box::new(move || {
+                            let Stmt::Case { items, .. } = &stmts_c[st_idx] else {
+                                unreachable!();
+                            };
+                            let mut sub = CppEmitter::sub(shared, 0);
+                            sub.part_ctx = part_mode;
+                            sub.line(&format!(
+                                "void {cls_s}::{fn_name}(const {frm}& _f{part_params}, uint64_t _sc) noexcept {{"
+                            ));
+                            sub.indent += 1;
+                            sub.line("(void)_f;");
+                            if has_cur_nxt {
+                                sub.line("(void)_cur; (void)_nxt;");
+                            }
+                            let empty_ring = HashMap::new();
+                            let seq_scope = ReadScope::Member {
+                                overrides: &ov_c,
+                                ring_elem_overrides: &empty_ring,
+                            };
+                            let mut tr = SeqMutTracker::new(&init_m, &wr_c);
+                            sub.line("switch (_sc) {");
+                            sub.indent += 1;
+                            for item in &items[lo..hi] {
+                                for pat in &item.patterns {
+                                    let v = pat.as_u64().unwrap();
+                                    sub.line(&format!("case {v}ULL:"));
+                                }
+                                sub.line("{");
+                                sub.indent += 1;
+                                let acp = tr.checkpoint();
+                                sub.emit_stmts_with_seq_opt(
+                                    &item.stmts,
+                                    &wd_c,
+                                    &seq_scope,
+                                    &rd_c,
+                                    &isw_c,
+                                    &mut tr,
+                                )?;
+                                tr.rollback_delta(acp);
+                                sub.line("break;");
+                                sub.indent -= 1;
+                                sub.line("}");
+                            }
+                            sub.indent -= 1;
+                            sub.line("}");
+                            sub.indent -= 1;
+                            sub.line("}");
+                            sub.part_ctx = PartitionEmitMode::None;
+                            let lines = sub.out.lines().count();
+                            Ok(SplitMethod {
+                                stable_id: sid,
+                                code: sub.out,
+                                lines,
+                                affinity: None,
+                            })
+                        }));
                     }
-                    let empty_ring = HashMap::new();
-                    let seq_scope = ReadScope::Member {
-                        overrides: &ov_c,
-                        ring_elem_overrides: &empty_ring,
-                    };
-                    let mut tr = SeqMutTracker::new(&init_m, &wr_c);
-                    sub.emit_stmts_with_seq_opt(
-                        then_stmts,
-                        &wd_c,
-                        &seq_scope,
-                        &rd_c,
-                        &isw_c,
-                        &mut tr,
-                    )?;
-                    sub.indent -= 1;
-                    sub.line("}");
-                    sub.part_ctx = PartitionEmitMode::None;
-                    let lines = sub.out.lines().count();
-                    Ok(SplitMethod {
-                        stable_id: sid,
-                        code: sub.out,
-                        lines,
-                        affinity: None,
-                    })
-                }));
+                    if *has_default {
+                        let fn_name = format!("{sblk_pfx}_c{outlined_idx}_def");
+                        priv_decls.line(&format!(
+                            "[[gnu::noinline]] void {fn_name}(const {frame_name}& _f{part_params}) noexcept;"
+                        ));
+                        let sid = *next_id;
+                        *next_id += 1;
+                        let cls_s = cls.clone();
+                        let frm = frame_name.to_string();
+                        let st_idx = *stmt_idx;
+                        let stmts_c = Arc::clone(stmts);
+                        let wd_c = Arc::clone(wire_defs);
+                        let ov_c = Arc::clone(seq_overrides);
+                        let rd_c = Arc::clone(reg_dsts);
+                        let isw_c = Arc::clone(in_scope_wires);
+                        let wr_c = Arc::clone(writable_unshadowed);
+                        let init_m = init_mutated.clone();
+                        jobs.push(Box::new(move || {
+                            let Stmt::Case { default, .. } = &stmts_c[st_idx] else {
+                                unreachable!();
+                            };
+                            let mut sub = CppEmitter::sub(shared, 0);
+                            sub.part_ctx = part_mode;
+                            sub.line(&format!(
+                                "void {cls_s}::{fn_name}(const {frm}& _f{part_params}) noexcept {{"
+                            ));
+                            sub.indent += 1;
+                            sub.line("(void)_f;");
+                            if has_cur_nxt {
+                                sub.line("(void)_cur; (void)_nxt;");
+                            }
+                            let empty_ring = HashMap::new();
+                            let seq_scope = ReadScope::Member {
+                                overrides: &ov_c,
+                                ring_elem_overrides: &empty_ring,
+                            };
+                            let mut tr = SeqMutTracker::new(&init_m, &wr_c);
+                            sub.emit_stmts_with_seq_opt(
+                                default,
+                                &wd_c,
+                                &seq_scope,
+                                &rd_c,
+                                &isw_c,
+                                &mut tr,
+                            )?;
+                            sub.indent -= 1;
+                            sub.line("}");
+                            sub.part_ctx = PartitionEmitMode::None;
+                            let lines = sub.out.lines().count();
+                            Ok(SplitMethod {
+                                stable_id: sid,
+                                code: sub.out,
+                                lines,
+                                affinity: None,
+                            })
+                        }));
+                    }
+                }
             }
         }
 
