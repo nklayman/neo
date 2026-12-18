@@ -1505,20 +1505,24 @@ pub fn plan_pre_seq_guards(
                                     &bit_source_map,
                                 ),
                                 CombNode::CombBlock(wbi) => {
-                                    let nonzero = cb_nonzero_cache
-                                        .entry(wbi)
-                                        .or_insert_with(|| {
-                                            let mut nz = FastSet::default();
-                                            collect_stmts_nonzero_writes(
-                                                &flat.comb_blocks[wbi].stmts,
-                                                &zeros,
-                                                &wire_alias_src,
-                                                &bit_source_map,
-                                                &mut nz,
-                                            );
-                                            nz
-                                        });
-                                    !nonzero.contains(&dst)
+                                    if flat.submodule_eval_blocks.contains_key(&wbi) {
+                                        false
+                                    } else {
+                                        let nonzero = cb_nonzero_cache
+                                            .entry(wbi)
+                                            .or_insert_with(|| {
+                                                let mut nz = FastSet::default();
+                                                collect_stmts_nonzero_writes(
+                                                    &flat.comb_blocks[wbi].stmts,
+                                                    &zeros,
+                                                    &wire_alias_src,
+                                                    &bit_source_map,
+                                                    &mut nz,
+                                                );
+                                                nz
+                                            });
+                                        !nonzero.contains(&dst)
+                                    }
                                 }
                                 CombNode::MemoryRead { .. } => false,
                             })
@@ -1607,6 +1611,10 @@ pub fn plan_pre_seq_guards(
             continue;
         }
 
+        let is_submod_proxy = matches!(
+            node,
+            CombNode::CombBlock(bi) if flat.submodule_eval_blocks.contains_key(&bi)
+        );
         // Compute intersection of collapsed guard sets across all used written signals.
         let mut common: Option<FastSet<FlatSigId>> = None;
         for &s in &ws {
@@ -1634,7 +1642,8 @@ pub fn plan_pre_seq_guards(
         let mut eff_guards = common.unwrap_or_default();
 
         // Also add any guard `g` for which ALL written signals of this node are provably 0 when `g == 0`!
-        if let Some((&first_w, rest_ws)) = ws.split_first()
+        if !is_submod_proxy
+            && let Some((&first_w, rest_ws)) = ws.split_first()
             && let Some(cands) = zero_if_false_guards.get(&first_w)
         {
             for &g in cands {
@@ -2776,7 +2785,10 @@ pub fn find_case_sinks(
     let mut case_scrut_reads: HashMap<CombNode, HashSet<FlatSigId>> = HashMap::new();
 
     for (pos, &node) in nodes.iter().enumerate() {
-        if skip_nodes.contains(&node) || matches!(node, CombNode::MemoryRead { .. }) {
+        if skip_nodes.contains(&node)
+            || matches!(node, CombNode::MemoryRead { .. })
+            || matches!(node, CombNode::CombBlock(bi) if flat.submodule_eval_blocks.contains_key(&bi))
+        {
             continue;
         }
         if let CombNode::Assign(ai) = node
@@ -2814,6 +2826,9 @@ pub fn find_case_sinks(
         let CombNode::CombBlock(bi) = target else {
             continue;
         };
+        if flat.submodule_eval_blocks.contains_key(&bi) {
+            continue;
+        }
         let cb = &flat.comb_blocks[bi];
         if cb.stmts.len() != 1 {
             continue;
@@ -3170,6 +3185,9 @@ mod tests {
             seq_blocks: vec![],
             memories: vec![],
             assertions: vec![],
+            submodules: vec![],
+            submodule_insts: vec![],
+            submodule_eval_blocks: HashMap::new(),
         }
     }
 

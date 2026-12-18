@@ -222,6 +222,9 @@ pub struct FlatDesign {
     pub seq_blocks: Vec<FlatSeqBlock>,
     pub memories: Vec<FlatMemory>,
     pub assertions: Vec<FlatAssertion>,
+    pub submodules: Vec<crate::submod::FlatSubmoduleTemplate>,
+    pub submodule_insts: Vec<crate::submod::FlatSubmoduleInst>,
+    pub submodule_eval_blocks: HashMap<usize, (usize, crate::submod::SubmoduleEvalKind)>,
 }
 
 impl FlatDesign {
@@ -243,6 +246,38 @@ pub fn flatten_design(design: &IrDesign) -> Result<FlatDesign, SimError> {
     flattener.flatten_top(top_id)
 }
 
+/// Flattens a single submodule `mod_id` as a standalone top-level [`FlatDesign`].
+pub(crate) fn flatten_module_as_top(
+    design: &IrDesign,
+    mod_id: ModuleId,
+) -> Result<FlatDesign, SimError> {
+    let mut flattener = Flattener::new(design);
+    flattener.flatten_top(mod_id)
+}
+
+/// Flattens the primary `@top` module of `design`, outlining repeated RTL submodules once.
+pub(crate) fn flatten_design_with_submodules(
+    design: &IrDesign,
+    fuse_pipelines: bool,
+) -> Result<FlatDesign, SimError> {
+    let top_id = design
+        .top_modules
+        .first()
+        .copied()
+        .or_else(|| design.modules.iter().find(|m| m.is_top).map(|m| m.id))
+        .ok_or_else(|| SimError::new("design has no `@top` module"))?;
+
+    let selected = crate::submod::select_and_compile_submodules(design, top_id, fuse_pipelines);
+    if selected.templates.is_empty() {
+        return flatten_design(design);
+    }
+
+    let mut flattener = Flattener::new(design);
+    flattener.submod_inst_counts = vec![0; selected.templates.len()];
+    flattener.selected_submodules = Some(selected);
+    flattener.flatten_top(top_id)
+}
+
 struct Flattener<'a> {
     design: &'a IrDesign,
     module_map: HashMap<ModuleId, &'a IrModule>,
@@ -257,6 +292,10 @@ struct Flattener<'a> {
     memories: Vec<FlatMemory>,
     assertions: Vec<FlatAssertion>,
     next_global_trigger: u32,
+    selected_submodules: Option<crate::submod::SelectedSubmodules>,
+    submod_inst_counts: Vec<usize>,
+    submodule_insts: Vec<crate::submod::FlatSubmoduleInst>,
+    submodule_eval_blocks: HashMap<usize, (usize, crate::submod::SubmoduleEvalKind)>,
 }
 
 impl<'a> Flattener<'a> {
@@ -276,6 +315,10 @@ impl<'a> Flattener<'a> {
             memories: Vec::new(),
             assertions: Vec::new(),
             next_global_trigger: 0,
+            selected_submodules: None,
+            submod_inst_counts: Vec::new(),
+            submodule_insts: Vec::new(),
+            submodule_eval_blocks: HashMap::new(),
         }
     }
 
@@ -621,6 +664,15 @@ impl<'a> Flattener<'a> {
         // Propagate timing to untimed compiler-generated wires via fixed-point over assigns & comb.
         self.propagate_timings();
 
+        let mut submodules = self
+            .selected_submodules
+            .take()
+            .map(|s| s.templates)
+            .unwrap_or_default();
+        for (tid, tpl) in submodules.iter_mut().enumerate() {
+            tpl.instance_count = self.submod_inst_counts.get(tid).copied().unwrap_or(0);
+        }
+
         Ok(FlatDesign {
             top_name,
             hierarchy,
@@ -632,6 +684,9 @@ impl<'a> Flattener<'a> {
             seq_blocks: std::mem::take(&mut self.seq_blocks),
             memories: std::mem::take(&mut self.memories),
             assertions: std::mem::take(&mut self.assertions),
+            submodules,
+            submodule_insts: std::mem::take(&mut self.submodule_insts),
+            submodule_eval_blocks: std::mem::take(&mut self.submodule_eval_blocks),
         })
     }
 
@@ -936,6 +991,16 @@ impl<'a> Flattener<'a> {
             let child = *self.module_map.get(&inst.module).ok_or_else(|| {
                 SimError::new(format!("child module {:?} not found", inst.module))
             })?;
+            let tpl_opt = self
+                .selected_submodules
+                .as_ref()
+                .and_then(|s| s.by_module.get(&inst.module).copied());
+            if let Some(tpl_id) = tpl_opt
+                && let Some(scope) = self.try_outline_instance(inst, child, tpl_id, &sig_map)
+            {
+                children.push(scope);
+                continue;
+            }
             let child_prefix = if prefix.is_empty() {
                 inst.name.clone()
             } else {
@@ -1028,6 +1093,167 @@ impl<'a> Flattener<'a> {
         })
     }
 
+    fn try_outline_instance(
+        &mut self,
+        inst: &neo_ir::IrInstance,
+        child: &IrModule,
+        tpl_id: usize,
+        sig_map: &HashMap<SignalId, FlatSigId>,
+    ) -> Option<FlatScope> {
+        let tpl = &self.selected_submodules.as_ref()?.templates[tpl_id];
+        let conn_by_port: HashMap<&str, SignalId> = inst
+            .connections
+            .iter()
+            .map(|(p, s)| (p.as_str(), *s))
+            .collect();
+        let resolve_conn = |port_name: &str| -> Option<FlatSigId> {
+            conn_by_port
+                .get(port_name)
+                .and_then(|lid| sig_map.get(lid).copied())
+        };
+
+        let parent_cid = if tpl.has_clock {
+            let clk_port = tpl.clock_port_name.as_deref()?;
+            let clk_sig = resolve_conn(clk_port)?;
+            Some(*self.clock_by_signal.get(&clk_sig)?)
+        } else {
+            None
+        };
+
+        let (reset_sig, reset_matches_parent_primary) = if tpl.has_reset {
+            let rp = tpl.reset_port.as_ref()?;
+            let rsig = resolve_conn(&rp.name)?;
+            let cid = parent_cid?;
+            let pclk = &self.clocks[cid.0 as usize];
+            let matches = pclk.reset_port_signal == Some(rsig)
+                && tpl.reset_active_low == pclk.reset_active_low
+                && (!tpl.has_async_reset || pclk.reset_kind == Some(IrResetKind::Async));
+            if tpl.has_async_reset && !matches {
+                return None;
+            }
+            (Some(rsig), matches)
+        } else {
+            (None, true)
+        };
+
+        let mut comb_out_input_sigs = Vec::with_capacity(tpl.comb_out_inputs.len());
+        for p in &tpl.comb_out_inputs {
+            comb_out_input_sigs.push(resolve_conn(&p.name)?);
+        }
+        let mut edge_input_sigs = Vec::with_capacity(tpl.edge_inputs.len());
+        for p in &tpl.edge_inputs {
+            edge_input_sigs.push(resolve_conn(&p.name)?);
+        }
+
+        let state_out_sigs: Vec<Option<FlatSigId>> = tpl
+            .state_out_ports
+            .iter()
+            .map(|p| resolve_conn(&p.name))
+            .collect();
+        let comb_out_sigs: Vec<Option<FlatSigId>> = tpl
+            .comb_out_ports
+            .iter()
+            .map(|p| resolve_conn(&p.name))
+            .collect();
+
+        if let Some(cid) = parent_cid {
+            for osig in state_out_sigs.iter().chain(comb_out_sigs.iter()).flatten() {
+                if self.signals[osig.0 as usize].timing.is_none() {
+                    self.signals[osig.0 as usize].timing = Some(FlatTiming::Dynamic { clock: cid });
+                }
+            }
+        }
+
+        let flat_inst_id = self.submodule_insts.len();
+        let inst_idx = self.submod_inst_counts[tpl_id];
+        self.submod_inst_counts[tpl_id] += 1;
+        self.submodule_insts.push(crate::submod::FlatSubmoduleInst {
+            template_id: tpl_id,
+            inst_idx,
+            clock: parent_cid,
+            reset_sig,
+            reset_matches_parent_primary,
+            state_out_sigs: state_out_sigs.clone(),
+            comb_out_input_sigs: comb_out_input_sigs.clone(),
+            comb_out_sigs: comb_out_sigs.clone(),
+            edge_input_sigs,
+        });
+
+        let connected_state_outs: Vec<FlatSigId> = state_out_sigs.into_iter().flatten().collect();
+        if !connected_state_outs.is_empty() {
+            let bi = self.comb_blocks.len();
+            let stmts = connected_state_outs
+                .iter()
+                .map(|&osig| Stmt::Assign {
+                    lhs: LValue::Whole {
+                        signal: SignalId(osig.0),
+                    },
+                    rhs: Expr::Const(BitConst::zero(self.signals[osig.0 as usize].width)),
+                })
+                .collect();
+            self.comb_blocks.push(IrCombBlock { name: None, stmts });
+            self.submodule_eval_blocks
+                .insert(bi, (flat_inst_id, crate::submod::SubmoduleEvalKind::StateOut));
+        }
+
+        let connected_comb_outs: Vec<FlatSigId> = comb_out_sigs.into_iter().flatten().collect();
+        if !connected_comb_outs.is_empty() {
+            let bi = self.comb_blocks.len();
+            let assign_stmts: Vec<Stmt> = connected_comb_outs
+                .iter()
+                .map(|&osig| Stmt::Assign {
+                    lhs: LValue::Whole {
+                        signal: SignalId(osig.0),
+                    },
+                    rhs: Expr::Const(BitConst::zero(self.signals[osig.0 as usize].width)),
+                })
+                .collect();
+            let stmts = if comb_out_input_sigs.is_empty() {
+                assign_stmts
+            } else {
+                let mut sum_w = 0u32;
+                let mut parts = Vec::with_capacity(comb_out_input_sigs.len());
+                for &isig in &comb_out_input_sigs {
+                    let w = self.signals[isig.0 as usize].width;
+                    sum_w = sum_w.saturating_add(w);
+                    parts.push(Expr::Signal {
+                        id: SignalId(isig.0),
+                        width: w,
+                    });
+                }
+                let cond_arg = if parts.len() == 1 {
+                    parts.into_iter().next().unwrap()
+                } else {
+                    Expr::Concat {
+                        parts,
+                        width: sum_w,
+                    }
+                };
+                vec![Stmt::If {
+                    cond: Expr::Unary {
+                        op: UnaryOp::RedOr,
+                        operand: Box::new(cond_arg),
+                        width: 1,
+                    },
+                    then_stmts: assign_stmts.clone(),
+                    else_stmts: assign_stmts,
+                }]
+            };
+            self.comb_blocks.push(IrCombBlock { name: None, stmts });
+            self.submodule_eval_blocks
+                .insert(bi, (flat_inst_id, crate::submod::SubmoduleEvalKind::CombOut));
+        }
+
+        Some(FlatScope {
+            name: inst.name.clone(),
+            module: child.name.clone(),
+            source_module: child.source_name.clone(),
+            loc: self.design.module_locs.get(&inst.module).cloned(),
+            signals: Vec::new(),
+            children: Vec::new(),
+        })
+    }
+
     /// Infers `FlatTiming` for any untimed internal wires (such as compiler-generated
     /// `_comb_tmp_` or `_sel_` temporaries) from their driving expressions.
     fn propagate_timings(&mut self) {
@@ -1047,7 +1273,10 @@ impl<'a> Flattener<'a> {
 
             // Comb blocks: infer untimed LHS targets from enclosing branch conditions + RHS.
             let mut inferred: BTreeMap<FlatSigId, FlatTiming> = BTreeMap::new();
-            for cb in &self.comb_blocks {
+            for (bi, cb) in self.comb_blocks.iter().enumerate() {
+                if self.submodule_eval_blocks.contains_key(&bi) {
+                    continue;
+                }
                 infer_stmt_timings(&cb.stmts, &self.signals, None, &mut inferred);
             }
             for (dst, t) in inferred {
@@ -1621,6 +1850,508 @@ fn split_independent_comb_block(
                 name: name.map(|n| format!("{n}__s{gi}")),
                 stmts: g_stmts,
             });
+        }
+    }
+}
+
+/// Replaces wide packed `Wire` signals that are written only via `>= 2` strictly disjoint constant
+/// `LValue::Slice` intervals and read only within single written intervals by independent scalar wires.
+///
+/// Rewritten non-proxy `comb_blocks` with multiple statements are re-split in place (`parts[0]` back
+/// at `bi`, remaining parts appended at the end) so `FlatDesign::submodule_eval_blocks` indices
+/// stay valid.
+pub(crate) fn scalarize_disjoint_slice_wires(flat: &mut FlatDesign) {
+    let n_sigs = flat.signals.len();
+    if n_sigs == 0 {
+        return;
+    }
+
+    let mut disqualified = vec![false; n_sigs];
+    for (idx, fs) in flat.signals.iter().enumerate() {
+        // Only scalarize wide multi-limb `BitVec<W>` wires; keep native <=128-bit scalars and
+        // bit-packed registers intact.
+        if fs.kind != SignalKind::Wire || fs.width <= 128 {
+            disqualified[idx] = true;
+        }
+    }
+    for p in &flat.ports {
+        disqualified[p.signal.0 as usize] = true;
+    }
+    for c in &flat.clocks {
+        disqualified[c.signal.0 as usize] = true;
+        if let Some(s) = c.reset_port_signal {
+            disqualified[s.0 as usize] = true;
+        }
+        if let Some(s) = c.reset_active_high_signal {
+            disqualified[s.0 as usize] = true;
+        }
+    }
+    for m in &flat.memories {
+        for s in [m.raddr, m.rdata, m.waddr, m.wdata, m.wmask] {
+            disqualified[s.0 as usize] = true;
+        }
+        if let Some(s) = m.enable {
+            disqualified[s.0 as usize] = true;
+        }
+        if let Some(s) = m.read_enable {
+            disqualified[s.0 as usize] = true;
+        }
+    }
+    for a in &flat.assertions {
+        disqualified[a.predicate.0 as usize] = true;
+        if let Some(s) = a.reset_signal {
+            disqualified[s.0 as usize] = true;
+        }
+    }
+    for inst in &flat.submodule_insts {
+        if let Some(s) = inst.reset_sig {
+            disqualified[s.0 as usize] = true;
+        }
+        for s in &inst.comb_out_input_sigs {
+            disqualified[s.0 as usize] = true;
+        }
+        for s in &inst.edge_input_sigs {
+            disqualified[s.0 as usize] = true;
+        }
+        for s in inst.state_out_sigs.iter().chain(inst.comb_out_sigs.iter()).flatten() {
+            disqualified[s.0 as usize] = true;
+        }
+    }
+    for sb in &flat.seq_blocks {
+        if let Some(ref r) = sb.reset {
+            disqualified[r.signal.0 as usize] = true;
+        }
+    }
+
+    let mut write_intervals: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_sigs];
+    let mut slice_reads: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_sigs];
+
+    let scan_expr_reads = |root: &Expr,
+                           signals: &[FlatSignal],
+                           disqualified: &mut [bool],
+                           slice_reads: &mut [Vec<(u32, u32)>]| {
+        let mut expr_stack: Vec<&Expr> = vec![root];
+        while let Some(e) = expr_stack.pop() {
+            match e {
+                Expr::Const(_) => {}
+                Expr::Signal { id, .. } => {
+                    disqualified[id.0 as usize] = true;
+                }
+                Expr::Slice { operand, hi, lo } => {
+                    if let Expr::Signal { id, .. } = operand.as_ref() {
+                        let idx = id.0 as usize;
+                        if !disqualified[idx] {
+                            let w = signals[idx].width;
+                            if *lo > *hi || *hi >= w {
+                                disqualified[idx] = true;
+                            } else {
+                                slice_reads[idx].push((*lo, *hi));
+                            }
+                        }
+                    } else {
+                        expr_stack.push(operand.as_ref());
+                    }
+                }
+                Expr::Unary { operand, .. }
+                | Expr::Repeat { operand, .. }
+                | Expr::ZeroExtend { operand, .. }
+                | Expr::SignExtend { operand, .. } => {
+                    expr_stack.push(operand.as_ref());
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    expr_stack.push(rhs.as_ref());
+                    expr_stack.push(lhs.as_ref());
+                }
+                Expr::Concat { parts, .. } => {
+                    for p in parts {
+                        expr_stack.push(p);
+                    }
+                }
+                Expr::Mux {
+                    cond,
+                    then_val,
+                    else_val,
+                    ..
+                } => {
+                    expr_stack.push(else_val.as_ref());
+                    expr_stack.push(then_val.as_ref());
+                    expr_stack.push(cond.as_ref());
+                }
+                Expr::Select {
+                    index, elements, ..
+                } => {
+                    expr_stack.push(index.as_ref());
+                    for el in elements {
+                        expr_stack.push(el);
+                    }
+                }
+            }
+        }
+    };
+
+    let scan_stmts = |stmts: &[Stmt],
+                      record_comb_writes: bool,
+                      signals: &[FlatSignal],
+                      disqualified: &mut [bool],
+                      write_intervals: &mut [Vec<(u32, u32)>],
+                      slice_reads: &mut [Vec<(u32, u32)>]| {
+        let mut stmt_stack: Vec<&Stmt> = stmts.iter().collect();
+        while let Some(s) = stmt_stack.pop() {
+            match s {
+                Stmt::Assign { lhs, rhs } => {
+                    match lhs {
+                        LValue::Whole { signal } => {
+                            disqualified[signal.0 as usize] = true;
+                        }
+                        LValue::Slice { signal, lo, width } => {
+                            let idx = signal.0 as usize;
+                            if !record_comb_writes {
+                                disqualified[idx] = true;
+                            } else if !disqualified[idx] {
+                                let sw = signals[idx].width;
+                                if *width == 0
+                                    || lo.checked_add(*width).is_none_or(|end| end > sw)
+                                {
+                                    disqualified[idx] = true;
+                                } else {
+                                    write_intervals[idx].push((*lo, *lo + *width - 1));
+                                }
+                            }
+                        }
+                    }
+                    scan_expr_reads(rhs, signals, disqualified, slice_reads);
+                }
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    scan_expr_reads(cond, signals, disqualified, slice_reads);
+                    stmt_stack.extend(then_stmts.iter());
+                    stmt_stack.extend(else_stmts.iter());
+                }
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    scan_expr_reads(scrutinee, signals, disqualified, slice_reads);
+                    for it in items {
+                        stmt_stack.extend(it.stmts.iter());
+                    }
+                    stmt_stack.extend(default.iter());
+                }
+            }
+        }
+    };
+
+    for a in &flat.assigns {
+        match &a.lhs {
+            LValue::Whole { signal } => {
+                disqualified[signal.0 as usize] = true;
+            }
+            LValue::Slice { signal, lo, width } => {
+                let idx = signal.0 as usize;
+                if !disqualified[idx] {
+                    let sw = flat.signals[idx].width;
+                    if *width == 0 || lo.checked_add(*width).is_none_or(|end| end > sw) {
+                        disqualified[idx] = true;
+                    } else {
+                        write_intervals[idx].push((*lo, *lo + *width - 1));
+                    }
+                }
+            }
+        }
+        scan_expr_reads(&a.rhs, &flat.signals, &mut disqualified, &mut slice_reads);
+    }
+
+    for (bi, cb) in flat.comb_blocks.iter().enumerate() {
+        if flat.submodule_eval_blocks.contains_key(&bi) {
+            continue;
+        }
+        scan_stmts(
+            &cb.stmts,
+            true,
+            &flat.signals,
+            &mut disqualified,
+            &mut write_intervals,
+            &mut slice_reads,
+        );
+    }
+
+    for sb in &flat.seq_blocks {
+        scan_stmts(
+            &sb.stmts,
+            false,
+            &flat.signals,
+            &mut disqualified,
+            &mut write_intervals,
+            &mut slice_reads,
+        );
+        if let Some(ref rst) = sb.reset {
+            scan_stmts(
+                &rst.stmts,
+                false,
+                &flat.signals,
+                &mut disqualified,
+                &mut write_intervals,
+                &mut slice_reads,
+            );
+        }
+    }
+
+    let mut used_names: HashSet<String> = HashSet::with_capacity(n_sigs * 2);
+    for s in &flat.signals {
+        used_names.insert(s.name.clone());
+        used_names.insert(crate::emit::cpp_ident(&s.name));
+    }
+    let mut alloc_scalar_name = |base: &str, lo: u32, hi: u32| -> String {
+        let stem = sanitize_ident(&format!("{base}__sl_{lo}_{hi}"));
+        let stem_cpp = crate::emit::cpp_ident(&stem);
+        if !used_names.contains(&stem) && !used_names.contains(&stem_cpp) {
+            used_names.insert(stem.clone());
+            used_names.insert(stem_cpp);
+            return stem;
+        }
+        let mut idx = 1u32;
+        loop {
+            let cand = format!("{stem}_{idx}");
+            let cand_cpp = crate::emit::cpp_ident(&cand);
+            if !used_names.contains(&cand) && !used_names.contains(&cand_cpp) {
+                used_names.insert(cand.clone());
+                used_names.insert(cand_cpp);
+                return cand;
+            }
+            idx += 1;
+        }
+    };
+
+    let mut scalar_map: HashMap<u32, Vec<(u32, u32, FlatSigId)>> = HashMap::new();
+    for sig_idx in 0..n_sigs {
+        if disqualified[sig_idx] {
+            continue;
+        }
+        let mut ivs = std::mem::take(&mut write_intervals[sig_idx]);
+        if ivs.len() < 16 {
+            continue;
+        }
+        ivs.sort_unstable();
+        ivs.dedup();
+        // Require >=16 disjoint multi-bit slices so small structs and 1-bit-per-slot bitmasks
+        // (handled by sparse bit-scan loops) stay unified.
+        if ivs.len() < 16 || ivs.iter().all(|&(lo, hi)| lo == hi) {
+            continue;
+        }
+        let disjoint = ivs.windows(2).all(|w| w[0].1 < w[1].0);
+        if !disjoint {
+            continue;
+        }
+        let reads_valid = slice_reads[sig_idx].iter().all(|&(r_lo, r_hi)| {
+            let pos = ivs.partition_point(|&(w_lo, _)| w_lo <= r_lo);
+            pos > 0 && ivs[pos - 1].1 >= r_hi
+        });
+        if !reads_valid {
+            continue;
+        }
+
+        let orig_name = flat.signals[sig_idx].name.clone();
+        let orig_path = flat.signals[sig_idx].path.clone();
+        let orig_timing = flat.signals[sig_idx].timing.clone();
+        let mut mapped = Vec::with_capacity(ivs.len());
+        for (w_lo, w_hi) in ivs {
+            let width = w_hi - w_lo + 1;
+            let new_id = FlatSigId(flat.signals.len() as u32);
+            let name = alloc_scalar_name(&orig_name, w_lo, w_hi);
+            let mut path = orig_path.clone();
+            if let Some(last) = path.last_mut() {
+                *last = format!("{last}[{w_hi}:{w_lo}]");
+            }
+            flat.signals.push(FlatSignal {
+                id: new_id,
+                name,
+                path,
+                kind: SignalKind::Wire,
+                width,
+                hw_type: HwType::Bits { width },
+                timing: orig_timing.clone(),
+            });
+            mapped.push((w_lo, w_hi, new_id));
+        }
+        scalar_map.insert(sig_idx as u32, mapped);
+    }
+
+    if scalar_map.is_empty() {
+        return;
+    }
+
+    let rewrite_expr_mut = |root: &mut Expr, scalar_map: &HashMap<u32, Vec<(u32, u32, FlatSigId)>>| -> bool {
+        let mut changed = false;
+        let mut stack: Vec<&mut Expr> = vec![root];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Slice { operand, hi, lo } => {
+                    let repl = if let Expr::Signal { id, .. } = operand.as_ref()
+                        && let Some(slices) = scalar_map.get(&id.0)
+                    {
+                        let idx = slices.partition_point(|&(w_lo, _, _)| w_lo <= *lo);
+                        let (w_lo, w_hi, new_sig) = slices[idx - 1];
+                        let new_w = w_hi - w_lo + 1;
+                        let rel_lo = *lo - w_lo;
+                        let rel_hi = *hi - w_lo;
+                        if rel_lo == 0 && rel_hi + 1 == new_w {
+                            Some(Expr::Signal {
+                                id: SignalId(new_sig.0),
+                                width: new_w,
+                            })
+                        } else {
+                            Some(Expr::Slice {
+                                operand: Box::new(Expr::Signal {
+                                    id: SignalId(new_sig.0),
+                                    width: new_w,
+                                }),
+                                hi: rel_hi,
+                                lo: rel_lo,
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(new_expr) = repl {
+                        *e = new_expr;
+                        changed = true;
+                    } else if let Expr::Slice { operand, .. } = e {
+                        stack.push(operand.as_mut());
+                    }
+                }
+                Expr::Unary { operand, .. }
+                | Expr::Repeat { operand, .. }
+                | Expr::ZeroExtend { operand, .. }
+                | Expr::SignExtend { operand, .. } => {
+                    stack.push(operand.as_mut());
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    stack.push(rhs.as_mut());
+                    stack.push(lhs.as_mut());
+                }
+                Expr::Concat { parts, .. } => {
+                    for p in parts.iter_mut() {
+                        stack.push(p);
+                    }
+                }
+                Expr::Mux {
+                    cond,
+                    then_val,
+                    else_val,
+                    ..
+                } => {
+                    stack.push(else_val.as_mut());
+                    stack.push(then_val.as_mut());
+                    stack.push(cond.as_mut());
+                }
+                Expr::Select {
+                    index, elements, ..
+                } => {
+                    stack.push(index.as_mut());
+                    for el in elements.iter_mut() {
+                        stack.push(el);
+                    }
+                }
+                Expr::Const(_) | Expr::Signal { .. } => {}
+            }
+        }
+        changed
+    };
+
+    let rewrite_lvalue_mut = |lhs: &mut LValue, scalar_map: &HashMap<u32, Vec<(u32, u32, FlatSigId)>>| -> bool {
+        if let LValue::Slice { signal, lo, width } = lhs
+            && let Some(slices) = scalar_map.get(&signal.0)
+        {
+            let idx = slices.partition_point(|&(w_lo, _, _)| w_lo <= *lo);
+            let (w_lo, w_hi, new_sig) = slices[idx - 1];
+            let new_w = w_hi - w_lo + 1;
+            let rel_lo = *lo - w_lo;
+            if rel_lo == 0 && *width == new_w {
+                *lhs = LValue::Whole {
+                    signal: SignalId(new_sig.0),
+                };
+            } else {
+                *lhs = LValue::Slice {
+                    signal: SignalId(new_sig.0),
+                    lo: rel_lo,
+                    width: *width,
+                };
+            }
+            return true;
+        }
+        false
+    };
+
+    let rewrite_stmts_mut = |stmts: &mut [Stmt], scalar_map: &HashMap<u32, Vec<(u32, u32, FlatSigId)>>| -> bool {
+        let mut changed = false;
+        let mut stack: Vec<&mut Stmt> = stmts.iter_mut().collect();
+        while let Some(s) = stack.pop() {
+            match s {
+                Stmt::Assign { lhs, rhs } => {
+                    changed |= rewrite_lvalue_mut(lhs, scalar_map);
+                    changed |= rewrite_expr_mut(rhs, scalar_map);
+                }
+                Stmt::If {
+                    cond,
+                    then_stmts,
+                    else_stmts,
+                } => {
+                    changed |= rewrite_expr_mut(cond, scalar_map);
+                    stack.extend(then_stmts.iter_mut());
+                    stack.extend(else_stmts.iter_mut());
+                }
+                Stmt::Case {
+                    scrutinee,
+                    items,
+                    default,
+                    ..
+                } => {
+                    changed |= rewrite_expr_mut(scrutinee, scalar_map);
+                    for it in items.iter_mut() {
+                        stack.extend(it.stmts.iter_mut());
+                    }
+                    stack.extend(default.iter_mut());
+                }
+            }
+        }
+        changed
+    };
+
+    for a in &mut flat.assigns {
+        rewrite_lvalue_mut(&mut a.lhs, &scalar_map);
+        rewrite_expr_mut(&mut a.rhs, &scalar_map);
+    }
+
+    let orig_cb_len = flat.comb_blocks.len();
+    let mut appended_blocks: Vec<IrCombBlock> = Vec::new();
+    for bi in 0..orig_cb_len {
+        if flat.submodule_eval_blocks.contains_key(&bi) {
+            continue;
+        }
+        let changed = rewrite_stmts_mut(&mut flat.comb_blocks[bi].stmts, &scalar_map);
+        if changed && flat.comb_blocks[bi].stmts.len() >= 2 {
+            let name = flat.comb_blocks[bi].name.take();
+            let stmts = std::mem::take(&mut flat.comb_blocks[bi].stmts);
+            let mut parts = Vec::new();
+            split_independent_comb_block(name.as_deref(), stmts, &mut parts);
+            let mut it = parts.into_iter();
+            if let Some(first) = it.next() {
+                flat.comb_blocks[bi] = first;
+                appended_blocks.extend(it);
+            }
+        }
+    }
+    flat.comb_blocks.extend(appended_blocks);
+
+    for sb in &mut flat.seq_blocks {
+        rewrite_stmts_mut(&mut sb.stmts, &scalar_map);
+        if let Some(ref mut rst) = sb.reset {
+            rewrite_stmts_mut(&mut rst.stmts, &scalar_map);
         }
     }
 }

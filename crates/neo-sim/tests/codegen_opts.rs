@@ -2527,3 +2527,307 @@ int main() {
 "#;
     compile_and_run_cpp("massive_comb_waw_war", &hpp, harness);
 }
+
+#[test]
+fn scalarized_disjoint_slices_and_outlined_submodule_equiv() {
+    let src = r#"
+module SmallRam(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(clk)): Array(Bits(32), 1);
+  input waddr(Dynamic(clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(clk)): Array(Bits(32), 1);
+  input wmask(Dynamic(clk)): Array(Bits(4), 1);
+} {
+  memory(clk, 16, true, 0);
+}
+
+module BigTile(clk: Clock) where clk.hasReset {
+  input en(Dynamic(clk));
+  input op(Dynamic(clk)): Bits(2);
+  input x(Dynamic(clk)): Int(32);
+  input y(Dynamic(clk)): Int(32);
+  output out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  reg acc(d): Int(32) = 1#32;
+  reg tag(d): Int(32) = 0#32;
+  mod mem = SmallRam(clk);
+  logic prod(d): Int(32) = (x ^ 0xA5A5#32) + y;
+  logic mix(d): Int(32) = if op == 0#2 { prod ^ acc } else if op == 1#2 { prod + tag } else { acc - y };
+  assign mem.raddr[0] = (x{3:0}).castTo(Bits(4));
+  assign mem.waddr[0] = (y{3:0}).castTo(Bits(4));
+  assign mem.wdata[0] = mix.castTo(Bits(32));
+  assign mem.wmask[0] = if en { 0xF#4 } else { 0#4 };
+  seq clk {
+    if en {
+      acc = mix ^ mem.rdata[0].asInt();
+      tag = tag + 1#32;
+    };
+  }
+  assign out = acc ^ mem.rdata[0].asInt();
+}
+
+@top module Top(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input op(Dynamic(clk)): Bits(2);
+  input x(Dynamic(clk)): Int(32);
+  input y(Dynamic(clk)): Int(32);
+  output sum_out(Dynamic(clk)): Int(32);
+  output tap_out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  logic outs(d): Array(Int(32), 16);
+  for i in 0..16 {
+    mod tile = BigTile(clk);
+    assign tile.en = en;
+    assign tile.op = op;
+    assign tile.x = x + i.toInt(32);
+    assign tile.y = y ^ (i * 17).toInt(32);
+    assign outs[i] = tile.out;
+  }
+  assign sum_out = outs[0] + outs[1] + outs[5] + outs[11] + outs[15];
+  assign tap_out = outs[7] ^ outs[12];
+}
+"#;
+
+    let fast_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    );
+    let ref_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+            enable_trace: true,
+            ..SimOptions::default()
+        },
+    );
+
+    assert!(
+        !fast_hpp.contains("BitVec<512>"),
+        "expected scalarization to eliminate BitVec<512> packed outs:\n{}",
+        &fast_hpp[..fast_hpp.len().min(6000)]
+    );
+    assert!(
+        ref_hpp.contains("BitVec<512>"),
+        "expected ref_hpp (traced) to keep unscalarized BitVec<512>"
+    );
+    assert!(
+        fast_hpp.contains("struct _SubMod_0_"),
+        "expected outlined _SubMod_0_ template struct in fast header"
+    );
+    assert!(
+        fast_hpp.contains("_SubMod_0_ sub_0_[16];"),
+        "expected 16-element _SubMod_0_ array in TopSim"
+    );
+
+    let harness = r#"
+#include "Fast.sim.hpp"
+#include "Ref.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  FastSim fast;
+  RefSim ref;
+  fast.en = 0; fast.op = 0; fast.x = 0; fast.y = 0;
+  ref.en = 0; ref.op = 0; ref.x = 0; ref.y = 0;
+  fast.step_reset();
+  ref.step_reset();
+  fast.eval_comb();
+  ref.eval_comb();
+  if (fast.sum_out != ref.sum_out || fast.tap_out != ref.tap_out) {
+    std::fprintf(stderr, "Reset mismatch: sum=%d/%d tap=%d/%d\n",
+                 fast.sum_out, ref.sum_out, fast.tap_out, ref.tap_out);
+    return 1;
+  }
+
+  for (uint32_t cyc = 0; cyc < 48; ++cyc) {
+    uint8_t en = (cyc % 5 != 0) ? 1 : 0;
+    uint8_t op = uint8_t(cyc & 3u);
+    int32_t x = int32_t(0x13572468u ^ (cyc * 0x01010103u));
+    int32_t y = int32_t(0x00246813u + (cyc * 0x00010305u));
+    fast.en = ref.en = en;
+    fast.op = ref.op = op;
+    fast.x = ref.x = x;
+    fast.y = ref.y = y;
+    fast.eval_comb();
+    ref.eval_comb();
+    if (fast.sum_out != ref.sum_out || fast.tap_out != ref.tap_out) {
+      std::fprintf(stderr, "Pre-edge mismatch at cyc=%u: sum=%d/%d tap=%d/%d\n",
+                   cyc, fast.sum_out, ref.sum_out, fast.tap_out, ref.tap_out);
+      return 1;
+    }
+    fast.step();
+    ref.step();
+    if (fast.sum_out != ref.sum_out || fast.tap_out != ref.tap_out) {
+      std::fprintf(stderr, "Post-edge mismatch at cyc=%u: sum=%d/%d tap=%d/%d\n",
+                   cyc, fast.sum_out, ref.sum_out, fast.tap_out, ref.tap_out);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_diff_cpp("scalarized_and_submod_16", &fast_hpp, &ref_hpp, harness);
+}
+
+#[test]
+fn outlined_mealy_async_reset_submodule_equiv() {
+    let src = r#"
+module MealyTile(clk: Clock) where clk.hasReset {
+  input en(Dynamic(clk));
+  input mode(Dynamic(clk)): Bits(2);
+  input din(Dynamic(clk)): Int(32);
+  output q_out(Dynamic(clk)): Int(32);
+  output mealy_out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  reg q0(d): Int(32) = 0x10203040#32;
+  reg q1(d): Int(32) = 0x05060708#32;
+  reg q2(d): Int(32) = 0x11223344#32;
+  logic k0(d): Int(32) = din ^ 0x5A5A5A5A#32;
+  logic k1(d): Int(32) = if mode == 0#2 { q0 + k0 } else if mode == 1#2 { q1 ^ din } else { q2 - k0 };
+  logic k2(d): Int(32) = (k1 + (q0 & 0xFFFF#32)) ^ q2;
+  comb {
+    q_out = (q0 ^ q1) + q2;
+    if mode == 0#2 {
+      mealy_out = (din + q0) ^ q1;
+    } else {
+      mealy_out = (din ^ q2) + q0;
+    };
+  }
+  seq clk {
+    if en {
+      q0 = k2;
+      q1 = q0 + 7#32;
+      q2 = q1 ^ k0;
+    };
+  }
+}
+
+@top module Top(clk: Clock(reset: async, active: high)) {
+  input en(Dynamic(clk));
+  input mode(Dynamic(clk)): Bits(2);
+  input din(Dynamic(clk)): Int(32);
+  output q_agg(Dynamic(clk)): Int(32);
+  output mealy_agg(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  logic q_vec(d): Array(Int(32), 8);
+  logic m_vec(d): Array(Int(32), 8);
+  for i in 0..8 {
+    mod tile = MealyTile(clk);
+    assign tile.en = en;
+    assign tile.mode = mode;
+    assign tile.din = din + (i * 29).toInt(32);
+    assign q_vec[i] = tile.q_out;
+    assign m_vec[i] = tile.mealy_out;
+  }
+  assign q_agg = q_vec[0] ^ q_vec[2] ^ q_vec[5] ^ q_vec[7];
+  assign mealy_agg = m_vec[1] + m_vec[3] + m_vec[4] + m_vec[6];
+}
+"#;
+
+    let fast_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    );
+    let ref_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+            enable_trace: true,
+            ..SimOptions::default()
+        },
+    );
+
+    assert!(
+        fast_hpp.contains("struct _SubMod_0_"),
+        "expected outlined _SubMod_0_ in Mealy async-reset header"
+    );
+    assert!(
+        fast_hpp.contains("eval_state_out("),
+        "expected StateOut method eval_state_out in _SubMod_0_"
+    );
+    assert!(
+        fast_hpp.contains("eval_comb_out("),
+        "expected CombOut method eval_comb_out in _SubMod_0_"
+    );
+    assert!(
+        fast_hpp.contains("apply_async_reset("),
+        "expected async reset method apply_async_reset in _SubMod_0_"
+    );
+
+    let harness = r#"
+#include "Fast.sim.hpp"
+#include "Ref.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+static int check(const char* phase, uint32_t cyc, const FastSim& f, const RefSim& r) {
+  if (f.q_agg != r.q_agg || f.mealy_agg != r.mealy_agg) {
+    std::fprintf(stderr, "Mismatch at %s cyc=%u: q=%d/%d mealy=%d/%d\n",
+                 phase, cyc, f.q_agg, r.q_agg, f.mealy_agg, r.mealy_agg);
+    return 1;
+  }
+  return 0;
+}
+
+int main() {
+  FastSim fast;
+  RefSim ref;
+  fast.clk_rst = ref.clk_rst = 1;
+  fast.apply_async_reset_clk();
+  ref.apply_async_reset_clk();
+  fast.en = ref.en = 1;
+  fast.mode = ref.mode = 1;
+  fast.din = ref.din = 0x12345;
+  fast.eval_comb();
+  ref.eval_comb();
+  if (check("init_async", 0, fast, ref)) return 1;
+
+  fast.step_reset();
+  ref.step_reset();
+  if (check("step_reset", 0, fast, ref)) return 1;
+
+  fast.clk_rst = ref.clk_rst = 0;
+  for (uint32_t cyc = 0; cyc < 20; ++cyc) {
+    fast.en = ref.en = (cyc % 3 != 0) ? 1 : 0;
+    fast.mode = ref.mode = uint8_t(cyc & 3u);
+    fast.din = ref.din = int32_t(cyc * 0x01020304u + 17u);
+    fast.eval_comb();
+    ref.eval_comb();
+    if (check("pre", cyc, fast, ref)) return 1;
+    fast.step();
+    ref.step();
+    if (check("post", cyc, fast, ref)) return 1;
+
+    if (cyc == 9) {
+      fast.clk_rst = ref.clk_rst = 1;
+      fast.apply_async_reset_clk();
+      ref.apply_async_reset_clk();
+      fast.din = ref.din = 0x7654321;
+      fast.eval_comb();
+      ref.eval_comb();
+      if (check("mid_async", cyc, fast, ref)) return 1;
+      fast.clk_rst = ref.clk_rst = 0;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_diff_cpp("mealy_async_submod_8", &fast_hpp, &ref_hpp, harness);
+}

@@ -77,6 +77,13 @@ pub fn find_unpacked_array_regs(
     for check in &flat.assertions {
         forbidden.insert(check.predicate);
     }
+    for inst in &flat.submodule_insts {
+        forbidden.extend(inst.reset_sig);
+        forbidden.extend(inst.comb_out_input_sigs.iter().copied());
+        forbidden.extend(inst.edge_input_sigs.iter().copied());
+        forbidden.extend(inst.state_out_sigs.iter().flatten().copied());
+        forbidden.extend(inst.comb_out_sigs.iter().flatten().copied());
+    }
     for dom in &analyzed.domains {
         for isl in &dom.fused_islands {
             forbidden.extend(isl.input_signals.iter().copied());

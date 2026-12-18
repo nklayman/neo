@@ -309,7 +309,7 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         .map(|p| p.signal)
         .collect();
 
-    // RAM inputs and assertion predicates are observable even without a top-level port.
+    // RAM inputs, assertion predicates, and submodule inputs are observable even without a top-level port.
     let mut observed = top_output_sigs.clone();
     for ram in &flat.memories {
         observed.extend([ram.raddr, ram.waddr, ram.wmask, ram.wdata]);
@@ -317,7 +317,25 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         observed.extend(ram.read_enable);
     }
     observed.extend(flat.assertions.iter().map(|a| a.predicate));
+    for inst in &flat.submodule_insts {
+        observed.extend(inst.comb_out_input_sigs.iter().copied());
+        observed.extend(inst.edge_input_sigs.iter().copied());
+        if let Some(rsig) = inst.reset_sig {
+            observed.insert(rsig);
+        }
+    }
     let memory_outputs: HashSet<_> = flat.memories.iter().map(|m| m.rdata).collect();
+    let submodule_outputs: HashSet<_> = flat
+        .submodule_insts
+        .iter()
+        .flat_map(|inst| {
+            inst.state_out_sigs
+                .iter()
+                .chain(inst.comb_out_sigs.iter())
+                .flatten()
+                .copied()
+        })
+        .collect();
 
     // Helper: backward combinational cone from a seed set of signals.
     // Returns `(comb_node_indices_in_topo_order, leaf_regs_and_inputs)`.
@@ -335,10 +353,11 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
             }
             while let Some(sig) = queue.pop_front() {
                 let kind = flat.signal(sig).kind;
-                // A pure kernel can sample RAM data, but cannot execute a memory read.
+                // A pure kernel can sample RAM or submodule outputs, but cannot execute them.
                 if kind == SignalKind::Reg
                     || kind == SignalKind::PortInput
-                    || (pure && memory_outputs.contains(&sig))
+                    || (pure
+                        && (memory_outputs.contains(&sig) || submodule_outputs.contains(&sig)))
                 {
                     leaves.insert(sig);
                     continue;
@@ -542,8 +561,13 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let mut fused_reg_set: HashSet<FlatSigId> = HashSet::new();
 
         // Edge effects require the ordered lane loop even when all registers fuse.
+        let has_submod = flat
+            .submodule_insts
+            .iter()
+            .any(|inst| inst.clock == Some(clk_id));
         let has_edge_effects = flat.memories.iter().any(|m| m.active_on_clock(clk_id))
-            || flat.assertions.iter().any(|a| a.clock == clk_id);
+            || flat.assertions.iter().any(|a| a.clock == clk_id)
+            || has_submod;
         if enable_fusion {
             for (&trigger, by_offset) in &candidates {
                 let offsets: Vec<i64> = by_offset.keys().copied().collect();
@@ -880,6 +904,18 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         for check in flat.assertions.iter().filter(|a| a.clock == clk_id) {
             seq_read_seeds.insert(check.predicate);
         }
+        for inst in flat
+            .submodule_insts
+            .iter()
+            .filter(|inst| inst.clock == Some(clk_id))
+        {
+            seq_read_seeds.extend(inst.edge_input_sigs.iter().copied());
+            if !inst.reset_matches_parent_primary
+                && let Some(rsig) = inst.reset_sig
+            {
+                seq_read_seeds.insert(rsig);
+            }
+        }
         let mut dummy_w = HashSet::new();
         collect_stmt_sig_io(&stateful_reset_seq_stmts, &mut dummy_w, &mut seq_read_seeds);
         collect_stmt_sig_io(
@@ -963,7 +999,9 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         // Compute domain-specific outputs (ports whose backward cone reads only this domain's island).
         let mut domain_output_ports = Vec::new();
         let mut domain_output_comb_nodes = Vec::new();
-        let batch_strategy = if fused_islands.len() == 1 {
+        let batch_strategy = if has_submod {
+            BatchStrategy::StandardLoop
+        } else if fused_islands.len() == 1 {
             let isl = &fused_islands[0];
             // A gated kernel batches only in single-clock designs, where it owns every port.
             let all_inputs_are_ports = isl
@@ -1196,6 +1234,14 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         let idx = comb_topo_indices[topo_pos[&cnode]];
         match cnode {
             CombNode::MemoryRead { memory, .. } if flat.memories[memory].synchronous => true,
+            CombNode::CombBlock(bi)
+                if matches!(
+                    flat.submodule_eval_blocks.get(&bi),
+                    Some((_, crate::submod::SubmoduleEvalKind::StateOut))
+                ) =>
+            {
+                true
+            }
             _ => node_reads[idx].iter().all(|(rsig, _, _)| {
                 let k = flat.signal(*rsig).kind;
                 k == SignalKind::Reg || writer_cnt.get(rsig).copied().unwrap_or(0) > 0
@@ -1309,6 +1355,14 @@ pub fn analyze_design(flat: &FlatDesign, enable_fusion: bool) -> Result<Analyzed
         external_reads.insert(ram.wmask);
         external_reads.extend(ram.enable);
         external_reads.extend(ram.read_enable);
+    }
+    for inst in &flat.submodule_insts {
+        external_reads.extend(inst.edge_input_sigs.iter().copied());
+        if !inst.reset_matches_parent_primary
+            && let Some(rsig) = inst.reset_sig
+        {
+            external_reads.insert(rsig);
+        }
     }
     let mut cached_state_wires: Vec<FlatSigId> = state_out_written_wires
         .intersection(&external_reads)
@@ -2850,6 +2904,9 @@ mod tests {
             seq_blocks: vec![],
             memories: vec![],
             assertions: vec![],
+            submodules: vec![],
+            submodule_insts: vec![],
+            submodule_eval_blocks: HashMap::new(),
         }
     }
 

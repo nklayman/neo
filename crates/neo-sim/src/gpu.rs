@@ -81,11 +81,36 @@ pub fn emit_gpu_sim_with_report(
         )));
     }
 
-    let mut flat = flatten::flatten_design(design)?;
-    if options.fuse_pipelines {
-        delay::split_dynamic_delays(&mut flat);
-    }
-    let analyzed = analysis::analyze_design(&flat, options.fuse_pipelines)?;
+    let (flat, analyzed) = match flatten::flatten_design_with_submodules(design, options.fuse_pipelines)
+    {
+        Ok(mut cand_flat) => {
+            flatten::scalarize_disjoint_slice_wires(&mut cand_flat);
+            if options.fuse_pipelines {
+                delay::split_dynamic_delays(&mut cand_flat);
+            }
+            match analysis::analyze_design(&cand_flat, options.fuse_pipelines) {
+                Ok(an) => (cand_flat, an),
+                Err(_) => {
+                    let mut fallback = flatten::flatten_design(design)?;
+                    flatten::scalarize_disjoint_slice_wires(&mut fallback);
+                    if options.fuse_pipelines {
+                        delay::split_dynamic_delays(&mut fallback);
+                    }
+                    let an = analysis::analyze_design(&fallback, options.fuse_pipelines)?;
+                    (fallback, an)
+                }
+            }
+        }
+        Err(_) => {
+            let mut fallback = flatten::flatten_design(design)?;
+            flatten::scalarize_disjoint_slice_wires(&mut fallback);
+            if options.fuse_pipelines {
+                delay::split_dynamic_delays(&mut fallback);
+            }
+            let an = analysis::analyze_design(&fallback, options.fuse_pipelines)?;
+            (fallback, an)
+        }
+    };
 
     let class_name = options
         .class_name
@@ -123,28 +148,68 @@ pub fn emit_gpu_sim_with_report(
         batch_strategies.push((cname, dom.batch_strategy));
     }
 
+    let mut submod_fused_islands = 0usize;
+    let mut submod_invalid_guarded = 0usize;
+    let mut submod_stateful_regs = 0usize;
+    let mut submod_eliminated_regs = 0usize;
+    let mut submod_memories = 0usize;
+    for tpl in &flat.submodules {
+        if tpl.instance_count == 0 {
+            continue;
+        }
+        let n = tpl.instance_count;
+        submod_eliminated_regs += tpl.analyzed.eliminated_regs.len() * n;
+        submod_memories += tpl.flat.memories.len() * n;
+        for sdom in &tpl.analyzed.domains {
+            submod_fused_islands += sdom.fused_islands.len() * n;
+            submod_stateful_regs += sdom.stateful_regs.len() * n;
+            for isl in &sdom.fused_islands {
+                if isl.invalid_guard.is_some() {
+                    submod_invalid_guarded += n;
+                }
+                max_fused_depth = max_fused_depth.max(isl.depth);
+            }
+        }
+    }
+
     let sim_report = SimReport {
         top_name: class_name,
         num_clocks: flat.clocks.len(),
-        fused_islands,
-        invalid_guarded_islands,
+        fused_islands: fused_islands + submod_fused_islands,
+        invalid_guarded_islands: invalid_guarded_islands + submod_invalid_guarded,
         max_fused_depth,
-        eliminated_regs: analyzed.eliminated_regs.len(),
-        stateful_regs,
+        eliminated_regs: analyzed.eliminated_regs.len() + submod_eliminated_regs,
+        stateful_regs: stateful_regs + submod_stateful_regs,
         batch_strategies,
         threads: 1,
         independent_clock_domains: false,
         intra_cycle_partitions: Vec::new(),
     };
 
+    let submod_state_scalars: usize = layout
+        .submod_fields
+        .iter()
+        .map(|sf| sf.sub_layout.scalar_fields.len() * sf.instance_count)
+        .sum();
+    let submod_state_wides: usize = layout
+        .submod_fields
+        .iter()
+        .map(|sf| sf.sub_layout.wide_fields.len() * sf.instance_count)
+        .sum();
+    let submod_state_arrays: usize = layout
+        .submod_fields
+        .iter()
+        .map(|sf| sf.sub_layout.array_fields.len() * sf.instance_count)
+        .sum();
+
     let report = GpuSimReport {
         sim: sim_report,
         warp_size: options.warp_size,
         open_loop_gpu_eligible: is_open_loop_gpu_eligible(&flat, &analyzed).is_some(),
-        state_scalars: layout.scalar_fields.len(),
-        state_wides: layout.wide_fields.len(),
-        state_arrays: layout.array_fields.len(),
-        memories: flat.memories.len(),
+        state_scalars: layout.scalar_fields.len() + submod_state_scalars,
+        state_wides: layout.wide_fields.len() + submod_state_wides,
+        state_arrays: layout.array_fields.len() + submod_state_arrays,
+        memories: flat.memories.len() + submod_memories,
         est_bytes_per_instance: layout.est_bytes_per_instance,
     };
 
@@ -164,7 +229,7 @@ pub(crate) fn is_open_loop_gpu_eligible(
     flat: &FlatDesign,
     analyzed: &AnalyzedDesign,
 ) -> Option<(usize, usize)> {
-    if flat.clocks.len() != 1 || analyzed.domains.len() != 1 {
+    if flat.clocks.len() != 1 || analyzed.domains.len() != 1 || !flat.submodules.is_empty() {
         return None;
     }
     let dom = &analyzed.domains[0];
@@ -223,6 +288,7 @@ pub(crate) struct WarpTileLayout {
     pub cached_wide_fields: Vec<WideTileField>,
     pub small_mems: Vec<MemTileField>,
     pub large_mems: Vec<MemTileField>,
+    pub submod_fields: Vec<crate::submod::SubModTileField>,
     pub est_bytes_per_instance: usize,
 }
 
@@ -343,6 +409,26 @@ pub(crate) fn build_warp_tile_layout(
     small_mems.sort_by_key(|m| (m.depth as usize) * elem_bytes(m.width));
     large_mems.sort_by_key(|m| (m.depth as usize) * elem_bytes(m.width));
 
+    let mut submod_fields = Vec::new();
+    for tpl in &flat.submodules {
+        if !tpl.has_clock || tpl.instance_count == 0 {
+            continue;
+        }
+        let sub_arrays = find_unpacked_array_regs(&tpl.flat, &tpl.analyzed);
+        let sub_sigs: Vec<String> = tpl.flat.signals.iter().map(|s| cpp_ident(&s.name)).collect();
+        let sub_layout =
+            build_warp_tile_layout(&tpl.flat, &tpl.analyzed, &sub_arrays, &sub_sigs, false);
+        est_bytes += sub_layout
+            .est_bytes_per_instance
+            .saturating_mul(tpl.instance_count);
+        submod_fields.push(crate::submod::SubModTileField {
+            template_id: tpl.id,
+            cpp_name: tpl.cpp_name.clone(),
+            instance_count: tpl.instance_count,
+            sub_layout,
+        });
+    }
+
     WarpTileLayout {
         scalar_fields,
         wide_fields,
@@ -352,6 +438,7 @@ pub(crate) fn build_warp_tile_layout(
         cached_wide_fields,
         small_mems,
         large_mems,
+        submod_fields,
         est_bytes_per_instance: est_bytes,
     }
 }
@@ -515,6 +602,28 @@ pub(crate) fn emit_warp_tile_struct(
             );
         }
     }
+    if !layout.submod_fields.is_empty() {
+        let _ = writeln!(out, "  // 8. Outlined submodule instance arrays");
+        for sf in &layout.submod_fields {
+            let _ = writeln!(
+                out,
+                "  {}WarpTile sub_{}_[{}];",
+                sf.cpp_name, sf.template_id, sf.instance_count
+            );
+        }
+    }
+    if layout.scalar_fields.is_empty()
+        && layout.wide_fields.is_empty()
+        && layout.ring_fields.is_empty()
+        && layout.array_fields.is_empty()
+        && layout.cached_scalar_fields.is_empty()
+        && layout.cached_wide_fields.is_empty()
+        && layout.small_mems.is_empty()
+        && layout.large_mems.is_empty()
+        && layout.submod_fields.is_empty()
+    {
+        let _ = writeln!(out, "  uint8_t _pad = 0;");
+    }
     let _ = writeln!(out, "}};\n");
 }
 
@@ -607,6 +716,56 @@ pub(crate) fn emit_gpu_kernels(
                 m.mem_idx
             );
         }
+    }
+    for sf in &layout.submod_fields {
+        let tid = sf.template_id;
+        let _ = writeln!(
+            out,
+            "  for (uint32_t _si = 0; _si < {}u; ++_si) {{",
+            sf.instance_count
+        );
+        let _ = writeln!(out, "    auto* _st = &tile->sub_{tid}_[_si];");
+        for f in &sf.sub_layout.scalar_fields {
+            let ty = cpp_type_str(f.width);
+            let _ = writeln!(out, "    _st->{}.v[lane] = {ty}{{}};", f.field_name);
+        }
+        for f in &sf.sub_layout.wide_fields {
+            let _ = writeln!(out, "    _st->{}.zero_lane(lane);", f.field_name);
+        }
+        for f in &sf.sub_layout.array_fields {
+            let ty = cpp_type_str(f.elem_w);
+            let _ = writeln!(out, "    _st->{}.fill_lane(lane, {ty}{{}});", f.field_name);
+        }
+        for m in sf
+            .sub_layout
+            .small_mems
+            .iter()
+            .chain(sf.sub_layout.large_mems.iter())
+        {
+            let ty = cpp_type_str(m.width);
+            let init_expr = m
+                .initial
+                .as_ref()
+                .map(emit_const)
+                .unwrap_or_else(|| format!("{ty}{{}}"));
+            let _ = writeln!(
+                out,
+                "    _st->ram_{}.words.fill_lane(lane, {init_expr});",
+                m.mem_idx
+            );
+            if m.synchronous {
+                let _ = writeln!(
+                    out,
+                    "    _st->ram_{}.q.fill_lane(lane, {ty}{{}});",
+                    m.mem_idx
+                );
+            }
+        }
+        if !sf.sub_layout.ring_fields.is_empty() {
+            let _ = writeln!(out, "    {} _sub(_st, lane);", sf.cpp_name);
+            let _ = writeln!(out, "    _sub.init_all_pipes();");
+        }
+        let _ = writeln!(out, "  }}");
     }
     let _ = writeln!(out, "  {class_name} sim(tile, lane);");
     let _ = writeln!(out, "  sim.init_all_pipes();");

@@ -2930,3 +2930,92 @@ module AsyncMem32(clk: Clock) {
         "expected static outlined step_gated_ helper in generated GPU header"
     );
 }
+
+#[test]
+fn equiv_outlined_submodule_16_tiles() {
+    let design = elaborate_source(
+        r#"
+module SmallRam(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(clk)): Array(Bits(32), 1);
+  input waddr(Dynamic(clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(clk)): Array(Bits(32), 1);
+  input wmask(Dynamic(clk)): Array(Bits(4), 1);
+} {
+  memory(clk, 16, true, 0);
+}
+
+module BigTile(clk: Clock) where clk.hasReset {
+  input en(Dynamic(clk));
+  input op(Dynamic(clk)): Bits(2);
+  input x(Dynamic(clk)): Int(32);
+  input y(Dynamic(clk)): Int(32);
+  output out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  reg acc(d): Int(32) = 1#32;
+  reg tag(d): Int(32) = 0#32;
+  mod mem = SmallRam(clk);
+  logic prod(d): Int(32) = (x ^ 0xA5A5#32) + y;
+  logic mix(d): Int(32) = if op == 0#2 { prod ^ acc } else if op == 1#2 { prod + tag } else { acc - y };
+  assign mem.raddr[0] = (x{3:0}).castTo(Bits(4));
+  assign mem.waddr[0] = (y{3:0}).castTo(Bits(4));
+  assign mem.wdata[0] = mix.castTo(Bits(32));
+  assign mem.wmask[0] = if en { 0xF#4 } else { 0#4 };
+  seq clk {
+    if en {
+      acc = mix ^ mem.rdata[0].asInt();
+      tag = tag + 1#32;
+    };
+  }
+  assign out = acc ^ mem.rdata[0].asInt();
+}
+
+@top module Top(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input op(Dynamic(clk)): Bits(2);
+  input x(Dynamic(clk)): Int(32);
+  input y(Dynamic(clk)): Int(32);
+  output sum_out(Dynamic(clk)): Int(32);
+  output tap_out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  logic outs(d): Array(Int(32), 16);
+  for i in 0..16 {
+    mod tile = BigTile(clk);
+    assign tile.en = en;
+    assign tile.op = op;
+    assign tile.x = x + i.toInt(32);
+    assign tile.y = y ^ (i * 17).toInt(32);
+    assign outs[i] = tile.out;
+  }
+  assign sum_out = outs[0] + outs[1] + outs[5] + outs[11] + outs[15];
+  assign tap_out = outs[7] ^ outs[12];
+}
+"#,
+    );
+
+    let gpu_hpp = run_standard_equiv_with_opts(
+        "outlined_submod_16",
+        &design,
+        true,
+        true,
+        64,
+        2,
+        25,
+        25,
+        false,
+    );
+    assert!(
+        gpu_hpp.contains("struct _SubMod_0_WarpTile"),
+        "expected _SubMod_0_WarpTile struct in GPU header"
+    );
+    assert!(
+        gpu_hpp.contains("_SubMod_0_WarpTile sub_0_[16];"),
+        "expected sub_0_[16] member in TopGpuSimWarpTile"
+    );
+    assert!(
+        gpu_hpp.contains("struct _SubMod_0_"),
+        "expected _SubMod_0_ handle struct in GPU header"
+    );
+}

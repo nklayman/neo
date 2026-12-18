@@ -20,6 +20,7 @@ pub(crate) mod patterns;
 pub mod rust_bindgen;
 pub(crate) mod seq_opt;
 pub mod split;
+pub(crate) mod submod;
 pub mod trace;
 
 use std::fmt;
@@ -99,15 +100,54 @@ pub(crate) fn prepare_sim_inputs(
     design: &IrDesign,
     options: &SimOptions,
 ) -> Result<PreparedSimInputs, SimError> {
-    let mut flat = flatten::flatten_design(design)?;
-    if options.fuse_pipelines && !options.enable_trace {
-        delay::split_dynamic_delays(&mut flat);
-    }
-    let analyzed = analysis::analyze_design(&flat, options.fuse_pipelines)?;
+    let (flat, analyzed) = if !options.enable_trace && options.threads <= 1 {
+        match flatten::flatten_design_with_submodules(design, options.fuse_pipelines) {
+            Ok(mut cand_flat) => {
+                flatten::scalarize_disjoint_slice_wires(&mut cand_flat);
+                if options.fuse_pipelines {
+                    delay::split_dynamic_delays(&mut cand_flat);
+                }
+                match analysis::analyze_design(&cand_flat, options.fuse_pipelines) {
+                    Ok(an) => (cand_flat, an),
+                    Err(_) => {
+                        let mut fallback = flatten::flatten_design(design)?;
+                        flatten::scalarize_disjoint_slice_wires(&mut fallback);
+                        if options.fuse_pipelines {
+                            delay::split_dynamic_delays(&mut fallback);
+                        }
+                        let an = analysis::analyze_design(&fallback, options.fuse_pipelines)?;
+                        (fallback, an)
+                    }
+                }
+            }
+            Err(_) => {
+                let mut fallback = flatten::flatten_design(design)?;
+                flatten::scalarize_disjoint_slice_wires(&mut fallback);
+                if options.fuse_pipelines {
+                    delay::split_dynamic_delays(&mut fallback);
+                }
+                let an = analysis::analyze_design(&fallback, options.fuse_pipelines)?;
+                (fallback, an)
+            }
+        }
+    } else {
+        let mut flat = flatten::flatten_design(design)?;
+        if !options.enable_trace {
+            flatten::scalarize_disjoint_slice_wires(&mut flat);
+            if options.fuse_pipelines {
+                delay::split_dynamic_delays(&mut flat);
+            }
+        }
+        let analyzed = analysis::analyze_design(&flat, options.fuse_pipelines)?;
+        (flat, analyzed)
+    };
     let clock_indep = mt::analyze_clock_independence(&flat, &analyzed);
     let unpacked_arrays = array_opt::find_unpacked_array_regs(&flat, &analyzed);
-    let partition_results =
-        partition::plan_domain_partitions(&flat, &analyzed, &unpacked_arrays, options);
+    let partition_results = if flat.submodule_insts.is_empty() {
+        partition::plan_domain_partitions(&flat, &analyzed, &unpacked_arrays, options)
+    } else {
+        Vec::new()
+    };
     let partition_plans = partition_results
         .iter()
         .map(|(plan, _)| plan.clone())
@@ -147,14 +187,36 @@ pub(crate) fn build_sim_report(
         batch_strategies.push((cname, dom.batch_strategy));
     }
 
+    let mut submod_fused_islands = 0usize;
+    let mut submod_invalid_guarded = 0usize;
+    let mut submod_stateful_regs = 0usize;
+    let mut submod_eliminated_regs = 0usize;
+    for tpl in &flat.submodules {
+        if tpl.instance_count == 0 {
+            continue;
+        }
+        let n = tpl.instance_count;
+        submod_eliminated_regs += tpl.analyzed.eliminated_regs.len() * n;
+        for sdom in &tpl.analyzed.domains {
+            submod_fused_islands += sdom.fused_islands.len() * n;
+            submod_stateful_regs += sdom.stateful_regs.len() * n;
+            for isl in &sdom.fused_islands {
+                if isl.invalid_guard.is_some() {
+                    submod_invalid_guarded += n;
+                }
+                max_fused_depth = max_fused_depth.max(isl.depth);
+            }
+        }
+    }
+
     SimReport {
         top_name: flat.top_name.clone(),
         num_clocks: flat.clocks.len(),
-        fused_islands,
-        invalid_guarded_islands,
+        fused_islands: fused_islands + submod_fused_islands,
+        invalid_guarded_islands: invalid_guarded_islands + submod_invalid_guarded,
         max_fused_depth,
-        eliminated_regs: analyzed.eliminated_regs.len(),
-        stateful_regs,
+        eliminated_regs: analyzed.eliminated_regs.len() + submod_eliminated_regs,
+        stateful_regs: stateful_regs + submod_stateful_regs,
         batch_strategies,
         threads: options.threads.max(1),
         independent_clock_domains: false,

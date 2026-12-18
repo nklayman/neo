@@ -3773,6 +3773,9 @@ mod tests {
             seq_blocks: vec![],
             memories: vec![],
             assertions: vec![],
+            submodules: vec![],
+            submodule_insts: vec![],
+            submodule_eval_blocks: HashMap::new(),
         }
     }
 

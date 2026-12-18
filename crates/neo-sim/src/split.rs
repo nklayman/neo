@@ -164,12 +164,18 @@ fn est_stmt_lines(stmt: &Stmt) -> usize {
 fn est_comb_node_lines(node: CombNode, flat: &FlatDesign) -> usize {
     match node {
         CombNode::MemoryRead { .. } | CombNode::Assign(_) => 1,
-        CombNode::CombBlock(bi) => flat.comb_blocks[bi]
-            .stmts
-            .iter()
-            .map(est_stmt_lines)
-            .sum::<usize>()
-            .max(1),
+        CombNode::CombBlock(bi) => {
+            if flat.submodule_eval_blocks.contains_key(&bi) {
+                1
+            } else {
+                flat.comb_blocks[bi]
+                    .stmts
+                    .iter()
+                    .map(est_stmt_lines)
+                    .sum::<usize>()
+                    .max(1)
+            }
+        }
     }
 }
 
@@ -2056,16 +2062,39 @@ impl<'a> SplitEmitter<'a> {
         let mut header = CppEmitter::sub(shared, 0);
         header.emit_cpu_preamble();
         header.blank();
+
+        let mut jobs: Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + '_>> =
+            Vec::new();
+        let mut next_id = 0usize;
+
+        for tpl in &flat.submodules {
+            if tpl.instance_count == 0 {
+                continue;
+            }
+            let mut defs = String::new();
+            crate::submod::emit_cpu_submodule_template(tpl, Some(&mut defs), &mut header.out)?;
+            if !defs.is_empty() {
+                let sid = next_id;
+                next_id += 1;
+                let lines = defs.lines().count();
+                let aff = Some(format!("submod_{}", tpl.id));
+                jobs.push(Box::new(move || {
+                    Ok(SplitMethod {
+                        stable_id: sid,
+                        code: defs,
+                        lines,
+                        affinity: aff,
+                    })
+                }));
+            }
+        }
+
         header.emit_class_header_open();
 
         // Constructor + destructor / MT API
         header.line(&format!("{cls}() noexcept;"));
         header.emit_cpu_dtor_and_mt_api();
         header.blank();
-
-        let mut jobs: Vec<Box<dyn FnOnce() -> Result<SplitMethod, SimError> + Send + Sync + '_>> =
-            Vec::new();
-        let mut next_id = 0usize;
 
         let mut priv_frames = CppEmitter::sub(shared, 1);
         let mut priv_decls = CppEmitter::sub(shared, 1);
@@ -3397,6 +3426,9 @@ impl<'a> SplitEmitter<'a> {
                         let all_reg_dsts = sub.all_reg_member_map();
                         sub.emit_stmts(&dom_c.cascaded_async_reset_stmts, &scope, &all_reg_dsts)?;
                     }
+                    if rst_k == Some(IrResetKind::Async) {
+                        sub.emit_submodule_async_resets(dom_c.clock);
+                    }
                     sub.emit_call_post_state_comb();
                     if trace_en {
                         sub.line(&format!(
@@ -4231,6 +4263,11 @@ impl<'a> SplitEmitter<'a> {
         let flat = shared.flat;
         let cls = &shared.class_name;
 
+        let submod_count = flat
+            .submodule_insts
+            .iter()
+            .filter(|inst| inst.clock == Some(dom.clock))
+            .count();
         let est_lines: usize = steady_plan
             .base_pre_nodes
             .iter()
@@ -4253,6 +4290,7 @@ impl<'a> SplitEmitter<'a> {
                 .iter()
                 .map(est_stmt_lines)
                 .sum::<usize>()
+            + submod_count
             + 16;
 
         let part_sig = if part_id.is_some() {
@@ -4443,6 +4481,18 @@ impl<'a> SplitEmitter<'a> {
             base_external_uses.extend(isl.input_signals.iter().copied());
             if let Some(ref gate) = isl.gate {
                 collect_expr_sigs(gate, &mut base_external_uses);
+            }
+        }
+        if part_id.is_none() {
+            for inst in &flat.submodule_insts {
+                if inst.clock == Some(dom.clock) {
+                    base_external_uses.extend(inst.edge_input_sigs.iter().copied());
+                    if !inst.reset_matches_parent_primary
+                        && let Some(rsig) = inst.reset_sig
+                    {
+                        base_external_uses.insert(rsig);
+                    }
+                }
             }
         }
         let reg_dsts = Arc::new(
@@ -4793,6 +4843,9 @@ impl<'a> SplitEmitter<'a> {
             for &ii in &sp_c.base_island_indices {
                 sub.emit_island_eval(&dom_c.fused_islands[ii], None, &base_edge_scope)?;
             }
+            if part_id.is_none() {
+                sub.emit_submodule_edges_for_clock(dom_c.clock, false, &base_edge_scope)?;
+            }
 
             for &r in &sp_c.base_shadows {
                 let rname = &shared.sig_names[r.0 as usize];
@@ -4900,6 +4953,11 @@ impl<'a> SplitEmitter<'a> {
             assertion_plan_val,
         ) = prep_em.prepare_domain_step_plan(dom, reset_active);
 
+        let submod_count = flat
+            .submodule_insts
+            .iter()
+            .filter(|inst| inst.clock == Some(dom.clock))
+            .count();
         let est_lines: usize = pre_nodes
             .iter()
             .map(|&n| est_comb_node_lines(n, flat))
@@ -4907,6 +4965,7 @@ impl<'a> SplitEmitter<'a> {
             + opt_reset_seq.iter().map(est_stmt_lines).sum::<usize>()
             + opt_unreset_seq.iter().map(est_stmt_lines).sum::<usize>()
             + dom.stateful_reset_stmts.iter().map(est_stmt_lines).sum::<usize>()
+            + submod_count
             + 16;
 
         if est_lines <= FRAME_METHOD_THRESHOLD_LINES {
@@ -5217,6 +5276,7 @@ impl<'a> SplitEmitter<'a> {
                     sub.emit_memory_edge_for_clock(i, ram, dom_c.clock, &edge_scope);
                 }
             }
+            sub.emit_submodule_edges_for_clock(dom_c.clock, reset_active, &edge_scope)?;
             let mut evaluated_islands = Vec::new();
             for isl in &dom_c.fused_islands {
                 if reset_active && isl.reset_policy == IslandResetPolicy::AllConstReset {

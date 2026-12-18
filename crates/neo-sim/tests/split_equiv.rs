@@ -1503,3 +1503,152 @@ int main() { SplitSim s; s.step(); return 0; }"#,
         );
     }
 }
+
+#[test]
+fn split_outlined_submodule_equiv_and_gcc_attrs() {
+    let src = r#"
+module SmallRam(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(4), 1);
+  output rdata(Dynamic(clk)): Array(Bits(32), 1);
+  input waddr(Dynamic(clk)): Array(Bits(4), 1);
+  input wdata(Dynamic(clk)): Array(Bits(32), 1);
+  input wmask(Dynamic(clk)): Array(Bits(4), 1);
+} {
+  memory(clk, 16, true, 0);
+}
+
+module BigTile(clk: Clock) where clk.hasReset {
+  input en(Dynamic(clk));
+  input op(Dynamic(clk)): Bits(2);
+  input x(Dynamic(clk)): Int(32);
+  input y(Dynamic(clk)): Int(32);
+  output out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  reg acc(d): Int(32) = 1#32;
+  reg tag(d): Int(32) = 0#32;
+  mod mem = SmallRam(clk);
+  logic prod(d): Int(32) = (x ^ 0xA5A5#32) + y;
+  logic mix(d): Int(32) = if op == 0#2 { prod ^ acc } else if op == 1#2 { prod + tag } else { acc - y };
+  assign mem.raddr[0] = (x{3:0}).castTo(Bits(4));
+  assign mem.waddr[0] = (y{3:0}).castTo(Bits(4));
+  assign mem.wdata[0] = mix.castTo(Bits(32));
+  assign mem.wmask[0] = if en { 0xF#4 } else { 0#4 };
+  seq clk {
+    if en {
+      acc = mix ^ mem.rdata[0].asInt();
+      tag = tag + 1#32;
+    };
+  }
+  assign out = acc ^ mem.rdata[0].asInt();
+}
+
+@top module Top(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk));
+  input op(Dynamic(clk)): Bits(2);
+  input x(Dynamic(clk)): Int(32);
+  input y(Dynamic(clk)): Int(32);
+  output sum_out(Dynamic(clk)): Int(32);
+  output tap_out(Dynamic(clk)): Int(32);
+} {
+  let d = Dynamic(clk);
+  logic outs(d): Array(Int(32), 16);
+  for i in 0..16 {
+    mod tile = BigTile(clk);
+    assign tile.en = en;
+    assign tile.op = op;
+    assign tile.x = x + i.toInt(32);
+    assign tile.y = y ^ (i * 17).toInt(32);
+    assign outs[i] = tile.out;
+  }
+  assign sum_out = outs[0] + outs[1] + outs[5] + outs[11] + outs[15];
+  assign tap_out = outs[7] ^ outs[12];
+}
+"#;
+
+    let design = compile_neo_source(src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            fuse_pipelines: false,
+            enable_trace: true,
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref mono submod");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                enable_trace: false,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 8,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "submod16".to_string(),
+        },
+    )
+    .expect("split submod");
+
+    assert!(
+        split.header.contains("struct _SubMod_0_"),
+        "expected _SubMod_0_ declaration in split header"
+    );
+    assert!(
+        split
+            .units
+            .iter()
+            .any(|u| u.source.contains("_SubMod_0_::step_steady")),
+        "expected out-of-line _SubMod_0_::step_steady in split units"
+    );
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+#include <cstdint>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+    for (uint32_t cyc = 0; cyc < 40; ++cyc) {
+        ref.en = spl.en = (cyc % 4 != 0) ? 1 : 0;
+        ref.op = spl.op = uint8_t(cyc & 3u);
+        ref.x = spl.x = int32_t(0x11223344u ^ (cyc * 0x01030507u));
+        ref.y = spl.y = int32_t(0x00112233u + (cyc * 0x00010203u));
+        ref.step();
+        spl.step();
+        assert(ref.sum_out == spl.sum_out);
+        assert(ref.tap_out == spl.tap_out);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "split_submod_16",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+    if has_gxx() {
+        parallel_compile_split_and_run(
+            "split_submod_16_gcc",
+            "g++",
+            None,
+            &split,
+            "split.sim.hpp",
+            r#"#include "split.sim.hpp"
+int main() { SplitSim s; s.step(); return 0; }"#,
+            &["-Werror=attributes"],
+        );
+    }
+}

@@ -139,6 +139,13 @@ impl DelayScanIndex {
         for a in &flat.assertions {
             blocked.insert(a.predicate);
         }
+        for inst in &flat.submodule_insts {
+            blocked.extend(inst.reset_sig);
+            blocked.extend(inst.comb_out_input_sigs.iter().copied());
+            blocked.extend(inst.edge_input_sigs.iter().copied());
+            blocked.extend(inst.state_out_sigs.iter().flatten().copied());
+            blocked.extend(inst.comb_out_sigs.iter().flatten().copied());
+        }
         let mut ws = Vec::new();
         let mut rs = Vec::new();
         for cb in &flat.comb_blocks {

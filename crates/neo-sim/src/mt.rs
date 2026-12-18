@@ -61,8 +61,8 @@ pub fn analyze_clock_independence(
         return ClockIndependenceInfo::empty(n_clk);
     }
 
-    // Require zero clocked assertions so concurrent stepping never races on `neo_assertion_failure`.
-    if !flat.assertions.is_empty() {
+    // Require zero clocked assertions and zero outlined submodules so concurrent stepping is race-free.
+    if !flat.assertions.is_empty() || !flat.submodule_insts.is_empty() {
         return ClockIndependenceInfo::empty(n_clk);
     }
 

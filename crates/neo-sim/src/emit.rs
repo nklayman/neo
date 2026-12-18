@@ -20,7 +20,7 @@ use crate::comb_opt::{
     collect_positive_guard_sigs, find_case_sinks, find_sparse_comb_loops, plan_pre_seq_guards,
     schedule_comb_nodes_by_guard, schedule_items_by_guard,
 };
-use crate::flatten::{FlatClock, FlatDesign, FlatMemory, FlatPort, FlatSigId};
+use crate::flatten::{ClockId, FlatClock, FlatDesign, FlatMemory, FlatPort, FlatSigId};
 use crate::patterns::{
     CombSliceMuxUpdate, PriorityKind, find_guaranteed_onehot_signals, match_bitreverse,
     match_comb_slice_mux_update, match_decoded_slice_writes, match_highest_one,
@@ -210,8 +210,8 @@ pub(crate) fn emit_gpu_cpp(
 }
 
 pub(crate) struct GpuContext<'a> {
-    options: &'a GpuSimOptions,
-    layout: &'a WarpTileLayout,
+    pub(crate) options: &'a GpuSimOptions,
+    pub(crate) layout: &'a WarpTileLayout,
 }
 
 /// How a signal reference is resolved in a given codegen scope.
@@ -360,7 +360,7 @@ pub(crate) struct EmitShared<'a> {
     /// Stateful `HwType::Array` registers unpacked to `std::array<storage_t<ElemW>, Count>`.
     pub(crate) unpacked_arrays: HashMap<FlatSigId, UnpackedArrayInfo>,
     /// Optional GPU emission context (`None` = standard CPU simulator).
-    gpu: Option<GpuContext<'a>>,
+    pub(crate) gpu: Option<GpuContext<'a>>,
     /// Input port signals that act as clock domain reset pins (remain fields on `<Class>`).
     pub(crate) reset_port_sigs: HashSet<FlatSigId>,
     /// Precomputed single-writer whole-assign wire definitions for fast O(N) filtering.
@@ -392,6 +392,8 @@ pub(crate) struct CppEmitter<'a> {
     pub(crate) part_ctx: PartitionEmitMode,
     /// Global assertion index currently being lowered (for deterministic worker capture).
     pub(crate) cur_assert_idx: usize,
+    /// When true, `PortInput` reads emit `p_<ident>` and `PortOutput` writes emit `o_<ident>`.
+    pub(crate) submod_port_prefix: bool,
 }
 
 impl<'a> std::ops::Deref for CppEmitter<'a> {
@@ -411,6 +413,45 @@ impl<'a> EmitShared<'a> {
         gpu: Option<GpuContext<'a>>,
         clock_indep: &'a ClockIndependenceInfo,
         partition_plans: &'a [Option<DomainPartitionPlan>],
+    ) -> Self {
+        Self::new_with_mt_inner(
+            flat,
+            analyzed,
+            options,
+            gpu,
+            clock_indep,
+            partition_plans,
+            false,
+        )
+    }
+
+    pub(crate) fn for_submodule(
+        flat: &'a FlatDesign,
+        analyzed: &'a AnalyzedDesign,
+        options: &'a SimOptions,
+        gpu: Option<GpuContext<'a>>,
+        clock_indep: &'a ClockIndependenceInfo,
+        partition_plans: &'a [Option<DomainPartitionPlan>],
+    ) -> Self {
+        Self::new_with_mt_inner(
+            flat,
+            analyzed,
+            options,
+            gpu,
+            clock_indep,
+            partition_plans,
+            true,
+        )
+    }
+
+    fn new_with_mt_inner(
+        flat: &'a FlatDesign,
+        analyzed: &'a AnalyzedDesign,
+        options: &'a SimOptions,
+        gpu: Option<GpuContext<'a>>,
+        clock_indep: &'a ClockIndependenceInfo,
+        partition_plans: &'a [Option<DomainPartitionPlan>],
+        force_disable_state_cache: bool,
     ) -> Self {
         let mut reset_port_sigs: HashSet<FlatSigId> = flat
             .ports
@@ -518,6 +559,7 @@ impl<'a> EmitShared<'a> {
             && !options.enable_trace
             && options.threads > 1
             && flat.clocks.len() == 1
+            && flat.submodule_insts.is_empty()
         {
             partition_plans.first().and_then(|p| p.as_ref())
         } else {
@@ -532,7 +574,8 @@ impl<'a> EmitShared<'a> {
         let disable_cache_for_mt = gpu.is_none()
             && ((options.threads > 1 && clock_indep.all_independent)
                 || active_partition_plan.is_some());
-        let use_state_cache = !options.enable_trace
+        let use_state_cache = !force_disable_state_cache
+            && !options.enable_trace
             && !analyzed.state_output_comb_nodes.is_empty()
             && !has_domain_soa
             && !disable_cache_for_mt;
@@ -609,11 +652,12 @@ impl<'a> CppEmitter<'a> {
             next_assert_id: 0,
             part_ctx: PartitionEmitMode::None,
             cur_assert_idx: 0,
+            submod_port_prefix: false,
         }
     }
 
     #[inline]
-    fn is_gpu(&self) -> bool {
+    pub(crate) fn is_gpu(&self) -> bool {
         self.gpu.is_some()
     }
 
@@ -745,7 +789,9 @@ impl<'a> CppEmitter<'a> {
 
     pub(crate) fn port_input_expr(&self, sig: FlatSigId) -> String {
         let ident = cpp_ident(&self.flat.signal(sig).name);
-        if self.is_gpu() && self.gpu_port_prefix && !self.reset_port_sigs.contains(&sig) {
+        if self.submod_port_prefix {
+            format!("p_{ident}")
+        } else if self.is_gpu() && self.gpu_port_prefix && !self.reset_port_sigs.contains(&sig) {
             format!("_in.{ident}")
         } else {
             ident
@@ -754,7 +800,9 @@ impl<'a> CppEmitter<'a> {
 
     pub(crate) fn port_output_expr(&self, sig: FlatSigId) -> String {
         let ident = cpp_ident(&self.flat.signal(sig).name);
-        if self.is_gpu() && self.gpu_port_prefix {
+        if self.submod_port_prefix {
+            format!("o_{ident}")
+        } else if self.is_gpu() && self.gpu_port_prefix {
             format!("_out.{ident}")
         } else if !self.is_gpu()
             && let PartitionEmitMode::ParallelPostOut { part_id } = self.part_ctx
@@ -874,6 +922,22 @@ impl<'a> CppEmitter<'a> {
             gpu::emit_gpu_prelude(&mut self.out, warp_size, limbs_32bit);
             gpu::emit_gpu_runtime_helpers(&mut self.out);
             gpu::emit_gpu_warptile_helpers(&mut self.out);
+            for (tid, tpl) in shared.flat.submodules.iter().enumerate() {
+                if tpl.instance_count == 0 {
+                    continue;
+                }
+                let sub_layout = layout
+                    .submod_fields
+                    .iter()
+                    .find(|sf| sf.template_id == tid)
+                    .map(|sf| &sf.sub_layout);
+                crate::submod::emit_gpu_submodule_template(
+                    tpl,
+                    sub_layout,
+                    gpu.options,
+                    &mut self.out,
+                )?;
+            }
             gpu::emit_warp_tile_struct(&mut self.out, &shared.class_name, layout);
             self.emit_sim_class()?;
             self.blank();
@@ -899,6 +963,12 @@ impl<'a> CppEmitter<'a> {
 
         self.emit_cpu_preamble();
         self.blank();
+        for tpl in &shared.flat.submodules {
+            if tpl.instance_count == 0 {
+                continue;
+            }
+            crate::submod::emit_cpu_submodule_template(tpl, None, &mut self.out)?;
+        }
         self.emit_sim_class()?;
         if self.is_mt() && !shared.options.enable_trace {
             self.blank();
@@ -925,13 +995,25 @@ impl<'a> CppEmitter<'a> {
         self.line("#include <cstdint>");
         self.line("#include <cstring>");
         self.line("#include <type_traits>");
-        if !self.flat.assertions.is_empty() {
+        let has_any_asserts = !self.flat.assertions.is_empty()
+            || self
+                .flat
+                .submodules
+                .iter()
+                .any(|s| s.instance_count > 0 && !s.flat.assertions.is_empty());
+        let has_any_memories = !self.flat.memories.is_empty()
+            || self
+                .flat
+                .submodules
+                .iter()
+                .any(|s| s.instance_count > 0 && !s.flat.memories.is_empty());
+        if has_any_asserts {
             self.line("#include <cstdlib>");
         }
-        if self.options.enable_trace || !self.flat.assertions.is_empty() || self.is_mt() {
+        if self.options.enable_trace || has_any_asserts || self.is_mt() {
             self.line("#include <cstdio>");
         }
-        if self.options.enable_trace || !self.flat.memories.is_empty() || self.is_mt() {
+        if self.options.enable_trace || has_any_memories || self.is_mt() {
             self.line("#include <vector>");
         }
         if self.options.enable_trace {
@@ -1405,6 +1487,14 @@ impl<'a> CppEmitter<'a> {
             self.line("uint32_t parity_ = 0;");
         } else {
             let align_domains = self.is_mt() && self.clock_indep.all_independent;
+            for tpl in &self.flat.submodules {
+                if tpl.has_clock && tpl.instance_count > 0 {
+                    self.line(&format!(
+                        "{} sub_{}_[{}];",
+                        tpl.cpp_name, tpl.id, tpl.instance_count
+                    ));
+                }
+            }
             for i in 0..self.flat.memories.len() {
                 if align_domains {
                     self.line(&format!("alignas(64) Memory_{i} ram_{i};"));
@@ -3056,6 +3146,9 @@ impl<'a> CppEmitter<'a> {
                     let all_reg_dsts = self.all_reg_member_map();
                     self.emit_stmts(&dom.cascaded_async_reset_stmts, &scope, &all_reg_dsts)?;
                 }
+                if clk.reset_kind == Some(IrResetKind::Async) {
+                    self.emit_submodule_async_resets(clk.id);
+                }
                 if self.is_gpu()
                     && (!self.use_state_cache || !self.analyzed.input_output_comb_nodes.is_empty())
                 {
@@ -4556,6 +4649,18 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
+        if allowed_mems.is_none() && allowed_islands.is_none() {
+            for inst in &self.flat.submodule_insts {
+                if inst.clock == Some(dom.clock) {
+                    unconditional_reads.extend(inst.edge_input_sigs.iter().copied());
+                    if !inst.reset_matches_parent_primary
+                        && let Some(rsig) = inst.reset_sig
+                    {
+                        unconditional_reads.insert(rsig);
+                    }
+                }
+            }
+        }
         (unconditional_reads, extra_guarded_reads)
     }
 
@@ -5608,6 +5713,18 @@ impl<'a> CppEmitter<'a> {
             &mut base_unowned_reads,
         );
         base_unowned_reads.extend(roots.iter().copied());
+        if subset.is_none() {
+            for inst in &self.flat.submodule_insts {
+                if inst.clock == Some(dom.clock) {
+                    base_unowned_reads.extend(inst.edge_input_sigs.iter().copied());
+                    if !inst.reset_matches_parent_primary
+                        && let Some(rsig) = inst.reset_sig
+                    {
+                        base_unowned_reads.insert(rsig);
+                    }
+                }
+            }
+        }
 
         // Incremental worklist backward closure on `node_owner` so no write of C_k is read outside G_k.
         let run_node_closure =
@@ -6308,6 +6425,18 @@ impl<'a> CppEmitter<'a> {
                     base_post_reads.extend(isl.input_signals.iter().copied());
                     if let Some(gate) = &isl.gate {
                         collect_expr_sigs(gate, &mut base_post_reads);
+                    }
+                }
+            }
+            if subset.is_none() {
+                for inst in &self.flat.submodule_insts {
+                    if inst.clock == Some(dom.clock) {
+                        base_post_reads.extend(inst.edge_input_sigs.iter().copied());
+                        if !inst.reset_matches_parent_primary
+                            && let Some(rsig) = inst.reset_sig
+                        {
+                            base_post_reads.insert(rsig);
+                        }
                     }
                 }
             }
@@ -7193,7 +7322,7 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
-    fn emit_domain_steady_body(
+    pub(crate) fn emit_domain_steady_body(
         &mut self,
         dom: &ClockDomainAnalysis,
         steady_plan: &DomainSteadyPlan,
@@ -7312,6 +7441,18 @@ impl<'a> CppEmitter<'a> {
             base_post_reads.extend(isl.input_signals.iter().copied());
             if let Some(gate) = &isl.gate {
                 collect_expr_sigs(gate, &mut base_post_reads);
+            }
+        }
+        if subset.is_none() {
+            for inst in &self.flat.submodule_insts {
+                if inst.clock == Some(dom.clock) {
+                    base_post_reads.extend(inst.edge_input_sigs.iter().copied());
+                    if !inst.reset_matches_parent_primary
+                        && let Some(rsig) = inst.reset_sig
+                    {
+                        base_post_reads.insert(rsig);
+                    }
+                }
             }
         }
 
@@ -7572,6 +7713,9 @@ impl<'a> CppEmitter<'a> {
         for &ii in &steady_plan.base_island_indices {
             self.emit_island_eval(&dom.fused_islands[ii], None, &base_edge_scope)?;
         }
+        if subset.is_none() {
+            self.emit_submodule_edges_for_clock(dom.clock, false, &base_edge_scope)?;
+        }
 
         let mut base_read_overrides = cross_and_wires;
         self.emit_shadow_snapshots(&steady_plan.base_shadows, &mut base_read_overrides);
@@ -7674,7 +7818,19 @@ impl<'a> CppEmitter<'a> {
         let mut combined_seq = opt_reset_seq.clone();
         combined_seq.extend(opt_unreset_seq.iter().cloned());
         let stateful_set: HashSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
-        let mut shadow_set: HashSet<FlatSigId> = dom.needs_shadow_regs.iter().copied().collect();
+        let mut shadow_set: HashSet<FlatSigId> = if reset_active {
+            let mut s = HashSet::new();
+            collect_seq_shadow_needs(
+                &combined_seq,
+                &mut HashMap::new(),
+                &mut s,
+                self.flat,
+                &stateful_set,
+            );
+            s
+        } else {
+            dom.needs_shadow_regs.iter().copied().collect()
+        };
         let empty_init = HashSet::new();
         let extra_shadows = collect_indexed_action_extra_shadows(
             &combined_seq,
@@ -7826,6 +7982,7 @@ impl<'a> CppEmitter<'a> {
             ring_elem_overrides: &empty_ring,
         };
         self.emit_edge_effects(dom, reset_active, &assertion_plan, &scope);
+        self.emit_submodule_edges_for_clock(dom.clock, reset_active, &scope)?;
 
         let mut evaluated_islands = Vec::new();
         for isl in &dom.fused_islands {
@@ -9562,10 +9719,247 @@ impl<'a> CppEmitter<'a> {
                 self.emit_assign(&a.lhs, &a.rhs, read_scope, dst_map)
             }
             CombNode::CombBlock(bi) => {
-                let cb = &self.flat.comb_blocks[bi];
-                self.emit_stmts(&cb.stmts, read_scope, dst_map)
+                if let Some(&(inst_id, kind)) = self.flat.submodule_eval_blocks.get(&bi) {
+                    self.emit_submodule_eval_call(inst_id, kind, read_scope, dst_map)
+                } else {
+                    let cb = &self.flat.comb_blocks[bi];
+                    self.emit_stmts(&cb.stmts, read_scope, dst_map)
+                }
             }
         }
+    }
+
+    pub(crate) fn emit_submodule_eval_call(
+        &mut self,
+        inst_id: usize,
+        kind: crate::submod::SubmoduleEvalKind,
+        read_scope: &ReadScope<'_>,
+        dst_map: &HashMap<FlatSigId, String>,
+    ) -> Result<(), SimError> {
+        let inst = &self.flat.submodule_insts[inst_id];
+        let tpl = &self.flat.submodules[inst.template_id];
+        let (in_sigs, out_ports, out_sigs, fn_name) = match kind {
+            crate::submod::SubmoduleEvalKind::StateOut => (
+                [].as_slice(),
+                &tpl.state_out_ports,
+                &inst.state_out_sigs,
+                "eval_state_out",
+            ),
+            crate::submod::SubmoduleEvalKind::CombOut => (
+                inst.comb_out_input_sigs.as_slice(),
+                &tpl.comb_out_ports,
+                &inst.comb_out_sigs,
+                "eval_comb_out",
+            ),
+        };
+
+        let mut args = Vec::with_capacity(in_sigs.len() + out_sigs.len());
+        for &isig in in_sigs {
+            args.push(self.read_sig(isig, read_scope));
+        }
+
+        let mut temp_decls: Vec<String> = Vec::new();
+        let mut copy_backs: Vec<(String, String)> = Vec::new();
+        for (k, (osig_opt, port)) in out_sigs.iter().zip(out_ports.iter()).enumerate() {
+            if let Some(osig) = *osig_opt
+                && let Some(dst) = dst_map.get(&osig)
+            {
+                if dst.contains(".at(_lane)") {
+                    let tmp = format!("_sub_o{k}");
+                    let ty = cpp_type(port.width);
+                    temp_decls.push(format!("{ty} {tmp}{{}};"));
+                    copy_backs.push((dst.clone(), tmp.clone()));
+                    args.push(tmp);
+                } else {
+                    args.push(dst.clone());
+                }
+            } else {
+                let tmp = format!("_sub_o{k}");
+                let ty = cpp_type(port.width);
+                temp_decls.push(format!("{ty} {tmp}{{}};"));
+                args.push(tmp);
+            }
+        }
+
+        let has_temps = !temp_decls.is_empty();
+        if has_temps {
+            self.line("{");
+            self.indent += 1;
+            for d in temp_decls {
+                self.line(&d);
+            }
+        }
+
+        let arg_str = args.join(", ");
+        if !tpl.has_clock {
+            self.line(&format!("{}::{fn_name}({arg_str});", tpl.cpp_name));
+        } else if self.is_gpu() {
+            self.line(&format!(
+                "{}(&_tile->sub_{}_[{}], _lane).{fn_name}({arg_str});",
+                tpl.cpp_name, tpl.id, inst.inst_idx
+            ));
+        } else {
+            self.line(&format!(
+                "sub_{}_[{}].{fn_name}({arg_str});",
+                tpl.id, inst.inst_idx
+            ));
+        }
+
+        for (dst, tmp) in copy_backs {
+            self.line(&format!("{dst} = {tmp};"));
+        }
+        if has_temps {
+            self.indent -= 1;
+            self.line("}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_submodule_async_resets(&mut self, clk_id: ClockId) {
+        for inst in &self.flat.submodule_insts {
+            if inst.clock != Some(clk_id) {
+                continue;
+            }
+            let tpl = &self.flat.submodules[inst.template_id];
+            if !tpl.has_async_reset {
+                continue;
+            }
+            if self.is_gpu() {
+                self.line(&format!(
+                    "{}(&_tile->sub_{}_[{}], _lane).apply_async_reset();",
+                    tpl.cpp_name, tpl.id, inst.inst_idx
+                ));
+            } else {
+                self.line(&format!(
+                    "sub_{}_[{}].apply_async_reset();",
+                    tpl.id, inst.inst_idx
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn emit_submodule_edges_for_clock(
+        &mut self,
+        clk_id: ClockId,
+        reset_active: bool,
+        scope: &ReadScope<'_>,
+    ) -> Result<(), SimError> {
+        for inst in &self.flat.submodule_insts {
+            if inst.clock != Some(clk_id) {
+                continue;
+            }
+            let tpl = &self.flat.submodules[inst.template_id];
+            let args: Vec<String> = inst
+                .edge_input_sigs
+                .iter()
+                .map(|&s| self.read_sig(s, scope))
+                .collect();
+            let arg_str = args.join(", ");
+
+            let call_method = |this: &mut Self, pfx: &str, mname: &str| {
+                this.line(&format!("{pfx}.{mname}({arg_str});"));
+            };
+
+            let has_asserts = !tpl.flat.assertions.is_empty();
+            if has_asserts {
+                self.line("{");
+                self.indent += 1;
+                if self.is_gpu() {
+                    self.line(&format!(
+                        "{} _sub(&_tile->sub_{}_[{}], _lane);",
+                        tpl.cpp_name, tpl.id, inst.inst_idx
+                    ));
+                } else {
+                    self.line(&format!(
+                        "auto& _sub = sub_{}_[{}];",
+                        tpl.id, inst.inst_idx
+                    ));
+                    self.line("_sub.neo_capture_assertions = neo_capture_assertions;");
+                }
+                if !tpl.has_reset {
+                    call_method(self, "_sub", "step_steady");
+                } else if inst.reset_matches_parent_primary {
+                    let mname = if reset_active {
+                        "step_reset"
+                    } else {
+                        "step_steady"
+                    };
+                    call_method(self, "_sub", mname);
+                } else if let Some(rsig) = inst.reset_sig {
+                    let re = self.read_sig(rsig, scope);
+                    let cond = if tpl.reset_active_low {
+                        format!("({re} == 0)")
+                    } else {
+                        format!("({re} != 0)")
+                    };
+                    self.line(&format!(
+                        "if ({cond}) {{ _sub.step_reset({arg_str}); }} else {{ _sub.step_steady({arg_str}); }}"
+                    ));
+                }
+                if self.is_gpu() {
+                    let aid = self.next_assert_id;
+                    self.next_assert_id += 1;
+                    self.line("if (__builtin_expect(_sub.neo_assert_failed != 0u, 0)) {");
+                    self.indent += 1;
+                    self.line("neo_assert_failed = 1u;");
+                    self.line(&format!("neo_assert_id = {aid}u + _sub.neo_assert_id;"));
+                    if let Some(label) = self.assert_exit_label.clone() {
+                        self.line(&format!("goto {label};"));
+                        self.assert_exit_used = true;
+                    } else {
+                        self.line("return;");
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                } else {
+                    self.line("if (__builtin_expect(_sub.neo_assertion_failure != nullptr, 0)) {");
+                    self.indent += 1;
+                    self.line("neo_assertion_failure = _sub.neo_assertion_failure;");
+                    if let Some(label) = self.assert_exit_label.clone() {
+                        self.line(&format!("if (neo_capture_assertions) goto {label};"));
+                        self.assert_exit_used = true;
+                    } else if self.assert_return_bool {
+                        self.line("if (neo_capture_assertions) return true;");
+                    } else {
+                        self.line("if (neo_capture_assertions) return;");
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                self.indent -= 1;
+                self.line("}");
+            } else {
+                let pfx = if self.is_gpu() {
+                    format!(
+                        "{}(&_tile->sub_{}_[{}], _lane)",
+                        tpl.cpp_name, tpl.id, inst.inst_idx
+                    )
+                } else {
+                    format!("sub_{}_[{}]", tpl.id, inst.inst_idx)
+                };
+                if !tpl.has_reset {
+                    self.line(&format!("{pfx}.step_steady({arg_str});"));
+                } else if inst.reset_matches_parent_primary {
+                    let mname = if reset_active {
+                        "step_reset"
+                    } else {
+                        "step_steady"
+                    };
+                    self.line(&format!("{pfx}.{mname}({arg_str});"));
+                } else if let Some(rsig) = inst.reset_sig {
+                    let re = self.read_sig(rsig, scope);
+                    let cond = if tpl.reset_active_low {
+                        format!("({re} == 0)")
+                    } else {
+                        format!("({re} != 0)")
+                    };
+                    self.line(&format!(
+                        "if ({cond}) {{ {pfx}.step_reset({arg_str}); }} else {{ {pfx}.step_steady({arg_str}); }}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn emit_comb_node_with_sinks(
@@ -13473,6 +13867,13 @@ fn is_cpp_keyword(s: &str) -> bool {
 
 const CPP_RUNTIME_HELPERS: &str = r#"#ifndef NEO_SIM_RUNTIME_DEFINED
 #define NEO_SIM_RUNTIME_DEFINED
+#if defined(__GNUC__) || defined(__clang__)
+#define NEO_SIM_NOINLINE [[gnu::noinline]]
+#elif defined(_MSC_VER)
+#define NEO_SIM_NOINLINE __declspec(noinline)
+#else
+#define NEO_SIM_NOINLINE
+#endif
 namespace neo_sim {
 
 using u128_t = unsigned __int128;
@@ -14550,6 +14951,9 @@ mod tests {
             seq_blocks: vec![],
             memories: vec![],
             assertions: vec![],
+            submodules: vec![],
+            submodule_insts: vec![],
+            submodule_eval_blocks: HashMap::new(),
         }
     }
 
