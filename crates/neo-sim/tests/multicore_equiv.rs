@@ -1541,13 +1541,17 @@ module TsanStage(k: UInt, t: Timing) where k < 16 {
     let (pipe_mt, _) = emit_sim_cpp(&d_pipe, "PipeMt", 4, false);
 
     let tsan_main = r#"
+#include <array>
+#include <cassert>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <vector>
 #include "proc_rc.hpp"
 #include "pipe_mt.hpp"
 
 int main() {
-  // 1. RepCut K=4 over 500 cycles (with multiple dispatches on WorkerPool)
+  // 1. RepCut K=4 over 500 step cycles + packed-dispatch WorkerPool `run_clk` sessions
   {
     ProcRc s;
     for (int c = 0; c < 4; ++c) s.step_clk_reset();
@@ -1556,14 +1560,50 @@ int main() {
       s.insn = static_cast<uint32_t>((0u << 29) | ((1 + (c % 7)) << 24) | ((c & 7) << 19) | (c & 15));
       s.step_clk();
     }
+    uint64_t cyc = 0;
+    auto run_n = [&](uint64_t n) {
+      return s.run_clk([&](const ProcRc::Outputs&, ProcRc::Inputs& in) noexcept -> bool {
+        const uint64_t c = cyc++;
+        in.fetch_valid = 1;
+        in.insn = static_cast<uint32_t>((0u << 29) | ((1 + (c % 7)) << 24) | ((c & 7) << 19) | (c & 15));
+        return true;
+      }, n);
+    };
+    assert(run_n(200) == 200);
+    s.set_threads(2u);
+    assert(run_n(100) == 100);
+    s.set_threads(4u);
+    assert(run_n(150) == 150);
   }
-  // 2. Swarm 8 instances x 200 cycles
+  // 2. WorkerPool partial `active_t` across varying active counts and sleep/wake cycles
+  {
+    neo_sim::WorkerPool pool(4u);
+    const uint32_t seq[] = {4u, 2u, 1u, 3u, 2u, 4u, 2u, 4u, 1u, 3u, 4u};
+    for (int round = 0; round < 30; ++round) {
+      for (uint32_t active : seq) {
+        std::array<uint64_t, 4> slots{0, 0, 0, 0};
+        pool.run_slots(active, [&](uint32_t tid) noexcept {
+          slots[tid] = static_cast<uint64_t>(round * 100 + static_cast<int>(tid) + 1);
+        });
+        for (uint32_t t = 0; t < active; ++t) {
+          assert(slots[t] == static_cast<uint64_t>(round * 100 + static_cast<int>(t) + 1));
+        }
+        for (uint32_t t = active; t < 4u; ++t) {
+          assert(slots[t] == 0);
+        }
+      }
+      if ((round & 7) == 7) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+  }
+  // 3. Swarm 8 instances x 200 cycles
   {
     ProcRcSwarm swarm(8, 4u);
     swarm.reset_all(2);
     swarm.step_all(200);
   }
-  // 3. OpenLoop 20000 items across 4 threads
+  // 4. OpenLoop 20000 items across 4 threads
   {
     const size_t n = 20000;
     std::vector<uint32_t> in(n, 17), out(n, 0);
@@ -2270,5 +2310,267 @@ int main() {
         &[("ref_sim.hpp", &h1), ("mt_sim.hpp", &h2)],
         cpp_main,
         &[],
+    );
+}
+
+#[test]
+fn mt_repcut_persistent_run_and_workerpool_partial_active() {
+    let src = r#"
+@top
+module RunRingTop(clk: Clock(reset: sync)) {
+  input din(Dynamic(clk)): Int(32);
+  input arm(Dynamic(clk)): Bits(1);
+  output out0(Dynamic(clk)): Int(32);
+  output checksum(Dynamic(clk)): Int(32);
+} {
+  let t = Dynamic(clk);
+  reg b0(t): Int(32) = 1#32;
+  reg b1(t): Int(32) = 3#32;
+  reg b2(t): Int(32) = 5#32;
+  reg b3(t): Int(32) = 7#32;
+  seq clk {
+    assert(arm == 0#1 || (din != 0x0BAD0001#32 && din != 0x0BAD0003#32), "boom_p0");
+    b0 = ((b0 + din) ^ (b3 >> 2#5)) * 0x01000193#32;
+  }
+  seq clk {
+    b1 = ((b1 ^ din) + (b0 << 3#5)) * 0x01000193#32;
+  }
+  seq clk {
+    assert(arm == 0#1 || (din != 0x0BAD0002#32 && din != 0x0BAD0003#32), "boom_p2");
+    b2 = ((b2 + din) ^ (b1 >> 1#5)) * 0x01000193#32;
+  }
+  seq clk {
+    b3 = ((b3 ^ din) + (b2 << 2#5)) * 0x01000193#32;
+  }
+  assign {
+    out0 = b0;
+    checksum = b0 ^ b1 ^ b2 ^ b3;
+  }
+}
+"#;
+    let design = compile_neo_source(src);
+    let (h1, _) = emit_sim_cpp(&design, "RingRef", 1, false);
+    let (h4, rep4) = emit_sim_cpp(&design, "RingMt4", 4, true);
+    let (_, pr4) = &rep4.intra_cycle_partitions[0];
+    assert!(pr4.applied, "expected RepCut applied: {pr4:?}");
+    assert_eq!(pr4.num_partitions, 4, "expected K=4 partitions: {pr4:?}");
+    assert!(
+        h4.contains("step_clk_parallel_dispatch_pool(_pool, _active)"),
+        "expected step_clk_parallel_dispatch_pool in run_clk"
+    );
+    assert!(
+        h4.contains("inline void eval_post_barrier_outputs()"),
+        "expected inline eval_post_barrier_outputs"
+    );
+
+    let cpp_main = r#"
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include "ring_ref.hpp"
+#include "ring_mt4.hpp"
+
+static void check_eq(const RingRef& r, const RingMt4& m, const char* tag) {
+  if (r.out0 != m.out0 || r.checksum != m.checksum) {
+    std::fprintf(stderr, "mismatch (%s): ref=(%d,%d) mt=(%d,%d)\n",
+                 tag, r.out0, r.checksum, m.out0, m.checksum);
+    std::abort();
+  }
+}
+
+template <class SimT>
+static uint64_t drive_run(SimT& sim, uint64_t n, uint64_t& seq, uint64_t stop_at = ~0ULL) {
+  uint64_t local_i = 0;
+  return sim.run([&](const typename SimT::Outputs& o, typename SimT::Inputs& in) noexcept -> bool {
+    (void)o;
+    in.arm = 0;
+    in.din = static_cast<int32_t>((seq * 2654435761u + 17u) ^ (local_i * 131u));
+    if (local_i == stop_at) {
+      return false;
+    }
+    ++seq;
+    ++local_i;
+    return true;
+  }, n);
+}
+
+int main() {
+  // 1. Edge cases: n == 0, n == 1, n == 2, early io exit at cycle 0 and mid-run.
+  {
+    RingRef r;
+    RingMt4 m;
+    r.step_reset();
+    m.step_reset();
+    check_eq(r, m, "after_reset");
+
+    uint64_t sr = 1, sm = 1;
+    // n == 0 must not invoke io or step.
+    r.din = 777; m.din = 777;
+    assert(drive_run(r, 0, sr) == 0);
+    assert(drive_run(m, 0, sm) == 0);
+    assert(r.din == 777 && m.din == 777);
+    check_eq(r, m, "n0");
+
+    // n == 1 uses single-cycle path cleanly.
+    assert(drive_run(r, 1, sr) == 1);
+    assert(drive_run(m, 1, sm) == 1);
+    check_eq(r, m, "n1");
+
+    // n == 2 exercises multi-cycle run() loop cleanly.
+    assert(drive_run(r, 2, sr) == 2);
+    assert(drive_run(m, 2, sm) == 2);
+    check_eq(r, m, "n2");
+
+    // Early io exit at iteration 0: copies modified _in back and returns 0.
+    assert(drive_run(r, 8, sr, 0) == 0);
+    assert(drive_run(m, 8, sm, 0) == 0);
+    assert(r.din == m.din);
+    check_eq(r, m, "early_0");
+
+    // Early io exit mid-run (stop at iteration 5 of 16).
+    assert(drive_run(r, 16, sr, 5) == 5);
+    assert(drive_run(m, 16, sm, 5) == 5);
+    assert(r.din == m.din);
+    check_eq(r, m, "early_5");
+  }
+
+  // 2. Repeated run() calls interleaved with step() across set_threads(1, 2, 3, 4) on K=4.
+  {
+    RingRef r;
+    RingMt4 m;
+    r.step_reset();
+    m.step_reset();
+    uint64_t sr = 100, sm = 100;
+    const uint32_t thread_seq[] = {4u, 2u, 3u, 1u, 4u, 2u, 1u, 3u, 4u};
+    const uint64_t cyc_seq[] = {5u, 7u, 4u, 6u, 3u, 2u, 9u, 11u, 1u};
+    for (size_t i = 0; i < sizeof(thread_seq) / sizeof(thread_seq[0]); ++i) {
+      m.set_threads(thread_seq[i]);
+      const uint64_t n = cyc_seq[i];
+      assert(drive_run(r, n, sr) == n);
+      assert(drive_run(m, n, sm) == n);
+      check_eq(r, m, "thread_seq_run");
+
+      // Interleave single step() to exercise parity_ handoff back and forth.
+      r.din = m.din = static_cast<int32_t>(i * 977 + 13);
+      r.arm = m.arm = 0;
+      r.step();
+      m.step();
+      check_eq(r, m, "thread_seq_step");
+    }
+  }
+
+  // 3. Assertion capture in step() and run() (both pre-set and mid-run toggle).
+  {
+    RingRef r;
+    RingMt4 m;
+    r.step_reset();
+    m.step_reset();
+    r.neo_capture_assertions = true;
+    m.neo_capture_assertions = true;
+
+    // 3a. Multi-partition assertion priority in step() (p0 and p2 fire -> p0 wins).
+    r.arm = m.arm = 1;
+    r.din = m.din = 0x0BAD0003;
+    r.step();
+    m.step();
+    assert(r.neo_assertion_failure && m.neo_assertion_failure);
+    assert(std::strcmp(r.neo_assertion_failure, m.neo_assertion_failure) == 0);
+    assert(std::strstr(m.neo_assertion_failure, "boom_p0") != nullptr);
+    check_eq(r, m, "step_assert_p0");
+
+    // 3b. Partition 2 assertion in step().
+    r.neo_assertion_failure = m.neo_assertion_failure = nullptr;
+    r.din = m.din = 0x0BAD0002;
+    r.step();
+    m.step();
+    assert(r.neo_assertion_failure && m.neo_assertion_failure);
+    assert(std::strcmp(r.neo_assertion_failure, m.neo_assertion_failure) == 0);
+    assert(std::strstr(m.neo_assertion_failure, "boom_p2") != nullptr);
+    check_eq(r, m, "step_assert_p2");
+
+    // 3c. Assertion capture inside run() when neo_capture_assertions is already true.
+    r.neo_assertion_failure = m.neo_assertion_failure = nullptr;
+    uint64_t cr = 0, cm = 0;
+    const uint64_t dr = r.run([&](const RingRef::Outputs&, RingRef::Inputs& in) noexcept -> bool {
+      in.arm = (cr >= 3) ? 1 : 0;
+      in.din = (cr == 4) ? 0x0BAD0002 : static_cast<int32_t>(cr + 11);
+      ++cr;
+      return true;
+    }, 10);
+    const uint64_t dm = m.run([&](const RingMt4::Outputs&, RingMt4::Inputs& in) noexcept -> bool {
+      in.arm = (cm >= 3) ? 1 : 0;
+      in.din = (cm == 4) ? 0x0BAD0002 : static_cast<int32_t>(cm + 11);
+      ++cm;
+      return true;
+    }, 10);
+    assert(dr == 4 && dm == 4);
+    assert(r.neo_assertion_failure && m.neo_assertion_failure);
+    assert(std::strcmp(r.neo_assertion_failure, m.neo_assertion_failure) == 0);
+    assert(std::strstr(m.neo_assertion_failure, "boom_p2") != nullptr);
+    check_eq(r, m, "run_assert_preset");
+
+    // 3d. Re-enter persistent run() after clearing capture flag, then toggle mid-run inside io.
+    r.neo_assertion_failure = m.neo_assertion_failure = nullptr;
+    r.neo_capture_assertions = false;
+    m.neo_capture_assertions = false;
+    cr = 0; cm = 0;
+    const uint64_t dr2 = r.run([&](const RingRef::Outputs&, RingRef::Inputs& in) noexcept -> bool {
+      if (cr == 3) r.neo_capture_assertions = true;
+      in.arm = (cr >= 5) ? 1 : 0;
+      in.din = (cr == 6) ? 0x0BAD0001 : static_cast<int32_t>(cr * 31 + 5);
+      ++cr;
+      return true;
+    }, 12);
+    const uint64_t dm2 = m.run([&](const RingMt4::Outputs&, RingMt4::Inputs& in) noexcept -> bool {
+      if (cm == 3) m.neo_capture_assertions = true;
+      in.arm = (cm >= 5) ? 1 : 0;
+      in.din = (cm == 6) ? 0x0BAD0001 : static_cast<int32_t>(cm * 31 + 5);
+      ++cm;
+      return true;
+    }, 12);
+    assert(dr2 == 6 && dm2 == 6);
+    assert(r.neo_assertion_failure && m.neo_assertion_failure);
+    assert(std::strcmp(r.neo_assertion_failure, m.neo_assertion_failure) == 0);
+    assert(std::strstr(m.neo_assertion_failure, "boom_p0") != nullptr);
+    check_eq(r, m, "run_assert_toggle_midrun");
+  }
+
+  // 4. Direct WorkerPool partial active_t sequences, clamping, and sleep/wake handoff.
+  {
+    neo_sim::WorkerPool pool(4u);
+    const uint32_t seq[] = {4u, 2u, 4u, 1u, 3u, 2u, 0u, 8u, 2u, 4u, 3u, 4u};
+    for (int iter = 0; iter < 100; ++iter) {
+      for (uint32_t req : seq) {
+        const uint32_t expected_active = (req <= 1u) ? 1u : (req > 4u ? 4u : req);
+        std::array<std::atomic<uint32_t>, 4> hits{};
+        pool.run_slots(req, [&](uint32_t tid) noexcept {
+          assert(tid < expected_active);
+          hits[tid].fetch_add(1u, std::memory_order_relaxed);
+        });
+        for (uint32_t t = 0; t < expected_active; ++t) {
+          assert(hits[t].load(std::memory_order_relaxed) == 1u);
+        }
+        for (uint32_t t = expected_active; t < 4u; ++t) {
+          assert(hits[t].load(std::memory_order_relaxed) == 0u);
+        }
+      }
+      if (iter == 40 || iter == 80) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_cpp(
+        "repcut_persistent_run",
+        &[("ring_ref.hpp", &h1), ("ring_mt4.hpp", &h4)],
+        cpp_main,
+        &["-Wall", "-Wextra"],
     );
 }

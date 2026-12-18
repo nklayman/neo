@@ -674,10 +674,26 @@ inline std::vector<uint32_t> select_physical_cpus(uint32_t want, const cpu_set_t
 }
 #endif
 
+inline void wait_eq(const std::atomic<uint64_t>& atom, uint64_t expected) noexcept {
+  constexpr uint32_t kHotSpin = 256u;
+  for (uint32_t sp = 0; sp < kHotSpin; ++sp) {
+    if (atom.load(std::memory_order_acquire) == expected) return;
+  }
+  uint32_t sp = 0u;
+  while (atom.load(std::memory_order_acquire) != expected) {
+    cpu_relax();
+    if ((++sp & 65535u) == 0u) {
+      std::this_thread::yield();
+    }
+  }
+}
+
 class WorkerPool {
 public:
+  static constexpr uint32_t kMaxThreads = 65535u;
+
   explicit WorkerPool(uint32_t threads) noexcept
-      : num_threads_(threads < 1u ? 1u : threads) {
+      : num_threads_(threads < 1u ? 1u : (threads > kMaxThreads ? kMaxThreads : threads)) {
     if (num_threads_ > 1u) {
       const uint32_t n_workers = num_threads_ - 1u;
       acks_ = std::make_unique<WorkerAck[]>(n_workers);
@@ -725,9 +741,8 @@ public:
   ~WorkerPool() noexcept {
     if (!workers_.empty()) {
       stop_.store(true, std::memory_order_release);
-      const uint64_t stop_gen = ++dispatch_gen_;
-      disp_.active_t = 0u;
-      disp_.gen.store(stop_gen, std::memory_order_seq_cst);
+      const uint64_t stop_word = pack_dispatch(++dispatch_gen_, 0u);
+      disp_.gen.store(stop_word, std::memory_order_seq_cst);
       disp_.gen.notify_all();
       for (auto& w : workers_) {
         if (w.joinable()) w.join();
@@ -755,36 +770,18 @@ public:
       fn(ctx, 0u);
       return;
     }
-    const uint32_t n_workers = num_threads_ - 1u;
-    const uint64_t next_gen = ++dispatch_gen_;
+    const uint64_t next_gen_id = ++dispatch_gen_;
+    const uint64_t next_word = pack_dispatch(next_gen_id, active_t);
     disp_.fn = fn;
     disp_.ctx = ctx;
-    disp_.active_t = active_t;
-    disp_.gen.store(next_gen, std::memory_order_seq_cst);
+    disp_.gen.store(next_word, std::memory_order_seq_cst);
     if (sleeping_cnt_.load(std::memory_order_seq_cst) != 0u) {
       disp_.gen.notify_all();
     }
     fn(ctx, 0u);
-    for (uint32_t k = 0; k < n_workers; ++k) {
-      const WorkerAck& a = acks_[k];
-      if (a.gen.load(std::memory_order_acquire) != next_gen) {
-        bool acked = false;
-        for (uint32_t sp = 0; sp < 256u; ++sp) {
-          if (a.gen.load(std::memory_order_acquire) == next_gen) {
-            acked = true;
-            break;
-          }
-        }
-        if (!acked) {
-          uint32_t sp_join = 0u;
-          while (a.gen.load(std::memory_order_acquire) != next_gen) {
-            cpu_relax();
-            if ((++sp_join & 65535u) == 0u) {
-              std::this_thread::yield();
-            }
-          }
-        }
-      }
+    const uint32_t join_workers = active_t - 1u;
+    for (uint32_t k = 0; k < join_workers; ++k) {
+      wait_eq(acks_[k].gen, next_word);
     }
   }
 
@@ -821,11 +818,21 @@ public:
   }
 
 private:
+  // Upper 48 bits carry monotonic generation id; lower 16 bits carry `active_t`.
+  static constexpr uint64_t pack_dispatch(uint64_t gen_id, uint32_t active_t) noexcept {
+    return (gen_id << 16) | static_cast<uint64_t>(active_t & 0xFFFFu);
+  }
+  static constexpr uint64_t unpack_gen_id(uint64_t word) noexcept {
+    return word >> 16;
+  }
+  static constexpr uint32_t unpack_active_t(uint64_t word) noexcept {
+    return static_cast<uint32_t>(word & 0xFFFFu);
+  }
+
   struct alignas(64) DispatchState {
     std::atomic<uint64_t> gen{0};
     void (*fn)(void*, uint32_t) noexcept = nullptr;
     void* ctx = nullptr;
-    uint32_t active_t = 0;
   };
 
   struct alignas(64) WorkerAck {
@@ -833,46 +840,47 @@ private:
   };
 
   void worker_loop(uint32_t tid) noexcept {
-    uint64_t my_gen = 0;
+    uint64_t my_gen_id = 0;
     constexpr uint32_t kHotSpinIters = 256u;
     constexpr uint32_t kRelaxSpinIters = 16384u;
     for (;;) {
-      uint64_t cur_gen = disp_.gen.load(std::memory_order_acquire);
-      if (cur_gen == my_gen) {
+      uint64_t cur_word = disp_.gen.load(std::memory_order_acquire);
+      if (unpack_gen_id(cur_word) == my_gen_id) {
         for (uint32_t sp = 0; sp < kHotSpinIters; ++sp) {
-          if (stop_.load(std::memory_order_acquire)) return;
-          cur_gen = disp_.gen.load(std::memory_order_acquire);
-          if (cur_gen != my_gen) break;
+          cur_word = disp_.gen.load(std::memory_order_acquire);
+          if (unpack_gen_id(cur_word) != my_gen_id) break;
         }
       }
-      if (cur_gen == my_gen) {
+      if (unpack_gen_id(cur_word) == my_gen_id) {
         for (uint32_t sp = 0; sp < kRelaxSpinIters; ++sp) {
-          if (stop_.load(std::memory_order_acquire)) return;
-          cur_gen = disp_.gen.load(std::memory_order_acquire);
-          if (cur_gen != my_gen) break;
+          cur_word = disp_.gen.load(std::memory_order_acquire);
+          if (unpack_gen_id(cur_word) != my_gen_id) break;
           cpu_relax();
         }
       }
-      if (cur_gen == my_gen) {
+      if (unpack_gen_id(cur_word) == my_gen_id) {
         sleeping_cnt_.fetch_add(1u, std::memory_order_seq_cst);
-        if (stop_.load(std::memory_order_acquire)) {
+        if (stop_.load(std::memory_order_seq_cst)) {
           sleeping_cnt_.fetch_sub(1u, std::memory_order_relaxed);
           return;
         }
-        cur_gen = disp_.gen.load(std::memory_order_seq_cst);
-        if (cur_gen == my_gen) {
-          disp_.gen.wait(my_gen, std::memory_order_acquire);
-          cur_gen = disp_.gen.load(std::memory_order_acquire);
+        const uint64_t wait_word = disp_.gen.load(std::memory_order_seq_cst);
+        if (unpack_gen_id(wait_word) == my_gen_id) {
+          disp_.gen.wait(wait_word, std::memory_order_acquire);
+          cur_word = disp_.gen.load(std::memory_order_acquire);
+        } else {
+          cur_word = wait_word;
         }
         sleeping_cnt_.fetch_sub(1u, std::memory_order_relaxed);
       }
       if (stop_.load(std::memory_order_acquire)) return;
-      if (cur_gen == my_gen) continue;
-      my_gen = cur_gen;
-      if (tid < disp_.active_t) {
+      if (unpack_gen_id(cur_word) == my_gen_id) continue;
+      my_gen_id = unpack_gen_id(cur_word);
+      const uint32_t active_t = unpack_active_t(cur_word);
+      if (tid < active_t) {
         disp_.fn(disp_.ctx, tid);
+        acks_[tid - 1u].gen.store(cur_word, std::memory_order_release);
       }
-      acks_[tid - 1u].gen.store(my_gen, std::memory_order_release);
     }
   }
 

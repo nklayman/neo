@@ -3489,6 +3489,193 @@ impl<'a> CppEmitter<'a> {
         Ok(())
     }
 
+    pub(crate) fn emit_eval_post_barrier_outputs_method(
+        &mut self,
+        pp: &DomainPartitionPlan,
+        qualify_cls: Option<&str>,
+        inline_kw: bool,
+    ) -> Result<(), SimError> {
+        let prev_part_ctx = self.part_ctx;
+        self.part_ctx = PartitionEmitMode::Serial;
+        let pfx = if inline_kw { "inline " } else { "" };
+        let sig = match qualify_cls {
+            Some(cls) => format!("{pfx}void {cls}::eval_post_barrier_outputs() noexcept {{"),
+            None => format!("{pfx}void eval_post_barrier_outputs() noexcept {{"),
+        };
+        self.line(&sig);
+        self.indent += 1;
+        for part in &pp.partitions {
+            let k = part.id;
+            for &osig in &part.owned_outputs {
+                let pname = cpp_ident(&self.flat.signal(osig).name);
+                self.line(&format!("{pname} = part_out_{k}_.{pname};"));
+            }
+        }
+        if !pp.post_barrier_output_comb_nodes.is_empty() {
+            self.emit_comb_nodes_into_outputs(&pp.post_barrier_output_comb_nodes, false)?;
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.part_ctx = prev_part_ctx;
+        Ok(())
+    }
+
+    pub(crate) fn emit_partition_switch(&mut self, pp: &DomainPartitionPlan, idx_var: &str) {
+        self.line(&format!("switch ({idx_var}) {{"));
+        for part in &pp.partitions {
+            let k = part.id;
+            self.line(&format!("  case {k}u: step_part_{k}(_cur, _nxt); break;"));
+        }
+        self.line("  default: break;");
+        self.line("}");
+    }
+
+    pub(crate) fn emit_partition_assert_check(&mut self, pp: &DomainPartitionPlan) {
+        if !self.flat.assertions.iter().any(|a| a.clock == pp.clock) {
+            return;
+        }
+        let assert_parts: Vec<usize> = pp
+            .partitions
+            .iter()
+            .filter(|p| !p.assertions.is_empty())
+            .map(|p| p.id)
+            .collect();
+        if assert_parts.is_empty() {
+            return;
+        }
+        self.line("const char* _best_msg = nullptr;");
+        self.line("uint32_t _best_idx = ~0u;");
+        for k in assert_parts {
+            self.line(&format!(
+                "if (part_{k}_.assert_fail != nullptr && part_{k}_.assert_idx < _best_idx) {{"
+            ));
+            self.line(&format!(
+                "  _best_idx = part_{k}_.assert_idx; _best_msg = part_{k}_.assert_fail;"
+            ));
+            self.line("}");
+        }
+        self.line("if (__builtin_expect(_best_msg != nullptr, 0)) {");
+        self.indent += 1;
+        self.line("neo_assertion_failure = _best_msg;");
+        self.line("std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
+        self.line("std::exit(EXIT_FAILURE);");
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    pub(crate) fn emit_partitioned_parallel_dispatch_methods(
+        &mut self,
+        cname: &str,
+        pp: &DomainPartitionPlan,
+        qualify_cls: Option<&str>,
+    ) {
+        let k_total = pp.partitions.len();
+        let pfx = match qualify_cls {
+            Some(cls) => format!("{cls}::"),
+            None => String::new(),
+        };
+        self.line(&format!(
+            "void {pfx}step_{cname}_parallel_dispatch_pool(neo_sim::WorkerPool* _pool, uint32_t _active) noexcept {{"
+        ));
+        self.indent += 1;
+        self.line("const uint32_t _cur = parity_;");
+        self.line("const uint32_t _nxt = _cur ^ 1u;");
+        self.line("if (_active <= 1u) {");
+        self.indent += 1;
+        for part in &pp.partitions {
+            self.line(&format!("step_part_{}(_cur, _nxt);", part.id));
+        }
+        self.indent -= 1;
+        self.line("} else {");
+        self.indent += 1;
+        self.line(
+            "_pool->run_slots(_active, [this, _cur, _nxt, _active](uint32_t _tid) noexcept {",
+        );
+        self.indent += 1;
+        self.line(&format!(
+            "for (uint32_t _p = _tid; _p < {k_total}u; _p += _active) {{"
+        ));
+        self.indent += 1;
+        self.emit_partition_switch(pp, "_p");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("});");
+        self.indent -= 1;
+        self.line("}");
+        self.emit_partition_assert_check(pp);
+        self.line("parity_ = _nxt;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+
+        self.line(&format!(
+            "void {pfx}step_{cname}_parallel_dispatch() noexcept {{"
+        ));
+        self.indent += 1;
+        self.line(&format!(
+            "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
+        ));
+        self.line(&format!(
+            "step_{cname}_parallel_dispatch_pool((_active > 1u) ? ensure_pool() : nullptr, _active);"
+        ));
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    pub(crate) fn emit_partitioned_run_method(&mut self, cname: &str, pp: &DomainPartitionPlan) {
+        let k_total = pp.partitions.len();
+        debug_assert!(pp.partitions.iter().enumerate().all(|(i, p)| p.id == i));
+        let has_dom_asserts = self.flat.assertions.iter().any(|a| a.clock == pp.clock);
+        let outs: Vec<String> = self
+            .data_outputs
+            .iter()
+            .map(|p| cpp_ident(&p.name))
+            .collect();
+        let ins: Vec<String> = self
+            .data_inputs
+            .iter()
+            .map(|p| cpp_ident(&p.name))
+            .collect();
+
+        self.line("template <class IO>");
+        self.line(&format!(
+            "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
+        ));
+        self.indent += 1;
+        self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
+        self.line(&format!(
+            "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
+        ));
+        self.line("neo_sim::WorkerPool* const _pool = (_active > 1u) ? ensure_pool() : nullptr;");
+        self.line("uint64_t _it = 0;");
+        self.line("for (; _it < n; ++_it) {");
+        self.indent += 1;
+        self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
+        self.line("if (!io(_o, _in)) break;");
+        for name in &ins {
+            self.line(&format!("{name} = _in.{name};"));
+        }
+        if has_dom_asserts {
+            self.line("if (__builtin_expect(neo_capture_assertions, 0)) {");
+            self.line(&format!("  if (check_{cname}_assertions()) break;"));
+            self.line("}");
+        }
+        self.line(&format!(
+            "step_{cname}_parallel_dispatch_pool(_pool, _active);"
+        ));
+        self.line("eval_post_barrier_outputs();");
+        self.indent -= 1;
+        self.line("}");
+        for name in &ins {
+            self.line(&format!("{name} = _in.{name};"));
+        }
+        self.line("return _it;");
+        self.indent -= 1;
+        self.line("}");
+        self.blank();
+    }
+
     fn emit_partitioned_clock_methods_with_threads(
         &mut self,
         dom_idx: usize,
@@ -3497,6 +3684,7 @@ impl<'a> CppEmitter<'a> {
         cg_threads: usize,
     ) -> Result<(), SimError> {
         let pp = self
+            .shared
             .active_partition_plan
             .expect("emit_partitioned_clock_methods called without active_partition_plan");
         let cname = cpp_ident(&clk.name);
@@ -3558,103 +3746,11 @@ impl<'a> CppEmitter<'a> {
         }
 
         // 2. Post-barrier output materialization (`eval_post_barrier_outputs()`).
-        self.part_ctx = PartitionEmitMode::Serial;
-        self.line("void eval_post_barrier_outputs() noexcept {");
-        self.indent += 1;
-        for part in &pp.partitions {
-            let k = part.id;
-            for &osig in &part.owned_outputs {
-                let pname = cpp_ident(&self.flat.signal(osig).name);
-                self.line(&format!("{pname} = part_out_{k}_.{pname};"));
-            }
-        }
-        if !pp.post_barrier_output_comb_nodes.is_empty() {
-            self.emit_comb_nodes_into_outputs(&pp.post_barrier_output_comb_nodes, false)?;
-        }
-        self.indent -= 1;
-        self.line("}");
-        self.part_ctx = PartitionEmitMode::None;
+        self.emit_eval_post_barrier_outputs_method(pp, None, true)?;
         self.blank();
 
         // 3. `step_<clk>_parallel_dispatch_pool(_pool, _active)` & `step_<clk>_parallel_dispatch()`.
-        self.line(&format!(
-            "void step_{cname}_parallel_dispatch_pool(neo_sim::WorkerPool* _pool, uint32_t _active) noexcept {{"
-        ));
-        self.indent += 1;
-        self.line("const uint32_t _cur = parity_;");
-        self.line("const uint32_t _nxt = _cur ^ 1u;");
-        self.line("if (_active <= 1u) {");
-        self.indent += 1;
-        for part in &pp.partitions {
-            self.line(&format!("step_part_{}(_cur, _nxt);", part.id));
-        }
-        self.indent -= 1;
-        self.line("} else {");
-        self.indent += 1;
-        self.line(
-            "_pool->run_slots(_active, [this, _cur, _nxt, _active](uint32_t _tid) noexcept {",
-        );
-        self.indent += 1;
-        self.line(&format!(
-            "for (uint32_t _p = _tid; _p < {k_total}u; _p += _active) {{"
-        ));
-        self.indent += 1;
-        self.line("switch (_p) {");
-        for part in &pp.partitions {
-            let k = part.id;
-            self.line(&format!("  case {k}u: step_part_{k}(_cur, _nxt); break;"));
-        }
-        self.line("  default: break;");
-        self.line("}");
-        self.indent -= 1;
-        self.line("}");
-        self.indent -= 1;
-        self.line("});");
-        self.indent -= 1;
-        self.line("}");
-        if !self.flat.assertions.is_empty() {
-            let assert_parts: Vec<usize> = pp
-                .partitions
-                .iter()
-                .filter(|p| !p.assertions.is_empty())
-                .map(|p| p.id)
-                .collect();
-            if !assert_parts.is_empty() {
-                self.line("const char* _best_msg = nullptr;");
-                self.line("uint32_t _best_idx = ~0u;");
-                for k in assert_parts {
-                    self.line(&format!(
-                        "if (part_{k}_.assert_fail != nullptr && part_{k}_.assert_idx < _best_idx) {{"
-                    ));
-                    self.line(&format!(
-                        "  _best_idx = part_{k}_.assert_idx; _best_msg = part_{k}_.assert_fail;"
-                    ));
-                    self.line("}");
-                }
-                self.line("if (__builtin_expect(_best_msg != nullptr, 0)) {");
-                self.line("  neo_assertion_failure = _best_msg;");
-                self.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
-                self.line("  std::exit(EXIT_FAILURE);");
-                self.line("}");
-            }
-        }
-        self.line("parity_ = _nxt;");
-        self.indent -= 1;
-        self.line("}");
-        self.blank();
-
-        self.line(&format!(
-            "void step_{cname}_parallel_dispatch() noexcept {{"
-        ));
-        self.indent += 1;
-        self.line(&format!(
-            "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
-        ));
-        self.line(&format!(
-            "step_{cname}_parallel_dispatch_pool((_active > 1u) ? ensure_pool() : nullptr, _active);"
-        ));
-        self.indent -= 1;
-        self.line("}");
+        self.emit_partitioned_parallel_dispatch_methods(&cname, pp, None);
         self.blank();
 
         // 4. Cold `check_<clk>_assertions()` when capturing assertions (`neo_capture_assertions`).
@@ -3692,52 +3788,7 @@ impl<'a> CppEmitter<'a> {
 
         // 6. Partitioned `run_<clk>(io, n)` when outputs depend on state alone.
         if self.fused_run_eligible() {
-            let outs: Vec<String> = self
-                .data_outputs
-                .iter()
-                .map(|p| cpp_ident(&p.name))
-                .collect();
-            let ins: Vec<String> = self
-                .data_inputs
-                .iter()
-                .map(|p| cpp_ident(&p.name))
-                .collect();
-            self.line("template <class IO>");
-            self.line(&format!(
-                "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
-            ));
-            self.indent += 1;
-            self.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
-            self.line(&format!(
-                "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
-            ));
-            self.line("neo_sim::WorkerPool* const _pool = (_active > 1u) ? ensure_pool() : nullptr;");
-            self.line("uint64_t _it = 0;");
-            self.line("for (; _it < n; ++_it) {");
-            self.indent += 1;
-            self.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
-            self.line("if (!io(_o, _in)) break;");
-            for name in &ins {
-                self.line(&format!("{name} = _in.{name};"));
-            }
-            if has_dom_asserts {
-                self.line("if (__builtin_expect(neo_capture_assertions, 0)) {");
-                self.line(&format!("  if (check_{cname}_assertions()) break;"));
-                self.line("}");
-            }
-            self.line(&format!(
-                "step_{cname}_parallel_dispatch_pool(_pool, _active);"
-            ));
-            self.line("eval_post_barrier_outputs();");
-            self.indent -= 1;
-            self.line("}");
-            for name in &ins {
-                self.line(&format!("{name} = _in.{name};"));
-            }
-            self.line("return _it;");
-            self.indent -= 1;
-            self.line("}");
-            self.blank();
+            self.emit_partitioned_run_method(&cname, pp);
         }
 
         // 7. Reset & batch methods emitted in `Serial` mode.

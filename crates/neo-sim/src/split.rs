@@ -3166,7 +3166,6 @@ impl<'a> SplitEmitter<'a> {
         let pp = shared
             .active_partition_plan
             .expect("schedule_partitioned_clock without active_partition_plan");
-        let k_total = pp.partitions.len();
 
         let cg_threads = resolve_codegen_threads(shared.options.codegen_threads);
         let part_plans: Vec<Arc<DomainSteadyPlan>> =
@@ -3205,29 +3204,27 @@ impl<'a> SplitEmitter<'a> {
             )?;
         }
 
-        header.line("void eval_post_barrier_outputs() noexcept;");
-        {
+        let post_barrier_est_lines: usize = pp
+            .partitions
+            .iter()
+            .map(|p| p.owned_outputs.len())
+            .sum::<usize>()
+            + pp.post_barrier_output_comb_nodes
+                .iter()
+                .map(|&n| est_comb_node_lines(n, flat))
+                .sum::<usize>()
+            + 2;
+        if post_barrier_est_lines <= 128 {
+            header.emit_eval_post_barrier_outputs_method(pp, None, true)?;
+            header.blank();
+        } else {
+            header.line("void eval_post_barrier_outputs() noexcept;");
             let sid = *next_id;
             *next_id += 1;
             let cls_s = cls.clone();
             jobs.push(Box::new(move || {
                 let mut sub = CppEmitter::sub(shared, 0);
-                sub.part_ctx = PartitionEmitMode::Serial;
-                sub.line(&format!("void {cls_s}::eval_post_barrier_outputs() noexcept {{"));
-                sub.indent += 1;
-                for part in &pp.partitions {
-                    let k = part.id;
-                    for &osig in &part.owned_outputs {
-                        let pname = cpp_ident(&flat.signal(osig).name);
-                        sub.line(&format!("{pname} = part_out_{k}_.{pname};"));
-                    }
-                }
-                if !pp.post_barrier_output_comb_nodes.is_empty() {
-                    sub.emit_comb_nodes_into_outputs(&pp.post_barrier_output_comb_nodes, false)?;
-                }
-                sub.indent -= 1;
-                sub.line("}");
-                sub.part_ctx = PartitionEmitMode::None;
+                sub.emit_eval_post_barrier_outputs_method(pp, Some(&cls_s), false)?;
                 let lines = sub.out.lines().count();
                 Ok(SplitMethod {
                     stable_id: sid,
@@ -3251,83 +3248,7 @@ impl<'a> SplitEmitter<'a> {
             let cn = cname.clone();
             jobs.push(Box::new(move || {
                 let mut sub = CppEmitter::sub(shared, 0);
-                sub.line(&format!(
-                    "void {cls_s}::step_{cn}_parallel_dispatch_pool(neo_sim::WorkerPool* _pool, uint32_t _active) noexcept {{"
-                ));
-                sub.indent += 1;
-                sub.line("const uint32_t _cur = parity_;");
-                sub.line("const uint32_t _nxt = _cur ^ 1u;");
-                sub.line("if (_active <= 1u) {");
-                sub.indent += 1;
-                for part in &pp.partitions {
-                    sub.line(&format!("step_part_{}(_cur, _nxt);", part.id));
-                }
-                sub.indent -= 1;
-                sub.line("} else {");
-                sub.indent += 1;
-                sub.line(
-                    "_pool->run_slots(_active, [this, _cur, _nxt, _active](uint32_t _tid) noexcept {",
-                );
-                sub.indent += 1;
-                sub.line(&format!(
-                    "for (uint32_t _p = _tid; _p < {k_total}u; _p += _active) {{"
-                ));
-                sub.indent += 1;
-                sub.line("switch (_p) {");
-                for part in &pp.partitions {
-                    let k = part.id;
-                    sub.line(&format!("  case {k}u: step_part_{k}(_cur, _nxt); break;"));
-                }
-                sub.line("  default: break;");
-                sub.line("}");
-                sub.indent -= 1;
-                sub.line("}");
-                sub.indent -= 1;
-                sub.line("});");
-                sub.indent -= 1;
-                sub.line("}");
-                if !flat.assertions.is_empty() {
-                    let assert_parts: Vec<usize> = pp
-                        .partitions
-                        .iter()
-                        .filter(|p| !p.assertions.is_empty())
-                        .map(|p| p.id)
-                        .collect();
-                    if !assert_parts.is_empty() {
-                        sub.line("const char* _best_msg = nullptr;");
-                        sub.line("uint32_t _best_idx = ~0u;");
-                        for k in assert_parts {
-                            sub.line(&format!(
-                                "if (part_{k}_.assert_fail != nullptr && part_{k}_.assert_idx < _best_idx) {{"
-                            ));
-                            sub.line(&format!(
-                                "  _best_idx = part_{k}_.assert_idx; _best_msg = part_{k}_.assert_fail;"
-                            ));
-                            sub.line("}");
-                        }
-                        sub.line("if (__builtin_expect(_best_msg != nullptr, 0)) {");
-                        sub.line("  neo_assertion_failure = _best_msg;");
-                        sub.line("  std::fprintf(stderr, \"%s\\n\", neo_assertion_failure);");
-                        sub.line("  std::exit(EXIT_FAILURE);");
-                        sub.line("}");
-                    }
-                }
-                sub.line("parity_ = _nxt;");
-                sub.indent -= 1;
-                sub.line("}");
-                sub.blank();
-                sub.line(&format!(
-                    "void {cls_s}::step_{cn}_parallel_dispatch() noexcept {{"
-                ));
-                sub.indent += 1;
-                sub.line(&format!(
-                    "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
-                ));
-                sub.line(&format!(
-                    "step_{cn}_parallel_dispatch_pool((_active > 1u) ? ensure_pool() : nullptr, _active);"
-                ));
-                sub.indent -= 1;
-                sub.line("}");
+                sub.emit_partitioned_parallel_dispatch_methods(&cn, pp, Some(&cls_s));
                 let lines = sub.out.lines().count();
                 Ok(SplitMethod {
                     stable_id: sid,
@@ -3528,54 +3449,7 @@ impl<'a> SplitEmitter<'a> {
         }
 
         if header.fused_run_eligible() {
-            let outs: Vec<String> = shared
-                .data_outputs
-                .iter()
-                .map(|p| cpp_ident(&p.name))
-                .collect();
-            let ins: Vec<String> = shared
-                .data_inputs
-                .iter()
-                .map(|p| cpp_ident(&p.name))
-                .collect();
-            header.line("template <class IO>");
-            header.line(&format!(
-                "[[gnu::always_inline]] inline uint64_t run_{cname}(IO&& io, uint64_t n) noexcept {{"
-            ));
-            header.indent += 1;
-            header.line(&format!("Inputs _in{{{}}};", ins.join(", ")));
-            header.line(&format!(
-                "const uint32_t _active = (mt_threads_ < {k_total}u) ? mt_threads_ : {k_total}u;"
-            ));
-            header.line(
-                "neo_sim::WorkerPool* const _pool = (_active > 1u) ? ensure_pool() : nullptr;",
-            );
-            header.line("uint64_t _it = 0;");
-            header.line("for (; _it < n; ++_it) {");
-            header.indent += 1;
-            header.line(&format!("const Outputs _o{{{}}};", outs.join(", ")));
-            header.line("if (!io(_o, _in)) break;");
-            for name in &ins {
-                header.line(&format!("{name} = _in.{name};"));
-            }
-            if has_dom_asserts {
-                header.line("if (__builtin_expect(neo_capture_assertions, 0)) {");
-                header.line(&format!("  if (check_{cname}_assertions()) break;"));
-                header.line("}");
-            }
-            header.line(&format!(
-                "step_{cname}_parallel_dispatch_pool(_pool, _active);"
-            ));
-            header.line("eval_post_barrier_outputs();");
-            header.indent -= 1;
-            header.line("}");
-            for name in &ins {
-                header.line(&format!("{name} = _in.{name};"));
-            }
-            header.line("return _it;");
-            header.indent -= 1;
-            header.line("}");
-            header.blank();
+            header.emit_partitioned_run_method(&cname, pp);
         }
 
         self.schedule_reset_and_batch(
