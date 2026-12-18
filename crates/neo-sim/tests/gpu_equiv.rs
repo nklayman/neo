@@ -412,6 +412,31 @@ fn run_standard_equiv(
     cycles_mode1: u32,
     do_async_reset_after_mode0: bool,
 ) {
+    let _ = run_standard_equiv_with_opts(
+        tag,
+        design,
+        fuse,
+        true,
+        n_inst,
+        rst_cycles,
+        cycles_mode0,
+        cycles_mode1,
+        do_async_reset_after_mode0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_standard_equiv_with_opts(
+    tag: &str,
+    design: &IrDesign,
+    fuse: bool,
+    limbs_32bit: bool,
+    n_inst: usize,
+    rst_cycles: u32,
+    cycles_mode0: u32,
+    cycles_mode1: u32,
+    do_async_reset_after_mode0: bool,
+) -> String {
     let dir = TempDir::new(tag);
     let flat = flatten_design(design).expect("flatten design");
     let sim_name = format!("{}Sim", flat.top_name);
@@ -431,6 +456,7 @@ fn run_standard_equiv(
         &GpuSimOptions {
             fuse_pipelines: fuse,
             class_name: Some(gpu_name.clone()),
+            limbs_32bit,
             ..GpuSimOptions::default()
         },
     )
@@ -727,6 +753,7 @@ int main() {{
     fs::write(&cpu_path, cpu_cpp_src).unwrap();
     let stdout = clang_host_compile_and_run(dir.path(), &[&gpu_path, &cpu_path], "run_test", "-O2");
     assert!(stdout.contains(&format!("OK {tag}")), "{stdout}");
+    gpu_hpp
 }
 
 #[test]
@@ -2544,4 +2571,362 @@ int main() {{
     assert!(stdout.contains("OK BoomSoc cache_branch_short"), "{stdout}");
     assert!(stdout.contains("cycles=167736, retired=52221"), "{stdout}");
     assert!(stdout.contains("OK BoomSoc soc_io_short"), "{stdout}");
+}
+
+#[test]
+fn equiv_warp_slot_limbs32_and_limbs64() {
+    let design = elaborate_source(
+        r#"
+struct Packet {
+  tag: Bits(17),
+  payload: Bits(149),
+}
+
+@top module WarpSlotOps(clk: Clock(reset: sync)) {
+  input wr_en(Dynamic(clk)): Bits(1);
+  input idx2(Dynamic(clk)): Int(2);
+  input idx3(Dynamic(clk)): Int(3);
+  input idx10(Dynamic(clk)): Int(4);
+  input oh4(Dynamic(clk)): Bits(4);
+  input oh4_raw(Dynamic(clk)): Bits(4);
+  input in29(Dynamic(clk)): Bits(29);
+  input in48(Dynamic(clk)): Bits(48);
+  input in150(Dynamic(clk)): Bits(150);
+  input in200(Dynamic(clk)): Bits(200);
+  input in_pkt(Dynamic(clk)): Packet;
+
+  output out_slice_static(Dynamic(clk)): Bits(83);
+  output out_sel4_wide(Dynamic(clk)): Bits(150);
+  output out_sel8_u48(Dynamic(clk)): Bits(48);
+  output out_sel10_dyn(Dynamic(clk)): Bits(29);
+  output out_oh_guar(Dynamic(clk)): Bits(150);
+  output out_oh_raw(Dynamic(clk)): Bits(150);
+  output out_unp_part(Dynamic(clk)): Bits(73);
+  output out_packed_ip(Dynamic(clk)): Bits(200);
+} {
+  let d = Dynamic(clk);
+
+  // Packed wide registers (> 128b) so WarpWideSlot limb-targeted reads/writes trigger directly.
+  reg r_wide_ip(d): Bits(200) = 0;
+  reg r_sel4(d): Array(Bits(150), 4) = 0;
+  reg r_sel8(d): Array(Bits(48), 8) = 0;
+  reg r_sel10(d): Array(Bits(29), 10) = 0;
+
+  // Unpacked wide array (`Array(Packet, 6)`) where sub-field selection calls `WarpArrViewWide::select_array` with SubW < ElemW.
+  reg r_unp(d): Array(Packet, 6) = 0;
+
+  // Keep r_sel4/r_sel8/r_sel10 packed by using whole-register casts alongside element selects.
+  logic p_sel4(d): Bits(600) = r_sel4.castTo(Bits(600));
+  logic p_sel8(d): Bits(384) = r_sel8.castTo(Bits(384));
+  logic p_sel10(d): Bits(290) = r_sel10.castTo(Bits(290));
+  logic g_oh4(d): Bits(4) = oh4.firstOne();
+  logic safe_idx6(d): Int(3) = if idx3 > 5#3 { 5#3 } else { idx3 };
+  logic safe_idx10(d): Int(4) = if idx10 > 9#4 { 9#4 } else { idx10 };
+  assign out_slice_static = r_wide_ip{147:65} ^ p_sel4{210:128} ^ p_sel8{199:117};
+  assign out_sel4_wide = p_sel4.castTo(Array(Bits(150), 4)).select(idx2);
+  assign out_sel8_u48 = p_sel8.castTo(Array(Bits(48), 8)).select(idx3);
+  assign out_sel10_dyn = p_sel10.castTo(Array(Bits(29), 10)).select(safe_idx10);
+  assign out_oh_guar = p_sel4.castTo(Array(Bits(150), 4)).selectOneHot(g_oh4);
+  assign out_oh_raw = p_sel4.castTo(Array(Bits(150), 4)).selectOneHot(oh4_raw);
+  assign out_unp_part = r_unp.select(safe_idx6).tag ## r_unp.select(safe_idx6).payload{72:17};
+  assign out_packed_ip = r_wide_ip;
+
+  seq clk {
+    if wr_en {
+      r_wide_ip{199:164} = in200{199:164};
+      r_wide_ip{163:97} = in200{163:97};
+      r_wide_ip{96:32} = in200{96:32} ^ r_wide_ip{96:32};
+      r_wide_ip{31:0} = in200{31:0} ^ in200{199:168};
+      for i in 0..4 {
+        if idx2 == i.toInt(2) {
+          r_sel4[i] = in150 ^ r_sel4[i];
+        };
+      }
+      for i in 0..8 {
+        if idx3 == i.toInt(3) {
+          r_sel8[i] = in48;
+        };
+      }
+      for i in 0..10 {
+        if safe_idx10 == i.toInt(4) {
+          r_sel10[i] = in29;
+        };
+      }
+      r_unp.write(safe_idx6, in_pkt);
+    } else {
+      r_wide_ip{199:164} = r_wide_ip{199:164} ^ in200{35:0};
+      r_wide_ip{163:97} = r_wide_ip{163:97} ^ in200{163:97};
+      r_wide_ip{96:32} = r_wide_ip{96:32};
+      r_wide_ip{31:0} = r_wide_ip{31:0} ^ in200{31:0};
+    }
+  }
+}
+"#
+    );
+
+    for (tag, limbs_32bit) in [
+        ("warp_slot_limbs32", true),
+        ("warp_slot_limbs64", false),
+    ] {
+        let gpu_hpp =
+            run_standard_equiv_with_opts(tag, &design, true, limbs_32bit, 64, 2, 12, 24, false);
+        assert!(
+            gpu_hpp.contains("neo_sim::slice<")
+                && gpu_hpp.contains(".at(_lane)")
+                && !gpu_hpp.contains(".at(_lane).read())"),
+            "expected direct WarpWideSlot slices without .read() wrapper for {tag}"
+        );
+        assert!(
+            gpu_hpp.contains("neo_sim::select_strided<")
+                && gpu_hpp.contains("neo_sim::select_onehot_strided<")
+                && gpu_hpp.contains("neo_sim::select_array<")
+                && gpu_hpp.contains("neo_sim::set_slice_in_place<")
+                && gpu_hpp.contains("neo_sim::set_slice_strided<"),
+            "expected strided/slice helpers on WarpWideSlot for {tag}"
+        );
+    }
+}
+
+#[test]
+fn equiv_write_masked_bytes_widths() {
+    let design = elaborate_source(
+        r#"
+module ByteMem(depth: UInt, bytes: UInt, sync_read: Bool, clk: Clock)
+where depth >= 2, bytes >= 1 {
+  input raddr(Dynamic(clk)): Array(Bits(clog2(depth)), 1);
+  output rdata(Dynamic(clk)): Array(Bits(8 * bytes), 1);
+  input waddr(Dynamic(clk)): Array(Bits(clog2(depth)), 1);
+  input wdata(Dynamic(clk)): Array(Bits(8 * bytes), 1);
+  input wmask(Dynamic(clk)): Array(Bits(bytes), 1);
+} {
+  memory(clk, depth, sync_read, 0);
+}
+
+@top module MaskedMemWidths(clk: Clock(reset: sync)) {
+  input en(Dynamic(clk)): Bits(1);
+  input raddr(Dynamic(clk)): Bits(3);
+  input waddr(Dynamic(clk)): Bits(3);
+  input wd64(Dynamic(clk)): Bits(64);
+  input wm64(Dynamic(clk)): Bits(8);
+  input wd72(Dynamic(clk)): Bits(72);
+  input wm72(Dynamic(clk)): Bits(9);
+  input wd128(Dynamic(clk)): Bits(128);
+  input wm128(Dynamic(clk)): Bits(16);
+  input wd256(Dynamic(clk)): Bits(256);
+  input wm256(Dynamic(clk)): Bits(32);
+  input wd512(Dynamic(clk)): Bits(512);
+  input wm512(Dynamic(clk)): Bits(64);
+  output rd64(Dynamic(clk)): Bits(64);
+  output rd72(Dynamic(clk)): Bits(72);
+  output rd128(Dynamic(clk)): Bits(128);
+  output rd256(Dynamic(clk)): Bits(256);
+  output rd512(Dynamic(clk)): Bits(512);
+} {
+  mod m64 = ByteMem(8, 8, true, clk);
+  mod m72 = ByteMem(8, 9, true, clk);
+  mod m128 = ByteMem(8, 16, true, clk);
+  mod m256 = ByteMem(8, 32, false, clk);
+  mod m512 = ByteMem(8, 64, true, clk);
+
+  comb {
+    m64.raddr[0] = raddr;
+    m64.waddr[0] = waddr;
+    m64.wdata[0] = wd64;
+    m64.wmask[0] = if en { wm64 } else { 0#8 };
+
+    m72.raddr[0] = raddr;
+    m72.waddr[0] = waddr;
+    m72.wdata[0] = wd72;
+    m72.wmask[0] = if en { wm72 } else { 0#9 };
+
+    m128.raddr[0] = raddr;
+    m128.waddr[0] = waddr;
+    m128.wdata[0] = wd128;
+    m128.wmask[0] = if en { wm128 } else { 0#16 };
+
+    m256.raddr[0] = raddr;
+    m256.waddr[0] = waddr;
+    m256.wdata[0] = wd256;
+    m256.wmask[0] = if en { wm256 } else { 0#32 };
+
+    m512.raddr[0] = raddr;
+    m512.waddr[0] = waddr;
+    m512.wdata[0] = wd512;
+    m512.wmask[0] = if en { wm512 } else { 0#64 };
+  }
+
+  assign {
+    rd64 = m64.rdata[0];
+    rd72 = m72.rdata[0];
+    rd128 = m128.rdata[0];
+    rd256 = m256.rdata[0];
+    rd512 = m512.rdata[0];
+  }
+}
+"#
+    );
+
+    let gpu_hpp = run_standard_equiv_with_opts(
+        "write_masked_bytes_widths",
+        &design,
+        true,
+        true,
+        64,
+        2,
+        15,
+        30,
+        false,
+    );
+    for w in [64u32, 72, 128, 256, 512] {
+        assert!(
+            gpu_hpp.contains(&format!("neo_sim::write_masked_bytes<{w}")),
+            "expected neo_sim::write_masked_bytes<{w}> in generated GPU header"
+        );
+    }
+}
+
+#[test]
+fn equiv_slice_mux_repeat_cone_promotion_and_split() {
+    let design = elaborate_source(
+        r#"
+module SyncMem64(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(3), 1);
+  output rdata(Dynamic(clk)): Array(Bits(64), 1);
+  input waddr(Dynamic(clk)): Array(Bits(3), 1);
+  input wdata(Dynamic(clk)): Array(Bits(64), 1);
+  input wmask(Dynamic(clk)): Array(Bits(8), 1);
+} {
+  memory(clk, 8, true, 0);
+}
+
+module AsyncMem32(clk: Clock) {
+  input raddr(Dynamic(clk)): Array(Bits(3), 1);
+  output rdata(Dynamic(clk)): Array(Bits(32), 1);
+  input waddr(Dynamic(clk)): Array(Bits(3), 1);
+  input wdata(Dynamic(clk)): Array(Bits(32), 1);
+  input wmask(Dynamic(clk)): Array(Bits(4), 1);
+} {
+  memory(clk, 8, false, 0);
+}
+
+@top module ConePromoteSplit(clk: Clock(reset: sync)) {
+  input ga(Dynamic(clk)): Bits(1);
+  input gb(Dynamic(clk)): Bits(1);
+  input mux_en(Dynamic(clk)): Bits(1);
+  input mux_idx(Dynamic(clk)): Int(3);
+  input mux_val(Dynamic(clk)): Bits(24);
+  input a8(Dynamic(clk)): Bits(8);
+  input b13(Dynamic(clk)): Bits(13);
+  input x(Dynamic(clk)): Int(64);
+  input y(Dynamic(clk)): Int(64);
+  input mem_addr(Dynamic(clk)): Bits(3);
+  output out_a(Dynamic(clk)): Int(64);
+  output out_cross(Dynamic(clk)): Int(96);
+  output out_late(Dynamic(clk)): Int(234);
+  output out_mem(Dynamic(clk)): Int(64);
+  output out_amem(Dynamic(clk)): Bits(32);
+  output out_mux_rep(Dynamic(clk)): Bits(192);
+} {
+  let d = Dynamic(clk);
+
+  reg r_ga0(d): Int(64) = 0;
+  reg r_ga1(d): Int(64) = 1#64;
+  reg r_ga2(d): Int(64) = 2#64;
+  reg r_gb(d): Int(64) = 5#64;
+  reg r_cross(d): Int(96) = 0;
+  reg r_late(d): Int(234) = 0;
+  reg r_mux_rep(d): Bits(192) = 0;
+  reg src_vec(d): Array(Bits(24), 8) = 0;
+
+  mod sram = SyncMem64(clk);
+  assign sram.raddr[0] = mem_addr;
+  assign sram.waddr[0] = mem_addr;
+  assign sram.wdata[0] = (x ^ y).castTo(Bits(64));
+  assign sram.wmask[0] = if gb { 0xFF#8 } else { 0#8 };
+
+  mod amem = AsyncMem32(clk);
+  assign amem.raddr[0] = mem_addr;
+  assign amem.waddr[0] = mem_addr;
+  assign amem.wdata[0] = x{31:0};
+  assign amem.wmask[0] = if ga { 0xF#4 } else { 0#4 };
+
+  // Combinational slice-mux folding + wide repeat (ElemW = 1, 8, 13).
+  logic src_packed(d): Bits(192) = src_vec.castTo(Bits(192));
+  logic modified(d): Array(Bits(24), 8);
+  for i in 0..8 {
+    assign modified[i] = if mux_en && (mux_idx == i.toInt(3)) {
+      mux_val
+    } else {
+      src_packed{i * 24 + 23 : i * 24}
+    };
+  }
+  logic rep1(d): Bits(192) = (1#1).repeat(192);
+  logic rep8(d): Bits(192) = a8.repeat(24);
+  logic rep13(d): Bits(234) = b13.repeat(18);
+  logic mux_folded(d): Bits(192) = modified.castTo(Bits(192)) ^ rep8 ^ rep1;
+
+  // Early wire feeding assertion and gated group `ga`.
+  logic early_guard_seed(d): Int(64) = x + 1#64;
+
+  // Single-owner combinational cone (>= 12 nodes) consumed exclusively by gated group `ga`.
+  logic ga_c0(d): Int(64) = x ^ y;
+  logic ga_c1(d): Int(64) = ga_c0 + 0x11#64;
+  logic ga_c2(d): Int(64) = ga_c1 ^ (x >> 3#6);
+  logic ga_c3(d): Int(64) = ga_c2 + (y << 5#6);
+  logic ga_c4(d): Int(64) = ga_c3 ^ 0x5555AAAA#64;
+  logic ga_c5(d): Int(64) = ga_c4 + ga_c0;
+  logic ga_c6(d): Int(64) = ga_c5 ^ ga_c2;
+  logic ga_c7(d): Int(64) = ga_c6 + 0x99#64;
+  logic ga_c8(d): Int(64) = ga_c7 ^ (r_ga0 >> 2#6);
+  logic ga_c9(d): Int(64) = ga_c8 + r_ga1;
+  logic ga_c10(d): Int(64) = ga_c9 ^ r_ga2;
+  logic ga_c11(d): Int(64) = ga_c10 + sram.rdata[0].asInt();
+  logic ga_c12(d): Int(64) = ga_c11 ^ early_guard_seed ^ amem.rdata[0].zextend(64).asInt();
+
+  // Late combinational cone consumed only by unowned sequential `r_late` (reads cross-group `r_cross`).
+  logic late_0(d): Int(234) = rep13.asInt() ^ (r_cross.castTo(Bits(96)) ## 0#138).asInt();
+  logic late_1(d): Int(234) = late_0 + 7#234;
+  logic late_2(d): Int(234) = late_1 ^ (mux_folded ## 0#42).asInt();
+
+  assign out_a = r_ga0 ^ r_ga1 ^ r_ga2 ^ r_gb;
+  assign out_cross = r_cross;
+  assign out_late = r_late;
+  assign out_mem = sram.rdata[0].asInt();
+  assign out_amem = amem.rdata[0];
+  assign out_mux_rep = r_mux_rep;
+
+  seq clk {
+    assert(early_guard_seed != 0#64 || x == y || x != y, "early assert sanity");
+    if ga {
+      r_ga0 = ga_c12;
+      r_ga1 = ga_c10 ^ ga_c6;
+      r_ga2 = ga_c8 + ga_c4;
+      r_cross = (ga_c5{31:0} ## ga_c12).asInt();
+    }
+    if gb {
+      r_gb = r_gb ^ r_cross{63:0}.asInt();
+      src_vec.write(mux_idx, mux_val);
+    }
+    r_late = late_2;
+    r_mux_rep = mux_folded;
+  }
+}
+"#
+    );
+
+    let gpu_hpp = run_standard_equiv_with_opts(
+        "slice_mux_repeat_cone_promote",
+        &design,
+        true,
+        true,
+        64,
+        2,
+        20,
+        35,
+        false,
+    );
+    assert!(
+        gpu_hpp.contains("NEO_GPU_HD NEO_GPU_NOINLINE static void step_gated_"),
+        "expected static outlined step_gated_ helper in generated GPU header"
+    );
 }
