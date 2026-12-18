@@ -2032,25 +2032,25 @@ pub(crate) fn collect_expr_intervals(expr: &Expr, flat: &FlatDesign, out: &mut V
     }
 }
 
-pub fn collect_stmt_sig_io(
+pub(crate) fn visit_stmt_sig_io(
     stmts: &[Stmt],
-    writes: &mut HashSet<FlatSigId>,
-    reads: &mut HashSet<FlatSigId>,
+    on_write: &mut impl FnMut(FlatSigId),
+    on_read: &mut impl FnMut(FlatSigId),
 ) {
     for stmt in stmts {
         match stmt {
             Stmt::Assign { lhs, rhs } => {
-                writes.insert(FlatSigId(lhs.signal().0));
-                collect_expr_sigs(rhs, reads);
+                on_write(FlatSigId(lhs.signal().0));
+                visit_expr_sigs(rhs, &mut *on_read);
             }
             Stmt::If {
                 cond,
                 then_stmts,
                 else_stmts,
             } => {
-                collect_expr_sigs(cond, reads);
-                collect_stmt_sig_io(then_stmts, writes, reads);
-                collect_stmt_sig_io(else_stmts, writes, reads);
+                visit_expr_sigs(cond, &mut *on_read);
+                visit_stmt_sig_io(then_stmts, on_write, on_read);
+                visit_stmt_sig_io(else_stmts, on_write, on_read);
             }
             Stmt::Case {
                 scrutinee,
@@ -2058,24 +2058,39 @@ pub fn collect_stmt_sig_io(
                 default,
                 ..
             } => {
-                collect_expr_sigs(scrutinee, reads);
+                visit_expr_sigs(scrutinee, &mut *on_read);
                 for it in items {
-                    collect_stmt_sig_io(&it.stmts, writes, reads);
+                    visit_stmt_sig_io(&it.stmts, on_write, on_read);
                 }
-                collect_stmt_sig_io(default, writes, reads);
+                visit_stmt_sig_io(default, on_write, on_read);
             }
         }
     }
 }
 
-pub fn collect_expr_sigs(expr: &Expr, out: &mut HashSet<FlatSigId>) {
-    let mut stack = vec![expr];
+pub fn collect_stmt_sig_io(
+    stmts: &[Stmt],
+    writes: &mut HashSet<FlatSigId>,
+    reads: &mut HashSet<FlatSigId>,
+) {
+    visit_stmt_sig_io(
+        stmts,
+        &mut |w| {
+            writes.insert(w);
+        },
+        &mut |r| {
+            reads.insert(r);
+        },
+    );
+}
+
+pub(crate) fn visit_expr_sigs(expr: &Expr, mut f: impl FnMut(FlatSigId)) {
+    let mut stack = Vec::with_capacity(8);
+    stack.push(expr);
     while let Some(e) = stack.pop() {
         match e {
             Expr::Const(_) => {}
-            Expr::Signal { id, .. } => {
-                out.insert(FlatSigId(id.0));
-            }
+            Expr::Signal { id, .. } => f(FlatSigId(id.0)),
             Expr::Unary { operand, .. }
             | Expr::Slice { operand, .. }
             | Expr::Repeat { operand, .. }
@@ -2110,6 +2125,12 @@ pub fn collect_expr_sigs(expr: &Expr, out: &mut HashSet<FlatSigId>) {
             }
         }
     }
+}
+
+pub fn collect_expr_sigs(expr: &Expr, out: &mut HashSet<FlatSigId>) {
+    visit_expr_sigs(expr, |s| {
+        out.insert(s);
+    });
 }
 
 /// Abstract bit-vector value used by the conservative partial-constant analysis that checks

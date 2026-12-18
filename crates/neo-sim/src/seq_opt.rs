@@ -13,57 +13,164 @@ use std::collections::{HashMap, HashSet};
 
 use neo_ir::{BinaryOp, BitConst, Expr, LValue, SignalId, SignalKind, Stmt, UnaryOp};
 
-use crate::analysis::{collect_expr_sigs, collect_stmt_sig_io};
+use crate::analysis::{
+    collect_expr_sigs, collect_stmt_sig_io, visit_expr_sigs, visit_stmt_sig_io,
+};
+use crate::fast_hash::FastMap;
 use crate::flatten::{FlatDesign, FlatSigId};
 use crate::patterns::{
     SelectOneHotMatch, extract_eq_const, match_decoded_slice_writes, match_select_onehot,
 };
 
 /// Map from single-assignment combinational wire `FlatSigId` -> its RHS `Expr`.
-pub type WireDefs<'a> = HashMap<FlatSigId, &'a Expr>;
+pub type WireDefs<'a> = FastMap<FlatSigId, &'a Expr>;
+
+/// Precomputed single-writer whole-assign wire definition with its sorted, deduplicated RHS reads.
+pub struct WireDefEntry<'a> {
+    pub sig: FlatSigId,
+    pub rhs: &'a Expr,
+    pub reads: Vec<FlatSigId>,
+}
+
+/// Design-level index of single-writer whole-assign wires, built once per emit and filtered in O(N)
+/// via dense signal-ID bitsets instead of repeatedly scanning `flat.assigns` and `flat.comb_blocks`.
+pub struct WireDefIndex<'a> {
+    pub entries: Vec<WireDefEntry<'a>>,
+}
+
+#[inline]
+fn sig_mask_from_set(n_sigs: usize, set: &HashSet<FlatSigId>) -> Vec<bool> {
+    let mut flags = vec![false; n_sigs];
+    for &s in set {
+        if let Some(slot) = flags.get_mut(s.0 as usize) {
+            *slot = true;
+        }
+    }
+    flags
+}
+
+impl<'a> WireDefIndex<'a> {
+    pub fn build(flat: &'a FlatDesign) -> Self {
+        let n_sigs = flat.signals.len();
+        let mut counts = vec![0u32; n_sigs];
+        let mut whole_rhs: Vec<Option<&'a Expr>> = vec![None; n_sigs];
+        for a in &flat.assigns {
+            let idx = a.lhs.signal().0 as usize;
+            if idx < n_sigs {
+                counts[idx] = counts[idx].saturating_add(1);
+                if matches!(a.lhs, LValue::Whole { .. }) {
+                    whole_rhs[idx] = Some(&a.rhs);
+                }
+            }
+        }
+        for cb in &flat.comb_blocks {
+            visit_stmt_sig_io(
+                &cb.stmts,
+                &mut |sig| {
+                    let idx = sig.0 as usize;
+                    if idx < n_sigs {
+                        counts[idx] = counts[idx].saturating_add(2);
+                    }
+                },
+                &mut |_| {},
+            );
+        }
+
+        let mut entries = Vec::new();
+        for (idx, (&count, rhs_opt)) in counts.iter().zip(whole_rhs.iter()).enumerate() {
+            if count == 1
+                && let Some(rhs) = *rhs_opt
+            {
+                let mut reads = Vec::new();
+                visit_expr_sigs(rhs, |r| reads.push(r));
+                reads.sort_unstable_by_key(|s| s.0);
+                reads.dedup();
+                entries.push(WireDefEntry {
+                    sig: FlatSigId(idx as u32),
+                    rhs,
+                    reads,
+                });
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn filter_safe(
+        &self,
+        flat: &FlatDesign,
+        unshadowed_written_regs: &HashSet<FlatSigId>,
+        available_wires: &HashSet<FlatSigId>,
+        available_outputs: &HashSet<FlatSigId>,
+    ) -> WireDefs<'a> {
+        self.filter_safe_with_port_inputs(
+            flat,
+            unshadowed_written_regs,
+            available_wires,
+            available_outputs,
+            None,
+        )
+    }
+
+    pub fn filter_safe_with_port_inputs(
+        &self,
+        flat: &FlatDesign,
+        unshadowed_written_regs: &HashSet<FlatSigId>,
+        available_wires: &HashSet<FlatSigId>,
+        available_outputs: &HashSet<FlatSigId>,
+        allowed_port_inputs: Option<&HashMap<FlatSigId, String>>,
+    ) -> WireDefs<'a> {
+        let n_sigs = flat.signals.len();
+        let forbidden = sig_mask_from_set(n_sigs, unshadowed_written_regs);
+        let avail_w = sig_mask_from_set(n_sigs, available_wires);
+        let avail_o = sig_mask_from_set(n_sigs, available_outputs);
+        let port_ok = allowed_port_inputs.map(|m| {
+            let mut flags = vec![false; n_sigs];
+            for &s in m.keys() {
+                if let Some(slot) = flags.get_mut(s.0 as usize) {
+                    *slot = true;
+                }
+            }
+            flags
+        });
+
+        let mut defs = WireDefs::with_capacity_and_hasher(self.entries.len(), Default::default());
+        for entry in &self.entries {
+            let safe = entry.reads.iter().all(|&r| {
+                let idx = r.0 as usize;
+                if idx >= n_sigs || forbidden[idx] {
+                    return false;
+                }
+                match flat.signal(r).kind {
+                    SignalKind::Wire => avail_w[idx],
+                    SignalKind::PortOutput => avail_o[idx],
+                    SignalKind::PortInput => port_ok.as_ref().is_none_or(|p| p[idx]),
+                    SignalKind::Reg => true,
+                }
+            });
+            if safe {
+                defs.insert(entry.sig, entry.rhs);
+            }
+        }
+        defs
+    }
+}
 
 /// Builds a map of simple single-whole-assign combinational wires in `flat` whose RHS does not
 /// read any unshadowed register that could be mutated during `seq` execution and only references
 /// wires and output ports that are in scope at the expansion site.
+#[allow(dead_code)]
 pub fn collect_safe_wire_defs<'a>(
     flat: &'a FlatDesign,
     unshadowed_written_regs: &HashSet<FlatSigId>,
     available_wires: &HashSet<FlatSigId>,
     available_outputs: &HashSet<FlatSigId>,
 ) -> WireDefs<'a> {
-    let mut counts: HashMap<FlatSigId, usize> = HashMap::new();
-    let mut defs: HashMap<FlatSigId, &Expr> = HashMap::new();
-    for a in &flat.assigns {
-        let sig = FlatSigId(a.lhs.signal().0);
-        *counts.entry(sig).or_insert(0) += 1;
-        if let LValue::Whole { .. } = a.lhs {
-            defs.insert(sig, &a.rhs);
-        }
-    }
-    for cb in &flat.comb_blocks {
-        let mut ws = HashSet::new();
-        let mut rs = HashSet::new();
-        collect_stmt_sig_io(&cb.stmts, &mut ws, &mut rs);
-        for sig in ws {
-            *counts.entry(sig).or_insert(0) += 2; // mark non-simple
-        }
-    }
-    defs.retain(|sig, rhs| {
-        if counts.get(sig) != Some(&1) {
-            return false;
-        }
-        let mut rs = HashSet::new();
-        crate::analysis::collect_expr_sigs(rhs, &mut rs);
-        rs.iter().all(|r| {
-            !unshadowed_written_regs.contains(r)
-                && match flat.signal(*r).kind {
-                    SignalKind::Wire => available_wires.contains(r),
-                    SignalKind::PortOutput => available_outputs.contains(r),
-                    SignalKind::PortInput | SignalKind::Reg => true,
-                }
-        })
-    });
-    defs
+    WireDefIndex::build(flat).filter_safe(
+        flat,
+        unshadowed_written_regs,
+        available_wires,
+        available_outputs,
+    )
 }
 
 /// Pre-processes a `Vec<Stmt>` by fusing identical sibling `if`s, factoring common `A || B_i`
@@ -2979,6 +3086,131 @@ pub fn collect_action_read_sigs(action: &IndexedAction, out: &mut HashSet<FlatSi
     }
 }
 
+/// Mutable state tracker for sound position-aware `match_indexed_seq_run` wire expansion.
+pub struct SeqMutTracker<'a> {
+    pub mutated_unshadowed: HashSet<FlatSigId>,
+    pub writable_unshadowed: &'a HashSet<FlatSigId>,
+}
+
+impl<'a> SeqMutTracker<'a> {
+    pub fn new(
+        initial_mutated: &HashSet<FlatSigId>,
+        writable_unshadowed: &'a HashSet<FlatSigId>,
+    ) -> Self {
+        Self {
+            mutated_unshadowed: initial_mutated.clone(),
+            writable_unshadowed,
+        }
+    }
+
+    #[inline]
+    pub fn fork(&self) -> Self {
+        Self {
+            mutated_unshadowed: self.mutated_unshadowed.clone(),
+            writable_unshadowed: self.writable_unshadowed,
+        }
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.mutated_unshadowed.extend(other.mutated_unshadowed);
+    }
+
+    #[inline]
+    pub fn record_sig(&mut self, sig: FlatSigId) {
+        if self.writable_unshadowed.contains(&sig) {
+            self.mutated_unshadowed.insert(sig);
+        }
+    }
+
+    pub fn record_action(&mut self, action: &IndexedAction) {
+        if self.writable_unshadowed.is_empty() {
+            return;
+        }
+        let mut ws = HashSet::new();
+        collect_action_written_sigs(action, &mut ws);
+        for w in ws {
+            self.record_sig(w);
+        }
+    }
+
+    pub fn record_stmt(&mut self, stmt: &Stmt) {
+        if self.writable_unshadowed.is_empty() {
+            return;
+        }
+        match stmt {
+            Stmt::Assign { lhs, .. } => self.record_sig(FlatSigId(lhs.signal().0)),
+            Stmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                for s in then_stmts {
+                    self.record_stmt(s);
+                }
+                for s in else_stmts {
+                    self.record_stmt(s);
+                }
+            }
+            Stmt::Case { items, default, .. } => {
+                for it in items {
+                    for s in &it.stmts {
+                        self.record_stmt(s);
+                    }
+                }
+                for s in default {
+                    self.record_stmt(s);
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether expanding `action` at the current sequential statement position is sound given
+/// unshadowed registers already mutated before this position (`mutated_unshadowed`) and
+/// unshadowed registers writable during this block (`writable_unshadowed`).
+pub fn action_safe_at_pos(
+    stmts_slice: &[Stmt],
+    action: &IndexedAction,
+    tracker: &SeqMutTracker<'_>,
+    flat: &FlatDesign,
+) -> bool {
+    if tracker.mutated_unshadowed.is_empty() && tracker.writable_unshadowed.is_empty() {
+        return true;
+    }
+    let mut reads = HashSet::new();
+    collect_action_read_sigs(action, &mut reads);
+    for &r in &reads {
+        if flat.signal(r).kind == SignalKind::Reg && tracker.mutated_unshadowed.contains(&r) {
+            return false;
+        }
+    }
+    if !tracker.writable_unshadowed.is_empty() {
+        let mut writes = HashSet::new();
+        collect_action_written_sigs(action, &mut writes);
+        let has_overlap = writes.iter().any(|w| {
+            tracker.writable_unshadowed.contains(w)
+                && reads.contains(w)
+                && flat.signal(*w).kind == SignalKind::Reg
+        });
+        if has_overlap {
+            let mut raw_ws = HashSet::new();
+            let mut raw_rs = HashSet::new();
+            collect_stmt_sig_io(stmts_slice, &mut raw_ws, &mut raw_rs);
+            for w in writes {
+                if tracker.writable_unshadowed.contains(&w)
+                    && reads.contains(&w)
+                    && flat.signal(w).kind == SignalKind::Reg
+                    && !raw_rs.contains(&w)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_extra_shadows_walk(
     stmts: &[Stmt],
@@ -3008,13 +3240,30 @@ fn collect_extra_shadows_walk(
         ) {
             let mut reads = HashSet::new();
             collect_action_read_sigs(&action, &mut reads);
-            for r in reads {
+            let mut ws = HashSet::new();
+            collect_action_written_sigs(&action, &mut ws);
+            for &r in &reads {
                 if flat.signal(r).kind == SignalKind::Reg && written_so_far.contains(&r) {
                     extra_shadows.insert(r);
                 }
             }
-            let mut ws = HashSet::new();
-            collect_action_written_sigs(&action, &mut ws);
+            let has_overlap = ws.iter().any(|w| {
+                writable_regs.contains(w) && reads.contains(w) && flat.signal(*w).kind == SignalKind::Reg
+            });
+            if has_overlap {
+                let mut raw_ws = HashSet::new();
+                let mut raw_rs = HashSet::new();
+                collect_stmt_sig_io(&stmts[idx..idx + consumed], &mut raw_ws, &mut raw_rs);
+                for &w in &ws {
+                    if writable_regs.contains(&w)
+                        && reads.contains(&w)
+                        && flat.signal(w).kind == SignalKind::Reg
+                        && !raw_rs.contains(&w)
+                    {
+                        extra_shadows.insert(w);
+                    }
+                }
+            }
             for w in ws {
                 if writable_regs.contains(&w) {
                     written_so_far.insert(w);
@@ -3095,9 +3344,10 @@ fn collect_extra_shadows_walk(
     }
 }
 
-/// Identifies registers written earlier in `stmts` that must be shadowed because `match_indexed_seq_run`
-/// expands candidate combinational wires (like ROB's `w_core__deq_*`/`alu_wb_*`/`mem_exec_*`/`div_wb_*`)
-/// reading those registers after they were mutated.
+/// Identifies registers written earlier in `stmts` (or prior groups via `initial_written`)
+/// that must be shadowed because `match_indexed_seq_run` expands candidate combinational wires
+/// (like ROB's `w_core__deq_*`/`alu_wb_*`/`mem_exec_*`/`div_wb_*`) reading those registers
+/// after they were mutated.
 pub fn collect_indexed_action_extra_shadows(
     stmts: &[Stmt],
     candidate_wire_defs: &WireDefs<'_>,
@@ -3105,8 +3355,9 @@ pub fn collect_indexed_action_extra_shadows(
     flat: &FlatDesign,
     in_scope_wires: &HashSet<FlatSigId>,
     writable_regs: &HashSet<FlatSigId>,
+    initial_written: &HashSet<FlatSigId>,
 ) -> HashSet<FlatSigId> {
-    let mut written_so_far = HashSet::new();
+    let mut written_so_far = initial_written.clone();
     let mut extra_shadows = HashSet::new();
     collect_extra_shadows_walk(
         stmts,
@@ -3129,30 +3380,59 @@ pub fn collect_seq_emitted_reads(
     guaranteed_onehot: &HashSet<FlatSigId>,
     flat: &FlatDesign,
     in_scope_wires: &HashSet<FlatSigId>,
+    tracker: &mut SeqMutTracker<'_>,
+    out: &mut HashSet<FlatSigId>,
+) {
+    collect_seq_emitted_reads_filtered(
+        stmts,
+        wire_defs,
+        guaranteed_onehot,
+        flat,
+        in_scope_wires,
+        tracker,
+        &|_| true,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn collect_seq_emitted_reads_filtered(
+    stmts: &[Stmt],
+    wire_defs: &WireDefs<'_>,
+    guaranteed_onehot: &HashSet<FlatSigId>,
+    flat: &FlatDesign,
+    in_scope_wires: &HashSet<FlatSigId>,
+    tracker: &mut SeqMutTracker<'_>,
+    can_emit: &dyn Fn(&IndexedAction) -> bool,
     out: &mut HashSet<FlatSigId>,
 ) {
     let mut idx = 0usize;
     while idx < stmts.len() {
-        if let Some((consumed, _, _, _, _, _, idx_expr, rhs_expr)) =
+        if let Some((consumed, sig, _, _, _, _, idx_expr, rhs_expr)) =
             match_decoded_slice_writes(&stmts[idx..])
         {
             collect_expr_sigs(idx_expr, out);
             collect_expr_sigs(rhs_expr, out);
+            tracker.record_sig(sig);
             idx += consumed;
             continue;
         }
         if let Some((consumed, action)) =
             match_indexed_seq_run(&stmts[idx..], wire_defs, guaranteed_onehot, flat, in_scope_wires)
+            && action_safe_at_pos(&stmts[idx..idx + consumed], &action, tracker, flat)
+            && can_emit(&action)
         {
             collect_action_read_sigs(&action, out);
+            tracker.record_action(&action);
             idx += consumed;
             continue;
         }
         let stmt = &stmts[idx];
         idx += 1;
         match stmt {
-            Stmt::Assign { rhs, .. } => {
+            Stmt::Assign { lhs, rhs } => {
                 collect_expr_sigs(rhs, out);
+                tracker.record_sig(FlatSigId(lhs.signal().0));
             }
             Stmt::If {
                 cond,
@@ -3160,22 +3440,30 @@ pub fn collect_seq_emitted_reads(
                 else_stmts,
             } => {
                 collect_expr_sigs(cond, out);
-                collect_seq_emitted_reads(
+                let mut then_tr = tracker.fork();
+                collect_seq_emitted_reads_filtered(
                     then_stmts,
                     wire_defs,
                     guaranteed_onehot,
                     flat,
                     in_scope_wires,
+                    &mut then_tr,
+                    can_emit,
                     out,
                 );
-                collect_seq_emitted_reads(
+                let mut else_tr = tracker.fork();
+                collect_seq_emitted_reads_filtered(
                     else_stmts,
                     wire_defs,
                     guaranteed_onehot,
                     flat,
                     in_scope_wires,
+                    &mut else_tr,
+                    can_emit,
                     out,
                 );
+                tracker.mutated_unshadowed = then_tr.mutated_unshadowed;
+                tracker.merge(else_tr);
             }
             Stmt::Case {
                 scrutinee,
@@ -3184,24 +3472,35 @@ pub fn collect_seq_emitted_reads(
                 ..
             } => {
                 collect_expr_sigs(scrutinee, out);
+                let entry_tr = tracker.fork();
+                let mut merged = entry_tr.mutated_unshadowed.clone();
                 for item in items {
-                    collect_seq_emitted_reads(
+                    let mut arm_tr = entry_tr.fork();
+                    collect_seq_emitted_reads_filtered(
                         &item.stmts,
                         wire_defs,
                         guaranteed_onehot,
                         flat,
                         in_scope_wires,
+                        &mut arm_tr,
+                        can_emit,
                         out,
                     );
+                    merged.extend(arm_tr.mutated_unshadowed);
                 }
-                collect_seq_emitted_reads(
+                let mut def_tr = entry_tr.fork();
+                collect_seq_emitted_reads_filtered(
                     default,
                     wire_defs,
                     guaranteed_onehot,
                     flat,
                     in_scope_wires,
+                    &mut def_tr,
+                    can_emit,
                     out,
                 );
+                merged.extend(def_tr.mutated_unshadowed);
+                tracker.mutated_unshadowed = merged;
             }
         }
     }
@@ -3305,7 +3604,7 @@ mod tests {
         let idx2 = FlatSigId(3);
         let busy = FlatSigId(4);
         let valid = FlatSigId(5);
-        let wire_defs: WireDefs<'_> = HashMap::new();
+        let wire_defs: WireDefs<'_> = WireDefs::default();
         let onehot = HashSet::new();
 
         // 1. ((a[i] || b[i]) && (idx == i)) for i in 0..4
@@ -3412,7 +3711,7 @@ mod tests {
             make_sig(8, "alloc", SignalKind::Reg, 4),
             make_sig(9, "enq", SignalKind::PortInput, 1),
         ]);
-        let wire_defs: WireDefs<'_> = HashMap::new();
+        let wire_defs: WireDefs<'_> = WireDefs::default();
         let onehot = HashSet::new();
         let in_scope = HashSet::new();
 
@@ -3871,7 +4170,7 @@ mod tests {
                 ),
             })
             .collect();
-        let wire_defs: WireDefs<'_> = HashMap::new();
+        let wire_defs: WireDefs<'_> = WireDefs::default();
         let matched = match_onehot_bit_assign_run(&stmts, &wire_defs, &flat);
         assert!(matches!(
             matched,

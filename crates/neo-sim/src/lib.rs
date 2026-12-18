@@ -10,6 +10,7 @@ pub(crate) mod array_opt;
 pub(crate) mod comb_opt;
 mod delay;
 pub mod emit;
+pub(crate) mod fast_hash;
 pub mod flatten;
 pub mod gpu;
 pub mod interactive;

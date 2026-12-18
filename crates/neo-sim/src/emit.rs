@@ -11,6 +11,7 @@ use crate::SimError;
 use crate::analysis::{
     AnalyzedDesign, BatchStrategy, ClockDomainAnalysis, CombNode, IslandResetPolicy,
     PipelineIsland, collect_expr_sigs, collect_seq_shadow_needs, collect_stmt_sig_io,
+    visit_expr_sigs,
 };
 use crate::array_opt::{UnpackedArrayInfo, find_unpacked_array_regs};
 use crate::comb_opt::{
@@ -21,15 +22,17 @@ use crate::comb_opt::{
 };
 use crate::flatten::{FlatClock, FlatDesign, FlatMemory, FlatPort, FlatSigId};
 use crate::patterns::{
-    PriorityKind, find_guaranteed_onehot_signals, match_decoded_slice_writes,
+    CombSliceMuxUpdate, PriorityKind, find_guaranteed_onehot_signals, match_bitreverse,
+    match_comb_slice_mux_update, match_decoded_slice_writes, match_highest_one,
     match_priority_encode, match_select_onehot, match_strided_select,
 };
 use crate::seq_opt::{
     IndexedAction, IndexedExpr, IndexedGuard, IndexedStmt, MultiPortOneHotMatrix, OrMaskTerm,
-    WireDefs, collect_action_written_sigs, collect_bitor_cond_leaves_with_wires,
-    collect_indexed_action_extra_shadows, collect_indexed_expr_sigs, collect_safe_wire_defs,
-    collect_seq_emitted_reads, match_indexed_seq_run, match_multiport_onehot_matrix,
-    optimize_seq_stmts, parse_indexed_expr, parse_indexed_guard, parse_or_mask_terms,
+    SeqMutTracker, WireDefIndex, WireDefs, action_safe_at_pos, collect_action_written_sigs,
+    collect_bitor_cond_leaves_with_wires, collect_indexed_action_extra_shadows,
+    collect_indexed_expr_sigs, collect_seq_emitted_reads, collect_seq_emitted_reads_filtered,
+    match_indexed_seq_run, match_multiport_onehot_matrix, optimize_seq_stmts, parse_indexed_expr,
+    parse_indexed_guard, parse_or_mask_terms,
 };
 use crate::gpu::{self, GpuSimOptions, WarpTileLayout};
 use crate::mt::{self, ClockIndependenceInfo};
@@ -284,7 +287,8 @@ pub(crate) struct GatedGroupPlan {
     pub(crate) internal_shadows: Vec<FlatSigId>,
     pub(crate) ext_params: Vec<FlatSigId>,
     pub(crate) wire_defs_sigs: HashSet<FlatSigId>,
-    pub(crate) unshadowed_regs: HashSet<FlatSigId>,
+    pub(crate) writable_unshadowed: HashSet<FlatSigId>,
+    pub(crate) initial_mutated: HashSet<FlatSigId>,
 }
 
 impl GatedGroupPlan {
@@ -306,6 +310,8 @@ pub(crate) struct DomainSteadyPlan {
     pub(crate) base_seq_stmts: Vec<Stmt>,
     pub(crate) cross_shadows: Vec<FlatSigId>,
     pub(crate) base_shadows: Vec<FlatSigId>,
+    pub(crate) base_writable_unshadowed: HashSet<FlatSigId>,
+    pub(crate) base_initial_mutated: HashSet<FlatSigId>,
     /// Intersection of `step_<clk>()` runtime guards per cached `c_*` state wire, filtered to
     /// scalars/wires valid inside `eval_state_comb()`.
     pub(crate) cached_wire_guards: HashMap<FlatSigId, HashSet<FlatSigId>>,
@@ -353,6 +359,8 @@ pub(crate) struct EmitShared<'a> {
     gpu: Option<GpuContext<'a>>,
     /// Input port signals that act as clock domain reset pins (remain fields on `<Class>`).
     pub(crate) reset_port_sigs: HashSet<FlatSigId>,
+    /// Precomputed single-writer whole-assign wire definitions for fast O(N) filtering.
+    pub(crate) wire_def_index: WireDefIndex<'a>,
 }
 
 pub(crate) struct CppEmitter<'a> {
@@ -551,6 +559,7 @@ impl<'a> EmitShared<'a> {
         } else {
             find_unpacked_array_regs(flat, analyzed)
         };
+        let wire_def_index = WireDefIndex::build(flat);
         Self {
             flat,
             analyzed,
@@ -572,6 +581,7 @@ impl<'a> EmitShared<'a> {
             unpacked_arrays,
             gpu,
             reset_port_sigs,
+            wire_def_index,
         }
     }
 }
@@ -2010,12 +2020,15 @@ impl<'a> CppEmitter<'a> {
                 _reset_assert_plan,
             ) = self.prepare_domain_step_plan(dom, true);
             let mut reset_seq_reads = HashSet::new();
+            let empty_regs = HashSet::new();
+            let mut reset_tracker = SeqMutTracker::new(&empty_regs, &empty_regs);
             collect_seq_emitted_reads(
                 &opt_unrst,
                 &wire_defs,
                 &self.guaranteed_onehot,
                 self.flat,
                 &avail_w,
+                &mut reset_tracker,
                 &mut reset_seq_reads,
             );
             let reset_wire_closure = self.collect_wire_def_closure(&reset_seq_reads, &wire_defs);
@@ -2043,6 +2056,7 @@ impl<'a> CppEmitter<'a> {
         enum EvalItem {
             Node(CombNode),
             Loop(usize),
+            SliceMux(usize),
         }
 
         let nodes = self.analyzed.state_output_comb_nodes.clone();
@@ -2111,7 +2125,7 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let empty_wire_defs: WireDefs<'_> = HashMap::new();
+        let empty_wire_defs: WireDefs<'_> = WireDefs::default();
         let empty_set: HashSet<FlatSigId> = HashSet::new();
         let non_scalar_regs: HashSet<FlatSigId> = self.unpacked_arrays.keys().copied().collect();
         let guard_plan = plan_pre_seq_guards(
@@ -2124,6 +2138,8 @@ impl<'a> CppEmitter<'a> {
             &empty_set,
             &empty_set,
             &non_scalar_regs,
+            &empty_set,
+            &empty_set,
             self.flat,
         );
 
@@ -2187,7 +2203,7 @@ impl<'a> CppEmitter<'a> {
             .iter()
             .filter_map(|it| match *it {
                 EvalItem::Node(n) => Some(n),
-                EvalItem::Loop(_) => None,
+                EvalItem::Loop(_) | EvalItem::SliceMux(_) => None,
             })
             .collect();
         let mut case_ext_uses = external_live.clone();
@@ -2203,14 +2219,14 @@ impl<'a> CppEmitter<'a> {
         let case_sinks =
             find_case_sinks(&scheduled_nodes, &case_ext_uses, &empty_skip, self.flat);
 
-        let visible_items: Vec<EvalItem> = scheduled_items
+        let raw_visible_items: Vec<EvalItem> = scheduled_items
             .into_iter()
             .filter(|it| match *it {
                 EvalItem::Node(n) => !case_sinks.sunk_nodes.contains(&n),
-                EvalItem::Loop(_) => true,
+                EvalItem::Loop(_) | EvalItem::SliceMux(_) => true,
             })
             .collect();
-        let guards_per_pos: Vec<&[FlatSigId]> = visible_items
+        let raw_guards_per_pos: Vec<&[FlatSigId]> = raw_visible_items
             .iter()
             .map(|it| match *it {
                 EvalItem::Node(n) => guard_plan
@@ -2218,10 +2234,26 @@ impl<'a> CppEmitter<'a> {
                     .get(&n)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
-                EvalItem::Loop(_) => &[],
+                EvalItem::Loop(_) | EvalItem::SliceMux(_) => &[],
             })
             .collect();
         let case_children = build_case_children(&case_sinks);
+        let (visible_items, guards_per_pos, slice_mux_updates) = if self.is_gpu() {
+            (raw_visible_items, raw_guards_per_pos, Vec::new())
+        } else {
+            collapse_comb_slice_mux_items(
+                raw_visible_items,
+                raw_guards_per_pos,
+                |it| match it {
+                    EvalItem::Node(n) => Some(n),
+                    _ => None,
+                },
+                EvalItem::SliceMux,
+                &case_children,
+                self.flat,
+                &self.unpacked_arrays,
+            )
+        };
 
         let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
         let mut all_written_sigs: Vec<FlatSigId> = Vec::new();
@@ -2249,6 +2281,16 @@ impl<'a> CppEmitter<'a> {
                         all_written_sigs.push(t.dst_sig);
                     }
                 }
+                EvalItem::SliceMux(si) => {
+                    collect_slice_mux_positions(
+                        &slice_mux_updates[si],
+                        pos,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &mut sig_positions,
+                        &mut all_written_sigs,
+                    );
+                }
             }
         }
         all_written_sigs.sort();
@@ -2262,7 +2304,7 @@ impl<'a> CppEmitter<'a> {
 
         let mut alias_nodes: HashSet<CombNode> = HashSet::new();
         let mut alias_exprs: HashMap<FlatSigId, String> = HashMap::new();
-        if self.is_gpu() {
+        if self.is_gpu() || !self.options.enable_trace {
             let depth0_set: HashSet<FlatSigId> = all_written_sigs
                 .iter()
                 .copied()
@@ -2280,16 +2322,22 @@ impl<'a> CppEmitter<'a> {
                 .iter()
                 .map(|it| match *it {
                     EvalItem::Node(n) => Some(n),
-                    EvalItem::Loop(_) => None,
+                    EvalItem::Loop(_) | EvalItem::SliceMux(_) => None,
                 })
                 .collect();
             let mut extra_writes: HashMap<usize, Vec<FlatSigId>> = HashMap::new();
             for (pos, &it) in visible_items.iter().enumerate() {
-                if let EvalItem::Loop(li) = it {
-                    extra_writes.insert(
-                        pos,
-                        sparse_loops[li].targets.iter().map(|t| t.dst_sig).collect(),
-                    );
+                match it {
+                    EvalItem::Loop(li) => {
+                        extra_writes.insert(
+                            pos,
+                            sparse_loops[li].targets.iter().map(|t| t.dst_sig).collect(),
+                        );
+                    }
+                    EvalItem::SliceMux(si) => {
+                        extra_writes.insert(pos, vec![slice_mux_updates[si].dst_sig]);
+                    }
+                    EvalItem::Node(_) => {}
                 }
             }
             let empty_overrides = HashMap::new();
@@ -2304,6 +2352,7 @@ impl<'a> CppEmitter<'a> {
                 as_locals,
                 &empty_overrides,
                 false,
+                self.is_gpu(),
             );
             alias_nodes = alias_plan.alias_nodes;
             alias_exprs = alias_plan.alias_exprs;
@@ -2385,10 +2434,8 @@ impl<'a> CppEmitter<'a> {
                         .entry((open_pos, depth))
                         .or_default()
                         .push(sig);
-                } else if self.is_gpu() {
-                    gpu_depth0_wires.push(sig);
                 } else {
-                    self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
+                    gpu_depth0_wires.push(sig);
                 }
             }
         }
@@ -2396,22 +2443,18 @@ impl<'a> CppEmitter<'a> {
             local_wires.insert(dst, ex);
         }
 
-        let deferred_plan = if self.is_gpu() {
-            self.plan_gpu_deferred_depth0(
-                &sig_positions,
-                &guards_per_pos,
-                &gpu_depth0_wires,
-                |pos| match visible_items[pos] {
-                    EvalItem::Node(n) => Some(n),
-                    EvalItem::Loop(_) => None,
-                },
-                &case_children,
-                &alias_nodes,
-                &dst_map,
-            )
-        } else {
-            GpuDeferredDeclPlan::default()
-        };
+        let deferred_plan = self.plan_gpu_deferred_depth0(
+            &sig_positions,
+            &guards_per_pos,
+            &gpu_depth0_wires,
+            |pos| match visible_items[pos] {
+                EvalItem::Node(n) => Some(n),
+                EvalItem::Loop(_) | EvalItem::SliceMux(_) => None,
+            },
+            &case_children,
+            &alias_nodes,
+            &dst_map,
+        );
         let open_inner_scope = self.is_gpu()
             && as_locals
             && (!deferred_plan.top_decls.is_empty()
@@ -2487,6 +2530,9 @@ impl<'a> CppEmitter<'a> {
                 }
                 EvalItem::Loop(li) => {
                     self.emit_sparse_comb_loop(&sparse_loops[li], &scope, &dst_map)?;
+                }
+                EvalItem::SliceMux(si) => {
+                    self.emit_comb_slice_mux_update(&slice_mux_updates[si], &scope, &dst_map)?;
                 }
             }
         }
@@ -3719,7 +3765,7 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let assert_wire_defs = collect_safe_wire_defs(
+        let assert_wire_defs = self.wire_def_index.filter_safe(
             self.flat,
             &HashSet::new(),
             available_wires,
@@ -3828,67 +3874,59 @@ impl<'a> CppEmitter<'a> {
                         ok = false;
                         break;
                     }
-                    match outer_if {
+                    let (skip_opt, inner_stmt) = match outer_if {
                         Stmt::If {
                             cond: skip_c,
                             then_stmts,
                             else_stmts,
                         } if then_stmts.is_empty() && else_stmts.len() == 1 => {
-                            let Stmt::If {
-                                cond: enq_c,
-                                then_stmts: inner_then,
-                                else_stmts: inner_else,
-                            } = &else_stmts[0]
-                            else {
-                                ok = false;
-                                break;
-                            };
-                            if !inner_else.is_empty() || inner_then.len() != 1 {
-                                ok = false;
-                                break;
-                            }
-                            let Stmt::Assign {
-                                lhs: LValue::Whole { signal, .. },
-                                rhs: body_e,
-                            } = &inner_then[0]
-                            else {
-                                ok = false;
-                                break;
-                            };
-                            if FlatSigId(signal.0) != c.predicate {
-                                ok = false;
-                                break;
-                            }
-                            skip_conds.push(Some(skip_c));
-                            enq_conds.push(enq_c);
-                            body_exprs.push(body_e);
+                            (Some(skip_c), &else_stmts[0])
                         }
                         Stmt::If {
-                            cond: enq_c,
-                            then_stmts: inner_then,
-                            else_stmts: inner_else,
-                        } if inner_else.is_empty() && inner_then.len() == 1 => {
-                            let Stmt::Assign {
-                                lhs: LValue::Whole { signal, .. },
-                                rhs: body_e,
-                            } = &inner_then[0]
-                            else {
-                                ok = false;
-                                break;
-                            };
-                            if FlatSigId(signal.0) != c.predicate {
-                                ok = false;
-                                break;
-                            }
-                            skip_conds.push(None);
-                            enq_conds.push(enq_c);
-                            body_exprs.push(body_e);
+                            cond:
+                                Expr::Unary {
+                                    op: UnaryOp::LogNot | UnaryOp::BitNot,
+                                    operand: skip_c,
+                                    width: 1,
+                                },
+                            then_stmts,
+                            else_stmts,
+                        } if else_stmts.is_empty()
+                            && then_stmts.len() == 1
+                            && matches!(&then_stmts[0], Stmt::If { .. }) =>
+                        {
+                            (Some(skip_c.as_ref()), &then_stmts[0])
                         }
-                        _ => {
-                            ok = false;
-                            break;
-                        }
+                        other => (None, other),
+                    };
+                    let Stmt::If {
+                        cond: enq_c,
+                        then_stmts: inner_then,
+                        else_stmts: inner_else,
+                    } = inner_stmt
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !inner_else.is_empty() || inner_then.len() != 1 {
+                        ok = false;
+                        break;
                     }
+                    let Stmt::Assign {
+                        lhs: LValue::Whole { signal, .. },
+                        rhs: body_e,
+                    } = &inner_then[0]
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if FlatSigId(signal.0) != c.predicate {
+                        ok = false;
+                        break;
+                    }
+                    skip_conds.push(skip_opt);
+                    enq_conds.push(enq_c);
+                    body_exprs.push(body_e);
                 }
                 if ok
                     && let Some(IndexedGuard::SingleIndex {
@@ -4632,43 +4670,83 @@ impl<'a> CppEmitter<'a> {
         dst_map: &mut HashMap<FlatSigId, String>,
         out_local_wires: &mut HashMap<FlatSigId, String>,
     ) -> Result<(), SimError> {
+        #[derive(Copy, Clone)]
+        enum ClusterItem {
+            Node(CombNode),
+            SliceMux(usize),
+        }
+
         let empty_skip = HashSet::new();
         let scheduled = schedule_comb_nodes_by_guard(nodes, node_guards, &empty_skip, self.flat);
         let case_sinks = find_case_sinks(&scheduled, external_uses, &empty_skip, self.flat);
-        let visible_nodes: Vec<CombNode> = scheduled
+        let raw_visible_nodes: Vec<ClusterItem> = scheduled
             .into_iter()
             .filter(|n| !case_sinks.sunk_nodes.contains(n))
+            .map(ClusterItem::Node)
             .collect();
 
-        let guards_per_pos: Vec<&[FlatSigId]> = visible_nodes
+        let raw_guards_per_pos: Vec<&[FlatSigId]> = raw_visible_nodes
             .iter()
-            .map(|n| node_guards.get(n).map(Vec::as_slice).unwrap_or(&[]))
+            .map(|it| match *it {
+                ClusterItem::Node(n) => node_guards.get(&n).map(Vec::as_slice).unwrap_or(&[]),
+                ClusterItem::SliceMux(_) => &[],
+            })
             .collect();
 
         let case_children = build_case_children(&case_sinks);
-        let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
-        let mut all_written_wires: Vec<FlatSigId> = Vec::new();
-        for (pos, &cnode) in visible_nodes.iter().enumerate() {
-            collect_case_subtree_positions(
-                cnode,
-                pos,
+        let (visible_items, guards_per_pos, slice_mux_updates) = if self.is_gpu() {
+            (raw_visible_nodes, raw_guards_per_pos, Vec::new())
+        } else {
+            collapse_comb_slice_mux_items(
+                raw_visible_nodes,
+                raw_guards_per_pos,
+                |it| match it {
+                    ClusterItem::Node(n) => Some(n),
+                    ClusterItem::SliceMux(_) => None,
+                },
+                ClusterItem::SliceMux,
                 &case_children,
                 self.flat,
-                dst_map,
-                base_overrides,
-                &mut sig_positions,
-                &mut all_written_wires,
-            );
+                &self.unpacked_arrays,
+            )
+        };
+        let mut sig_positions: HashMap<FlatSigId, Vec<usize>> = HashMap::new();
+        let mut all_written_wires: Vec<FlatSigId> = Vec::new();
+        for (pos, &it) in visible_items.iter().enumerate() {
+            match it {
+                ClusterItem::Node(cnode) => {
+                    collect_case_subtree_positions(
+                        cnode,
+                        pos,
+                        &case_children,
+                        self.flat,
+                        dst_map,
+                        base_overrides,
+                        &mut sig_positions,
+                        &mut all_written_wires,
+                    );
+                }
+                ClusterItem::SliceMux(si) => {
+                    collect_slice_mux_positions(
+                        &slice_mux_updates[si],
+                        pos,
+                        dst_map,
+                        base_overrides,
+                        &mut sig_positions,
+                        &mut all_written_wires,
+                    );
+                }
+            }
         }
         all_written_wires.sort();
         all_written_wires.dedup();
         all_written_wires.retain(|s| self.flat.signal(*s).width > 0 && !dst_map.contains_key(s));
 
-        // On GPU, elide redundant whole-wire copies on wide (>64-bit) single-writer wires.
+        // Elide redundant whole-wire copies on single-writer wires (wide-only on GPU; all widths on untraced CPU).
         let mut alias_nodes: HashSet<CombNode> = HashSet::new();
         let mut alias_exprs: HashMap<FlatSigId, String> = HashMap::new();
         let mut alias_src_sig: HashMap<FlatSigId, FlatSigId> = HashMap::new();
-        if self.is_gpu() {
+        if self.is_gpu() || !self.options.enable_trace {
             let depth0_set: HashSet<FlatSigId> = all_written_wires
                 .iter()
                 .copied()
@@ -4680,10 +4758,20 @@ impl<'a> CppEmitter<'a> {
                         || compute_span_lcp(sig_positions.get(&sig), &guards_per_pos).is_none()
                 })
                 .collect();
-            let item_nodes: Vec<Option<CombNode>> =
-                visible_nodes.iter().copied().map(Some).collect();
+            let item_nodes: Vec<Option<CombNode>> = visible_items
+                .iter()
+                .map(|it| match *it {
+                    ClusterItem::Node(n) => Some(n),
+                    ClusterItem::SliceMux(_) => None,
+                })
+                .collect();
             let excluded: HashSet<FlatSigId> = dst_map.keys().copied().collect();
-            let extra_writes = HashMap::new();
+            let mut extra_writes: HashMap<usize, Vec<FlatSigId>> = HashMap::new();
+            for (pos, &it) in visible_items.iter().enumerate() {
+                if let ClusterItem::SliceMux(si) = it {
+                    extra_writes.insert(pos, vec![slice_mux_updates[si].dst_sig]);
+                }
+            }
             let alias_plan = self.plan_gpu_wide_wire_aliases(
                 &item_nodes,
                 &extra_writes,
@@ -4695,6 +4783,7 @@ impl<'a> CppEmitter<'a> {
                 false,
                 base_overrides,
                 true,
+                self.is_gpu(),
             );
             alias_nodes = alias_plan.alias_nodes;
             alias_exprs = alias_plan.alias_exprs;
@@ -4713,11 +4802,9 @@ impl<'a> CppEmitter<'a> {
                     || self.flat.signal(sig).kind == SignalKind::PortOutput
             })
             .collect();
-        if self.is_gpu() {
-            for (&dst, &root_w) in &alias_src_sig {
-                if external_uses.contains(&dst) {
-                    outer_set.insert(root_w);
-                }
+        for (&dst, &root_w) in &alias_src_sig {
+            if external_uses.contains(&dst) {
+                outer_set.insert(root_w);
             }
         }
         let mut outer_decls: Vec<FlatSigId> = Vec::new();
@@ -4729,7 +4816,11 @@ impl<'a> CppEmitter<'a> {
             dst_map.insert(sig, vname);
 
             if outer_set.contains(&sig) {
-                outer_decls.push(sig);
+                if self.is_gpu() {
+                    outer_decls.push(sig);
+                } else {
+                    inner_depth0_wires.push(sig);
+                }
                 continue;
             }
             if let Some(span_lcp) = compute_span_lcp(sig_positions.get(&sig), &guards_per_pos) {
@@ -4740,10 +4831,8 @@ impl<'a> CppEmitter<'a> {
                     .entry((open_pos, depth))
                     .or_default()
                     .push(sig);
-            } else if self.is_gpu() {
-                inner_depth0_wires.push(sig);
             } else {
-                outer_decls.push(sig);
+                inner_depth0_wires.push(sig);
             }
         }
         for (dst, ex) in alias_exprs {
@@ -4756,19 +4845,18 @@ impl<'a> CppEmitter<'a> {
             self.line(&format!("{} {vname} = {{}};", cpp_type(fs.width)));
         }
 
-        let deferred_plan = if self.is_gpu() {
-            self.plan_gpu_deferred_depth0(
-                &sig_positions,
-                &guards_per_pos,
-                &inner_depth0_wires,
-                |pos| Some(visible_nodes[pos]),
-                &case_children,
-                &alias_nodes,
-                dst_map,
-            )
-        } else {
-            GpuDeferredDeclPlan::default()
-        };
+        let deferred_plan = self.plan_gpu_deferred_depth0(
+            &sig_positions,
+            &guards_per_pos,
+            &inner_depth0_wires,
+            |pos| match visible_items[pos] {
+                ClusterItem::Node(n) => Some(n),
+                ClusterItem::SliceMux(_) => None,
+            },
+            &case_children,
+            &alias_nodes,
+            dst_map,
+        );
         let open_inner_scope = self.is_gpu()
             && (!deferred_plan.top_decls.is_empty()
                 || !deferred_plan.deferred_decls.is_empty()
@@ -4794,7 +4882,7 @@ impl<'a> CppEmitter<'a> {
             ring_elem_overrides: &empty_ring,
         };
         let mut active_guards: Vec<FlatSigId> = Vec::new();
-        for (pos, &cnode) in visible_nodes.iter().enumerate() {
+        for (pos, &it) in visible_items.iter().enumerate() {
             let desired_guards = guards_per_pos[pos];
             let mut ran_d0 = false;
             self.transition_guard_stack(
@@ -4825,17 +4913,24 @@ impl<'a> CppEmitter<'a> {
                 ran_d0 || !deferred_plan.deferred_decls.contains_key(&pos),
                 "deferred depth-0 decl reached inside active guard at pos {pos}"
             );
-            if alias_nodes.contains(&cnode) {
-                continue;
-            }
             let scope = ReadScope::Member {
                 overrides: &read_overrides,
                 ring_elem_overrides: &empty_ring,
             };
-            if let Some(&sig) = deferred_plan.inline_init_pos.get(&pos) {
-                self.emit_inline_gpu_whole_assign(sig, cnode, &scope, dst_map)?;
-            } else {
-                self.emit_comb_node_with_sinks(cnode, &scope, dst_map, &case_sinks)?;
+            match it {
+                ClusterItem::Node(cnode) => {
+                    if alias_nodes.contains(&cnode) {
+                        continue;
+                    }
+                    if let Some(&sig) = deferred_plan.inline_init_pos.get(&pos) {
+                        self.emit_inline_gpu_whole_assign(sig, cnode, &scope, dst_map)?;
+                    } else {
+                        self.emit_comb_node_with_sinks(cnode, &scope, dst_map, &case_sinks)?;
+                    }
+                }
+                ClusterItem::SliceMux(si) => {
+                    self.emit_comb_slice_mux_update(&slice_mux_updates[si], &scope, dst_map)?;
+                }
             }
         }
         self.close_guard_stack(&mut active_guards);
@@ -4891,7 +4986,7 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let candidate_wire_defs = collect_safe_wire_defs(
+        let candidate_wire_defs = self.wire_def_index.filter_safe(
             self.flat,
             &HashSet::new(),
             &available_wires,
@@ -4928,6 +5023,7 @@ impl<'a> CppEmitter<'a> {
             shadow_stateful_set.clone()
         };
 
+        let empty_init = HashSet::new();
         let extra_global_shadows = collect_indexed_action_extra_shadows(
             &combined_seq,
             &candidate_wire_defs,
@@ -4935,6 +5031,7 @@ impl<'a> CppEmitter<'a> {
             self.flat,
             &available_wires,
             &shadow_stateful_set,
+            &empty_init,
         );
         let mut global_shadow_set: HashSet<FlatSigId> = subset
             .map_or(&dom.needs_shadow_regs, |s| &s.part.private_shadows)
@@ -4947,12 +5044,6 @@ impl<'a> CppEmitter<'a> {
             .copied()
             .filter(|r| !global_shadow_set.contains(r))
             .collect();
-        let initial_wire_defs = collect_safe_wire_defs(
-            self.flat,
-            &unshadowed_global,
-            &available_wires,
-            &available_outputs,
-        );
 
         let assert_set = subset.map(|s| &s.assert_set);
         let mem_set = subset.map(|s| &s.mem_set);
@@ -4979,13 +5070,15 @@ impl<'a> CppEmitter<'a> {
         let guard_plan = plan_pre_seq_guards(
             &pre_nodes_all,
             &combined_seq,
-            &initial_wire_defs,
+            &candidate_wire_defs,
             &self.guaranteed_onehot,
             &unconditional_reads,
             &extra_guarded_reads,
             &self.cached_state_wire_set,
             &self.cached_state_output_set,
             &non_scalar_regs,
+            &empty_init,
+            &unshadowed_global,
             self.flat,
         );
 
@@ -5141,6 +5234,15 @@ impl<'a> CppEmitter<'a> {
 
         if roots.is_empty() {
             let mut shadow_set = global_shadow_set.clone();
+            shadow_set.extend(collect_indexed_action_extra_shadows(
+                &combined_seq,
+                &candidate_wire_defs,
+                &self.guaranteed_onehot,
+                self.flat,
+                &available_wires,
+                &shadow_stateful_set,
+                &empty_init,
+            ));
             collect_seq_shadow_needs(
                 &combined_seq,
                 &mut HashMap::new(),
@@ -5148,6 +5250,11 @@ impl<'a> CppEmitter<'a> {
                 self.flat,
                 &shadow_stateful_set,
             );
+            let base_writable_unshadowed: HashSet<FlatSigId> = shadow_stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| !shadow_set.contains(r))
+                .collect();
             let mut base_shadows: Vec<FlatSigId> = shadow_stateful_regs
                 .iter()
                 .copied()
@@ -5179,6 +5286,8 @@ impl<'a> CppEmitter<'a> {
                 base_seq_stmts: combined_seq,
                 cross_shadows: Vec::new(),
                 base_shadows,
+                base_initial_mutated: HashSet::new(),
+                base_writable_unshadowed,
                 cached_wire_guards,
             };
         }
@@ -5390,6 +5499,7 @@ impl<'a> CppEmitter<'a> {
                     }
                 }
                 let mut seg_reads = HashSet::new();
+                let mut seg_tracker = SeqMutTracker::new(&empty_init, &unshadowed_global);
                 let mut s_idx = 0usize;
                 while s_idx < combined_seq.len() {
                     let owner = seq_owner[s_idx];
@@ -5400,10 +5510,11 @@ impl<'a> CppEmitter<'a> {
                     seg_reads.clear();
                     collect_seq_emitted_reads(
                         &combined_seq[s_idx..s_end],
-                        &initial_wire_defs,
+                        &candidate_wire_defs,
                         &self.guaranteed_onehot,
                         self.flat,
                         &available_wires,
+                        &mut seg_tracker,
                         &mut seg_reads,
                     );
                     for &s in &seg_reads {
@@ -5504,12 +5615,15 @@ impl<'a> CppEmitter<'a> {
                     collect_stmt_sig_io(&combined_seq[s_idx..s_end], &mut ws, &mut rs);
                     ws.retain(|s| shadow_stateful_set.contains(s));
                     g_writes[gi].extend(ws);
+                    let empty_w = HashSet::new();
+                    let mut g_tracker = SeqMutTracker::new(&empty_init, &empty_w);
                     collect_seq_emitted_reads(
                         &combined_seq[s_idx..s_end],
-                        &initial_wire_defs,
+                        &candidate_wire_defs,
                         &self.guaranteed_onehot,
                         self.flat,
                         &available_wires,
+                        &mut g_tracker,
                         &mut g_reads[gi],
                     );
                 }
@@ -5607,6 +5721,16 @@ impl<'a> CppEmitter<'a> {
                     }
                 }
             }
+            let all_g_writes_cur: HashSet<FlatSigId> = ordered_idxs
+                .iter()
+                .flat_map(|&gk| g_writes[gk].iter().copied())
+                .collect();
+            let preview_writable: HashSet<FlatSigId> = shadow_stateful_set
+                .iter()
+                .copied()
+                .filter(|r| !global_shadow_set.contains(r) && !all_g_writes_cur.contains(r))
+                .collect();
+            let mut preview_tracker = SeqMutTracker::new(&empty_init, &preview_writable);
             let mut b_idx = 0usize;
             while b_idx < combined_seq.len() {
                 let owner = seq_owner[b_idx];
@@ -5617,10 +5741,11 @@ impl<'a> CppEmitter<'a> {
                 if owner.is_none() {
                     collect_seq_emitted_reads(
                         &combined_seq[b_idx..b_end],
-                        &initial_wire_defs,
+                        &candidate_wire_defs,
                         &self.guaranteed_onehot,
                         self.flat,
                         &available_wires,
+                        &mut preview_tracker,
                         &mut base_post_reads,
                     );
                 }
@@ -5754,12 +5879,16 @@ impl<'a> CppEmitter<'a> {
             base_avail_outs.extend(base_written_outs.iter().copied());
             let mut base_wire_def_avail = base_avail_wires.clone();
             base_wire_def_avail.extend(guard_plan.dead_sigs.iter().copied());
-            let base_cand_wire_defs = collect_safe_wire_defs(
+            let base_cand_wire_defs = self.wire_def_index.filter_safe(
                 self.flat,
                 &HashSet::new(),
                 &base_wire_def_avail,
                 &base_avail_outs,
             );
+            let all_g_writes: HashSet<FlatSigId> = ordered_roots
+                .iter()
+                .flat_map(|rk| g_writes[root_to_idx[rk]].iter().copied())
+                .collect();
             let extra_base_shadows = collect_indexed_action_extra_shadows(
                 &base_seq_stmts,
                 &base_cand_wire_defs,
@@ -5767,7 +5896,13 @@ impl<'a> CppEmitter<'a> {
                 self.flat,
                 &base_avail_wires,
                 &shadow_stateful_set,
+                &all_g_writes,
             );
+            for &r in &extra_base_shadows {
+                if all_g_writes.contains(&r) {
+                    cross_shadow_set.insert(r);
+                }
+            }
             let mut base_shadow_set: HashSet<FlatSigId> = HashSet::new();
             collect_seq_shadow_needs(
                 &base_seq_stmts,
@@ -5777,28 +5912,30 @@ impl<'a> CppEmitter<'a> {
                 &shadow_stateful_set,
             );
             base_shadow_set.extend(extra_base_shadows);
-            let unshadowed_base_cand: HashSet<FlatSigId> = shadow_stateful_regs
+            let base_writable_cand: HashSet<FlatSigId> = shadow_stateful_regs
                 .iter()
                 .copied()
                 .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
                 .collect();
-            let base_eff_wire_defs = collect_safe_wire_defs(
-                self.flat,
-                &unshadowed_base_cand,
-                &base_wire_def_avail,
-                &base_avail_outs,
-            );
+            let base_init_mut_cand: HashSet<FlatSigId> = all_g_writes
+                .iter()
+                .copied()
+                .filter(|r| base_writable_cand.contains(r))
+                .collect();
             let mut base_emitted_reads = HashSet::new();
+            let mut base_read_tracker =
+                SeqMutTracker::new(&base_init_mut_cand, &base_writable_cand);
             collect_seq_emitted_reads(
                 &base_seq_stmts,
-                &base_eff_wire_defs,
+                &base_cand_wire_defs,
                 &self.guaranteed_onehot,
                 self.flat,
                 &base_avail_wires,
+                &mut base_read_tracker,
                 &mut base_emitted_reads,
             );
             for r in base_emitted_reads {
-                if g_writes.iter().any(|gw| gw.contains(&r)) {
+                if all_g_writes.contains(&r) {
                     cross_shadow_set.insert(r);
                 }
             }
@@ -5815,6 +5952,16 @@ impl<'a> CppEmitter<'a> {
                 .filter(|r| base_shadow_set.contains(r))
                 .collect();
             base_shadows.sort();
+            let base_writable_unshadowed: HashSet<FlatSigId> = shadow_stateful_regs
+                .iter()
+                .copied()
+                .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
+                .collect();
+            let base_initial_mutated: HashSet<FlatSigId> = all_g_writes
+                .iter()
+                .copied()
+                .filter(|r| base_writable_unshadowed.contains(r))
+                .collect();
 
             let mut groups = Vec::with_capacity(ordered_roots.len());
             let mut written_before_k: HashSet<FlatSigId> = HashSet::new();
@@ -5867,7 +6014,7 @@ impl<'a> CppEmitter<'a> {
                 avail_w_k.extend(c_k_written.iter().copied());
                 let mut wire_def_avail_k = avail_w_k.clone();
                 wire_def_avail_k.extend(guard_plan.dead_sigs.iter().copied());
-                let cand_wire_defs_k = collect_safe_wire_defs(
+                let cand_wire_defs_k = self.wire_def_index.filter_safe(
                     self.flat,
                     &HashSet::new(),
                     &wire_def_avail_k,
@@ -5882,6 +6029,7 @@ impl<'a> CppEmitter<'a> {
                     self.flat,
                     &avail_w_k,
                     &shadow_stateful_set,
+                    &empty_init,
                 );
                 let mut internal_set: HashSet<FlatSigId> = HashSet::new();
                 collect_seq_shadow_needs(
@@ -5904,33 +6052,38 @@ impl<'a> CppEmitter<'a> {
                 let mut raw_stmt_reads = HashSet::new();
                 collect_stmt_sig_io(&seq_stmts, &mut group_written_regs, &mut raw_stmt_reads);
                 group_written_regs.retain(|s| shadow_stateful_set.contains(s));
-                let gk_written_plus_prev: HashSet<FlatSigId> = written_before_k
+                let initial_mutated_k: HashSet<FlatSigId> = written_before_k
                     .iter()
                     .copied()
-                    .chain(group_written_regs.iter().copied())
+                    .filter(|r| !cross_shadow_set.contains(r) && !internal_set.contains(r))
+                    .collect();
+                let writable_unshadowed_k: HashSet<FlatSigId> = group_written_regs
+                    .iter()
+                    .copied()
                     .filter(|r| !cross_shadow_set.contains(r) && !internal_set.contains(r))
                     .collect();
                 written_before_k.extend(group_written_regs);
 
-                let wire_defs_k = collect_safe_wire_defs(
-                    self.flat,
-                    &gk_written_plus_prev,
-                    &wire_def_avail_k,
-                    &available_outputs,
-                );
                 let mut seq_reads = HashSet::new();
-                collect_seq_emitted_reads(
+                let mut g_tracker =
+                    SeqMutTracker::new(&initial_mutated_k, &writable_unshadowed_k);
+                collect_seq_emitted_reads_filtered(
                     &seq_stmts,
-                    &wire_defs_k,
+                    &cand_wire_defs_k,
                     &self.guaranteed_onehot,
                     self.flat,
                     &avail_w_k,
+                    &mut g_tracker,
+                    &|a| {
+                        self.can_emit_indexed_action_with_dsts(a, &|s| {
+                            waw_stateful_set.contains(&s)
+                        })
+                    },
                     &mut seq_reads,
                 );
-                let wire_def_rhs_reads = self.collect_wire_def_closure(&seq_reads, &wire_defs_k);
-                let wire_defs_sigs: HashSet<FlatSigId> = wire_def_rhs_reads
+                let wire_defs_sigs: HashSet<FlatSigId> = seq_reads
                     .into_iter()
-                    .chain(seq_reads.iter().copied())
+                    .chain(raw_stmt_reads.iter().copied())
                     .collect();
 
                 let mut raw_reads = HashSet::new();
@@ -5993,7 +6146,8 @@ impl<'a> CppEmitter<'a> {
                     internal_shadows,
                     ext_params,
                     wire_defs_sigs,
-                    unshadowed_regs: gk_written_plus_prev,
+                    writable_unshadowed: writable_unshadowed_k,
+                    initial_mutated: initial_mutated_k,
                 });
             }
 
@@ -6013,6 +6167,8 @@ impl<'a> CppEmitter<'a> {
                 base_seq_stmts,
                 cross_shadows,
                 base_shadows,
+                base_writable_unshadowed,
+                base_initial_mutated,
                 cached_wire_guards,
             };
         }
@@ -6197,27 +6353,27 @@ impl<'a> CppEmitter<'a> {
             }
         }
         wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
-        let mut wire_defs = collect_safe_wire_defs(
+        let empty_regs = HashSet::new();
+        let wire_defs = self.wire_def_index.filter_safe_with_port_inputs(
             self.flat,
-            &grp.unshadowed_regs,
+            &empty_regs,
             &wire_def_avail,
             &wire_def_avail_outputs,
+            is_outlined.then_some(base_overrides),
         );
-        if is_outlined {
-            wire_defs.retain(|_, rhs| {
-                let mut rs = HashSet::new();
-                collect_expr_sigs(rhs, &mut rs);
-                rs.into_iter().all(|r| {
-                    self.flat.signal(r).kind != SignalKind::PortInput
-                        || base_overrides.contains_key(&r)
-                })
-            });
-        }
         let seq_scope = ReadScope::Member {
             overrides: &read_overrides,
             ring_elem_overrides: &empty_ring,
         };
-        self.emit_stmts_with_seq_opt(&grp.seq_stmts, &wire_defs, &seq_scope, &reg_dsts, &avail_w)?;
+        let mut g_tracker = SeqMutTracker::new(&grp.initial_mutated, &grp.writable_unshadowed);
+        self.emit_stmts_with_seq_opt(
+            &grp.seq_stmts,
+            &wire_defs,
+            &seq_scope,
+            &reg_dsts,
+            &avail_w,
+            &mut g_tracker,
+        )?;
 
         for &ii in &grp.island_indices {
             self.emit_island_commit(&dom.fused_islands[ii], Some(grp.root_en));
@@ -6305,10 +6461,6 @@ impl<'a> CppEmitter<'a> {
         let cname = cpp_ident(&self.flat.clocks[dom.clock.0 as usize].name);
         let part_id = subset.map(|s| s.part.id);
         let assert_set = subset.map(|s| &s.assert_set);
-        let cross_shadow_set: HashSet<FlatSigId> =
-            steady_plan.cross_shadows.iter().copied().collect();
-        let base_shadow_set: HashSet<FlatSigId> =
-            steady_plan.base_shadows.iter().copied().collect();
 
         let mut base_avail_wires = if subset.is_some() {
             HashSet::new()
@@ -6335,29 +6487,28 @@ impl<'a> CppEmitter<'a> {
                 }
             }
         }
-        let shadow_stateful_regs: &[FlatSigId] =
-            subset.map_or(&dom.stateful_regs, |s| &s.part.private_regs);
-        let unshadowed_base: HashSet<FlatSigId> = shadow_stateful_regs
-            .iter()
-            .copied()
-            .filter(|r| !cross_shadow_set.contains(r) && !base_shadow_set.contains(r))
-            .collect();
         let mut base_wire_def_avail = base_avail_wires.clone();
         base_wire_def_avail.extend(steady_plan.guard_plan.dead_sigs.iter().copied());
-        let base_wire_defs = collect_safe_wire_defs(
+        let empty_regs = HashSet::new();
+        let base_wire_defs = self.wire_def_index.filter_safe(
             self.flat,
-            &unshadowed_base,
+            &empty_regs,
             &base_wire_def_avail,
             &base_avail_outputs,
         );
 
         let mut base_seq_reads = HashSet::new();
+        let mut base_read_tracker = SeqMutTracker::new(
+            &steady_plan.base_initial_mutated,
+            &steady_plan.base_writable_unshadowed,
+        );
         collect_seq_emitted_reads(
             &steady_plan.base_seq_stmts,
             &base_wire_defs,
             &self.guaranteed_onehot,
             self.flat,
             &base_avail_wires,
+            &mut base_read_tracker,
             &mut base_seq_reads,
         );
 
@@ -6545,12 +6696,17 @@ impl<'a> CppEmitter<'a> {
             overrides: &base_read_overrides,
             ring_elem_overrides: &empty_ring,
         };
+        let mut base_emit_tracker = SeqMutTracker::new(
+            &steady_plan.base_initial_mutated,
+            &steady_plan.base_writable_unshadowed,
+        );
         self.emit_stmts_with_seq_opt(
             &steady_plan.base_seq_stmts,
             &base_wire_defs,
             &base_seq_scope,
             &reg_dsts,
             &base_avail_wires,
+            &mut base_emit_tracker,
         )?;
 
         for &ii in &steady_plan.base_island_indices {
@@ -6601,7 +6757,7 @@ impl<'a> CppEmitter<'a> {
             }
         }
 
-        let candidate_wire_defs = collect_safe_wire_defs(
+        let candidate_wire_defs = self.wire_def_index.filter_safe(
             self.flat,
             &HashSet::new(),
             &available_wires,
@@ -6626,6 +6782,7 @@ impl<'a> CppEmitter<'a> {
         combined_seq.extend(opt_unreset_seq.iter().cloned());
         let stateful_set: HashSet<FlatSigId> = dom.stateful_regs.iter().copied().collect();
         let mut shadow_set: HashSet<FlatSigId> = dom.needs_shadow_regs.iter().copied().collect();
+        let empty_init = HashSet::new();
         let extra_shadows = collect_indexed_action_extra_shadows(
             &combined_seq,
             &candidate_wire_defs,
@@ -6633,6 +6790,7 @@ impl<'a> CppEmitter<'a> {
             self.flat,
             &available_wires,
             &stateful_set,
+            &empty_init,
         );
         shadow_set.extend(extra_shadows);
         let mut effective_shadows: Vec<FlatSigId> = dom
@@ -6649,7 +6807,7 @@ impl<'a> CppEmitter<'a> {
             .copied()
             .filter(|r| !shadow_set.contains(r))
             .collect();
-        let wire_defs = collect_safe_wire_defs(
+        let wire_defs = self.wire_def_index.filter_safe(
             self.flat,
             &unshadowed_written,
             &available_wires,
@@ -6671,6 +6829,8 @@ impl<'a> CppEmitter<'a> {
             &self.cached_state_wire_set,
             &self.cached_state_output_set,
             &non_scalar_regs,
+            &empty_init,
+            &empty_init,
             self.flat,
         );
         (
@@ -6729,12 +6889,15 @@ impl<'a> CppEmitter<'a> {
         );
         {
             let mut sr = HashSet::new();
+            let empty_regs = HashSet::new();
+            let mut step_tracker = SeqMutTracker::new(&empty_regs, &empty_regs);
             collect_seq_emitted_reads(
                 &opt_reset_seq,
                 &wire_defs,
                 &self.guaranteed_onehot,
                 self.flat,
                 &available_wires,
+                &mut step_tracker,
                 &mut sr,
             );
             collect_seq_emitted_reads(
@@ -6743,6 +6906,7 @@ impl<'a> CppEmitter<'a> {
                 &self.guaranteed_onehot,
                 self.flat,
                 &available_wires,
+                &mut step_tracker,
                 &mut sr,
             );
             seq_external_uses.extend(sr);
@@ -6801,20 +6965,26 @@ impl<'a> CppEmitter<'a> {
                     false,
                 )?;
             }
+            let empty_regs = HashSet::new();
+            let mut unrst_tracker = SeqMutTracker::new(&empty_regs, &empty_regs);
             self.emit_stmts_with_seq_opt(
                 &opt_unreset_seq,
                 &wire_defs,
                 &read_scope,
                 &reg_dsts,
                 &available_wires,
+                &mut unrst_tracker,
             )?;
         } else {
+            let empty_regs = HashSet::new();
+            let mut step_tracker = SeqMutTracker::new(&empty_regs, &empty_regs);
             self.emit_stmts_with_seq_opt(
                 &opt_reset_seq,
                 &wire_defs,
                 &read_scope,
                 &reg_dsts,
                 &available_wires,
+                &mut step_tracker,
             )?;
             self.emit_stmts_with_seq_opt(
                 &opt_unreset_seq,
@@ -6822,6 +6992,7 @@ impl<'a> CppEmitter<'a> {
                 &read_scope,
                 &reg_dsts,
                 &available_wires,
+                &mut step_tracker,
             )?;
         }
 
@@ -8359,14 +8530,21 @@ impl<'a> CppEmitter<'a> {
                         "if (neo_wm == {all_ones}ULL) {{ neo_word = {full_data}; }} else {{"
                     ));
                     self.indent += 1;
-                    for lane in 0..bytes {
-                        let index = port * bytes + lane;
-                        let data = self.packed_part(ram.wdata, index, 8, scope);
+                    if ram.width == bytes * 8 {
                         self.line(&format!(
-                            "if ((neo_wm >> {lane}) & 1ULL) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
-                            ram.width,
-                            lane * 8
+                            "neo_sim::write_masked_bytes<{}>(neo_word, {full_data}, static_cast<uint64_t>(neo_wm));",
+                            ram.width
                         ));
+                    } else {
+                        for lane in 0..bytes {
+                            let index = port * bytes + lane;
+                            let data = self.packed_part(ram.wdata, index, 8, scope);
+                            self.line(&format!(
+                                "if ((neo_wm >> {lane}) & 1ULL) neo_sim::set_slice_in_place<{}, {}, 8>(neo_word, {data});",
+                                ram.width,
+                                lane * 8
+                            ));
+                        }
                     }
                 }
                 self.indent -= 1;
@@ -8583,7 +8761,7 @@ impl<'a> CppEmitter<'a> {
                     }
                 }
             }
-            let defs = collect_safe_wire_defs(
+            let defs = self.wire_def_index.filter_safe(
                 self.flat,
                 &unshadowed_written,
                 &available_wires,
@@ -8591,10 +8769,19 @@ impl<'a> CppEmitter<'a> {
             );
             (defs, available_wires)
         } else {
-            (HashMap::new(), HashSet::new())
+            (WireDefs::default(), HashSet::new())
         };
         let optimized = optimize_seq_stmts(stmts, &wire_defs, self.flat);
-        self.emit_stmts_with_seq_opt(&optimized, &wire_defs, read_scope, dst_map, &in_scope_wires)
+        let empty_regs = HashSet::new();
+        let mut tracker = SeqMutTracker::new(&empty_regs, &empty_regs);
+        self.emit_stmts_with_seq_opt(
+            &optimized,
+            &wire_defs,
+            read_scope,
+            dst_map,
+            &in_scope_wires,
+            &mut tracker,
+        )
     }
 
     pub(crate) fn try_emit_decoded_slice_writes(
@@ -8639,12 +8826,14 @@ impl<'a> CppEmitter<'a> {
         read_scope: &ReadScope<'_>,
         dst_map: &HashMap<FlatSigId, String>,
         in_scope_wires: &HashSet<FlatSigId>,
+        tracker: &mut SeqMutTracker<'_>,
     ) -> Result<(), SimError> {
         let mut idx = 0usize;
         while idx < stmts.len() {
             if let Some(consumed) =
                 self.try_emit_decoded_slice_writes(&stmts[idx..], read_scope, dst_map)?
             {
+                tracker.record_stmt(&stmts[idx]);
                 idx += consumed;
                 continue;
             }
@@ -8654,9 +8843,11 @@ impl<'a> CppEmitter<'a> {
                 &self.guaranteed_onehot,
                 self.flat,
                 in_scope_wires,
-            ) && self.can_emit_indexed_action(&action, dst_map)
+            ) && action_safe_at_pos(&stmts[idx..idx + consumed], &action, tracker, self.flat)
+                && self.can_emit_indexed_action(&action, dst_map)
             {
                 self.emit_indexed_action(&action, read_scope, dst_map, &[])?;
+                tracker.record_action(&action);
                 idx += consumed;
                 continue;
             }
@@ -8671,14 +8862,17 @@ impl<'a> CppEmitter<'a> {
                     let c_bool = self.emit_cond_bool(cond, read_scope)?;
                     self.line(&format!("if ({c_bool}) {{"));
                     self.indent += 1;
+                    let mut then_tr = tracker.fork();
                     self.emit_stmts_with_seq_opt(
                         then_stmts,
                         wire_defs,
                         read_scope,
                         dst_map,
                         in_scope_wires,
+                        &mut then_tr,
                     )?;
                     self.indent -= 1;
+                    let mut else_tr = tracker.fork();
                     if else_stmts.is_empty() {
                         self.line("}");
                     } else {
@@ -8690,13 +8884,17 @@ impl<'a> CppEmitter<'a> {
                             read_scope,
                             dst_map,
                             in_scope_wires,
+                            &mut else_tr,
                         )?;
                         self.indent -= 1;
                         self.line("}");
                     }
+                    tracker.mutated_unshadowed = then_tr.mutated_unshadowed;
+                    tracker.merge(else_tr);
                 }
                 _ => {
                     self.emit_stmts(std::slice::from_ref(stmt), read_scope, dst_map)?;
+                    tracker.record_stmt(stmt);
                 }
             }
         }
@@ -8708,9 +8906,17 @@ impl<'a> CppEmitter<'a> {
         action: &IndexedAction,
         dst_map: &HashMap<FlatSigId, String>,
     ) -> bool {
+        self.can_emit_indexed_action_with_dsts(action, &|s| dst_map.contains_key(&s))
+    }
+
+    pub(crate) fn can_emit_indexed_action_with_dsts(
+        &self,
+        action: &IndexedAction,
+        has_dst: &dyn Fn(FlatSigId) -> bool,
+    ) -> bool {
         let mut ws = HashSet::new();
         collect_action_written_sigs(action, &mut ws);
-        if !ws.iter().all(|s| dst_map.contains_key(s)) {
+        if !ws.iter().all(|&s| has_dst(s)) {
             return false;
         }
         match action {
@@ -8745,10 +8951,10 @@ impl<'a> CppEmitter<'a> {
             } => {
                 then_actions
                     .iter()
-                    .all(|ta| self.can_emit_indexed_action(ta, dst_map))
+                    .all(|ta| self.can_emit_indexed_action_with_dsts(ta, has_dst))
                     && else_actions
                         .iter()
-                        .all(|ea| self.can_emit_indexed_action(ea, dst_map))
+                        .all(|ea| self.can_emit_indexed_action_with_dsts(ea, has_dst))
             }
         }
     }
@@ -10009,9 +10215,9 @@ impl<'a> CppEmitter<'a> {
                     let val = mask_expr(&rhs_s, rhs.width(), dst_w);
                     self.line(&format!("{dst} = {val};"));
                 } else {
-                    self.line(&format!(
-                        "neo_sim::set_slice_in_place<{dst_w}, {lo}, {width}>({dst}, {rhs_s});"
-                    ));
+                    let stmt =
+                        self.emit_set_slice_stmt(dst, dst_w, lo, width, &rhs_s, rhs.width());
+                    self.line(&stmt);
                 }
             }
         }
@@ -10037,16 +10243,12 @@ impl<'a> CppEmitter<'a> {
                     format!("{base_s}[{ei}]")
                 }
             } else {
-                format!(
-                    "neo_sim::slice<{}, {}, {fl}>({base_s}[{ei}])",
-                    ua.elem_w,
-                    fl + width - 1
-                )
+                self.emit_slice_expr(&format!("{base_s}[{ei}]"), true, ua.elem_w, fl + width - 1, fl)
             }
         } else if lo == 0 && width == total_w {
             base_s
         } else {
-            format!("neo_sim::slice<{total_w}, {}, {lo}>({base_s})", lo + width - 1)
+            self.emit_slice_expr(&base_s, true, total_w, lo + width - 1, lo)
         }
     }
 
@@ -10128,12 +10330,35 @@ impl<'a> CppEmitter<'a> {
             Expr::Unary { op, operand, width } => {
                 let ow = operand.width();
                 let a = self.emit_expr(operand, scope)?;
-                match op {
-                    UnaryOp::BitNot => format!("neo_sim::bit_not<{width}>({a})"),
-                    UnaryOp::LogNot => format!("neo_sim::log_not<{ow}>({a})"),
-                    UnaryOp::RedAnd => format!("neo_sim::red_and<{ow}>({a})"),
-                    UnaryOp::RedOr => format!("neo_sim::red_or<{ow}>({a})"),
-                    UnaryOp::RedXor => format!("neo_sim::red_xor<{ow}>({a})"),
+                if !self.is_gpu() && ow <= 64 {
+                    match op {
+                        UnaryOp::BitNot if *width <= 64 && ow == *width => {
+                            let ty = cpp_type(*width);
+                            let uty = if *width <= 32 { "uint32_t" } else { "uint64_t" };
+                            if is_exact_storage_w(*width) {
+                                if ty == uty {
+                                    format!("(~{uty}({a}))")
+                                } else {
+                                    format!("{ty}(~{uty}({a}))")
+                                }
+                            } else {
+                                format!("{ty}({uty}({a}) ^ {})", mask_lit_u64(*width))
+                            }
+                        }
+                        UnaryOp::BitNot => format!("neo_sim::bit_not<{width}>({a})"),
+                        UnaryOp::LogNot => format!("uint8_t(({a}) == 0)"),
+                        UnaryOp::RedOr => format!("uint8_t(({a}) != 0)"),
+                        UnaryOp::RedAnd => format!("neo_sim::red_and<{ow}>({a})"),
+                        UnaryOp::RedXor => format!("neo_sim::red_xor<{ow}>({a})"),
+                    }
+                } else {
+                    match op {
+                        UnaryOp::BitNot => format!("neo_sim::bit_not<{width}>({a})"),
+                        UnaryOp::LogNot => format!("neo_sim::log_not<{ow}>({a})"),
+                        UnaryOp::RedAnd => format!("neo_sim::red_and<{ow}>({a})"),
+                        UnaryOp::RedOr => format!("neo_sim::red_or<{ow}>({a})"),
+                        UnaryOp::RedXor => format!("neo_sim::red_xor<{ow}>({a})"),
+                    }
                 }
             }
             Expr::Binary {
@@ -10156,16 +10381,13 @@ impl<'a> CppEmitter<'a> {
                         ));
                     }
                     if oh.elem_w == 1 && oh.stride == 1 && oh.count <= 64 {
-                        let base_slice = if oh.base_lo == 0 && oh.count == oh.base_w {
-                            base_s
-                        } else {
-                            format!(
-                                "neo_sim::slice<{}, {}, {}>({base_s})",
-                                oh.base_w,
-                                oh.base_lo + oh.count - 1,
-                                oh.base_lo
-                            )
-                        };
+                        let base_slice = self.emit_slice_expr(
+                            &base_s,
+                            true,
+                            oh.base_w,
+                            oh.base_lo + oh.count - 1,
+                            oh.base_lo,
+                        );
                         return Ok(format!(
                             "uint8_t((static_cast<uint64_t>({base_slice}) & static_cast<uint64_t>({mask_slice})) != 0)"
                         ));
@@ -10189,12 +10411,73 @@ impl<'a> CppEmitter<'a> {
                 }
                 let l = self.emit_expr(lhs, scope)?;
                 let r = self.emit_expr(rhs, scope)?;
+                let direct_ok = !self.is_gpu() && *width <= 64 && lw <= *width && rw <= *width;
+                let uty = if *width <= 32 { "uint32_t" } else { "uint64_t" };
+                let dty = cpp_type(*width);
                 match op {
-                    BinaryOp::BitAnd => format!("neo_sim::bit_and<{width}>({l}, {r})"),
-                    BinaryOp::BitOr => format!("neo_sim::bit_or<{width}>({l}, {r})"),
-                    BinaryOp::BitXor => format!("neo_sim::bit_xor<{width}>({l}, {r})"),
-                    BinaryOp::Add => format!("neo_sim::add<{width}>({l}, {r})"),
-                    BinaryOp::Sub => format!("neo_sim::sub<{width}>({l}, {r})"),
+                    BinaryOp::BitAnd => {
+                        if direct_ok {
+                            if dty == uty {
+                                format!("({uty}({l}) & {uty}({r}))")
+                            } else {
+                                format!("{dty}({uty}({l}) & {uty}({r}))")
+                            }
+                        } else {
+                            format!("neo_sim::bit_and<{width}>({l}, {r})")
+                        }
+                    }
+                    BinaryOp::BitOr => {
+                        if direct_ok {
+                            if dty == uty {
+                                format!("({uty}({l}) | {uty}({r}))")
+                            } else {
+                                format!("{dty}({uty}({l}) | {uty}({r}))")
+                            }
+                        } else {
+                            format!("neo_sim::bit_or<{width}>({l}, {r})")
+                        }
+                    }
+                    BinaryOp::BitXor => {
+                        if direct_ok {
+                            if dty == uty {
+                                format!("({uty}({l}) ^ {uty}({r}))")
+                            } else {
+                                format!("{dty}({uty}({l}) ^ {uty}({r}))")
+                            }
+                        } else {
+                            format!("neo_sim::bit_xor<{width}>({l}, {r})")
+                        }
+                    }
+                    BinaryOp::Add => {
+                        if direct_ok {
+                            if is_exact_storage_w(*width) {
+                                if dty == uty {
+                                    format!("({uty}({l}) + {uty}({r}))")
+                                } else {
+                                    format!("{dty}({uty}({l}) + {uty}({r}))")
+                                }
+                            } else {
+                                format!("{dty}(({uty}({l}) + {uty}({r})) & {})", mask_lit_u64(*width))
+                            }
+                        } else {
+                            format!("neo_sim::add<{width}>({l}, {r})")
+                        }
+                    }
+                    BinaryOp::Sub => {
+                        if direct_ok {
+                            if is_exact_storage_w(*width) {
+                                if dty == uty {
+                                    format!("({uty}({l}) - {uty}({r}))")
+                                } else {
+                                    format!("{dty}({uty}({l}) - {uty}({r}))")
+                                }
+                            } else {
+                                format!("{dty}(({uty}({l}) - {uty}({r})) & {})", mask_lit_u64(*width))
+                            }
+                        } else {
+                            format!("neo_sim::sub<{width}>({l}, {r})")
+                        }
+                    }
                     BinaryOp::Mul => format!("neo_sim::mul<{width}>({l}, {r})"),
                     BinaryOp::Div => format!("neo_sim::udiv<{width}>({l}, {r})"),
                     BinaryOp::Rem => format!("neo_sim::urem<{width}>({l}, {r})"),
@@ -10246,23 +10529,40 @@ impl<'a> CppEmitter<'a> {
                                 format!("{base_s}[{ei}]")
                             }
                         } else {
-                            format!(
-                                "neo_sim::slice<{}, {}, {fl}>({base_s}[{ei}])",
+                            self.emit_slice_expr(
+                                &format!("{base_s}[{ei}]"),
+                                true,
                                 ua.elem_w,
-                                fl + sw - 1
+                                fl + sw - 1,
+                                fl,
                             )
                         });
                     }
                 }
                 let ow = operand.width();
                 let a = self.emit_expr(operand, scope)?;
-                if *lo == 0 && sw == ow {
-                    a
-                } else {
-                    format!("neo_sim::slice<{ow}, {hi}, {lo}>({a})")
-                }
+                let is_lval = matches!(operand.as_ref(), Expr::Signal { .. });
+                self.emit_slice_expr(&a, is_lval, ow, *hi, *lo)
             }
             Expr::Concat { parts, width } => {
+                if let Some(m) = match_highest_one(expr) {
+                    let op_s = self.emit_expr(m.operand, scope)?;
+                    let op_w = m.operand.width();
+                    let is_lval = matches!(m.operand, Expr::Signal { .. });
+                    let sub_s = self.emit_slice_expr(&op_s, is_lval, op_w, m.lo + m.width - 1, m.lo);
+                    return Ok(format!(
+                        "neo_sim::highest_one<{width}>(static_cast<uint64_t>({sub_s}))"
+                    ));
+                }
+                if let Some(m) = match_bitreverse(expr) {
+                    let op_s = self.emit_expr(m.operand, scope)?;
+                    let op_w = m.operand.width();
+                    let is_lval = matches!(m.operand, Expr::Signal { .. });
+                    let sub_s = self.emit_slice_expr(&op_s, is_lval, op_w, m.lo + m.width - 1, m.lo);
+                    return Ok(format!(
+                        "neo_sim::bitreverse<{width}>(static_cast<uint64_t>({sub_s}))"
+                    ));
+                }
                 // Parts are MSB-first; build LSB-up via `set_slice` or fast scalar shifts!
                 let non_zero: Vec<&Expr> = parts.iter().filter(|p| p.width() > 0).collect();
                 if non_zero.is_empty() {
@@ -10293,10 +10593,9 @@ impl<'a> CppEmitter<'a> {
                         let pw = p.width();
                         shift -= pw;
                         let pe = self.emit_expr(p, scope)?;
-                        let _ = write!(
-                            body,
-                            "neo_sim::set_slice_in_place<{width}, {shift}, {pw}>(_c, {pe}); "
-                        );
+                        let stmt = self.emit_set_slice_stmt("_c", *width, shift, pw, &pe, pw);
+                        body.push_str(&stmt);
+                        body.push(' ');
                     }
                     body.push_str("return _c; }()");
                     body
@@ -10314,7 +10613,11 @@ impl<'a> CppEmitter<'a> {
             Expr::ZeroExtend { operand, width } => {
                 let ow = operand.width();
                 let a = self.emit_expr(operand, scope)?;
-                format!("neo_sim::zext<{ow}, {width}>({a})")
+                if !self.is_gpu() && ow <= 64 && *width <= 64 {
+                    mask_expr(&a, ow, *width)
+                } else {
+                    format!("neo_sim::zext<{ow}, {width}>({a})")
+                }
             }
             Expr::SignExtend { operand, width } => {
                 let ow = operand.width();
@@ -10925,6 +11228,149 @@ pub(crate) fn build_case_children(case_sinks: &CaseSinkPlan) -> HashMap<CombNode
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone)]
+pub(crate) struct OwnedCombSliceMuxUpdate {
+    pub(crate) dst_sig: FlatSigId,
+    pub(crate) src_sig: FlatSigId,
+    pub(crate) total_w: u32,
+    pub(crate) elem_w: u32,
+    pub(crate) count: u32,
+    pub(crate) en_expr: Option<Expr>,
+    pub(crate) idx_expr: Expr,
+    pub(crate) val_expr: Expr,
+}
+
+impl From<CombSliceMuxUpdate<'_>> for OwnedCombSliceMuxUpdate {
+    fn from(m: CombSliceMuxUpdate<'_>) -> Self {
+        Self {
+            dst_sig: m.dst_sig,
+            src_sig: m.src_sig,
+            total_w: m.total_w,
+            elem_w: m.elem_w,
+            count: m.count,
+            en_expr: m.en_expr.cloned(),
+            idx_expr: m.idx_expr.clone(),
+            val_expr: m.val_expr.clone(),
+        }
+    }
+}
+
+pub(crate) fn collapse_comb_slice_mux_items<I: Copy, G: PartialEq>(
+    items: Vec<I>,
+    guards_per_pos: Vec<G>,
+    as_comb_node: impl Fn(I) -> Option<CombNode>,
+    make_slice_mux_item: impl Fn(usize) -> I,
+    case_children: &HashMap<CombNode, Vec<CombNode>>,
+    flat: &FlatDesign,
+    unpacked_arrays: &HashMap<FlatSigId, UnpackedArrayInfo>,
+) -> (Vec<I>, Vec<G>, Vec<OwnedCombSliceMuxUpdate>) {
+    let mut out_items = Vec::with_capacity(items.len());
+    let mut kept_guard_indices = Vec::with_capacity(guards_per_pos.len());
+    let mut updates = Vec::new();
+    let mut run_nodes = Vec::new();
+    let len = items.len();
+    let mut i = 0usize;
+    while i < len {
+        if let Some(cnode @ CombNode::Assign(ai)) = as_comb_node(items[i])
+            && !case_children.contains_key(&cnode)
+            && matches!(flat.assigns[ai].lhs, LValue::Slice { lo: 0, width, .. } if (1..=64).contains(&width))
+            && matches!(flat.assigns[ai].rhs, Expr::Mux { .. })
+        {
+            run_nodes.clear();
+            run_nodes.push(cnode);
+            let mut j = i + 1;
+            while j < len && guards_per_pos[j] == guards_per_pos[i] {
+                if let Some(next_n @ CombNode::Assign(_)) = as_comb_node(items[j])
+                    && !case_children.contains_key(&next_n)
+                {
+                    run_nodes.push(next_n);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if run_nodes.len() >= 4
+                && let Some(m) = match_comb_slice_mux_update(&run_nodes, flat, unpacked_arrays)
+            {
+                let consumed = m.consumed;
+                let uid = updates.len();
+                updates.push(OwnedCombSliceMuxUpdate::from(m));
+                out_items.push(make_slice_mux_item(uid));
+                kept_guard_indices.push(i);
+                i += consumed;
+                continue;
+            }
+        }
+        out_items.push(items[i]);
+        kept_guard_indices.push(i);
+        i += 1;
+    }
+
+    let mut out_guards = Vec::with_capacity(out_items.len());
+    let mut keep_iter = kept_guard_indices.into_iter().peekable();
+    for (gi, g) in guards_per_pos.into_iter().enumerate() {
+        if keep_iter.peek().copied() == Some(gi) {
+            out_guards.push(g);
+            keep_iter.next();
+        }
+    }
+    (out_items, out_guards, updates)
+}
+
+pub(crate) fn collect_slice_mux_positions(
+    u: &OwnedCombSliceMuxUpdate,
+    pos: usize,
+    dst_map: &HashMap<FlatSigId, String>,
+    base_overrides: &HashMap<FlatSigId, String>,
+    sig_positions: &mut HashMap<FlatSigId, Vec<usize>>,
+    all_written_wires: &mut Vec<FlatSigId>,
+) {
+    sig_positions.entry(u.dst_sig).or_default().push(pos);
+    all_written_wires.push(u.dst_sig);
+    let mut record_read = |r: FlatSigId| {
+        if !dst_map.contains_key(&r) && !base_overrides.contains_key(&r) {
+            sig_positions.entry(r).or_default().push(pos);
+        }
+    };
+    record_read(u.src_sig);
+    visit_expr_sigs(&u.idx_expr, &mut record_read);
+    visit_expr_sigs(&u.val_expr, &mut record_read);
+    if let Some(en) = &u.en_expr {
+        visit_expr_sigs(en, &mut record_read);
+    }
+}
+
+impl<'a> CppEmitter<'a> {
+    pub(crate) fn emit_comb_slice_mux_update(
+        &mut self,
+        u: &OwnedCombSliceMuxUpdate,
+        scope: &ReadScope<'_>,
+        dst_map: &HashMap<FlatSigId, String>,
+    ) -> Result<(), SimError> {
+        let Some(dst_s) = dst_map.get(&u.dst_sig).cloned() else {
+            return Ok(());
+        };
+        let src_s = self.read_sig(u.src_sig, scope);
+        let idx_s = self.emit_expr(&u.idx_expr, scope)?;
+        let val_s = self.emit_expr(&u.val_expr, scope)?;
+        let ep2 = u.idx_expr.width() < 32 && u.count == (1u32 << u.idx_expr.width());
+        let ep2_s = if ep2 { ", true" } else { "" };
+        self.line(&format!("{dst_s} = {src_s};"));
+        let call = format!(
+            "neo_sim::set_slice_strided<{}, 0, {}, {}, {}{ep2_s}>({dst_s}, static_cast<uint64_t>({idx_s}), {val_s});",
+            u.total_w, u.elem_w, u.elem_w, u.count
+        );
+        if let Some(en) = &u.en_expr {
+            let en_s = self.emit_expr(en, scope)?;
+            let en_bool = to_bool_expr(&en_s, 1);
+            self.line(&format!("if ({en_bool}) {call}"));
+        } else {
+            self.line(&call);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn collect_case_subtree_positions(
     cnode: CombNode,
     pos: usize,
@@ -11003,6 +11449,7 @@ impl<'a> CppEmitter<'a> {
         allow_cached_local: bool,
         base_overrides: &HashMap<FlatSigId, String>,
         allow_port_input: bool,
+        wide_only: bool,
     ) -> GpuAliasPlan {
         let mut node_write_counts: HashMap<FlatSigId, usize> = HashMap::new();
         let mut seen_nodes = HashSet::new();
@@ -11048,7 +11495,7 @@ impl<'a> CppEmitter<'a> {
                     let sfs = self.flat.signal(src);
                     if dst != src
                         && dfs.kind == SignalKind::Wire
-                        && dfs.width > 64
+                        && (!wide_only || dfs.width > 64)
                         && sfs.width == dfs.width
                         && !self.cached_state_wire_set.contains(&dst)
                         && !excluded_sigs.contains(&dst)
@@ -11175,7 +11622,129 @@ impl<'a> CppEmitter<'a> {
         plan
     }
 
-    fn emit_inline_gpu_whole_assign(
+    fn emit_slice_expr(
+        &self,
+        src_expr: &str,
+        src_is_simple_lval: bool,
+        src_w: u32,
+        hi: u32,
+        lo: u32,
+    ) -> String {
+        let sw = hi - lo + 1;
+        if lo == 0 && sw == src_w {
+            return src_expr.to_string();
+        }
+        if self.is_gpu() {
+            return format!("neo_sim::slice<{src_w}, {hi}, {lo}>({src_expr})");
+        }
+        if src_w <= 64 {
+            let shift_ty = if src_w <= 32 { "uint32_t" } else { "uint64_t" };
+            let shifted = if lo == 0 {
+                format!("{shift_ty}({src_expr})")
+            } else {
+                format!("({shift_ty}({src_expr}) >> {lo})")
+            };
+            let dst_ty = cpp_type(sw);
+            if is_exact_storage_w(sw) || lo + sw >= storage_bits(src_w) {
+                return format!("{dst_ty}({shifted})");
+            }
+            let mask_lit = mask_lit_u64(sw);
+            return format!("{dst_ty}(({shifted}) & {mask_lit})");
+        }
+        if src_w > 128 && sw <= 64 && src_is_simple_lval {
+            let ws = lo / 64;
+            let bs = lo % 64;
+            let dst_ty = cpp_type(sw);
+            let raw_word = if bs == 0 {
+                format!("({src_expr}).w[{ws}]")
+            } else if bs + sw <= 64 {
+                format!("(({src_expr}).w[{ws}] >> {bs})")
+            } else {
+                let rem = 64 - bs;
+                format!(
+                    "((({src_expr}).w[{ws}] >> {bs}) | (({src_expr}).w[{}] << {rem}))",
+                    ws + 1
+                )
+            };
+            if is_exact_storage_w(sw) || bs + sw == 64 {
+                return format!("{dst_ty}({raw_word})");
+            }
+            let mask_lit = mask_lit_u64(sw);
+            return format!("{dst_ty}(({raw_word}) & {mask_lit})");
+        }
+        format!("neo_sim::slice<{src_w}, {hi}, {lo}>({src_expr})")
+    }
+
+    fn emit_set_slice_stmt(
+        &self,
+        dst: &str,
+        dst_w: u32,
+        lo: u32,
+        sw: u32,
+        rhs_s: &str,
+        rhs_w: u32,
+    ) -> String {
+        if !self.is_gpu() && lo + sw <= dst_w {
+            if dst_w <= 64 {
+                let dty = cpp_type(dst_w);
+                let uty = if dst_w <= 32 { "uint32_t" } else { "uint64_t" };
+                if lo == 0 && sw == dst_w {
+                    let val = mask_expr(rhs_s, rhs_w, dst_w);
+                    return format!("{dst} = {val};");
+                }
+                let sm: u64 = if sw == 64 { u64::MAX } else { (1u64 << sw) - 1 };
+                let dm: u64 = if dst_w == 64 { u64::MAX } else { (1u64 << dst_w) - 1 };
+                let cleared_mask = (!(sm << lo)) & dm;
+                let cm_lit = if dst_w <= 32 {
+                    format!("0x{cleared_mask:X}U")
+                } else {
+                    format!("0x{cleared_mask:X}ULL")
+                };
+                let val_u = if rhs_w <= sw {
+                    format!("{uty}({rhs_s})")
+                } else {
+                    format!("({uty}({rhs_s}) & {})", mask_lit_u64(sw))
+                };
+                let inserted = if lo == 0 {
+                    val_u
+                } else {
+                    format!("({val_u} << {lo})")
+                };
+                return format!("{dst} = {dty}(({uty}({dst}) & {cm_lit}) | {inserted});");
+            }
+            if dst_w > 128 && sw <= 64 {
+                let ws = lo / 64;
+                let bs = lo % 64;
+                let val_u = if rhs_w <= sw {
+                    format!("uint64_t({rhs_s})")
+                } else {
+                    format!("(uint64_t({rhs_s}) & {})", mask_lit_u64(sw))
+                };
+                if bs == 0 && sw == 64 {
+                    return format!("{dst}.w[{ws}] = {val_u};");
+                }
+                if bs + sw <= 64 {
+                    let sm: u64 = if sw == 64 { u64::MAX } else { (1u64 << sw) - 1 };
+                    let keep_mask = !(sm << bs);
+                    let shifted = if bs == 0 {
+                        val_u
+                    } else {
+                        format!("({val_u} << {bs})")
+                    };
+                    return format!(
+                        "{dst}.w[{ws}] = ({dst}.w[{ws}] & 0x{keep_mask:X}ULL) | {shifted};"
+                    );
+                }
+                return format!(
+                    "neo_sim::set_bv_u64_split({dst}.w[{ws}], {dst}.w[{}], {bs}, {sw}, {val_u});",
+                    ws + 1
+                );
+            }
+        }
+        format!("neo_sim::set_slice_in_place<{dst_w}, {lo}, {sw}>({dst}, {rhs_s});")
+    }
+
+    pub(crate) fn emit_inline_gpu_whole_assign(
         &mut self,
         sig: FlatSigId,
         cnode: CombNode,
@@ -11303,9 +11872,18 @@ pub(crate) fn emit_const(c: &BitConst) -> String {
     if w == 0 {
         return "uint8_t(0)".to_string();
     }
-    if w <= 64 {
+    if w <= 8 {
+        let v = c.as_u64().unwrap_or(0) & ((1u64 << w) - 1);
+        format!("uint8_t({v})")
+    } else if w <= 16 {
+        let v = c.as_u64().unwrap_or(0) & ((1u64 << w) - 1);
+        format!("uint16_t({v})")
+    } else if w <= 32 {
+        let v = c.as_u64().unwrap_or(0) & ((1u64 << w) - 1);
+        format!("uint32_t({v}U)")
+    } else if w <= 64 {
         let v = c.as_u64().unwrap_or(0);
-        format!("static_cast<{}>({v}ULL)", cpp_type(w))
+        format!("uint64_t({v}ULL)")
     } else if w <= 128 {
         let v = c.as_u128().unwrap_or(0);
         let lo = v as u64;
@@ -11326,9 +11904,52 @@ pub(crate) fn emit_const(c: &BitConst) -> String {
     }
 }
 
+#[inline]
+fn storage_bits(w: u32) -> u32 {
+    if w <= 8 {
+        8
+    } else if w <= 16 {
+        16
+    } else if w <= 32 {
+        32
+    } else {
+        64
+    }
+}
+
+#[inline]
+fn is_exact_storage_w(w: u32) -> bool {
+    matches!(w, 8 | 16 | 32 | 64)
+}
+
+#[inline]
+fn mask_lit_u64(w: u32) -> String {
+    debug_assert!((1..=63).contains(&w));
+    let m = (1u64 << w) - 1;
+    if w <= 32 {
+        format!("0x{m:X}U")
+    } else {
+        format!("0x{m:X}ULL")
+    }
+}
+
 fn mask_expr(expr: &str, src_w: u32, dst_w: u32) -> String {
     if src_w == dst_w {
         expr.to_string()
+    } else if src_w <= 64 && dst_w <= 64 {
+        let dty = cpp_type(dst_w);
+        if dst_w >= src_w {
+            if dty == cpp_type(src_w) {
+                expr.to_string()
+            } else {
+                format!("{dty}({expr})")
+            }
+        } else if is_exact_storage_w(dst_w) {
+            format!("{dty}({expr})")
+        } else {
+            let uty = if dst_w <= 32 { "uint32_t" } else { "uint64_t" };
+            format!("{dty}({uty}({expr}) & {})", mask_lit_u64(dst_w))
+        }
     } else {
         format!("neo_sim::zext<{src_w}, {dst_w}>({expr})")
     }
@@ -12011,6 +12632,16 @@ constexpr void set_slice_in_place(storage_t<DstW>& dst, param_t<SW> val) noexcep
   }
 }
 
+[[gnu::always_inline]] inline constexpr void set_bv_u64_split(
+    uint64_t& w0, uint64_t& w1, uint32_t bs, uint32_t sw, uint64_t v) noexcept {
+  uint32_t lo_bits = 64U - bs;
+  uint32_t hi_bits = sw - lo_bits;
+  uint64_t m0 = ~uint64_t(0) << bs;
+  uint64_t m1 = (uint64_t(1) << hi_bits) - 1;
+  w0 = (w0 & ~m0) | (v << bs);
+  w1 = (w1 & ~m1) | (v >> lo_bits);
+}
+
 template <uint32_t DstW, uint32_t Lo, uint32_t SW>
 constexpr storage_t<DstW> set_slice(storage_t<DstW> dst, param_t<SW> val) noexcept {
   set_slice_in_place<DstW, Lo, SW>(dst, val);
@@ -12277,6 +12908,78 @@ constexpr storage_t<OutW> priority_option(uint64_t x) noexcept {
   if (x == 0) return storage_t<OutW>{};
   uint64_t idx = BaseVal + static_cast<uint32_t>(std::countr_zero(x));
   return mask<OutW>(static_cast<storage_t<OutW>>((idx << 1) | 1ULL));
+}
+
+template <uint32_t W>
+constexpr storage_t<W> bitreverse(uint64_t x) noexcept {
+  static_assert(W >= 1 && W <= 64);
+  constexpr uint64_t m = (W == 64) ? ~uint64_t(0) : ((uint64_t(1) << W) - 1);
+  x &= m;
+#if defined(__clang__) && defined(__has_builtin)
+#if __has_builtin(__builtin_bitreverse64)
+  uint64_t r = __builtin_bitreverse64(x);
+#else
+  uint64_t r = x;
+  r = ((r & 0x5555555555555555ULL) << 1) | ((r >> 1) & 0x5555555555555555ULL);
+  r = ((r & 0x3333333333333333ULL) << 2) | ((r >> 2) & 0x3333333333333333ULL);
+  r = ((r & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((r >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+  r = ((r & 0x00FF00FF00FF00FFULL) << 8) | ((r >> 8) & 0x00FF00FF00FF00FFULL);
+  r = ((r & 0x0000FFFF0000FFFFULL) << 16) | ((r >> 16) & 0x0000FFFF0000FFFFULL);
+  r = (r << 32) | (r >> 32);
+#endif
+#else
+  uint64_t r = x;
+  r = ((r & 0x5555555555555555ULL) << 1) | ((r >> 1) & 0x5555555555555555ULL);
+  r = ((r & 0x3333333333333333ULL) << 2) | ((r >> 2) & 0x3333333333333333ULL);
+  r = ((r & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((r >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+  r = ((r & 0x00FF00FF00FF00FFULL) << 8) | ((r >> 8) & 0x00FF00FF00FF00FFULL);
+  r = ((r & 0x0000FFFF0000FFFFULL) << 16) | ((r >> 16) & 0x0000FFFF0000FFFFULL);
+  r = (r << 32) | (r >> 32);
+#endif
+  return static_cast<storage_t<W>>(r >> (64U - W));
+}
+
+template <uint32_t W>
+constexpr storage_t<W> highest_one(uint64_t x) noexcept {
+  static_assert(W >= 1 && W <= 64);
+  constexpr uint64_t m = (W == 64) ? ~uint64_t(0) : ((uint64_t(1) << W) - 1);
+  x &= m;
+  if (x == 0) return storage_t<W>{};
+  return static_cast<storage_t<W>>(1ULL << (63U - static_cast<uint32_t>(std::countl_zero(x))));
+}
+
+[[gnu::always_inline]] inline constexpr uint64_t expand_byte_mask8(uint8_t m) noexcept {
+  uint64_t x = static_cast<uint64_t>(m);
+  x = (x | (x << 28)) & 0x0000000F0000000FULL;
+  x = (x | (x << 14)) & 0x0003000300030003ULL;
+  x = (x | (x << 7)) & 0x0101010101010101ULL;
+  return x * 0xFFULL;
+}
+
+template <uint32_t W>
+[[gnu::always_inline]] inline constexpr void write_masked_bytes(
+    storage_t<W>& dst, param_t<W> data, uint64_t wm) noexcept {
+  static_assert(W >= 8 && (W % 8) == 0 && W <= 512);
+  if constexpr (W <= 64) {
+    uint64_t bm = expand_byte_mask8(static_cast<uint8_t>(wm));
+    if constexpr (W < 64) bm &= ((uint64_t(1) << W) - 1);
+    dst = static_cast<storage_t<W>>((static_cast<uint64_t>(dst) & ~bm) |
+                                    (static_cast<uint64_t>(data) & bm));
+  } else if constexpr (W <= 128) {
+    u128_t bm = static_cast<u128_t>(expand_byte_mask8(static_cast<uint8_t>(wm))) |
+                (static_cast<u128_t>(expand_byte_mask8(static_cast<uint8_t>(wm >> 8))) << 64);
+    if constexpr (W < 128) bm &= ((u128_t(1) << W) - 1);
+    dst = (dst & ~bm) | (data & bm);
+  } else {
+    for (size_t wi = 0; wi < BitVec<W>::NW && (wi * 8U) < 64U; ++wi) {
+      uint8_t bmask = static_cast<uint8_t>(wm >> (wi * 8U));
+      if (bmask != 0) {
+        uint64_t bm = expand_byte_mask8(bmask);
+        if (wi + 1 == BitVec<W>::NW) bm &= BitVec<W>::TOP_MASK;
+        dst.w[wi] = (dst.w[wi] & ~bm) | (data.w[wi] & bm);
+      }
+    }
+  }
 }
 
 } // namespace neo_sim

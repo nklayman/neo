@@ -1422,3 +1422,879 @@ int main() {
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+fn compile_and_run_diff_cpp(tag: &str, fast_hpp: &str, ref_hpp: &str, harness_cpp: &str) {
+    let dir = TempDir::new(tag);
+    fs::write(dir.path().join("Fast.sim.hpp"), fast_hpp).expect("write Fast.sim.hpp");
+    fs::write(dir.path().join("Ref.sim.hpp"), ref_hpp).expect("write Ref.sim.hpp");
+    let main_cpp = dir.path().join("main.cpp");
+    fs::write(&main_cpp, harness_cpp).expect("write main.cpp");
+    let bin = dir.path().join("test_bin");
+
+    let status = Command::new("c++")
+        .args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(&main_cpp)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("invoke c++");
+    assert!(status.success(), "C++ compilation failed for {tag}");
+
+    let out = Command::new(&bin).output().expect("run test_bin");
+    assert!(
+        out.status.success(),
+        "test binary failed for {tag}:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn priority_valid_leaf_bitreverse_highest_one_and_slice_mux() {
+    use neo_ir::{
+        BinaryOp, BitConst, Expr, HwType, IR_SCHEMA_VERSION, IrAssign, IrClockMeta, IrDesign,
+        IrModule, IrModuleTiming, IrPort, IrSignal, IrTiming, LValue, ModuleId, PortDir, SignalId,
+        SignalKind, UnaryOp,
+    };
+    use std::collections::BTreeMap;
+
+    let clk = SignalId(0);
+    let x = SignalId(1);
+    let rev_in = SignalId(2);
+    let mux_en = SignalId(3);
+    let mux_idx = SignalId(4);
+    let mux_val = SignalId(5);
+    let src_vec = SignalId(6);
+    let dst_vec = SignalId(7);
+    let r_latch = SignalId(8);
+    let out_pv = SignalId(9);
+    let out_rev = SignalId(10);
+    let out_h1 = SignalId(11);
+    let out_mux = SignalId(12);
+
+    let sig_bit = |sig: SignalId, w: u32, b: u32| Expr::Slice {
+        operand: Box::new(Expr::Signal { id: sig, width: w }),
+        hi: b,
+        lo: b,
+    };
+    let expr_bit = |e: &Expr, b: u32| Expr::Slice {
+        operand: Box::new(e.clone()),
+        hi: b,
+        lo: b,
+    };
+
+    // Simplified PriorityKind::Valid Mux tree: 1-bit leaves are bare Slice(x, b, b).
+    let pv_expr = Expr::Mux {
+        cond: Box::new(Expr::Unary {
+            op: UnaryOp::RedOr,
+            operand: Box::new(Expr::Slice {
+                operand: Box::new(Expr::Signal { id: x, width: 4 }),
+                hi: 1,
+                lo: 0,
+            }),
+            width: 1,
+        }),
+        then_val: Box::new(Expr::Mux {
+            cond: Box::new(sig_bit(x, 4, 0)),
+            then_val: Box::new(sig_bit(x, 4, 0)),
+            else_val: Box::new(sig_bit(x, 4, 1)),
+            width: 1,
+        }),
+        else_val: Box::new(Expr::Mux {
+            cond: Box::new(sig_bit(x, 4, 2)),
+            then_val: Box::new(sig_bit(x, 4, 2)),
+            else_val: Box::new(sig_bit(x, 4, 3)),
+            width: 1,
+        }),
+        width: 1,
+    };
+
+    let rev_expr = Expr::Concat {
+        parts: (0..8u32).map(|b| sig_bit(rev_in, 8, b)).collect(),
+        width: 8,
+    };
+    let neg_rev = Expr::Binary {
+        op: BinaryOp::Sub,
+        lhs: Box::new(Expr::Const(BitConst::zero(8))),
+        rhs: Box::new(rev_expr.clone()),
+        width: 8,
+    };
+    let rev_low = Expr::Binary {
+        op: BinaryOp::BitAnd,
+        lhs: Box::new(rev_expr.clone()),
+        rhs: Box::new(neg_rev),
+        width: 8,
+    };
+    let h1_expr = Expr::Concat {
+        parts: (0..8u32).map(|b| expr_bit(&rev_low, b)).collect(),
+        width: 8,
+    };
+
+    let mut assigns = vec![
+        IrAssign {
+            lhs: LValue::Whole { signal: out_pv },
+            rhs: pv_expr,
+        },
+        IrAssign {
+            lhs: LValue::Whole { signal: out_rev },
+            rhs: rev_expr,
+        },
+        IrAssign {
+            lhs: LValue::Whole { signal: out_h1 },
+            rhs: h1_expr,
+        },
+    ];
+    for i in 0..4u32 {
+        assigns.push(IrAssign {
+            lhs: LValue::Slice {
+                signal: dst_vec,
+                lo: i * 16,
+                width: 16,
+            },
+            rhs: Expr::Mux {
+                cond: Box::new(Expr::Binary {
+                    op: BinaryOp::BitAnd,
+                    lhs: Box::new(Expr::Signal {
+                        id: mux_en,
+                        width: 1,
+                    }),
+                    rhs: Box::new(Expr::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Box::new(Expr::Signal {
+                            id: mux_idx,
+                            width: 2,
+                        }),
+                        rhs: Box::new(Expr::Const(BitConst::from_u64(u64::from(i), 2))),
+                        width: 1,
+                    }),
+                    width: 1,
+                }),
+                then_val: Box::new(Expr::Signal {
+                    id: mux_val,
+                    width: 16,
+                }),
+                else_val: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: src_vec,
+                        width: 64,
+                    }),
+                    hi: i * 16 + 15,
+                    lo: i * 16,
+                }),
+                width: 16,
+            },
+        });
+    }
+    assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_mux },
+        rhs: Expr::Signal {
+            id: r_latch,
+            width: 64,
+        },
+    });
+
+    let dyn_t = IrTiming::Dynamic {
+        clock: "clk".to_string(),
+    };
+    let mut sig_timings = BTreeMap::new();
+    sig_timings.insert(clk, IrTiming::Constant);
+    for s in [
+        x, rev_in, mux_en, mux_idx, mux_val, src_vec, dst_vec, r_latch, out_pv, out_rev, out_h1,
+        out_mux,
+    ] {
+        sig_timings.insert(s, dyn_t.clone());
+    }
+    let mut module_timing = BTreeMap::new();
+    module_timing.insert(
+        ModuleId(0),
+        IrModuleTiming {
+            signal_timings: sig_timings,
+            instance_bindings: BTreeMap::new(),
+            clocks: vec![IrClockMeta {
+                clock_port: "clk".to_string(),
+                reset_port: None,
+                reset_kind: None,
+                reset_active_low: false,
+            }],
+        },
+    );
+
+    let sig_def = |id, name: &str, kind, width, hw_type| IrSignal {
+        id,
+        name: name.to_string(),
+        kind,
+        width,
+        hw_type,
+    };
+    let design = {
+        use neo_ir::{ClockEdge, IrSeqBlock, Stmt};
+        IrDesign {
+            schema_version: IR_SCHEMA_VERSION,
+            top_modules: vec![ModuleId(0)],
+            modules: vec![IrModule {
+                id: ModuleId(0),
+                name: "Top".to_string(),
+                source_name: "Top".to_string(),
+                is_top: true,
+                ports: vec![
+                    IrPort { signal: clk, name: "clk".to_string(), dir: PortDir::Input },
+                    IrPort { signal: x, name: "x".to_string(), dir: PortDir::Input },
+                    IrPort { signal: rev_in, name: "rev_in".to_string(), dir: PortDir::Input },
+                    IrPort { signal: mux_en, name: "mux_en".to_string(), dir: PortDir::Input },
+                    IrPort { signal: mux_idx, name: "mux_idx".to_string(), dir: PortDir::Input },
+                    IrPort { signal: mux_val, name: "mux_val".to_string(), dir: PortDir::Input },
+                    IrPort { signal: src_vec, name: "src_vec".to_string(), dir: PortDir::Input },
+                    IrPort { signal: out_pv, name: "out_pv".to_string(), dir: PortDir::Output },
+                    IrPort { signal: out_rev, name: "out_rev".to_string(), dir: PortDir::Output },
+                    IrPort { signal: out_h1, name: "out_h1".to_string(), dir: PortDir::Output },
+                    IrPort { signal: out_mux, name: "out_mux".to_string(), dir: PortDir::Output },
+                ],
+                interfaces: vec![],
+                signals: vec![
+                    sig_def(clk, "clk", SignalKind::PortInput, 1, HwType::Clock),
+                    sig_def(x, "x", SignalKind::PortInput, 4, HwType::Bits { width: 4 }),
+                    sig_def(rev_in, "rev_in", SignalKind::PortInput, 8, HwType::Bits { width: 8 }),
+                    sig_def(mux_en, "mux_en", SignalKind::PortInput, 1, HwType::Bits { width: 1 }),
+                    sig_def(mux_idx, "mux_idx", SignalKind::PortInput, 2, HwType::Bits { width: 2 }),
+                    sig_def(mux_val, "mux_val", SignalKind::PortInput, 16, HwType::Bits { width: 16 }),
+                    sig_def(src_vec, "src_vec", SignalKind::PortInput, 64, HwType::Bits { width: 64 }),
+                    sig_def(dst_vec, "dst_vec", SignalKind::Wire, 64, HwType::Bits { width: 64 }),
+                    sig_def(r_latch, "r_latch", SignalKind::Reg, 64, HwType::Bits { width: 64 }),
+                    sig_def(out_pv, "out_pv", SignalKind::PortOutput, 1, HwType::Bits { width: 1 }),
+                    sig_def(out_rev, "out_rev", SignalKind::PortOutput, 8, HwType::Bits { width: 8 }),
+                    sig_def(out_h1, "out_h1", SignalKind::PortOutput, 8, HwType::Bits { width: 8 }),
+                    sig_def(out_mux, "out_mux", SignalKind::PortOutput, 64, HwType::Bits { width: 64 }),
+                ],
+                instances: vec![],
+                assigns,
+                comb_blocks: vec![],
+                seq_blocks: vec![IrSeqBlock {
+                    name: None,
+                    clock: clk,
+                    edge: ClockEdge::Posedge,
+                    reset: None,
+                    stmts: vec![Stmt::Assign {
+                        lhs: LValue::Whole { signal: r_latch },
+                        rhs: Expr::Signal {
+                            id: dst_vec,
+                            width: 64,
+                        },
+                    }],
+                }],
+                properties: vec![],
+                implementation: Default::default(),
+            }],
+            module_locs: BTreeMap::new(),
+            module_timing,
+            module_debug: Default::default(),
+        }
+    };
+    verify_design(&design).expect("verify_design");
+
+    let fast_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    )
+    .expect("emit fast");
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    )
+    .expect("emit ref");
+
+    assert!(
+        fast_hpp.contains("neo_sim::bitreverse<8>("),
+        "expected bitreverse<8> folding:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::highest_one<8>("),
+        "expected highest_one<8> folding:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("out_pv = uint8_t(static_cast<uint64_t>(x) != 0);"),
+        "expected PriorityKind::Valid leaf fold:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::set_slice_strided<64, 0, 16, 16, 4, true>(")
+            && fast_hpp.contains("= src_vec;"),
+        "expected CombSliceMuxUpdate copy + set_slice_strided:\n{fast_hpp}"
+    );
+
+    let harness = r#"
+#include "Fast.sim.hpp"
+#include "Ref.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  FastSim fast;
+  RefSim ref;
+  for (uint32_t xv = 0; xv < 16; ++xv) {
+    for (uint32_t rv = 0; rv < 256; ++rv) {
+      fast.x = ref.x = uint8_t(xv);
+      fast.rev_in = ref.rev_in = uint8_t(rv);
+      fast.mux_en = ref.mux_en = uint8_t(rv & 1);
+      fast.mux_idx = ref.mux_idx = uint8_t((rv >> 1) & 3);
+      fast.mux_val = ref.mux_val = uint16_t(0xA000u + rv);
+      uint64_t src = 0x1122334455667788ULL ^ (uint64_t(rv) * 0x0101010101010101ULL);
+      fast.src_vec = ref.src_vec = src;
+      fast.step();
+      ref.step();
+      if (fast.out_pv != ref.out_pv || fast.out_rev != ref.out_rev ||
+          fast.out_h1 != ref.out_h1 || fast.out_mux != ref.out_mux) {
+        std::fprintf(stderr, "Mismatch at xv=%u rv=%u\n", xv, rv);
+        return 1;
+      }
+      uint8_t exp_pv = (xv != 0) ? 1 : 0;
+      uint8_t exp_h1 = 0;
+      for (int b = 7; b >= 0; --b) {
+        if ((rv >> b) & 1u) { exp_h1 = uint8_t(1u << b); break; }
+      }
+      if (fast.out_pv != exp_pv || fast.out_h1 != exp_h1) {
+        std::fprintf(stderr, "Formula mismatch at xv=%u rv=%u\n", xv, rv);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_diff_cpp("pv_rev_h1_slicemux", &fast_hpp, &ref_hpp, harness);
+}
+
+#[test]
+fn negated_skip_assert_and_late_write_seq_opt() {
+    use neo_ir::{
+        BinaryOp, BitConst, ClockEdge, Expr, HwType, IR_SCHEMA_VERSION, IrAssign, IrClockMeta,
+        IrCombBlock, IrDesign, IrLoc, IrModule, IrModuleTiming, IrPort, IrProperty, IrReset,
+        IrResetKind, IrSeqBlock, IrSignal, IrTiming, LValue, ModuleId, PortDir, PropertyKind,
+        SignalId, SignalKind, Stmt, UnaryOp,
+    };
+    use std::collections::BTreeMap;
+
+    let clk = SignalId(0);
+    let rst = SignalId(1);
+    let en0 = SignalId(2);
+    let en1 = SignalId(3);
+    let idx = SignalId(4);
+    let skip = SignalId(5);
+    let din = SignalId(6);
+    let r_cross = SignalId(7);
+    let r_late = SignalId(8);
+    let r_slots = SignalId(9);
+    let w_slots = [SignalId(10), SignalId(11), SignalId(12), SignalId(13)];
+    let preds = [SignalId(14), SignalId(15), SignalId(16), SignalId(17)];
+    let out_slots = SignalId(18);
+    let out_cross = SignalId(19);
+    let out_late = SignalId(20);
+
+    let mut assigns = Vec::new();
+    for (i, &w) in w_slots.iter().enumerate() {
+        assigns.push(IrAssign {
+            lhs: LValue::Whole { signal: w },
+            rhs: Expr::Binary {
+                op: BinaryOp::BitXor,
+                lhs: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: r_cross,
+                        width: 8,
+                    }),
+                    hi: i as u32,
+                    lo: i as u32,
+                }),
+                rhs: Box::new(Expr::Slice {
+                    operand: Box::new(Expr::Signal {
+                        id: r_late,
+                        width: 16,
+                    }),
+                    hi: i as u32,
+                    lo: i as u32,
+                }),
+                width: 1,
+            },
+        });
+    }
+    assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_slots },
+        rhs: Expr::Signal { id: r_slots, width: 4 },
+    });
+    assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_cross },
+        rhs: Expr::Signal { id: r_cross, width: 8 },
+    });
+    assigns.push(IrAssign {
+        lhs: LValue::Whole { signal: out_late },
+        rhs: Expr::Slice {
+            operand: Box::new(Expr::Signal { id: r_late, width: 16 }),
+            hi: 7,
+            lo: 0,
+        },
+    });
+
+    let comb_blocks: Vec<IrCombBlock> = preds
+        .iter()
+        .enumerate()
+        .map(|(i, &pred)| IrCombBlock {
+            name: None,
+            stmts: vec![
+                Stmt::Assign {
+                    lhs: LValue::Whole { signal: pred },
+                    rhs: Expr::Const(BitConst::from_u64(1, 1)),
+                },
+                Stmt::If {
+                    cond: Expr::Unary {
+                        op: UnaryOp::LogNot,
+                        operand: Box::new(Expr::Slice {
+                            operand: Box::new(Expr::Signal { id: skip, width: 4 }),
+                            hi: i as u32,
+                            lo: i as u32,
+                        }),
+                        width: 1,
+                    },
+                    then_stmts: vec![Stmt::If {
+                        cond: Expr::Binary {
+                            op: BinaryOp::BitAnd,
+                            lhs: Box::new(Expr::Signal { id: en1, width: 1 }),
+                            rhs: Box::new(Expr::Binary {
+                                op: BinaryOp::Eq,
+                                lhs: Box::new(Expr::Signal { id: idx, width: 2 }),
+                                rhs: Box::new(Expr::Const(BitConst::from_u64(i as u64, 2))),
+                                width: 1,
+                            }),
+                            width: 1,
+                        },
+                        then_stmts: vec![Stmt::Assign {
+                            lhs: LValue::Whole { signal: pred },
+                            rhs: Expr::Binary {
+                                op: BinaryOp::Neq,
+                                lhs: Box::new(Expr::Slice {
+                                    operand: Box::new(Expr::Signal {
+                                        id: r_cross,
+                                        width: 8,
+                                    }),
+                                    hi: 0,
+                                    lo: 0,
+                                }),
+                                rhs: Box::new(Expr::Const(BitConst::from_u64(1, 1))),
+                                width: 1,
+                            },
+                        }],
+                        else_stmts: vec![],
+                    }],
+                    else_stmts: vec![],
+                },
+            ],
+        })
+        .collect();
+
+    let mut seq_stmts = vec![Stmt::If {
+        cond: Expr::Signal { id: en0, width: 1 },
+        then_stmts: vec![Stmt::Assign {
+            lhs: LValue::Whole { signal: r_cross },
+            rhs: Expr::Signal { id: din, width: 8 },
+        }],
+        else_stmts: vec![],
+    }];
+    for (i, &w) in w_slots.iter().enumerate() {
+        seq_stmts.push(Stmt::If {
+            cond: Expr::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: Box::new(Expr::Signal { id: en1, width: 1 }),
+                rhs: Box::new(Expr::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(Expr::Signal { id: idx, width: 2 }),
+                    rhs: Box::new(Expr::Const(BitConst::from_u64(i as u64, 2))),
+                    width: 1,
+                }),
+                width: 1,
+            },
+            then_stmts: vec![Stmt::Assign {
+                lhs: LValue::Slice {
+                    signal: r_slots,
+                    lo: i as u32,
+                    width: 1,
+                },
+                rhs: Expr::Signal { id: w, width: 1 },
+            }],
+            else_stmts: vec![],
+        });
+    }
+    seq_stmts.push(Stmt::Assign {
+        lhs: LValue::Whole { signal: r_late },
+        rhs: Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(Expr::Signal {
+                id: r_late,
+                width: 16,
+            }),
+            rhs: Box::new(Expr::Const(BitConst::from_u64(1, 16))),
+            width: 16,
+        },
+    });
+
+    let reset_stmts = vec![
+        Stmt::Assign {
+            lhs: LValue::Whole { signal: r_cross },
+            rhs: Expr::Const(BitConst::zero(8)),
+        },
+        Stmt::Assign {
+            lhs: LValue::Whole { signal: r_late },
+            rhs: Expr::Const(BitConst::zero(16)),
+        },
+        Stmt::Assign {
+            lhs: LValue::Whole { signal: r_slots },
+            rhs: Expr::Const(BitConst::zero(4)),
+        },
+    ];
+
+    let properties: Vec<IrProperty> = preds
+        .iter()
+        .map(|&pred| IrProperty {
+            kind: PropertyKind::Assert,
+            predicate: pred,
+            clock: clk,
+            reset: Some(rst),
+            message: "negated skip live slot check".to_string(),
+            loc: IrLoc {
+                file: "test.neo".to_string(),
+                line: 1,
+                col: 1,
+            },
+        })
+        .collect();
+
+    let dyn_t = IrTiming::Dynamic {
+        clock: "clk".to_string(),
+    };
+    let mut sig_timings = BTreeMap::new();
+    sig_timings.insert(clk, IrTiming::Constant);
+    for i in 1..=20u32 {
+        sig_timings.insert(SignalId(i), dyn_t.clone());
+    }
+    let mut module_timing = BTreeMap::new();
+    module_timing.insert(
+        ModuleId(0),
+        IrModuleTiming {
+            signal_timings: sig_timings,
+            instance_bindings: BTreeMap::new(),
+            clocks: vec![IrClockMeta {
+                clock_port: "clk".to_string(),
+                reset_port: Some("rst".to_string()),
+                reset_kind: Some(IrResetKind::Sync),
+                reset_active_low: false,
+            }],
+        },
+    );
+
+    let sig_def = |id, name: &str, kind, width, hw_type| IrSignal {
+        id,
+        name: name.to_string(),
+        kind,
+        width,
+        hw_type,
+    };
+    let design = IrDesign {
+        schema_version: IR_SCHEMA_VERSION,
+        top_modules: vec![ModuleId(0)],
+        modules: vec![IrModule {
+            id: ModuleId(0),
+            name: "Top".to_string(),
+            source_name: "Top".to_string(),
+            is_top: true,
+            ports: vec![
+                IrPort { signal: clk, name: "clk".to_string(), dir: PortDir::Input },
+                IrPort { signal: rst, name: "rst".to_string(), dir: PortDir::Input },
+                IrPort { signal: en0, name: "en0".to_string(), dir: PortDir::Input },
+                IrPort { signal: en1, name: "en1".to_string(), dir: PortDir::Input },
+                IrPort { signal: idx, name: "idx".to_string(), dir: PortDir::Input },
+                IrPort { signal: skip, name: "skip".to_string(), dir: PortDir::Input },
+                IrPort { signal: din, name: "din".to_string(), dir: PortDir::Input },
+                IrPort { signal: out_slots, name: "out_slots".to_string(), dir: PortDir::Output },
+                IrPort { signal: out_cross, name: "out_cross".to_string(), dir: PortDir::Output },
+                IrPort { signal: out_late, name: "out_late".to_string(), dir: PortDir::Output },
+            ],
+            interfaces: vec![],
+            signals: vec![
+                sig_def(clk, "clk", SignalKind::PortInput, 1, HwType::Clock),
+                sig_def(rst, "rst", SignalKind::PortInput, 1, HwType::Bits { width: 1 }),
+                sig_def(en0, "en0", SignalKind::PortInput, 1, HwType::Bits { width: 1 }),
+                sig_def(en1, "en1", SignalKind::PortInput, 1, HwType::Bits { width: 1 }),
+                sig_def(idx, "idx", SignalKind::PortInput, 2, HwType::Bits { width: 2 }),
+                sig_def(skip, "skip", SignalKind::PortInput, 4, HwType::Bits { width: 4 }),
+                sig_def(din, "din", SignalKind::PortInput, 8, HwType::Bits { width: 8 }),
+                sig_def(r_cross, "r_cross", SignalKind::Reg, 8, HwType::Bits { width: 8 }),
+                sig_def(r_late, "r_late", SignalKind::Reg, 16, HwType::Bits { width: 16 }),
+                sig_def(r_slots, "r_slots", SignalKind::Reg, 4, HwType::Bits { width: 4 }),
+                sig_def(w_slots[0], "w_slot0", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(w_slots[1], "w_slot1", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(w_slots[2], "w_slot2", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(w_slots[3], "w_slot3", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(preds[0], "pred0", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(preds[1], "pred1", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(preds[2], "pred2", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(preds[3], "pred3", SignalKind::Wire, 1, HwType::Bits { width: 1 }),
+                sig_def(out_slots, "out_slots", SignalKind::PortOutput, 4, HwType::Bits { width: 4 }),
+                sig_def(out_cross, "out_cross", SignalKind::PortOutput, 8, HwType::Bits { width: 8 }),
+                sig_def(out_late, "out_late", SignalKind::PortOutput, 8, HwType::Bits { width: 8 }),
+            ],
+            instances: vec![],
+            assigns,
+            comb_blocks,
+            seq_blocks: vec![IrSeqBlock {
+                name: None,
+                clock: clk,
+                edge: ClockEdge::Posedge,
+                reset: Some(IrReset {
+                    signal: rst,
+                    kind: IrResetKind::Sync,
+                    stmts: reset_stmts,
+                }),
+                stmts: seq_stmts,
+            }],
+            properties,
+            implementation: Default::default(),
+        }],
+        module_locs: BTreeMap::new(),
+        module_timing,
+        module_debug: Default::default(),
+    };
+    verify_design(&design).expect("verify_design");
+
+    let fast_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    )
+    .expect("emit fast");
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    )
+    .expect("emit ref");
+
+    assert_eq!(
+        fast_hpp.matches("negated skip live slot check").count(),
+        2,
+        "expected negated-skip assertions to fold into 1 check per driver (step + run):\n{fast_hpp}"
+    );
+    assert!(
+        !fast_hpp.contains("_old_r_late"),
+        "expected late-written r_late NOT to be shadowed:\n{fast_hpp}"
+    );
+    assert!(
+        !fast_hpp.contains("w_w_slot0"),
+        "expected position-aware seq_opt to fold w_slot loop:\n{fast_hpp}"
+    );
+
+    let harness = r#"
+#include "Fast.sim.hpp"
+#include "Ref.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+int main() {
+  FastSim fast;
+  RefSim ref;
+  fast.neo_capture_assertions = ref.neo_capture_assertions = true;
+  fast.step_reset();
+  ref.step_reset();
+
+  // Phase 1: run 32 cycles with assertions suppressed (either en1==0 or skip bit set).
+  for (uint32_t c = 0; c < 32; ++c) {
+    uint8_t idx = uint8_t(c & 3u);
+    uint8_t en0 = uint8_t((c >> 1) & 1u);
+    uint8_t en1 = uint8_t(c & 1u);
+    uint8_t din = uint8_t((c * 17u + 3u) | 1u); // odd when din updates r_cross, suppressed via skip!
+    uint8_t skip = uint8_t(1u << idx);
+    fast.en0 = ref.en0 = en0;
+    fast.en1 = ref.en1 = en1;
+    fast.idx = ref.idx = idx;
+    fast.skip_ = ref.skip_ = skip;
+    fast.din = ref.din = din;
+    fast.step();
+    ref.step();
+    if (fast.neo_assertion_failure || ref.neo_assertion_failure) {
+      std::fprintf(stderr, "Unexpected assertion failure at c=%u\n", c);
+      return 1;
+    }
+    if (fast.out_slots != ref.out_slots || fast.out_cross != ref.out_cross ||
+        fast.out_late != ref.out_late) {
+      std::fprintf(stderr, "State mismatch at c=%u\n", c);
+      return 1;
+    }
+  }
+
+  // Phase 2: unskip slot 2 while r_cross is odd (bit 0 == 1) -> assertion must fire identically.
+  fast.en0 = ref.en0 = 0;
+  fast.en1 = ref.en1 = 1;
+  fast.idx = ref.idx = 2;
+  fast.skip_ = ref.skip_ = 0;
+  fast.step();
+  ref.step();
+  if (!fast.neo_assertion_failure || !ref.neo_assertion_failure) {
+    std::fprintf(stderr, "Expected assertion failure when unskipped (fast=%d ref=%d)\n",
+                 fast.neo_assertion_failure != nullptr,
+                 ref.neo_assertion_failure != nullptr);
+    return 1;
+  }
+  return 0;
+}
+"#;
+    compile_and_run_diff_cpp("negskip_assert_late_seq", &fast_hpp, &ref_hpp, harness);
+}
+
+#[test]
+fn write_masked_bytes_mem_widths_equiv() {
+    let src = r#"
+module MaskedRam(bytes: UInt, clk: Clock)
+where bytes >= 1 {
+  input raddr(Dynamic(clk)): Array(Bits(2), 1);
+  output rdata(Dynamic(clk)): Array(Bits(8 * bytes), 1);
+  input waddr(Dynamic(clk)): Array(Bits(2), 1);
+  input wdata(Dynamic(clk)): Array(Bits(8 * bytes), 1);
+  input wmask(Dynamic(clk)): Array(Bits(bytes), 1);
+} {
+  memory(clk, 4, true, 0);
+}
+
+@top module Top(clk: Clock(reset: sync)) {
+  input raddr(Dynamic(clk)): Bits(2);
+  input waddr(Dynamic(clk)): Bits(2);
+  input d32(Dynamic(clk)): Bits(32);
+  input m32(Dynamic(clk)): Bits(4);
+  input d128(Dynamic(clk)): Bits(128);
+  input m128(Dynamic(clk)): Bits(16);
+  input d256(Dynamic(clk)): Bits(256);
+  input m256(Dynamic(clk)): Bits(32);
+  output q32(Dynamic(clk)): Bits(32);
+  output q128(Dynamic(clk)): Bits(128);
+  output q256(Dynamic(clk)): Bits(256);
+} {
+  mod ram32 = MaskedRam(4, clk);
+  mod ram128 = MaskedRam(16, clk);
+  mod ram256 = MaskedRam(32, clk);
+  comb {
+    ram32.raddr[0] = raddr;
+    ram32.waddr[0] = waddr;
+    ram32.wdata[0] = d32;
+    ram32.wmask[0] = m32;
+
+    ram128.raddr[0] = raddr;
+    ram128.waddr[0] = waddr;
+    ram128.wdata[0] = d128;
+    ram128.wmask[0] = m128;
+
+    ram256.raddr[0] = raddr;
+    ram256.waddr[0] = waddr;
+    ram256.wdata[0] = d256;
+    ram256.wmask[0] = m256;
+  }
+  assign {
+    q32 = ram32.rdata[0];
+    q128 = ram128.rdata[0];
+    q256 = ram256.rdata[0];
+  }
+}
+"#;
+
+    let fast_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: true,
+            class_name: Some("FastSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    );
+    let ref_hpp = emit_from_neo(
+        src,
+        SimOptions {
+            fuse_pipelines: false,
+            class_name: Some("RefSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    );
+
+    assert!(
+        fast_hpp.contains("neo_sim::write_masked_bytes<32>("),
+        "expected write_masked_bytes<32>:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::write_masked_bytes<128>("),
+        "expected write_masked_bytes<128>:\n{fast_hpp}"
+    );
+    assert!(
+        fast_hpp.contains("neo_sim::write_masked_bytes<256>("),
+        "expected write_masked_bytes<256>:\n{fast_hpp}"
+    );
+
+    let harness = r#"
+#include "Fast.sim.hpp"
+#include "Ref.sim.hpp"
+#include <cstdint>
+#include <cstdio>
+
+static neo_sim::u128_t mk128(uint64_t hi, uint64_t lo) {
+  return (neo_sim::u128_t(hi) << 64) | lo;
+}
+
+static neo_sim::BitVec<256> mk256(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
+  return neo_sim::BitVec<256>::from_words({w0, w1, w2, w3});
+}
+
+int main() {
+  FastSim fast;
+  RefSim ref;
+
+  // Exercise full-word, partial-byte, alternating-byte, and single-byte writes across 4 rows.
+  for (uint32_t c = 0; c < 32; ++c) {
+    uint8_t wa = uint8_t(c & 3u);
+    uint8_t ra = uint8_t((c + 3u) & 3u);
+    uint32_t d32 = 0x11223344u ^ (c * 0x01030507u);
+    uint8_t m32 = (c % 5 == 0) ? 0xFu : uint8_t((1u << (c & 3u)) | ((c & 1u) ? 0xAu : 0u));
+    neo_sim::u128_t d128 = mk128(0xAAAABBBBCCCCDDDDULL + c, 0x0123456789ABCDEFULL ^ c);
+    uint16_t m128 = (c % 6 == 0) ? 0xFFFFu : uint16_t(0x00FFu ^ (c * 0x1357u));
+    neo_sim::BitVec<256> d256 = mk256(0x1000ULL + c, 0x2000ULL + c, 0x3000ULL + c, 0x4000ULL + c);
+    uint32_t m256 = (c % 7 == 0) ? 0xFFFFFFFFu : (0x01020408u ^ (c * 0x01010101u));
+
+    fast.raddr = ref.raddr = ra;
+    fast.waddr = ref.waddr = wa;
+    fast.d32 = ref.d32 = d32;
+    fast.m32 = ref.m32 = m32;
+    fast.d128 = ref.d128 = d128;
+    fast.m128 = ref.m128 = m128;
+    fast.d256 = ref.d256 = d256;
+    fast.m256 = ref.m256 = m256;
+
+    fast.step();
+    ref.step();
+    if (fast.q32 != ref.q32 || fast.q128 != ref.q128 || fast.q256 != ref.q256) {
+      std::fprintf(stderr, "Memory masked write mismatch at c=%u\n", c);
+      return 1;
+    }
+  }
+  return 0;
+}
+"#;
+    compile_and_run_diff_cpp("write_masked_bytes_widths", &fast_hpp, &ref_hpp, harness);
+}

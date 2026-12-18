@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use neo_ir::{BinaryOp, Expr, LValue, SignalId, SignalKind, Stmt, UnaryOp};
 
+use crate::analysis::CombNode;
+use crate::array_opt::UnpackedArrayInfo;
 use crate::flatten::{FlatDesign, FlatSigId};
 
 /// Uniformly strided `Expr::Select` reading slices `base_lo + i * stride` of a single signal.
@@ -204,6 +206,10 @@ fn verify_priority_node(
             && let Expr::Const(c) = expr
             && c.as_u128() == Some(0)
         {
+            return true;
+        }
+        // `neo-ir::opt` simplifies 1-bit `Mux(Slice(target, lo, lo), 1, 0)` to bare `Slice(target, lo, lo)`.
+        if kind == PriorityKind::Valid && out_w == 1 && is_bit_slice_of(expr, target, lo) {
             return true;
         }
         let Expr::Mux {
@@ -551,6 +557,266 @@ pub fn extract_eq_const(cond: &Expr) -> Option<(&Expr, u64)> {
         return Some((rhs.as_ref(), v));
     }
     None
+}
+
+/// Recognized bit-reversal concatenation: `Concat(op[lo], op[lo+1], ..., op[lo+width-1])`.
+#[derive(Debug, Clone, Copy)]
+pub struct BitReverseMatch<'a> {
+    pub operand: &'a Expr,
+    pub lo: u32,
+    pub width: u32,
+}
+
+/// Matches `Concat` of `width` single-bit slices of the same operand in ascending LSB-to-MSB order
+/// (putting bit `lo` at MSB and bit `lo + width - 1` at LSB, i.e., `bitreverse`).
+pub fn match_bitreverse(expr: &Expr) -> Option<BitReverseMatch<'_>> {
+    let Expr::Concat { parts, width } = expr else {
+        return None;
+    };
+    let w = *width;
+    if !(2..=64).contains(&w) || parts.len() != w as usize {
+        return None;
+    }
+    let Expr::Slice {
+        operand: first_op,
+        hi: first_hi,
+        lo: base_lo,
+    } = &parts[0]
+    else {
+        return None;
+    };
+    if *first_hi != *base_lo {
+        return None;
+    }
+    let operand = first_op.as_ref();
+    if *base_lo + w > operand.width() {
+        return None;
+    }
+    for (k, part) in parts.iter().enumerate().skip(1) {
+        let Expr::Slice { operand: op_k, hi, lo } = part else {
+            return None;
+        };
+        if hi != lo || *lo != *base_lo + k as u32 || op_k.as_ref() != operand {
+            return None;
+        }
+    }
+    Some(BitReverseMatch {
+        operand,
+        lo: *base_lo,
+        width: w,
+    })
+}
+
+fn is_twos_comp_neg(expr: &Expr, target: &Expr) -> bool {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::Sub,
+            lhs,
+            rhs,
+            ..
+        } => {
+            matches!(lhs.as_ref(), Expr::Const(c) if c.as_u128() == Some(0))
+                && rhs.as_ref() == target
+        }
+        Expr::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let check = |neg_not: &Expr, one: &Expr| -> bool {
+                matches!(one, Expr::Const(c) if c.as_u128() == Some(1))
+                    && matches!(neg_not, Expr::Unary { op: UnaryOp::BitNot, operand, .. } if operand.as_ref() == target)
+            };
+            check(lhs.as_ref(), rhs.as_ref()) || check(rhs.as_ref(), lhs.as_ref())
+        }
+        _ => false,
+    }
+}
+
+/// Matches `reverse(reverse(x) & (0 - reverse(x)))`, which isolates the highest set bit of `x`.
+pub fn match_highest_one(expr: &Expr) -> Option<BitReverseMatch<'_>> {
+    let outer = match_bitreverse(expr)?;
+    if outer.lo != 0 || outer.operand.width() != outer.width {
+        return None;
+    }
+    let Expr::Binary {
+        op: BinaryOp::BitAnd,
+        lhs,
+        rhs,
+        width,
+    } = outer.operand
+    else {
+        return None;
+    };
+    if *width != outer.width {
+        return None;
+    }
+    let rev_inner = if is_twos_comp_neg(rhs.as_ref(), lhs.as_ref()) {
+        lhs.as_ref()
+    } else if is_twos_comp_neg(lhs.as_ref(), rhs.as_ref()) {
+        rhs.as_ref()
+    } else {
+        return None;
+    };
+    let inner = match_bitreverse(rev_inner)?;
+    if inner.width != outer.width {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Matched combinational whole-signal copy with one dynamic strided slice overwrite:
+/// `dst[i*elem_w +: elem_w] = ((en && idx == i) ? val : src[i*elem_w +: elem_w])` for all `i = 0..count`.
+#[derive(Debug, Clone)]
+pub struct CombSliceMuxUpdate<'a> {
+    pub consumed: usize,
+    pub dst_sig: FlatSigId,
+    pub src_sig: FlatSigId,
+    pub total_w: u32,
+    pub elem_w: u32,
+    pub count: u32,
+    pub en_expr: Option<&'a Expr>,
+    pub idx_expr: &'a Expr,
+    pub val_expr: &'a Expr,
+}
+
+fn parse_eq_or_gated_eq(cond: &Expr) -> Option<(Option<&Expr>, &Expr, u64)> {
+    if let Some((idx, k)) = extract_eq_const(cond) {
+        return Some((None, idx, k));
+    }
+    let Expr::Binary {
+        op: BinaryOp::BitAnd,
+        lhs,
+        rhs,
+        width: 1,
+    } = cond
+    else {
+        return None;
+    };
+    if let Some((idx, k)) = extract_eq_const(rhs.as_ref()) {
+        return Some((Some(lhs.as_ref()), idx, k));
+    }
+    if let Some((idx, k)) = extract_eq_const(lhs.as_ref()) {
+        return Some((Some(rhs.as_ref()), idx, k));
+    }
+    None
+}
+
+/// Matches consecutive slice-mux combinational updates starting at `nodes[0]`:
+/// `dst[i*elem_w +: elem_w] = (en && idx == i) ? val : src[i*elem_w +: elem_w]` across `i = 0..count`.
+pub fn match_comb_slice_mux_update<'a>(
+    nodes: &[CombNode],
+    flat: &'a FlatDesign,
+    unpacked_arrays: &HashMap<FlatSigId, UnpackedArrayInfo>,
+) -> Option<CombSliceMuxUpdate<'a>> {
+    let CombNode::Assign(a0) = *nodes.first()? else {
+        return None;
+    };
+    let LValue::Slice {
+        signal: dst_id,
+        lo: 0,
+        width: elem_w,
+    } = flat.assigns[a0].lhs
+    else {
+        return None;
+    };
+    let dst_sig = FlatSigId(dst_id.0);
+    if unpacked_arrays.contains_key(&dst_sig) {
+        return None;
+    }
+    let total_w = flat.signal(dst_sig).width;
+    if !(1..=64).contains(&elem_w) || total_w <= elem_w || total_w % elem_w != 0 {
+        return None;
+    }
+    let count = total_w / elem_w;
+    if count < 4 || nodes.len() < count as usize {
+        return None;
+    }
+
+    let Expr::Mux {
+        cond,
+        then_val,
+        else_val,
+        width,
+    } = &flat.assigns[a0].rhs
+    else {
+        return None;
+    };
+    if *width != elem_w {
+        return None;
+    }
+    let (en_expr, idx_expr, k0) = parse_eq_or_gated_eq(cond)?;
+    if k0 != 0 || idx_expr.width() == 0 || idx_expr.width() > 64 {
+        return None;
+    }
+    if let Some(en) = en_expr
+        && en.width() != 1
+    {
+        return None;
+    }
+    let (src_sig, src_w, src_lo0) = extract_signal_slice(else_val.as_ref(), elem_w)?;
+    if src_sig == dst_sig || src_w != total_w || src_lo0 != 0 || unpacked_arrays.contains_key(&src_sig)
+    {
+        return None;
+    }
+    let val_expr = then_val.as_ref();
+    if expr_reads_sig(idx_expr, dst_id)
+        || expr_reads_sig(val_expr, dst_id)
+        || en_expr.is_some_and(|e| expr_reads_sig(e, dst_id))
+    {
+        return None;
+    }
+
+    for i in 1..count {
+        let CombNode::Assign(ai) = nodes[i as usize] else {
+            return None;
+        };
+        let LValue::Slice {
+            signal: d_i,
+            lo: lo_i,
+            width: w_i,
+        } = flat.assigns[ai].lhs
+        else {
+            return None;
+        };
+        let exp_lo = i * elem_w;
+        if d_i != dst_id || lo_i != exp_lo || w_i != elem_w {
+            return None;
+        }
+        let Expr::Mux {
+            cond: c_i,
+            then_val: t_i,
+            else_val: e_i,
+            width: mw_i,
+        } = &flat.assigns[ai].rhs
+        else {
+            return None;
+        };
+        if *mw_i != elem_w || t_i.as_ref() != val_expr {
+            return None;
+        }
+        let (en_i, idx_i, k_i) = parse_eq_or_gated_eq(c_i)?;
+        if k_i != u64::from(i) || en_i != en_expr || idx_i != idx_expr {
+            return None;
+        }
+        let (s_i, sw_i, slo_i) = extract_signal_slice(e_i.as_ref(), elem_w)?;
+        if s_i != src_sig || sw_i != total_w || slo_i != exp_lo {
+            return None;
+        }
+    }
+
+    Some(CombSliceMuxUpdate {
+        consumed: count as usize,
+        dst_sig,
+        src_sig,
+        total_w,
+        elem_w,
+        count,
+        en_expr,
+        idx_expr,
+        val_expr,
+    })
 }
 
 /// Checks if a signal `SignalId` appears anywhere inside an `Expr`.

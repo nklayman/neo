@@ -1221,6 +1221,7 @@ inline constexpr int countr_zero(uint8_t x) noexcept { return x ? __builtin_ctz(
 inline constexpr int countr_zero(uint16_t x) noexcept { return x ? __builtin_ctz(x) : 16; }
 inline constexpr int countr_zero(uint32_t x) noexcept { return x ? __builtin_ctz(x) : 32; }
 inline constexpr int countr_zero(uint64_t x) noexcept { return x ? __builtin_ctzll(x) : 64; }
+inline constexpr int countl_zero(uint64_t x) noexcept { return x ? __builtin_clzll(x) : 64; }
 } // namespace std
 #else
 #include <array>
@@ -2114,6 +2115,44 @@ NEO_GPU_HD NEO_GPU_INLINE constexpr storage_t<OutW> priority_option(uint64_t x) 
   if (x == 0) return storage_t<OutW>{};
   uint64_t idx = BaseVal + static_cast<uint32_t>(std::countr_zero(x));
   return mask<OutW>(static_cast<storage_t<OutW>>((idx << 1) | 1ULL));
+}
+
+template <uint32_t W>
+NEO_GPU_HD NEO_GPU_INLINE constexpr storage_t<W> bitreverse(uint64_t x) noexcept {
+  static_assert(W >= 1 && W <= 64);
+  constexpr uint64_t m = (W == 64) ? ~uint64_t(0) : ((uint64_t(1) << W) - 1);
+  x &= m;
+#if defined(__clang__) && defined(__has_builtin)
+#if __has_builtin(__builtin_bitreverse64)
+  uint64_t r = __builtin_bitreverse64(x);
+#else
+  uint64_t r = x;
+  r = ((r & 0x5555555555555555ULL) << 1) | ((r >> 1) & 0x5555555555555555ULL);
+  r = ((r & 0x3333333333333333ULL) << 2) | ((r >> 2) & 0x3333333333333333ULL);
+  r = ((r & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((r >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+  r = ((r & 0x00FF00FF00FF00FFULL) << 8) | ((r >> 8) & 0x00FF00FF00FF00FFULL);
+  r = ((r & 0x0000FFFF0000FFFFULL) << 16) | ((r >> 16) & 0x0000FFFF0000FFFFULL);
+  r = (r << 32) | (r >> 32);
+#endif
+#else
+  uint64_t r = x;
+  r = ((r & 0x5555555555555555ULL) << 1) | ((r >> 1) & 0x5555555555555555ULL);
+  r = ((r & 0x3333333333333333ULL) << 2) | ((r >> 2) & 0x3333333333333333ULL);
+  r = ((r & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((r >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+  r = ((r & 0x00FF00FF00FF00FFULL) << 8) | ((r >> 8) & 0x00FF00FF00FF00FFULL);
+  r = ((r & 0x0000FFFF0000FFFFULL) << 16) | ((r >> 16) & 0x0000FFFF0000FFFFULL);
+  r = (r << 32) | (r >> 32);
+#endif
+  return static_cast<storage_t<W>>(r >> (64U - W));
+}
+
+template <uint32_t W>
+NEO_GPU_HD NEO_GPU_INLINE constexpr storage_t<W> highest_one(uint64_t x) noexcept {
+  static_assert(W >= 1 && W <= 64);
+  constexpr uint64_t m = (W == 64) ? ~uint64_t(0) : ((uint64_t(1) << W) - 1);
+  x &= m;
+  if (x == 0) return storage_t<W>{};
+  return static_cast<storage_t<W>>(1ULL << (63U - static_cast<uint32_t>(std::countl_zero(x))));
 }
 
 } // namespace neo_sim

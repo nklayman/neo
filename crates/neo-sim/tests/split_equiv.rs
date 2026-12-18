@@ -1234,3 +1234,108 @@ int main() { SplitSim s; s.step(); return 0; }"#,
         );
     }
 }
+
+#[test]
+fn split_frame_locals_zero_struct_and_parent_frame_ref() {
+    let src = build_large_synthetic_source();
+    let design = compile_neo_source(&src);
+    let ref_hpp = emit_sim(
+        &design,
+        &SimOptions {
+            class_name: Some("RefSim".to_string()),
+            enable_trace: false,
+            ..SimOptions::default()
+        },
+    )
+    .expect("ref large");
+    let split = emit_sim_split(
+        &design,
+        &SplitSimOptions {
+            sim: SimOptions {
+                class_name: Some("SplitSim".to_string()),
+                enable_trace: false,
+                codegen_threads: 4,
+                ..SimOptions::default()
+            },
+            max_units: 8,
+            header_name: "split.sim.hpp".to_string(),
+            unit_stem: "large_opt".to_string(),
+        },
+    )
+    .expect("split large");
+
+    assert!(
+        split.header.contains("struct _Step_clkFrame {"),
+        "expected _Step_clkFrame in header"
+    );
+    let step_frame = split
+        .header
+        .split("struct _Step_clkFrame {")
+        .nth(1)
+        .and_then(|s| s.split("\n  };").next())
+        .expect("_Step_clkFrame body");
+    assert!(
+        step_frame.contains("struct _Z {"),
+        "expected grouped zero-init struct _Z in _Step_clkFrame:\n{step_frame}"
+    );
+    assert!(
+        !step_frame.contains("w_uc_50;"),
+        "single-owner intermediate wire w_uc_50 should stay chunk-local out of _Step_clkFrame:\n{step_frame}"
+    );
+    assert!(
+        split.header.contains("(const _Step_clkFrame& _pf) noexcept;"),
+        "expected outlined gated group to take const _Step_clkFrame& _pf:\n{}",
+        &split.header[..split.header.len().min(6144)]
+    );
+    assert!(
+        split.units.iter().any(|u| u.source.contains("_f._z = {};")),
+        "expected single _f._z = {{}}; initialization across split units"
+    );
+
+    let cxx = find_cpp_compiler();
+    let harness = r#"
+#include "ref.sim.hpp"
+#include "split.sim.hpp"
+#include <cassert>
+
+int main() {
+    RefSim ref;
+    SplitSim spl;
+    ref.step_reset();
+    spl.step_reset();
+    for (int cyc = 0; cyc < 80; ++cyc) {
+        uint8_t e0 = (cyc % 2 == 0) ? 1 : 0;
+        uint8_t e1 = (cyc % 3 == 0) ? 1 : 0;
+        uint64_t d = static_cast<uint64_t>(cyc) * 0x517cc1b727220a95ULL + 31ULL;
+        ref.en0 = e0; ref.en1 = e1; ref.din = d;
+        spl.en0 = e0; spl.en1 = e1; spl.din = d;
+        ref.step();
+        spl.step();
+        assert(ref.out_main == spl.out_main);
+        assert(ref.out_alt == spl.out_alt);
+    }
+    return 0;
+}
+"#;
+    parallel_compile_split_and_run(
+        "large_frame_opts",
+        cxx,
+        Some(&ref_hpp),
+        &split,
+        "split.sim.hpp",
+        harness,
+        &[],
+    );
+    if has_gxx() {
+        parallel_compile_split_and_run(
+            "large_frame_opts_gcc",
+            "g++",
+            None,
+            &split,
+            "split.sim.hpp",
+            r#"#include "split.sim.hpp"
+int main() { SplitSim s; s.step(); return 0; }"#,
+            &["-Werror=attributes"],
+        );
+    }
+}
