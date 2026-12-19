@@ -140,28 +140,39 @@ Reproducible locally with `cargo run --release -p neo-sim --example bench_gpu` (
 
 | Design | Workload / Mode | Verilator (8 P-cores) | `neo-sim` CPU (8 P-cores) | `neo-sim` GPU (`RTX 5080`) | vs. Verilator | vs. `neo-sim` CPU |
 | --- | --- | --- | --- | --- | --- | --- |
-| `examples/advanced/cordic` (`Cordic16`) | Exhaustive `2^31`-angle sweep (`N=65,536`) | `169.80 Mcyc/s` | `2,480.14 Mcyc/s` | `141,376.17 Mcyc/s` (`15.2 ms` e2e) | `832.6x` | `57.0x` |
-| `examples/advanced/processor` | Multi-instance (`N=65,536`, `2,000` cyc) | `36.90 Mcyc/s` | `544.95 Mcyc/s` | `6,673.95 Mcyc/s` (`19.6 ms`) | `180.9x` | `12.2x` |
+| `examples/advanced/cordic` (`Cordic16`) | Angle sweep (`N=524,288`) | `133.8 Mcyc/s` | `2,039 Mcyc/s` | `175,545 Mcyc/s` e2e | `1,312x` | `86.1x` |
+| `examples/advanced/processor` (`8 ROB`) | Multi-instance (`N=524,288`, `2,000` cyc) | `40.1 Mcyc/s` | `504 Mcyc/s` | `7,944 Mcyc/s` | `198x` | `15.8x` |
+| `examples/advanced/processor` (`32 ROB`) | Multi-instance (`N=65,536`, `2,000` cyc) | `14.3 Mcyc/s` | `432 Mcyc/s` | `5,388 Mcyc/s` | `377x` | `12.5x` |
 | `BoomCached` | `cache_branch_short` (`N=10,752`, lockstep) | `2.04 Mcyc/s` | `4.10 Mcyc/s` | `55.89 Mcyc/s` (`19.0s`) | `27.4x` | `13.6x` |
 | `BoomCached` | `cache_branch_short` (`N=10,752`, 32-way div) | `2.04 Mcyc/s` | `4.10 Mcyc/s` | `27.16 Mcyc/s` (`44.0s`) | `13.3x` | `6.6x` |
-| `BoomSoc` | `soc_io_short` (`N=8,192`, lockstep) | `1.86 Mcyc/s` | `3.78 Mcyc/s` | `49.78 Mcyc/s` (`19.8s`) | `26.8x` | `13.2x` |
-| `BoomSoc` | `cache_branch_short` (`N=8,192`, lockstep) | `1.57 Mcyc/s` | `4.11 Mcyc/s` | `36.68 Mcyc/s` (`37.5s`) | `23.4x` | `8.9x` |
-| `DeepPipe16` | `OpenLoopVectorized` (`16.8M` cycles) | `159.73 Mcyc/s` | `3,212.47 Mcyc/s` | `50,012.42 Mcyc/s` dev (`900.12` e2e) | `313.1x` dev (`5.6x` e2e) | `15.6x` dev |
-| `WidePipe16` (256b) | `OpenLoopVectorized` (`1.05M` cycles) | `142.23 Mcyc/s` | `396.25 Mcyc/s` | `7,661.17 Mcyc/s` dev (`134.18` e2e) | `53.9x` dev (`0.9x` e2e) | `19.3x` dev |
+| `BoomSoc` | `soc_io_short` (`N=16,384`, lockstep) | `1.79 Mcyc/s` | `5.19 Mcyc/s` | `90.1 Mcyc/s` (`21.8s`) | `50.3x` | `17.4x` |
+| `BoomSoc` | `cache_branch_short` (`N=16,384`, lockstep) | `1.62 Mcyc/s` | `4.32 Mcyc/s` | `69.7 Mcyc/s` (`39.4s`) | `43.0x` | `16.1x` |
+| `DeepPipe16` | `OpenLoopVectorized` (`16.8M` cycles) | `130 Mcyc/s` | `2,649 Mcyc/s` | `49,759 Mcyc/s` dev (`879` e2e) | `383x` dev (`6.8x` e2e) | `18.8x` dev |
+| `WidePipe16` (256b) | `OpenLoopVectorized` (`1.05M` cycles) | `133.7 Mcyc/s` | `448 Mcyc/s` | `8,350 Mcyc/s` dev (`144` e2e) | `62.5x` dev (`1.1x` e2e) | `18.6x` dev |
 
-### Measured Build Times (`-j 1`)
+### Measured Build Times
 
-Single-job (`-j 1`) build times from Neo source to a runnable binary using `clang++-22 -O3` on an Intel Core i9-13900 against Verilator 5.020:
+Build times from Neo source to a runnable binary with 1 and 8 parallel jobs, using `clang++-22 -O3` on an Intel Core i9-13900 against Verilator 5.020 (medians of 3). All rows except the 4-core BOOM are reproducible with `cargo run --release -p neo-sim --example bench_compile`:
 
-| Design | Verilator (`-j 1`) | `neo-sim` CPU (`-j 1`) | `neo-sim` GPU (AOT) | `neo-sim` GPU (cold total) |
+| Design | Verilator (`-j 1`) | Verilator (`-j 8`) | `neo-sim` CPU (`-j 1`) | `neo-sim` CPU (`-j 8`) |
 | --- | --- | --- | --- | --- |
-| `examples/advanced/cordic` (`Cordic16`) | `3.96 s` | `0.41 s` | `1.18 s` | `1.31 s` |
-| `examples/advanced/processor` (`8 ROB`) | `5.00 s` | `0.85 s` | `1.05 s` | `1.23 s` |
-| `examples/advanced/processor` (`32 ROB`) | `10.01 s` | `0.86 s` | `1.13 s` | `1.38 s` |
-| `DeepPipe16` | `4.45 s` | `0.24 s` | `1.02 s` | `1.15 s` |
-| `BoomSoc` (`RV64IMAC`) | `21.46 s` | `14.97 s` | `26.85 s` | `39.28 s` |
+| `examples/advanced/cordic` (`Cordic16`) | `4.10 s` | `2.28 s` | `0.13 s` | `0.19 s` |
+| `examples/advanced/processor` (`8 ROB`) | `4.37 s` | `2.38 s` | `0.25 s` | `0.32 s` |
+| `examples/advanced/processor` (`32 ROB`) | `6.81 s` | `2.56 s` | `0.26 s` | `0.32 s` |
+| `BoomCached` | `18.77 s` | `5.86 s` | `5.23 s` | `1.46 s` |
+| `BoomSoc` (`RV64IMAC`) | `21.16 s` | `6.51 s` | `6.92 s` | `1.72 s` |
+| 4-core BOOM (4 simulation threads) | `72.3 s` | `20.8 s` | `32.9 s` | `8.27 s` |
 
-`neo-sim` GPU (AOT) sums `neo build --format sim-gpu`, Clang NVPTX compilation (`sm_120`), and host driver compilation (`NEO_GPU_HOST_DRIVER`). The cold total also includes first-run CUDA driver PTX-to-SASS compilation (`CUDA_CACHE_DISABLE=1`), which the driver caches on subsequent launches (`0.001 s` to `0.013 s`). At `-j 8`, Verilator builds `BoomSoc` in `6.86 s`.
+The `neo-sim` `-j 8` column and every BOOM row use `--split-files`. Small designs build fastest as a single file, so leave `--split-files` off for them.
+
+| Design | `neo-sim` GPU (AOT) | `neo-sim` GPU (cold total) |
+| --- | --- | --- |
+| `examples/advanced/cordic` (`Cordic16`) | `0.96 s` | `1.08 s` |
+| `examples/advanced/processor` (`8 ROB`) | `1.06 s` | `1.22 s` |
+| `examples/advanced/processor` (`32 ROB`) | `1.12 s` | `1.31 s` |
+| `BoomSoc` (`RV64IMAC`) | `12.77 s` | `19.99 s` |
+
+`neo-sim` GPU (AOT) sums `neo build --format sim-gpu`, Clang NVPTX compilation (`sm_120`), and host driver compilation (`NEO_GPU_HOST_DRIVER`). The cold total also includes first-run CUDA driver PTX-to-SASS compilation (`CUDA_CACHE_DISABLE=1`), which the driver caches on subsequent launches.
 
 ---
 
